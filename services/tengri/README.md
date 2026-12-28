@@ -345,6 +345,10 @@ protocol authority. Verify changes against the pinned binary with
 Every supported guest exposes `model/list`. Catalog failures remain ordinary request failures; the desktop requires
 a valid model and reasoning selection before starting a turn and offers a catalog retry. There is no older-guest mode
 that silently drops selected settings. Existing history and active turns can still be recovered during a catalog outage.
+The desktop offers Fast mode for models advertising the `priority` service tier. An explicit `fastMode`
+maps to `serviceTier` on both `thread/start` and `turn/start`. True selects `priority` and false selects
+`default`, clearing any previous Fast choice. Omitted values inherit native settings and retain the original
+serialized form for durable retries. History reads and steering never override the tier.
 
 The Tengri chat pane requests `IssuePreviewSession` with a validated guest port, path, fragment, window ID and
 renewal flag. App origins bind the owner, sign-in session, workspace UID, runtime epoch, desktop origin, agent,

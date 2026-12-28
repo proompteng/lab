@@ -5,7 +5,7 @@ import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema } from '
 import { canonicalHashV1Result } from '../hash'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { JevClient, type JevError } from './client'
-import { decodeJevResponse, JevFailure, JevResponseSchema } from './contract'
+import { decodeJevResponse, isVerifiedJevResponse, JevFailure, JevResponseSchema } from './contract'
 import {
   deriveEntryHandoffDisposition,
   EntryInferenceError,
@@ -561,16 +561,20 @@ const evaluateHandedOffEntry = (
       })
     }
     const received = inference.success
-    const responseHash = canonicalHashV1Result(received.response)
-    const returnedAt = yield* Clock.currentTimeMillis
     const bound = received.requestHash === disposition.jevRequestHash
+    const alreadyVerified =
+      bound && isVerifiedJevResponse(disposition.jevRequestHash, received.responseHash, received.response)
+    const responseHash = alreadyVerified
+      ? Result.succeed(received.responseHash)
+      : canonicalHashV1Result(received.response)
+    const returnedAt = yield* Clock.currentTimeMillis
     const receivedStartedAtMs = parseUtcMillis(received.startedAt)
     const receivedCompletedAtMs = parseUtcMillis(received.completedAt)
     if (
       !bound ||
       Result.isFailure(responseHash) ||
       responseHash.success !== received.responseHash ||
-      Result.isFailure(decodeJevResponse(disposition.jevRequest, received.response)) ||
+      (!alreadyVerified && Result.isFailure(decodeJevResponse(disposition.jevRequest, received.response))) ||
       receivedStartedAtMs === undefined ||
       receivedCompletedAtMs === undefined ||
       receivedStartedAtMs < dispatchAt ||

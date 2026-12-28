@@ -9,7 +9,7 @@ import { makeExecutionCycleDriverLive, makeNativeEntryInferenceRuntime } from '.
 import { operationalError } from '../errors'
 import { Authority, KillState } from '../execution/contracts'
 import { JevCandidatePlanStatus } from '../jev/batch'
-import { JevBatchStore, retainedJevBatchPreparation } from '../jev/batch-evaluation'
+import { JevBatchStore, evaluateAdmittedJevBatch, retainedJevBatchPreparation } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { executeJevInferenceWork, JevInferenceWorkStore } from '../jev/inference-work'
@@ -351,6 +351,138 @@ describeJevBatchPostgres((postgres) => {
             }).pipe(Effect.andThen(entryProviderFixture(successful).evaluate(...args))),
         }),
       ),
+    )
+  })
+
+  test('fresh batch admission, handoff commit, and completion avoid redundant readback and conflict queries', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const statements: string[] = []
+        const trackingSql = new Proxy(sql, {
+          apply(target, receiver, args) {
+            const stmt = Reflect.apply(target, receiver, args)
+            if (Array.isArray(args[0]) && 'raw' in args[0]) {
+              statements.push(args[0].join('?').replaceAll(/\s+/g, ' ').trim())
+            }
+            return stmt
+          },
+        })
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        const { makeJevBatchStore } = yield* Effect.promise(() => import('./jev-batch-postgres'))
+        const { makeEntryInferenceJournal } = yield* Effect.promise(() => import('./entry-inference-postgres'))
+        const trackedBatches = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, trackingSql))
+        const trackedJournal = yield* makeEntryInferenceJournal.pipe(
+          Effect.provideService(PgClient.PgClient, trackingSql),
+        )
+
+        statements.length = 0
+        yield* beginRecordedJevBatch(trackedBatches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        // Fresh insert must not re-read jev_batch_plans or re-verify the freshly inserted snapshot reference.
+        expect(
+          statements.filter((s) => s.includes('FROM jev_batch_plans AS plan LEFT JOIN jev_batch_results')),
+        ).toEqual([])
+        expect(statements.filter((s) => s.includes('FROM streaming_snapshot_references'))).toEqual([])
+
+        statements.length = 0
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource).pipe(
+          Effect.provideService(JevBatchStore, trackedBatches),
+          Effect.provideService(EntryInferenceJournal, trackedJournal),
+        )
+        expect(evaluated.result).not.toBeNull()
+        const handoffInserts = statements.filter((s) => s.includes('INSERT INTO jev_inference_handoffs'))
+        expect(handoffInserts.length).toBeGreaterThan(0)
+        for (const stmt of handoffInserts) {
+          expect(stmt).toContain('LEFT JOIN jev_inference_handoffs stored USING (request_id)')
+        }
+        expect(
+          statements.filter(
+            (s) =>
+              s.includes('FROM jev_inference_handoffs') &&
+              s.includes('handoff_hash') &&
+              !s.includes('INSERT INTO jev_inference_handoffs'),
+          ),
+        ).toEqual([])
+        expect(
+          statements.filter((s) =>
+            s.includes("LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'"),
+          ),
+        ).toEqual([])
+        expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_receipts'))).toHaveLength(1)
+        expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_resolutions'))).toHaveLength(1)
+        expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
+
+  test('warm reads reject changed plan and observation payloads', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource)
+        expect(evaluated.result).not.toBeNull()
+        expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+        const [origPlan] = yield* sql<{ payload: unknown }>`
+          SELECT payload FROM jev_batch_plans WHERE batch_id = ${plan.batchId}`
+        yield* sql`ALTER TABLE jev_batch_plans DISABLE TRIGGER jev_batch_plans_immutable`
+        yield* sql`UPDATE jev_batch_plans
+          SET payload = jsonb_set(payload, '{snapshotId}', to_jsonb(${'0'.repeat(64)}::text))
+          WHERE batch_id = ${plan.batchId}`
+        const tamperedPlanRead = yield* batches.read(plan.batchId).pipe(Effect.result)
+        expect(Result.isFailure(tamperedPlanRead)).toBe(true)
+        yield* sql`UPDATE jev_batch_plans SET payload = ${sql.json(origPlan!.payload)} WHERE batch_id = ${plan.batchId}`
+        yield* sql`ALTER TABLE jev_batch_plans ENABLE TRIGGER jev_batch_plans_immutable`
+        // Restoring original payload recovers cleanly on the next read.
+        expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+        const [origObs] = yield* sql<{ payload: unknown }>`
+          SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}`
+        yield* sql`ALTER TABLE intraday_candidate_observations DISABLE TRIGGER intraday_candidate_observations_immutable`
+        yield* sql`UPDATE intraday_candidate_observations
+          SET payload = jsonb_set(payload, '{authorityGenerationHash}', to_jsonb(${'0'.repeat(64)}::text))
+          WHERE content_hash = ${plan.observationHash}`
+        const tamperedObsRead = yield* batches.read(plan.batchId).pipe(Effect.result)
+        expect(Result.isFailure(tamperedObsRead)).toBe(true)
+        yield* sql`UPDATE intraday_candidate_observations SET payload = ${sql.json(origObs!.payload)} WHERE content_hash = ${plan.observationHash}`
+        yield* sql`ALTER TABLE intraday_candidate_observations ENABLE TRIGGER intraday_candidate_observations_immutable`
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
+
+  test('a plan changed between claim and completion cannot commit', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        yield* sql`CREATE TEMP TABLE jev_batch_plans (LIKE public.jev_batch_plans INCLUDING DEFAULTS)`
+        yield* sql`INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, snapshot_id, payload)
+          SELECT batch_id, cycle_id, authority_generation_hash, observation_hash, snapshot_id,
+            jsonb_set(payload, '{snapshotId}', to_jsonb(${'0'.repeat(64)}::text))
+          FROM public.jev_batch_plans WHERE batch_id = ${plan.batchId}`
+        const result = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource).pipe(Effect.result)
+        expect(Result.isFailure(result)).toBe(true)
+        yield* sql`DROP TABLE pg_temp.jev_batch_plans`
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
   })
 

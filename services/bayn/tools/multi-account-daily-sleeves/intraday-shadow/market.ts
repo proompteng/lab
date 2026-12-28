@@ -562,20 +562,44 @@ export const xenonParityOneMinBars = Effect.fn('intraday-shadow.xenonParityOneMi
   }).pipe(Effect.retry(transientShadowRetry))
 })
 
+export const isClosedWeekdayGap = (date: string, previous: string, next: string) => {
+  const time = Date.parse(date)
+  const { weekDay } = DateTime.toPartsUtc(DateTime.makeUnsafe(time))
+  return (
+    weekDay >= 1 &&
+    weekDay <= 5 &&
+    previous === utcDateFromEpochMillis(time - (weekDay === 1 ? 3 : 1) * 86_400_000) &&
+    next === utcDateFromEpochMillis(time + (weekDay === 5 ? 3 : 1) * 86_400_000)
+  )
+}
+
 // Capture once before the opening observation. A later historical GET cannot establish availability at the cut.
 export const openingHistory = Effect.fn('intraday-shadow.openingHistory')(function* (date: string) {
   if (!isIsoDate(date)) return yield* failure('calendar', 'Invalid opening session date')
   const start = utcDateFromEpochMillis(Date.parse(date) - 14 * 86_400_000)
-  if (!isIsoDate(start)) return yield* failure('calendar', 'Invalid opening calendar range')
+  const end = utcDateFromEpochMillis(Date.parse(date) + 7 * 86_400_000)
+  if (!isIsoDate(start) || !isIsoDate(end)) return yield* failure('calendar', 'Invalid opening calendar range')
   const credentials = yield* loadCredentials
-  const calendar = yield* fetchAlpacaCalendar({ credentials, start, end: date }).pipe(
+  const calendar = yield* fetchAlpacaCalendar({ credentials, start, end }).pipe(
     Effect.mapError((error) => mapRestError('calendar', error)),
   )
-  const today = calendar.providerSessions.at(-1)
-  if (today === undefined) return yield* failure('calendar', 'Empty opening calendar')
-  if (today.date !== date) return null
-  const previous = calendar.providerSessions.at(-2)
-  if (previous === undefined) return yield* failure('calendar', 'Missing previous trading session')
+  // A truncated calendar also ends before today. Require a session on each side
+  // of a single missing weekday before recording an exchange closure.
+  const index = calendar.providerSessions.findIndex((session) => session.date >= date)
+  const today = calendar.providerSessions[index]
+  const previous = calendar.providerSessions[index - 1]
+  if (today === undefined || previous === undefined)
+    return yield* failure('calendar', 'Opening calendar does not cover the requested day')
+  if (today.date !== date) {
+    if (!isClosedWeekdayGap(date, previous.date, today.date))
+      return yield* failure('calendar', 'Ambiguous opening calendar gap')
+    return {
+      status: 'CLOSED' as const,
+      previousSession: previous.date,
+      nextSession: today.date,
+      calendarHash: calendar.normalizedResponseHash,
+    }
+  }
   const openMs = Date.parse(previous.regularOpenAt)
   const closeMs = Date.parse(previous.regularCloseAt)
   const minutes = (closeMs - openMs) / minuteMs

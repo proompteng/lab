@@ -14,7 +14,6 @@ const key = 'observation'
 const previousKey = 'polling'
 const budgetKey = 'next-poll-not-before-ms'
 const activityEvidenceKey = 'activity-evidence'
-const dirtyRequeueKey = 'dirty-requeue'
 const recoveryDelayMs = 1_000
 export const coalescingDelayMs = 100
 export const brokerObservationMaximumQuotaWaitRetries = 2
@@ -62,15 +61,8 @@ const ActivityEvidenceStateSchema = Schema.Struct({
   snapshotHash: Sha256Schema,
   activityEvidence: Sha256Schema,
 })
-const DirtyRequeueStateSchema = Schema.Struct({
-  notificationId: Sha256Schema,
-  sequence: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),
-})
-type DirtyRequeueState = typeof DirtyRequeueStateSchema.Type
-
 export interface BrokerObservationOwnerContext {
   readonly pendingNotificationId: string | undefined
-  readonly dirtyNotificationId: string | undefined
   readonly quotaWaitRetries: number
   readonly maximumQuotaWaitRetries: number
 }
@@ -92,11 +84,6 @@ export const brokerObservationOwnerMachine = setup({
   },
   guards: {
     hasNoPendingNotification: ({ context }) => context.pendingNotificationId === undefined,
-    isNewerPendingNotification: ({ context, event }) =>
-      event.type === 'RECONCILE' && event.notificationId !== context.pendingNotificationId,
-    isNewerDirtyNotification: ({ context, event }) =>
-      event.type === 'RECONCILE' && event.notificationId !== context.dirtyNotificationId,
-    hasDirtyNotification: ({ context }) => context.dirtyNotificationId !== undefined,
     canRetryQuotaWaitInline: ({ context, event }) =>
       event.type === 'QUOTA_WAIT' &&
       event.allowInlineSleep &&
@@ -107,22 +94,12 @@ export const brokerObservationOwnerMachine = setup({
       event.type === 'RECONCILE'
         ? {
             pendingNotificationId: event.notificationId,
-            dirtyNotificationId: undefined,
             quotaWaitRetries: 0,
           }
         : {},
     ),
-    recordDirtyNotification: assign(({ event }) =>
-      event.type === 'RECONCILE' ? { dirtyNotificationId: event.notificationId } : {},
-    ),
-    promoteDirtyToPending: assign(({ context }) => ({
-      pendingNotificationId: context.dirtyNotificationId,
-      dirtyNotificationId: undefined,
-      quotaWaitRetries: 0,
-    })),
     clearNotifications: assign({
       pendingNotificationId: () => undefined,
-      dirtyNotificationId: () => undefined,
       quotaWaitRetries: () => 0,
     }),
     incrementQuotaWaitRetries: assign({
@@ -137,7 +114,6 @@ export const brokerObservationOwnerMachine = setup({
   initial: 'Idle',
   context: {
     pendingNotificationId: undefined,
-    dirtyNotificationId: undefined,
     quotaWaitRetries: 0,
     maximumQuotaWaitRetries: brokerObservationMaximumQuotaWaitRetries,
   },
@@ -154,30 +130,15 @@ export const brokerObservationOwnerMachine = setup({
       on: {
         RECONCILE: [
           { guard: 'hasNoPendingNotification', target: 'CaptureScheduled', actions: 'setPendingNotification' },
-          { guard: 'isNewerPendingNotification', target: 'CaptureScheduled', actions: 'recordDirtyNotification' },
           { target: 'CaptureScheduled' },
         ],
-        MUTATION_REFRESH: { target: 'CaptureScheduled' },
-        START_CAPTURE: [
-          { guard: 'hasDirtyNotification', target: 'CapturingWithDirtyRequeue', actions: 'resetQuotaRetries' },
-          { target: 'Capturing', actions: 'resetQuotaRetries' },
-        ],
-        START_ACTIVATE: [
-          { guard: 'hasDirtyNotification', target: 'CapturingWithDirtyRequeue', actions: 'resetQuotaRetries' },
-          { target: 'Capturing', actions: 'resetQuotaRetries' },
-        ],
+        MUTATION_REFRESH: { target: 'CaptureScheduled', actions: 'clearNotifications' },
+        START_CAPTURE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+        START_ACTIVATE: { target: 'Capturing', actions: 'resetQuotaRetries' },
       },
     },
     Capturing: {
       on: {
-        RECONCILE: [
-          {
-            guard: 'isNewerPendingNotification',
-            target: 'CapturingWithDirtyRequeue',
-            actions: 'recordDirtyNotification',
-          },
-          { target: 'Capturing' },
-        ],
         QUOTA_WAIT: [
           { guard: 'canRetryQuotaWaitInline', target: 'Capturing', actions: 'incrementQuotaWaitRetries' },
           { target: 'QuotaBackoff', actions: 'resetQuotaRetries' },
@@ -186,44 +147,15 @@ export const brokerObservationOwnerMachine = setup({
         POLL_UNAVAILABLE: { target: 'CaptureScheduled', actions: 'resetQuotaRetries' },
       },
     },
-    CapturingWithDirtyRequeue: {
-      on: {
-        RECONCILE: [
-          {
-            guard: 'isNewerDirtyNotification',
-            target: 'CapturingWithDirtyRequeue',
-            actions: 'recordDirtyNotification',
-          },
-          { target: 'CapturingWithDirtyRequeue' },
-        ],
-        QUOTA_WAIT: [
-          {
-            guard: 'canRetryQuotaWaitInline',
-            target: 'CapturingWithDirtyRequeue',
-            actions: 'incrementQuotaWaitRetries',
-          },
-          { target: 'QuotaBackoff', actions: 'resetQuotaRetries' },
-        ],
-        POLL_PUBLISHED: { target: 'CaptureScheduled', actions: 'promoteDirtyToPending' },
-        POLL_UNAVAILABLE: { target: 'CaptureScheduled', actions: 'resetQuotaRetries' },
-      },
-    },
     QuotaBackoff: {
       on: {
         RECONCILE: [
           { guard: 'hasNoPendingNotification', target: 'QuotaBackoff', actions: 'setPendingNotification' },
-          { guard: 'isNewerPendingNotification', target: 'QuotaBackoff', actions: 'recordDirtyNotification' },
           { target: 'QuotaBackoff' },
         ],
-        MUTATION_REFRESH: { target: 'QuotaBackoff' },
-        START_CAPTURE: [
-          { guard: 'hasDirtyNotification', target: 'CapturingWithDirtyRequeue', actions: 'resetQuotaRetries' },
-          { target: 'Capturing', actions: 'resetQuotaRetries' },
-        ],
-        START_ACTIVATE: [
-          { guard: 'hasDirtyNotification', target: 'CapturingWithDirtyRequeue', actions: 'resetQuotaRetries' },
-          { target: 'Capturing', actions: 'resetQuotaRetries' },
-        ],
+        MUTATION_REFRESH: { target: 'QuotaBackoff', actions: 'clearNotifications' },
+        START_CAPTURE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+        START_ACTIVATE: { target: 'Capturing', actions: 'resetQuotaRetries' },
       },
     },
   },
@@ -231,10 +163,7 @@ export const brokerObservationOwnerMachine = setup({
 
 type BrokerObservationOwnerSnapshot = SnapshotFrom<typeof brokerObservationOwnerMachine>
 
-const reconstituteOwnerSnapshot = (
-  current: State | null,
-  dirty: DirtyRequeueState | null,
-): BrokerObservationOwnerSnapshot =>
+const reconstituteOwnerSnapshot = (current: State | null): BrokerObservationOwnerSnapshot =>
   brokerObservationOwnerMachine.resolveState({
     value:
       current === null || !current.captureScheduled
@@ -244,7 +173,6 @@ const reconstituteOwnerSnapshot = (
           : 'CaptureScheduled',
     context: {
       pendingNotificationId: current?.pendingNotificationId,
-      dirtyNotificationId: dirty?.notificationId,
       quotaWaitRetries: 0,
       maximumQuotaWaitRetries: brokerObservationMaximumQuotaWaitRetries,
     },
@@ -356,10 +284,6 @@ export const makeBaynBrokerObservations = (
     const stored = await ctx.get<unknown>(activityEvidenceKey)
     return stored === null ? null : decode(ActivityEvidenceStateSchema, stored)
   }
-  const readDirtyRequeue = async (ctx: restate.ObjectSharedContext): Promise<DirtyRequeueState | null> => {
-    const stored = await ctx.get<unknown>(dirtyRequeueKey)
-    return stored === null ? null : decode(DirtyRequeueStateSchema, stored)
-  }
   const matches = (state: State | null, request: typeof FreshnessSchema.Type): state is State =>
     state !== null &&
     request.sourceRevision === config.sourceRevision &&
@@ -442,7 +366,6 @@ export const makeBaynBrokerObservations = (
     binding: Tick,
     poll: BrokerObservationPoll,
     afterSample: BrokerObservationOwnerSnapshot,
-    dirtyBefore: DirtyRequeueState | null,
   ): Promise<State> => {
     const now = await ctx.date.now()
     const captureScheduled = !afterSample.matches('Idle')
@@ -455,9 +378,6 @@ export const makeBaynBrokerObservations = (
       ...(poll._tag === 'Published' ? { lastSnapshotHash: poll.snapshotHash, lastObservedAt: poll.observedAt } : {}),
     }
     ctx.set(key, state)
-    if (afterSample.context.dirtyNotificationId === undefined && dirtyBefore !== null) {
-      ctx.clear(dirtyRequeueKey)
-    }
     if (poll._tag === 'Published' && poll.activityEvidence !== undefined) {
       ctx.set(
         activityEvidenceKey,
@@ -485,25 +405,26 @@ export const makeBaynBrokerObservations = (
         inputSerde: brokerObservationJsonSerde,
         idempotencyKey: `broker-observation:${state.sourceRevision}:${poll.snapshotHash}`,
       })
-      if (afterSample.matches('Idle')) {
-        // Websocket order events do not cover cash, fees, or historical corrections.
-        // Start their completeness refresh before the canonical observation expires.
-        const pollObservedAtMs = parseUtcMillis(poll.observedAt)
-        await schedule(
-          ctx,
-          'freshness',
-          state,
-          pollObservedAtMs === undefined
-            ? now
-            : Math.max(now, pollObservedAtMs + config.maxAgeMs - config.freshnessLeadMs),
-        )
-      } else {
-        // A newer notification arrived while the previous capture was pending; schedule its follow-up immediately.
-        await schedule(ctx, 'capture', state, Math.max(now + coalescingDelayMs, poll.nextPollNotBeforeMs))
-      }
+      // Websocket order events do not cover cash, fees, or historical corrections.
+      // Start their completeness refresh before the canonical observation expires.
+      const pollObservedAtMs = parseUtcMillis(poll.observedAt)
+      await schedule(
+        ctx,
+        'freshness',
+        state,
+        pollObservedAtMs === undefined
+          ? now
+          : Math.max(now, pollObservedAtMs + config.maxAgeMs - config.freshnessLeadMs),
+      )
     } else {
-      const recoveryAt = now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs)
-      await schedule(ctx, 'capture', state, Math.max(recoveryAt, poll.nextPollNotBeforeMs))
+      const dueAt =
+        poll._tag === 'QuotaWait' && poll.nextPollNotBeforeMs > now
+          ? poll.nextPollNotBeforeMs
+          : Math.max(
+              now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs),
+              poll.nextPollNotBeforeMs,
+            )
+      await schedule(ctx, 'capture', state, dueAt)
     }
     return state
   }
@@ -558,27 +479,10 @@ export const makeBaynBrokerObservations = (
           const receipt = decode(ReceiptSchema, candidate)
           const current = await read(ctx)
           if (current === null || current.sourceRevision !== config.sourceRevision) return
-          const dirty = await readDirtyRequeue(ctx)
-          const ownerBefore = reconstituteOwnerSnapshot(current, dirty)
-          if (current.pendingNotificationId !== undefined) {
-            const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, ownerBefore, {
-              type: 'RECONCILE',
-              notificationId: receipt.eventId,
-            })
-            if (
-              ownerAfter.context.dirtyNotificationId !== undefined &&
-              ownerAfter.context.dirtyNotificationId !== dirty?.notificationId
-            ) {
-              ctx.set(
-                dirtyRequeueKey,
-                decode(DirtyRequeueStateSchema, {
-                  notificationId: ownerAfter.context.dirtyNotificationId,
-                  sequence: (dirty?.sequence ?? 0) + 1,
-                }),
-              )
-            }
-            return
-          }
+          // Reconcile and capture are exclusive. All queued receipts precede the next claim.
+          // PostgreSQL invalidates its generation if a new source event lands during capture.
+          if (current.pendingNotificationId !== undefined) return
+          const ownerBefore = reconstituteOwnerSnapshot(current)
           const signal = ctx.request().attemptCompletedSignal
           if (!current.captureScheduled && current.lastSnapshotHash !== undefined) {
             const snapshotHash = current.lastSnapshotHash
@@ -660,8 +564,7 @@ export const makeBaynBrokerObservations = (
           if (binding.sourceRevision !== config.sourceRevision) return
           const current = await read(ctx)
           if (current === null || current.sourceRevision !== config.sourceRevision) return
-          const dirty = await readDirtyRequeue(ctx)
-          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current, dirty), {
+          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
             type: 'MUTATION_REFRESH',
           })
           const receivedAt = await ctx.date.now()
@@ -759,12 +662,11 @@ export const makeBaynBrokerObservations = (
             )
             ctx.clear(budgetKey)
             ctx.clear(activityEvidenceKey)
-            ctx.clear(dirtyRequeueKey)
+            ctx.clear('dirty-requeue')
           }
-          const dirty = handoff ? null : await readDirtyRequeue(ctx)
           const ownerStarted = getNextSnapshot(
             brokerObservationOwnerMachine,
-            reconstituteOwnerSnapshot(handoff ? null : current, dirty),
+            reconstituteOwnerSnapshot(handoff ? null : current),
             { type: 'START_ACTIVATE' },
           )
           const binding: Tick = {
@@ -776,7 +678,7 @@ export const makeBaynBrokerObservations = (
             sequence: (current?.sequence ?? previous?.sequence ?? 0) + 1,
           }
           const { poll, snapshot: afterSample } = await sample(ctx, ownerStarted, handoff ? 'handoff' : 'activate')
-          const state = await publish(ctx, binding, poll, afterSample, dirty)
+          const state = await publish(ctx, binding, poll, afterSample)
           ctx.clear(previousKey)
           return state
         },
@@ -788,14 +690,11 @@ export const makeBaynBrokerObservations = (
           const tick = decode(TickSchema, candidate)
           const current = await read(ctx)
           if (!matches(current, tick) || !current.captureScheduled) return
-          const dirty = await readDirtyRequeue(ctx)
-          const ownerStarted = getNextSnapshot(
-            brokerObservationOwnerMachine,
-            reconstituteOwnerSnapshot(current, dirty),
-            { type: 'START_CAPTURE' },
-          )
+          const ownerStarted = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
+            type: 'START_CAPTURE',
+          })
           const { poll, snapshot: afterSample } = await sample(ctx, ownerStarted, 'refresh')
-          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, poll, afterSample, dirty)
+          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, poll, afterSample)
         },
       ),
       freshness: restate.handlers.object.exclusive(
@@ -806,7 +705,7 @@ export const makeBaynBrokerObservations = (
           const current = await read(ctx)
           // A rejected publication can bring forward only its own timer. Keep the quota and any in-flight capture.
           if (!matches(current, request) || current.captureScheduled) return
-          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current, null), {
+          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
             type: 'FRESHNESS_DUE',
           })
           const state: State = {

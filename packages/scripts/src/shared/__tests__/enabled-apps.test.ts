@@ -197,6 +197,7 @@ describe('enabled app inventory', () => {
   })
 
   it.each([
+    ['aranzal', 'aranzal', 'unpromoted', '.github/workflows/aranzal-ci.yml'],
     ['devbox', 'codex-devbox', 'unpublished', '.github/workflows/codex-devbox.yml'],
     ['ofz', 'ofz', 'unpromoted', '.github/workflows/ofz.yaml'],
   ])(
@@ -231,6 +232,14 @@ describe('enabled app inventory', () => {
       }
     },
   )
+
+  it('resolves the Aranzal Kustomize image to its CI workflow and Kargo stage', () => {
+    expect(entry('aranzal')).toMatchObject({
+      class: 'workflow-image',
+      repoImages: ['registry.ide-newton.ts.net/lab/aranzal:unpromoted'],
+      workflowPaths: ['.github/workflows/aranzal-ci.yml', 'argocd/applications/kargo'],
+    })
+  })
 
   it('classifies Tengri as a Kargo-owned workflow image only with complete ownership evidence', () => {
     const tengri = {

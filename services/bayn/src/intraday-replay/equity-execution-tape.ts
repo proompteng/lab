@@ -144,73 +144,76 @@ const readVerifiedEquityExecutionTape = <E, R>(
       Stream.splitLines,
     )
 
-    yield* Stream.runForEach(tapeLines, (line) =>
+    // Process each decoded chunk in order without scheduling a stream effect per line.
+    yield* Stream.runForEachArray(tapeLines, (lines) =>
       Effect.gen(function* () {
-        if (!headerSeen) {
-          const header = yield* decodeHeader(line)
-          if (resolvedStartAt !== undefined && resolvedEndAt !== undefined) {
-            if (header.startAt !== resolvedStartAt || header.endAt !== resolvedEndAt)
-              return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
+        for (const line of lines) {
+          if (!headerSeen) {
+            const header = yield* decodeHeader(line)
+            if (resolvedStartAt !== undefined && resolvedEndAt !== undefined) {
+              if (header.startAt !== resolvedStartAt || header.endAt !== resolvedEndAt)
+                return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
+            } else {
+              const headerStartNs = intradayInstantNanos(header.startAt)
+              const headerEndNs = intradayInstantNanos(header.endAt)
+              if (headerStartNs >= headerEndNs)
+                return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
+              resolvedStartAt = header.startAt
+              resolvedEndAt = header.endAt
+              startNs = headerStartNs
+              endNs = headerEndNs
+              previousNs = headerStartNs
+            }
+            headerSeen = true
+            continue
+          }
+
+          const event = yield* decodeEvent(line)
+          const symbol = symbolIds.get(event.symbol)
+          const ns = intradayInstantNanos(event.at)
+          if (symbol === undefined || ns < previousNs || ns > endNs)
+            return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape order or scope differs' })
+          if (count === 0xffff_ffff)
+            return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape exceeds its ordinal range' })
+
+          const slot = count % blockSize
+          if (slot === 0) blocks.push(newBlock())
+          const block = blocks.at(-1)
+          if (block === undefined) return yield* Effect.die(new Error('Missing equity execution tape block'))
+          const fraction = Number(((ns % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n)
+          const secondsMs = Number((ns - BigInt(fraction)) / 1_000_000n)
+          block.secondsMs[slot] = secondsMs
+          block.fractionNanos[slot] = fraction
+          block.precision[slot] = Math.max(0, event.at.length - 21)
+          block.symbol[slot] = symbol
+          previousNs = ns
+
+          if (event.kind === 'quote') {
+            // The exchange session classifier uses only the wall-clock hour and minute.
+            const minute = Math.floor(secondsMs / 60_000)
+            if (minute !== quoteMinute) {
+              quoteMinute = minute
+              quoteSession = equityClockSession(event.at)
+            }
+            const indices = quoteIndices[symbol]
+            if (quoteSession === null || indices === undefined)
+              return yield* new EquityExecutionTapeFailure({
+                message: 'Equity execution tape quote is outside the SIP session',
+              })
+            block.session[slot] = sessions.indexOf(quoteSession)
+            block.price[slot] = event.bid
+            block.ask[slot] = event.ask
+            block.bidSize[slot] = event.bidSize
+            block.askSize[slot] = event.askSize
+            indices.push(count)
+            latest[symbol] = { index: count, ns }
           } else {
-            const headerStartNs = intradayInstantNanos(header.startAt)
-            const headerEndNs = intradayInstantNanos(header.endAt)
-            if (headerStartNs >= headerEndNs)
-              return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
-            resolvedStartAt = header.startAt
-            resolvedEndAt = header.endAt
-            startNs = headerStartNs
-            endNs = headerEndNs
-            previousNs = headerStartNs
+            const preceding = latest[symbol]
+            if (preceding !== undefined && preceding.ns < ns) block.precedingQuote[slot] = preceding.index + 1
+            block.price[slot] = event.price
           }
-          headerSeen = true
-          return
+          count++
         }
-
-        const event = yield* decodeEvent(line)
-        const symbol = symbolIds.get(event.symbol)
-        const ns = intradayInstantNanos(event.at)
-        if (symbol === undefined || ns < previousNs || ns > endNs)
-          return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape order or scope differs' })
-        if (count === 0xffff_ffff)
-          return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape exceeds its ordinal range' })
-
-        const slot = count % blockSize
-        if (slot === 0) blocks.push(newBlock())
-        const block = blocks.at(-1)
-        if (block === undefined) return yield* Effect.die(new Error('Missing equity execution tape block'))
-        const fraction = Number(((ns % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n)
-        const secondsMs = Number((ns - BigInt(fraction)) / 1_000_000n)
-        block.secondsMs[slot] = secondsMs
-        block.fractionNanos[slot] = fraction
-        block.precision[slot] = Math.max(0, event.at.length - 21)
-        block.symbol[slot] = symbol
-        previousNs = ns
-
-        if (event.kind === 'quote') {
-          // The exchange session classifier uses only the wall-clock hour and minute.
-          const minute = Math.floor(secondsMs / 60_000)
-          if (minute !== quoteMinute) {
-            quoteMinute = minute
-            quoteSession = equityClockSession(event.at)
-          }
-          const indices = quoteIndices[symbol]
-          if (quoteSession === null || indices === undefined)
-            return yield* new EquityExecutionTapeFailure({
-              message: 'Equity execution tape quote is outside the SIP session',
-            })
-          block.session[slot] = sessions.indexOf(quoteSession)
-          block.price[slot] = event.bid
-          block.ask[slot] = event.ask
-          block.bidSize[slot] = event.bidSize
-          block.askSize[slot] = event.askSize
-          indices.push(count)
-          latest[symbol] = { index: count, ns }
-        } else {
-          const preceding = latest[symbol]
-          if (preceding !== undefined && preceding.ns < ns) block.precedingQuote[slot] = preceding.index + 1
-          block.price[slot] = event.price
-        }
-        count++
       }),
     )
     if (digest.digest('hex') !== pin.sha256)

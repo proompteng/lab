@@ -1570,6 +1570,15 @@ export const submitJobRun = async (
     expectedExistingAttempt,
   )
 
+  const resources = buildJobResources(workload, provider, runtimeConfig)
+  const cpuRequest = resources.requests?.cpu
+  const cpuLimit = resources.limits?.cpu
+  if (!existingJobRef && cpuRequest && cpuLimit && quantityToScalar(cpuRequest) > quantityToScalar(cpuLimit)) {
+    throw new Error(
+      `CPU request ${cpuRequest} exceeds limit ${cpuLimit}. Set resources.limits.cpu to cover the request.`,
+    )
+  }
+
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const providerAuth = parseProviderAuthorization(provider, namespace)
   let providerAuthReceiptId: string | null = null
@@ -1711,7 +1720,6 @@ export const submitJobRun = async (
   )
   if (existingJobRef) return existingJobRef
 
-  const resources = buildJobResources(workload, provider, runtimeConfig)
   const usesNvidiaGpu = requestsNvidiaGpu(resources)
   const effectiveTolerations = usesNvidiaGpu ? ensureNvidiaGpuToleration(tolerations) : tolerations
   const memoryLimit = resources.limits?.memory
@@ -2091,12 +2099,14 @@ export const submitJobRun = async (
       ).filter((entry) => !providerEnvNames.has(entry.name))
     : []
   const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
-  const cpuLimitCores = resourceQuantityCpuCores(resources.limits?.cpu)
+  const cpuLimitCores = resourceQuantityCpuCores(cpuLimit)
   const cappedThreads = Math.min(cpuLimitCores, 16)
   const cpuThreadEnv: EnvVar[] =
     cpuLimitCores > 0
       ? (
           [
+            { name: 'OMP_NUM_THREADS', value: String(cappedThreads) },
+            { name: 'OPENBLAS_NUM_THREADS', value: String(cappedThreads) },
             { name: 'RAYON_NUM_THREADS', value: String(cappedThreads) },
             { name: 'GOMAXPROCS', value: String(cappedThreads) },
             { name: 'UV_THREADPOOL_SIZE', value: String(Math.max(4, cappedThreads)) },

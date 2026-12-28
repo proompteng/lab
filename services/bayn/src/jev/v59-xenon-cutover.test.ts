@@ -29,8 +29,14 @@ import {
 } from './batch'
 import { JevClient } from './client'
 import { JevFailure } from './contract'
-import { decideJevEntry, selectJevEntryCandidates } from './decision'
+import {
+  decideJevEntry,
+  decideJevEntryWithPostInferencePolicy,
+  isOwnedJevEntryTarget,
+  selectJevEntryCandidates,
+} from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
+import { compositeReversalDriftShadowCandidate, v59EvidenceDriftP2ReversalShadowCandidate } from './entry-invalidation'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, makeOwnedJevObservation, ownJevObservation } from './observation'
@@ -48,7 +54,7 @@ import {
   v59EquityPolicyHash,
 } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
-import { compileJevEntry, loadNativeEntryObservation } from './runtime'
+import { compareJevEntryWithEvidenceShadow, compileJevEntry, loadNativeEntryObservation } from './runtime'
 import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
@@ -56,6 +62,7 @@ import {
 } from './trading-signals'
 import {
   lintV59XenonJevRequest,
+  v59P2SingleLegSelectionPolicyHash,
   v59XenonJevPolicyHash,
   type V59XenonJevRequest,
   type V59XenonJevResponse,
@@ -1332,5 +1339,494 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(originatingXenonDecisionMinute(182, 2, candidateJevProtocolV59Document, 210)).toBeNull()
     expect(originatingXenonDecisionMinute(195, 2, candidateJevProtocolV59Document, 210)).toBeNull()
     expect(originatingXenonDecisionMinute(180, 2, candidateJevProtocolV59Document, 390)).toBe(180)
+  })
+
+  test('SINGLE_LEG_PER_WINDOW promotes next Jev-admitted P2_MID leg on veto/unfunded and blocks stacking after fill', async () => {
+    const flat = makeV59Fixture({ minute: 45, previousBucket: true })
+    const flatBatch = await runV59BatchWithStubClient(flat, (_, request) => Effect.succeed(makeV59Response(request)))
+    const evidence = {
+      observation: flat.observation.payload,
+      batchPlan: JSON.parse(JSON.stringify(flatBatch.plan)) as typeof flatBatch.plan,
+      batchResult: flatBatch.batchResult,
+      decidedAt: flatBatch.decidedAt,
+    }
+    const control = Result.getOrThrow(decideJevEntry(evidence))
+    const shadow = Result.getOrThrow(
+      decideJevEntryWithPostInferencePolicy(evidence, { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' }),
+    )
+    expect(control.selectedSymbols).toHaveLength(1)
+    const firstSym = control.selectedSymbols[0]!
+    expect(shadow.schemaVersion).toBe('bayn.jev-entry-shadow-decision.v1')
+    expect(shadow.p2ConcentrationPolicy).toBe('SINGLE_LEG_PER_WINDOW')
+    expect(shadow.postInferencePolicyHash).toBe(v59P2SingleLegSelectionPolicyHash)
+    expect(shadow.selectedSymbols).toEqual([firstSym])
+    expect(isOwnedJevEntryTarget(control)).toBe(true)
+    expect(isOwnedJevEntryTarget(shadow)).toBe(false)
+
+    // Vetoing the first P2_MID leg promotes the next Jev-admitted leg (consequential Jev decision)
+    const vetoBatch = await runV59BatchWithStubClient(flat, (symbol, request) =>
+      Effect.succeed(makeV59Response(request, symbol === firstSym ? { chartIdentifiable: 0.05 } : undefined)),
+    )
+    const vetoShadow = Result.getOrThrow(
+      decideJevEntryWithPostInferencePolicy(
+        {
+          observation: flat.observation.payload,
+          batchPlan: JSON.parse(JSON.stringify(vetoBatch.plan)) as typeof vetoBatch.plan,
+          batchResult: vetoBatch.batchResult,
+          decidedAt: vetoBatch.decidedAt,
+        },
+        { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+      ),
+    )
+    expect(vetoShadow.selectedSymbols).toHaveLength(1)
+    expect(vetoShadow.selectedSymbols[0]).not.toBe(firstSym)
+    expect(vetoShadow.entryPlanRejections[firstSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+
+    // When the first P2_MID leg fails quote/funding, fixed-point loop promotes the next Jev-admitted funded leg
+    const unfunded = makeV59Fixture({ minute: 45, previousBucket: true, missingQuote: firstSym })
+    const unfundedBatch = await runV59BatchWithStubClient(unfunded, (_, request) =>
+      Effect.succeed(makeV59Response(request)),
+    )
+    const unfundedShadow = Result.getOrThrow(
+      decideJevEntryWithPostInferencePolicy(
+        {
+          observation: unfunded.observation.payload,
+          batchPlan: JSON.parse(JSON.stringify(unfundedBatch.plan)) as typeof unfundedBatch.plan,
+          batchResult: unfundedBatch.batchResult,
+          decidedAt: unfundedBatch.decidedAt,
+        },
+        { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+      ),
+    )
+    expect(unfundedShadow.selectedSymbols).toHaveLength(1)
+    expect(unfundedShadow.selectedSymbols[0]).not.toBe(firstSym)
+
+    // Once the first P2_MID leg is filled (minute 46 grace tick), active v59 stacks the next leg while
+    // SINGLE_LEG_PER_WINDOW blocks stacking without altering active v59 identity.
+    const stacked = makeV59Fixture({
+      minute: 46,
+      previousBucket: true,
+      filledSymbol: firstSym,
+      filledSide: 'LONG',
+    })
+    const stackedBatch = await runV59BatchWithStubClient(stacked, (_, request) =>
+      Effect.succeed(makeV59Response(request)),
+    )
+    const stackedEvidence = {
+      observation: stacked.observation.payload,
+      batchPlan: JSON.parse(JSON.stringify(stackedBatch.plan)) as typeof stackedBatch.plan,
+      batchResult: stackedBatch.batchResult,
+      decidedAt: stackedBatch.decidedAt,
+    }
+    const stackedControl = Result.getOrThrow(decideJevEntry(stackedEvidence))
+    const stackedShadow = Result.getOrThrow(
+      decideJevEntryWithPostInferencePolicy(stackedEvidence, { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' }),
+    )
+    expect(stackedControl.selectedSymbols).toHaveLength(1)
+    expect(stackedControl.selectedSymbols[0]).not.toBe(firstSym)
+    expect(stackedShadow.selectedSymbols).toEqual([])
+    expect(stackedShadow.entryPlanRejections[stackedControl.selectedSymbols[0]!]).toBe(
+      'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+    )
+    expect(isOwnedJevEntryTarget(stackedShadow)).toBe(false)
+  })
+
+  test('v59 restores pre-17666 default admission while opt-in shadow candidate isolates drift and P2_MID reversals', async () => {
+    const p2Fixture = makeV59Fixture({ minute: 180, shortAllowed: false, previousBucket: true })
+    const p2Batch = await runV59BatchWithStubClient(p2Fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
+    const p2Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2Fixture.observation.payload,
+        batchPlan: p2Batch.plan,
+        batchResult: p2Batch.batchResult,
+        decidedAt: p2Batch.decidedAt,
+      }),
+    )
+    const p2Sym = p2Target.selectedSymbols[0]!
+    expect(p2Target.exitPolicy.plans[p2Sym]?.levels.source).toMatchObject({ setup: 'XENON_V2D' })
+    const p2BaseQuote = p2Fixture.snapshot.latestQuotes[p2Sym]!
+
+    // 1. P2_MID post-observation tight-quote reversal (-11.2bp on ~8.5bp spread): control admits, shadow rejects.
+    const p2ObsSnapshot = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.19, askPrice: 100.21 }, // mid 100.20 (2bp spread)
+      },
+    }
+    const p2ReversedPricing = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.045, askPrice: 100.13 }, // mid 100.0875 (~8.5bp spread, -11.2bp rev)
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) =>
+        trade.symbol === p2Sym ? { ...trade, price: 100.0875 } : trade,
+      ),
+    }
+    expect(Result.isSuccess(compileJevEntry(p2Target, p2ObsSnapshot, p2ReversedPricing))).toBe(true)
+    const revCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        p2ObsSnapshot,
+        p2ReversedPricing,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isSuccess(revCompared.control)).toBe(true)
+    expect(revCompared.comparison).toMatchObject({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      candidateId: v59EvidenceDriftP2ReversalShadowCandidate.candidateId,
+      candidatePolicyHash: v59EvidenceDriftP2ReversalShadowCandidate.policyHash,
+      controlProtocolSchemaVersion: 'bayn.jev.protocol.v59',
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'REJECTED',
+      diverged: true,
+      controlRejectionReason: null,
+      shadowRejectionKind: 'POST_OBSERVATION_REVERSAL',
+      shadowRejectionReason: 'Jev post-observation thesis reversal',
+      shadowRejectedSymbol: p2Sym,
+    })
+
+    // 2. P2_MID delayed-observation signal-bar reversal (0bp obs->pricing drift, -12.0bp below bar close): control admits, shadow rejects.
+    const p2DelayedSnapshot = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.07, askPrice: 100.09 }, // mid 100.08 (-12.0bp below 100.20 bar close)
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.08 } : trade)),
+    }
+    expect(Result.isSuccess(compileJevEntry(p2Target, p2DelayedSnapshot, p2DelayedSnapshot))).toBe(true)
+    const barRevCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        p2DelayedSnapshot,
+        p2DelayedSnapshot,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isSuccess(barRevCompared.control)).toBe(true)
+    expect(barRevCompared.comparison).toMatchObject({
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'REJECTED',
+      diverged: true,
+      shadowRejectionKind: 'SIGNAL_BAR_REVERSAL',
+      shadowRejectionReason: 'Jev signal-bar thesis reversal',
+      shadowRejectedSymbol: p2Sym,
+    })
+
+    // 3. Wide-spread trade-anchored chase (+12bp): control admits (pre-17666), shadow rejects.
+    const wideChaseObs = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 99.3, askPrice: 101.1 }, // ~180bp wide IEX stub
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.2 } : trade)),
+    }
+    const wideChasePricing = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 99.3, askPrice: 101.1 },
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.32 } : trade)), // +12.0bp chase
+    }
+    expect(Result.isSuccess(compileJevEntry(p2Target, wideChaseObs, wideChasePricing))).toBe(true)
+    const wideChaseCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        wideChaseObs,
+        wideChasePricing,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isSuccess(wideChaseCompared.control)).toBe(true)
+    expect(wideChaseCompared.comparison).toMatchObject({
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'REJECTED',
+      diverged: true,
+      shadowRejectionKind: 'POST_OBSERVATION_CHASE',
+      shadowRejectionReason: 'Xenon entry quote drift',
+      shadowRejectedSymbol: p2Sym,
+    })
+
+    // 4. Wide-IEX trade-anchored entry with small fresh-trade drift (+3.4bp): admitted by both.
+    const wideOkPricing = {
+      ...wideChaseObs,
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.234 } : trade)),
+    }
+    const wideOkCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        wideChaseObs,
+        wideOkPricing,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isSuccess(wideOkCompared.control)).toBe(true)
+    expect(wideOkCompared.comparison).toMatchObject({
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'ADMITTED',
+      diverged: false,
+      shadowRejectedSymbol: null,
+    })
+
+    // 5. Opening sleeve (F1/F3 at minute 1) pullback (-15bp reversal): admitted by both.
+    const openFixture = makeV59Fixture({ minute: 1, shortAllowed: false, previousBucket: true })
+    const openBatch = await runV59BatchWithStubClient(openFixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const openTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: openFixture.observation.payload,
+        batchPlan: openBatch.plan,
+        batchResult: openBatch.batchResult,
+        decidedAt: openBatch.decidedAt,
+      }),
+    )
+    const openSym = openTarget.selectedSymbols[0]!
+    const openBaseQuote = openFixture.snapshot.latestQuotes[openSym]!
+    const openObs = {
+      ...openFixture.snapshot,
+      latestQuotes: {
+        ...openFixture.snapshot.latestQuotes,
+        [openSym]: { ...openBaseQuote, bidPrice: 100.19, askPrice: 100.21 },
+      },
+    }
+    const openPullback = {
+      ...openFixture.snapshot,
+      latestQuotes: {
+        ...openFixture.snapshot.latestQuotes,
+        [openSym]: { ...openBaseQuote, bidPrice: 100.04, askPrice: 100.06 }, // -15bp pullback
+      },
+      trades: openFixture.snapshot.trades.map((trade) =>
+        trade.symbol === openSym ? { ...trade, price: 100.05 } : trade,
+      ),
+    }
+    const openCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(openTarget, openObs, openPullback, v59EvidenceDriftP2ReversalShadowCandidate),
+    )
+    expect(Result.isSuccess(openCompared.control)).toBe(true)
+    expect(openCompared.comparison).toMatchObject({
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'ADMITTED',
+      diverged: false,
+      shadowRejectedSymbol: null,
+    })
+
+    // 6. Tight-quote adverse chase (+12bp ask chase, no trade-anchored fallback): rejected by control and monotonically by shadow.
+    const tightChasePricing = {
+      ...p2ObsSnapshot,
+      latestQuotes: {
+        ...p2ObsSnapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.31, askPrice: 100.33 }, // ~2bp spread, +12bp ask chase
+      },
+    }
+    const tightChaseControl = compileJevEntry(p2Target, p2ObsSnapshot, tightChasePricing)
+    expect(Result.isFailure(tightChaseControl)).toBe(true)
+    if (Result.isFailure(tightChaseControl)) {
+      expect(tightChaseControl.failure).toMatchObject({
+        message: expect.stringContaining('Xenon entry quote drift'),
+      })
+    }
+    const tightChaseCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        p2ObsSnapshot,
+        tightChasePricing,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isFailure(tightChaseCompared.control)).toBe(true)
+    expect(tightChaseCompared.comparison).toMatchObject({
+      controlOutcome: 'REJECTED',
+      shadowOutcome: 'REJECTED',
+      diverged: false,
+      controlRejectionReason: expect.stringContaining('Xenon entry quote drift'),
+      shadowRejectedSymbol: null,
+      symbols: [],
+    })
+
+    // 7. Protective stop crossed on v59: rejected by control and monotonically by shadow.
+    const p2Plan = p2Target.exitPolicy.plans[p2Sym]!
+    const stopPrice = Number(p2Plan.levels.stopPriceMicros) / 1_000_000
+    const stopCrossedPricing = {
+      ...p2ObsSnapshot,
+      latestQuotes: {
+        ...p2ObsSnapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: stopPrice - 0.02, askPrice: stopPrice },
+      },
+    }
+    const stopCrossedCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        p2ObsSnapshot,
+        stopCrossedPricing,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isFailure(stopCrossedCompared.control)).toBe(true)
+    expect(stopCrossedCompared.comparison).toMatchObject({
+      controlOutcome: 'REJECTED',
+      shadowOutcome: 'REJECTED',
+      diverged: false,
+      controlRejectionReason: expect.stringContaining('protective stop crossed'),
+      shadowRejectedSymbol: null,
+      symbols: [],
+    })
+
+    // 8. Wide-spread trade-anchored entry with missing fresh trade: rejected by control and monotonically by shadow.
+    const missingTradeSnapshot = {
+      ...wideChaseObs,
+      trades: wideChaseObs.trades.filter((trade) => trade.symbol !== p2Sym),
+    }
+    const missingTradeCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2Target,
+        missingTradeSnapshot,
+        missingTradeSnapshot,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isFailure(missingTradeCompared.control)).toBe(true)
+    expect(missingTradeCompared.comparison).toMatchObject({
+      controlOutcome: 'REJECTED',
+      shadowOutcome: 'REJECTED',
+      diverged: false,
+      shadowRejectedSymbol: null,
+      symbols: [],
+    })
+
+    // 9. Wrong candidate scope (composite candidate on v59 target) fails closed.
+    expect(
+      Result.isFailure(
+        compareJevEntryWithEvidenceShadow(
+          p2Target,
+          p2ObsSnapshot,
+          p2ReversedPricing,
+          compositeReversalDriftShadowCandidate,
+        ),
+      ),
+    ).toBe(true)
+  })
+
+  test('v59 shadow candidate anchors P2_MID grace-window signal-bar reversal checks to the originating decision minute', async () => {
+    const p2GraceFixture = makeV59Fixture({ minute: 181, shortAllowed: false, previousBucket: true })
+    const p2GraceBatch = await runV59BatchWithStubClient(p2GraceFixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const p2GraceTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2GraceFixture.observation.payload,
+        batchPlan: p2GraceBatch.plan,
+        batchResult: p2GraceBatch.batchResult,
+        decidedAt: p2GraceBatch.decidedAt,
+      }),
+    )
+    const p2GraceSym = p2GraceTarget.selectedSymbols[0]!
+    const p2GraceOpenMs = Date.parse(
+      regularEquitySessions(p2GraceFixture.snapshot.manifest.calendar).find(
+        (entry) => entry.date === p2GraceFixture.snapshot.manifest.sessionDate,
+      )!.openAt,
+    )
+    const p2GraceBarMs = p2GraceOpenMs + 181 * 60_000
+    const p2GraceBaseQuote = p2GraceFixture.snapshot.latestQuotes[p2GraceSym]!
+    const p2GraceSnapshot = {
+      ...p2GraceFixture.snapshot,
+      bars: p2GraceFixture.snapshot.bars.map((bar) =>
+        bar.symbol === p2GraceSym && Date.parse(bar.eventAt) === p2GraceBarMs ? { ...bar, close: 100.0 } : bar,
+      ),
+      latestQuotes: {
+        ...p2GraceFixture.snapshot.latestQuotes,
+        [p2GraceSym]: { ...p2GraceBaseQuote, bidPrice: 99.99, askPrice: 100.01 }, // 0bp vs m=181, -20bp vs origin m=180
+      },
+      trades: p2GraceFixture.snapshot.trades.map((trade) =>
+        trade.symbol === p2GraceSym ? { ...trade, price: 100.0 } : trade,
+      ),
+    }
+    expect(Result.isSuccess(compileJevEntry(p2GraceTarget, p2GraceSnapshot, p2GraceSnapshot))).toBe(true)
+    const graceCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        p2GraceTarget,
+        p2GraceSnapshot,
+        p2GraceSnapshot,
+        v59EvidenceDriftP2ReversalShadowCandidate,
+      ),
+    )
+    expect(Result.isSuccess(graceCompared.control)).toBe(true)
+    expect(graceCompared.comparison).toMatchObject({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'REJECTED',
+      diverged: true,
+      shadowRejectionKind: 'SIGNAL_BAR_REVERSAL',
+      shadowRejectionReason: 'Jev signal-bar thesis reversal',
+      shadowRejectedSymbol: p2GraceSym,
+    })
+    expect(graceCompared.comparison.symbols).toMatchObject([
+      {
+        symbol: p2GraceSym,
+        applicable: true,
+        originatingSignalMinute: 180,
+      },
+    ])
+  })
+
+  test('waits for an admissible IEX cut when a producer timestamp is ahead of the Jev observation', async () => {
+    const f = makeV59Fixture()
+    const { snapshot, query, observedAt } = f
+    const load = (cut: typeof snapshot) =>
+      Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: f.draft.identity.cycleId,
+            authorityGenerationHash: f.observation.payload.authorityGenerationHash,
+            protocol: f.protocol,
+            portfolio: f.portfolio,
+            xenonHistory: f.observation.payload.xenonHistory!,
+          },
+          snapshot.manifest.rangeEndAt,
+          Effect.succeed(cut),
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected observation write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          }),
+          Effect.result,
+        ),
+      )
+
+    const future = observedAt.replace('Z', '000001Z')
+    const latestBar = snapshot.bars.findLast((bar) => bar.symbol === 'AAPL')
+    if (latestBar === undefined) throw new Error('Expected an AAPL bar')
+    for (const raw of [
+      { quotes: snapshot.quotes.map((quote) => ({ ...quote, eventAt: future, ingestedAt: observedAt })) },
+      { trades: snapshot.trades.map((trade) => ({ ...trade, eventAt: future, ingestedAt: observedAt })) },
+      { quotes: snapshot.quotes.map((quote) => ({ ...quote, ingestedAt: future })) },
+      { trades: snapshot.trades.map((trade) => ({ ...trade, ingestedAt: future })) },
+      { bars: snapshot.bars.map((bar) => (bar === latestBar ? { ...bar, ingestedAt: future } : bar)) },
+    ]) {
+      const verified = streamingFixtureFromRaw({ ...snapshot, ...raw }, query).snapshot
+      expect(await load(verified)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'JevAwaitingEvidence', readiness: 'SNAPSHOT_STALE' },
+      })
+    }
+    const onTime = streamingFixtureFromRaw(
+      {
+        ...snapshot,
+        quotes: snapshot.quotes.map((quote) => ({ ...quote, eventAt: observedAt, ingestedAt: observedAt })),
+      },
+      query,
+    ).snapshot
+    expect(Result.isSuccess(await load(onTime))).toBe(true)
+    expect(await load({ ...snapshot })).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'JevContractError', observationCheck: 'SNAPSHOT' },
+    })
   })
 })

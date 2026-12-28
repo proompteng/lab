@@ -3,12 +3,14 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Redacted, Result } from 'effect'
 
+import { brokerFeeLedgerPlan } from '@/src/accounting/domain'
+import { hashLedgerPlanResult } from '@/src/ledger-plan'
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { postgresMigrations } from '@/src/db/postgres-migrations'
 import { provideTestLayer } from '@/src/effect-test-support'
 import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
-import { readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
+import { readClosedDayFeeDebit, readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
 import { decodeAuditInput } from './evidence'
 import { analyzeProfitability } from './live-profitability-audit-core'
 import { readProfitability, readTimedProfitability } from './live-profitability-audit-postgres'
@@ -201,5 +203,67 @@ const catchup = Effect.gen(function* () {
 postgresTest(
   'a closure catch-up requires fresh cash and no activity before the verified next open',
   () => Effect.runPromise(provideTestLayer(catchup, testLayer())),
+  60_000,
+)
+
+const closedDay = Effect.gen(function* () {
+  const sql = yield* fixture
+  const date = '2026-12-25'
+  const plan = (amount: string) =>
+    Result.getOrThrow(hashLedgerPlanResult(brokerFeeLedgerPlan('paper', 'fee', amount, 7001)))
+  const debit = readClosedDayFeeDebit(sql, 'paper', date, '93007010000', '2026-12-26T10:19:59.000Z')
+  yield* sql`CREATE TEMP TABLE autonomous_cycles AS SELECT * FROM public.autonomous_cycles WITH NO DATA`
+  yield* sql`INSERT INTO authority_generations(account_id,broker_environment,broker_identity_hash)
+    VALUES ('paper','sandbox','paper-key')`
+  expect(yield* debit).toBeNull()
+  yield* sql`INSERT INTO broker_events(event_id,account_id,event_kind,occurred_at,observed_at,source_sequence)
+    VALUES ('start','paper','ACCOUNT','2026-12-25T04:59:30Z','2026-12-25T04:59:30Z',1),
+           ('end','paper','ACCOUNT','2026-12-26T04:59:55Z','2026-12-26T04:59:55Z',2)`
+  yield* sql`INSERT INTO position_snapshots(snapshot_id,account_id,position_count,observed_at)
+    VALUES ('flat','paper',0,'2026-12-26T04:59:56Z')`
+  yield* sql`INSERT INTO account_snapshots(event_id,account_id,cash_micros,equity_micros)
+    VALUES ('start','paper',93007010000,93007010000),('end','paper',93005280000,93005280000)`
+  yield* sql`INSERT INTO reconciliations(
+    reconciliation_id,account_id,position_snapshot_id,account_event_id,reconciled_at,status,discrepancies)
+    VALUES ('close','paper','flat','end','2026-12-26T04:59:58Z','EXACT','[]')`
+  expect(yield* debit).toBe('0')
+  yield* sql`INSERT INTO broker_fee_accounting(account_id,activity_id,fee_date,net_amount_micros,data,
+    first_observed_at,posted_at,read_evidence,tigerbeetle_ledger,ledger_plan_hash)
+    VALUES ('paper','fee','2026-12-24',-1730000,
+      '{"accountId":"paper","activityId":"fee","date":"2026-12-24","netAmountMicros":"-1730000"}',
+      '2026-12-25T07:51:31Z','2026-12-25T07:51:33Z','{"observedAt":"2026-12-25T07:51:31Z"}',7001,${plan('-1730000')})`
+  const { input } = yield* readTimedProfitability(sql, 'paper', [date], BrokerEnvironment.Sandbox)
+  expect(input.sessions[0]).toMatchObject({
+    calendar: null,
+    expectedSession: null,
+    openingEquityMicros: '93007010000',
+    postedFeeDebitMicros: '0',
+    asOf: '2026-12-26T05:00:00.000Z',
+    reconciliation: { exact: true, positionCount: 0, coversActivity: true },
+  })
+  expect(yield* debit).toBe('1730000')
+  yield* sql`UPDATE broker_fee_accounting SET ledger_plan_hash=${plan('-730000')}`
+  expect(yield* debit).toBeNull()
+  yield* sql`UPDATE broker_fee_accounting SET ledger_plan_hash=${plan('-1730000')},posted_at=NULL`
+  expect(yield* debit).toBeNull()
+  yield* sql`UPDATE broker_fee_accounting SET posted_at='2026-12-26T10:20:00Z'`
+  expect(yield* debit).toBeNull()
+  yield* sql`UPDATE broker_fee_accounting SET posted_at='2026-12-25T07:51:33Z',fee_date=${date},
+    data=data || '{"date":"2026-12-25"}'::jsonb`
+  expect(yield* debit).toBeNull()
+  yield* sql`UPDATE broker_fee_accounting SET fee_date='2026-12-24',data=data || '{"date":"2026-12-24","cryptoCashFee":true}'::jsonb`
+  expect(yield* debit).toBeNull()
+  yield* sql`UPDATE broker_fee_accounting SET data=data-'cryptoCashFee'`
+  expect(yield* debit).toBe('1730000')
+  yield* sql`INSERT INTO autonomous_cycles(account_id,execution_session_date) VALUES ('paper',${date})`
+  expect(yield* debit).toBeNull()
+  yield* sql`DELETE FROM autonomous_cycles`
+  yield* sql`INSERT INTO broker_events(account_id,event_kind,occurred_at) VALUES ('paper','ORDER','2026-12-26T06:00:00Z')`
+  expect(yield* debit).toBeNull()
+})
+
+postgresTest(
+  'a closed day separates prior posted equity fees from its own ledger and rejects ambiguity or trading activity',
+  () => Effect.runPromise(provideTestLayer(closedDay, testLayer())),
   60_000,
 )

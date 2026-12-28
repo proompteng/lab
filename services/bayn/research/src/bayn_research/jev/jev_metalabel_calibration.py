@@ -43,6 +43,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
+from bayn_research.jev.exchange_sessions import resolve_session_close_minute
+
 NY_TZ = ZoneInfo("America/New_York")
 BPS_SCALE = 10_000.0
 BPS_SCALE_DEC = Decimal("10000")
@@ -372,6 +374,7 @@ def load_iex_bars(
 ]:
     """Load and deduplicate IEX 1m bars (regular + pre-market), preferring ``v3`` over ``v2``.
 
+    Clips regular bars to the XNYS session before deriving previous closes and cumulative VWAP.
     Enforces unconditional ``META < 2022-06-09`` masking and requires an authoritative
     ``09:30 ET`` opening bar (minute 0) for every retained regular-session ``(symbol, date)``.
     """
@@ -401,7 +404,7 @@ def load_iex_bars(
                 vwap=float(vwap_raw) if vwap_raw else close_px,
             )
             key = (symbol, session_date, minute)
-            if ms == "regular" and 0 <= minute < 390:
+            if ms == "regular" and 0 <= minute < resolve_session_close_minute(session_date):
                 prev = raw_rth.get(key)
                 if prev is None or u_rank > prev[0]:
                     raw_rth[key] = (u_rank, bar)
@@ -443,10 +446,7 @@ def load_iex_bars(
             continue
         pv = 0.0
         vv = 0.0
-        for m in range(390):
-            bar = bars.get(m)
-            if bar is None:
-                continue
+        for m, bar in sorted(bars.items()):
             if bar.volume > 0.0:
                 pv += bar.vwap * bar.volume
                 vv += bar.volume
@@ -746,44 +746,42 @@ def simulate_proposal_outcome(
     exit_reason = "TIME"
     interior_missing = 0
 
-    for m in range(m_ent, end_min + 1):
+    for m in range(m_ent, flatten_minute + 1):
         bar = bars.get(m)
         if bar is None or bar.volume <= 0.0:
             if m < end_min:
                 interior_missing += 1
             continue
 
-        # 1) Scheduled holding/flatten exit executes at the deadline bar's open before intrabar range.
-        if m == end_min and m > m_ent:
-            exit_price = bar.open * (1.0 - d_sign * slip)
-            exit_minute = m
-            exit_reason = "TIME"
-            break
-        # 2) Post-entry bar opens: settle gap-through stop or gap-through target before intrabar range.
+        # A protective stop remains active through the first tradable open at or after the deadline.
         if m > m_ent:
             if (d_sign == 1 and bar.open <= cur_stop) or (d_sign == -1 and bar.open >= cur_stop):
                 exit_price = bar.open * (1.0 - d_sign * slip)
                 exit_minute = m
                 exit_reason = "BE_STOP_GAP" if be_armed else "STOP_GAP"
                 break
+            if m >= end_min:
+                exit_price = bar.open * (1.0 - d_sign * slip)
+                exit_minute = m
+                exit_reason = "TIME" if m == end_min else "TIME_DELAYED"
+                break
             if (d_sign == 1 and bar.open >= ext_tgt) or (d_sign == -1 and bar.open <= ext_tgt):
                 exit_price = ext_tgt * (1.0 - d_sign * slip)
                 exit_minute = m
                 exit_reason = "TARGET_GAP"
                 break
-        # 3) Intrabar stop checked strictly before target on ambiguous bars.
+        # Check the intrabar stop before the target on ambiguous bars.
         if (d_sign == 1 and bar.low <= cur_stop) or (d_sign == -1 and bar.high >= cur_stop):
             exit_price = cur_stop * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "BE_STOP" if be_armed else "STOP"
             break
-        # 4) Intrabar target touch.
         if (d_sign == 1 and bar.high >= ext_tgt) or (d_sign == -1 and bar.low <= ext_tgt):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "TARGET"
             break
-        # 5) Causal BE ratchet armed strictly AFTER bar completion (protects m+1 onward only).
+        # The break-even ratchet protects the next bar only after this one closes.
         if be_trigger_bps is not None and not be_armed:
             fav_bps = (
                 ((bar.high - fill_in) / fill_in * BPS_SCALE)
@@ -794,16 +792,6 @@ def simulate_proposal_outcome(
                 be_armed = True
                 be_stop = fill_in * (1.0 + d_sign * be_buffer_bps / BPS_SCALE)
                 cur_stop = max(cur_stop, be_stop) if d_sign == 1 else min(cur_stop, be_stop)
-
-    if exit_price is None:
-        # Never backdate: walk forward to the first nonzero bar at or before flatten_minute.
-        for fm in range(end_min + 1, flatten_minute + 1):
-            bar = bars.get(fm)
-            if bar is not None and bar.volume > 0.0:
-                exit_price = bar.open * (1.0 - d_sign * slip)
-                exit_minute = fm
-                exit_reason = "TIME_DELAYED"
-                break
 
     if exit_price is None:
         # Return entry fill metadata so callers can fund and reserve incomplete-exit positions.
@@ -1297,13 +1285,15 @@ def _compute_headroom(
     cfg: V53ReplayConfig,
     *,
     risk_multiplier: float = 1.0,
-) -> tuple[float, float]:
-    held_gross = sum(p.notional_usd for p in open_positions) + sum(pe.notional_usd for pe in pending_entries)
+) -> tuple[float, float] | None:
+    """Reprice limits at commitment and execution. None signals an existing breach."""
+    positions = [*open_positions, *pending_entries]
+    held_gross = sum(p.notional_usd for p in positions)
+    held_risk = sum(p.risk_usd for p in positions)
     open_net = sum(p.direction * p.notional_usd for p in open_positions)
-    # Never credit unfilled opposite-side pending reservations as net-exposure offsets.
-    same_dir_pending = sum(pe.notional_usd for pe in pending_entries if pe.direction == direction)
-    held_risk = sum(p.risk_usd for p in open_positions) + sum(pe.risk_usd for pe in pending_entries)
-
+    # Pending orders may fill on either side independently.
+    long_net = open_net + sum(pe.notional_usd for pe in pending_entries if pe.direction == 1)
+    short_net = -open_net + sum(pe.notional_usd for pe in pending_entries if pe.direction == -1)
     open_short_collateral = sum(
         cfg.short_collateral_ratio * p.notional_usd for p in open_positions if p.direction == -1
     )
@@ -1313,13 +1303,17 @@ def _compute_headroom(
     )
     available_cash = cash - open_short_collateral - pending_funding_used
 
-    rem_gross = max(0.0, eq * cfg.max_gross_weight - held_gross)
-    rem_net = (
-        max(0.0, eq * cfg.max_net_weight - open_net - same_dir_pending)
-        if direction == 1
-        else max(0.0, eq * cfg.max_net_weight + open_net - same_dir_pending)
-    )
-    rem_risk = max(0.0, eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
+    rem_gross = eq * cfg.max_gross_weight - held_gross
+    net_limit = eq * cfg.max_net_weight
+    rem_net = net_limit - (long_net if direction == 1 else short_net)
+    rem_risk = eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk
+    position_limit = eq * cfg.max_position_weight
+    if (
+        eq <= 0.0
+        or min(rem_gross, rem_risk, available_cash, net_limit - max(long_net, short_net)) < -1e-6
+        or any(p.notional_usd > position_limit + 1e-6 for p in positions)
+    ):
+        return None
 
     dd_bps = (day_peak - eq) / day_peak * BPS_SCALE if day_peak > 0.0 else 0.0
     throttle = max(0.0, 1.0 - dd_bps / cfg.hard_halt_drawdown_bps)
@@ -1330,7 +1324,7 @@ def _compute_headroom(
         if available_cash <= 0.0
         else (available_cash / (cfg.short_collateral_ratio - 1.0) if direction == -1 else available_cash)
     )
-    notional_cap = min(eq * cfg.max_position_weight, rem_gross, rem_net, funding_notional)
+    notional_cap = min(position_limit, rem_gross, rem_net, funding_notional)
     return trade_risk_budget, notional_cap
 
 
@@ -1435,10 +1429,25 @@ def replay_v53_portfolio(
                 )
                 batch = [pe for pe in pending_entries if pe.entry_minute == next_exec_t]
                 pending_entries = [pe for pe in pending_entries if pe.entry_minute != next_exec_t]
-                for pe in batch:
+                for index, pe in enumerate(batch):
                     if halted:
                         skip_counts["HALTED_BEFORE_EXEC"] += 1
                         continue
+                    # Retain the reservations of every other order still due at this open.
+                    capacity = _compute_headroom(
+                        pe.direction,
+                        open_positions,
+                        [*pending_entries, *batch[index + 1 :]],
+                        eq,
+                        cash,
+                        day_peak,
+                        cfg,
+                        risk_multiplier=pe.multiplier,
+                    )
+                    if capacity is None:
+                        skip_counts["EXISTING_LIMIT_BREACH"] += 1
+                        continue
+                    live_risk, live_notional = capacity
                     bars = rth_bars.get((pe.symbol, _sd))
                     exec_proposal = (
                         pe.proposal
@@ -1466,8 +1475,10 @@ def replay_v53_portfolio(
                     max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
                     shares = min(
                         pe.planned_shares,
-                        _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec),
-                        _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), outcome.fill_price_usd),
+                        _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd, live_risk), sizing_stop_dec),
+                        _floor_div_shares(
+                            min(pe.trade_notional_cap, pe.notional_usd, live_notional), outcome.fill_price_usd
+                        ),
                         max_part_shares,
                     )
                     if shares < 1:
@@ -1639,7 +1650,7 @@ def replay_v53_portfolio(
                 if cluster_dir_count >= cfg.max_same_dir_per_cluster:
                     continue
 
-                trade_risk_budget, notional_cap = _compute_headroom(
+                capacity = _compute_headroom(
                     p.direction,
                     open_positions,
                     pending_entries,
@@ -1649,6 +1660,10 @@ def replay_v53_portfolio(
                     cfg,
                     risk_multiplier=mult,
                 )
+                if capacity is None:
+                    skip_counts["EXISTING_LIMIT_BREACH"] += 1
+                    break
+                trade_risk_budget, notional_cap = capacity
                 if trade_risk_budget <= 0.0 or notional_cap <= 0.0:
                     skip_counts["NO_HEADROOM"] += 1
                     continue

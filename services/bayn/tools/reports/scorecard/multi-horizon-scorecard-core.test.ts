@@ -5,11 +5,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { NodeFileSystem } from '@effect/platform-node'
-import { ConfigProvider, Effect, Layer, Redacted, Result } from 'effect'
+import { ConfigProvider, Effect, Layer, Redacted, Result, Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { sipUniverse } from '@/src/market-data/sip/universe'
+import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
@@ -21,6 +22,7 @@ import {
   renderScorecardJson,
   renderScorecardMarkdown,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { AuditReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const digest = 'a'.repeat(64)
 const intradayAccount = '11111111-1234-4234-8123-000000000001'
@@ -678,6 +680,14 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       partialFillRate: null,
       ordersPerFilledIntent: null,
       replaceChurnRatio: null,
+      postedFeeDebitMicros: null,
+      postedCoinCostMicros: null,
+      pendingPostedFeeCount: null,
+      unverifiedFeeDateCount: null,
+      observedFeeMicros: null,
+      cryptoCashAccrualsUnverified: null,
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
     },
     byStrategySymbol: [],
   })
@@ -1037,6 +1047,227 @@ test('deduplicates multi-session filled intents using windowFilledIntents and av
   ).toBe(true)
 })
 
+test('includes session-level posted broker fees in execution quality totals and markdown even when fills.fee_micros is zero', () => {
+  const fillSlippage = [
+    {
+      sessionDate: '2026-12-23',
+      symbol: 'NVDA',
+      side: OrderSide.Buy,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+      fillCount: 19,
+      totalNotionalMicros: '229771500000',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 19,
+      limitPriceImprovementBps: 0.5,
+      limitPriceImprovementMicros: 11_488_575,
+      limitBenchmarkNotionalMicros: 229_771_500_000,
+      referenceBenchmarkFillCount: 19,
+      referenceSlippageBps: 0.2,
+      referenceSlippageMicros: 4_595_430,
+      referenceBenchmarkNotionalMicros: 229_771_500_000,
+      fillFeeBps: 0,
+    },
+    {
+      sessionDate: '2026-12-24',
+      symbol: 'QQQ',
+      side: OrderSide.Sell,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+      fillCount: 9,
+      totalNotionalMicros: '167549970000',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 9,
+      limitPriceImprovementBps: 0,
+      limitPriceImprovementMicros: 0,
+      limitBenchmarkNotionalMicros: 167_549_970_000,
+      referenceBenchmarkFillCount: 9,
+      referenceSlippageBps: 0.1,
+      referenceSlippageMicros: 1_675_499.7,
+      referenceBenchmarkNotionalMicros: 167_549_970_000,
+      fillFeeBps: 0,
+    },
+  ]
+  const noCrypto = { postedCoinCostMicros: '0', cryptoFeeCount: 0 }
+  const postedFees = [
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, ...noCrypto },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, ...noCrypto },
+  ]
+  const result = score({
+    intraday: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [], postedFees },
+  })
+  const reversed = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage,
+      orderChurn: [],
+      postedFees: postedFees.toReversed(),
+    },
+  })
+  expect(Result.getOrThrow(renderScorecardJson(reversed))).toBe(Result.getOrThrow(renderScorecardJson(result)))
+  expect(result.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: '4120000',
+    pendingPostedFeeCount: 0,
+    observedFeeMicros: '4120000',
+    cryptoCashAccrualsUnverified: false,
+    totalFeeMicros: '4120000',
+  })
+  expect(result.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
+  expect(renderScorecardMarkdown(result)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12)')
+
+  const combined = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [{ ...fillSlippage[0], totalFillFeeMicros: '1000000', fillFeeBps: 0.04352 }],
+      orderChurn: [],
+      postedFees: [
+        { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 2, ...noCrypto },
+        { sessionDate: '2026-12-25', postedFeeDebitMicros: '-500000', pendingFeeCount: 0, ...noCrypto },
+      ],
+    },
+  })
+  expect(combined.executionQuality).toMatchObject({
+    observedSessions: 1,
+    firstSession: '2026-12-23',
+    lastSession: '2026-12-23',
+    summary: {
+      totalFillFeeMicros: '1000000',
+      postedFeeDebitMicros: '2000000',
+      pendingPostedFeeCount: 2,
+      unverifiedFeeDateCount: 1,
+      avgTotalFeeBps: null,
+      observedFeeMicros: '3000000',
+      totalFeeMicros: null,
+    },
+  })
+  expect(renderScorecardMarkdown(combined)).toContain(
+    'fee rate unavailable (direct $1.00, posted $2.00, 2 pending, 1 unverified fee date)',
+  )
+
+  const missingSource = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 1,
+      fillSlippage: [fillSlippage[0]],
+      orderChurn: [],
+      postedFees: [{ ...postedFees[0], cryptoFeeCount: null }],
+    },
+  })
+  expect(missingSource.executionQuality?.summary).toMatchObject({
+    unverifiedFeeDateCount: 1,
+    observedFeeMicros: '2390000',
+    totalFeeMicros: null,
+    cryptoCashAccrualsUnverified: true,
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(missingSource)).toContain(
+    'observed fees $2.39, fee rate unavailable (direct $0.00, posted $2.39, 1 unverified fee date, crypto cash accruals unverified)',
+  )
+
+  const mixed = (cryptoFeeCount: number) =>
+    score({
+      intraday: [],
+      executionQuality: {
+        windowSessions: 1,
+        fillSlippage: [fillSlippage[0], { ...fillSlippage[0], symbol: 'BTC/USD' }],
+        orderChurn: [],
+        postedFees: [{ ...postedFees[0], cryptoFeeCount }],
+      },
+    }).executionQuality?.summary
+  for (const count of [0, 18, 19]) {
+    expect(mixed(count)).toMatchObject({
+      observedFeeMicros: '2390000',
+      unverifiedFeeDateCount: count === 19 ? 0 : 1,
+      cryptoCashAccrualsUnverified: true,
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
+    })
+  }
+
+  const oneSessionWithDelayedFee = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 1,
+      fillSlippage: [{ ...fillSlippage[0], sessionDate: '2026-10-22' }],
+      orderChurn: [
+        {
+          sessionDate: '2026-10-22',
+          symbol: 'BTC/USD',
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+          orderCount: 2,
+          filledOrders: 1,
+          canceledOrders: 1,
+          expiredOrders: 0,
+          rejectedOrders: 0,
+          partiallyExecutedOrders: 0,
+          intentOrderCount: 2,
+          filledIntents: 1,
+          cancelRatio: 0.5,
+          partialFillRate: 0,
+          ordersPerFilledIntent: 2,
+        },
+      ],
+      postedFees: [
+        { sessionDate: '2026-10-22', postedFeeDebitMicros: '144240000', pendingFeeCount: 0, ...noCrypto },
+        { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0, ...noCrypto },
+      ],
+    },
+  })
+  expect(oneSessionWithDelayedFee.executionQuality).toMatchObject({
+    windowSessions: 1,
+    observedSessions: 1,
+    firstSession: '2026-10-22',
+    lastSession: '2026-10-22',
+    summary: {
+      filledIntents: 1,
+      ordersPerFilledIntent: 2,
+      postedFeeDebitMicros: '294630000',
+      observedFeeMicros: '294630000',
+      totalFeeMicros: null,
+      unverifiedFeeDateCount: 1,
+      avgTotalFeeBps: null,
+    },
+  })
+  expect(renderScorecardMarkdown(oneSessionWithDelayedFee)).toContain('Execution quality (1/1 sessions):')
+
+  const legacy = score({
+    intraday: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [] },
+  })
+  expect(legacy.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: null,
+    pendingPostedFeeCount: null,
+    totalFeeMicros: null,
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(legacy)).toContain('avg direct fill fee 0.0000 bp (posted fees unread)')
+
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        intraday: [],
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: [],
+          postedFees: [
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, ...noCrypto },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, ...noCrypto },
+          ],
+        },
+      }),
+    ),
+  ).toBe(true)
+})
+
 test('classifies transient standby startup connection errors separately from SQL and permission errors', () => {
   expect(isTransientConnectionCause({ cause: { code: 'ECONNREFUSED' } })).toBe(true)
   expect(isTransientConnectionCause({ reason: { error: { message: 'connect ETIMEDOUT 10.244.5.220:5432' } } })).toBe(
@@ -1265,7 +1496,48 @@ test('scorecard attaches shadowComparison and renders Xenon diagnostics & challe
 test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => {
   const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
   const audit = report(calendar[0], '14180000', 'JEV_V59', 'NVDA', 119)
-  audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  audit.sessions[0]!.entries[0] = {
+    ...audit.sessions[0]!.entries[0]!,
+    xenonTag: 'F1_DIR_SEMI',
+    p2SingleLegShadowSelected: true,
+    p2SingleLegShadowPolicyHash: 'a'.repeat(64),
+    p2SingleLegShadowRevisitedFilledWindow: false,
+    evidenceDriftShadow: {
+      candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+      policyHash: 'b'.repeat(64),
+      comparisonHash: 'c'.repeat(64),
+      admitted: true,
+      rejectionKind: null,
+      rejectedSymbol: null,
+      observationAnchorKind: 'tight-quote-midpoint',
+      pricingAnchorKind: 'tight-quote-midpoint',
+      originatingSignalMinute: null,
+    },
+  }
+  audit.sessions[0]!.evidenceDriftShadow = {
+    basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+    candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+    policyHash: 'b'.repeat(64),
+    eligibleEntries: 1,
+    evaluatedEntries: 1,
+    unevaluatedEligibleEntries: 0,
+    matchRate: 1,
+    admittedEntries: 1,
+    rejectedEntries: 0,
+    rejectedByKind: {},
+    rejectedFilledEntries: 0,
+    rejectedUnfilledEntries: 0,
+    admittedUnfilledEntries: 0,
+    unattributedRejectedFilledEntries: 0,
+    missingAnchorEntries: 0,
+    rejectedSymbols: [],
+    actualGrossRealizedMicros: '14180000',
+    rejectedActualGrossRealizedMicros: '0',
+    matchedCounterfactualGrossRealizedMicros: '14180000',
+    matchedCounterfactualGrossDeltaMicros: '0',
+    matchedCounterfactualDirectFeesSavedMicros: '0',
+    unallocatedSessionPostedFeesMicros: '0',
+  }
   audit.sessions[0]!.xenonAttribution = {
     byPhase: {
       openingBasket: {
@@ -1341,6 +1613,130 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       basketDropped: 0,
       basketDroppedByReason: {},
     },
+    p2SingleLegShadow: {
+      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+      policyHash: 'a'.repeat(64),
+      evaluatedEntries: 1,
+      unevaluatedV59Entries: 0,
+      retainedEntries: 1,
+      droppedEntries: 0,
+      revisitedFilledWindowDroppedEntries: 0,
+      revisitedFilledWindowEvaluations: 0,
+      droppedFilledEntries: 0,
+      unattributedDroppedFilledEntries: 0,
+      droppedSymbols: [],
+      actualGrossRealizedMicros: '14180000',
+      droppedActualGrossRealizedMicros: '0',
+      matchedCounterfactualGrossRealizedMicros: '14180000',
+      matchedCounterfactualGrossDeltaMicros: '0',
+      matchedCounterfactualDirectFeesSavedMicros: '0',
+    },
+    realizedPairShadow: {
+      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+      p2PolicyHash: 'a'.repeat(64),
+      reentryPolicyHash: 'b'.repeat(64),
+      evaluatedV59Entries: 1,
+      missingDecidedAtEntries: 0,
+      unevaluatedP2Entries: 0,
+      nonCausalDecisionEntries: 0,
+      priorSessionCarryPositions: 0,
+      residualOpenPositions: 0,
+      unattributedFills: 0,
+      roundTripDerivationFailed: false,
+      preventedReentryUnblockedEntries: 0,
+      p2ReentryWindowInteractionEntries: 0,
+      reentryRejectionByReason: {},
+      dominantWinner: { entryId: 'e1', symbol: 'NVDA', grossRealizedMicros: '14180000' },
+      actualGrossRealizedMicros: '14180000',
+      controlModeledSessionNetMicros: '14179000',
+      overlap: { entries: 0, filledEntries: 0, symbols: [], actualGrossRealizedMicros: '0' },
+      p2Only: {
+        computable: true,
+        retainedEntries: 1,
+        droppedEntries: 0,
+        droppedFilledEntries: 0,
+        droppedUnfilledEntries: 0,
+        unattributedDroppedFilledEntries: 0,
+        droppedSymbols: [],
+        droppedActualGrossRealizedMicros: '0',
+        avoidedLossGrossMicros: '0',
+        foregoneGainGrossMicros: '0',
+        counterfactualGrossRealizedMicros: '14180000',
+        counterfactualGrossDeltaMicros: '0',
+        directFeesSavedMicros: '0',
+        counterfactualModeledSessionFeesMicros: '1000',
+        modeledSessionFeesSavedMicros: '0',
+        counterfactualModeled2027FeesMicros: '2000',
+        modeled2027FeesSavedMicros: '0',
+        counterfactualNetHoldingPostedFeesMicros: '14180000',
+        counterfactualNetAfterModeledSessionFeesMicros: '14179000',
+        counterfactualNetAfterModeled2027FeesMicros: '14178000',
+        counterfactualGrossExcludingDominantWinnerMicros: '0',
+        counterfactualGrossExcludingTopSymbolMicros: '0',
+      },
+      reentryOnly: {
+        computable: true,
+        retainedEntries: 1,
+        droppedEntries: 0,
+        droppedFilledEntries: 0,
+        droppedUnfilledEntries: 0,
+        unattributedDroppedFilledEntries: 0,
+        droppedSymbols: [],
+        droppedActualGrossRealizedMicros: '0',
+        avoidedLossGrossMicros: '0',
+        foregoneGainGrossMicros: '0',
+        counterfactualGrossRealizedMicros: '14180000',
+        counterfactualGrossDeltaMicros: '0',
+        directFeesSavedMicros: '0',
+        counterfactualModeledSessionFeesMicros: '1000',
+        modeledSessionFeesSavedMicros: '0',
+        counterfactualModeled2027FeesMicros: '2000',
+        modeled2027FeesSavedMicros: '0',
+        counterfactualNetHoldingPostedFeesMicros: '14180000',
+        counterfactualNetAfterModeledSessionFeesMicros: '14179000',
+        counterfactualNetAfterModeled2027FeesMicros: '14178000',
+        counterfactualGrossExcludingDominantWinnerMicros: '0',
+        counterfactualGrossExcludingTopSymbolMicros: '0',
+      },
+      joint: {
+        computable: true,
+        retainedEntries: 1,
+        droppedEntries: 0,
+        droppedFilledEntries: 0,
+        droppedUnfilledEntries: 0,
+        unattributedDroppedFilledEntries: 0,
+        droppedSymbols: [],
+        droppedActualGrossRealizedMicros: '0',
+        avoidedLossGrossMicros: '0',
+        foregoneGainGrossMicros: '0',
+        counterfactualGrossRealizedMicros: '14180000',
+        counterfactualGrossDeltaMicros: '0',
+        directFeesSavedMicros: '0',
+        counterfactualModeledSessionFeesMicros: '1000',
+        modeledSessionFeesSavedMicros: '0',
+        counterfactualModeled2027FeesMicros: '2000',
+        modeled2027FeesSavedMicros: '0',
+        counterfactualNetHoldingPostedFeesMicros: '14180000',
+        counterfactualNetAfterModeledSessionFeesMicros: '14179000',
+        counterfactualNetAfterModeled2027FeesMicros: '14178000',
+        counterfactualGrossExcludingDominantWinnerMicros: '0',
+        counterfactualGrossExcludingTopSymbolMicros: '0',
+      },
+      incrementalGrossDeltaMicros: {
+        p2OverControl: '0',
+        reentryOverControl: '0',
+        jointOverControl: '0',
+        jointOverP2: '0',
+        jointOverReentry: '0',
+      },
+      incrementalModeledSessionNetDeltaMicros: {
+        p2OverControl: '0',
+        reentryOverControl: '0',
+        jointOverControl: '0',
+        jointOverP2: '0',
+        jointOverReentry: '0',
+      },
+    },
     cancellations: {
       submittedEntryOrders: 1,
       filledEntryOrders: 1,
@@ -1350,6 +1746,19 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       bySymbol: [{ symbol: 'NVDA', submitted: 1, filled: 1, canceledZeroFill: 0, expiredZeroFill: 0, rejected: 0 }],
     },
   }
+  const decodedReceipt = Result.getOrThrow(
+    Schema.decodeUnknownResult(
+      AuditReceipt,
+      strictParseOptions,
+    )({
+      schemaVersion: 'bayn.live-profitability-audit.v4',
+      sessions: [audit.sessions[0]!],
+    }),
+  )
+  expect(decodedReceipt.sessions[0]!.xenonAttribution?.realizedPairShadow?.basis).toBe(
+    'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+  )
+  expect(decodedReceipt.sessions[0]!.evidenceDriftShadow?.basis).toBe('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY')
   const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v59Protocol }))
   expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
   expect(card.intraday.slippage).toEqual({

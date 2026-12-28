@@ -92,6 +92,7 @@ fn input() -> Input {
         text: "fixture".into(),
         model: "fixture".into(),
         reasoning_effort: "low".into(),
+        fast_mode: None,
         images: vec![],
     }
 }
@@ -845,6 +846,22 @@ fn interrupted_history_cannot_release_the_run_without_command_cleanup() {
         observed_turn(&value, "accepted"),
         State::Cancelling { turn_id: Some(id), .. } if id == "accepted"
     ));
+}
+
+#[test]
+fn durable_runs_preserve_omitted_and_explicit_speed_choices() {
+    let mut run = input();
+    let old = serde_json::to_string(&run).unwrap();
+    assert!(!old.contains("fastMode"));
+    let restored: Input = serde_json::from_str(&old).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), old);
+    run.fast_mode = Some(false);
+    let standard = input_digest(&run).unwrap();
+    assert_ne!(standard, input_digest(&restored).unwrap());
+    run.fast_mode = Some(true);
+    let fast: Input = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+    assert_eq!(fast.fast_mode, Some(true));
+    assert_ne!(standard, input_digest(&fast).unwrap());
 }
 
 #[test]
@@ -2150,6 +2167,10 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
             let call = request.into_inner();
             match call.method.as_str() {
                 "turn/start" => {
+                    let params: serde_json::Value =
+                        serde_json::from_slice(&call.params_json).unwrap();
+                    assert_eq!(params["serviceTier"], "priority");
+                    assert_eq!(params["effort"], "low");
                     starts.fetch_add(1, Ordering::SeqCst);
                     Ok(proto::CodexResult {
                         result_json: serde_json::json!({"turn": {"id": "turn-native-1"}})
@@ -2313,7 +2334,10 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     let mut principal = principal();
     principal.context.workspace_uid = ready_agent.uid().unwrap();
     principal.context.runtime_epoch = ready_agent.spec.runtime_epoch.clone();
-    let text_input = input();
+    let text_input = Input {
+        fast_mode: Some(true),
+        ..input()
+    };
 
     // 1. Text-only preparation does ZERO Kube/guest I/O.
     assert_eq!(

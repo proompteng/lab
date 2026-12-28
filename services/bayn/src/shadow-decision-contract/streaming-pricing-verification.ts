@@ -5,6 +5,7 @@ import { MarketKind, instrumentMarket } from '../instruments'
 import { JevEntryExclusion } from '../jev/batch'
 import { JevContractError } from '../jev/contract'
 import { jevEntryQuoteMaximumAgeMs } from '../jev/decision'
+import { jevProtectiveQuoteIsFresh } from '../jev/exit'
 import { usesTimedAlphaFilter, usesXenonExecutionParityV2, usesXenonJevSystemOneFilter } from '../jev/protocol-features'
 import { isMegaCapShortLiquidityTierSymbol } from '../jev/short-liquidity-gate'
 import { TradeAnchoredEntrySide, evaluateTradeAnchoredEntryPrice } from '../jev/trade-anchored-entry'
@@ -112,6 +113,15 @@ export const quoteBoundLiquidationSnapshotIssues = (
         },
       ]
     }
+    if (!jevProtectiveQuoteIsFresh(quote, binding.observedAt, binding.maximumQuoteAgeMs)) {
+      return [
+        ...timingIssues,
+        {
+          path: ['decisionMarketDataRows', 'quotes'],
+          issue: `quote-bound liquidation archive quote for ${symbol} is outside the freshness window`,
+        },
+      ]
+    }
     const converted = Result.all({
       bid: priceNumberToMicros(quote.bidPrice, `bid price for ${symbol}`, 'DOWN'),
       ask: priceNumberToMicros(quote.askPrice, `ask price for ${symbol}`, 'UP'),
@@ -211,6 +221,11 @@ export const streamingPricingEvidenceIssues = (
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined)
       return [{ path: ['executionMarketDataRows'], issue: `missing executable quote for ${symbol}` }]
+    const maximumQuoteAgeMs = entryQuoteAgeLimit(document, quote.eventAt, binding.maximumQuoteAgeMs)
+    if (!jevProtectiveQuoteIsFresh(quote, binding.observedAt, maximumQuoteAgeMs))
+      return [
+        { path: ['executionMarketDataRows'], issue: `streaming quote for ${symbol} is outside the freshness window` },
+      ]
     const values = Result.all({
       bid: priceNumberToMicros(quote.bidPrice, 'streaming bid', 'DOWN'),
       ask: priceNumberToMicros(quote.askPrice, 'streaming ask', 'UP'),
