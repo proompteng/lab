@@ -343,11 +343,9 @@ export const makeMarketChangePublisher = (
           Effect.gen(function* () {
             while (pacer.matches('PacedWaiting') && pacer.context.pendingEvent !== undefined) {
               const nowMs = yield* Clock.currentTimeMillis
-              const pending = pacer.context.pendingEvent
-              if (!pacer.matches('PacedWaiting') || pending === undefined) break
               const waitMs = Math.max(0, pacer.context.wakeAtMs - nowMs)
               if (waitMs > 0) {
-                const signal = Deferred.makeUnsafe<void>()
+                const signal = yield* Deferred.make<void>()
                 cancelSleep = signal
                 yield* Effect.raceFirst(Effect.sleep(Duration.millis(waitMs)), Deferred.await(signal)).pipe(
                   Effect.ensuring(
@@ -359,6 +357,8 @@ export const makeMarketChangePublisher = (
                 // Re-check loop condition after an early wakeup (e.g., Recovery or updated deadline).
                 continue
               }
+              const pending = pacer.context.pendingEvent
+              if (pending === undefined) return
               const flushGen = ++nextGeneration
               const started = step({ type: 'FLUSH_WAKE', generation: flushGen, nowMs })
               if (!started.matches('Sending') || started.context.generation !== flushGen) continue
