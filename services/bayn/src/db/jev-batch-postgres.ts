@@ -835,11 +835,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
           const pins = source?.pins
           const verifyLock = Effect.gen(function* () {
             if (source !== undefined && pins !== undefined && pins.observationBindingsVerified) {
-              const expectedRequests = entries.map((entry) => ({
-                cycle_id: plan.cycleId,
-                authority_generation_hash: plan.authorityGenerationHash,
-                payload: entry.request,
-              }))
+              const expectedRequests = entries.map((entry) => ({ payload: entry.request }))
               const [fast] = yield* Schema.decodeUnknownEffect(
                 Schema.Tuple([Schema.Struct({ tuple_matched: Schema.Boolean, matches: Schema.Boolean })]),
                 strictParseOptions,
@@ -863,10 +859,10 @@ export const makeJevBatchStore = Effect.gen(function* () {
                     )
                   FOR UPDATE OF plan
                 ), requested AS MATERIALIZED (
-                  SELECT payload->>'requestId' AS request_id, payload, cycle_id, authority_generation_hash
-                  FROM jsonb_to_recordset(${sql.json(expectedRequests)}::jsonb) AS r(
-                    cycle_id text, authority_generation_hash text, payload jsonb
-                  )
+                  SELECT r.payload->>'requestId' AS request_id, r.payload, plan.cycle_id,
+                    plan.authority_generation_hash
+                  FROM locked_plan plan
+                  CROSS JOIN LATERAL jsonb_to_recordset(${sql.json(expectedRequests)}::jsonb) AS r(payload jsonb)
                 ), locked_requests AS MATERIALIZED (
                   SELECT request.request_id FROM requested
                   JOIN jev_evaluation_requests request ON request.request_id=requested.request_id

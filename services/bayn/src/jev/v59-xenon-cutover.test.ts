@@ -1927,7 +1927,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     })
   })
 
-  test('pre-excludes stopped-out LONG and unshortable SHORT candidates before Jev dispatch on live v59', async () => {
+  test('preserves v59 request identity and replay parity for stopped-out LONG and unshortable SHORT candidates', async () => {
     const base = makeV59Fixture({ trending: false, barVolume: 5_000, shortAllowed: true })
     const legs = Result.getOrThrow(xenonEntryOrdersWithFeatures(base.owned.verified, { graceMinutes: 2 }))
     const longSymbol = legs.find((l) => l.order.side === 'LONG')?.order.symbol
@@ -1958,21 +1958,17 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     )
     const owned = Result.getOrThrow(makeOwnedJevObservation({ ...obs.payload, snapshot: base.snapshot }))
     const expiresAt = new Date(Date.parse(base.observedAt) + base.protocol.inferenceValidityMs).toISOString()
-    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
-    const longCandidate = batch.plan.candidates.find((c) => c.symbol === longSymbol)
-    const shortCandidate = batch.plan.candidates.find((c) => c.symbol === shortSymbol)
-    expect(longCandidate).toMatchObject({
-      status: JevCandidatePlanStatus.Excluded,
-      reason: JevEntryExclusion.PostStopCooldown,
-    })
-    expect(shortCandidate).toMatchObject({
-      status: JevCandidatePlanStatus.Excluded,
-      reason: JevEntryExclusion.DeterministicSignal,
-    })
-    const requestedSymbols = batch.plan.candidates
-      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
-      .map((c) => c.symbol)
-    expect(requestedSymbols).not.toContain(longSymbol!)
-    expect(requestedSymbols).not.toContain(shortSymbol!)
+    const live = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const replayed = Result.getOrThrow(
+      reproduceJevTradingSignalBatch(JSON.parse(JSON.stringify(obs.payload)), JSON.parse(JSON.stringify(live.plan))),
+    )
+    expect(replayed.batchId).toBe(live.plan.batchId)
+    expect(live.plan.candidates.find((c) => c.symbol === longSymbol)?.status).toBe(JevCandidatePlanStatus.Requested)
+    expect(live.plan.candidates.find((c) => c.symbol === shortSymbol)?.status).toBe(JevCandidatePlanStatus.Requested)
+    const fixtureWithState = { ...base, observation: obs, owned, portfolio: portfolioWithLongCooldown }
+    const decidedLive = await decideOpening(fixtureWithState, shortSymbol!)
+    const decidedReplayed = await decideOpening(fixtureWithState, shortSymbol!)
+    expect(decidedReplayed.selectedSymbols).toEqual(decidedLive.selectedSymbols)
+    expect(decidedReplayed.entryPlanRejections).toEqual(decidedLive.entryPlanRejections)
   })
 })

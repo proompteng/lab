@@ -137,7 +137,7 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
+import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
@@ -476,12 +476,25 @@ export const loadNativeEntryObservation = <E, R>(
             : undefined
         const concurrentCapacityReached =
           heldSymbols !== undefined && heldSymbols.size >= input.protocol.maximumPositions
+        const checkPostStopCooldown = hasPostStopCooldownProtocol(input.protocol)
+        const stoppedLongSymbols =
+          checkPostStopCooldown && input.portfolio.purpose === JevPurpose.Entry
+            ? new Set(
+                (input.portfolio.sessionStoppedSides ?? [])
+                  .filter((entry) => entry.side === 'LONG')
+                  .map((entry) => entry.symbol),
+              )
+            : undefined
         const shortSymbols = concurrentCapacityReached
           ? []
           : [
               ...new Set(
                 planned.success
-                  .filter((ctx) => ctx.order.side === 'SHORT' && heldSymbols?.has(ctx.order.symbol) !== true)
+                  .filter(
+                    (ctx) =>
+                      heldSymbols?.has(ctx.order.symbol) !== true &&
+                      (ctx.order.side === 'SHORT' || stoppedLongSymbols?.has(ctx.order.symbol) === true),
+                  )
                   .map((ctx) => ctx.order.symbol),
               ),
             ].sort()

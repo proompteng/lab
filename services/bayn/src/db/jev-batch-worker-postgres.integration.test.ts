@@ -3,8 +3,10 @@ import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Context, Deferred, Effect, ManagedRuntime, Result } from 'effect'
+import { Clock, Context, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
+import { NodeServices } from '@effect/platform-node'
+import { PostgresClientLive } from './postgres-client'
 import { makeExecutionCycleDriverLive, makeNativeEntryInferenceRuntime } from '../composition/native-execution-runtime'
 import { operationalError } from '../errors'
 import { Authority, KillState } from '../execution/contracts'
@@ -612,4 +614,71 @@ describeJevBatchPostgres((postgres) => {
       }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
   })
+
+  test.each(['intraday_candidate_observations', 'jev_batch_plans'] as const)(
+    'table rewrite of %s between claim and complete preserves canonical plan->request lock order',
+    async (tableName) => {
+      const writerRuntime = ManagedRuntime.make(
+        PostgresClientLive({
+          operationTimeoutMs: 5000,
+          postgres: { url: Redacted.make(postgres.database.url), tls: false, caPath: '/unused' },
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      )
+      try {
+        await postgres.runtime.runPromise(
+          Effect.gen(function* () {
+            const batches = yield* JevBatchStore
+            const work = yield* JevInferenceWorkStore
+            const sql = yield* PgClient.PgClient
+            yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+              deferProviderDispatch: true,
+              sourceReference: streamingSnapshotReference(fixture.snapshot),
+            })
+            const claimed = yield* work.claim(plan.batchId)
+            if (claimed === null) throw new Error('Expected claimed batch')
+            if (tableName === 'intraday_candidate_observations') {
+              yield* sql`VACUUM FULL intraday_candidate_observations`
+            } else {
+              yield* sql`VACUUM FULL jev_batch_plans`
+            }
+
+            const requestIds = plan.candidates.flatMap((c) =>
+              c.status === JevCandidatePlanStatus.Requested ? [c.request.requestId] : [],
+            )
+            let resolvePlanLocked!: () => void
+            const planLocked = new Promise<void>((resolve) => {
+              resolvePlanLocked = resolve
+            })
+
+            const writerFiber = yield* Effect.promise(() =>
+              writerRuntime.runPromise(
+                Effect.gen(function* () {
+                  const writerSql = yield* PgClient.PgClient
+                  yield* writerSql.withTransaction(
+                    Effect.gen(function* () {
+                      yield* writerSql`SELECT batch_id FROM jev_batch_plans WHERE batch_id = ${plan.batchId} FOR NO KEY UPDATE`
+                      yield* Effect.sync(resolvePlanLocked)
+                      // Give complete() time to execute its fast path and fall back to full SQL lock acquisition.
+                      // If the fast path locked requests while locked_plan was empty, the next FOR UPDATE deadlocks.
+                      yield* Effect.sleep('250 millis')
+                      yield* writerSql`SELECT request_id FROM jev_evaluation_requests
+                        WHERE request_id IN ${writerSql.in(requestIds)} ORDER BY request_id COLLATE "C" FOR UPDATE`
+                    }),
+                  )
+                }),
+              ),
+            ).pipe(Effect.forkChild({ startImmediately: true }))
+
+            yield* Effect.promise(() => planLocked)
+            const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource)
+            yield* Fiber.join(writerFiber)
+            expect(evaluated.result).not.toBeNull()
+            expect((yield* batches.read(plan.batchId))?.result).not.toBeNull()
+          }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+        )
+      } finally {
+        await writerRuntime.dispose()
+      }
+    },
+  )
 })
