@@ -319,12 +319,14 @@ export interface XenonShadowChallengerReceipt {
 }
 
 export interface XenonV59PairedEvidenceSummary {
-  readonly schemaVersion: 'bayn.xenon-v59-paired-evidence.v1'
+  readonly schemaVersion: 'bayn.xenon-v59-paired-evidence.v2'
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
   readonly minPairedSessions: number
   readonly totalSessions: number
   readonly pairedMeasuredSessions: number
+  readonly pairedMeasuredSessionsSinceLastGap: number
+  readonly verdictBasis: 'REPRICED_FIXED_FILLS'
   readonly cleanNoSignalSessions: number
   readonly v59BlockedNoTradeSessions: number
   readonly partialOrIncompleteSessions: number
@@ -345,6 +347,8 @@ export interface XenonV59PairedEvidenceSummary {
   readonly cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros: string
   readonly meanDailyPairedIncrementalBps: number | null
   readonly concentration: {
+    readonly repricedIncrementalNetPnlMicros: string
+    readonly incrementalExcludingTopVetoMicros: string | null
     readonly distinctContributingSymbols: number
     readonly topSymbol: string | null
     readonly topSymbolIncrementalMicros: string | null
@@ -355,6 +359,7 @@ export interface XenonV59PairedEvidenceSummary {
   readonly gatedConcentration: {
     readonly distinctContributingSymbols: number
     readonly topSymbol: string | null
+    readonly deltaExcludingTopVetoMicros: string | null
     readonly topSymbolDeltaMicros: string | null
     readonly topSymbolShareOfDelta: number | null
     readonly deltaExcludingTopSymbolMicros: string | null
@@ -2667,6 +2672,7 @@ const excludingBestSession = (values: readonly bigint[]): bigint | null => {
 }
 
 const pairedBookNet = (legs: readonly XenonTheoreticalLeg[], date: string | null) => {
+  if (legs.length === 0) return Result.succeed(0n)
   if (date === null) return Result.succeed(legs.reduce((net, leg) => net + BigInt(leg.netPnlMicros), 0n))
   const fills = legs.flatMap((leg) => {
     const shares = BigInt(leg.shares)
@@ -2678,6 +2684,133 @@ const pairedBookNet = (legs: readonly XenonTheoreticalLeg[], date: string | null
   })
   const gross = legs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
   return Result.map(regulatoryFees(fills, date), (fees) => gross - fees)
+}
+
+type SymbolImpacts = Map<string, { changed: boolean; delta: bigint; withBasket: bigint }>
+
+const sameFills = (a: readonly XenonTheoreticalLeg[], b: readonly XenonTheoreticalLeg[]) =>
+  a.length === b.length &&
+  a.every((leg, i) => {
+    const other = b[i]!
+    return (
+      leg.symbol === other.symbol &&
+      leg.side === other.side &&
+      leg.shares === other.shares &&
+      leg.entryPriceMicros === other.entryPriceMicros &&
+      leg.exitPriceMicros === other.exitPriceMicros
+    )
+  })
+
+// Reprice both books at the original fills. These marginal sensitivities do
+// not add up to the session delta because regulatory fees round per session.
+// A symbol must change fills somewhere, but remove it on every measured date.
+const pairedConcentration = (
+  before: readonly XenonTheoreticalLeg[],
+  after: readonly XenonTheoreticalLeg[],
+  date: string | null,
+  contributions: readonly SymbolImpacts[],
+  linked: ReadonlyMap<string, string | null>,
+) =>
+  Result.gen(function* () {
+    if (sameFills(before, after)) return 0n
+    const delta = (yield* pairedBookNet(after, date)) - (yield* pairedBookNet(before, date))
+    for (const symbol of new Set([...before, ...after].map((leg) => leg.symbol))) {
+      const changed = !sameFills(
+        before.filter((leg) => leg.symbol === symbol),
+        after.filter((leg) => leg.symbol === symbol),
+      )
+      const original = before.filter((leg) => leg.symbol !== symbol)
+      const revised = after.filter((leg) => leg.symbol !== symbol)
+      const marginal = delta - (yield* pairedBookNet(revised, date)) + (yield* pairedBookNet(original, date))
+      // Veto stress removes a symbol only on dates when it drove a veto.
+      // It may be an approved hedge for a different veto on another date.
+      const family = linked.get(symbol)
+      let withBasket = family === undefined ? 0n : marginal
+      if (family != null) {
+        const independent = (leg: XenonTheoreticalLeg) => !leg.tag.startsWith(family)
+        withBasket =
+          delta -
+          (yield* pairedBookNet(revised.filter(independent), date)) +
+          (yield* pairedBookNet(original.filter(independent), date))
+      }
+      for (const impacts of contributions) {
+        const previous = impacts.get(symbol)
+        impacts.set(symbol, {
+          changed: previous?.changed === true || changed,
+          delta: (previous?.delta ?? 0n) + marginal,
+          withBasket: (previous?.withBasket ?? 0n) + withBasket,
+        })
+      }
+    }
+    return delta
+  })
+
+const rankedImpacts = (impacts: SymbolImpacts) =>
+  [...impacts]
+    .flatMap(([symbol, { changed, delta }]) => (changed && delta !== 0n ? [[symbol, delta] as const] : []))
+    .toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0])))
+
+const excludingTopVeto = (impacts: SymbolImpacts, total: bigint) => {
+  let top: bigint | null = null
+  for (const { changed, withBasket } of impacts.values()) {
+    if (changed && (top === null || withBasket > top)) top = withBasket
+  }
+  return top === null ? null : total - top
+}
+
+// EXTRA_LIVE can repeat an approved candidate's key and minute. Only match
+// priced deterministic legs. A missing comparison is a gap, never a zero.
+const pairedBooks = (receipt: XenonParityShadowReceipt, approval: XenonV59ApprovalParity) => {
+  const legs = receipt.theoreticalLegs
+  const rows = receipt.comparisons.filter((c) => c.matchStatus !== 'EXTRA_LIVE')
+  if (
+    legs.length !== receipt.theoreticalLegCount ||
+    rows.length !== legs.length ||
+    approval.v59GatedTrajectoryLegCount !== approval.v59GatedTrajectoryLegs.length
+  )
+    return null
+  const byKey = new Map(rows.map((c) => [`${c.key}|${c.signalMinute}`, c]))
+  const approved: XenonTheoreticalLeg[] = []
+  const evaluated: XenonTheoreticalLeg[] = []
+  const blocked: XenonTheoreticalLeg[] = []
+  const vetoes: XenonTheoreticalLeg[] = []
+  for (const leg of legs) {
+    const key = `${legKey(leg.symbol, leg.side, leg.tag)}|${leg.signalMinute}`
+    const row = byKey.get(key)
+    if (row?.theoreticalNetPnlMicros !== leg.netPnlMicros) return null
+    byKey.delete(key)
+    if (row.v59Disposition === 'NOT_EVALUATED_PATH_DIVERGENT') continue
+    if (row.v59Disposition === 'APPROVED') approved.push(leg)
+    else if (row.v59Disposition === 'VETOED' || row.v59Disposition === 'BASKET_DROPPED') blocked.push(leg)
+    else return null
+    if (row.v59Disposition === 'VETOED') vetoes.push(leg)
+    evaluated.push(leg)
+  }
+  if (
+    (approval.pairedEvidenceStatus === 'NO_EVALUATED_CANDIDATES') !== (legs.length === 0) ||
+    (blocked.length > 0 && vetoes.length === 0) ||
+    blocked.reduce((sum, leg) => sum - BigInt(leg.netPnlMicros), 0n) !==
+      BigInt(approval.pairedApprovalIncrementalNetPnlMicros)
+  )
+    return null
+
+  // F1 resizes its hedge and F3 keeps matched pairs. Stress the whole linked
+  // opening as well as the symbol. Never count a redundant direction veto as
+  // a separate cause when its required hedge was already vetoed.
+  const linked = new Map<string, string | null>()
+  const hasHedge = legs.some((leg) => leg.tag === 'F1_MEGA_HEDGE')
+  const vetoedHedge = vetoes.some((leg) => leg.tag === 'F1_MEGA_HEDGE')
+  for (const vote of vetoes) {
+    if (vetoedHedge && vote.tag.startsWith('F1_DIR_')) continue
+    if (!linked.has(vote.symbol)) linked.set(vote.symbol, null)
+    if (vote.tag.startsWith('F1_') && hasHedge) linked.set(vote.symbol, 'F1_')
+    if (
+      vote.tag.startsWith('F3_W1A_') &&
+      blocked.some((leg) => leg.tag.startsWith('F3_W1A_') && leg.side !== vote.side)
+    )
+      linked.set(vote.symbol, 'F3_')
+  }
+  return { approved, evaluated, linked }
 }
 
 export const summarizeXenonV59PairedEvidence = (
@@ -2699,7 +2832,9 @@ export const summarizeXenonV59PairedEvidence = (
   if (new Set(dates).size !== dates.length) {
     return Result.fail({ _tag: 'XenonParityError', message: 'Repeated v59 session date' })
   }
+  const lastUnavailable = unavailable.reduce((latest, date) => (date > latest ? date : latest), '')
   let pairedMeasuredSessions = 0
+  const measuredSinceGap: XenonParityShadowReceipt[] = []
   let cleanNoSignalSessions = 0
   let v59BlockedNoTradeSessions = 0
   let partialOrIncompleteSessions = unavailable.length
@@ -2723,33 +2858,44 @@ export const summarizeXenonV59PairedEvidence = (
   const pairedIncrementalBpsValues: number[] = []
   const sessionIncrementals: bigint[] = []
   const sessionGatedDeltas: bigint[] = []
-  const incrementalBySymbol = new Map<string, bigint>()
-  const gatedDeltaBySymbol = new Map<string, bigint>()
+  const incrementalBySymbol: SymbolImpacts = new Map()
+  let repricedIncremental = 0n
+  let reconstructedGatedDelta = 0n
+  const gatedDeltaBySymbol: SymbolImpacts = new Map()
 
   for (const receipt of v59Receipts) {
     const approval = receipt.v59ApprovalParity
+    const books = approval === null ? null : pairedBooks(receipt, approval)
     if (
       approval === null ||
+      books === null ||
+      receipt.liveNetPnlMicros === null ||
       receipt.status === 'INCOMPLETE' ||
+      receipt.coverageGaps.length > 0 ||
+      approval.jevUnavailableCount > 0 ||
+      approval.unmatchedJevEvaluationCount > 0 ||
+      approval.unattributedMissedCount > 0 ||
       (approval.pairedEvidenceStatus !== 'MEASURED' && approval.pairedEvidenceStatus !== 'NO_EVALUATED_CANDIDATES') ||
       approval.preFilterBlockedCount > 0 ||
       approval.v59GatedCoverageGaps.length > 0
     ) {
       partialOrIncompleteSessions += 1
+      measuredSinceGap.length = 0
       continue
     }
     if (approval.pairedEvidenceStatus === 'NO_EVALUATED_CANDIDATES') {
       cleanNoSignalSessions += 1
       continue
     }
+    // A gap restarts the evidence minimum, never the cumulative P&L.
     pairedMeasuredSessions += 1
+    if (receipt.sessionDate > lastUnavailable) measuredSinceGap.push(receipt)
     if (approval.sessionClassification === 'MEASURED_NO_TRADE_V59_BLOCKED') {
       v59BlockedNoTradeSessions += 1
     }
 
     const inc = BigInt(approval.pairedApprovalIncrementalNetPnlMicros)
     const gatedDelta = BigInt(approval.v59GatedTrajectoryVsDeterministicNetPnlMicros)
-    sessionIncrementals.push(inc)
     sessionGatedDeltas.push(gatedDelta)
     if (inc > 0n) positiveIncrementalSessions += 1
     else if (inc < 0n) negativeIncrementalSessions += 1
@@ -2772,70 +2918,69 @@ export const summarizeXenonV59PairedEvidence = (
       pairedIncrementalBpsValues.push(approval.pairedApprovalIncrementalBps)
     }
 
-    for (const cmp of receipt.comparisons) {
-      if (cmp.v59Disposition !== 'VETOED' && cmp.v59Disposition !== 'BASKET_DROPPED') continue
-      if (cmp.theoreticalNetPnlMicros === null) continue
-      const contribution = -BigInt(cmp.theoreticalNetPnlMicros)
-      incrementalBySymbol.set(cmp.symbol, (incrementalBySymbol.get(cmp.symbol) ?? 0n) + contribution)
-    }
-    // Replace one symbol at a time in canonical order. The deltas telescope to the
-    // session difference, and cent rounding never credits a symbol with identical fills.
-    let book = receipt.theoreticalLegs
     const gated = approval.v59GatedTrajectoryLegs
     const regulatoryDate =
       receipt.feeBpsPerSide === 0 &&
       (receipt.theoreticalFeesMicros !== '0' || approval.v59GatedTrajectoryFeesMicros !== '0')
         ? receipt.sessionDate
         : null
-    const initial = pairedBookNet(book, regulatoryDate)
-    if (Result.isFailure(initial)) return Result.fail(initial.failure)
-    let previousNet = initial.success
-    const symbols = new Set([...book, ...gated].map((leg) => leg.symbol))
-    for (const symbol of [...symbols].sort(compareCodePoint)) {
-      book = [...book.filter((leg) => leg.symbol !== symbol), ...gated.filter((leg) => leg.symbol === symbol)]
-      const net = pairedBookNet(book, regulatoryDate)
-      if (Result.isFailure(net)) return Result.fail(net.failure)
-      const delta = net.success - previousNet
-      gatedDeltaBySymbol.set(symbol, (gatedDeltaBySymbol.get(symbol) ?? 0n) + delta)
-      previousNet = net.success
-    }
+
+    // The static receipt keeps each fill's original fee allocation. For the
+    // concentration test, reprice the evaluated and approved subsets instead.
+    const { approved, evaluated, linked } = books
+    // Identical arms share one repricing pass. A delay, hedge resize or path
+    // divergence requires its own valuation.
+    const shared = evaluated.length === receipt.theoreticalLegs.length && sameFills(approved, gated)
+    const paired = pairedConcentration(
+      evaluated,
+      approved,
+      regulatoryDate,
+      shared ? [incrementalBySymbol, gatedDeltaBySymbol] : [incrementalBySymbol],
+      linked,
+    )
+    if (Result.isFailure(paired)) return Result.fail(paired.failure)
+    repricedIncremental += paired.success
+    sessionIncrementals.push(paired.success)
+    const trajectory = shared
+      ? paired
+      : pairedConcentration(receipt.theoreticalLegs, gated, regulatoryDate, [gatedDeltaBySymbol], linked)
+    if (Result.isFailure(trajectory)) return Result.fail(trajectory.failure)
+    reconstructedGatedDelta += trajectory.success
   }
 
-  const sortedSymbols = [...incrementalBySymbol.entries()]
-    .filter(([, v]) => v !== 0n)
-    .toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0])))
+  const sortedSymbols = rankedImpacts(incrementalBySymbol)
   const topEntry = sortedSymbols[0] ?? null
-  const attributedStaticTotal = sortedSymbols.reduce((sum, [, v]) => sum + v, 0n)
-  const incrementalExTop = topEntry !== null ? attributedStaticTotal - topEntry[1] : null
+  const incrementalExTop = topEntry !== null ? repricedIncremental - topEntry[1] : null
+  const incrementalExVeto = excludingTopVeto(incrementalBySymbol, repricedIncremental)
+  const gatedDeltaExVeto = excludingTopVeto(gatedDeltaBySymbol, reconstructedGatedDelta)
   const topSymbolShare =
-    topEntry !== null && cumulativePairedIncremental !== 0n
-      ? Number((Number(topEntry[1]) / Number(cumulativePairedIncremental)).toFixed(6))
+    topEntry !== null && repricedIncremental !== 0n
+      ? Number((Number(topEntry[1]) / Number(repricedIncremental)).toFixed(6))
       : null
   const incrementalExBestSession = excludingBestSession(sessionIncrementals)
 
-  const sortedGatedSymbols = [...gatedDeltaBySymbol.entries()]
-    .filter(([, v]) => v !== 0n)
-    .toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0])))
+  const sortedGatedSymbols = rankedImpacts(gatedDeltaBySymbol)
   const topGatedEntry = sortedGatedSymbols[0] ?? null
-  const attributedGatedTotal = sortedGatedSymbols.reduce((sum, [, v]) => sum + v, 0n)
-  const gatedDeltaExTop = topGatedEntry !== null ? attributedGatedTotal - topGatedEntry[1] : null
+  const gatedDeltaExTop = topGatedEntry !== null ? reconstructedGatedDelta - topGatedEntry[1] : null
   const topGatedSymbolShare =
     topGatedEntry !== null && cumulativeGatedVsDet !== 0n
       ? Number((Number(topGatedEntry[1]) / Number(cumulativeGatedVsDet)).toFixed(6))
       : null
   const gatedDeltaExBestSession = excludingBestSession(sessionGatedDeltas)
 
-  const staticNonPositive = cumulativePairedIncremental <= 0n
+  const staticNonPositive = repricedIncremental <= 0n
+  const singleVetoDependent = (incrementalExVeto ?? 0n) <= 0n || (gatedDeltaExVeto ?? 0n) <= 0n
   const staticSymbolConcentrated = topEntry === null || (incrementalExTop ?? 0n) <= 0n
   const staticSessionConcentrated = incrementalExBestSession !== null && incrementalExBestSession <= 0n
-  const gatedNonPositive = cumulativeGatedVsDet <= 0n
+  const gatedNonPositive = cumulativeGatedVsDet <= 0n || reconstructedGatedDelta !== cumulativeGatedVsDet
   const gatedSymbolConcentrated = topGatedEntry === null || (gatedDeltaExTop ?? 0n) <= 0n
   const gatedSessionConcentrated = gatedDeltaExBestSession !== null && gatedDeltaExBestSession <= 0n
 
-  const verdict: XenonV59PairedEvidenceSummary['verdict'] =
-    pairedMeasuredSessions < minPairedSessions
+  let verdict: XenonV59PairedEvidenceSummary['verdict'] =
+    measuredSinceGap.length < minPairedSessions
       ? 'INSUFFICIENT_PAIRED_EVIDENCE'
       : staticNonPositive ||
+          singleVetoDependent ||
           staticSymbolConcentrated ||
           staticSessionConcentrated ||
           gatedNonPositive ||
@@ -2844,13 +2989,23 @@ export const summarizeXenonV59PairedEvidence = (
         ? 'NEGATIVE_OR_ZERO_INCREMENTAL_EDGE'
         : 'POSITIVE_INCREMENTAL_EDGE'
 
+  // A fresh run must stand on its own and cannot erase earlier losses. This
+  // second pass contains measured receipts only, so it cannot recurse again.
+  if (verdict === 'POSITIVE_INCREMENTAL_EDGE' && measuredSinceGap.length < pairedMeasuredSessions) {
+    const recent = summarizeXenonV59PairedEvidence(measuredSinceGap, { minPairedSessions })
+    if (Result.isFailure(recent)) return Result.fail(recent.failure)
+    verdict = recent.success.verdict
+  }
+
   const material = {
-    schemaVersion: 'bayn.xenon-v59-paired-evidence.v1' as const,
+    schemaVersion: 'bayn.xenon-v59-paired-evidence.v2' as const,
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
     minPairedSessions,
     totalSessions: dates.length,
     pairedMeasuredSessions,
+    pairedMeasuredSessionsSinceLastGap: measuredSinceGap.length,
+    verdictBasis: 'REPRICED_FIXED_FILLS' as const,
     cleanNoSignalSessions,
     v59BlockedNoTradeSessions,
     partialOrIncompleteSessions,
@@ -2871,6 +3026,8 @@ export const summarizeXenonV59PairedEvidence = (
     cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros: cumulativeGatedVsDet.toString(),
     meanDailyPairedIncrementalBps: meanOrNull(pairedIncrementalBpsValues),
     concentration: {
+      repricedIncrementalNetPnlMicros: repricedIncremental.toString(),
+      incrementalExcludingTopVetoMicros: incrementalExVeto?.toString() ?? null,
       distinctContributingSymbols: sortedSymbols.length,
       topSymbol: topEntry?.[0] ?? null,
       topSymbolIncrementalMicros: topEntry?.[1].toString() ?? null,
@@ -2881,6 +3038,7 @@ export const summarizeXenonV59PairedEvidence = (
     gatedConcentration: {
       distinctContributingSymbols: sortedGatedSymbols.length,
       topSymbol: topGatedEntry?.[0] ?? null,
+      deltaExcludingTopVetoMicros: gatedDeltaExVeto?.toString() ?? null,
       topSymbolDeltaMicros: topGatedEntry?.[1].toString() ?? null,
       topSymbolShareOfDelta: topGatedSymbolShare,
       deltaExcludingTopSymbolMicros: gatedDeltaExTop?.toString() ?? null,
