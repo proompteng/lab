@@ -139,6 +139,8 @@ export const makeTimedExitTracker = Effect.gen(function* () {
         }
         if (
           result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION' ||
+          result.waitReason === 'PROTECTION_AWAITING_RECONCILIATION' ||
+          result.waitReason === 'CLOSE_RECONCILIATION_PENDING' ||
           result.waitReason === 'COMPLETION_EVIDENCE_PENDING'
         )
           return

@@ -2556,9 +2556,16 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     })
   })
 
-  test.each(['outage', 'stale', 'borrowed', 'pending', 'mixed pending', 'unresolved'] as const)(
+  const unresolvedWaits = [
+    'JEV_POSITION_AWAITING_RECONCILIATION',
+    'PROTECTION_AWAITING_RECONCILIATION',
+    'CLOSE_RECONCILIATION_PENDING',
+    'COMPLETION_EVIDENCE_PENDING',
+  ] as const
+  test.each(['outage', 'stale', 'borrowed', 'pending', 'mixed pending', ...unresolvedWaits] as const)(
     'tracks each held v59 deadline across concurrent waits (%s)',
     async (scenario) => {
+      const unresolved = unresolvedWaits.find((reason) => reason === scenario)
       const f = makeHeldFixture(entryFillAt)
       const exitWindowMs = Date.parse(f.maximumHoldExitAt)
       const logs = makeLogCapture()
@@ -2585,11 +2592,11 @@ describe('Jev timed-exit outage recovery and signaling', () => {
             ) {
               return { _tag: 'Wait' as const, observedAt: currentAt, waitReason: 'BROKER_OBSERVATION_PENDING' as const }
             }
-            if (stale && scenario === 'unresolved') {
+            if (stale && unresolved) {
               return {
                 _tag: 'Wait' as const,
                 observedAt: currentAt,
-                waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' as const,
+                waitReason: unresolved,
               }
             }
             if (stale && scenario === 'borrowed' && cycle.identity.cycleId === ids[0]) {
@@ -2742,7 +2749,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       const recoveries = logs.entries.filter(
         (e) => e.message === 'Jev timed exit observation recovered after missed window',
       )
-      const due = scenario === 'unresolved' ? [] : scenario === 'borrowed' ? ids.slice(1) : ids
+      const due = unresolved ? [] : scenario === 'borrowed' ? ids.slice(1) : ids
       for (const [signals, expected] of [
         [deadlines, due],
         [windowMisses, ids],
