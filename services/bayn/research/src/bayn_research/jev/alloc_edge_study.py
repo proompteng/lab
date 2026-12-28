@@ -245,6 +245,41 @@ def _project_weighted_box_simplex(
     return np.clip(v - hi * weights, 0.0, upper)
 
 
+def _project_halfspace(v: np.ndarray, a: np.ndarray, rhs: float) -> np.ndarray:
+    """Euclidean projection onto {a^T w <= rhs}."""
+    norm_sq = float(a @ a)
+    dot = float(a @ v)
+    if dot <= rhs + 1e-12 or norm_sq <= 1e-24:
+        return v.copy()
+    return v - ((dot - rhs) / norm_sq) * a
+
+
+def _project_budget_risk_box(
+    v: np.ndarray,
+    weights: np.ndarray,
+    upper: np.ndarray,
+    budget: float,
+    stop_fracs: np.ndarray | None,
+    max_risk: float | None,
+) -> np.ndarray:
+    """Dykstra projection onto {0 <= w <= upper, weights^T w <= budget, stop_fracs^T w <= max_risk}."""
+    if stop_fracs is None or max_risk is None or float(np.max(stop_fracs)) <= 0.0:
+        return _project_weighted_box_simplex(v, weights, upper, budget)
+    x = v.copy()
+    p1 = np.zeros_like(v)
+    p2 = np.zeros_like(v)
+    for _ in range(30):
+        y = _project_weighted_box_simplex(x + p1, weights, upper, budget)
+        p1 = x + p1 - y
+        z = _project_halfspace(y + p2, stop_fracs, max_risk)
+        p2 = y + p2 - z
+        if float(np.max(np.abs(z - x))) < 1e-10:
+            x = z
+            break
+        x = z
+    return _project_weighted_box_simplex(x, weights, upper, budget)
+
+
 def solve_alloc_edge_qp(
     mu_net: Sequence[float] | np.ndarray,
     signed_cov: np.ndarray,
@@ -288,15 +323,15 @@ def solve_alloc_edge_qp(
         lip = max(eig_max * gamma, 1e-9)
         step = 0.85 / lip
         w = np.zeros(len(idxs), dtype=float)
+        sf_s = (
+            np.maximum(np.asarray(stop_fracs, dtype=float)[idxs], 0.0)
+            if stop_fracs is not None and max_risk_usd is not None and max_risk_usd >= 0.0
+            else None
+        )
+        lim_r = (max_risk_usd / scale) if max_risk_usd is not None and max_risk_usd >= 0.0 else None
         for _ in range(400):
             grad = mu_s - gamma * (sig_s @ w)
-            w_cand = _project_weighted_box_simplex(w + step * grad, bw_s, cap_u, 1.0)
-            if stop_fracs is not None and max_risk_usd is not None and max_risk_usd >= 0.0:
-                sf_s = np.maximum(np.asarray(stop_fracs, dtype=float)[idxs], 0.0)
-                cur_r = float(sf_s @ w_cand)
-                lim_r = max_risk_usd / scale
-                if cur_r > lim_r and cur_r > 0.0:
-                    w_cand = w_cand * (lim_r / cur_r)
+            w_cand = _project_budget_risk_box(w + step * grad, bw_s, cap_u, 1.0, sf_s, lim_r)
             if float(np.max(np.abs(w_cand - w))) < 1e-9:
                 w = w_cand
                 break
@@ -1039,11 +1074,13 @@ def replay_alloc_arm(
                 tob_map = {}
                 sp_map = {}
                 sig_ms = open_ms + (m + 1) * 60_000
+                missing_sig_quote = False
                 for o in enters:
                     qb = rxe._select_hft_quote(q_panels.get((o.symbol, sess.date)), sig_ms, max_stale_ms=30_000)
                     if qb is None:
-                        tob_map[o.symbol] = 0.0
-                        continue
+                        session_incomplete = True
+                        missing_sig_quote = True
+                        break
                     px_side = (qb.last_ask_micros if o.side == "LONG" else qb.last_bid_micros) / 1_000_000.0
                     sz_side = qb.last_ask_size if o.side == "LONG" else qb.last_bid_size
                     if px_side > 0.0 and sz_side > 0 and qb.med_spread_bps <= rxe.HFT_MAX_SPREAD_BPS:
@@ -1051,6 +1088,8 @@ def replay_alloc_arm(
                         sp_map[o.symbol] = max(0.0, qb.med_spread_bps / 2.0)
                     else:
                         tob_map[o.symbol] = 0.0
+                if missing_sig_quote:
+                    continue
 
             used_cash = sum(
                 p["shares"] * p["entry_px"] * (SHORT_COLLATERAL_RATIO if p["side"] == "SHORT" else 1.0)

@@ -227,4 +227,40 @@ describe('xenon-allocation', () => {
     expect(BigInt(receipt.totalAllocatedNotionalMicros)).toBeLessThanOrEqual(budgetMicros)
     expect(receipt.allocatedOrders.length).toBeGreaterThanOrEqual(1)
   })
+
+  test('regression: preserves mandatory F1 hedge or rejects entire directional basket', () => {
+    const hist = makeCorrelatedHistory()
+    const equityMicros = 93_005_280_000n
+    const orders = [
+      makeOrder('AAPL', 'SHORT', 'F1_MEGA_HEDGE', 30_000),
+      makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', 36_000),
+      makeOrder('INTC', 'LONG', 'F1_DIR_SEMI', 36_000),
+      makeOrder('QQQ', 'LONG', 'F1_DIR_ETF', 45_000),
+    ]
+    // When hedge TOB is below minimum notional, drop the entire F1 basket (never emit unhedged directional legs).
+    const dropped = Result.getOrThrow(
+      allocateXenonMarginalBasket({
+        orders,
+        equityMicros,
+        availableCashMicros: equityMicros,
+        remainingOpenRiskMicros: (equityMicros * 375n) / 10_000n,
+        history: hist,
+        tobDepthMicrosBySymbol: { AAPL: 500_000_000n },
+      }),
+    )
+    expect(dropped.allocatedOrders).toEqual([])
+    expect(dropped.droppedReasons['NVDA']).toBe('F1_HEDGE_DROPPED')
+
+    // When hedge is funded, the hedge leg survives alongside directional legs inside cash/risk caps.
+    const hedged = Result.getOrThrow(
+      allocateXenonMarginalBasket({
+        orders,
+        equityMicros,
+        availableCashMicros: equityMicros,
+        remainingOpenRiskMicros: (equityMicros * 375n) / 10_000n,
+        history: hist,
+      }),
+    )
+    expect(hedged.allocatedOrders.some((o) => o.tag === 'F1_MEGA_HEDGE')).toBe(true)
+  })
 })

@@ -226,3 +226,21 @@ def test_summarize_panel_handles_empty_complete_sessions() -> None:
     summary = _summarize_panel("EMPTY_PANEL", empty_results)
     assert summary["commonCompleteSessions"] == 0
     assert summary["arms"]["M0_CURRENT_WATERFALL"]["costStressBps"]["3"] is None
+
+
+def test_qp_projects_onto_risk_constraint_optimally() -> None:
+    # Exact Codex counterexample: optimal feasible allocation concentrates on higher-mu leg [$20k, $0].
+    alloc, binding = solve_alloc_edge_qp(
+        mu_net=[0.007, 0.003],
+        signed_cov=np.diag([0.0004, 0.0004]),
+        caps=[36_000.0, 36_000.0],
+        budget_weights=[1.0, 1.0],
+        total_budget=85_000.0,
+        gamma=18.0,
+        stop_fracs=[0.015, 0.015],
+        max_risk_usd=300.0,
+    )
+    assert binding == "RISK_BUDGET"
+    assert alloc[0] > 19_000.0
+    assert alloc[1] < 1_000.0
+    assert 0.015 * float(np.sum(alloc)) <= 300.0 + 1e-6

@@ -277,6 +277,59 @@ const estimateMaxEigenvalue = (matrix: readonly (readonly number[])[]): number =
   return Math.max(bound, 1e-9)
 }
 
+const projectHalfspace = (v: readonly number[], a: readonly number[], rhs: number): number[] => {
+  let dot = 0
+  let normSq = 0
+  for (let i = 0; i < v.length; i += 1) {
+    const ai = a[i] ?? 0
+    dot += ai * (v[i] ?? 0)
+    normSq += ai * ai
+  }
+  if (dot <= rhs + 1e-12 || normSq <= 1e-24) return [...v]
+  const lam = (dot - rhs) / normSq
+  return v.map((x, i) => x - lam * (a[i] ?? 0))
+}
+
+const projectBudgetRiskBox = (
+  v: readonly number[],
+  budgetWeights: readonly number[],
+  upper: readonly number[],
+  stopFracs: readonly number[],
+  riskLimU: number,
+): number[] => {
+  if (stopFracs.every((s) => s <= 0)) {
+    return projectWeightedBoxSimplex(v, budgetWeights, upper, 1)
+  }
+  // Dykstra's alternating projection onto {0 <= w <= upper, bw^T w <= 1} ∩ {sf^T w <= riskLimU}.
+  const k = v.length
+  let x = [...v]
+  let p1 = Array.from({ length: k }, () => 0)
+  let p2 = Array.from({ length: k }, () => 0)
+  for (let iter = 0; iter < 30; iter += 1) {
+    const y = projectWeightedBoxSimplex(
+      x.map((xi, i) => xi + (p1[i] ?? 0)),
+      budgetWeights,
+      upper,
+      1,
+    )
+    p1 = x.map((xi, i) => xi + (p1[i] ?? 0) - (y[i] ?? 0))
+    const z = projectHalfspace(
+      y.map((yi, i) => yi + (p2[i] ?? 0)),
+      stopFracs,
+      riskLimU,
+    )
+    p2 = y.map((yi, i) => yi + (p2[i] ?? 0) - (z[i] ?? 0))
+    let maxDiff = 0
+    for (let i = 0; i < k; i += 1) {
+      const d = Math.abs((z[i] ?? 0) - (x[i] ?? 0))
+      if (d > maxDiff) maxDiff = d
+    }
+    x = z
+    if (maxDiff < 1e-10) break
+  }
+  return projectWeightedBoxSimplex(x, budgetWeights, upper, 1)
+}
+
 const solveContinuousQp = (
   muNet: readonly number[],
   signedCov: readonly (readonly number[])[],
@@ -304,13 +357,7 @@ const solveContinuousQp = (
       for (let j = 0; j < k; j += 1) sw += (row[j] ?? 0) * (w[j] ?? 0)
       cand[i] = (w[i] ?? 0) + step * ((muNet[i] ?? 0) - gamma * sw)
     }
-    let next = projectWeightedBoxSimplex(cand, budgetWeights, capU, 1)
-    let usedRisk = 0
-    for (let i = 0; i < k; i += 1) usedRisk += (stopFracs[i] ?? 0) * (next[i] ?? 0)
-    if (usedRisk > riskLimU && usedRisk > 0) {
-      const s = riskLimU / usedRisk
-      next = next.map((x) => x * s)
-    }
+    const next = projectBudgetRiskBox(cand, budgetWeights, capU, stopFracs, riskLimU)
     let maxDiff = 0
     for (let i = 0; i < k; i += 1) {
       const d = Math.abs((next[i] ?? 0) - (w[i] ?? 0))
@@ -629,12 +676,49 @@ export const allocateXenonMarginalBasket = (
         const net = gross - (costVec[i] ?? 0)
         return policy.enableCashHurdle ? net : Math.max(net, 1 / 10_000)
       })
-      const totalPlannedCash = enters.reduce((acc, o) => acc + requiredCashMicros(o.side, o.notionalMicros), 0n)
-      const effectiveBudgetMicros = totalPlannedCash < reserveBudgetMicros ? totalPlannedCash : reserveBudgetMicros
+      const hadF1Hedge = isF1 && enters.some((o) => o.tag === 'F1_MEGA_HEDGE')
+      let remBudgetMicros = reserveBudgetMicros
+      let remRiskMicros = input.remainingOpenRiskMicros
+      const qpIndices: number[] = []
+      if (hadF1Hedge) {
+        for (let i = 0; i < enters.length; i += 1) {
+          const o = enters[i]!
+          if (o.tag === 'F1_MEGA_HEDGE') {
+            const maxByCash =
+              o.side === 'SHORT'
+                ? floorMicrosToCents((remBudgetMicros * SHORT_COLLATERAL_DEN) / SHORT_COLLATERAL_NUM)
+                : floorMicrosToCents(remBudgetMicros)
+            const stopBpsH = Math.max(1, Math.round(stopBps[i] ?? 0))
+            const maxByRisk = floorMicrosToCents((remRiskMicros * BPS_SCALE) / BigInt(stopBpsH))
+            let val = capsMicros[i] ?? 0n
+            if (maxByCash < val) val = maxByCash
+            if (maxByRisk < val) val = maxByRisk
+            val = floorMicrosToCents(val)
+            if (val < minNotionalMicros) {
+              return yield* dropAll('F1_HEDGE_DROPPED')
+            }
+            rawNotionals[i] = val
+            const hCash = requiredCashMicros(o.side, val)
+            const hRisk = stopRiskMicros(val, stopBps[i] ?? 0)
+            remBudgetMicros = remBudgetMicros > hCash ? remBudgetMicros - hCash : 0n
+            remRiskMicros = remRiskMicros > hRisk ? remRiskMicros - hRisk : 0n
+          } else {
+            qpIndices.push(i)
+          }
+        }
+      } else {
+        for (let i = 0; i < enters.length; i += 1) qpIndices.push(i)
+      }
+      const totalPlannedCash = qpIndices.reduce(
+        (acc, i) => acc + requiredCashMicros(enters[i]!.side, enters[i]!.notionalMicros),
+        0n,
+      )
+      const effectiveBudgetMicros = totalPlannedCash < remBudgetMicros ? totalPlannedCash : remBudgetMicros
       const budgetUsd = notionalMicrosToUsd(effectiveBudgetMicros)
-      const maxRiskUsd = notionalMicrosToUsd(input.remainingOpenRiskMicros)
+      const maxRiskUsd = notionalMicrosToUsd(remRiskMicros)
       const capsUsd = capsMicros.map(notionalMicrosToUsd)
-      const activeMask = muNet.map((m, i) => m > 0 && (capsMicros[i] ?? 0n) >= minNotionalMicros)
+      const qpIndexSet = new Set(qpIndices)
+      const activeMask = muNet.map((m, i) => qpIndexSet.has(i) && m > 0 && (capsMicros[i] ?? 0n) >= minNotionalMicros)
       const solveActive = (mask: readonly boolean[]) => {
         const idxs = mask.flatMap((ok, i) => (ok ? [i] : []))
         if (idxs.length === 0) return Array.from({ length: enters.length }, () => 0)
@@ -665,7 +749,7 @@ export const allocateXenonMarginalBasket = (
       if (keptMask.some((ok, i) => ok !== activeMask[i])) {
         solUsd = solveActive(keptMask)
       }
-      for (let i = 0; i < enters.length; i += 1) {
+      for (const i of qpIndices) {
         const floored = floorMicrosToCents(BigInt(Math.floor(Math.max(0, solUsd[i] ?? 0) * 1_000_000)))
         const capped = floored < (capsMicros[i] ?? 0n) ? floored : (capsMicros[i] ?? 0n)
         rawNotionals[i] = capped >= minNotionalMicros ? capped : 0n
@@ -718,6 +802,12 @@ export const allocateXenonMarginalBasket = (
     }
     if (allocatedOrders.length === 0) {
       binding = policy.enableCashHurdle ? 'CASH_HURDLE' : 'MIN_NOTIONAL'
+    } else if (
+      isF1 &&
+      enters.some((o) => o.tag === 'F1_MEGA_HEDGE') &&
+      !allocatedOrders.some((o) => o.tag === 'F1_MEGA_HEDGE')
+    ) {
+      return yield* dropAll('F1_HEDGE_DROPPED')
     }
     const divRatio = diversificationRatioBps(finalNotionals, covEst.atrBps, signedCov)
     return yield* finalizeReceipt(
