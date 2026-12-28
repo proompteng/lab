@@ -912,6 +912,8 @@ def replay_alloc_arm(
 
             if m == phase_close and open_pos:
                 for p in open_pos.values():
+                    if "release_ms" in p:
+                        continue
                     if str(p["tag"]).startswith("P2_"):
                         p["pending_exit"] = "P2_EXIT"
 
@@ -1105,6 +1107,8 @@ def replay_alloc_arm(
                         q_panels=q_panels,
                     )
                     if isinstance(anchor_res, str):
+                        if anchor_res == "hft-missing-anchor-quote":
+                            session_incomplete = True
                         continue
                     limit_px, requested = anchor_res
                     exec_res = rxe._execute_hft_submitted_order(
@@ -1122,13 +1126,15 @@ def replay_alloc_arm(
                         enforce_short_gate=(o.side == "SHORT"),
                     )
                     if isinstance(exec_res, str):
+                        if exec_res == "hft-missing-exec-quote":
+                            session_incomplete = True
                         continue
                     sh, ep, _sp_bps, _dr_bps = exec_res
                     hft_entry_hits += 1
                     entry_exec_ms = open_ms + (m + 1) * 60_000 + rxe.HFT_LATENCY_MS
                 else:
+                    sh = int(not_usd // sig_b.close)
                     ep = nxt.open
-                    sh = int(not_usd // ep)
                     entry_exec_ms = 0
                 if sh <= 0:
                     continue
@@ -1164,7 +1170,7 @@ def replay_alloc_arm(
             if open_pos and all(str(p["tag"]).startswith("P2_") for p in open_pos.values()):
                 peak_p2_u = max(peak_p2_u, cur_u)
 
-        if open_pos:
+        if any("release_ms" not in p or not math.isfinite(p["release_ms"]) for p in open_pos.values()):
             session_incomplete = True
 
         if is_scored:
