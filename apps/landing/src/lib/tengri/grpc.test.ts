@@ -64,6 +64,7 @@ let ofzServer: grpc.Server
 let receivedCommandDeadline = 0
 let receivedCreateDeadline = 0
 const receivedTerminalDeadlines = new Map<string, number>()
+const receivedLoginDeadlines = new Map<string, number>()
 let ofzDatabaseClockOffsetMs = 0
 const lifecycleReceipts = new Map<string, Record<string, unknown>>()
 const lifecycleHashes = new Map<string, Buffer>()
@@ -478,6 +479,7 @@ beforeAll(async () => {
       callback(null, { id: 'turn-selected', threadId: call.request.threadId })
     },
     getCodexAccount(call: UnaryCall, callback: UnaryCallback) {
+      receivedLoginDeadlines.set('account', Number(call.getDeadline()))
       if (call.request.agentId === 'codex-account-cancel') {
         holdUntilCancelled(call, callback, 5_000)
         return
@@ -485,6 +487,7 @@ beforeAll(async () => {
       callback(null, { authenticated: true, email: 'ada@example.test', plan: 'pro' })
     },
     getCodexLogin(call: UnaryCall, callback: UnaryCallback) {
+      receivedLoginDeadlines.set('status', Number(call.getDeadline()))
       if (call.request.agentId === 'no-active-login') {
         callback(serviceError(grpc.status.NOT_FOUND, 'no Codex device login is active'), null)
         return
@@ -1755,6 +1758,17 @@ describe('Tengri gRPC BFF transport', () => {
       300,
       300,
     )
+  })
+
+  test('bounds both Codex login reads independently of long workspace actions', async () => {
+    receivedLoginDeadlines.clear()
+    const start = Date.now()
+    expect(await client.getCodexAccount(identity, 'agent-test')).toMatchObject({ authenticated: true })
+    expect(await client.getCodexLogin(identity, 'no-active-login')).toBeNull()
+    for (const method of ['account', 'status']) {
+      expect(receivedLoginDeadlines.get(method)).toBeGreaterThanOrEqual(start + 5_000)
+      expect(receivedLoginDeadlines.get(method)).toBeLessThanOrEqual(Date.now() + 8_000)
+    }
   })
 
   test('restores an active Codex device login without creating another attempt', async () => {
