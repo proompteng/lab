@@ -35,13 +35,16 @@ const runBootstrap = (overrides: Record<string, string> = {}) => {
   const env = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: home,
+    AGENTS_SHELL_CHECKOUT_PATH: join(root, 'src', 'another-repo'),
+    AGENTS_SHELL_REPO_BASE_BRANCH: 'trunk',
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
     ...overrides,
   }
   execFileSync('bash', [entrypoint.pathname], { cwd: root, env, stdio: 'pipe' })
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, env, encoding: 'utf8' }).trim()
-  return { git }
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: root, env, encoding: 'utf8', stdio: 'pipe' }).trim()
+  return { git, root }
 }
 
 afterEach(() => {
@@ -49,8 +52,8 @@ afterEach(() => {
 })
 
 describe('agents-shell Git identity', () => {
-  it('bootstraps a GitHub-linked author and committer over stale global identity', () => {
-    const { git } = runBootstrap()
+  it('bootstraps the configured lab author and committer over stale global identity', () => {
+    const { git } = runBootstrap(readYaml('argocd/applications/agents/values.yaml').agentsShell.env.vars)
 
     expect(git('config', '--global', 'user.name')).toBe(expectedName)
     expect(git('config', '--global', 'user.email')).toBe(expectedEmail)
@@ -59,6 +62,15 @@ describe('agents-shell Git identity', () => {
         new RegExp(`^${expectedName} <12027037\\+gregkonush@users\\.noreply\\.github\\.com> \\d+ [+-]\\d{4}$`),
       )
     }
+  })
+
+  it('uses a nested checkout and refuses to infer an identity when none is configured', () => {
+    const { git, root } = runBootstrap()
+    expect(git('config', '--global', '--get-all', 'safe.directory')).toBe(join(root, 'src', 'another-repo'))
+    expect(git('config', '--global', 'init.defaultBranch')).toBe('trunk')
+    expect(() => git('var', 'GIT_AUTHOR_IDENT')).toThrow()
+    expect(() => git('var', 'GIT_COMMITTER_IDENT')).toThrow()
+    expect(() => runBootstrap({ AGENTS_SHELL_GIT_USER_NAME: 'Partial' })).toThrow(/set both/)
   })
 
   it('preserves explicitly configured operator identity overrides', () => {
@@ -71,15 +83,16 @@ describe('agents-shell Git identity', () => {
     expect(git('config', '--global', 'user.email')).toBe('operator@example.invalid')
   })
 
-  it('keeps chart and production defaults aligned with the native AgentRun identity', () => {
+  it('keeps the native AgentRun identity in the lab deployment only', () => {
     const native = readYaml('argocd/applications/agents/codex-versioncontrolprovider.yaml').spec.defaults
     expect(native.commitAuthorName).toBe(expectedName)
     expect(native.commitAuthorEmail).toBe(expectedEmail)
 
-    for (const path of ['charts/agents/values.yaml', 'argocd/applications/agents/values.yaml']) {
-      const vars = readYaml(path).agentsShell.env.vars
-      expect(vars.AGENTS_SHELL_GIT_USER_NAME).toBe(native.commitAuthorName)
-      expect(vars.AGENTS_SHELL_GIT_USER_EMAIL).toBe(native.commitAuthorEmail)
-    }
+    const vars = readYaml('argocd/applications/agents/values.yaml').agentsShell.env.vars
+    expect(vars.AGENTS_SHELL_GIT_USER_NAME).toBe(native.commitAuthorName)
+    expect(vars.AGENTS_SHELL_GIT_USER_EMAIL).toBe(native.commitAuthorEmail)
+    const defaults = readYaml('charts/agents/values.yaml').agentsShell.env.vars
+    expect(defaults.AGENTS_SHELL_GIT_USER_NAME).toBeUndefined()
+    expect(defaults.AGENTS_SHELL_GIT_USER_EMAIL).toBeUndefined()
   })
 })

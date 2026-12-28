@@ -85,11 +85,15 @@ spec:
                   key: DORVUD_GLITCHTIP_DSN
             - name: DORVUD_ERROR_SERVICE
               value: torghut-ws
+            - name: ARANZAL_IEX_RELAY
+              value: "true"
           ports:
             - containerPort: 8080
               name: http
             - containerPort: 9090
               name: metrics
+            - containerPort: 8098
+              name: iex-relay
           readinessProbe:
             httpGet:
               path: /readyz

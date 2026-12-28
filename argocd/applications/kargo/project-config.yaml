@@ -41,6 +41,19 @@ spec:
 apiVersion: kargo.akuity.io/v1alpha1
 kind: ProjectConfig
 metadata:
+  name: aranzal-release
+  namespace: aranzal-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  promotionPolicies:
+  - stageSelector:
+      name: aranzal
+    autoPromotionEnabled: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: ProjectConfig
+metadata:
   name: arc-release
   namespace: arc-release
   labels:

@@ -16,6 +16,7 @@ import {
 } from '@/src/opencode/configuration'
 import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
 import { auditTarget, calibrationInventoryDevelopmentCutoffDate, labelProjection, summarize } from './ablation'
+import { type ChartPair, chartPairStudy } from './chart-pairs'
 import { lintRequest } from './jaggedness'
 
 type AllocationFiles = { rate: string; evidence: string }
@@ -50,7 +51,8 @@ export const nativeEditor = (files?: AllocationFiles) => ({
 })
 
 export async function run(mode: string, path: string, sha256: string) {
-  if (mode !== 'audit' && mode !== 'lint' && mode !== 'project') throw new Error('Expected audit, project or lint')
+  if (mode !== 'chart-pairs' && mode !== 'audit' && mode !== 'lint' && mode !== 'project')
+    throw new Error('Expected audit, project, lint or chart-pairs')
   const input = createReadStream(path)
   const hash = createHash('sha256')
   input.on('data', (chunk) => hash.update(chunk))
@@ -58,10 +60,17 @@ export async function run(mode: string, path: string, sha256: string) {
   const rows: Array<ReturnType<typeof auditTarget>['rows'][number] | ReturnType<typeof labelProjection>> = []
   const stages: ReturnType<typeof auditTarget>['stages'] = []
   let unavailable = 0
+  let projectCharts: ReturnType<typeof chartPairStudy> | undefined
+  const pairs: ChartPair[] = []
   let records = 0
   for await (const line of createInterface({ input, crlfDelay: Infinity })) {
     const data: unknown = JSON.parse(line)
     records++
+    if (mode === 'chart-pairs') {
+      if (projectCharts === undefined) projectCharts = chartPairStudy(data)
+      else pairs.push(...projectCharts(data))
+      continue
+    }
     if (mode === 'lint') {
       const issues = lintRequest(data)
       if (issues.length > 0) throw new Error('Request ' + records + ': ' + issues.join(', '))
@@ -90,6 +99,10 @@ export async function run(mode: string, path: string, sha256: string) {
     unavailable += audit.unavailable
   }
   if (records === 0 || hash.digest('hex') !== sha256) throw new Error('Empty input or SHA-256 mismatch')
+  if (mode === 'chart-pairs') {
+    if (pairs.length === 0) throw new Error('No v59 chart pairs in study export')
+    return { schemaVersion: 'bayn.jev-chart-pairs.v1', sha256, grantsLiveCapitalAuthority: false, pairs }
+  }
   if (mode === 'lint') return { requests: records, sha256 }
   if (mode === 'project')
     return {
@@ -133,7 +146,7 @@ if (import.meta.main) {
   } else {
     if (mode === undefined || input === undefined || digest === undefined || output === undefined || extra.length > 0)
       throw new Error(
-        'Usage: cli editor [<rate.json> <source-evidence>] | (audit|project|lint) <input.ndjson> <sha256> <new-output.json>',
+        'Usage: cli editor [<rate.json> <source-evidence>] | (audit|project|lint|chart-pairs) <input.ndjson> <sha256> <new-output.json>',
       )
     writeFileSync(output, JSON.stringify(await run(mode, input, digest)) + '\n', { flag: 'wx', mode: 0o600 })
   }

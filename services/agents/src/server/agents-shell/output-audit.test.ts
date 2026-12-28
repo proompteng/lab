@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { auditStdout, writeAuditLog } from './audit'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { OutputAudit } from './output-audit'
 
 afterEach(() => {
@@ -24,7 +24,7 @@ describe('bounded output audit', () => {
       own += line
       return true
     })
-    writeAuditLog(defaultAgentsShellConfigFromEnv({ AGENTS_SHELL_AUDIT_LOG_PATH: '' }), 'probe', null, {
+    writeAuditLog(testShellConfig({ AGENTS_SHELL_AUDIT_LOG_PATH: '' }), 'probe', null, {
       command: 'ordinary',
     })
     for (let split = 0; split <= own.length; split += 1) {

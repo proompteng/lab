@@ -31,6 +31,7 @@ import {
   availableProjection,
   freshAvailableProjection,
   quotaDeadline,
+  readOnlyTerminalSubmitRecovery,
   runBrokerObservationStore,
   type BrokerObservationClaim,
   type BrokerObservationStoreContext,
@@ -380,7 +381,7 @@ export const makeCaptureLeaseStore = (
           const [pending] = yield* sql`
             WITH latest AS (
               SELECT generation, snapshot_hash, state_hash, observed_at, poll_started_at, completed_at,
-                notification_fence_at, available,
+                notification_fence_at, financial_reconciliation_fence_at, available,
                 CASE
                   WHEN source_revision <> ${sourceRevision} THEN 'foreign-revision'
                   WHEN poll_started_at IS NULL THEN 'unpublished'
@@ -398,6 +399,7 @@ export const makeCaptureLeaseStore = (
                 COALESCE((
                   SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
                   WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
+                    AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
                   ORDER BY mutation.occurred_at DESC LIMIT 1
                 ), false)
                 OR EXISTS (

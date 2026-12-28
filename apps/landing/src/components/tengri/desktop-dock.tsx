@@ -155,7 +155,7 @@ const DockItem = forwardRef<DockItemHandle, DockItemProps>(function DockItem(
       id={`tengri-dock-${app}`}
       type="button"
       aria-label={`Open ${APP_TITLES[app]}`}
-      className="group relative flex h-[68px] w-[var(--dock-icon-size)] shrink-0 touch-manipulation items-center justify-center rounded-[14px] px-0 pb-1 outline-none active:brightness-80 transition-colors duration-150 focus-visible:bg-white/10 focus-visible:ring-2 focus-visible:ring-white/90 focus-visible:ring-offset-2 focus-visible:ring-offset-transparent motion-reduce:transition-none"
+      className="group relative flex h-[68px] w-[var(--dock-icon-size)] shrink-0 touch-manipulation items-center justify-center rounded-[14px] px-0 pb-1 outline-none transition-colors duration-150 focus-visible:bg-white/10 focus-visible:ring-2 focus-visible:ring-white/90 focus-visible:ring-offset-2 focus-visible:ring-offset-transparent motion-reduce:transition-none"
       style={{ x: offset }}
       onClick={() => onOpenApp(app)}
       onFocus={() => setFocused(true)}
@@ -170,7 +170,7 @@ const DockItem = forwardRef<DockItemHandle, DockItemProps>(function DockItem(
         ref={labelRef}
         aria-hidden="true"
         role="tooltip"
-        className="pointer-events-none absolute bottom-full left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-[10px] border border-white/15 bg-zinc-800/95 px-2.5 py-1 text-[13px] leading-4 font-normal text-white/95 opacity-0 shadow-[0_3px_10px_rgba(0,0,0,0.25)] group-hover:opacity-100 group-focus-visible:opacity-100"
+        className="pointer-events-none absolute bottom-full left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-[10px] border border-white/15 bg-zinc-800/95 px-2.5 py-1 text-[13px] leading-4 font-normal text-white opacity-0 shadow-[inset_0_0.5px_0_#ffffff22,0_2px_7px_#0003] group-hover:opacity-100 group-focus-visible:opacity-100"
         style={{ x: labelShift, y: labelLift }}
       >
         {APP_TITLES[app]}
@@ -185,17 +185,24 @@ const DockItem = forwardRef<DockItemHandle, DockItemProps>(function DockItem(
       >
         <motion.span
           aria-hidden="true"
-          className="grid h-[var(--dock-icon-size)] w-[var(--dock-icon-size)] shrink-0 place-items-center will-change-transform"
+          className="tengri-dock-icon relative grid size-[var(--dock-icon-size)] shrink-0 place-items-center will-change-transform group-active:brightness-80"
           style={{ y: lift, scale, transformOrigin: 'bottom center' }}
         >
-          <DesktopAppIcon app={app} className="size-[var(--dock-icon-size)]" />
+          <DesktopAppIcon
+            app={app}
+            className={cn(
+              'size-[var(--dock-icon-size)] drop-shadow-[0_1px_1.5px_#0003]',
+              // The Tengri artwork has a smaller transparent margin than the other tiles.
+              app === 'tengri' && 'p-[3.5%]',
+            )}
+          />
         </motion.span>
       </span>
       <span
         aria-hidden="true"
         className={cn(
           'pointer-events-none absolute inset-x-0 bottom-0 mx-auto h-1 w-1 rounded-full',
-          running ? 'bg-white/90' : 'bg-transparent',
+          running ? 'bg-white/90 shadow-[0_0.5px_1px_#0005]' : 'bg-transparent',
         )}
       />
     </motion.button>
@@ -307,7 +314,7 @@ export function DesktopDock({
       ref={navRef}
       aria-label="Dock"
       style={{ '--dock-icon-size': `clamp(40px, calc((100vw - 56px) / ${DOCK_APPS.length}), 56px)` } as CSSProperties}
-      className="pointer-events-auto relative flex h-[76px] max-w-[calc(100vw-1rem)] items-end justify-center gap-[clamp(0px,0.8vw,0.5rem)] overflow-visible rounded-[26px] border border-transparent px-[clamp(0.25rem,1.25vw,0.75rem)] pt-0 pb-1.5 touch-manipulation select-none"
+      className="pointer-events-auto relative flex h-[76px] max-w-[calc(100vw-1rem)] items-end justify-center gap-[clamp(0px,0.8vw,0.5rem)] overflow-visible border border-transparent px-[clamp(0.25rem,1.25vw,0.75rem)] pt-0 pb-1.5 touch-manipulation select-none"
       data-tengri-dock="true"
       onPointerEnter={handlePointerEnter}
       onPointerMove={updateProximity}
@@ -316,7 +323,7 @@ export function DesktopDock({
     >
       <motion.span
         aria-hidden="true"
-        className="tengri-dock-glass pointer-events-none absolute -inset-px rounded-[26px] border"
+        className="tengri-dock-glass pointer-events-none absolute -inset-px"
         style={{ scaleX: plateScale }}
       />
       {items.map(({ app, ref }) => (

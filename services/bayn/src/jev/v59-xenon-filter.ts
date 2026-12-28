@@ -23,6 +23,7 @@ import {
   type V59BasketHedgeMode,
   type V59ConvictionTier,
   type V59NoulBand,
+  type V59P2ConcentrationPolicy,
   type V59RejectionReason,
   type XenonDirection,
   type XenonOrderTag,
@@ -362,6 +363,7 @@ export const applyV59BasketHedgePolicy = (input: {
   readonly decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>
   readonly reconciledFills?: ReadonlySet<string>
   readonly mode?: V59BasketHedgeMode
+  readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
   readonly equityMicros?: bigint
   readonly equityUsd?: number
   readonly minOrderNotionalMicros?: bigint
@@ -580,6 +582,33 @@ export const applyV59BasketHedgePolicy = (input: {
   }
 
   // F3_W1B and P2_MID are inherently single-sided directional sleeves.
+  const isP2Mid = enters.some((order) => order.tag.startsWith('P2_'))
+  if (isP2Mid && input.p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW') {
+    const filledP2 = rawAdmitted.filter((order) => input.reconciledFills?.has(order.symbol) === true)
+    if (filledP2.length > 0) {
+      for (const order of rawAdmitted) {
+        if (input.reconciledFills?.has(order.symbol) !== true) {
+          droppedReasons[order.symbol] = 'VETO_UNHEDGED_P2_CONCENTRATION'
+        }
+      }
+      return {
+        admittedOrders: filledP2,
+        droppedReasons,
+        orphanHedgeDropped: false,
+        unhedgedEmitted: false,
+      }
+    }
+    const first = rawAdmitted[0]
+    for (const extra of rawAdmitted.slice(1)) {
+      droppedReasons[extra.symbol] = 'VETO_UNHEDGED_P2_CONCENTRATION'
+    }
+    return {
+      admittedOrders: first === undefined ? [] : [first],
+      droppedReasons,
+      orphanHedgeDropped: false,
+      unhedgedEmitted: false,
+    }
+  }
   return {
     admittedOrders: rawAdmitted,
     droppedReasons,

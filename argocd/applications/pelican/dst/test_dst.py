@@ -75,6 +75,35 @@ class DstTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(token, result.stdout + result.stderr)
 
+    def test_start_refreshes_newer_steamclient_sdk_libraries(self):
+        for arch in ("32", "64"):
+            src = self.root / f"steamcmd/linux{arch}/steamclient.so"
+            dst = self.root / f".steam/sdk{arch}/steamclient.so"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(b"old-sdk")
+            os.utime(dst, (1_700_000_000, 1_700_000_000))
+            src.write_bytes(f"new-sdk-{arch}".encode())
+            os.utime(src, (1_700_000_100, 1_700_000_100))
+
+        result = self.run_server(offline=True, commands="c_shutdown()\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / ".steam/sdk32/steamclient.so").read_bytes(), b"new-sdk-32"
+        )
+        self.assertEqual(
+            (self.root / ".steam/sdk64/steamclient.so").read_bytes(), b"new-sdk-64"
+        )
+
+    def test_provision_defaults_to_auto_update_and_daily_restart_schedule(self):
+        provision = (SOURCE / "provision.php").read_text()
+        self.assertIn("'Update on restart', 'AUTO_UPDATE', '1'", provision)
+        self.assertIn("'AUTO_UPDATE' => '1'", provision)
+        self.assertIn("'Daily DST update check'", provision)
+        self.assertIn("'only_when_online' => true", provision)
+        self.assertIn("'action' => 'power'", provision)
+        self.assertIn("'payload' => 'restart'", provision)
+
     def test_install_preserves_world_configuration(self):
         config_script = (
             (SOURCE / "install.sh")

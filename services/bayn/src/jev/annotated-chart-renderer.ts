@@ -1,6 +1,6 @@
 import * as zlib from 'node:zlib'
-import { deflateSync, inflateSync } from 'node:zlib'
-import { Result } from 'effect'
+import { deflate, deflateSync, inflateSync } from 'node:zlib'
+import { Effect, Result } from 'effect'
 
 import { sha256 } from '../hash'
 import type { VisualBar } from './chart-evidence'
@@ -477,6 +477,27 @@ const renderProjectedPng = (
   projection: AnnotatedChartProjection,
   input?: XenonCandidateChartInput,
 ): Buffer => {
+  const raw = renderProjectedScanlines(bars, projection, input)
+  const compressed = deflateSync(raw, { level: 6 })
+  return packIndexedPng(compressed)
+}
+
+const packIndexedPng = (compressed: Buffer): Buffer =>
+  Buffer.concat([PNG_SIGNATURE, IHDR_CHUNK, PLTE_CHUNK, pngChunk('IDAT', compressed), IEND_CHUNK])
+
+const deflateAsync = (raw: Buffer): Promise<Buffer> =>
+  new Promise((resolve, reject) => {
+    deflate(raw, { level: 6 }, (error, buffer) => {
+      if (error !== null) reject(error)
+      else resolve(buffer)
+    })
+  })
+
+const renderProjectedScanlines = (
+  bars: readonly VisualBar[],
+  projection: AnnotatedChartProjection,
+  input?: XenonCandidateChartInput,
+): Buffer => {
   const canvas = createIndexedCanvas()
   const { bodyWidth, priceY } = projection
 
@@ -583,20 +604,82 @@ const renderProjectedPng = (
     )
   }
 
-  const compressed = deflateSync(canvas.raw, { level: 6 })
-  return Buffer.concat([PNG_SIGNATURE, IHDR_CHUNK, PLTE_CHUNK, pngChunk('IDAT', compressed), IEND_CHUNK])
+  return canvas.raw
+}
+
+interface CachedXenonChart {
+  readonly png: Buffer
+  readonly pngHash: string
+  readonly dataBase64: string
+  readonly bytes: number
+}
+
+const XENON_CHART_CACHE_MAX_ENTRIES = 256
+const XENON_CHART_CACHE_MAX_BYTES = 8 * 1024 * 1024
+const xenonChartCache = new Map<string, CachedXenonChart>()
+let xenonChartCacheBytes = 0
+
+const getCachedXenonChart = (key: string): CachedXenonChart | undefined => {
+  const entry = xenonChartCache.get(key)
+  if (entry === undefined) return undefined
+  xenonChartCache.delete(key)
+  xenonChartCache.set(key, entry)
+  return entry
+}
+
+const setCachedXenonChart = (key: string, png: Buffer, pngHash: string, dataBase64: string): void => {
+  const existing = xenonChartCache.get(key)
+  if (existing !== undefined) {
+    xenonChartCacheBytes -= existing.bytes
+    xenonChartCache.delete(key)
+  }
+  const bytes = png.byteLength + 2 * (key.length + pngHash.length + dataBase64.length)
+  if (bytes > XENON_CHART_CACHE_MAX_BYTES) return
+  while (
+    xenonChartCache.size >= XENON_CHART_CACHE_MAX_ENTRIES ||
+    xenonChartCacheBytes + bytes > XENON_CHART_CACHE_MAX_BYTES
+  ) {
+    const oldest = xenonChartCache.entries().next().value
+    if (oldest === undefined) break
+    xenonChartCache.delete(oldest[0])
+    xenonChartCacheBytes -= oldest[1].bytes
+  }
+  xenonChartCache.set(key, { png, pngHash, dataBase64, bytes })
+  xenonChartCacheBytes += bytes
+}
+
+const xenonChartCacheKey = (
+  bars: readonly VisualBar[],
+  input: XenonCandidateChartInput,
+  favorableExcursionPrice: number,
+): string => {
+  const barTuple: number[] = []
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i]!
+    barTuple.push(bar.minuteBeforeWindowEnd, bar.open, bar.high, bar.low, bar.close, bar.volume)
+  }
+  return sha256(
+    JSON.stringify([
+      barTuple,
+      input.referencePrice,
+      input.sessionStartIndex ?? 0,
+      input.vwapSeries ?? null,
+      input.direction,
+      input.stopPrice,
+      input.stopBps,
+      input.lookbackStartIndex,
+      input.lookbackEndIndex,
+      favorableExcursionPrice,
+    ]),
+  )
 }
 
 const isPositiveFinite = (value: number): boolean => Number.isFinite(value) && value > 0
 
-/**
- * Pure deterministic 4-bit indexed PNG renderer (colorType 3, 16-color PLTE, 640x384)
- * for `XENON_CANDIDATE` charts with bounded favorable excursion reference.
- */
-export const renderXenonCandidateChart = (
+const validateXenonCandidateChart = (
   bars: readonly VisualBar[],
   input: XenonCandidateChartInput,
-): Result.Result<RenderedAnnotatedChart, JevContractError> => {
+): Result.Result<number, JevContractError> => {
   if (bars.length === 0 || bars.length > 120) {
     return Result.fail(new JevContractError({ message: 'Annotated chart requires between 1 and 120 completed bars' }))
   }
@@ -690,11 +773,83 @@ export const renderXenonCandidateChart = (
     )
   }
 
+  return Result.succeed(favorableExcursionPrice)
+}
+
+/**
+ * Concurrently renders and caches 4-bit indexed PNGs for a batch of valid Xenon charts using
+ * libuv's async zlib threadpool. Output bytes are bit-for-bit identical to `deflateSync`.
+ * Invalid entries are skipped so callers continue to enforce fail-closed validation.
+ */
+export const prewarmXenonCandidateChartBatch = (
+  entries: readonly { readonly bars: readonly VisualBar[]; readonly input: XenonCandidateChartInput }[],
+): Effect.Effect<void> => {
+  const uniqueMissing = new Map<
+    string,
+    {
+      readonly bars: readonly VisualBar[]
+      readonly input: XenonCandidateChartInput
+      readonly projection: AnnotatedChartProjection
+    }
+  >()
+  for (const entry of entries) {
+    const validated = validateXenonCandidateChart(entry.bars, entry.input)
+    if (Result.isFailure(validated)) continue
+    const key = xenonChartCacheKey(entry.bars, entry.input, validated.success)
+    if (getCachedXenonChart(key) !== undefined || uniqueMissing.has(key)) continue
+    const projection = computeAnnotatedChartProjection(entry.bars, entry.input)
+    uniqueMissing.set(key, { bars: entry.bars, input: entry.input, projection })
+  }
+  if (uniqueMissing.size === 0) return Effect.void
+  const pending = [...uniqueMissing.entries()]
+  return Effect.tryPromise({
+    try: () =>
+      Promise.all(
+        pending.map(async ([key, { bars, input, projection }]) => {
+          const raw = renderProjectedScanlines(bars, projection, input)
+          const compressed = await deflateAsync(raw)
+          const png = packIndexedPng(compressed)
+          setCachedXenonChart(key, png, sha256(png), png.toString('base64'))
+        }),
+      ).then(() => undefined),
+    catch: () => undefined,
+  }).pipe(Effect.ignore)
+}
+
+/**
+ * Pure deterministic 4-bit indexed PNG renderer (colorType 3, 16-color PLTE, 640x384)
+ * for `XENON_CANDIDATE` charts with bounded favorable excursion reference.
+ */
+export const renderXenonCandidateChart = (
+  bars: readonly VisualBar[],
+  input: XenonCandidateChartInput,
+): Result.Result<RenderedAnnotatedChart, JevContractError> => {
+  const validated = validateXenonCandidateChart(bars, input)
+  if (Result.isFailure(validated)) return Result.fail(validated.failure)
+  const key = xenonChartCacheKey(bars, input, validated.success)
   const projection = computeAnnotatedChartProjection(bars, input)
+  const cached = getCachedXenonChart(key)
+  if (cached !== undefined) {
+    return Result.succeed({
+      png: Buffer.from(cached.png),
+      pngHash: cached.pngHash,
+      byteLength: cached.png.byteLength,
+      width: ANNOTATED_CHART_WIDTH,
+      height: ANNOTATED_CHART_HEIGHT,
+      bitDepth: ANNOTATED_CHART_BIT_DEPTH,
+      colorType: ANNOTATED_CHART_COLOR_TYPE,
+      paletteSize: 16,
+      projection,
+      dataBase64: cached.dataBase64,
+    })
+  }
   const png = renderProjectedPng(bars, projection, input)
+  const pngHash = sha256(png)
+  const dataBase64 = png.toString('base64')
+  setCachedXenonChart(key, png, pngHash, dataBase64)
   return Result.succeed({
-    png,
-    pngHash: sha256(png),
+    png: Buffer.from(png),
+    pngHash,
     byteLength: png.byteLength,
     width: ANNOTATED_CHART_WIDTH,
     height: ANNOTATED_CHART_HEIGHT,
@@ -702,7 +857,7 @@ export const renderXenonCandidateChart = (
     colorType: ANNOTATED_CHART_COLOR_TYPE,
     paletteSize: 16,
     projection,
-    dataBase64: png.toString('base64'),
+    dataBase64,
   })
 }
 

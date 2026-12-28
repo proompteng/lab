@@ -9,14 +9,20 @@ import {
 import { OrderStatus } from '../broker/alpaca/model'
 import { quantityScale } from '../quantity'
 import {
+  XENON_DIRECTIONAL_WINNER_HOLD_TAGS,
   computeExtendedTargetPriceMicros,
   decodeJevExitEconomicsPolicy,
+  decodeXenonDirectionalWinnerHoldPolicy,
   describeJevExitEconomicsPolicy,
+  evaluateXenonWinnerHoldExtension,
+  isXenonDirectionalWinnerHoldTag,
   jevExitEconomicsCandidates,
   jevExitEconomicsControls,
   resolveEffectiveExitDeadlineMs,
   simulateCausalBracketExit,
   toDynamicExitPolicy,
+  xenonDirectionalWinnerHoldPolicy,
+  xenonDirectionalWinnerHoldPolicyHash,
   type CausalBracketBar,
 } from './exit-economics'
 import { v47EquityPolicyHash, v51EquityPolicyHash, v52Be20Policy, v52EquityPolicyHash } from './v47-equity-policy'
@@ -713,5 +719,146 @@ describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
       completedBarMfeMicros: 0n,
       closeMfeMicros: 0n,
     })
+  })
+})
+
+describe('Xenon directional winner hold extension policy', () => {
+  test('validates policy schema and produces deterministic canonical hash', () => {
+    expect(decodeXenonDirectionalWinnerHoldPolicy(xenonDirectionalWinnerHoldPolicy)).toEqual(
+      xenonDirectionalWinnerHoldPolicy,
+    )
+    expect(xenonDirectionalWinnerHoldPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(xenonDirectionalWinnerHoldPolicy.preserveProtectiveStop).toBe(true)
+    expect(xenonDirectionalWinnerHoldPolicy.minimumFavorableBps).toBe(0)
+    expect(() =>
+      decodeXenonDirectionalWinnerHoldPolicy({
+        ...xenonDirectionalWinnerHoldPolicy,
+        eligibleTags: [],
+      }),
+    ).toThrow()
+    expect(() =>
+      decodeXenonDirectionalWinnerHoldPolicy({
+        ...xenonDirectionalWinnerHoldPolicy,
+        preserveProtectiveStop: false,
+      }),
+    ).toThrow()
+    expect(() =>
+      decodeXenonDirectionalWinnerHoldPolicy({
+        ...xenonDirectionalWinnerHoldPolicy,
+        minimumFavorableBps: -1,
+      }),
+    ).toThrow()
+  })
+
+  test('extends strictly profitable LONG and SHORT directional tags only', () => {
+    for (const tag of XENON_DIRECTIONAL_WINNER_HOLD_TAGS) {
+      expect(isXenonDirectionalWinnerHoldTag(tag)).toBe(true)
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'LONG',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 100_000_001n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' })
+
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'SHORT',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 99_999_999n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' })
+
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'LONG',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 100_000_000n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: false, reason: 'NOT_PROFITABLE' })
+
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'SHORT',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 100_000_001n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: false, reason: 'NOT_PROFITABLE' })
+    }
+
+    for (const ineligibleTag of ['F1_MEGA_HEDGE', 'F3_W1A_L', 'F3_W1A_S', 'F3_W1B_ETF', 'UNKNOWN']) {
+      expect(isXenonDirectionalWinnerHoldTag(ineligibleTag)).toBe(false)
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag: ineligibleTag,
+          side: 'LONG',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 105_000_000n,
+          currentMinute: 120,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: false, reason: 'INELIGIBLE_TAG' })
+    }
+  })
+
+  test('fails closed on alreadyExtended, flatten boundary, invalid prices, and minimumFavorableBps', () => {
+    const base = {
+      tag: 'P2_MID_SEMI',
+      side: 'LONG' as const,
+      entryPriceMicros: 100_000_000n,
+      completedBarCloseMicros: 101_000_000n,
+      currentMinute: 194,
+      flattenMinute: 385,
+      alreadyExtended: false,
+    }
+    expect(evaluateXenonWinnerHoldExtension({ ...base, alreadyExtended: true })).toEqual({
+      extendToFlatten: false,
+      reason: 'ALREADY_EXTENDED',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, currentMinute: 385 })).toEqual({
+      extendToFlatten: false,
+      reason: 'AT_OR_PAST_FLATTEN',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, currentMinute: 390 })).toEqual({
+      extendToFlatten: false,
+      reason: 'AT_OR_PAST_FLATTEN',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, currentMinute: -1 })).toEqual({
+      extendToFlatten: false,
+      reason: 'AT_OR_PAST_FLATTEN',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, entryPriceMicros: 0n })).toEqual({
+      extendToFlatten: false,
+      reason: 'INVALID_PRICE',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, completedBarCloseMicros: -1n })).toEqual({
+      extendToFlatten: false,
+      reason: 'INVALID_PRICE',
+    })
+
+    const thresholdPolicy = { ...xenonDirectionalWinnerHoldPolicy, minimumFavorableBps: 50 }
+    expect(
+      evaluateXenonWinnerHoldExtension({ ...base, completedBarCloseMicros: 100_499_999n }, thresholdPolicy),
+    ).toEqual({ extendToFlatten: false, reason: 'NOT_PROFITABLE' })
+    expect(
+      evaluateXenonWinnerHoldExtension({ ...base, completedBarCloseMicros: 100_500_000n }, thresholdPolicy),
+    ).toEqual({ extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' })
   })
 })

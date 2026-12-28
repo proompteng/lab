@@ -1,4 +1,4 @@
-version: 0.13.7
+version: 0.14.0
 name: agents
 displayName: Agents Control Plane
 description: Minimal Agents control plane with CRDs and native workflow runtime.

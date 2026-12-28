@@ -4,7 +4,7 @@ import { Effect } from 'effect'
 
 import { WRITE_SCOPES, writeAnnotations } from '../constants'
 import { agentsShellErrorFromUnknown } from '../errors'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import { ApplyPatchInputSchema, ApplyPatchOutputSchema, type ApplyPatchInput } from '../schemas'
 import { isInsidePath } from '../workspace-policy'
@@ -46,7 +46,6 @@ export const createPatchTools = (): EffectTool[] => [
     outputSchema: ApplyPatchOutputSchema,
     annotations: writeAnnotations,
     scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([WRITE_SCOPES[0]]),
     handler: (args: ApplyPatchInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => {

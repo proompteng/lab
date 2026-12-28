@@ -2,7 +2,7 @@ import { Effect } from 'effect'
 
 import {
   READ_SCOPES,
-  WRITE_SCOPES,
+  ADMIN_SCOPES,
   destructiveAnnotations,
   openReadOnlyAnnotations,
   shellAnnotations,
@@ -10,7 +10,7 @@ import {
 import { agentsShellErrorFromUnknown } from '../errors'
 import { decodeOutputCursor, jobMetadata, listJobMetadata, readJobOutput } from '../jobs'
 import { asPositiveInteger } from '../limits'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import {
   ExecInputSchema,
@@ -35,8 +35,7 @@ export const createShellTools = (): EffectTool[] => [
     inputSchema: ExecInputSchema,
     outputSchema: ExecutionOutputSchema,
     annotations: shellAnnotations,
-    scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
+    scopes: ADMIN_SCOPES,
     handler: (args: ExecInput, { config, runner, auth }) =>
       Effect.tryPromise({
         try: async () => {
@@ -68,7 +67,6 @@ export const createShellTools = (): EffectTool[] => [
     outputSchema: ExecutionOutputSchema,
     annotations: openReadOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (args: ReadInput, { config, runner, auth }) =>
       Effect.tryPromise({
         try: async () => {
@@ -95,8 +93,7 @@ export const createShellTools = (): EffectTool[] => [
     inputSchema: CancelInputSchema,
     outputSchema: JobMetadataSchema,
     annotations: destructiveAnnotations,
-    scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
+    scopes: ADMIN_SCOPES,
     handler: (args: CancelInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => jsonTextResult(jobMetadata(await runner.cancel(args.jobId, auth))),
@@ -112,7 +109,6 @@ export const createShellTools = (): EffectTool[] => [
     outputSchema: StatusOutputSchema,
     annotations: openReadOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (args: StatusInput, { runner, auth }) =>
       Effect.try({
         try: () => {

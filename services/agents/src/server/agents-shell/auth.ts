@@ -5,7 +5,7 @@ import { createRemoteJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type J
 import { createKubernetesTokenReviewer } from '../../linear-mcp/identity'
 import { createKubernetesClient } from '../kube-types'
 import { verifyDeploymentIdentity } from '../mcp-deployment-identity'
-import { PROTECTED_RESOURCE_PATH, SCOPES } from './constants'
+import { PROTECTED_RESOURCE_PATH } from './constants'
 import type { AgentsShellConfig } from './config'
 
 export type OAuthChallenge = {
@@ -179,7 +179,7 @@ export class AuthVerifier {
         subject: review.username,
         username: podName,
         email: null,
-        scopes: new Set([SCOPES.read, SCOPES.write, SCOPES.admin]),
+        scopes: new Set(this.config.deploymentScopes.get(review.username)),
         payload: { sub: review.username, aud: resource, podUid },
       }
     }
@@ -205,8 +205,8 @@ export class AuthVerifier {
   }
 }
 
-const scopesSatisfied = (auth: AuthContext, acceptedScopes: string[]) =>
-  acceptedScopes.some((scope) => auth.scopes.has(scope))
+export const scopesSatisfied = (auth: AuthContext, acceptedScopes: string[]) =>
+  !auth.authError && acceptedScopes.some((scope) => auth.scopes.has(scope))
 
 export const requireScopes = (auth: AuthContext, acceptedScopes: string[]) => {
   if (auth.authError) {

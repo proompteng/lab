@@ -1,9 +1,9 @@
 import { Effect } from 'effect'
 
-import { READ_SCOPES, WRITE_SCOPES, destructiveAnnotations, openReadOnlyAnnotations } from '../constants'
+import { ADMIN_SCOPES, destructiveAnnotations, openReadOnlyAnnotations } from '../constants'
 import { normalizeCliArgs, requireReadOnlyKubectlArgs } from '../cli-policy'
 import { agentsShellErrorFromUnknown } from '../errors'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import { CliInputSchema, CommandResultSchema, type CliInput } from '../schemas'
 
@@ -16,8 +16,7 @@ export const createKubectlTools = (): EffectTool[] => [
     inputSchema: CliInputSchema,
     outputSchema: CommandResultSchema,
     annotations: openReadOnlyAnnotations,
-    scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
+    scopes: ADMIN_SCOPES,
     handler: (args: CliInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => {
@@ -48,8 +47,7 @@ export const createKubectlTools = (): EffectTool[] => [
     inputSchema: CliInputSchema,
     outputSchema: CommandResultSchema,
     annotations: destructiveAnnotations,
-    scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
+    scopes: ADMIN_SCOPES,
     handler: (args: CliInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => {

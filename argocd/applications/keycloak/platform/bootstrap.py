@@ -215,6 +215,8 @@ def build_cimd_profile_and_policy(cimd_config: dict, resource_urls: list[str]) -
     profile_name = cimd_config["profileName"]
     policy_name = cimd_config["policyName"]
     trusted_domains = list(cimd_config.get("trustedDomains", []))
+    redirect_domains = list(cimd_config.get("redirectDomains", []))
+    metadata_uri_domains = list(dict.fromkeys([*trusted_domains, *redirect_domains]))
     profile = {
         "name": profile_name,
         "description": "Allow OAuth 2.1 CIMD clients from trusted MCP domains with mandatory PKCE S256 and RFC 8707 resource indicators.",
@@ -223,7 +225,7 @@ def build_cimd_profile_and_policy(cimd_config: dict, resource_urls: list[str]) -
                 "executor": "client-id-metadata-document",
                 "configuration": {
                     "cimd-allow-http-scheme": False,
-                    "cimd-allow-permitted-domains": trusted_domains,
+                    "cimd-allow-permitted-domains": metadata_uri_domains,
                     "cimd-restrict-same-domain": False,
                     "only-allow-confidential-client": False,
                     "cimd-resource-indicator-allow-list": resource_urls,

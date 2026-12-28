@@ -3,7 +3,7 @@ import { Data, Effect, Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { equityClockSession } from '@/src/equity-hours'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
@@ -21,12 +21,19 @@ import {
   JevSourceExclusion,
   usablePreparedJevBatchInferences,
 } from '@/src/jev/batch'
+import { decideJevEntryWithPostInferencePolicy } from '@/src/jev/decision'
 import { entryCapacity } from '@/src/jev/entry-capacity'
+import {
+  compositeReversalDriftShadowCandidate,
+  v59EvidenceDriftP2ReversalShadowCandidate,
+} from '@/src/jev/entry-invalidation'
 import { entryInferenceAvailableAt } from '@/src/jev/evidence'
+import { isJevProtocolV58, isJevProtocolV59 } from '@/src/jev/protocol-features'
 import { JevResolutionStatus } from '@/src/jev/resolution'
 import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from '@/src/jev/protocol-schema'
+import { compareJevEntryWithEvidenceShadow, type JevEntryEvidenceShadowComparison } from '@/src/jev/runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
 import { reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
 import {
@@ -49,9 +56,14 @@ import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
 import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
-import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
+import {
+  decodeRegisteredJevExecutionDecisionDocument,
+  isSnapshotExecutionMarketDataBinding,
+  reconstructBoundIntradaySnapshot,
+} from '@/src/shadow-decision-contract'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { isIntradayAlphaTarget, type ProtectedEntryTarget } from '@/src/strategy/runtime-decision'
 import {
   planXenonProtectiveBracket,
   usdToMicros,
@@ -63,6 +75,7 @@ import {
   jevAuditSleeve,
   type AuditJevEvaluation,
   type AuditSkippedEntry,
+  type EntryEvidenceDriftShadow,
 } from '@/tools/reports/live-profitability/evidence'
 import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
@@ -273,6 +286,8 @@ interface V59DecisionAuditContext {
   readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
   readonly usableBySymbol: ReadonlySet<string>
   readonly basketDroppedReasons: Readonly<Record<string, string>>
+  readonly p2SingleLegShadow: Result.Result.Success<ReturnType<typeof decideJevEntryWithPostInferencePolicy>> | null
+  readonly hasFilledP2InWindow: boolean
   readonly fullOrders: readonly XenonPlannedEnterOrder[]
   readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['observation']
   readonly plan: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['plan']
@@ -280,6 +295,62 @@ interface V59DecisionAuditContext {
     string,
     Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>['featureContexts'][number]
   >
+}
+
+const isP2MidTag = (tag: string | undefined): boolean => tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
+
+export const evaluateRetainedEntryEvidenceDriftShadow = (
+  document: NonNullable<ReturnType<typeof verifyAuditDecision>>,
+): JevEntryEvidenceShadowComparison | undefined => {
+  if (!document.dispatchable || !('strategyDecision' in document)) {
+    return undefined
+  }
+  const target = document.strategyDecision
+  if (
+    target?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+    target.selectedSymbols.length === 0 ||
+    isIntradayAlphaTarget(target)
+  ) {
+    return undefined
+  }
+  const protocol = target.evidence.observation.protocol
+  if (protocol.schemaVersion === 'bayn.jev.protocol.v38' || protocol.schemaVersion === 'bayn.jev.protocol.v39') {
+    return undefined
+  }
+  const candidate = isJevProtocolV59(protocol)
+    ? v59EvidenceDriftP2ReversalShadowCandidate
+    : isJevProtocolV58(protocol)
+      ? undefined
+      : compositeReversalDriftShadowCandidate
+  if (candidate === undefined) return undefined
+
+  const pricingBinding = document.bindings.executionMarketData
+  const decisionBinding = document.bindings.decisionMarketData ?? pricingBinding
+  if (!isSnapshotExecutionMarketDataBinding(decisionBinding) || !isSnapshotExecutionMarketDataBinding(pricingBinding)) {
+    return undefined
+  }
+  const hasDedicatedPricing = document.bindings.decisionMarketData !== undefined
+  const decisionRows = document.decisionMarketDataRows ?? target.evidence.observation.rows
+  const pricingRows = hasDedicatedPricing ? document.executionMarketDataRows : decisionRows
+  if (pricingRows === undefined) return undefined
+
+  const decisionSnapshot = reconstructBoundIntradaySnapshot(decisionBinding, decisionRows)
+  const pricingSnapshot = hasDedicatedPricing
+    ? reconstructBoundIntradaySnapshot(pricingBinding, pricingRows)
+    : decisionSnapshot
+  if (decisionSnapshot === undefined || pricingSnapshot === undefined) return undefined
+
+  // Guarded above: v38/v39 are excluded and verifyAuditDecision binds candidate request protocols to observation.protocol.
+  const compared = compareJevEntryWithEvidenceShadow(
+    target as ProtectedEntryTarget,
+    decisionSnapshot,
+    pricingSnapshot,
+    candidate,
+  )
+  if (Result.isFailure(compared) || compared.success.comparison.controlOutcome !== 'ADMITTED') {
+    return undefined
+  }
+  return compared.success.comparison
 }
 
 const extractXenonV59DecisionAudit = (
@@ -430,6 +501,29 @@ const extractXenonV59DecisionAudit = (
     equityMicros,
     ...(reconciled ? { reconciledFills: filledSet } : {}),
   })
+  const hasFilledP2InWindow = ordersForBasket.some(
+    (order) =>
+      isP2MidTag(order.tag) &&
+      (reconciled
+        ? filledSet.has(order.symbol) && heldDirectionBySymbol.get(order.symbol) === order.side
+        : filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
+  )
+  const p2SingleLegShadowResult =
+    target.evidence.batchResult === undefined
+      ? null
+      : decideJevEntryWithPostInferencePolicy(
+          {
+            observation: target.evidence.observation,
+            batchPlan: target.evidence.batchPlan,
+            batchResult: target.evidence.batchResult,
+            decidedAt: target.decidedAt,
+          },
+          { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+        )
+  const p2SingleLegShadow =
+    p2SingleLegShadowResult !== null && Result.isSuccess(p2SingleLegShadowResult)
+      ? p2SingleLegShadowResult.success
+      : null
 
   const jevEvaluations: AuditJevEvaluation[] = []
   for (const order of ordersForBasket) {
@@ -458,6 +552,19 @@ const extractXenonV59DecisionAudit = (
       barCloseAt,
       decidedAt: target.decidedAt,
       ...(requestHash === undefined ? {} : { requestHash }),
+      ...(p2SingleLegShadow === null
+        ? {}
+        : {
+            p2SingleLegShadowSelected:
+              p2SingleLegShadow.selectedSymbols.includes(order.symbol) &&
+              (order.side === 'LONG'
+                ? (p2SingleLegShadow.targetWeights[order.symbol] ?? 0) > 0
+                : (p2SingleLegShadow.targetWeights[order.symbol] ?? 0) < 0),
+            ...(p2SingleLegShadow.postInferencePolicyHash === null
+              ? {}
+              : { p2SingleLegShadowPolicyHash: p2SingleLegShadow.postInferencePolicyHash }),
+            p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(order.tag) && hasFilledP2InWindow,
+          }),
     })
   }
 
@@ -466,6 +573,8 @@ const extractXenonV59DecisionAudit = (
     activeBySymbol,
     usableBySymbol,
     basketDroppedReasons: basketResult.droppedReasons,
+    p2SingleLegShadow,
+    hasFilledP2InWindow,
     fullOrders,
     observation,
     plan,
@@ -960,8 +1069,9 @@ const readDecisions = (
           sleeve = target.phase
         }
         const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
+        let v59Context: V59DecisionAuditContext | null = null
         if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          const v59Context =
+          v59Context =
             sleeve === 'JEV_V59'
               ? extractXenonV59DecisionAudit(
                   document.bindings.cycleId,
@@ -1008,6 +1118,10 @@ const readDecisions = (
             if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
           }
         }
+        const driftShadowComparison =
+          target.schemaVersion === 'bayn.jev-entry-target.v7'
+            ? evaluateRetainedEntryEvidenceDriftShadow(document)
+            : undefined
         for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
           const id = document.orderedIntentIds[index]
           if (id === undefined) {
@@ -1046,6 +1160,21 @@ const readDecisions = (
             : undefined
           const decidedAt =
             isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+          const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
+          const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
+            driftShadowComparison !== undefined && driftShadowSymbol !== undefined
+              ? {
+                  candidateId: driftShadowComparison.candidateId,
+                  policyHash: driftShadowComparison.candidatePolicyHash,
+                  comparisonHash: driftShadowComparison.contentHash,
+                  admitted: driftShadowComparison.shadowOutcome === 'ADMITTED',
+                  rejectionKind: driftShadowComparison.shadowRejectionKind,
+                  rejectedSymbol: driftShadowComparison.shadowRejectedSymbol,
+                  observationAnchorKind: driftShadowSymbol.evaluation?.observationAnchorKind ?? null,
+                  pricingAnchorKind: driftShadowSymbol.evaluation?.pricingAnchorKind ?? null,
+                  originatingSignalMinute: driftShadowSymbol.originatingSignalMinute,
+                }
+              : undefined
           entries.push({
             id,
             sleeve,
@@ -1060,6 +1189,20 @@ const readDecisions = (
             ...(xenonTag === undefined ? {} : { xenonTag }),
             ...(barCloseAt === undefined ? {} : { barCloseAt }),
             ...(decidedAt === undefined ? {} : { decidedAt }),
+            ...(v59Context?.p2SingleLegShadow == null
+              ? {}
+              : {
+                  p2SingleLegShadowSelected:
+                    v59Context.p2SingleLegShadow.selectedSymbols.includes(leg.symbol) &&
+                    (leg.side === OrderSide.Buy
+                      ? (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) > 0
+                      : (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) < 0),
+                  ...(v59Context.p2SingleLegShadow.postInferencePolicyHash === null
+                    ? {}
+                    : { p2SingleLegShadowPolicyHash: v59Context.p2SingleLegShadow.postInferencePolicyHash }),
+                  p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(xenonTag) && v59Context.hasFilledP2InWindow,
+                }),
+            ...(evidenceDriftShadow === undefined ? {} : { evidenceDriftShadow }),
           })
         }
       }
@@ -1454,6 +1597,29 @@ const readSession = (
       ORDER BY o.content_hash
     `.pipe(readBrokerKeys)
 
+    const entryIds = entries.map(({ id }) => id)
+    const intentOutcomes =
+      entryIds.length === 0
+        ? []
+        : yield* sql`
+      SELECT intent_id AS id, terminal_outcome AS "terminalOutcome"
+      FROM intents
+      WHERE account_id=${account} AND intent_id=ANY(${entryIds}::text[])
+        AND terminal_outcome IS NOT NULL AND updated_at<${endAt}
+    `.pipe(
+            read(
+              Schema.Struct({
+                id: Entry.fields.id,
+                terminalOutcome: Schema.NullOr(Schema.Enum(TerminalOutcome)),
+              }),
+            ),
+          )
+    const outcomeByIntentId = new Map(intentOutcomes.map((row) => [row.id, row.terminalOutcome]))
+    const attributedEntries = entries.map((entry) => {
+      const outcome = outcomeByIntentId.get(entry.id)
+      return outcome === undefined || outcome === null ? entry : { ...entry, intentTerminalOutcome: outcome }
+    })
+
     const sessionEnd = endAt.toISOString()
     return {
       date,
@@ -1464,7 +1630,7 @@ const readSession = (
       openingPositions,
       positionMarks,
       reconciliation,
-      entries,
+      entries: attributedEntries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
       ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
       orders,
