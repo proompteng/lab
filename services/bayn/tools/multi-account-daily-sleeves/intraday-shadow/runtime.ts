@@ -133,7 +133,8 @@ const alarm = restate.serde.json.schema<number>({ type: 'integer' })
 
 const arm = async (ctx: Context, due: number) => {
   const now = await ctx.date.now()
-  const at = Math.max(now, due)
+  const previous = await ctx.get<number>('next')
+  const at = Math.max(now, due, previous === null ? now : previous + 1)
   ctx.set('next', at)
   ctx.genericSend({
     service: shadowService,
@@ -141,7 +142,7 @@ const arm = async (ctx: Context, due: number) => {
     key: shadowKey,
     parameter: at,
     inputSerde: alarm,
-    delay: at - now,
+    delay: Math.max(0, at - now),
     idempotencyKey: 'shadow-' + at,
   })
   return at
@@ -376,6 +377,7 @@ export const shadowHandlers = (market: Market) => {
           }
           const result = warm?.key === key && recorded?.historyHash === warm.hash ? recorded : null
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
+            stage = 'audit'
             const prices = await auditPrices(result, async (at, names) => {
               const entries: [string, ShadowQuote | null][] = []
               for (const name of names) {
@@ -390,6 +392,7 @@ export const shadowHandlers = (market: Market) => {
           } else if (result === null) await conclude(ctx, day.session, null, {})
         }
         if (window === null || now >= closeTime(window.day)) {
+          stage = 'calendar'
           const calendar = await ctx.run(
             'calendar',
             () =>
@@ -405,6 +408,7 @@ export const shadowHandlers = (market: Market) => {
           ctx.clear('loading')
           ctx.clear('warm')
           ctx.clear('prefix')
+          ctx.clear('pending')
           ctx.clear('fault')
         }
         const { day } = window
@@ -432,8 +436,14 @@ export const shadowHandlers = (market: Market) => {
           ctx.set(key, journal)
           ctx.set('latest', day.session)
         }
+        const currentNow = await ctx.date.now()
+        if (currentNow >= closeTime(day)) {
+          ctx.clear('fault')
+          await arm(ctx, closeTime(day) + 20 * minuteMs)
+          return
+        }
         const after = journal.cuts.at(-1)?.through ?? -1
-        const through = cutAt(day, await ctx.date.now())
+        const through = cutAt(day, currentNow)
         if (through <= after) {
           ctx.clear('fault')
           await arm(ctx, dueAfter(day, after))
@@ -574,9 +584,17 @@ export const shadowHandlers = (market: Market) => {
   }
 }
 
-export const makeIntradayShadow = (market: Market, hooks: readonly restate.HooksProvider[] = []) =>
-  restate.object({
+export const makeIntradayShadow = (market: Market, hooks: readonly restate.HooksProvider[] = []) => {
+  const handlers = shadowHandlers(market)
+  return restate.object({
     name: shadowService,
     options: { inactivityTimeout: 90_000, abortTimeout: 15_000, enableLazyState: true, hooks: [...hooks] },
-    handlers: shadowHandlers(market),
+    handlers: {
+      ...handlers,
+      ensureScheduled: restate.handlers.object.exclusive(
+        { idempotencyRetention: 0, journalRetention: 0 },
+        handlers.ensureScheduled,
+      ),
+    },
   })
+}
