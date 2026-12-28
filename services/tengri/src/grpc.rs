@@ -1025,14 +1025,15 @@ impl MicroVmControlPlane for ControlPlane {
     ) -> Result<Response<CodexThread>, Status> {
         let principal = self.authorize(&request, "CreateCodexThread").await?;
         let request = request.into_inner();
-        let options = CodexOptions::parse(request.model, request.reasoning_effort)
-            .map_err(Status::invalid_argument)?;
+        let options =
+            CodexOptions::parse(request.model, request.reasoning_effort, request.fast_mode)
+                .map_err(Status::invalid_argument)?;
         let snapshot = self
             .guest(&principal, &request.agent_id, "")
             .await?
             .codex_call_with_sequence(
                 "thread/start",
-                json!({
+                options.with_speed(json!({
                     "model": options.model,
                     "config": options.thread_config(),
                     "cwd": "/workspace",
@@ -1042,7 +1043,7 @@ impl MicroVmControlPlane for ControlPlane {
                     "sandbox": "danger-full-access",
                     "ephemeral": false,
                     "experimentalRawEvents": false,
-                }),
+                })),
             )
             .await
             .map_err(map_guest_error)?;
@@ -1101,8 +1102,12 @@ impl MicroVmControlPlane for ControlPlane {
         validate_codex_operation(&request.operation_id)?;
         validate_codex_id(&request.thread_id)?;
         validate_codex_message(&request.text, &request.images)?;
-        CodexOptions::parse(request.model.clone(), request.reasoning_effort.clone())
-            .map_err(Status::invalid_argument)?;
+        CodexOptions::parse(
+            request.model.clone(),
+            request.reasoning_effort.clone(),
+            request.fast_mode,
+        )
+        .map_err(Status::invalid_argument)?;
         self.agent_access(&principal, &request.agent_id, &request.operation_id)
             .await?;
         let input = crate::runs::Input {
@@ -1112,6 +1117,7 @@ impl MicroVmControlPlane for ControlPlane {
             text: request.text.clone(),
             model: request.model.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
+            fast_mode: request.fast_mode,
             images: request
                 .images
                 .iter()

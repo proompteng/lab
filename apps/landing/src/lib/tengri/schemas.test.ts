@@ -57,6 +57,10 @@ describe('Tengri BFF action schema', () => {
       accepts({ ...action, model: 'gpt-6.3-astra', reasoningEffort: 'persistent' })
       rejects({ ...action, model: 'gpt-6.3-astra\n' })
       rejects({ ...action, reasoningEffort: 'unbounded' })
+      accepts({ ...action, fastMode: false })
+      accepts({ ...action, fastMode: true })
+      rejects({ ...action, fastMode: 'priority' })
+      rejects({ ...action, serviceTier: 'priority' })
     }
   })
 
@@ -65,6 +69,7 @@ describe('Tengri BFF action schema', () => {
     accepts(action)
     rejects({ ...action, model: 'gpt-6.3-astra' })
     rejects({ ...action, reasoningEffort: 'high' })
+    rejects({ ...action, fastMode: true })
   })
 
   test('editor logout revocation cannot select another owner', () => {
