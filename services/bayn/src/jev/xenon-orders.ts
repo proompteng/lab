@@ -417,7 +417,12 @@ export const fundXenonEntry = (
           return null
         if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
         entry = BigInt(decision.entryLimitPriceMicros)
-        antiChaseReferenceMicros = BigInt(decision.anchorPriceMicros)
+        antiChaseReferenceMicros =
+          tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
+            ? short
+              ? bid
+              : ask
+            : BigInt(decision.anchorPriceMicros)
         tradeAnchoredEntryDecision = decision
       } else {
         if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
@@ -624,9 +629,20 @@ export const compareXenonEntryExecutionShadow = (
   JevContractError
 > =>
   Result.gen(function* () {
-    const control = yield* fundXenonEntry(observation, order, availableSharesFor, options)
-    const candidate = yield* fundXenonEntry(observation, order, availableSharesFor, {
+    if (options?.executionParityMode !== undefined && options.executionParityMode !== 'v59_bundle_l1_l2t10_l3_g2') {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Xenon entry execution shadow comparison requires v59_bundle_l1_l2t10_l3_g2, got ${options.executionParityMode}`,
+        }),
+      )
+    }
+    const v59Options: XenonFundingOptions = {
       ...options,
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }
+    const control = yield* fundXenonEntry(observation, order, availableSharesFor, v59Options)
+    const candidate = yield* fundXenonEntry(observation, order, availableSharesFor, {
+      ...v59Options,
       tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
     })
     const controlEntryLimitMicros = fundedEntryLimitMicros(control)
