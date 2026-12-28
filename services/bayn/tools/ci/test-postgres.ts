@@ -2,7 +2,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { localPostgresTestUrl, removePostgresTestDatabases } from '@/tools/ci/postgres-test-databases'
+import {
+  createMigratedPostgresTemplate,
+  dropPostgresDatabase,
+  localPostgresTestUrl,
+  removePostgresTestDatabases,
+} from '@/tools/ci/postgres-test-databases'
 import timings from '@/tools/ci/ci-postgres-timings.json'
 
 export const postgresIntegrationFiles: readonly string[] = [
@@ -266,10 +271,16 @@ export const mergeRecordedTimings = (
 export const formatTimingsSnapshot = (files: Readonly<Record<string, number>>): string =>
   `${JSON.stringify({ version: 1, files }, null, 2)}\n`
 
+export type RunTaskPlanHooks = {
+  readonly beforeConcurrent?: () => Promise<void>
+  readonly afterConcurrent?: () => Promise<void>
+}
+
 export const runTaskPlan = async (
   plan: ShardTaskPlan,
   workers: number,
   executeTask: (task: PostgresTestTask, workerId: number) => Promise<TaskExecutionResult>,
+  hooks?: RunTaskPlanHooks,
 ): Promise<{
   readonly results: readonly TaskExecutionResult[]
   readonly exitCode: number
@@ -286,24 +297,44 @@ export const runTaskPlan = async (
     }
   }
 
-  const concurrency = Math.min(Math.max(1, Math.trunc(workers)), plan.concurrent.length)
-  let cursor = 0
-  const workerRuns = Array.from({ length: concurrency }, async (_, offset) => {
-    const workerId = offset + 1
-    while (true) {
-      const nextIndex = cursor
-      cursor += 1
-      const task = plan.concurrent[nextIndex]
-      if (task === undefined) break
+  if (plan.concurrent.length > 0) {
+    let prepared = false
+    try {
+      await hooks?.beforeConcurrent?.()
+      prepared = true
+    } catch (error: unknown) {
+      errors.push(error)
+    }
+
+    if (prepared) {
       try {
-        results.push(await executeTask(task, workerId))
-      } catch (error: unknown) {
-        errors.push(error)
+        const concurrency = Math.min(Math.max(1, Math.trunc(workers)), plan.concurrent.length)
+        let cursor = 0
+        const workerRuns = Array.from({ length: concurrency }, async (_, offset) => {
+          const workerId = offset + 1
+          while (true) {
+            const nextIndex = cursor
+            cursor += 1
+            const task = plan.concurrent[nextIndex]
+            if (task === undefined) break
+            try {
+              results.push(await executeTask(task, workerId))
+            } catch (error: unknown) {
+              errors.push(error)
+            }
+          }
+        })
+
+        await Promise.allSettled(workerRuns)
+      } finally {
+        try {
+          await hooks?.afterConcurrent?.()
+        } catch (error: unknown) {
+          errors.push(error)
+        }
       }
     }
-  })
-
-  await Promise.allSettled(workerRuns)
+  }
 
   const failed = results.find((result) => result.exitCode !== 0)
   const exitCode = failed !== undefined ? failed.exitCode : errors.length > 0 ? 1 : 0
@@ -337,6 +368,7 @@ const executePostgresTask = async (
     readonly shardLabel: string
     readonly testUrl: URL
     readonly recordTimings: boolean
+    readonly migratedTemplate: string | undefined
   },
 ): Promise<TaskExecutionResult> => {
   const directory = mkdtempSync(join(tmpdir(), 'bayn-postgres-results-'))
@@ -356,9 +388,15 @@ const executePostgresTask = async (
   let verifyStderr = ''
 
   try {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, BAYN_TEST_POSTGRES_FILE_PREFIX: prefix }
+    if (workerId > 0 && options.migratedTemplate !== undefined) {
+      childEnv['BAYN_TEST_POSTGRES_MIGRATED_TEMPLATE'] = options.migratedTemplate
+    } else {
+      delete childEnv['BAYN_TEST_POSTGRES_MIGRATED_TEMPLATE']
+    }
     const child = Bun.spawn([...buildBunTestArgs(task, report, timingFile)], {
       cwd: options.cwd,
-      env: { ...process.env, BAYN_TEST_POSTGRES_FILE_PREFIX: prefix },
+      env: childEnv,
       stdout: 'pipe',
       stderr: 'pipe',
     })
@@ -440,13 +478,34 @@ const main = async () => {
     `PostgreSQL shard ${parsed.shard}: ${assigned.files.length}/${postgresIntegrationFiles.length} files, estimated ${assigned.milliseconds}ms (${plan.exclusive.length} serial, ${plan.concurrent.length} concurrent x ${workers} workers)`,
   )
 
-  const outcome = await runTaskPlan(plan, workers, (task, workerId) =>
-    executePostgresTask(task, workerId, {
-      cwd,
-      shardLabel: parsed.shard,
-      testUrl,
-      recordTimings,
-    }),
+  let shardTemplate: string | undefined
+  const outcome = await runTaskPlan(
+    plan,
+    workers,
+    (task, workerId) =>
+      executePostgresTask(task, workerId, {
+        cwd,
+        shardLabel: parsed.shard,
+        testUrl,
+        recordTimings,
+        migratedTemplate: shardTemplate,
+      }),
+    {
+      beforeConcurrent: async () => {
+        const startedAt = performance.now()
+        shardTemplate = await createMigratedPostgresTemplate(testUrl)
+        console.log(
+          `[postgres ${parsed.shard}] ready migrated template ${shardTemplate} (${Math.round(performance.now() - startedAt)}ms)`,
+        )
+      },
+      afterConcurrent: async () => {
+        if (shardTemplate !== undefined) {
+          const toDrop = shardTemplate
+          shardTemplate = undefined
+          await dropPostgresDatabase(testUrl, toDrop)
+        }
+      },
+    },
   )
 
   if (recordTimings) {

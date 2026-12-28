@@ -45,7 +45,7 @@ import {
 import { IsoDateSchema } from '../schemas'
 import { initialState, type RuntimeState } from '../runtime-state'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -567,14 +567,7 @@ describePostgres('Durable per-account broker observations', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const schema = makeRuntime(url)
-      try {
-        await schema.runPromise(postgresMigrations)
-      } finally {
-        await schema.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(testUrl)
   })
   beforeEach(async () => {
     cacheFixture = valkeyFixture()

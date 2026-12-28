@@ -55,9 +55,8 @@ import { unusedEntryExpiresAt } from './cycle/entry-admission'
 import { makeCycleReadPrograms } from './cycle/store/read-program'
 import { cycleDecisionStoreEvidence } from './cycle/store/decision-contract'
 import { PostgresClientLive } from './db/postgres-client'
-import { postgresMigrations } from './db/postgres-migrations'
 import { baynTestPostgresUrl } from './test-environment.test-support'
-import { prepareClonedPostgres, type PostgresTestTemplate } from './testing/postgres-template.test-support'
+import { prepareMigratedPostgres, type PostgresTestTemplate } from './testing/postgres-template.test-support'
 
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from './cycle/model'
 import { makeCycleDraft } from './cycle/construction'
@@ -658,14 +657,7 @@ const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test
 let migratedTemplate: PostgresTestTemplate | undefined
 beforeAll(async () => {
   if (baynTestPostgresUrl === undefined) return
-  migratedTemplate = await prepareClonedPostgres(baynTestPostgresUrl, async (url) => {
-    const runtime = ManagedRuntime.make(postgresLayer(url))
-    try {
-      await runtime.runPromise(postgresMigrations)
-    } finally {
-      await runtime.dispose()
-    }
-  })
+  migratedTemplate = await prepareMigratedPostgres(baynTestPostgresUrl)
 })
 afterAll(async () => migratedTemplate?.dispose())
 

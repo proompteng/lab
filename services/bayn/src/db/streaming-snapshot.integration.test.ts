@@ -18,15 +18,18 @@ import { loadIntradaySnapshot } from '../observe-composition/intraday-market-dat
 import originalSimulationTable from '../../migrations/0068_simulated_snapshot_references'
 import mixedMarketReplayMigration from '../../migrations/0120_mixed_market_replay'
 import { canonicalHashV1Result } from '../hash'
-import { resetAndMigratePostgresSchema, resetPublicSchema } from '../testing/postgres-schema.test-support'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
+import { prepareMigratedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55439/bayn_streaming_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
-const postgres = PostgresClientLive({
-  operationTimeoutMs: 5000,
-  postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
-})
-const makeRuntime = () => ManagedRuntime.make(postgres.pipe(Layer.provideMerge(NodeServices.layer)))
+const makePostgres = (url: string) =>
+  PostgresClientLive({
+    operationTimeoutMs: 5000,
+    postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+  })
+const makeRuntime = (url = testUrl) =>
+  ManagedRuntime.make(makePostgres(url).pipe(Layer.provideMerge(NodeServices.layer)))
 const fixture = streamingFixture()
 const insert = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
@@ -38,21 +41,40 @@ const insert = Effect.gen(function* () {
 
 describePostgres('PostgreSQL streaming decision source evidence', () => {
   let runtime: ReturnType<typeof makeRuntime>
-  beforeAll(() => {
+  let template: PostgresTestTemplate
+  beforeAll(async () => {
     const parsed = new URL(testUrl)
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
       throw new Error('Streaming integration tests require a local _test database')
     runtime = makeRuntime()
+    template = await prepareMigratedPostgres(testUrl)
   })
-  const migrateSchema = resetAndMigratePostgresSchema
+  const runMigrated = async <A, E>(
+    effect: Effect.Effect<A, E, Layer.Success<ReturnType<typeof makePostgres>> | NodeServices.NodeServices>,
+  ): Promise<A> => {
+    const database = await template.clone()
+    const clonedRuntime = makeRuntime(database.url)
+    try {
+      return await clonedRuntime.runPromise(effect)
+    } finally {
+      try {
+        await clonedRuntime.dispose()
+      } finally {
+        await database.dispose()
+      }
+    }
+  }
   afterAll(async () => {
-    await runtime?.dispose()
+    try {
+      await runtime?.dispose()
+    } finally {
+      await template?.dispose()
+    }
   })
 
   test('mixed-source cutover preserves immutable old evidence and rejects new retired writes', async () => {
-    await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const fixture = simulationFixture()
         const market = yield* makeSimulatedMarketData(fixture.source, Effect.succeed(fixture.cursor))
@@ -236,9 +258,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     'simulation recovers only its committed source (technical configured: %s)',
     async (technical) => {
       const fixture = simulationFixture(undefined, technical ? 'torghut.technical-features.v1' : undefined)
-      const result = await runtime.runPromise(
+      const result = await runMigrated(
         Effect.gen(function* () {
-          yield* migrateSchema
           const sql = yield* PgClient.PgClient
           const market = yield* makeSimulatedMarketData(fixture.source, Effect.succeed(fixture.cursor))
           const snapshot = yield* market.loadSnapshot(fixture.query)
@@ -299,9 +320,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
   )
 
   test('only recovers an exact committed cut and rolls evidence back with a failed decision transaction', async () => {
-    const result = await runtime.runPromise(
+    const result = await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const missing = yield* Effect.exit(recoverStreamingSnapshotReference(fixture.snapshot.manifest))
         yield* Effect.exit(sql.withTransaction(insert.pipe(Effect.andThen(Effect.fail('decision rejected')))))
@@ -321,9 +341,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
   })
 
   test('rejects incomplete manifests and every mutation of saved source evidence', async () => {
-    const result = await runtime.runPromise(
+    const result = await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const incomplete =
           yield* Effect.exit(sql`INSERT INTO streaming_snapshot_references (snapshot_id,schema_version,content_hash,observed_at,manifest)
@@ -354,9 +373,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
       },
       query,
     )
-    await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const live = StreamingIntradayMarketDataLive.pipe(
           Layer.provide(Layer.succeed(PgClient.PgClient, sql)),
@@ -396,9 +414,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
   })
 
   test('verifies a consumed Kafka cut and rejects forged rows through the canonical adapter', async () => {
-    const result = await runtime.runPromise(
+    const result = await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const live = StreamingIntradayMarketDataLive.pipe(
           Layer.provide(Layer.succeed(PgClient.PgClient, sql)),

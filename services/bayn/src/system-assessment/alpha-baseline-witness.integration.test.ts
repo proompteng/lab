@@ -13,7 +13,6 @@ import {
   recordNativeAlphaBaselinePreparation,
 } from '../db/alpha-baseline-preparation-postgres'
 import { PostgresClientLive } from '../db/postgres-client'
-import { postgresMigrations } from '../db/postgres-migrations'
 import { canonicalJsonV1Result, sha256 } from '../hash'
 import { JevAwaitingEvidence } from '../jev/runtime'
 import { regularEquitySessions } from '../market-hours'
@@ -29,7 +28,7 @@ import {
 import { makeIntradayAlphaEntryQuery } from '../strategy/intraday-alpha/runtime'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -190,14 +189,7 @@ postgres('committed prospective alpha baseline preparation', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareClonedPostgres(baynTestPostgresUrl ?? '', async (url) => {
-      const setup = makeRuntime(url)
-      try {
-        await setup.runPromise(postgresMigrations)
-      } finally {
-        await setup.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(baynTestPostgresUrl ?? '')
   }, 30000)
   beforeEach(async () => {
     database = await template.clone()

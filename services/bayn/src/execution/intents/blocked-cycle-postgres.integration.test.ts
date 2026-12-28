@@ -38,11 +38,10 @@ import {
   legacyV1CompletedRestrictionReason,
 } from '../../execution/mandate'
 import { PostgresClientLive } from '../../db/postgres-client'
-import { postgresMigrations } from '../../db/postgres-migrations'
 import { canonicalHashV1Result } from '../../hash'
 import { baynTestPostgresUrl } from '../../test-environment.test-support'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../../testing/postgres-template.test-support'
@@ -338,14 +337,7 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
   let runtime: ReturnType<typeof makeRuntime>
 
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const migrated = makeRuntime(url)
-      try {
-        await migrated.runPromise(postgresMigrations)
-      } finally {
-        await migrated.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(testUrl)
   })
 
   beforeEach(async () => {

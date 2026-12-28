@@ -3,12 +3,11 @@ import { PgClient } from '@effect/sql-pg'
 import { NodeServices } from '@effect/platform-node'
 import { Deferred, Effect, Exit, Fiber, FileSystem, Layer, ManagedRuntime, Redacted, Result, Schema } from 'effect'
 
-import { postgresMigrations } from '../db/postgres-migrations'
 import { marketCalendarQueryFromSession } from '../cycle/runner/calendar-decisions'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -147,14 +146,7 @@ postgres('replayed operational source records', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareClonedPostgres(baynTestPostgresUrl ?? '', async (url) => {
-      const schema = makeRuntime(url)
-      try {
-        await schema.runPromise(postgresMigrations)
-      } finally {
-        await schema.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(baynTestPostgresUrl ?? '')
   }, 30000)
   beforeEach(async () => {
     database = await template.clone()

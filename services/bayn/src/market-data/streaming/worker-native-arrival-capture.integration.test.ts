@@ -23,7 +23,6 @@ import {
   Schema,
 } from 'effect'
 
-import { postgresMigrations } from '../../db/postgres-migrations'
 import { readNativeArrivalEpoch } from '../../db/native-arrival-postgres'
 import { PostgresClientLive } from '../../db/postgres-client'
 import { MarketChangeReason } from '../../execution/events'
@@ -40,7 +39,7 @@ import { strictParseOptions } from '../../schemas'
 import { baynTestPostgresUrl } from '../../test-environment.test-support'
 import { nativeReplayFixture } from '../../testing/retained-replay-fixture'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../../testing/postgres-template.test-support'
@@ -286,14 +285,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
   let runtime: ReturnType<typeof makeRuntime>
 
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const initializer = makeRuntime(url)
-      try {
-        await initializer.runPromise(postgresMigrations)
-      } finally {
-        await initializer.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(testUrl)
   })
 
   beforeEach(async () => {

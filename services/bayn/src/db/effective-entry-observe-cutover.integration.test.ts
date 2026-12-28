@@ -62,24 +62,35 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { migrationLoader } from './migrations'
-import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
+import { prepareMigrationLadder, type PostgresMigrationLadder } from '../testing/postgres-template.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
+const makePostgresLayer = (databaseUrl: string) =>
+  PgClient.layer({ url: Redacted.make(databaseUrl), maxConnections: 1 }).pipe(Layer.provideMerge(NodeServices.layer))
+const makeGuardRuntime = (databaseUrl: string) => ManagedRuntime.make(makePostgresLayer(databaseUrl))
+let guardRuntime: ReturnType<typeof makeGuardRuntime> | undefined
+let migrationLadder: PostgresMigrationLadder | undefined
+const getGuardRuntime = () => {
+  if (guardRuntime === undefined) throw new Error('Guard runtime not initialized')
+  return guardRuntime
+}
+const withMigratedDatabase = async <A, E>(
+  maxMigrationId: number,
+  body: Effect.Effect<A, E, Layer.Success<ReturnType<typeof makePostgresLayer>>>,
+): Promise<A> => {
+  if (migrationLadder === undefined) throw new Error('Migration ladder not initialized')
+  const database = await migrationLadder.cloneThrough(maxMigrationId)
+  try {
+    return await Effect.runPromise(body.pipe(Effect.provide(makePostgresLayer(database.url))))
+  } finally {
+    await database.dispose()
+  }
+}
 const retainedV44Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 const retainedV2 = Result.getOrThrow(intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(retainedV44Protocol)))
 const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(makePureEtfPolicy(retainedV44Protocol)))
-for (const {
-  behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-  schemaVersion,
-  migrationId,
-  effectiveEntryObserveCutover,
-  parameterHash,
-  protocolHash,
-  rejectionMessage,
-  requiresFreshPositionSnapshot = false,
-  freshnessSeconds = 60,
-} of [
+const observeCutoverScenarios = [
   {
     schemaVersion: 'bayn.jev.protocol.v38',
     migrationId: 183,
@@ -167,40 +178,49 @@ for (const {
     rejectionMessage:
       'intraday-alpha v3 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
   },
-]) {
+]
+for (const {
+  behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+  schemaVersion,
+  migrationId,
+  effectiveEntryObserveCutover,
+  parameterHash,
+  protocolHash,
+  rejectionMessage,
+  requiresFreshPositionSnapshot = false,
+  freshnessSeconds = 60,
+} of observeCutoverScenarios) {
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
-
-  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
-    Layer.provideMerge(NodeServices.layer),
-  )
 
   const guardFixture = Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    // Transaction-local tables isolate the guard predicates while executing every real migration statement.
+    // Session-scoped temp tables with ON COMMIT DELETE ROWS isolate each transaction without per-test DDL churn.
     yield* sql.unsafe(`DO $fixture$ BEGIN
-    CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DROP;
-    CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DROP;
-    CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DROP;
-    CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE fills(event_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DROP;
-    CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DROP;
-    CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DROP;
+    IF to_regclass('pg_temp.intents') IS NULL THEN
+      CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE fills(event_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DELETE ROWS;
+    END IF;
     INSERT INTO authority_state VALUES ('current','PAPER','PAPER','CLEAR',NULL,17,clock_timestamp()-interval '1 second');
     INSERT INTO reconciliations VALUES ('account','EXACT',clock_timestamp(),'fresh');
   END $fixture$`)
@@ -372,16 +392,8 @@ for (const {
   DELETE FROM reconciliations`
 
   integration(`${schemaVersion} native OBSERVE cutover`, () => {
-    const runtime = ManagedRuntime.make(postgres)
-    beforeAll(() => {
-      const parsed = new URL(url)
-      if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
-        throw new Error('Effective-entry cutover tests require an isolated local _test database')
-    })
-    afterAll(async () => runtime.dispose())
-
     test('restricts only current authority, preserves retained evidence and is idempotent', async () => {
-      await runtime.runPromise(
+      await getGuardRuntime().runPromise(
         withGuardFixture(
           `INSERT INTO authority_generations SELECT 'historical',account_id,strategy_name,'bayn.jev.protocol.v37',strategy_behavior_hash,strategy_parameter_hash,strategy_protocol_hash FROM authority_generations;
          INSERT INTO intents VALUES ('intent','TERMINAL','account');
@@ -425,7 +437,7 @@ for (const {
     test.each([...blockers, ...reconciliationBlockers.map(({ name, seed }) => ({ name: `PAPER: ${name}`, seed }))])(
       '$name rejects before changing authority or retained evidence',
       async ({ seed }) => {
-        await runtime.runPromise(
+        await getGuardRuntime().runPromise(
           withGuardFixture(
             seed,
             Effect.gen(function* () {
@@ -456,7 +468,7 @@ for (const {
         seed: `UPDATE authority_state SET maximum='OBSERVE',effective='OBSERVE'; ${seed}`,
       })),
     ])('$name remains unchanged without applying a PAPER-only guard', async ({ seed }) => {
-      await runtime.runPromise(
+      await getGuardRuntime().runPromise(
         withGuardFixture(
           seed,
           Effect.gen(function* () {
@@ -492,7 +504,7 @@ for (const {
         seed: "INSERT INTO intents VALUES ('intent','TERMINAL','another-account'); INSERT INTO mutation_events VALUES ('intent',clock_timestamp())",
       },
     ])('$name does not prevent a settled restriction', async ({ seed }) => {
-      await runtime.runPromise(
+      await getGuardRuntime().runPromise(
         withGuardFixture(
           seed,
           Effect.gen(function* () {
@@ -506,7 +518,7 @@ for (const {
     })
 
     test('admits an uninitialized database without inventing authority or reconciliation', async () => {
-      await runtime.runPromise(
+      await getGuardRuntime().runPromise(
         withGuardFixture(
           'DELETE FROM authority_state; DELETE FROM authority_generations; DELETE FROM reconciliations',
           Effect.gen(function* () {
@@ -521,11 +533,11 @@ for (const {
     })
 
     test('migrated authority recovers through native OBSERVE only after fresh reconciliation', async () => {
-      // Guard queries are prepared against temporary tables. Recovery uses a fresh connection to the real tables.
-      await Effect.runPromise(
+      // Guard queries are prepared against temporary tables. Recovery uses a fresh cloned database with real tables.
+      await withMigratedDatabase(
+        migrationId - 1,
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
           yield* sql.withTransaction(effectiveEntryObserveCutover)
           const broker = Result.getOrThrow(
             makeBrokerIdentity({
@@ -604,7 +616,7 @@ for (const {
               broker_identity_hash: broker.identityHash,
             },
           ])
-        }).pipe(Effect.provide(postgres)),
+        }),
       )
     }, 30_000)
   })
@@ -734,12 +746,6 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
       parameterSchemaVersion: successor.schemaVersion,
     }),
   )
-
-  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
-    Layer.provideMerge(NodeServices.layer),
-  )
-
-  const migrateToPrevious = resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
 
   const makeBroker = (accountId: string) =>
     Result.getOrThrow(
@@ -909,10 +915,10 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
   })
 
   test('preserves a cutover-blocked OBSERVE state and admits the successor', async () => {
-    await Effect.runPromise(
+    await withMigratedDatabase(
+      239,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* resetAndMigratePostgresSchemaWhere((id) => id < 240)
         const root = hash('cutover-live-root')
         const v44Paper = hash('cutover-live-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-blocked-live', root)
@@ -996,15 +1002,15 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           version: '3',
         })
         yield* verifySchemaGuardsAdmitted(broker, v44Paper, reconId)
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 
   test('transitions cleanly from clear OBSERVE and rejects non-cutover kills or wrong PAPER generations', async () => {
-    await Effect.runPromise(
+    await withMigratedDatabase(
+      migrationId - 1,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* migrateToPrevious
         const root = hash('cutover-observe-root')
         const v44Paper = hash('cutover-wrong-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-clear-observe', root)
@@ -1057,15 +1063,15 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           version: '1',
         })
         yield* verifySchemaGuardsAdmitted(broker, root, reconId)
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 
   test('settles the exact clear predecessor PAPER generation to cutover-blocked OBSERVE and recovers after fresh reconciliation', async () => {
-    await Effect.runPromise(
+    await withMigratedDatabase(
+      migrationId - 1,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* migrateToPrevious
         const root = hash('cutover-prior-paper-root')
         const priorPaper = hash('cutover-prior-paper-active')
         const recovery = hash('cutover-prior-paper-successor')
@@ -1118,9 +1124,30 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           kill: 'CLEAR',
           version: 4,
         })
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
+}
+
+if (baynTestPostgresUrl !== undefined) {
+  const migrationLadderTargets = [
+    ...observeCutoverScenarios.map((scenario) => scenario.migrationId - 1),
+    ...protocolCutovers.flatMap((scenario) => [239, scenario.migrationId - 1, scenario.migrationId - 1]),
+  ]
+  beforeAll(async () => {
+    const parsed = new URL(url)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
+      throw new Error('Effective-entry cutover tests require an isolated local _test database')
+    guardRuntime = makeGuardRuntime(url)
+    migrationLadder = await prepareMigrationLadder(url, migrationLadderTargets)
+  }, 60_000)
+  afterAll(async () => {
+    try {
+      await guardRuntime?.dispose()
+    } finally {
+      await migrationLadder?.dispose()
+    }
+  })
 }
 
 for (const scenario of protocolCutovers) {

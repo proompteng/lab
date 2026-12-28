@@ -33,7 +33,7 @@ import { canonicalJsonV1Result, sha256 } from '../hash'
 import { IsoDateSchema, UtcInstantSchema } from '../schemas'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -264,13 +264,12 @@ postgres('PostgreSQL prospective system qualification', () => {
       }),
     )
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
+    template = await prepareMigratedPostgres(testUrl, async (url) => {
       const schema = makeRuntime(url)
       try {
         await schema.runPromise(
           Effect.gen(function* () {
             const sql = yield* PgClient.PgClient
-            yield* postgresMigrations
             yield* sql`CREATE ROLE ${sql(role)} NOLOGIN`
             roleCreated = true
             yield* sql`GRANT USAGE ON SCHEMA public TO ${sql(role)}`

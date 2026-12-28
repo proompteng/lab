@@ -9,7 +9,6 @@ import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeCycleStore } from '../cycle/store/postgres'
 import { PostgresClientLive } from '../db/postgres-client'
-import { postgresMigrations } from '../db/postgres-migrations'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
 import { exchangeSessions } from '../market-hours'
 import { makeOwnedIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
@@ -20,7 +19,7 @@ import {
 } from '../strategy/intraday-alpha/test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -135,14 +134,7 @@ postgres('committed alpha observation witnesses', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareClonedPostgres(baynTestPostgresUrl ?? '', async (url) => {
-      const setup = makeRuntime(url)
-      try {
-        await setup.runPromise(postgresMigrations)
-      } finally {
-        await setup.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(baynTestPostgresUrl ?? '')
   }, 30000)
   beforeEach(async () => {
     database = await template.clone()

@@ -24,7 +24,6 @@ import {
   makeIntradayCycleWindow,
 } from '../construction'
 import { PostgresClientLive } from '../../db/postgres-client'
-import { postgresMigrations } from '../../db/postgres-migrations'
 import { Authority, KillState } from '../../execution/contracts'
 import { WriterFence, WriterFenceLive } from '../../execution/writer-fence'
 import {
@@ -38,7 +37,7 @@ import type { ExecutionDecisionDocument } from '../../shadow-decision-contract'
 import { intradayMomentumExecutionModel } from '../../strategy/intraday-momentum/protocol'
 import { baynTestPostgresUrl } from '../../test-environment.test-support'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../../testing/postgres-template.test-support'
@@ -162,14 +161,7 @@ describePostgres('PostgreSQL intraday cycle store', () => {
 
   beforeAll(async () => {
     sourceTargets = sourceTargetsFixture()
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const initializer = makeRuntime(url)
-      try {
-        await initializer.runPromise(postgresMigrations)
-      } finally {
-        await initializer.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(testUrl)
   }, 30_000)
 
   beforeEach(async () => {

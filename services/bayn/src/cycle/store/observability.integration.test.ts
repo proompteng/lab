@@ -14,7 +14,6 @@ import {
 } from '../construction'
 import { PostgresClientLive } from '../../db/postgres-client'
 import { runDatabase } from '../../db/database-error'
-import { postgresMigrations } from '../../db/postgres-migrations'
 import { Authority, KillState } from '../../execution/contracts'
 import { canonicalHashV1Result } from '../../hash'
 import { intradayMomentumExecutionModel } from '../../strategy/intraday-momentum/protocol'
@@ -24,7 +23,7 @@ import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { makeIntradayCycleDraft } from '../runner/calendar-decisions'
 import { ForwardPerformanceUnavailableReason } from '../observability'
 import {
-  prepareClonedPostgres,
+  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../../testing/postgres-template.test-support'
@@ -307,14 +306,7 @@ describePostgres('PostgreSQL intraday observability projection', () => {
   let runtime: ReturnType<typeof makeRuntime>
 
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const initializer = makeRuntime(url)
-      try {
-        await initializer.runPromise(postgresMigrations)
-      } finally {
-        await initializer.dispose()
-      }
-    })
+    template = await prepareMigratedPostgres(testUrl)
   })
 
   beforeEach(async () => {

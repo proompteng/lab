@@ -1,5 +1,5 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Effectable, Layer, ManagedRuntime, Redacted, Result } from 'effect'
@@ -31,7 +31,11 @@ import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive, makeJevEvaluationStore } from './jev-evaluation-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
+import {
+  prepareMigratedPostgres,
+  type PostgresTestDatabase,
+  type PostgresTestTemplate,
+} from '../testing/postgres-template.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -56,14 +60,14 @@ const entries = plan.candidates.map((candidate, index) => {
   return { request: candidate.request, receipt: completed.receipt }
 })
 
-const makeRuntime = () =>
+const makeRuntime = (url: string) =>
   ManagedRuntime.make(
     Layer.mergeAll(CycleStoreLive, CandidateObservationStoreLive, JevBatchStoreLive, EntryInferenceJournalLive).pipe(
       Layer.provideMerge(JevEvaluationStoreLive),
       Layer.provideMerge(
         PostgresClientLive({
           operationTimeoutMs: 5000,
-          postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
+          postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
         }),
       ),
       Layer.provideMerge(NodeServices.layer),
@@ -100,47 +104,60 @@ const measuredStore = Effect.gen(function* () {
 })
 
 describePostgres('PostgreSQL cohort receipt persistence', () => {
+  let template: PostgresTestTemplate
+  let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
-  beforeAll(() => {
-    const parsed = new URL(testUrl)
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
-      throw new Error('Cohort integration tests require a local _test database')
-    runtime = makeRuntime()
+  beforeAll(async () => {
+    template = await prepareMigratedPostgres(testUrl, async (url) => {
+      const setup = makeRuntime(url)
+      try {
+        await setup.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
+              VALUES (${replayAccountId}, ${'d'.repeat(64)}, ${observedAt})`
+            yield* (yield* CycleStore).acquire(fixture.draft, observedAt)
+            yield* sql`INSERT INTO authority_generations (
+              generation_hash, schema_version, maximum, authority_version, activated_at
+            ) VALUES (${plan.authorityGenerationHash}, 'bayn.authority-generation-history.v1', ${Authority.Observe}, 1, ${observedAt})`
+            const r = fixture.portfolio.brokerState.reconciliation
+            yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash, status, discrepancies, reconciled_at)
+              VALUES (${r.reconciliationId}, ${r.schemaVersion}, ${r.accountId}, ${r.expectedHash}, ${r.observedHash}, ${r.contentHash}, ${r.status}, '[]'::jsonb, ${r.reconciledAt})`
+            yield* (yield* CandidateObservationStore).record(fixture.observation)
+            yield* TestClock.setTime(Date.parse(observedAt))
+            yield* beginRecordedJevBatch(yield* JevBatchStore, plan, fixture.observation.payload)
+            const journal = yield* EntryInferenceJournal
+            for (const { request, receipt } of entries) {
+              const checkpoint = stagedCheckpointFixture(request)
+              for (const claim of checkpoint.claims) {
+                yield* persistVisualClaimFixture(journal, claim)
+                const terminal = checkpoint.terminals.find((row) => row.stage === claim.stage)
+                if (terminal !== undefined)
+                  yield* persistVisualTransitionFixture(journal, { terminal, successor: { kind: 'NONE' } })
+              }
+              if (receipt.outcome.status !== 'COMPLETED') throw new Error('Cohort fixture requires completed inference')
+              yield* persistHandoffFixture(journal, receipt.outcome.completion.handoff)
+            }
+          }).pipe(Effect.provide(TestClock.layer())),
+        )
+      } finally {
+        await setup.dispose()
+      }
+    })
   })
   beforeEach(async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* resetAndMigratePostgresSchema
-        yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
-          VALUES (${replayAccountId}, ${'d'.repeat(64)}, ${observedAt})`
-        yield* (yield* CycleStore).acquire(fixture.draft, observedAt)
-        yield* sql`INSERT INTO authority_generations (
-          generation_hash, schema_version, maximum, authority_version, activated_at
-        ) VALUES (${plan.authorityGenerationHash}, 'bayn.authority-generation-history.v1', ${Authority.Observe}, 1, ${observedAt})`
-        const r = fixture.portfolio.brokerState.reconciliation
-        yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash, status, discrepancies, reconciled_at)
-          VALUES (${r.reconciliationId}, ${r.schemaVersion}, ${r.accountId}, ${r.expectedHash}, ${r.observedHash}, ${r.contentHash}, ${r.status}, '[]'::jsonb, ${r.reconciledAt})`
-        yield* (yield* CandidateObservationStore).record(fixture.observation)
-        yield* TestClock.setTime(Date.parse(observedAt))
-        yield* beginRecordedJevBatch(yield* JevBatchStore, plan, fixture.observation.payload)
-        const journal = yield* EntryInferenceJournal
-        for (const { request, receipt } of entries) {
-          const checkpoint = stagedCheckpointFixture(request)
-          for (const claim of checkpoint.claims) {
-            yield* persistVisualClaimFixture(journal, claim)
-            const terminal = checkpoint.terminals.find((row) => row.stage === claim.stage)
-            if (terminal !== undefined)
-              yield* persistVisualTransitionFixture(journal, { terminal, successor: { kind: 'NONE' } })
-          }
-          if (receipt.outcome.status !== 'COMPLETED') throw new Error('Cohort fixture requires completed inference')
-          yield* persistHandoffFixture(journal, receipt.outcome.completion.handoff)
-        }
-      }).pipe(Effect.provide(TestClock.layer())),
-    )
+    database = await template.clone()
+    runtime = makeRuntime(database.url)
+  })
+  afterEach(async () => {
+    try {
+      await runtime?.dispose()
+    } finally {
+      await database?.dispose()
+    }
   })
   afterAll(async () => {
-    await runtime?.dispose()
+    await template?.dispose()
   })
 
   test('fresh and replayed cohorts use bounded SQL and independently commit exact evidence', async () => {
