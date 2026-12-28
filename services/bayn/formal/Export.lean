@@ -9,9 +9,11 @@ def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
   let owned := modules.toArray.map String.toName
   let env ← importModules (owned.map fun module => { module }) {}
+  -- Lean builds the complete imported module name array on each call. Compute it once for the whole scan.
+  let moduleNames := env.header.moduleNames
   let ownedDeclarations := env.constants.toList.filterMap fun (name, info) => do
     let index ← env.getModuleIdxFor? name
-    let module ← env.header.moduleNames[index.toNat]?
+    let module ← moduleNames[index.toNat]?
     if owned.contains module then some (name, module, info) else none
   let mut declarations : Array (Name × Name) := #[]
   let mut runtimeImplementations : Array (Name × Name × String) := #[]
