@@ -4,6 +4,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import YAML from 'yaml'
+import { matchesPaths } from '../ci/affected-inputs'
 
 interface WorkflowJob {
   readonly name?: string
@@ -534,7 +535,12 @@ bun() {
 ps() { echo "failure diagnostics" >&2; }
 tail() { echo "feed log unavailable" >&2; return 1; }
 date() { echo 1797949800; }
-timeout() { shift; "$@"; }
+timeout() {
+  local lead=$(( BAYN_REPLAY_END_MS / 1000 - BAYN_REPLAY_OFFSET_SECONDS - $(date +%s) ))
+  echo "$lead:$1" >> "$BAYN_REPLAY_DIR/timing"
+  shift
+  "$@"
+}
 node() {
   if [[ "$1" == *session.mjs ]]; then
     [[ -f "$1" && -s "$BAYN_REPLAY_DIR/clock.so" ]]
@@ -605,6 +611,8 @@ node() {
         (await readFile(join(stateDir, file), 'utf8')).trim().split('\n').filter(Boolean)
       expect(await lines('builds')).toEqual(['build'])
       const scenarios = await lines('scenarios')
+      // Cold startup moves earlier. Each process retains exactly 35 seconds after the final bar.
+      expect(await lines('timing')).toEqual(scenarios.map((name) => (name === 'late:300' ? '210:245s' : '45:80s')))
       const producers = await lines('producers')
       expect(producers).toHaveLength(scenarios.length)
       for (const pid of producers) {
@@ -844,6 +852,15 @@ test('streaming failure suites have an isolated required job in exact-revision v
     readonly on: { readonly push: { readonly paths: readonly string[] } }
   }
   expect(publication.jobs.validation.uses).toBe('./.github/workflows/bayn-ci.yml')
+  const filters = workflow.jobs.changes?.steps.find((step) => step.uses === './.github/actions/affected-inputs')?.with
+    ?.filters
+  if (typeof filters !== 'string') throw new Error('Missing Bayn input filters')
+  const { full } = YAML.parse(filters) as { full: string[] }
+  const driver = 'services/bayn/scripts/test-session.sh'
+  expect(matchesPaths(driver, full)).toBe(true)
+  expect(replay.if).toBe("needs.changes.outputs.full == 'true'")
+  expect(matchesPaths(driver, publication.on.push.paths)).toBe(false)
+  expect(matchesPaths('services/bayn/scripts/copy-runtime-dependencies.mjs', publication.on.push.paths)).toBe(true)
   for (const script of [
     'test-streaming-integrations.sh',
     'test_verify_integration_results.py',
