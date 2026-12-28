@@ -5,15 +5,31 @@ import { TestClock } from 'effect/testing'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { BrokerMutation, MutationOperation } from '../broker/alpaca-mutations/model'
 import {
+  AccountStatus,
   AssetClass,
+  AssetExchange,
   BrokerRead,
   OrderClass,
   OrderSide as BrokerOrderSide,
   OrderStatus as BrokerOrderStatus,
   OrderType as BrokerOrderType,
+  PositionSide,
   TimeInForce as BrokerTimeInForce,
+  type Account as BrokerAccount,
   type Order as BrokerOrder,
+  type Position as BrokerPosition,
 } from '../broker/alpaca/model'
+import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
+import { alpacaOrderStatusToContract } from '../broker/alpaca/wire-adapters'
+import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import {
+  BrokerAccess,
+  grantedCapitalAuthority,
+  makeExecutionAuthority,
+  type ExecutionCapitalLimits,
+} from '../execution/authority'
+import { brokerAssetFixture } from '../execution/broker-state-cache.fixture'
+import { validateExecutionBrokerSubmitSnapshot } from '../execution/mutation-authority'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
 import { makeExecutionCycleClosure } from '../db/execution-cycle-closure'
@@ -3321,6 +3337,625 @@ describe('protective exit and flat-at-close recovery', () => {
       expect(res.failure).toBeInstanceOf(CycleRunnerError)
       expect(res.failure.failure).toBe('operational')
       expect(res.failure.cause).toBeInstanceOf(IntentStoreError)
+    }
+  })
+
+  test('lag matrix: approved protection resumption blocks stale lag across canceled/rejected/expired siblings and mixed fills', async () => {
+    for (const short of [false, true]) {
+      const fx = await buildJevV7OcoFixture({
+        symbol: short ? 'INTC' : 'NFLX',
+        short,
+        totalShares: 100,
+        partialShares: 100n * quantityScale,
+      })
+      const t = '2026-09-04T14:30:44.000Z'
+      const rec = (intent: Intent, terminalOutcome?: TerminalOutcome): StoredIntent => ({
+        intent: { ...intent, ...(terminalOutcome === undefined ? {} : { terminalOutcome }) },
+        stateVersion: 4,
+        updatedAt: fx.baseAt,
+      })
+      const entry = rec({ ...fx.entryIntent, state: IntentState.Terminal }, TerminalOutcome.Filled)
+      const old = rec(
+        fx.makeOcoIntent(100n * quantityScale, IntentState.Terminal, 'first', '7'.repeat(64)),
+        TerminalOutcome.Canceled,
+      )
+      const pair = (
+        a: StoredIntent,
+        tag: string,
+        parentStatus: BrokerOrderStatus,
+        childStatus: BrokerOrderStatus,
+        filledProfit: number,
+        filledStop: number,
+      ) => {
+        const common = {
+          accountId: fx.accountId,
+          assetId: '30000000-0000-4000-8000-000000000001',
+          symbol: fx.entryIntent.symbol,
+          assetClass: AssetClass.UsEquity as const,
+          side: short ? BrokerOrderSide.Buy : BrokerOrderSide.Sell,
+          timeInForce: BrokerTimeInForce.Day,
+          quantityAtoms: a.intent.quantityAtoms,
+          extendedHours: false,
+          createdAt: fx.baseAt,
+          updatedAt: fx.baseAt,
+          observedAt: t,
+        }
+        const profit: BrokerOrder = {
+          ...common,
+          brokerOrderId: `p-${tag}`,
+          clientOrderId: a.intent.clientOrderId,
+          orderType: BrokerOrderType.Limit,
+          orderClass: OrderClass.OneCancelsOther,
+          filledQuantityAtoms: (quantityScale * BigInt(filledProfit)).toString(),
+          limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+          status: parentStatus,
+        }
+        const stop: BrokerOrder = {
+          ...common,
+          clientOrderId: `${profit.clientOrderId}-sl`,
+          brokerOrderId: `s-${tag}`,
+          parentBrokerOrderId: profit.brokerOrderId,
+          stopPriceMicros: fx.plan.levels.stopPriceMicros,
+          limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+          orderType: BrokerOrderType.StopLimit,
+          orderClass: OrderClass.Simple,
+          status: childStatus,
+          filledQuantityAtoms: (quantityScale * BigInt(filledStop)).toString(),
+        }
+        const parent: BrokerOrder = { ...profit, legs: [stop] }
+        const expected = {
+          symbol: parent.symbol,
+          quantityAtoms: a.intent.quantityAtoms,
+          protection: a.intent.protection!,
+        }
+        Result.getOrThrow(verifyProtectionGroup(parent, expected))
+        const contract = (x: BrokerOrder, isStop: boolean): Order => ({
+          schemaVersion: 'bayn.order.v3',
+          accountId: x.accountId,
+          brokerOrderId: x.brokerOrderId,
+          clientOrderId: x.clientOrderId,
+          intentId: a.intent.intentId,
+          symbol: x.symbol,
+          side: a.intent.side,
+          orderType: isStop ? OrderType.StopLimit : OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: x.quantityAtoms!,
+          filledQuantityAtoms: x.filledQuantityAtoms,
+          limitPriceMicros: x.limitPriceMicros!,
+          status: alpacaOrderStatusToContract(x.status),
+          observedAt: t,
+          ...(isStop ? { parentBrokerOrderId: profit.brokerOrderId, stopPriceMicros: x.stopPriceMicros! } : {}),
+        })
+        const group = {
+          ...expected,
+          intentId: a.intent.intentId,
+          parent: {
+            value: parent,
+            evidence: {
+              requestId: `probe-${tag}`,
+              status: 200,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(parent)),
+              observedAt: t,
+            },
+          },
+        }
+        return { orders: [contract(profit, false), contract(stop, true)], group }
+      }
+
+      const runCase = async (params: {
+        readonly sibling: BrokerOrderStatus
+        readonly filledProfit: number
+        readonly filledStop: number
+        readonly approved: number
+        readonly visible: number
+        readonly label: string
+      }) => {
+        const prior = pair(
+          old,
+          'first',
+          BrokerOrderStatus.Canceled,
+          params.sibling,
+          params.filledProfit,
+          params.filledStop,
+        )
+        const records: StoredIntent[] = [entry, old]
+        if (params.approved !== 0) {
+          const replacement = fx.makeOcoIntent(
+            BigInt(params.approved) * quantityScale,
+            IntentState.Approved,
+            'rest',
+            '8'.repeat(64),
+          )
+          const decision = {
+            ...fx.entryDecision,
+            intentId: replacement.intentId,
+            expiresAt: '2026-09-04T14:32:00.000Z',
+          }
+          records.push({ ...rec({ ...replacement, riskDecisionId: decision.decisionId }), decision: decision as never })
+        }
+        const orders = [fx.makeEntryOrder(t, OrderStatus.Filled, 100n * quantityScale), ...prior.orders]
+        const recon = fx.makeRecon(t, [fx.makePosition(t, BigInt(params.visible) * quantityScale)], orders, [
+          prior.group,
+        ])
+        const committed: number[] = []
+        const result = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(t))
+            return yield* advancePositionProtection({
+              input: {
+                accountId: fx.accountId,
+                authorityGenerationHash: fx.generationHash,
+                reconciliationIntervalMs: 30_000,
+                reconciliationPassTimeoutMs: 30_000,
+                strategy: fixtureRuntime,
+                intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+              },
+              cycle: fx.cycle,
+              document: fx.document,
+              protocol: fx.native.protocol,
+              policy: fx.policy,
+              reconciliation: recon,
+              capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+              closeDue: false,
+              closeExpiresAt: fx.cycle.window.executionCloseAt,
+            })
+          }).pipe(
+            withFixtureIntentStore({
+              read: (id) => Effect.succeed(Option.fromUndefinedOr(records.find((a) => a.intent.intentId === id))),
+              protectionForCycle: () => Effect.succeed(records),
+              commitClosing: (planned, risk) =>
+                Effect.sync(() => {
+                  committed.push(Number(BigInt(planned.quantityAtoms) / quantityScale))
+                  return {
+                    record: {
+                      intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                      decision: risk,
+                      stateVersion: 1,
+                      updatedAt: t,
+                    },
+                    deduplicated: false,
+                  }
+                }),
+            }),
+            withFixtureMutationStore({
+              latest: (id, op) =>
+                Effect.succeed(
+                  id === old.intent.intentId && op === MutationOperation.Submit
+                    ? submitAcceptedEvent(old.intent, 'p-first', fx.baseAt)
+                    : undefined,
+                ),
+            }),
+            Effect.provideService(JevPositionStore, {
+              read: () =>
+                Effect.succeed(
+                  fx.makePortfolio(recon, 100n * quantityScale, BigInt(100 - params.visible) * quantityScale),
+                ),
+            }),
+            Effect.provide(TestClock.layer()),
+          ),
+        )
+        const selected =
+          result._tag === 'Step' && result.step._tag === 'Execute' && result.step.action === 'SUBMIT'
+            ? (committed[0] ?? params.approved)
+            : null
+        const waitReason = result._tag === 'Step' && result.step._tag === 'Wait' ? result.step.waitReason : undefined
+        if (params.visible > 60) {
+          expect(selected, params.label).toBeNull()
+          expect(committed, params.label).toEqual([])
+          expect(waitReason, params.label).toBe('PROTECTION_AWAITING_RECONCILIATION')
+        } else {
+          expect(selected, params.label).toBe(60)
+          expect(committed, params.label).toEqual(params.approved === 60 ? [] : [60])
+        }
+      }
+
+      for (const sibling of [BrokerOrderStatus.Canceled, BrokerOrderStatus.Rejected, BrokerOrderStatus.Expired]) {
+        for (const approved of [0, 60, 100]) {
+          for (const visible of [60, 100]) {
+            await runCase({
+              sibling,
+              filledProfit: 40,
+              filledStop: 0,
+              approved,
+              visible,
+              label: `${short ? 'short' : 'long'} ${sibling} approved=${approved} visible=${visible}`,
+            })
+          }
+        }
+      }
+
+      // Mixed fills (30 profit + 10 stop on unresized 100-share stop): effective remaining ceiling is 60.
+      for (const approved of [0, 80, 100]) {
+        for (const visible of [60, 80, 100]) {
+          await runCase({
+            sibling: BrokerOrderStatus.Canceled,
+            filledProfit: 30,
+            filledStop: 10,
+            approved,
+            visible,
+            label: `${short ? 'short' : 'long'} oldMixed approved=${approved} visible=${visible}`,
+          })
+        }
+      }
+    }
+  })
+
+  test('90-case protected-state close cancellation matrix passes across long and short', async () => {
+    for (const short of [false, true]) {
+      const fx = await buildJevV7OcoFixture({
+        symbol: short ? 'INTC' : 'NFLX',
+        short,
+        totalShares: 100,
+        partialShares: 100n * quantityScale,
+      })
+      const t = '2026-09-04T19:56:00.000Z'
+      const rec = (intent: Intent, terminalOutcome?: TerminalOutcome): StoredIntent => ({
+        intent: { ...intent, ...(terminalOutcome === undefined ? {} : { terminalOutcome }) },
+        stateVersion: 4,
+        updatedAt: fx.baseAt,
+      })
+      const entry = rec({ ...fx.entryIntent, state: IntentState.Terminal }, TerminalOutcome.Filled)
+      const old = rec(
+        fx.makeOcoIntent(100n * quantityScale, IntentState.Terminal, 'first', '7'.repeat(64)),
+        TerminalOutcome.Canceled,
+      )
+      const next = rec(fx.makeOcoIntent(60n * quantityScale, IntentState.Acknowledged, 'rest', '8'.repeat(64)))
+      const pair = (
+        a: StoredIntent,
+        tag: string,
+        parentStatus: BrokerOrderStatus,
+        childStatus: BrokerOrderStatus,
+        filledProfit: number,
+        filledStop: number,
+        childQty: number,
+      ) => {
+        const common = {
+          accountId: fx.accountId,
+          assetId: '30000000-0000-4000-8000-000000000001',
+          symbol: fx.entryIntent.symbol,
+          assetClass: AssetClass.UsEquity as const,
+          side: short ? BrokerOrderSide.Buy : BrokerOrderSide.Sell,
+          timeInForce: BrokerTimeInForce.Day,
+          quantityAtoms: a.intent.quantityAtoms,
+          extendedHours: false,
+          createdAt: fx.baseAt,
+          updatedAt: fx.baseAt,
+          observedAt: t,
+        }
+        const profit: BrokerOrder = {
+          ...common,
+          brokerOrderId: `p-${tag}`,
+          clientOrderId: a.intent.clientOrderId,
+          orderType: BrokerOrderType.Limit,
+          orderClass: OrderClass.OneCancelsOther,
+          filledQuantityAtoms: (quantityScale * BigInt(filledProfit)).toString(),
+          limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+          status: parentStatus,
+        }
+        const stop: BrokerOrder = {
+          ...common,
+          clientOrderId: `${profit.clientOrderId}-sl`,
+          brokerOrderId: `s-${tag}`,
+          parentBrokerOrderId: profit.brokerOrderId,
+          quantityAtoms: (quantityScale * BigInt(childQty)).toString(),
+          stopPriceMicros: fx.plan.levels.stopPriceMicros,
+          limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+          orderType: BrokerOrderType.StopLimit,
+          orderClass: OrderClass.Simple,
+          status: childStatus,
+          filledQuantityAtoms: (quantityScale * BigInt(filledStop)).toString(),
+        }
+        const parent: BrokerOrder = { ...profit, legs: [stop] }
+        const expected = {
+          symbol: parent.symbol,
+          quantityAtoms: a.intent.quantityAtoms,
+          protection: a.intent.protection!,
+        }
+        Result.getOrThrow(verifyProtectionGroup(parent, expected))
+        const contract = (x: BrokerOrder, isStop: boolean): Order => ({
+          schemaVersion: 'bayn.order.v3',
+          accountId: x.accountId,
+          brokerOrderId: x.brokerOrderId,
+          clientOrderId: x.clientOrderId,
+          intentId: a.intent.intentId,
+          symbol: x.symbol,
+          side: a.intent.side,
+          orderType: isStop ? OrderType.StopLimit : OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: x.quantityAtoms!,
+          filledQuantityAtoms: x.filledQuantityAtoms,
+          limitPriceMicros: x.limitPriceMicros!,
+          status: alpacaOrderStatusToContract(x.status),
+          observedAt: t,
+          ...(isStop ? { parentBrokerOrderId: profit.brokerOrderId, stopPriceMicros: x.stopPriceMicros! } : {}),
+        })
+        const group = {
+          ...expected,
+          intentId: a.intent.intentId,
+          parent: {
+            value: parent,
+            evidence: {
+              requestId: `probe-${tag}`,
+              status: 200,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(parent)),
+              observedAt: t,
+            },
+          },
+        }
+        return { orders: [contract(profit, false), contract(stop, true)], group }
+      }
+
+      const S = BrokerOrderStatus
+      for (const history of ['none', 'oldTP', 'oldStop', 'oldMixed', 'oldTPRejected'] as const) {
+        for (const type of [
+          'regular',
+          'pendingCancel',
+          'pendingReplace',
+          'held',
+          'partFill',
+          'tooLate',
+          'canceled',
+          'stale',
+          'recoveryOnly',
+        ] as const) {
+          const prior =
+            history === 'none'
+              ? null
+              : pair(
+                  old,
+                  'first',
+                  S.Canceled,
+                  history === 'oldTPRejected' ? S.Rejected : S.Canceled,
+                  history === 'oldStop' ? 0 : history === 'oldMixed' ? 30 : 40,
+                  history === 'oldStop' ? 40 : history === 'oldMixed' ? 10 : 0,
+                  100,
+                )
+          const [p, s, q] =
+            type === 'pendingCancel'
+              ? [S.PendingCancel, S.Held, 0]
+              : type === 'pendingReplace'
+                ? [S.PendingReplace, S.Held, 0]
+                : type === 'held'
+                  ? [S.Held, S.Held, 0]
+                  : type === 'partFill'
+                    ? [S.PartiallyFilled, S.Held, 10]
+                    : type === 'canceled'
+                      ? [S.Canceled, S.Canceled, 0]
+                      : [S.New, S.Held, 0]
+          const current = pair(next, 'rest', p, s, q, 0, 60 - q)
+          const records: StoredIntent[] = [
+            entry,
+            ...(prior === null ? [] : [old]),
+            type === 'canceled' ? rec({ ...next.intent, state: IntentState.Terminal }, TerminalOutcome.Canceled) : next,
+          ]
+          const [profit, stop] = current.orders
+          const orders = [
+            fx.makeEntryOrder(t, OrderStatus.Filled, (prior !== null ? 100n : 60n) * quantityScale),
+            ...(prior?.orders ?? []),
+            profit!,
+            stop!,
+          ]
+          const recon = fx.makeRecon(t, [fx.makePosition(t, BigInt(60 - q) * quantityScale)], orders, [
+            ...(prior === null ? [] : [prior.group]),
+            current.group,
+          ])
+          const canceled: string[] = []
+          const result = await Effect.runPromise(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(
+                Date.parse(t) +
+                  (type === 'tooLate' ? 241_000 : type === 'stale' ? fx.policy.maxBrokerStateAgeMs + 1 : 0),
+              )
+              return yield* advancePositionProtection({
+                input: {
+                  accountId: fx.accountId,
+                  authorityGenerationHash: fx.generationHash,
+                  reconciliationIntervalMs: 30_000,
+                  reconciliationPassTimeoutMs: 30_000,
+                  strategy: fixtureRuntime,
+                },
+                cycle: fx.cycle,
+                document: fx.document,
+                protocol: fx.native.protocol,
+                policy: fx.policy,
+                reconciliation: recon,
+                capability:
+                  type === 'recoveryOnly'
+                    ? { _tag: 'RecoveryOnly' }
+                    : {
+                        _tag: 'Mutation',
+                        executionProgram: {
+                          cancelProtectionOrder: (_intentId: string, brokerOrderId: string) =>
+                            Effect.sync(() => {
+                              canceled.push(brokerOrderId)
+                              return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+                            }),
+                        } as never,
+                      },
+                closeDue: true,
+                closeExpiresAt: fx.cycle.window.executionCloseAt,
+              })
+            }).pipe(
+              withFixtureIntentStore({
+                read: (id) => Effect.succeed(Option.fromUndefinedOr(records.find((a) => a.intent.intentId === id))),
+                protectionForCycle: () => Effect.succeed(records),
+              }),
+              withFixtureMutationStore({
+                latest: (id, op) =>
+                  Effect.succeed(
+                    id === next.intent.intentId && op === MutationOperation.Submit
+                      ? submitAcceptedEvent(next.intent, profit!.brokerOrderId, fx.baseAt)
+                      : id === old.intent.intentId && op === MutationOperation.Submit
+                        ? submitAcceptedEvent(old.intent, 'p-first', fx.baseAt)
+                        : undefined,
+                  ),
+              }),
+              Effect.provideService(JevPositionStore, { read: unexpected }),
+              Effect.provide(TestClock.layer()),
+            ),
+          )
+          const label = `${short ? 'short' : 'long'} ${history} ${type}`
+          if (['regular', 'held', 'partFill', 'pendingCancel', 'pendingReplace', 'tooLate'].includes(type)) {
+            expect(canceled, label).toEqual(['p-rest'])
+            expect(result._tag, label).toBe('PostMutationReconciliation')
+          } else if (type === 'canceled') {
+            expect(canceled, label).toEqual([])
+            expect(result, label).toEqual({ _tag: 'Ready' })
+          } else if (type === 'recoveryOnly') {
+            expect(canceled, label).toEqual([])
+            expect(result, label).toEqual({
+              _tag: 'Step',
+              step: { _tag: 'Wait', observedAt: t, waitReason: 'PROTECTION_CANCEL_PENDING' },
+            })
+          } else if (type === 'stale' && history !== 'none') {
+            expect(canceled, label).toEqual([])
+            expect(result, label).toMatchObject({
+              _tag: 'Step',
+              step: { _tag: 'Wait', waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
+            })
+          }
+        }
+      }
+    }
+  })
+
+  test('final broker submit guard rejects oversized 100-share close-only OCO against 60-share position in both directions', () => {
+    const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+    const authorityGenerationHash = '1'.repeat(64)
+    const observedAt = '2026-09-04T15:00:00.000Z'
+    const limits: ExecutionCapitalLimits = {
+      maxGrossNotionalMicros: '100000000000',
+      maxOrderNotionalMicros: '50000000000',
+      maxPositionNotionalMicros: '75000000000',
+      maxDailyLossMicros: '10000000000',
+      maxOpenOrders: 10,
+    }
+    const authResult = makeExecutionAuthority({
+      brokerIdentity: Result.getOrThrow(
+        makeBrokerIdentity({
+          schemaVersion: 'bayn.broker-identity.v2',
+          provider: BrokerProvider.Alpaca,
+          environment: BrokerEnvironment.Sandbox,
+          accountId,
+        }),
+      ),
+      brokerAccess: BrokerAccess.Mutation,
+      capitalAuthority: grantedCapitalAuthority(authorityGenerationHash),
+      strategy: {
+        name: 'jev',
+        behaviorHash: '2'.repeat(64),
+        parameterHash: '3'.repeat(64),
+        parameterSchemaVersion: 'bayn.jev.protocol.v1',
+      },
+      observedAt,
+    })
+    if (Result.isFailure(authResult) || authResult.success.brokerAccess !== BrokerAccess.Mutation) {
+      throw new Error('Expected mutation execution authority')
+    }
+    const auth = authResult.success
+    const brokerAccount: BrokerAccount = {
+      id: accountId,
+      status: AccountStatus.Active,
+      currency: 'USD',
+      cashMicros: '500000000000',
+      equityMicros: '500000000000',
+      lastEquityMicros: '500000000000',
+      buyingPowerMicros: '500000000000',
+      cryptoStatus: null,
+      cryptoFeeTier: null,
+      cashReportingQuantumMicros: '1',
+      nonMarginableBuyingPowerMicros: null,
+      accountBlocked: false,
+      tradingBlocked: false,
+      tradeSuspendedByUser: false,
+      observedAt,
+    }
+    const context = {
+      closeOnly: true,
+      maxBrokerStateAgeMs: 300_000,
+      maxNetExposureMicros: '100000000000',
+      currentDailyTradedNotionalMicros: '0',
+      maxDailyTradedNotionalMicros: '500000000000',
+      peakEquityMicros: '500000000000',
+      maxDrawdownMicros: '100000000000',
+      maximumCryptoEntryTakerFeeBps: null,
+    }
+    const entryDecisionHash = 'a'.repeat(64)
+
+    for (const short of [false, true]) {
+      const symbol = short ? 'INTC' : 'NFLX'
+      const signedQty60 = (short ? -60n : 60n) * quantityScale
+      const priceMicros = 100_000_000n
+      const brokerPosition: BrokerPosition = {
+        accountId,
+        assetId: 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415',
+        symbol,
+        exchange: AssetExchange.Nasdaq,
+        assetClass: AssetClass.UsEquity,
+        side: short ? PositionSide.Short : PositionSide.Long,
+        quantityAtoms: signedQty60.toString(),
+        averageEntryPriceMicros: priceMicros.toString(),
+        costBasisMicros: ((signedQty60 * priceMicros) / quantityScale).toString(),
+        marketPriceMicros: priceMicros.toString(),
+        marketValueMicros: ((signedQty60 * priceMicros) / quantityScale).toString(),
+        unrealizedPnlMicros: '0',
+        observedAt,
+      }
+      const profitLimitMicros = short ? 96_000_000n : 104_000_000n
+      const makeOco = (shares: bigint): Intent => ({
+        schemaVersion: 'bayn.execution-intent.v5',
+        intentId: (shares === 100n ? 'b' : 'c').repeat(64),
+        authorityGenerationHash,
+        strategyName: 'jev',
+        cycleId: '4'.repeat(64),
+        decisionHash: '5'.repeat(64),
+        policyHash: '6'.repeat(64),
+        accountId,
+        clientOrderId: `oco-${symbol}-${shares}`,
+        symbol,
+        side: short ? OrderSide.Buy : OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: (shares * quantityScale).toString(),
+        limitPriceMicros: profitLimitMicros.toString(),
+        notionalLimitMicros: (shares * profitLimitMicros).toString(),
+        protection: {
+          _tag: short ? 'EquityShortOco' : 'Oco',
+          stopPriceMicros: short ? '102000000' : '98000000',
+          stopLimitPriceMicros: short ? '102100000' : '97900000',
+          profitLimitPriceMicros: profitLimitMicros.toString(),
+          entryDecisionHash,
+        },
+        state: IntentState.Approved,
+        createdAt: observedAt,
+      })
+      const snapshot = {
+        account: brokerAccount,
+        asset: brokerAssetFixture(symbol, observedAt),
+        positions: [brokerPosition],
+        openOrders: [],
+        accountObservedAt: observedAt,
+        positionsObservedAt: observedAt,
+        ordersObservedAt: observedAt,
+        positionsConfirmedAt: observedAt,
+        ordersConfirmedAt: observedAt,
+      }
+
+      const oversized = validateExecutionBrokerSubmitSnapshot(
+        auth,
+        limits,
+        makeOco(100n),
+        snapshot,
+        observedAt,
+        context,
+      )
+      expect(Result.isFailure(oversized), `${short ? 'short' : 'long'} 100-share rejected`).toBe(true)
+      if (Result.isFailure(oversized)) {
+        expect(oversized.failure._tag).toBe('CloseOnlyOrderNotReducing')
+      }
+
+      const exact = validateExecutionBrokerSubmitSnapshot(auth, limits, makeOco(60n), snapshot, observedAt, context)
+      expect(exact, `${short ? 'short' : 'long'} 60-share allowed`).toMatchObject({ _tag: 'Success' })
     }
   })
 })

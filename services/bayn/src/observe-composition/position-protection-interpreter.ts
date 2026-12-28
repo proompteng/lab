@@ -88,12 +88,31 @@ import {
 } from './multi-symbol-protection-machine'
 import { compareCodePoint } from '../compare'
 
+const disposalRemainingAtoms = (order: Order, owned: readonly Order[]): bigint => {
+  const directRemaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
+  if (order.orderType !== OrderType.StopLimit || order.parentBrokerOrderId === undefined) return directRemaining
+  const siblingLimit = owned.find(
+    (candidate) =>
+      candidate.orderType === OrderType.Limit &&
+      candidate.accountId === order.accountId &&
+      candidate.intentId === order.intentId &&
+      (candidate.parentBrokerOrderId ?? candidate.brokerOrderId) === order.parentBrokerOrderId,
+  )
+  if (siblingLimit === undefined || BigInt(siblingLimit.filledQuantityAtoms) <= 0n) return directRemaining
+  const combinedRemaining =
+    BigInt(siblingLimit.quantityAtoms ?? '0') -
+    BigInt(siblingLimit.filledQuantityAtoms) -
+    BigInt(order.filledQuantityAtoms)
+  return combinedRemaining < directRemaining ? combinedRemaining : directRemaining
+}
+
 // A broker may report an exit fill before it publishes the smaller position.
 // "Canceled" releases only the unfilled balance, including during mandatory close.
 const canReconcileExit = (
   state: ReconciliationPassResult['brokerState'],
   exits: ReconciliationPassResult['brokerState']['orders'],
   disposals: ReconciliationPassResult['brokerState']['orders'],
+  owned: readonly Order[],
   inventory: bigint,
   now: number,
   maxAgeMs: number,
@@ -112,7 +131,7 @@ const canReconcileExit = (
       BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms)
     )
   return disposals.every((order) => {
-    const remaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
+    const remaining = disposalRemainingAtoms(order, owned)
     return terminal(order.status)
       ? inventory <= remaining
       : order.status === OrderStatus.PartiallyFilled && inventory === remaining
@@ -123,6 +142,7 @@ const hasExactReplacementProtection = (input: {
   readonly state: ReconciliationPassResult['brokerState']
   readonly exits: readonly Order[]
   readonly disposals: readonly Order[]
+  readonly owned: readonly Order[]
   readonly protective: readonly StoredIntent[]
   readonly symbol: string
   readonly exitSide: OrderSide
@@ -130,7 +150,7 @@ const hasExactReplacementProtection = (input: {
   readonly now: number
   readonly maxAgeMs: number
 }): boolean => {
-  const { state, exits, disposals, protective, symbol, exitSide, inventory, now, maxAgeMs } = input
+  const { state, exits, disposals, owned, protective, symbol, exitSide, inventory, now, maxAgeMs } = input
   if (disposals.length === 0 || inventory <= 0n) return false
   const active = exits.filter((order) => !terminal(order.status))
   if (active.length === 0) return false
@@ -160,7 +180,7 @@ const hasExactReplacementProtection = (input: {
     if (disposalRecord === undefined || disposalRecord.intent.state !== IntentState.Terminal) return false
     const disposalCreatedAtMs = Date.parse(disposalRecord.intent.createdAt)
     if (!Number.isFinite(disposalCreatedAtMs) || ownerCreatedAtMs < disposalCreatedAtMs) return false
-    const remaining = BigInt(disposal.quantityAtoms ?? '0') - BigInt(disposal.filledQuantityAtoms)
+    const remaining = disposalRemainingAtoms(disposal, owned)
     if (remaining <= 0n || inventory > remaining || ownerQuantityAtoms > remaining) return false
   }
   if (
@@ -438,52 +458,6 @@ export const advancePositionProtection = (request: {
         }
         continue
       }
-      if (record.intent.state === IntentState.Approved && !isBracketProtection(record.intent.protection)) {
-        const shortProtection = isEquityShortProtection(record.intent.protection)
-        const rawExposureAtoms = quantityForSymbol(record.intent.symbol)
-        const expectedExposureAtoms = shortProtection ? -rawExposureAtoms : rawExposureAtoms
-        const hasOpenSymbolExitOrder = state.orders.some(
-          (order) =>
-            order.symbol === record.intent.symbol && order.side === record.intent.side && !terminal(order.status),
-        )
-        const disposition = classifyApprovedProtectionIntent({
-          closeDue: request.closeDue,
-          observedAt,
-          closeExpiresAt: request.closeExpiresAt,
-          decisionExpiresAt: record.decision?.expiresAt,
-          recoveryOnly: capability._tag === 'RecoveryOnly',
-          expectedExposureAtoms,
-          intentQuantityAtoms: BigInt(record.intent.quantityAtoms),
-          hasOpenSymbolExitOrder,
-        })
-        if (disposition._tag === 'Skip') {
-          yield* Effect.logInfo('Skipping unsubmitted approved protection intent').pipe(
-            Effect.annotateLogs({
-              cycleId: cycle.identity.cycleId,
-              intentId: record.intent.intentId,
-              symbol: record.intent.symbol,
-              skipReason: disposition.reason,
-              closeDue: request.closeDue,
-            }),
-          )
-          continue
-        }
-        pendingProtectionSymbols.add(record.intent.symbol)
-        if (disposition._tag === 'WaitRecoveryOnly') {
-          pushWait(record.intent.symbol, { waitReason: 'PROTECTION_RECOVERY_ONLY' })
-          continue
-        }
-        envelopes.push({
-          priority: 'ARM_OR_CANCEL_PROTECTION',
-          descriptor: { id: nextId('submit-approved', record.intent.symbol), symbol: record.intent.symbol, subRank: 1 },
-          payload: {
-            _tag: 'Execute',
-            intentId: record.intent.intentId,
-            action: 'SUBMIT',
-            submitExpiresAt: request.closeExpiresAt,
-          },
-        })
-      }
     }
 
     const workingEntries = entries.flatMap(Option.toArray).filter(({ intent }) => intent.state !== IntentState.Terminal)
@@ -588,7 +562,14 @@ export const advancePositionProtection = (request: {
           partialTargetAwaitingReconciliation = true
           break
         }
-        if (stop.status === OrderStatus.Canceled && stop.filledQuantityAtoms === '0') consumed.push(profit)
+        if (
+          (stop.status === OrderStatus.Canceled ||
+            stop.status === OrderStatus.Expired ||
+            stop.status === OrderStatus.Rejected) &&
+          stop.filledQuantityAtoms === '0'
+        ) {
+          consumed.push(profit)
+        }
       }
       if (partialTargetAwaitingReconciliation) {
         pushWait(symbol, { waitReason: 'PROTECTION_AWAITING_RECONCILIATION' })
@@ -603,6 +584,7 @@ export const advancePositionProtection = (request: {
           state,
           exits,
           disposals: consumed,
+          owned,
           protective,
           symbol,
           exitSide,
@@ -660,7 +642,7 @@ export const advancePositionProtection = (request: {
         consumed.length > 0 &&
         (quantityAtoms !== 0n || workingPartial) &&
         !replacementProtected &&
-        !canReconcileExit(state, exits, consumed, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
+        !canReconcileExit(state, exits, consumed, owned, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
       ) {
         pushWait(symbol, { waitReason: 'PROTECTION_AWAITING_RECONCILIATION' })
         continue
@@ -1167,7 +1149,17 @@ export const advancePositionProtection = (request: {
           failure: 'contract',
         })
       if (action._tag === 'Arm') {
-        if (capability._tag === 'RecoveryOnly' || observedAt >= request.closeExpiresAt) {
+        if (observedAt >= request.closeExpiresAt) {
+          pushWait(symbol, { waitReason: 'PROTECTION_AUTHORITY_UNAVAILABLE' })
+          continue
+        }
+        const approvedForSymbol = protective.filter(
+          (record) =>
+            record.intent.symbol === symbol &&
+            record.intent.state === IntentState.Approved &&
+            !isBracketProtection(record.intent.protection),
+        )
+        if (capability._tag === 'RecoveryOnly' && approvedForSymbol.length === 0) {
           pushWait(symbol, { waitReason: 'PROTECTION_AUTHORITY_UNAVAILABLE' })
           continue
         }
@@ -1187,6 +1179,66 @@ export const advancePositionProtection = (request: {
             pushWait(symbol, { waitReason: 'PROTECTION_EXIT_COMMITTED' })
             continue
           }
+        }
+        let resumedApproved = false
+        for (const record of approvedForSymbol) {
+          const shortProtection = isEquityShortProtection(record.intent.protection)
+          const methodMatches =
+            action.method === 'OCO'
+              ? isOcoProtection(record.intent.protection)
+              : isStopProtection(record.intent.protection)
+          const sideMatches = record.intent.side === exitSide && shortProtection === short
+          const hasOpenSymbolExitOrder = exits.some((order) => !terminal(order.status))
+          const disposition =
+            !methodMatches || !sideMatches
+              ? ({ _tag: 'Skip', reason: 'exposure-mismatch' } as const)
+              : classifyApprovedProtectionIntent({
+                  closeDue: request.closeDue,
+                  observedAt,
+                  closeExpiresAt: request.closeExpiresAt,
+                  decisionExpiresAt: record.decision?.expiresAt,
+                  recoveryOnly: capability._tag === 'RecoveryOnly',
+                  expectedExposureAtoms: action.quantityAtoms,
+                  intentQuantityAtoms: BigInt(record.intent.quantityAtoms),
+                  hasOpenSymbolExitOrder,
+                })
+          if (disposition._tag === 'Skip') {
+            yield* Effect.logInfo('Skipping unsubmitted approved protection intent').pipe(
+              Effect.annotateLogs({
+                cycleId: cycle.identity.cycleId,
+                intentId: record.intent.intentId,
+                symbol: record.intent.symbol,
+                skipReason: disposition.reason,
+                closeDue: request.closeDue,
+              }),
+            )
+            continue
+          }
+          resumedApproved = true
+          if (disposition._tag === 'WaitRecoveryOnly') {
+            pushWait(record.intent.symbol, { waitReason: 'PROTECTION_RECOVERY_ONLY' })
+          } else {
+            envelopes.push({
+              priority: 'ARM_OR_CANCEL_PROTECTION',
+              descriptor: {
+                id: nextId('submit-approved', record.intent.symbol),
+                symbol: record.intent.symbol,
+                subRank: 1,
+              },
+              payload: {
+                _tag: 'Execute',
+                intentId: record.intent.intentId,
+                action: 'SUBMIT',
+                submitExpiresAt: request.closeExpiresAt,
+              },
+            })
+          }
+          break
+        }
+        if (resumedApproved) continue
+        if (capability._tag === 'RecoveryOnly') {
+          pushWait(symbol, { waitReason: 'PROTECTION_AUTHORITY_UNAVAILABLE' })
+          continue
         }
         envelopes.push({
           priority: 'ARM_OR_CANCEL_PROTECTION',
