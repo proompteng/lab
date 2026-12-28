@@ -1004,12 +1004,14 @@ describe('bounded execution risk', () => {
         signedQuantityAtoms: '-1000000000',
         checkedAt: evaluatedAt,
         releasedOrderIds: ['QQQ', 'QQQ-profit', 'QQQ-stop'],
-        retainedBracket: {
-          intentId: hash('b'),
-          symbol: 'NVDA',
-          signedQuantityAtoms: '1000000000',
-          orderIds: ['NVDA-profit', 'NVDA-stop'],
-        },
+        retainedBrackets: [
+          {
+            intentId: hash('b'),
+            symbol: 'NVDA',
+            signedQuantityAtoms: '1000000000',
+            orderIds: ['NVDA-profit', 'NVDA-stop'],
+          },
+        ],
       },
     })
     const policy = makePolicy({ allowedSymbols: ['NVDA', 'QQQ'], maxOpenOrders: 3 })

@@ -28,7 +28,7 @@ import {
 import { makeNativeArrivalStore, streamNativeArrivalChunkPage, readNativeArrivalEpoch } from './native-arrival-postgres'
 import { nativeArrivalPostgresFailure } from './native-arrival-postgres.test-support'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
+import { PostgresMigrationsLive, postgresMigrations } from './postgres-migrations'
 import { readValuationQuotes } from '../system-assessment/valuation-quotes'
 import { registrationFixture } from '../system-assessment/fixtures.test-support'
 import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
@@ -44,12 +44,10 @@ const readNativeArrivalChunks = (sql: PgClient.PgClient, captureId: string, afte
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_native_arrival_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
+const postgres = (url: string) => ({ url: Redacted.make(url), tls: false, caPath: '/unused' })
 const makeRuntime = (url: string, operationTimeoutMs: number) =>
   ManagedRuntime.make(
-    PostgresClientLive({
-      operationTimeoutMs,
-      postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
-    }).pipe(Layer.provideMerge(NodeServices.layer)),
+    PostgresClientLive({ operationTimeoutMs, postgres: postgres(url) }).pipe(Layer.provideMerge(NodeServices.layer)),
   )
 const chunk = (ordinal: number, previousHash: string | null) =>
   Result.getOrThrow(
@@ -61,14 +59,15 @@ describePostgres('PostgreSQL native arrival retention', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const initializer = makeRuntime(url, 5000)
-      try {
-        await initializer.runPromise(postgresMigrations)
-      } finally {
-        await initializer.dispose()
-      }
-    })
+    // Run schema setup on the startup connection and reserve part of the 15s hook for teardown.
+    template = await prepareClonedPostgres(testUrl, (url) =>
+      Effect.runPromise(
+        Effect.void.pipe(
+          Effect.provide(PostgresMigrationsLive({ postgres: postgres(url) }).pipe(Layer.provide(NodeServices.layer))),
+          Effect.timeout('10 seconds'),
+        ),
+      ),
+    )
   })
   beforeEach(async () => {
     database = await template.clone()

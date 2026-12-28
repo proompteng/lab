@@ -30,7 +30,6 @@ resources:
 - status-pdb.yaml
 - networkpolicy.yaml
 - jev-sealedsecret.yaml
-- jev-rehearsal.yaml
 - bayn-research-db-sealedsecret.yaml
 - bayn-audit-ro-db-sealedsecret.yaml
 - bayn-research-writer-db-sealedsecret.yaml
@@ -55,10 +54,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:fcd757884f58cfe09bd584a32a637d590073550be5701e0a103c118132fba254
+  digest: sha256:b51cb7156257dde3813fe286f6c34d24719d66ac9c87625064c0b8ca6603751f
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:280e36f04084467781bf791178a95ccec757d2730cecae4d8d5a57a5fb19505c
+  digest: sha256:fc4dab27f988215164c78908892b5aca3dab445f458f9a1d59faac37c538e652
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:5abf758665fe7415626b2581ae1360dcbadf1647d8eacdd13ba8384ca4b2948a
+  digest: sha256:397bfa61cc25c5a14913f362bcc9f1398c77e42963250ce24d257b5765439458

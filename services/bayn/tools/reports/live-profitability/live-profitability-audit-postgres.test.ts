@@ -516,6 +516,16 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   }
   const observations = Array.from({ length: 17 }, (_, index) => `obs-${index + 1}`)
   let marketReads = 0
+  const tick = {
+    entryId: entry.orderedIntentIds[0],
+    symbol,
+    side: 'BUY' as const,
+    observedAt: `${date}T15:02:01.999Z`,
+    eventAt: `${date}T15:02:01.998000001Z`,
+    ingestedAt: `${date}T15:02:01.998000002Z`,
+    priceMicros: '271080000',
+    displayedShares: 100,
+  }
   const controllerPage = 2048
   const controllerRefs = Array.from({ length: controllerPage + 1 }, (_, index) => ({
     id: String(index + 1),
@@ -566,6 +576,11 @@ test('measures timed and regular-close fills against separate benchmarks when a 
               expectedSession: null,
               inWindow: observation.id !== String(controllerPage + 1),
               id: observation.id === String(controllerPage) ? 'live-fixture:other' : receipt.id,
+              // The late copy on the second page supersedes the malformed receipt.
+              positionEvidence:
+                observation.id === String(controllerPage)
+                  ? { result: 'SUCCESS', observedAt: receipt.at, positionMarks: [tick] }
+                  : { result: 'SUCCESS', observedAt: receipt.at, positionMarks: null },
             })),
           )
         }
@@ -599,6 +614,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   )
   const evidence = Result.getOrThrow(decodeAuditInput(input))
   expect(clocks.get(date)?.available.get(fills[0]!.id)).toBe(fills[0]!.availableAt)
+  expect(clocks.get(date)?.positionMarks).toEqual([tick])
   expect(evidence.sessions[0]!.fills[0]).not.toHaveProperty('availableAt')
   expect(marketReads).toBe(2)
   expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
@@ -615,7 +631,10 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   })
 })
 
-const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
+const readQuietSession = (
+  queries: string[],
+  rows: readonly { expectedSession?: unknown; id?: string; at?: string; positionEvidence?: unknown }[],
+) => {
   const date = '2026-12-10'
   const sql = postgresQueryFixture(
     Object.assign(
@@ -635,17 +654,18 @@ const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
         if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         if (statement.startsWith('WITH retained')) {
           expect(values[3]).toEqual(['paper-fixture'])
-          return Effect.succeed(schedules.map((_, i) => ({ id: String(i), version: '1' })))
+          return Effect.succeed(rows.map((_, i) => ({ id: String(i), version: '1' })))
         }
         if (statement.startsWith('WITH projected')) {
           expect(values[0]).toBe(date)
           return Effect.succeed(
-            schedules.map((expectedSession, i) => ({
+            rows.map((row, i) => ({
               observation: { id: String(i), version: '1' },
-              id: null,
-              at: null,
-              expectedSession,
-              inWindow: false,
+              id: row.id ?? null,
+              at: row.at ?? null,
+              expectedSession: row.expectedSession ?? null,
+              positionEvidence: row.positionEvidence ?? null,
+              inWindow: row.at !== undefined,
               noAdmissibleCut: false,
               closeMarketDataUnavailable: false,
               closeWindowExpired: false,
@@ -657,8 +677,61 @@ const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
     ),
   )
-  return readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
+  return readTimedProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
 }
+
+test('retained Jev marks use the existing controller page and cannot affect the sealed audit', async () => {
+  const date = '2026-12-10'
+  const at = `${date}T15:01:01.000Z`
+  const observedAt = `${date}T15:01:00.999Z`
+  const tick = {
+    entryId: 'a'.repeat(64),
+    symbol: 'AAPL',
+    side: 'BUY' as const,
+    observedAt,
+    eventAt: `${date}T15:01:00.998000001Z`,
+    ingestedAt: `${date}T15:01:00.998000002Z`,
+    priceMicros: '100000000',
+    displayedShares: 10,
+  }
+  const sibling = { ...tick, entryId: 'b'.repeat(64), symbol: 'MSFT', side: 'SELL' as const }
+  const pass = { result: 'SUCCESS', observedAt: at, positionMarks: [tick, sibling] }
+  const read = async (first: unknown, second: unknown) => {
+    const queries: string[] = []
+    const { input, clocks } = await Effect.runPromise(
+      readQuietSession(queries, [
+        { id: 'paper-fixture:1', at, positionEvidence: first },
+        { id: 'paper-fixture:2', at, positionEvidence: second },
+      ]),
+    )
+    expect(queries.filter((q) => q.startsWith('WITH projected'))).toHaveLength(1)
+    return { input: Result.getOrThrow(decodeAuditInput(input)), marks: clocks.get(date)?.positionMarks }
+  }
+  const missing = await read(null, null)
+  expect(missing.marks).toBeUndefined()
+  const later = { ...tick, observedAt: at }
+  expect(await read(pass, { ...pass, positionMarks: [tick] })).toEqual({
+    input: missing.input,
+    marks: [tick, sibling],
+  })
+  expect(await read({ ...pass, positionMarks: [later] }, pass)).toEqual({
+    input: missing.input,
+    marks: [tick, sibling, later],
+  })
+  for (const invalid of [
+    { ...pass, result: 'FAILURE' },
+    { ...pass, observedAt: `${date}T15:01:01.001Z` },
+    { ...pass, observedAt: `${date}T15:01:00.998Z` },
+    { ...pass, positionMarks: null },
+    { ...pass, positionMarks: [] },
+    { ...pass, positionMarks: [tick, tick] },
+    { ...pass, positionMarks: [{ ...tick, priceMicros: '100000001' }] },
+    { ...pass, positionMarks: [{ ...tick, displayedShares: 0 }] },
+    { ...pass, positionMarks: [{ ...tick, ingestedAt: `${date}T15:01:00.999000001Z` }] },
+    { ...pass, positionMarks: [{ ...tick, eventAt: `${date}T04:59:59.999999999Z` }] },
+  ])
+    expect(await read(pass, invalid)).toEqual({ input: missing.input, marks: null })
+})
 
 test('a prior schedule alone can expose a silent session and conflicting schedules fail the audit', async () => {
   const expectedSession = {
@@ -667,11 +740,15 @@ test('a prior schedule alone can expose a silent session and conflicting schedul
     firstObservationAt: '2026-12-10T14:31:02.000Z',
     submissionCutoffAt: '2026-12-10T20:55:00.000Z',
   }
-  const evidence = Result.getOrThrow(decodeAuditInput(await Effect.runPromise(readQuietSession([], [expectedSession]))))
+  const evidence = Result.getOrThrow(
+    decodeAuditInput((await Effect.runPromise(readQuietSession([], [{ expectedSession }]))).input),
+  )
   expect(evidence.sessions[0]).toMatchObject({ calendar: null, expectedSession, controller: [] })
   expect(analyzeProfitability(evidence).sessions[0]?.alerts).toContain('NO_SESSION_CONTROLLER_PASSES')
   const conflict = { ...expectedSession, submissionCutoffAt: '2026-12-10T17:55:00.000Z' }
-  const error = await Effect.runPromise(Effect.flip(readQuietSession([], [expectedSession, conflict])))
+  const error = await Effect.runPromise(
+    Effect.flip(readQuietSession([], [{ expectedSession }, { expectedSession: conflict }])),
+  )
   expect(error).toMatchObject({ _tag: 'AuditScopeError', message: 'Conflicting controller schedules for 2026-12-10' })
 })
 

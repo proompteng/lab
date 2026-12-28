@@ -466,8 +466,18 @@ jobs:
     env:
       BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_test
     steps:
+      # A trickling fetch can avoid Git's low-speed timer. Bound the entire action and retry it once.
       - uses: actions/checkout@v5
-        # Let checkout retry a stalled Git HTTP fetch inside the existing job budget.
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - name: Retry checkout
+        if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@v5
+        timeout-minutes: 2
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: '1024'
           GIT_HTTP_LOW_SPEED_TIME: '60'
@@ -596,8 +606,18 @@ jobs:
     env:
       BAYN_LEDGER_CONTAINER_PREFIX: bayn-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     steps:
+      # A trickling fetch can avoid Git's low-speed timer. Bound the entire action and retry it once.
       - uses: actions/checkout@v5
-        # Let checkout retry a stalled Git HTTP fetch inside the existing job budget.
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - name: Retry checkout
+        if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@v5
+        timeout-minutes: 2
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: '1024'
           GIT_HTTP_LOW_SPEED_TIME: '60'

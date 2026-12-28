@@ -58,6 +58,7 @@ test.each([
   const retained = mode === 'retryable'
   expect(result.first).toBe(mode === 'defect' || mode === 'interruption' ? 'Failed' : 'Unavailable')
   expect(result.recovered).toBe('Published')
+  if (mode === 'transport') expect(result.hints).toEqual(['2026-11-09T14:20:00.000Z'])
   expect(result.publications).toBe(1)
   expect(result.acquisitions).toBe(retained ? 1 : 2)
   expect(result.disposedAfterFirst).toBe(retained || mode === 'acquisition' ? 0 : 1)

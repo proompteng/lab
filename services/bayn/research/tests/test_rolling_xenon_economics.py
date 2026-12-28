@@ -18,6 +18,9 @@ from bayn_research.jev.rolling_xenon_economics import (
     DEFAULT_EQUITY_USD,
     PRODUCTION_VS_MODEL_CONTRAST,
     RollingXenonSessionReturn,
+    _hft_gap_counts,
+    _incremental_vs_a0,
+    _render_increment,
     _select_hft_quote,
     _session_open_utc_ms,
     _try_hft_entry,
@@ -392,15 +395,32 @@ def test_dec23_power_and_jev_breakeven_math() -> None:
     assert math.isclose(res["jevVetoBreakEven"]["veto_30pct"]["requiredRejectedMeanGrossBps"], -14.0, abs_tol=1e-9)
 
     ci = circular_block_bootstrap_ci([10.0, 20.0, 15.0, 25.0, 30.0] * 10)
-    assert ci["ci95Low"] > 0.0
+    assert ci is not None and ci["ci95Low"] > 0.0
     p = paired_block_sign_flip_p([10.0, 20.0, 15.0, 25.0, 30.0] * 10)
     assert 0.0 <= p <= 0.01
     dsr = deflated_sharpe_ratio([10.0, 12.0, 9.0, 11.0, 13.0] * 20, n_trials=7)
     assert dsr > 0.99
 
 
-def test_hft_5s_rejection_still_evaluates_next_rolling_minute() -> None:
-    """When m=45 is rejected for wide spread, m=60 must still be evaluated against its real quote."""
+@pytest.mark.parametrize("n", [0, 1, 3, 5, 6])
+def test_one_circular_block_cannot_imply_an_exact_interval(n: int) -> None:
+    inc = _incremental_vs_a0([10.0, -20.0, 40.0, 30.0, 50.0, -40.0][:n])
+    assert inc["completePairedSessions"] == n
+    text = _render_increment(inc)
+    assert f"paired={n} " in text
+    if n <= 5:
+        assert inc["ci95LowUsd"] is inc["ci95HighUsd"] is inc["pPositive"] is None
+        assert "unavailable" in text
+    else:
+        assert inc["ci95LowUsd"] < inc["ci95HighUsd"]
+        assert "CI/day=[" in text
+
+
+def _sparse_hft_session() -> tuple[
+    XenonSessionData,
+    dict[tuple[str, str], dict[int, HftQuoteBucket5s]],
+    dict[tuple[str, str], dict[int, HftTradeBucket5s]],
+]:
     sessions = _make_synthetic_sessions(n_days=1)
     sess = sessions[0]
     ds = sess.date
@@ -449,12 +469,86 @@ def test_hft_5s_rejection_still_evaluates_next_rolling_minute() -> None:
             cm = sess.bars_by_sym[sym][sm].close
             _put_q(sym, sm, cm * 0.9999, cm * 1.0001)
 
-    out = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", include_opening=False, q_panels=q_panels, t_panels=t_panels)
+    return sess, q_panels, t_panels
+
+
+def test_hft_5s_rejection_still_evaluates_next_rolling_minute() -> None:
+    """When m=45 is rejected for wide spread, m=60 must still be evaluated against its real quote."""
+    sess, q_panels, t_panels = _sparse_hft_session()
+    out = replay_arm_1m([sess], "A2_ROLLING_CURRENT", include_opening=False, q_panels=q_panels, t_panels=t_panels)
     assert out.rejections.get("hft-wide-spread", 0) >= 1
     assert out.rejections.get("hft-missing-anchor-quote", 0) == 0
     assert out.hft_unpriced_exits == 0
     assert out.incomplete_sessions == ()
     assert any(t.signal_minute == 60 for t in out.trades)
+
+
+def test_hft_replay_cannot_shrink_the_sample_or_fall_back_to_bar_execution() -> None:
+    sess, quotes, trades = _sparse_hft_session()
+    missing = replace(sess, date="2026-01-06")
+    scored = frozenset((sess.date, missing.date))
+    with pytest.raises(ValueError, match=missing.date):
+        replay_arm_1m([sess], "A2_ROLLING_CURRENT", scored_dates=scored, q_panels=quotes, t_panels=trades)
+    for q, t in ((quotes, None), (None, trades)):
+        with pytest.raises(ValueError, match="both quote and trade"):
+            replay_arm_1m([sess], "A2_ROLLING_CURRENT", q_panels=q, t_panels=t)
+
+    out = replay_arm_1m(
+        [sess, missing],
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        scored_dates=scored,
+        q_panels=quotes,
+        t_panels=trades,
+    )
+    assert out.dates == (sess.date, missing.date)
+    assert out.incomplete_sessions == (missing.date,)
+    assert out.rejections["missing-hft-quote-session"] == out.rejections["missing-hft-trade-session"] == 1
+    assert set(out.daily_net_by_date(3)) == {sess.date}
+    assert out.trades and {t.session_date for t in out.trades} == {sess.date}
+
+
+@pytest.mark.parametrize("absent", ["quote", "trade"])
+def test_missing_candidate_tape_is_incomplete_even_if_the_arm_stays_flat(absent: str) -> None:
+    sess, quotes, trades = _sparse_hft_session()
+    del (quotes if absent == "quote" else trades)["INTC", sess.date]
+    out = replay_arm_1m([sess], "A0_RETIRE_OFF", include_opening=False, q_panels=quotes, t_panels=trades)
+    assert out.rejections == {f"missing-hft-{absent}-session": 1}
+    assert out.incomplete_sessions == (sess.date,)
+    assert out.daily_net_by_date(3) == {}
+
+
+@pytest.mark.parametrize(("quote_count", "trade_count"), [(1, 0), (12, 1), (12, 12)])
+def test_hft_bucket_counts_never_repair_an_active_minute(quote_count: int, trade_count: int) -> None:
+    sess, quotes, trades = _sparse_hft_session()
+
+    def replay():
+        return replay_arm_1m([sess], "A2_ROLLING_CURRENT", include_opening=False, q_panels=quotes, t_panels=trades)
+
+    held = replay().trades[0]
+    minute = held.entry_minute + 1
+    assert minute < held.exit_minute
+    del sess.bars_by_sym[held.symbol][minute]
+    start = _session_open_utc_ms(sess.date) + minute * 60_000
+    for panel, count in ((quotes, quote_count), (trades, trade_count)):
+        buckets = panel[held.symbol, sess.date]
+        sample = next(iter(buckets.values()))
+        for offset in range(12):
+            ts = start + offset * 5_000
+            if offset < count:
+                buckets[ts] = replace(sample, bucket_start_ms=ts)
+            else:
+                buckets.pop(ts, None)
+    gaps = _hft_gap_counts([sess], frozenset([sess.date]), quotes, trades)
+    assert gaps["missingOrInvalidCandidateMinutes"] == 1
+    assert gaps["partialQuoteBuckets"] == (quote_count == 1)
+    assert gaps["all12QuoteBuckets"] == (quote_count == 12)
+    assert gaps["zeroTradeBuckets"] == (trade_count == 0)
+    assert gaps["all12TradeBuckets"] == (trade_count == 12)
+    out = replay()
+    assert out.incomplete_sessions == (sess.date,)
+    assert out.rejections["missing-active-position-bar"] == 1
+    assert out.trades == () and out.daily_net_by_date(3) == {}
 
 
 def test_post_stop_cooldown_and_preserved_stop_price() -> None:
@@ -571,6 +665,9 @@ def test_incomplete_session_unclosed_position_and_gate_fail_closed() -> None:
     assert gates["zero_incomplete_sessions"] is False
     assert verdict == "NO_PROMOTION"
     assert not any(k.startswith("oos_") for k in gates)
+    fake_arm_bad["incrementalVsA0At3bp"] = _incremental_vs_a0([])
+    _, no_sample = evaluate_challenger_gates(fake_metrics)
+    assert not no_sample["test_sip_boot_ci_low_gt_0"] and not no_sample["test_sip_p_le_005"]
     assert set(PRODUCTION_VS_MODEL_CONTRAST.keys()) == {
         "allocationAndCadence",
         "turnover",

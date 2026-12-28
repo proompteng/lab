@@ -37,6 +37,7 @@ const position = (long = true): ClosedEpisode => {
 }
 const mark = (second: number, priceMicros: number): GainQuote => ({
   entryId: 'one',
+  stillDisplayed: true,
   tickAt: at(second),
   eventAt: at(second - 0.1),
   ingestedAt: at(second - 0.05),
@@ -74,6 +75,7 @@ test('locks a decision to the first mature reversal, independent of later highs 
           deltaAfter5BpsMicros: '1699600',
         },
         { delaySeconds: 30, mark: null, deltaMicros: null },
+        { delaySeconds: 60, mark: null, deltaMicros: null },
       ],
     },
   })
@@ -96,6 +98,7 @@ test('measures buy-to-cover gains, keeps negative breaches, and prices the next 
         { mark: { tickAt: at(4518) } },
         { mark: { grossMicros: '-3000000' } },
         { deltaMicros: '-2000000', deltaAfter2BpsMicros: '-2040600' },
+        { mark: null },
         { mark: null },
       ],
     },
@@ -140,4 +143,124 @@ test('rejects misbound, off-grid, stale, out-of-window or undersized marks and i
     { ...p, exited: [{ ...p.exited[0]!, symbol: 'SMH' }, p.exited[1]!] },
   ])
     expect(replayPositionGains(changed, [q])).toBeNull()
+})
+
+const hold = (second: number, priceMicros: number) => {
+  const { stillDisplayed: _, tickAt, ...q } = mark(second, priceMicros)
+  return { ...q, symbol: 'NVDA', side: OrderSide.Buy, observedAt: tickAt }
+}
+
+test('keeps actual HOLD peaks on their own clock and checks both books only for delayed marks', () => {
+  const holds = [
+    hold(6, 150000000),
+    hold(8.5, 101000000),
+    { ...hold(120, 135000000), displayedShares: 1 },
+    { ...hold(200, 135000000), eventAt: at(197.999) },
+    hold(4506.5, 100400000),
+    hold(5700, 150000000),
+  ]
+  const received = [
+    { ...mark(9, 100500000), stillDisplayed: false },
+    mark(4509, 100200000),
+    { ...mark(4512, 120000000), stillDisplayed: false },
+    mark(4515, 100300000),
+    mark(4569, 100600000),
+  ]
+  const result = replayPositionGains(position(), received, holds)
+  expect(result).toMatchObject({
+    samples: 5,
+    confirmedSamples: 3,
+    peak: { grossMicros: '40000000' },
+    reversal: {
+      trigger: { tickAt: at(4509) },
+      delayedMarks: [
+        { mark: { tickAt: at(4515) } },
+        { mark: { tickAt: at(4515) } },
+        { mark: null },
+        { mark: null },
+        { mark: { tickAt: at(4569) } },
+      ],
+    },
+    controller: {
+      status: 'OBSERVED',
+      holds: 6,
+      samples: 2,
+      profitableSamples: 2,
+      peak: { grossMicros: '2000000', tickAt: at(8.5) },
+      givebackMicros: '3000000',
+      reversal: {
+        trigger: { tickAt: at(4506.5) },
+        delayedMarks: [
+          { mark: { tickAt: at(4515) } },
+          { mark: { tickAt: at(4515) } },
+          { mark: null },
+          { mark: null },
+          { mark: { tickAt: at(4569) } },
+        ],
+      },
+    },
+  })
+  expect(replayPositionGains(position(), [], holds)?.controller).toMatchObject({
+    status: 'OBSERVED',
+    peak: { grossMicros: '2000000' },
+  })
+})
+
+test('keeps archive results independent of missing, misbound or unusable HOLD observations', () => {
+  const h = hold(30, 101000000)
+  const run = (values?: Parameters<typeof replayPositionGains>[2]) =>
+    replayPositionGains(position(), [mark(9, 100500000)], values)
+  expect(run()?.controller.status).toBe('NO_HOLDS')
+  expect(run([{ ...h, displayedShares: 1 }])?.controller.status).toBe('NO_ELIGIBLE_HOLDS')
+  for (const rows of [
+    null,
+    [{ ...h, entryId: 'other' }],
+    [{ ...h, side: OrderSide.Sell }],
+    [{ ...h, symbol: 'QQQ' }],
+    [h, h],
+  ]) {
+    expect(run(rows)).toMatchObject({
+      controller: { status: 'INVALID_EVIDENCE' },
+      actualGrossMicros: '-1000000',
+      peak: { grossMicros: '1000000' },
+    })
+  }
+})
+
+test('broker marks explain displayed gains separately from visible and executable quotes', () => {
+  const p = position()
+  const m = { symbol: 'NVDA', at: at(320), quantityAtoms: '2000000000', priceMicros: '103000000' }
+  const marks = [m, m, { ...m, at: at(60) }, { ...m, at: at(220), priceMicros: '98000000' }]
+  const high = { ...m, priceMicros: '150000000' }
+  const ignored = [
+    { ...high, at: at(6) },
+    { ...high, at: at(5700) },
+    { ...high, symbol: 'SMH' },
+    { ...high, quantityAtoms: '1000000000' },
+    { ...high, quantityAtoms: '-2000000000' },
+  ]
+  expect(replayPositionGains(p, [], undefined, [...marks, ...ignored])).toMatchObject({
+    actualGrossMicros: '-1000000',
+    samples: 0,
+    peak: null,
+    reversal: null,
+    broker: {
+      status: 'OBSERVED',
+      samples: 3,
+      profitableSamples: 2,
+      peak: { at: at(60), grossMicros: '6000000' },
+      givebackMicros: '7000000',
+    },
+    controller: { status: 'NO_HOLDS' },
+  })
+  expect(replayPositionGains(p, [], undefined, ignored)?.broker.status).toBe('NO_MARKS')
+  expect(replayPositionGains(p, [], undefined, [m, high])?.broker.status).toBe('CONFLICTING_MARKS')
+  expect(
+    replayPositionGains(position(false), [], undefined, [
+      { ...m, quantityAtoms: '-2000000000', priceMicros: '98000000' },
+    ])?.broker,
+  ).toMatchObject({
+    peak: { grossMicros: '4000000' },
+    givebackMicros: '5000000',
+  })
 })
