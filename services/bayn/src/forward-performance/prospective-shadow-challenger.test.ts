@@ -8,6 +8,7 @@ import {
   type LiveSessionSummaryForComparison,
   type ShadowChallengerReceiptLike,
 } from './prospective-shadow-challenger'
+import type { XenonParityShadowReceipt } from './xenon-parity-shadow'
 
 const makeLiveSession = (
   date: string,
@@ -250,5 +251,120 @@ describe('prospective-shadow-challenger', () => {
     ]
     const feedback = Result.getOrThrow(buildSelfLearningFeedbackReceipt({ liveSessions: healthyShorts }))
     expect(feedback.signals.some((s) => s.code === 'SHORT_BID_DEPTH_STARVATION')).toBe(false)
+  })
+
+  test('emits XENON_COVERAGE_BOTTLENECK for INCOMPLETE parity receipts and omits it when MEASURED', () => {
+    const makeParityReceipt = (
+      status: XenonParityShadowReceipt['status'],
+      primaryBottleneck: XenonParityShadowReceipt['gapAttribution']['primaryBottleneck'],
+      gaps: readonly string[],
+    ): XenonParityShadowReceipt => ({
+      schemaVersion: 'bayn.xenon-parity-shadow.v1',
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      sessionDate: '2026-12-28',
+      variant: 'v2d_2phase',
+      protocolSchemaVersion: 'bayn.jev.protocol.v59',
+      rollingEntries: true,
+      slippageBps: 2,
+      feeBpsPerSide: 0,
+      status,
+      theoreticalLegCount: 0,
+      liveLegCount: 0,
+      matchedLegCount: 0,
+      missedLegCount: 0,
+      extraLiveLegCount: 0,
+      coverageGaps: gaps,
+      gapAttribution: {
+        totalGaps: gaps.length,
+        primaryBottleneck,
+        byCategory: {},
+        byReason: {},
+        bySymbol: gaps.length === 0 ? {} : { SMH: gaps.length },
+        topSymbols: gaps.length === 0 ? [] : [{ symbol: 'SMH', count: gaps.length }],
+      },
+      marketDataCoverage: {
+        signal: {
+          feed: 'iex',
+          expectedBars: 6630,
+          observedBars: 6600,
+          missingBars: 30,
+          completeSymbols: 15,
+          totalSymbols: 17,
+          worstSymbols: [{ symbol: 'SMH', missingBars: 20 }],
+        },
+        execution: {
+          feed: 'sip',
+          expectedBars: 6630,
+          observedBars: 6630,
+          missingBars: 0,
+          completeSymbols: 17,
+          totalSymbols: 17,
+          worstSymbols: [],
+        },
+      },
+      theoreticalGrossPnlMicros: '0',
+      theoreticalFeesMicros: '0',
+      theoreticalNetPnlMicros: '0',
+      theoreticalNotionalMicros: '0',
+      liveNetPnlMicros: status === 'INCOMPLETE' ? null : '0',
+      totalShortfallMicros: status === 'INCOMPLETE' ? null : '0',
+      entrySlippageShortfallMicros: '0',
+      exitParityShortfallMicros: '0',
+      missedLegOpportunityMicros: '0',
+      extraLiveLegPnlMicros: '0',
+      missedByReason: {},
+      missedByTag: {},
+      theoreticalLegs: [],
+      comparisons: [],
+      v59ApprovalParity: null,
+      contentHash: '0'.repeat(64),
+    })
+
+    const live = [makeLiveSession('2026-12-28', '0')]
+    const clean = Result.getOrThrow(
+      buildSelfLearningFeedbackReceipt({
+        liveSessions: live,
+        xenonParityReceipts: [makeParityReceipt('MEASURED', 'NONE', [])],
+      }),
+    )
+    expect(clean.signals.some((s) => s.code === 'XENON_COVERAGE_BOTTLENECK')).toBe(false)
+
+    const incompleteWatch = Result.getOrThrow(
+      buildSelfLearningFeedbackReceipt({
+        liveSessions: live,
+        xenonParityReceipts: [
+          makeParityReceipt('INCOMPLETE', 'ACTIVE_EXECUTION_BARS', [
+            'MISSING_ACTIVE_BAR:SMH:m60',
+            'MISSING_ACTIVE_BAR:SMH:m61',
+          ]),
+        ],
+      }),
+    )
+    expect(incompleteWatch.signals).toContainEqual(
+      expect.objectContaining({
+        code: 'XENON_COVERAGE_BOTTLENECK',
+        severity: 'WATCH',
+        subject: '2026-12-28:ACTIVE_EXECUTION_BARS',
+        observedValue: 2,
+        threshold: 0,
+        recommendation: expect.stringContaining('iex->sip'),
+      }),
+    )
+
+    const incompleteAction = Result.getOrThrow(
+      buildSelfLearningFeedbackReceipt({
+        liveSessions: live,
+        xenonParityReceipts: [makeParityReceipt('INCOMPLETE', 'PRIOR_HISTORY', ['INCOMPLETE_PRIOR_HISTORY'])],
+      }),
+    )
+    expect(incompleteAction.signals).toContainEqual(
+      expect.objectContaining({
+        code: 'XENON_COVERAGE_BOTTLENECK',
+        severity: 'ACTION_REQUIRED',
+        subject: '2026-12-28:PRIOR_HISTORY',
+        observedValue: 1,
+      }),
+    )
   })
 })
