@@ -1,8 +1,11 @@
 import { Result } from 'effect'
 
 import { MarketKind, instrumentMarket } from '../../instruments'
+import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
+import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
-import { OrderSide as IntentOrderSide, submittedBrokerOrderCount, type Intent } from '../contracts'
+import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
+import { validateBracketRisk } from './bracket-risk'
 import { validateIntentAuthorityBinding, validateSnapshotBindings } from './binding'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 import {
@@ -256,6 +259,22 @@ export const validateExecutionCapitalLimits = (
       limitMicros: context.maxDrawdownMicros,
       observedMicros: observedDrawdown.toString(),
     })
+  }
+  // Recheck the final order and current broker marks without changing sealed Jev decisions.
+  if (!context.closeOnly && authority.strategy.name === 'jev' && isBracketProtection(intent.protection)) {
+    const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+    if (isJevProtocolV52OrNewer(protocol)) {
+      if (context.dayStartEquityMicros === null)
+        return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+      const sessionLoss = BigInt(context.dayStartEquityMicros) - BigInt(snapshot.account.equityMicros)
+      const incurredLoss = sessionLoss > observedLoss ? sessionLoss : observedLoss
+      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol)
+      return validateBracketRisk(snapshot, intent, intent.protection, {
+        open: (BigInt(snapshot.account.equityMicros) * BigInt(maxAggregateOpenRiskBps)) / 10_000n,
+        daily: BigInt(limits.maxDailyLossMicros) - incurredLoss,
+        drawdown: BigInt(context.maxDrawdownMicros) - observedDrawdown,
+      })
+    }
   }
   return Result.succeed(undefined)
 }

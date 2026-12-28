@@ -1689,6 +1689,7 @@ describe('protective exit and flat-at-close recovery', () => {
       maxNetExposureMicros: '100000000000',
       currentDailyTradedNotionalMicros: '0',
       maxDailyTradedNotionalMicros: '500000000000',
+      dayStartEquityMicros: '500000000000',
       peakEquityMicros: '500000000000',
       maxDrawdownMicros: '100000000000',
       maximumCryptoEntryTakerFeeBps: null,

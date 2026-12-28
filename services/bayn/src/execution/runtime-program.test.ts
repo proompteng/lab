@@ -145,7 +145,11 @@ const dependencies = (label: string): ExecutionProgramDependencies => ({
   writerFence: {} as ExecutionProgramDependencies['writerFence'],
   riskPolicy,
   readFinalExecutionRiskContext: () =>
-    Effect.succeed({ dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' }),
+    Effect.succeed({
+      dailyTradedNotionalMicros: '0',
+      dayStartEquityMicros: '1000000000',
+      peakEquityMicros: '1000000000',
+    }),
   persistedCapitalGrants: {
     lockForSubmit: () =>
       Effect.die(new Error(`${label} persisted capital grant lock must not run during composition proof`)),
@@ -768,13 +772,17 @@ describe('same-code execution program composition', () => {
       reason: 'DailyTradedNotionalLimitExceeded',
       limits: { maxDailyTradedNotionalMicros: '249999999' },
       broker: () => stableBrokerRead(),
-      risk: { dailyTradedNotionalMicros: '150000000', peakEquityMicros: '1000000000' },
+      risk: {
+        dailyTradedNotionalMicros: '150000000',
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+      },
     },
     {
       reason: 'DrawdownLimitExceeded',
       limits: { maxDrawdownMicros: '100000000' },
       broker: () => stableBrokerRead([], brokerAccount({ equityMicros: '899999999', lastEquityMicros: '899999999' })),
-      risk: { dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' },
+      risk: { dailyTradedNotionalMicros: '0', dayStartEquityMicros: '1000000000', peakEquityMicros: '1000000000' },
     },
   ] as const)(
     'rechecks $reason at the final writer fence before any broker post',
