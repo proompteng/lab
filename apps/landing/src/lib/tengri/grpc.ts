@@ -1374,6 +1374,17 @@ function callOptions(deadlineMs: number): grpc.CallOptions {
 }
 
 function mapGrpcError(error: grpc.ServiceError, methodName: string) {
+  if (methodName === 'publishApp') {
+    if (error.code === grpc.status.DEADLINE_EXCEEDED && error.details === 'Publication file transfer cancelled') {
+      return new TengriUnavailableError('Saving the app files timed out. Refresh and try publishing again.', 504)
+    }
+    if (error.code === grpc.status.UNAVAILABLE || error.code === grpc.status.DEADLINE_EXCEEDED) {
+      return new TengriUnavailableError(
+        'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+        error.code === grpc.status.UNAVAILABLE ? 503 : 504,
+      )
+    }
+  }
   switch (error.code) {
     case grpc.status.UNIMPLEMENTED:
       return new TengriUnavailableError('Tengri control plane is unavailable', 503)

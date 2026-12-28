@@ -620,6 +620,14 @@ beforeAll(async () => {
     },
     publishApp(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
+      if (call.request.agentId === 'agent-timeout') {
+        callback(serviceError(grpc.status.DEADLINE_EXCEEDED, 'Publication file transfer cancelled'), null)
+        return
+      }
+      if (call.request.agentId === 'agent-lost-reply') {
+        callback(serviceError(grpc.status.UNAVAILABLE, 'internal error details'), null)
+        return
+      }
       callback(null, {
         appKey: 'a'.repeat(64),
         name: 'Bay',
@@ -1573,6 +1581,30 @@ describe('Tengri gRPC BFF transport', () => {
     const remove = { agentId, appKey: current.appKey, expectedVersion: current.version }
     await client.unpublishApp(identity, { action: 'unpublish-app', ...remove }, signal)
     expect(receivedRequest).toEqual(remove)
+  })
+
+  test('distinguishes a cancelled file transfer from a lost publish reply', async () => {
+    const publish = (agentId: string) =>
+      client.publishApp(
+        identity,
+        {
+          action: 'publish-app',
+          agentId,
+          registrationId: 'thread-1',
+          port: 5173,
+          revision: 'b'.repeat(64),
+          expectedVersion: '',
+        },
+        new AbortController().signal,
+      )
+    await expectFailure(publish('agent-timeout'), {
+      status: 504,
+      message: 'Saving the app files timed out. Refresh and try publishing again.',
+    })
+    await expectFailure(publish('agent-lost-reply'), {
+      status: 503,
+      message: 'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+    })
   })
 
   test('reads a saved build page without selecting a chat or preview', async () => {
