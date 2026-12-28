@@ -290,6 +290,53 @@ test('post-close checks accept complete zero-trade results and detect stale rece
   expect(await shadowEvidence(s)).toMatchObject({ intraday: 'STALE_RECEIPT' })
 })
 
+test('a delayed evening check audits its original session after New York midnight', async () => {
+  const s = shadows()
+  const now = Date.parse('2026-12-23T07:46:13Z')
+  const nextOpen = '2026-12-23T14:30:00Z'
+  const next = Date.parse(nextOpen)
+  Object.assign(s.v4, { session: '2026-12-23', openAt: nextOpen, nextTickAt: nextOpen })
+  Object.assign(s.intraday, { day: { session: '2026-12-23', openMs: next }, next })
+  const query = (url) => {
+    if (url.includes('mimir') && Number(new URL(url).searchParams.get('time')) * 1000 > s.open)
+      return sample(nextOpen).query(url)
+    return s.query(url)
+  }
+  const workflow = Bun.YAML.parse(
+    await Bun.file(new URL('../../../.github/workflows/bayn-shadow-evidence.yml', import.meta.url)).text(),
+  )
+  const [morning, evening] = workflow.on.schedule
+  const check = (schedule) => shadowEvidence({ now, query, schedule })
+  const current = { status: 'PASS', session: '2026-12-23', v4: 'NOT_DUE', intraday: 'NOT_DUE' }
+  expect(await check()).toEqual(current)
+  expect(await check(morning.cron)).toEqual(current)
+  expect(await check(evening.cron)).toEqual({
+    status: 'PASS',
+    session: '2026-12-22',
+    v4: 'COMPLETE',
+    intraday: 'COMPLETE',
+  })
+  s.v4Receipt.evaluationComplete = false
+  s.intraday.latest = null
+  expect(await check(evening.cron)).toEqual({
+    status: 'WARNING',
+    session: '2026-12-22',
+    v4: 'INCOMPLETE',
+    intraday: 'STALE_RECEIPT',
+  })
+})
+
+test.each([
+  ['2026-03-10T00:34:59Z', '2026-03-06'],
+  ['2026-03-10T00:35:00Z', '2026-03-09'],
+  ['2026-11-03T01:34:59Z', '2026-10-30'],
+  ['2026-11-03T01:35:00Z', '2026-11-02'],
+])('evening selects the latest weekday slot across the New York clock change at %s', async (at, session) => {
+  const query = async () => Response.error()
+  const evidence = await shadowEvidence({ now: Date.parse(at), schedule: '35 20 * * 1-5', query })
+  expect(evidence).toMatchObject({ status: 'WARNING', session })
+})
+
 test('post-close evidence must match the broker open, session length and audit window', async () => {
   const s = shadows()
   s.now = s.open + 11 * 3_600_000
