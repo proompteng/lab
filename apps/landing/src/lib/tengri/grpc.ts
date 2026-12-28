@@ -9,6 +9,7 @@ import {
   isWorkspaceImagePath,
   parseCodexGeneratedImagePath,
   MAX_CODEX_IMAGE_BYTES,
+  type CodexImageItem,
   type TengriCodexImage,
 } from './codex-images'
 
@@ -431,6 +432,7 @@ export async function readCodexGeneratedImage(
   agentId: string,
   path: string,
   signal: AbortSignal,
+  imageItem?: CodexImageItem,
 ) {
   const image = parseCodexGeneratedImagePath(path)
   if (!image) throw new TengriUnavailableError('Invalid generated image path', 400)
@@ -439,7 +441,7 @@ export async function readCodexGeneratedImage(
   let cursor: string | undefined
   do {
     deadline.throwIfAborted()
-    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor)
+    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor, imageItem)
     const history = await readCodexHistory(
       response,
       image.threadId,
@@ -451,12 +453,12 @@ export async function readCodexGeneratedImage(
         ),
     )
     try {
-      const result = generatedImageContent(history.rawJson, image.path)
+      const result = generatedImageContent(history.rawJson, image.path, imageItem)
       if (result) return result
     } catch {
       throw new TengriUnavailableError('Invalid generated image', 415)
     }
-    cursor = history.olderCursor
+    cursor = imageItem ? undefined : history.olderCursor
     if (cursor) {
       if (seen.has(cursor) || seen.size + 1 >= MAX_HISTORY_PAGES)
         throw new TengriUnavailableError('Generated image history is unavailable', 502)
@@ -768,10 +770,11 @@ export async function resumeCodexThread(
   threadId: string,
   signal: AbortSignal = new AbortController().signal,
   cursor?: string,
+  imageItem?: CodexImageItem,
 ) {
   const source = await stream(
     'resumeCodexThread',
-    { agentId, threadId, cursor },
+    { agentId, threadId, cursor, imageItem },
     identity,
     NO_PRESERVED_SCALAR_DEFAULTS,
     TENGRI_UNARY_TIMEOUT_MS,

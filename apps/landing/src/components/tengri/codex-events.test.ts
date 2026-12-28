@@ -24,6 +24,7 @@ import {
   codexReconciledActiveTurnId,
   codexResumeCommitIsCurrent,
   codexTranscriptFromThread,
+  codexEventImageGeneration,
   parseCodexEvent,
   reconcileCodexEventsWithRestoredHistory,
   reconcileSubmittedPrompts,
@@ -129,6 +130,23 @@ test('keeps one subagent operation across kind changes, completion and reconnect
   expect(view).toEqual(codexTranscriptFromThread(codexHistory([{ items: [finished] }]))[0]?.subagent)
   expect(codexEventSubagent({ ...completed, kind: 'user-message' })).toBeUndefined()
   expect(codexEventSubagent({ ...completed, rawJson: '{}', text: 'Sub-agent: started: /root/other' })).toBeUndefined()
+})
+
+test('live and restored image cards address the same generated item', () => {
+  const path = '/home/nanoagent/.codex/generated_images/thread-cat/exec-cat.png'
+  const item = { type: 'imageGeneration', id: 'exec-cat', status: 'completed', savedPath: path }
+  const live = makeEvent({
+    turnId: 'turn-cat',
+    itemId: item.id,
+    kind: 'tool-output',
+    method: 'item/completed',
+    rawJson: codexParams({ item }),
+  })
+  const selected = { status: 'completed' as const, path, imageItem: { turnId: 'turn-cat', itemId: 'exec-cat' } }
+  expect(codexEventImageGeneration(live)).toEqual(selected)
+  expect(codexTranscriptFromThread(codexHistory([{ id: 'turn-cat', items: [item] }]))[0]?.imageGeneration).toEqual(
+    selected,
+  )
 })
 
 test('replaces native image progress with completion or failure without regressing on replay', () => {
