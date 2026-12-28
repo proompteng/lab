@@ -885,6 +885,12 @@
   },
   {
     "surface": "bff_http",
+    "operation": "POST /api/tengri/reviews",
+    "dispatch": "Signed-in platform session. Read public GitHub pull request data without workspace or provider credentials.",
+    "action": "ACTION_PLATFORM_ADMIT"
+  },
+  {
+    "surface": "bff_http",
     "operation": "GET /api/tengri/events",
     "action": "ACTION_CODEX_CONTROL"
   },

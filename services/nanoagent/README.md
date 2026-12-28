@@ -183,6 +183,11 @@ Desktop replay replaces inline MCP, dynamic-tool and native image-generation byt
 applying its event-size limit. Generated-image completion keeps its status, saved path and prompt. The native image
 and conversation remain unchanged; omitting binary data from replay does not mean generation failed.
 
+When an outstanding `thread/items/list` response exceeds the protocol line limit, Nanoagent reads a smaller
+page from the same cursor within the original deadline and process generation. It never returns a partial
+item. An oversized single item produces a size error for that read. Unmatched oversized messages continue
+to report an omission in the event stream.
+
 Tengri disables the inherited ChatGPT app catalog with `features.apps=false` at Codex startup and on every thread
 start or resume, including automatic recovery after a native process restart. This excludes remote execution apps
 such as `agents_shell` from the default tool set. Native shell, file editing, Git, and repository setup run inside

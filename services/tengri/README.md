@@ -324,12 +324,17 @@ the new path, size, and revision.
 
 Opening a conversation reads persisted native history with `thread/read` and `includeTurns: false`; it does not
 resume a model session or change its settings. History loading proceeds independently of the model catalog.
-For paginated conversations, `ResumeCodexThread` requests the newest 100 items with `thread/items/list` in
+For paginated conversations, `ResumeCodexThread` requests up to 100 items with `thread/items/list` in
 descending order. It reverses that page for display and returns the native continuation as `olderCursor`.
 **Load earlier messages** sends that cursor on the same thread and prepends the preceding page. The desktop
 keeps the current draft and live turn state. Each read also validates the items against metadata-only
 `thread/turns/list` pages, including active turns without items. Each item keeps its event cursor for replay
 reconciliation. The initial thread read remains the baseline for new items.
+
+Generated-image cards send the native turn and item IDs with their saved path. The image reader seeks to
+the previous item in that turn using the exclusive native item cursor, then reads one item forward.
+It requires the exact completed image, saved path and supported media bytes before serving the result.
+Standalone Markdown image links can still search history by path.
 
 The BFF forwards NDJSON records. Each window requires an explicit completion record and is limited to
 90 seconds, 256 pages, 10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the
@@ -345,6 +350,10 @@ protocol authority. Verify changes against the pinned binary with
 Every supported guest exposes `model/list`. Catalog failures remain ordinary request failures; the desktop requires
 a valid model and reasoning selection before starting a turn and offers a catalog retry. There is no older-guest mode
 that silently drops selected settings. Existing history and active turns can still be recovered during a catalog outage.
+The desktop offers Fast mode for models advertising the `priority` service tier. An explicit `fastMode`
+maps to `serviceTier` on both `thread/start` and `turn/start`. True selects `priority` and false selects
+`default`, clearing any previous Fast choice. Omitted values inherit native settings and retain the original
+serialized form for durable retries. History reads and steering never override the tier.
 
 The Tengri chat pane requests `IssuePreviewSession` with a validated guest port, path, fragment, window ID and
 renewal flag. App origins bind the owner, sign-in session, workspace UID, runtime epoch, desktop origin, agent,

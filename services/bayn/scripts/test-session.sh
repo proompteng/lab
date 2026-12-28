@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+session_group=${1-all}
+case "$#:$session_group" in
+  0:all|1:all|1:late|1:short) ;;
+  *)
+    echo 'Usage: test-session.sh [all|late|short]' >&2
+    exit 2
+    ;;
+esac
+
 cd "$(git rev-parse --show-toplevel)"
 dir=${BAYN_REPLAY_DIR:?}
 feed=services/bayn/scripts/replay-market-feed.sh
@@ -26,7 +36,7 @@ scenario() (
   trap '
     if (( $? != 0 )); then
       ps -C java,node,bun -o comm,ni,pcpu,rss,etime || true
-      tail -80 "$dir/feed.log" >&2
+      tail -80 "$dir/feed.log" >&2 || true
     fi
     kill "$producer" 2>/dev/null || true
     wait "$producer" || true
@@ -38,8 +48,15 @@ scenario() (
 # The late feed first replays 300 minutes of bars through both Flink jobs.
 # Allow a full extra minute for the historical technical features to catch up before
 # the last bars arrive on the clock. The final bar and decision cut stay fixed.
-scenario late 300 210
-scenario first 0 30
-scenario open 1 30
-scenario veto 1 30
-scenario missing 1 30
+if [[ "$session_group" == all || "$session_group" == late ]]; then
+  scenario late 300 210
+fi
+if [[ "$session_group" == all || "$session_group" == short ]]; then
+  # A cold Flink source can take 30 seconds to acquire its Kafka partitions.
+  # Start earlier without moving the final bar or the 2.2-second decision cut.
+  warmup=45
+  scenario first 0 "$warmup"
+  scenario open 1 "$warmup"
+  scenario veto 1 "$warmup"
+  scenario missing 1 "$warmup"
+fi

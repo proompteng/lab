@@ -225,7 +225,8 @@ test.each([
             apply(target, receiver, argumentsList) {
               const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
               const [query, parameters] = statement.compile()
-              if (query.startsWith('observation.cycle_id =')) return statement
+              if (query.startsWith('observation.cycle_id =') || query.trimStart().startsWith('scoped_observations AS'))
+                return statement
               if (query.includes('FROM jev_batch_plans AS plan'))
                 return Effect.succeed([
                   { plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: persisted },

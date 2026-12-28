@@ -906,18 +906,19 @@ describeNativeJevPostgres((postgres) => {
   })
 })
 
-const captureProtectionRecordSpans = (throwOnAttribute = false) => {
+const captureProtectionSpans = (throwOnAttribute = false, stage = 'bayn.postgres.writer-fence') => {
+  const prefix =
+    stage === 'bayn.postgres.writer-fence' ? 'bayn.protection_release.record.' : 'bayn.protection_release.probe.'
   const spans: Array<Record<string, unknown>> = []
   const tracer = Tracer.make({
     span(options) {
       const span = new Tracer.NativeSpan(options)
       const original = span.attribute.bind(span)
       const recorded: Record<string, unknown> = {}
-      if (options.name === 'bayn.postgres.writer-fence') spans.push(recorded)
+      if (options.name === stage) spans.push(recorded)
       span.attribute = (key, value) => {
-        if (throwOnAttribute && key.startsWith('bayn.protection_release.record.'))
-          throw new Error('telemetry sink failure')
-        if (key.startsWith('bayn.protection_release.record.')) recorded[key] = value
+        if (throwOnAttribute && key.startsWith(prefix)) throw new Error('telemetry sink failure')
+        if (key.startsWith(prefix)) recorded[key] = value
         original(key, value)
       }
       return span
@@ -1267,7 +1268,7 @@ const seedProtectionReleaseReadback = (options?: {
               ),
       }),
     )
-    if (basis === undefined) throw new Error('Expected protection release basis')
+    if (basis === undefined) return yield* Effect.fail('NoProtectionReleaseBasis' as const)
     const claimId = 'release-read-claim-1'
     const paidAt = yield* obsStore.reserveProtectionRead(
       basis.command,
@@ -1610,7 +1611,7 @@ describeNativeJevPostgres((postgres) => {
   ])(
     'protection release proof records identical facts, accepts within maxAgeMs, reopens, and replays ($label)',
     async ({ observedAt, sessionTimeZone, cancelDelayMs, delayBeforeRecordMs, withBenignActivity }) => {
-      const spans = captureProtectionRecordSpans()
+      const spans = captureProtectionSpans()
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
           const { sql, basis, proof, claimId } = yield* seedProtectionReleaseReadback({
@@ -1932,7 +1933,7 @@ describeNativeJevPostgres((postgres) => {
         const probe = (maximumAgeMs: number) =>
           readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId, {
             coalescingDelayMs: 100,
-            maximumReadMs: 1800,
+            maximumReadMs: 1_800,
             maximumAgeMs,
           }).pipe(
             Effect.provideService(Clock.Clock, {
@@ -2215,7 +2216,18 @@ describeNativeJevPostgres((postgres) => {
     )
   })
 
-  test('semantic frontier accepts unprojected fill-free cancel TradeUpdates (including pending_cancel) across generation bumps and rejects adversarial frames', async () => {
+  test.each(['cancel-event', 'cancel-execution-id'])('rejects %s after valid cancels', async (reason) => {
+    const stage = 'bayn.broker.observation.protection-probe'
+    const probe = (id: string, fail = false) =>
+      Effect.gen(function* () {
+        const spans = captureProtectionSpans(fail, stage)
+        const basis = yield* readProtectionReleaseBasis(replayAccountId, id, {
+          coalescingDelayMs: 0,
+          maximumReadMs: 1_800,
+          maximumAgeMs: 60_000,
+        }).pipe(Effect.withSpan(stage), Effect.provide(spans.layer))
+        return { basis, attributes: spans.last() }
+      })
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
         const { obsStore, basis, proof, claimId, readAt, levels, revision, profitBrokerOrderId, stopBrokerOrderId } =
@@ -2328,14 +2340,40 @@ describeNativeJevPostgres((postgres) => {
         const nextBasis = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
         expect(nextBasis).toBeDefined()
 
-        // An unprojected order_cancel_rejected immediately fails closed.
+        expect(yield* probe('0'.repeat(64))).toEqual({
+          basis: undefined,
+          attributes: { 'bayn.protection_release.probe.rejection': 'no-latch' },
+        })
+        expect(yield* probe(nativeInput.cycleId)).toEqual({ basis: nextBasis, attributes: {} })
         yield* obsStore.recordNotification(
-          makeNotification('5'.repeat(64), 'order_cancel_rejected', stopBrokerOrderId, 'stop-client', 'stop_limit', {
-            status: 'new',
-          }),
+          reason === 'cancel-event'
+            ? makeNotification(
+                '5'.repeat(64),
+                'order_cancel_rejected',
+                stopBrokerOrderId,
+                'stop-client',
+                'stop_limit',
+                {
+                  status: 'new',
+                },
+              )
+            : makeNotification(
+                '5'.repeat(64),
+                'canceled',
+                stopBrokerOrderId,
+                'stop-client',
+                'stop_limit',
+                {},
+                { execution_id: '33333333-3333-4333-8333-333333333333' },
+              ),
         )
         expect(yield* reopen).toBeUndefined()
         expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+        expect(yield* probe(nativeInput.cycleId)).toEqual({
+          basis: undefined,
+          attributes: { 'bayn.protection_release.probe.rejection': reason },
+        })
+        expect((yield* probe(nativeInput.cycleId, true)).basis).toBeUndefined()
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })
@@ -2409,7 +2447,7 @@ describeNativeJevPostgres((postgres) => {
   test.each(interveningRaceCases)(
     'protection release proof locks out intervening update with explicit first mismatch: $label',
     async ({ race, expectedReason }) => {
-      const spans = captureProtectionRecordSpans()
+      const spans = captureProtectionSpans()
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
           const seeded = yield* seedProtectionReleaseReadback()
@@ -2430,7 +2468,7 @@ describeNativeJevPostgres((postgres) => {
   )
 
   test('protection release proof rejects readback/claim guard violations with low-cardinality causes and handles conflict', async () => {
-    const spans = captureProtectionRecordSpans()
+    const spans = captureProtectionSpans()
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
         const { sql, basis, proof, claimId, readMs, stopBrokerOrderId } = yield* seedProtectionReleaseReadback()
@@ -2516,7 +2554,7 @@ describeNativeJevPostgres((postgres) => {
   })
 
   test('protection release proof telemetry sink failure never alters recording, replay, or rejection', async () => {
-    const failingSpans = captureProtectionRecordSpans(true)
+    const failingSpans = captureProtectionSpans(true)
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
         const { sql, basis, proof, claimId } = yield* seedProtectionReleaseReadback()
@@ -2747,6 +2785,24 @@ describeNativeJevPostgres((postgres) => {
           60_000,
         ).pipe(Effect.result)
         expect(Result.isFailure(badOpen)).toBe(true)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('keeps the full capture budget when a retained bracket is already partially filled', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const result = yield* seedProtectionReleaseReadback({
+          concurrent: true,
+          heldStop: true,
+          partialProfitAtoms: '1000000000',
+        }).pipe(Effect.result)
+        expect(Result.isFailure(result) && result.failure).toBe('NoProtectionReleaseBasis')
+        const sql = yield* PgClient.PgClient
+        const [row] = yield* sql`SELECT protection_read_expires_at IS NOT NULL AS unused,
+          (SELECT count(*)::integer FROM protection_release_read_claims) AS claims
+          FROM broker_observations WHERE account_id = ${replayAccountId}`
+        expect(row).toEqual({ unused: true, claims: 0 })
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })

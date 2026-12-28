@@ -52,6 +52,7 @@ from bayn_research.jev.compound_stack_w2 import (
     replay_compound_portfolio,
     resolve_session_close_minutes,
     simulate_compound_outcome,
+    validate_session_close_minutes,
 )
 from bayn_research.jev.jev_metalabel_calibration import (
     CHOP_BULL_SPLIT_DATE,
@@ -1133,14 +1134,17 @@ def run_v55_s4_overlay_study(
     direct_imm_lt5_veto: list[float] = []
     direct_imm_ge5_keep: list[float] = []
     direct_imm_ge5_veto: list[float] = []
+    resolved_close_mins = validate_session_close_minutes(overlap_q_dates, close_mins)
     for d in overlap_q_dates:
         for p in v54_proposals.get(d, ()):
+            if p.session_date != d:
+                raise ValueError(f"Proposal {p.proposal_id!r} has session_date={p.session_date!r} inside bucket {d!r}")
             out, skip = simulate_compound_outcome(
                 p,
                 rth_bars.get((p.symbol, d)),
                 cf_direct,
                 breadth_by_date_minute=breadth_map,
-                session_close_minute=close_mins.get(d, 390),
+                session_close_minute=resolved_close_mins[d],
             )
             if out is None or skip is not None:
                 continue

@@ -254,7 +254,7 @@ func TestCodexResponseCapturesAtomicEventSequence(t *testing.T) {
 	t.Parallel()
 	supervisor := newCodexSupervisor("/usr/bin/false", t.TempDir())
 	response := make(chan codexPendingResult, 1)
-	supervisor.pending["7"] = response
+	supervisor.pending["7"] = codexPendingRequest{method: "thread/read", reply: response}
 
 	supervisor.publish("item/agentMessage/delta", "", json.RawMessage(`{"params":{"delta":"included"}}`))
 	supervisor.resolveResponse(codexRPCMessage{ID: json.RawMessage(`7`), Result: json.RawMessage(`{"thread":{"id":"thread-1"}}`)})

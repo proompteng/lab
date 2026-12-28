@@ -63,6 +63,7 @@ import { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { PreviewPane } from './preview-pane'
 import { latestChanges } from './workspace-change-model'
 import { WorkspaceTools } from './workspace-tools'
+import { ReviewLinkContext } from './review/navigation'
 import { AgentSessionList } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
 import { codexQuestionRequest } from './codex-question-model'
@@ -1523,6 +1524,7 @@ function AgentChatView({
 
   function closePreview() {
     discovery.dismiss()
+    preview.reviews.clear()
     preview.setTab(preview.target ? 'app' : 'start')
     preview.setMode('closed')
     requestAnimationFrame(() => previewToggle.current?.focus())
@@ -1615,7 +1617,7 @@ function AgentChatView({
       sentOperation = { key: operationKey, id: operation.id }
       submission.current = { threadId: currentThread.id, operation }
       if (!operation.turnId && JSON.stringify(operation.options) !== JSON.stringify(optionsRef.current)) {
-        setSelectionWarning('This retry uses the original message model and reasoning settings.')
+        setSelectionWarning('This retry uses the original model, reasoning effort and speed.')
       }
       setSubmittedPrompts((current) =>
         current.map((submitted) =>
@@ -2158,6 +2160,7 @@ function AgentChatView({
           </button>
         </div>
         <WorkspacePinnedResources
+          userId={user.id}
           onOpen={() => {
             if (!sidebarWide) setSidebarOpen(false)
           }}
@@ -2173,7 +2176,15 @@ function AgentChatView({
           onSelect={switchConversation}
           onArchived={setArchivedThread}
         />
-        {!side && <SettingsButtons open={settings.open} />}
+        {!side && (
+          <SettingsButtons
+            open={settings.open}
+            openReview={() => {
+              setDrawerOpen(false)
+              preview.openReview()
+            }}
+          />
+        )}
       </aside>
 
       <div
@@ -2619,7 +2630,8 @@ function AgentChatView({
                   </Select>
                   <CodexModelPicker
                     usage={settings.showUsage ? contextUsage : undefined}
-                    disabled={Boolean(activeTurnId) || submitting || replayRecovering}
+                    disabled={submitting || replayRecovering}
+                    running={Boolean(activeTurnId)}
                     error={modelError}
                     models={models}
                     onChange={selectOptions}
@@ -2661,6 +2673,13 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            user={user}
+            onDraftReview={(text) => {
+              showChat()
+              setDrawerOpen(false)
+              preview.setMode(preview.compact ? 'chat' : 'split')
+              appendSuggestion(text)
+            }}
             onSettings={settings.open}
             changes={fileChanges}
             onOpenCode={onOpenCode}
@@ -2742,7 +2761,7 @@ function AgentChatView({
   return (
     <>
       {settings.panel}
-      {chat}
+      <ReviewLinkContext.Provider value={side ? null : preview.openReview}>{chat}</ReviewLinkContext.Provider>
     </>
   )
 }

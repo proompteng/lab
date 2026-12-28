@@ -14,7 +14,7 @@ import {
   type BrokerActivityCursorState,
   type BrokerActivityEvent,
   type BrokerActivityHeartbeat,
-  type BrokerActivityHeartbeatReceipt,
+  type BrokerActivityHeartbeatResult,
   type BrokerActivityPersistenceResult,
   type BrokerActivityProjection,
   type BrokerActivityReceipt,
@@ -567,11 +567,9 @@ export const makeActivityCursorStore = (ctx: BrokerObservationStoreContext) => {
           if (retired !== undefined) return retired
           const locked = yield* lockCursorForUpdate()
           const current = locked[0]
-          if (current === undefined)
-            return yield* observationUnavailable('Activity heartbeat does not cover a caught-up durable cursor')
+          if (current === undefined) return { _tag: 'HeartbeatConflict', eventId: heartbeat.eventId } as const
           const admission = decideBrokerActivityHeartbeat(current, heartbeat)
-          if (Result.isFailure(admission))
-            return yield* observationUnavailable('Activity heartbeat does not cover a caught-up durable cursor')
+          if (Result.isFailure(admission)) return { _tag: 'HeartbeatConflict', eventId: heartbeat.eventId } as const
           // Repair only historical representation-only conflicts on an authenticated, cursor-bound heartbeat.
           // The existing heartbeat-age check still independently gates activity reads and readiness.
           // Finite publication proofs keep their original raw hashes and remain independently fail-closed.
@@ -623,7 +621,7 @@ export const makeActivityCursorStore = (ctx: BrokerObservationStoreContext) => {
               sourceRevision,
               activated,
             },
-          } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+          } satisfies BrokerActivityHeartbeatResult
         }),
       ),
     )
@@ -662,7 +660,7 @@ export const makeActivityCursorStore = (ctx: BrokerObservationStoreContext) => {
             fillFeeComplete: true,
             activated: false,
           },
-        } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+        } satisfies BrokerActivityHeartbeatResult
       }),
     )
 

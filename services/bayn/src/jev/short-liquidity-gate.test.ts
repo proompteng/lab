@@ -328,4 +328,29 @@ describe('bayn.jev-short-liquidity-gate-policy.v2', () => {
     )
     expect(v56Amd.quantities['AMD']).toBe('0')
   })
+
+  test('rejects a stale trade with STALE_TRADE even when tightFreshQuoteConfirmed is true (no stale-trade fallback)', () => {
+    const decision = evaluateShortLiquidityGateV2(
+      {
+        symbol: 'NVDA',
+        side: 'SHORT',
+        plannedQuantityAtoms: 100n * quantityScale,
+        plannedNotionalMicros: 15_000_000_000n,
+        prior1mVolumeShares: 50_000n,
+        displayedBidQuantityAtoms: 100n * quantityScale,
+        observedAt,
+        freshTrade: {
+          priceMicros: '150000000',
+          eventAt: staleTradeAt,
+          ingestedAt: staleTradeAt,
+        },
+        completedBarClosePriceMicros: 150_000_000n,
+        tightFreshQuoteConfirmed: true,
+      },
+      defaultShortLiquidityGatePolicyV2,
+    )
+    expect(decision.admitted).toBe(false)
+    expect(decision.usedTightQuoteFallback).toBe(false)
+    expect(decision.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.StaleTrade)
+  })
 })

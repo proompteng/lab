@@ -46,6 +46,7 @@ from bayn_research.jev.compound_stack_w2 import (
     precompute_flow_exhaustion,
     replay_compound_portfolio,
     resolve_session_close_minutes,
+    validate_session_close_minutes,
 )
 from bayn_research.jev.hft_ofi_microstructure import (
     EXPECTED_COMPOUND_MANIFEST_SHA256,
@@ -1215,13 +1216,21 @@ def build_xenon_sessions_from_rth_bars(
     for (sym, d), bars in rth_bars.items():
         if sym in sym_set and bars:
             by_date[d][sym] = bars
+    sorted_dates = sorted(by_date)
+    resolved_close_mins = validate_session_close_minutes(sorted_dates, close_mins)
+    # A caller may supply an earlier close. Session-end ranges and volume use every retained bar.
+    for day, per_symbol in by_date.items():
+        close = resolved_close_mins[day]
+        for symbol, bars in per_symbol.items():
+            if min(bars) < 0 or max(bars) >= close:
+                per_symbol[symbol] = {minute: bar for minute, bar in bars.items() if 0 <= minute < close}
     return [
         XenonSessionData(
             date=d,
-            total_minutes=close_mins.get(d, 390),
+            total_minutes=resolved_close_mins[d],
             bars_by_sym=by_date[d],
         )
-        for d in sorted(by_date)
+        for d in sorted_dates
     ]
 
 

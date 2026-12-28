@@ -278,12 +278,27 @@ describe('bounded streaming bar history', () => {
 
     // Insert a late minute older than the oldest retained minute (minute -1 -> dropped past 391-minute cap),
     // then roll past 391 with a new newest minute (391) and revise an intermediate minute after eviction.
-    applyBar('AAPL', -1, 1, 100)
+    const dropped = applyBar('AAPL', -1, 1, 100)
+    expect(dropped.nextBars).toBe(dropped.prevBars)
+    // A cloned full-capacity history still drops old bars without replacing state.bars.
+    const clonedHistory = state.bars.get('AAPL')!.slice()
+    Object.freeze(clonedHistory)
+    const clonedState = { ...state, bars: new Map(state.bars).set('AAPL', clonedHistory) }
+    const clonedDropRecord = barRecordFor('AAPL', offset++, -2, 1, 100)
+    const clonedDrop = incorporateMarketRecord(clonedState, clonedDropRecord, multiUniverse, start + 2_000_000_000)
+    expect(clonedDrop.bars).toBe(clonedState.bars)
+    expect(
+      clonedDrop.offsets.get(`${multiUniverse.topics.bars}:0`) ??
+        clonedDrop.offsets.get(`${multiUniverse.topics.bars}:1`),
+    ).toBeDefined()
     applyBar('AAPL', 391, 1, 101)
     applyBar('AAPL', 392, 1, 102)
     expect(state.bars.get('AAPL')?.some((entry) => entry.value.eventAt === new Date(eventTime(0)).toISOString())).toBe(
       false,
     )
+    // Rolling past minute 0 prunes its evicted-revision key from minimumBarRevisionObservationMs.
+    const minute0Key = new Date(eventTime(0)).toISOString().replace('.000Z', '.000000000Z')
+    expect(state.minimumBarRevisionObservationMs.get('AAPL')?.has(minute0Key) ?? false).toBe(false)
     // Verify duplicate & conflict detection at head [0] and deep retained revision inside multi-symbol bars.
     const deepBar = state.bars.get('AAPL')?.at(150)
     if (deepBar === undefined) throw new Error('expected deep retained bar')
