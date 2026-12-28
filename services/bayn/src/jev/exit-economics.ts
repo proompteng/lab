@@ -630,3 +630,100 @@ export const evaluateXenonWinnerHoldExtension = (
     ? { extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' }
     : { extendToFlatten: false, reason: 'NOT_PROFITABLE' }
 }
+
+export const XenonMatureGivebackPolicySchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.xenon-mature-giveback-policy.v1'),
+  mode: Schema.Literal('MATURE_PEAK_GIVEBACK_EXIT'),
+  eligibleTags: Schema.Array(XenonDirectionalWinnerHoldTagSchema).check(Schema.isMinLength(1)),
+  armBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  minimumHoldMinutes: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
+  givebackBpsOfPeak: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  preserveProtectiveStop: Schema.Literal(true),
+})
+export type XenonMatureGivebackPolicy = typeof XenonMatureGivebackPolicySchema.Type
+
+export const decodeXenonMatureGivebackPolicy = Schema.decodeUnknownSync(
+  XenonMatureGivebackPolicySchema,
+  strictParseOptions,
+)
+
+export const xenonMatureGivebackPolicy: XenonMatureGivebackPolicy = Object.freeze(
+  decodeXenonMatureGivebackPolicy({
+    schemaVersion: 'bayn.xenon-mature-giveback-policy.v1',
+    mode: 'MATURE_PEAK_GIVEBACK_EXIT',
+    eligibleTags: [...XENON_DIRECTIONAL_WINNER_HOLD_TAGS],
+    armBps: 50,
+    minimumHoldMinutes: 75,
+    givebackBpsOfPeak: 5_000,
+    preserveProtectiveStop: true,
+  }),
+)
+
+export const xenonMatureGivebackPolicyHash = Result.getOrThrow(canonicalHashV1Result(xenonMatureGivebackPolicy))
+
+export interface XenonMatureGivebackExitInput {
+  readonly tag: string
+  readonly side: JevExitEconomicsSide
+  readonly entryPriceMicros: bigint
+  readonly peakCompletedCloseMicros: bigint
+  readonly completedBarCloseMicros: bigint
+  readonly holdMinutes: number
+  readonly currentMinute: number
+  readonly flattenMinute: number
+}
+
+export type XenonMatureGivebackExitReason =
+  | 'MATURE_GIVEBACK_TRIGGERED'
+  | 'INVALID_TIMING'
+  | 'INVALID_PRICE'
+  | 'INELIGIBLE_TAG'
+  | 'HOLD_TOO_SHORT'
+  | 'PEAK_NOT_ARMED'
+  | 'GIVEBACK_BELOW_THRESHOLD'
+
+export interface XenonMatureGivebackExitDecision {
+  readonly shouldExit: boolean
+  readonly reason: XenonMatureGivebackExitReason
+}
+
+/**
+ * Pure exact-BigInt, strictly causal, fail-closed exit decision for protecting mature
+ * directional Xenon winners after peak close gain >= armBps and holdMinutes >= minimumHoldMinutes
+ * when giveback reaches givebackBpsOfPeak of peak favorable gain. Protective stop remains active.
+ */
+export const evaluateXenonMatureGivebackExit = (
+  input: XenonMatureGivebackExitInput,
+  policy: XenonMatureGivebackPolicy = xenonMatureGivebackPolicy,
+): XenonMatureGivebackExitDecision => {
+  if (
+    !Number.isSafeInteger(input.holdMinutes) ||
+    input.holdMinutes < 0 ||
+    !Number.isSafeInteger(input.currentMinute) ||
+    !Number.isSafeInteger(input.flattenMinute) ||
+    input.currentMinute < 0 ||
+    input.currentMinute >= input.flattenMinute
+  ) {
+    return { shouldExit: false, reason: 'INVALID_TIMING' }
+  }
+  if (input.entryPriceMicros <= 0n || input.peakCompletedCloseMicros <= 0n || input.completedBarCloseMicros <= 0n) {
+    return { shouldExit: false, reason: 'INVALID_PRICE' }
+  }
+  if (!policy.eligibleTags.includes(input.tag as XenonDirectionalWinnerHoldTag)) {
+    return { shouldExit: false, reason: 'INELIGIBLE_TAG' }
+  }
+  if (input.holdMinutes < policy.minimumHoldMinutes) {
+    return { shouldExit: false, reason: 'HOLD_TOO_SHORT' }
+  }
+  const peakFavorableMicros = signOf(input.side) * (input.peakCompletedCloseMicros - input.entryPriceMicros)
+  const currentFavorableMicros = signOf(input.side) * (input.completedBarCloseMicros - input.entryPriceMicros)
+  if (peakFavorableMicros <= 0n || peakFavorableMicros * BPS_SCALE < input.entryPriceMicros * BigInt(policy.armBps)) {
+    return { shouldExit: false, reason: 'PEAK_NOT_ARMED' }
+  }
+  if (peakFavorableMicros <= currentFavorableMicros) {
+    return { shouldExit: false, reason: 'GIVEBACK_BELOW_THRESHOLD' }
+  }
+  const givebackMicros = peakFavorableMicros - currentFavorableMicros
+  return givebackMicros * BPS_SCALE >= peakFavorableMicros * BigInt(policy.givebackBpsOfPeak)
+    ? { shouldExit: true, reason: 'MATURE_GIVEBACK_TRIGGERED' }
+    : { shouldExit: false, reason: 'GIVEBACK_BELOW_THRESHOLD' }
+}

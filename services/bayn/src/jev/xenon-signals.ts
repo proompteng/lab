@@ -287,6 +287,7 @@ const evaluateXenonPlan = (
           completedP2Baskets: options.rollingOpportunityGate.completedP2Baskets,
           rqBps,
           benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
+          signalMinute: originatingMinute,
         },
         options.rollingOpportunityGate.policy,
       )
