@@ -1218,6 +1218,12 @@ def build_xenon_sessions_from_rth_bars(
             by_date[d][sym] = bars
     sorted_dates = sorted(by_date)
     resolved_close_mins = validate_session_close_minutes(sorted_dates, close_mins)
+    # A caller may supply an earlier close. Session-end ranges and volume use every retained bar.
+    for day, per_symbol in by_date.items():
+        close = resolved_close_mins[day]
+        for symbol, bars in per_symbol.items():
+            if min(bars) < 0 or max(bars) >= close:
+                per_symbol[symbol] = {minute: bar for minute, bar in bars.items() if 0 <= minute < close}
     return [
         XenonSessionData(
             date=d,
