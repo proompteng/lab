@@ -175,11 +175,14 @@ The composer uses a soft rounded surface with model/reasoning controls beside a 
 send/stop button. The composer has one action button: a draft uses Send/Steer, and an empty input uses Stop during a
 response. During run recovery or cancellation, a draft keeps the composer action in place and Stop appears beside the
 run status.
-Approval, model, and reasoning selectors share the same trigger and menu styles, label contrast and
-inherited chevron color. Model and reasoning controls retain that contrast while disabled during a response; native
-disabled semantics, their cursor and explanatory tooltips still communicate availability.
-New selections use GPT-6.3 Astra with explicit High reasoning. Stored native-default selections reset to High; explicit
-supported reasoning choices remain selectable. Composer height updates before paint, preserves scrolling within long drafts, and
+Select the reasoning level beside the model name to adjust effort and speed independently.
+The lightning button toggles Fast mode for models that advertise it. The filled bolt in the composer means
+Fast is on. Fast mode can use more of your allowance. New selections use GPT-6.3 Astra, High reasoning
+and Standard speed. Changes are saved for this workspace in the current browser. During a response
+you can choose effort and speed for the next turn. The running turn, steering and retries of the same
+message keep their original settings. Switching to a model without Fast selects Standard speed.
+Stored native-default reasoning selections reset to High. Explicit supported reasoning choices remain selectable.
+Composer height updates before paint, preserves scrolling within long drafts, and
 observes width changes without restarting the observer on each keystroke. The empty state is a short line plus text-link
 starters. Commands, output, diffs, and reasoning summaries expand from compact rows without outlined cards. Approvals
 use a soft surface with a muted label and Approve / Deny actions. Accepted prompts stay in the transcript while waiting
@@ -267,9 +270,9 @@ The chat sidebar has its own surface and becomes a dismissible drawer in narrow 
 when a file opens and closing the last file returns focus to chat without focusing the composer.
 See [browser architecture and research](../../docs/tengri/browser.md).
 
-Desktop, setup, and confirmation windows share their traffic-light controls: 14 px flat circles with 23 px between centers,
-with colors and rounded hover glyphs matched to native macOS screenshots. Each retains a separate 24 px hit target.
-Available actions show symbols on hover or keyboard focus; unavailable actions are gray and disabled.
+Desktop, setup, and confirmation windows share 14 px traffic lights with 23 px between centers. Each light has a
+subtle gradient, a vector symbol and a separate 24 px hit target. Available actions show symbols on hover or
+keyboard focus. Touch and forced-color displays keep the symbols visible. Unavailable actions are gray and disabled.
 Closing a confirmation cancels it, and its controls stay
 disabled while the confirmed operation runs.
 
@@ -279,7 +282,9 @@ updates its own leaf component. Minimized windows retain their application sessi
 corresponding Dock icon. Reduced-motion preferences update while the desktop is open.
 
 Dock magnification reserves space between icons and expands its translucent surface with transforms, using cached
-geometry and limiting expansion at narrow viewport edges. Activating a window returns keyboard focus to its last
+geometry and limiting expansion at narrow viewport edges. The rounded clip applies to the glass itself so raised
+icons and labels stay visible in narrow previews. When the keyboard leaves too little space for the Dock, the
+desktop hides it until it fits again. Activating a window returns keyboard focus to its last
 control; Terminal is ready for typing when opened. Minimize preserves the window's zoom state and normal bounds.
 Maximized windows fill the desktop below the menu bar with square corners and no margins. The Dock hides until the
 pointer reaches the bottom edge or a Dock control receives keyboard focus. Normal windows remain above the Dock.

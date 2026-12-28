@@ -54,6 +54,7 @@ import {
   readProtectionReleaseBasis,
   readProtectionReleaseReference,
   recordProtectionReleaseProof,
+  rejectProtectionProbe,
 } from '../db/protection-release'
 import { PostgresClientLive } from '../db/postgres-client'
 import { IntentStoreLive } from '../execution/intents/postgres'
@@ -136,6 +137,9 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
     typeof reason !== 'string' ||
     ![
       'HistoryChanged',
+      'OpenOrderHistoryRejected',
+      'OpenProtectionChildTimeMismatch',
+      'OpenProtectionChildConflict',
       'FillActivitiesPending',
       'FillOrderMissing',
       'AccountBaselineMissing',
@@ -642,8 +646,10 @@ export const acquireBrokerObservationRuntime = (
               if (basis === undefined) return undefined
               const now = yield* Clock.currentTimeMillis
               const elapsed = now - Date.parse(basis.acceptedAt)
-              if (elapsed < 0 || elapsed >= config.maxAgeMs || now >= Date.parse(basis.trigger.commitDeadlineAt))
-                return undefined
+              if (elapsed < 0) return yield* rejectProtectionProbe('clock-skew')
+              if (elapsed >= config.maxAgeMs) return yield* rejectProtectionProbe('expired-acceptance')
+              if (now >= Date.parse(basis.trigger.commitDeadlineAt))
+                return yield* rejectProtectionProbe('commit-deadline')
               const persistence = yield* store
               const paidAtMs = yield* persistence.reserveProtectionRead(
                 basis.command,
@@ -651,7 +657,7 @@ export const acquireBrokerObservationRuntime = (
                 maximumReadMs,
                 basis.retainedIntent !== undefined,
               )
-              if (paidAtMs === undefined) return undefined
+              if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
               const brokerBackoff = yield* Ref.make(0)
               const readback = Effect.gen(function* () {
                 const http = yield* HttpClient.HttpClient
@@ -906,6 +912,7 @@ export const acquireBrokerObservationRuntime = (
                     if (resetPool) yield* runPoolReset
                     if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
                     const diagnostics = brokerPollFailureAnnotations(failure)
+                    yield* Effect.annotateCurrentSpan(diagnostics).pipe(Effect.ignoreCause)
                     yield* Effect.logWarning('Broker observation poll failed').pipe(
                       Effect.annotateLogs({
                         'broker.operation': failure.operation,

@@ -64,6 +64,7 @@ let ofzServer: grpc.Server
 let receivedCommandDeadline = 0
 let receivedCreateDeadline = 0
 const receivedTerminalDeadlines = new Map<string, number>()
+const receivedLoginDeadlines = new Map<string, number>()
 let ofzDatabaseClockOffsetMs = 0
 const lifecycleReceipts = new Map<string, Record<string, unknown>>()
 const lifecycleHashes = new Map<string, Buffer>()
@@ -478,6 +479,7 @@ beforeAll(async () => {
       callback(null, { id: 'turn-selected', threadId: call.request.threadId })
     },
     getCodexAccount(call: UnaryCall, callback: UnaryCallback) {
+      receivedLoginDeadlines.set('account', Number(call.getDeadline()))
       if (call.request.agentId === 'codex-account-cancel') {
         holdUntilCancelled(call, callback, 5_000)
         return
@@ -485,6 +487,7 @@ beforeAll(async () => {
       callback(null, { authenticated: true, email: 'ada@example.test', plan: 'pro' })
     },
     getCodexLogin(call: UnaryCall, callback: UnaryCallback) {
+      receivedLoginDeadlines.set('status', Number(call.getDeadline()))
       if (call.request.agentId === 'no-active-login') {
         callback(serviceError(grpc.status.NOT_FOUND, 'no Codex device login is active'), null)
         return
@@ -620,6 +623,14 @@ beforeAll(async () => {
     },
     publishApp(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
+      if (call.request.agentId === 'agent-timeout') {
+        callback(serviceError(grpc.status.DEADLINE_EXCEEDED, 'Publication file transfer cancelled'), null)
+        return
+      }
+      if (call.request.agentId === 'agent-lost-reply') {
+        callback(serviceError(grpc.status.UNAVAILABLE, 'internal error details'), null)
+        return
+      }
       callback(null, {
         appKey: 'a'.repeat(64),
         name: 'Bay',
@@ -706,9 +717,9 @@ beforeAll(async () => {
       call.write({
         part: 'CODEX_HISTORY_PART_ITEMS',
         rawJson: JSON.stringify({
-          olderCursor: generated && !call.request.cursor ? 'image-window' : null,
+          olderCursor: generated && !call.request.imageItem && !call.request.cursor ? 'image-window' : null,
           data:
-            generated && call.request.cursor === 'image-window'
+            generated && (call.request.imageItem || call.request.cursor === 'image-window')
               ? [
                   {
                     turnId: 'turn-1',
@@ -909,24 +920,28 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('carries model and reasoning choices over protobuf for new and subsequent turns', async () => {
-    const { createCodexThread, sendCodexTurn } = client
-    const options = {
-      model: 'gpt-6.3-astra',
-      reasoningEffort: 'high',
-    } satisfies import('./codex-models').TengriCodexOptions
-    await createCodexThread(identity, 'agent-test', options)
-    expect(receivedRequest).toMatchObject({ agentId: 'agent-test', ...options })
-    await sendCodexTurn(
-      identity,
-      'agent-test',
-      'thread-selected',
-      '11111111-1111-4111-8111-111111111111',
-      'Read the workspace',
-      options,
-    )
-    expect(receivedRequest).toMatchObject({ agentId: 'agent-test', threadId: 'thread-selected', ...options })
-  })
+  test.each([true, false])(
+    'carries model, reasoning and fastMode=%s over protobuf on threads and turns',
+    async (fastMode) => {
+      const { createCodexThread, sendCodexTurn } = client
+      const options = {
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        fastMode,
+      } satisfies import('./codex-models').TengriCodexOptions
+      await createCodexThread(identity, 'agent-test', options)
+      expect(receivedRequest).toMatchObject({ agentId: 'agent-test', ...options })
+      await sendCodexTurn(
+        identity,
+        'agent-test',
+        'thread-selected',
+        '11111111-1111-4111-8111-111111111111',
+        'Read the workspace',
+        options,
+      )
+      expect(receivedRequest).toMatchObject({ agentId: 'agent-test', threadId: 'thread-selected', ...options })
+    },
+  )
 
   test('carries binary images through owner-signed mTLS for sends and steering', async () => {
     const { sendCodexTurn, steerCodexTurn } = client
@@ -1571,6 +1586,30 @@ describe('Tengri gRPC BFF transport', () => {
     expect(receivedRequest).toEqual(remove)
   })
 
+  test('distinguishes a cancelled file transfer from a lost publish reply', async () => {
+    const publish = (agentId: string) =>
+      client.publishApp(
+        identity,
+        {
+          action: 'publish-app',
+          agentId,
+          registrationId: 'thread-1',
+          port: 5173,
+          revision: 'b'.repeat(64),
+          expectedVersion: '',
+        },
+        new AbortController().signal,
+      )
+    await expectFailure(publish('agent-timeout'), {
+      status: 504,
+      message: 'Saving the app files timed out. Refresh and try publishing again.',
+    })
+    await expectFailure(publish('agent-lost-reply'), {
+      status: 503,
+      message: 'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+    })
+  })
+
   test('reads a saved build page without selecting a chat or preview', async () => {
     const agentId = 'agent-test'
     const saved = { cursor: 'b'.repeat(64) + '-5173' }
@@ -1721,6 +1760,17 @@ describe('Tengri gRPC BFF transport', () => {
     )
   })
 
+  test('bounds both Codex login reads independently of long workspace actions', async () => {
+    receivedLoginDeadlines.clear()
+    const start = Date.now()
+    expect(await client.getCodexAccount(identity, 'agent-test')).toMatchObject({ authenticated: true })
+    expect(await client.getCodexLogin(identity, 'no-active-login')).toBeNull()
+    for (const method of ['account', 'status']) {
+      expect(receivedLoginDeadlines.get(method)).toBeGreaterThanOrEqual(start + 5_000)
+      expect(receivedLoginDeadlines.get(method)).toBeLessThanOrEqual(Date.now() + 8_000)
+    }
+  })
+
   test('restores an active Codex device login without creating another attempt', async () => {
     const { getCodexLogin } = client
     expect(await getCodexLogin(identity, 'agent-test')).toEqual({
@@ -1806,7 +1856,7 @@ describe('Tengri gRPC BFF transport', () => {
 
   test('preserves the atomic event cursor returned with a resumed thread snapshot', async () => {
     const thread = await restoredThread('thread-test')
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '', imageItem: null })
     expect(thread).toEqual({
       id: 'thread-test',
       rawJson: '{"thread":{"id":"thread-test","historyMode":"paginated","turns":[]}}',
@@ -1823,13 +1873,31 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
+  test('requests only the selected image and rechecks its turn, item, and exact saved path', async () => {
+    const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
+    const signal = new AbortController().signal
+    const imageItem = { turnId: 'turn-1', itemId: 'exec-cat' }
+    const read = (id: typeof imageItem, source = path) =>
+      client.readCodexGeneratedImage(identity, 'agent-test', source, signal, id)
+    expect((await read(imageItem)).mediaType).toBe('image/png')
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: '', imageItem })
+    await expectFailure(read({ ...imageItem, itemId: 'other' }), { status: 404 })
+    await expectFailure(read({ ...imageItem, turnId: 'turn-2' }), { status: 404 })
+    await expectFailure(read(imageItem, path.replace('exec-cat', 'other')), { status: 404 })
+  })
+
   test('finds generated image bytes in an older authorized history window', async () => {
     const { readCodexGeneratedImage } = client
     const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
     const image = await readCodexGeneratedImage(identity, 'agent-test', path, new AbortController().signal)
     expect(image.mediaType).toBe('image/png')
     expect(image.content.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: 'image-window' })
+    expect(receivedRequest).toEqual({
+      agentId: 'agent-test',
+      threadId: 'thread-generated',
+      cursor: 'image-window',
+      imageItem: null,
+    })
     await expectFailure(
       readCodexGeneratedImage(identity, 'agent-test', path.replace('exec-cat', 'other'), new AbortController().signal),
       { status: 404 },

@@ -24,6 +24,7 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  quoteArrival,
   isJevAuditSleeve,
   type AuditInput,
   type AuditSession as Session,
@@ -45,6 +46,7 @@ const round = (value: number) => Number(value.toFixed(6))
 const notionalPerMicro = (priceScale / 1_000_000n) * quantityScale
 const usdMicros = (notional: bigint) => notional / notionalPerMicro
 const fillNotional = (fill: Fill) => BigInt(fill.priceAtoms) * BigInt(fill.quantityAtoms)
+export const tradedNotionalMicros = (fills: readonly Fill[]) => usdMicros(add(fills.map(fillNotional)))
 const quantity = (fills: readonly Fill[]) => add(fills.map((fill) => BigInt(fill.quantityAtoms)))
 const delta = (fill: Fill) => sign(fill.side) * BigInt(fill.quantityAtoms)
 const working = (order: Order) =>
@@ -361,7 +363,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
-    .map((entry) => {
+    .map(({ riskExpiresAt, ...entry }) => {
       const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
         (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
       )
@@ -373,23 +375,30 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         filled === 0n &&
         orders.length > 0 &&
         orders.every((order) => {
+          const submit = order.submitStartedAt
           if (
+            submit == null ||
             order.limitMicros === null ||
             order.terminalAt === null ||
+            before(order.terminalAt, submit) ||
             (order.status !== OrderStatus.Expired && order.status !== OrderStatus.Canceled)
           )
             return false
-          // Count only an observed outside-collar quote at submission, not every canceled or expired entry.
-          const outsideAtSubmit = (quotes.get(order.symbol) ?? [])
-            .filter(
-              ({ at, feed }) =>
-                feed === 'iex' &&
-                atOrBefore(at, order.openedAt) &&
-                intradayAgeNanos(order.openedAt, at) <= millisecondsAsNanos(1_000),
-            )
-            .at(-1)
-          const price = outsideAtSubmit === undefined ? null : oppositePrice(order, outsideAtSubmit)
-          return price !== null && pastLimit(order, price)
+          // Require every retained quote at the latest available event time to agree the limit was missed.
+          const book = quotes.get(order.symbol) ?? []
+          let latest: string | undefined
+          for (let i = book.length - 1; i >= 0; i--) {
+            const quote = book[i]!
+            if (latest !== undefined && before(quote.at, latest)) break
+            if (before(submit, quote.at) || quote.feed !== 'iex') continue
+            if (intradayAgeNanos(submit, quote.at) > millisecondsAsNanos(1_000)) break
+            const arrival = quoteArrival(quote)
+            if (arrival === null || before(submit, arrival)) continue
+            const price = oppositePrice(order, quote)
+            if (price === null || !pastLimit(order, price)) return false
+            latest = quote.at
+          }
+          return latest !== undefined
         })
       const postSubmitSkipReason: EntrySkipReason | undefined =
         filled === 0n && orders.length > 0
@@ -456,6 +465,10 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         versusReferenceBps: displaySlip(() => entry.referenceMicros),
         versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
         ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
+        // Keep signed risk time separate from elapsed latencies. Broker open and fill times cannot substitute for submit.
+        ...(riskExpiresAt !== undefined && submitStartedAt !== null
+          ? { riskRemainingAtSubmitStartMs: Number(intradayAgeNanos(riskExpiresAt, submitStartedAt)) / 1_000_000 }
+          : {}),
         ...(hasAnyLatency ? { latenciesMs } : {}),
       }
     })
@@ -712,7 +725,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     const directFees = add(executions.map((fill) => BigInt(fill.feeMicros)))
     const sessionFees =
       symbol === undefined && sleeve === undefined && tag === undefined ? BigInt(session.postedFeeDebitMicros) : 0n
-    const notional = usdMicros(add(executions.map(fillNotional)))
+    const notional = tradedNotionalMicros(executions)
     const complete = executions.every((fill) => fill.realizedMicros !== null) && session.missingFillEvents === 0
     const unrealized =
       exposure.some((row) => row.eodUnrealizedMicros === null) || !eodEvidence
@@ -989,7 +1002,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       const complete = pFills.every((f) => f.realizedMicros !== null) && session.missingFillEvents === 0
       const gross = add(pFills.map((f) => BigInt(f.realizedMicros ?? '0')))
       const directFees = add(pFills.map((f) => BigInt(f.feeMicros)))
-      const notional = usdMicros(add(pFills.map(fillNotional)))
+      const notional = tradedNotionalMicros(pFills)
       return {
         entries: pEntries.length,
         uniqueSignals,

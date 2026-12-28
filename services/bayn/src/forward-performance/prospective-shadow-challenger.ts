@@ -82,6 +82,7 @@ export interface LiveSessionSummaryForComparison {
       readonly side: 'BUY' | 'SELL'
       readonly reason: string
       readonly stage?: 'PRE_SUBMIT' | 'POST_SUBMIT'
+      readonly countedAsEntry?: true
     }[]
   }
   readonly executionLatency?: {
@@ -412,15 +413,15 @@ export const buildSelfLearningFeedbackReceipt = (input: {
     if (session.metrics.roundTrip.medianBps !== null) {
       rtMedians.push(session.metrics.roundTrip.medianBps)
     }
+    totalShortSkipsAndEntries += session.entries?.filter((entry) => entry.side === 'SELL').length ?? 0
     if (session.skipAttribution !== undefined) {
       shortBidDepthSkips += session.skipAttribution.byReason['SHORT_BID_DEPTH'] ?? 0
-      if (session.entries !== undefined) {
-        totalShortSkipsAndEntries +=
-          session.entries.filter((entry) => entry.side === 'SELL').length +
-          session.skipAttribution.legs.filter((leg) => leg.side === 'SELL' && leg.stage === 'PRE_SUBMIT').length
-      } else {
-        totalShortSkipsAndEntries += session.skipAttribution.legs.filter((leg) => leg.side === 'SELL').length
-      }
+      // A terminal intent with no broker order can be both an entry and a pre-submit skip.
+      totalShortSkipsAndEntries += session.skipAttribution.legs.filter(
+        (leg) =>
+          leg.side === 'SELL' &&
+          (session.entries === undefined || (leg.stage === 'PRE_SUBMIT' && leg.countedAsEntry !== true)),
+      ).length
     }
     if (session.executionLatency !== undefined) {
       const submitAck = session.executionLatency.submitToAckMs

@@ -372,19 +372,33 @@ Confirm the current Restate registration's label selector before comparing worke
   Warmup, a bound decision, cutoff, and ordinary abstention do not trigger this alert. Restore the failed input owner;
   do not relax freshness, admission, risk, or authority gates or force a trade.
 - `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
+  The rule stops evaluating the deadline at the open. A resolution then does not prove a replay passed.
+  Compare the scheduled workflow start and completion times with the session. A successful synthetic Jev
+  probe alone cannot establish a successful premarket replay.
+  If `TorghutWSForwarderNotReady` also fires, inspect `torghut_ws_readyz_gate_status` and
+  `torghut_ws_readyz_error_class` for the affected channel. While this critical email alert fires,
+  Alertmanager inhibits only the duplicate `KafkaDependentDeploymentUnavailable` email for
+  `bayn/torghut-ws`. Both rules remain visible. A deployment outage without that feed alert pages independently.
   Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
-  Jev probe sends one synthetic request through the existing restricted proxy. Check `bayn-jev-rehearsal` logs
-  for the revision, outcome and duration. A valid veto passes. The deterministic replay uses a simulated broker.
+  Jev probe sends one synthetic request through the existing restricted proxy and may start through 08:42 and finish
+  by 08:44, so the premarket check stays at 08:45 or later. Check `bayn-jev-rehearsal` logs for the revision, outcome
+  and duration. A valid veto passes. The deterministic replay uses a simulated broker. Readiness keeps strict
+  `torghut_ws_readyz_status == 1` and finite positive `flink_jobmanager_job_uptime`, using bounded read-only retries
+  (4 attempts, 15s apart) for transient flaps or probe scrape lag.
   The scheduled check joins the expected 08:40 Job to its CronJob owner, start, success and exact log pod.
   A manually created Job can share the same owner, so verify the scheduled minute in its name and the
   CronJob's last schedule timestamp. Check the Alloy scheduled Job allowlist if Mimir lacks these series.
-  A manual rerun requires a probe from the same build within 45 minutes and does not erase a missed schedule.
+  After 13:15 UTC, scheduled `CLOSED` results must confirm two-replica agreement on the 13:15 UTC session open so
+  late runs after a trading day fail instead of falsely reporting `CLOSED`.
+  A manual (`workflow_dispatch`) rerun still fails `preflight` when provider transport is `UNVERIFIED` (requiring a
+  same-build probe within 45 minutes to pass and never erasing a missed schedule), while allowing the isolated session
+  replay to run when execution checks pass on a verified embedded revision.
 - The BAYN shadow evidence workflow reports advisory warnings at 09:21 and 20:35 New York time.
   Check the premarket summary at 08:45 for earlier calendar faults. Check the shared `status` handlers for
   `BaynV4Shadow/iex` and `BaynIntradayShadow/iex` if a journal is late or a wake is overdue.
-  V4 warm-up starts at 09:10 and intraday starts at 09:15. After close, verify the V4 audit and the intraday
-  `results` coverage and quote comparison for that session. Zero trades can be valid. These warnings do not
-  restrict execution or grant trading authority.
+  V4 warm-up starts at 09:10 and intraday starts at 09:15. After close (including early-close rollovers once the
+  session's receipt is recorded), verify the V4 audit and the intraday `results` coverage and quote comparison for
+  that session. Zero trades can be valid. These warnings do not restrict execution or grant trading authority.
 - For an offline regression, download the private object named in
   `services/bayn/tools/jev/opening-chart-study.sha256` outside the checkout. Run
   `nix develop .#bayn-replay --command bash services/bayn/scripts/verify-stored-opening.sh /path/to/archive.tar.gz`
@@ -407,6 +421,8 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+  This alert and `BaynCycleFailed` retain firing for five minutes after their expressions clear.
+  Compare the projection time with the last successful controller pass and the broker's observation time.
 - `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
   When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
   without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
@@ -424,12 +440,28 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynCycleStalled`: branch on `cycle.reason` in `GET /v1/status`. `submissionCutoffAt` remains a hard deadline for an
   ACTIVE cycle until its immutable decision is bound. A decision-bound ACTIVE cycle may continue broker recovery and
   reconciliation through `executionCloseAt`; an unbound ACTIVE cycle at the cutoff is a missed-submission incident.
+- `BaynExecutionControllerErrorBurst` names the stage with the largest recent error estimate in the subject.
+  The message lists broker capture failures observed in the same three minutes. These counts measure different
+  events. Many controller passes can wait on one failed capture. Use the `trace_id` on the controller's
+  `Broker observation poll failed` log to inspect the capture in Tempo. For `preflight` with
+  `snapshot_rejected`, compare nested order history with flat open orders and individual held-leg reads.
+  Check identity, parent, quantities, prices, status and timestamp precision. For `orders` with `transport`,
+  check request attempts and response header timing. A stale reconciliation can still be exact at its
+  original observation time. Verify current positions, protection and fills against the broker. Missing
+  diagnostic series and an alert resolution cannot establish recovery.
 - `BaynCycleFailed`: this is an operational fail-closed condition, not necessarily a terminal cycle failure.
   Preserve `cycle.reason` and the matching current or last cycle identity. Reconciliation that predates a mutation,
   an unresolved mutation, or active kill state can trigger it while an ACTIVE cycle is safely recovering.
   Resolve the underlying authority, reconciliation, mutation, or durable-cycle state through its existing writer contract. When
   `cycle.reason=LAST_CYCLE_BLOCKED`, branch on the exact persisted `cycle.last.terminalReason`; never clear the alert
   by editing monitoring state.
+  For `MULTIPLE_UNFINISHED_CYCLES`, check `broker.readAvailable`, `cycle.concurrentCyclesVerified`,
+  protection for every open position and reconciliation covering the latest mutation. An incomplete broker
+  snapshot can prevent verification. Correlate `bayn_alpaca_read_attempts_total{operation="orders",outcome="header_timeout"}`
+  with `bayn_broker_observation_captures_total{operation="orders",outcome="capture_failed"}` and controller
+  failures with `brokerObservationFailure=NO_ADMISSIBLE_CUT`. A recovered retry alone does not prove a missed cycle.
+  `cycle.execution.fillCount` covers one cycle. Use the session's broker fills and `cycle.execution.positionCount`
+  to distinguish an empty entry attempt from a flat account.
   The rule evaluates every 15 seconds, requires one minute of failed-condition observations, aggregates across
   replicas, and retains firing for five minutes after the expression clears. Projection age, scrape timing and
   replica differences can extend the observed interval; email grouping can delay both firing and resolution messages.

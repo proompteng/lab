@@ -114,6 +114,17 @@ prospective session boundaries, costs, risk, controls and statistical evidence.
 The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
 Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
 expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+For closed V59 trades, `positionGains` compares gross fills with full-size IEX bids for longs and asks for shorts.
+The archive samples every three seconds between the last entry and first exit fill. Quotes must have arrived
+by the sample and be at most two seconds old. Compare `samples` with `possibleTicks` before interpreting peaks.
+The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
+75 minutes. It records later marks at 3, 6, 12 and 30 seconds with up to 9 seconds of slack, including estimates
+with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
+These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
+
+When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
+only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
+leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.
 The Rolling Xenon report groups the first selected order of each of the last 20 complete prior sessions
 by symbol in `priorFirstSelectionsBySymbol`. Only matching account and protocol observations enter the
 15-minute markout. Missing or mixed identities return `UNAVAILABLE`. This estimate has no order authority.
@@ -487,10 +498,19 @@ Open orders and other ordinary reads retain five-second attempts. The original w
 every retry, response body and validation. Every attempt remains quota-accounted.
 Defects and interruption retain their original failure semantics.
 
+For transport diagnosis, query `bayn.alpaca.read` spans by `broker.operation`, `broker.read.retry_policy`
+and `broker.read.outcome`. The operation and `broker.read.failure_kind` are recorded on completion,
+including failures and interruptions. Count each logical read once, even when a retry succeeded.
+
 During a partial bracket entry, the broker can omit dormant children from the open-order list.
 Bayn checks the visible parent against complete history and reads each missing held child by ID.
 Both children must have zero fills and match the parent terms. The existing protection flow can then cancel
 the remaining entry and reconcile the filled quantity before restoring protection.
+
+Alpaca can round a nested protection leg's timestamps to microseconds while a flat open order or
+individual lookup retains nanoseconds. Bayn preserves both observations and accepts the precision
+difference only when the finer timestamp rounds to the nested value. Identity, lineage, status,
+fills, prices and all other order terms must still agree. Duplicate aliases must match exactly.
 
 Failed-capture warnings also emit the fixed `broker.poll_failure_reason`: acquisition deadline,
 poll deadline, snapshot rejected, or unknown. The acquisition deadline covers the outer runtime,
@@ -498,7 +518,10 @@ including lazy acquisition and capture; it does not identify which stage was slo
 includes unstable history; the existing broad `TIMEOUT` kind alone does not establish a network timeout. This diagnostic
 reads only allowlisted data fields from the direct typed reconciliation cause, never messages,
 accessors, payloads or recursively nested causes. Snapshot failures additionally report
-`broker.snapshot_failure_reason`. Fill convergence failures describe only the first rejected
+`broker.snapshot_failure_reason` on the warning and the `bayn.broker.observation.poll` span.
+For open orders, `OpenProtectionChildTimeMismatch` means only time fields differ after the precision check.
+`OpenProtectionChildConflict` means other child terms differ. `OpenOrderHistoryRejected` covers remaining
+local completeness and lineage rejections. Fill convergence failures describe only the first rejected
 member: no matching fill activities, summed fills below or above the order quantity, order versus
 nested leg, and fixed broker order status. These are mismatch observations, not proof of provider
 lag or a root cause; no identifiers, symbols, amounts or quantities are logged. History-change

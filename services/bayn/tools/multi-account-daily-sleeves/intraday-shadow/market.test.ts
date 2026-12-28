@@ -1262,6 +1262,7 @@ test('opening history uses raw IEX and the previous regular close across a short
       ? Response.json([
           { date: '2026-11-27', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' },
           { date: '2026-11-30', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
+          { date: '2026-12-01', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
         ])
       : Response.json({
           bars: { NVDA: [wireBar('2026-11-27T17:59:00Z', 100)] },
@@ -1283,9 +1284,20 @@ test('opening history uses raw IEX and the previous regular close across a short
 })
 
 test('a holiday does not fetch opening bars for the previous trading day', async () => {
-  const { requests, exit } = await runWithMock(openingHistory('2026-12-25'), () =>
-    Response.json([{ date: '2026-12-24', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' }]),
-  )
+  const previous = { date: '2026-12-24', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' }
+  const next = { date: '2026-12-28', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' }
+  const { requests, exit } = await runWithMock(openingHistory('2026-12-25'), () => Response.json([previous, next]))
   expect(requests).toHaveLength(1)
-  expect(Exit.isSuccess(exit) && exit.value).toBeNull()
+  expect(requests[0]!.url.searchParams.get('end')).toBe('2027-01-01')
+  expect(Exit.isSuccess(exit) && exit.value).toMatchObject({
+    status: 'CLOSED',
+    previousSession: previous.date,
+    nextSession: next.date,
+    calendarHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+  })
+  for (const partial of [[], [previous], [next], [previous, { ...next, date: '2026-12-29' }]]) {
+    const result = await runWithMock(openingHistory('2026-12-25'), () => Response.json(partial))
+    expect(Exit.isFailure(result.exit)).toBe(true)
+    expect(result.requests).toHaveLength(1)
+  }
 })

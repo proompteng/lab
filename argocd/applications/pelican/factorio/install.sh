@@ -5,6 +5,11 @@ umask 077
 export HOME=/mnt/server
 mkdir -p "$HOME/data" "$HOME/mods" "$HOME/saves"
 
+if ! command -v xz >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y --no-install-recommends xz-utils
+fi
+
 resolve_factorio_version() {
   local requested=${1:-stable}
   local releases_url=${FACTORIO_RELEASES_URL:-https://factorio.com/api/latest-releases}
@@ -47,7 +52,7 @@ __FACTORIO_LAUNCHER__
 chmod 0755 "$HOME/start-factorio.sh"
 
 write_new() {
-  if [[ -e "$1" ]]; then cat > /dev/null; else cat > "$1"; fi
+  if [[ -s "$1" ]]; then cat > /dev/null; else cat > "$1"; fi
 }
 
 # Preserve configurations, credentials, mod list, and saves across reinstall/update.

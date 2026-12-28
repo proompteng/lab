@@ -76,6 +76,36 @@ def _make_synthetic_sessions(n_days: int = 30, total_minutes: int = 390) -> list
     return sessions
 
 
+def test_missing_candidate_day_invalidates_scored_history_until_it_rolls_off() -> None:
+    sessions = _make_synthetic_sessions(n_days=14)
+    missing = sessions[1]
+    sessions[1] = replace(missing, bars_by_sym={s: bars for s, bars in missing.bars_by_sym.items() if s != "INTC"})
+    dates = tuple(s.date for s in sessions)
+    scored = frozenset(dates) - {missing.date}
+    out = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", scored_dates=scored)
+
+    # The gap is in unscored warmup. Every bar is present on the ten affected scored dates.
+    assert out.incomplete_sessions == dates[2:12]
+    assert out.complete_dates() == (dates[0], *dates[12:])
+    assert out.rejections["missing-candidate-history"] == 10
+    assert out.p2_session_returns.keys().isdisjoint(out.incomplete_sessions)
+    assert all(t.session_date in out.complete_dates() for t in out.trades)
+    assert set(out.daily_net_by_date(3)) == set(out.complete_dates())
+
+    # Deliberate universe exclusions are not missing observations.
+    subset = tuple(meta for meta in XENON_SYMBOL_META if meta.symbol != "INTC")
+    assert replay_arm_1m(sessions, "A2_ROLLING_CURRENT", meta_list=subset).incomplete_sessions == ()
+
+
+def test_empty_candidate_day_cannot_be_marked_complete_without_a_trade() -> None:
+    day = _make_synthetic_sessions(n_days=1)[0]
+    empty = replace(day, bars_by_sym={**day.bars_by_sym, "INTC": {}})
+    out = replay_arm_1m([empty], "A0_RETIRE_OFF", include_opening=False)
+    assert out.incomplete_sessions == (day.date,)
+    assert out.rejections["missing-candidate-session"] == 1
+    assert out.daily_net_by_date(3) == {}
+
+
 def test_rolling_window_schedule_parity() -> None:
     assert max_rolling_xenon_minute_exclusive(None) == 329
     assert max_rolling_xenon_minute_exclusive(390) == 329
@@ -665,6 +695,37 @@ def _make_m45_rolling_session(
     return XenonSessionData(date=ds, total_minutes=390, bars_by_sym=bars_by_sym)
 
 
+def test_next_open_changes_fill_price_but_not_submitted_shares() -> None:
+    sess = _make_m45_rolling_session("2026-03-03", flat_after_m45=True)
+    base = replay_arm_1m([sess], "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    (trade,) = base.trades
+    assert trade.signal_minute == 45 and trade.entry_minute == 46
+    bars = sess.bars_by_sym[trade.symbol]
+    price = bars[46].open * 1.10
+    bumped = {**bars, 46: replace(bars[46], open=price, high=price)}
+    changed = replace(sess, bars_by_sym={**sess.bars_by_sym, trade.symbol: bumped})
+    replay = replay_arm_1m([changed], "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    (gap,) = replay.trades
+    assert gap.entry_price == price
+    assert gap.shares == trade.shares == int(36_000 // bars[45].close)
+    assert gap.gross_pnl_usd == pytest.approx((gap.exit_price - price) * trade.shares)
+
+
+def test_5m_next_open_cannot_resize_the_basket() -> None:
+    sess = _make_m45_rolling_session("2026-03-03", flat_after_m45=True)
+    base = replay_5m_standalone([sess], variant="rolling")
+    assert base["trades"] == 3 and base["grossUsd"] == 0
+    bars = sess.bars_by_sym["NVDA"]
+    # Close of the 40-45 bar sets the size. A $1 gap at 45 changes only this leg's entry.
+    shares = int(36_000 // bars[40].close)
+    price = bars[45].open + 1
+    changed = {**bars, 45: replace(bars[45], open=price, high=price)}
+    gap = replay_5m_standalone([replace(sess, bars_by_sym={**sess.bars_by_sym, "NVDA": changed})], variant="rolling")
+    assert gap["trades"] == 3
+    assert gap["grossUsd"] == -shares
+    assert gap["turnoverUsd"] == pytest.approx(base["turnoverUsd"] + shares)
+
+
 def test_missing_active_position_bar_masks_stop_marks_incomplete_and_excludes_pnl() -> None:
     """Missing bar during an active position must mark session incomplete and exclude all PnL/trades."""
     d1 = _make_m45_rolling_session("2026-03-02", side=1, stop_shock_m47=True)
@@ -782,6 +843,23 @@ def test_hft_exit_zero_displayed_depth_fails_closed() -> None:
                         bucket_start_iso="",
                     )
         return qp, tp
+
+    # At m=195 the m=45 leg has a timed exit due at close +20s. The m=195
+    # decision cannot spend that fill. The m=210 decision can, if it settled.
+    rising = _make_m45_rolling_session(ds)
+    for depth, expected in ((500, [45, 210]), (0, [])):
+        qp, tp = _build_hft(rising, exit_bid_sz=depth, exit_ask_sz=500)
+        replay = replay_arm_1m(
+            [rising],
+            "A2_ROLLING_CURRENT",
+            include_opening=False,
+            single_order_per_decision=True,
+            q_panels=qp,
+            t_panels=tp,
+        )
+        assert [t.signal_minute for t in replay.trades] == expected
+        assert replay.hft_entry_attempts == (2 if depth else 1)
+        assert replay.hft_unpriced_exits == (0 if depth else 1)
 
     # LONG exit hits zero bid size -> fail closed.
     s_long = _make_m45_rolling_session(ds, side=1, flat_after_m45=True)

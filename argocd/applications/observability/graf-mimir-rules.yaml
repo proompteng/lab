@@ -1665,7 +1665,10 @@ data:
             annotations:
               summary: Torghut WS forwarder not ready
               description: |
-                No reachable torghut-ws target reports healthy readiness for 2 minutes while the deployment is enabled. Inspect /readyz Alpaca, Kafka and market-data-channel gates. Missing readiness telemetry also fails this check; it runs overnight for crypto feeds.
+                No reachable torghut-ws target reported healthy readiness for 2 minutes.
+                Check torghut_ws_readyz_error_class and /readyz for the affected Alpaca,
+                Kafka or market-data channel. A quiet channel can fail readiness even
+                when Kafka is healthy. This also checks missing telemetry and overnight crypto feeds.
               runbook_url: docs/torghut/design-system/v1/operations-ws-connection-limit-and-auth.md
           - alert: TorghutWSContainerRestarts
             expr: |
@@ -3753,8 +3756,12 @@ data:
               service: bayn
               notify: email
             annotations:
+              email_title: Bayn premarket replay deadline
               summary: BAYN lacks a successful premarket replay
-              description: Check the latest scheduled BAYN premarket run and the bayn-jev-rehearsal Job. This alert does not change trading authority.
+              description: |
+                No successful scheduled BAYN premarket workflow was visible in the last hour.
+                This check also clears at the open. Verify the workflow completion time
+                separately from the bayn-jev-rehearsal Job. This alert does not change trading authority.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynExecutionWindowUnready
             expr: |
@@ -3992,10 +3999,13 @@ data:
               service: bayn
               notify: email
             annotations:
-              summary: Bayn runtime is degraded
+              email_title: Bayn readiness check (5 min hold)
+              summary: Bayn reported a runtime readiness failure
               description: |
-                Bayn readiness is blocked by a required dependency, autonomous-loop,
-                or broker-read/account-binding failure.
+                Check /v1/status for dependency, controller and broker read failures.
+                Compare the last successful broker observation with the controller pass.
+                Firing is retained for 5 minutes after the condition clears. Verify current
+                readiness before intervening.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynRepeatedEntryExpiry
             expr: |
@@ -4080,11 +4090,15 @@ data:
               service: bayn
               notify: email
             annotations:
+              email_title: Bayn execution check (5 min hold)
               summary: Bayn reported a fail-closed execution condition
               description: |
                 Bayn observed a durable blocked cycle or a fail-closed authority,
                 reconciliation, or mutation condition. This does not necessarily mean
                 a terminal cycle failure. Check cycle.reason and the matching cycle/trace.
+                For MULTIPLE_UNFINISHED_CYCLES, verify fresh broker reads, concurrent
+                position coverage and reconciliation. The current cycle can show zero
+                fills while earlier positions remain open.
                 Firing is retained for 5 minutes after the condition clears; notification
                 time is not incident onset or duration. Follow the runbook to verify recovery.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
@@ -4115,7 +4129,19 @@ data:
               notify: email
             annotations:
               summary: Bayn execution controller is repeatedly failing a stage
-              description: A cycle pass, broker reconciliation stage, or liquidation snapshot read recorded an estimated four or more failures or interruptions per three minutes for one minute. Compare the stage rates, controller observations and corresponding worker logs before intervening.
+              email_title: >-
+                {{- with query `topk(1, bayn:execution_controller_stage_errors:increase3m{namespace="bayn",service="bayn-execution-controller"} >= 4)` -}}
+                {{- $stage := . | first | label "stage" -}}
+                {{- if eq $stage "bayn.reconciliation.broker-snapshot" -}}Bayn broker snapshot errors
+                {{- else if eq $stage "bayn.market-data.snapshot" -}}Bayn close quote errors
+                {{- else if eq $stage "bayn.reconciliation.persist" -}}Bayn reconciliation write errors
+                {{- else -}}Bayn cycle pass errors{{- end -}}
+                {{- else -}}Bayn controller errors{{- end -}}
+              description: >-
+                For at least one minute, a stage registered an estimated four or more errors or interruptions in a rolling three-minute window.
+                {{ range query `sum by (operation, failure_reason) (increase(bayn_broker_observation_captures_total{namespace="bayn",service="bayn-execution-controller",outcome="capture_failed"}[3m])) > 0` | sortByLabel "failure_reason" }}Recent capture failure at {{ .Labels.operation }} ({{ .Labels.failure_reason }}). {{ end -}}
+                {{ with query `max(bayn_reconciliation_age_seconds{namespace="bayn",service="bayn"} > bayn_reconciliation_stale_threshold_seconds{namespace="bayn",service="bayn"})` }}A Bayn replica reports stale reconciliation. Saved position counts may be outdated. {{ end -}}
+                Check the controller trace and verify current broker positions and orders before intervening.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
               dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
           - alert: AutoOntologyDeploymentUnavailable

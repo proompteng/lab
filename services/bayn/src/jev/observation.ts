@@ -25,7 +25,7 @@ import { strictParseOptions } from '../schemas'
 import { parseUtcMillis } from '../time'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 
-import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
+import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import {
   hftOfiBucketsForSnapshot,
@@ -107,7 +107,15 @@ const verifyObservation = <
           intradayAgeNanos(observation.observedAt, record.ingestedAt) < 0n,
       )
     )
-      return yield* Result.fail(invalidObservation(JevObservationCheck.Snapshot))
+      return yield* Result.fail(
+        invalidObservation(
+          JevObservationCheck.Snapshot,
+          new IntradaySnapshotFailure({
+            reason: 'not-ready',
+            message: 'Jev is waiting for a market snapshot without future event or ingestion timestamps',
+          }),
+        ),
+      )
     if (
       snapshot.manifest.candidateSymbols?.join('|') !== requestedCandidates.join('|') ||
       requestedCandidates.length === 0 ||
@@ -344,6 +352,10 @@ export const isVerifiedRestoredJevObservation = (value: unknown): value is typeo
 
 export const verifiedObservationSnapshot = (observation: unknown): StrategyMarketSnapshot | undefined =>
   isFrozenEvidence(observation) ? verifiedRestoredObservationSlot.get(observation)?.snapshot : undefined
+
+export const reproduceDecodedJevCandidateObservation = (
+  observation: typeof JevObservationSchema.Type,
+): Result.Result<VerifiedJevObservation, JevContractError> => reproduceObservation(observation)
 
 export const reproduceJevCandidateObservation = (
   input: unknown,

@@ -70,11 +70,48 @@ data:
           ]
         },
         {
+          "id": 10,
+          "title": "Broker captures per minute",
+          "description": "Three-minute rate by outcome, operation and failure reason. A completed poll can still fail to publish a snapshot. Missing samples leave a gap.",
+          "type": "timeseries",
+          "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+          "datasource": {"type": "prometheus", "uid": "prom"},
+          "fieldConfig": {"defaults": {"min": 0, "unit": "suffix: /min"}},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "60 * sum by (outcome, operation, failure_reason) (rate(bayn_broker_observation_captures_total{namespace=\"bayn\",service=\"bayn-execution-controller\"}[3m]))",
+              "legendFormat": "{{outcome}} · {{operation}} · {{failure_reason}}"
+            }
+          ]
+        },
+        {
+          "id": 11,
+          "title": "Reconciliation age and limit",
+          "description": "Age of the last reconciliation and the configured stale threshold from the freshest Bayn API replica. Age keeps rising when broker captures fail. Age is blank without a recorded reconciliation or a current API sample.",
+          "type": "timeseries",
+          "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+          "datasource": {"type": "prometheus", "uid": "prom"},
+          "fieldConfig": {"defaults": {"min": 0, "unit": "s"}},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max(bayn_reconciliation_age_seconds{job=\"bayn\",namespace=\"bayn\",service=\"bayn\"} and on (instance) (bayn_reconciliation_available{job=\"bayn\",namespace=\"bayn\",service=\"bayn\"} == 1) and on (instance) topk(1, bayn_runtime_projection_timestamp_seconds{job=\"bayn\",namespace=\"bayn\",service=\"bayn\"}))",
+              "legendFormat": "Age"
+            },
+            {
+              "refId": "B",
+              "expr": "max(bayn_reconciliation_stale_threshold_seconds{job=\"bayn\",namespace=\"bayn\",service=\"bayn\"} and on (instance) topk(1, bayn_runtime_projection_timestamp_seconds{job=\"bayn\",namespace=\"bayn\",service=\"bayn\"}))",
+              "legendFormat": "Stale threshold"
+            }
+          ]
+        },
+        {
           "id": 4,
           "title": "Daily CronJob last successful completion",
           "description": "Native CronJob completion timestamps. An observed CronJob with no success is distinct from a CronJob with no telemetry.",
           "type": "stat",
-          "gridPos": {"x": 0, "y": 12, "w": 12, "h": 5},
+          "gridPos": {"x": 0, "y": 20, "w": 12, "h": 5},
           "datasource": {"type": "prometheus", "uid": "prom"},
           "fieldConfig": {
             "defaults": {
@@ -98,7 +135,7 @@ data:
           "title": "Daily CronJob unrecovered terminal failure",
           "description": "Creation time of the latest retained failed Job not superseded by a CronJob success. NONE OBSERVED does not prove Job telemetry or trading success.",
           "type": "stat",
-          "gridPos": {"x": 12, "y": 12, "w": 12, "h": 5},
+          "gridPos": {"x": 12, "y": 20, "w": 12, "h": 5},
           "datasource": {"type": "prometheus", "uid": "prom"},
           "fieldConfig": {
             "defaults": {
@@ -122,7 +159,7 @@ data:
           "title": "Bayn database exporter by instance",
           "description": "Primary and standby exporter reachability, not replication health. See streaming and synchronous standby counts below.",
           "type": "stat",
-          "gridPos": {"x": 0, "y": 17, "w": 24, "h": 4},
+          "gridPos": {"x": 0, "y": 25, "w": 24, "h": 4},
           "datasource": {"type": "prometheus", "uid": "prom"},
           "fieldConfig": {
             "defaults": {
@@ -147,7 +184,7 @@ data:
           "title": "Streaming and synchronous standbys",
           "description": "Standby counts from the primary's pg_stat_replication. Missing samples do not mean zero standbys.",
           "type": "timeseries",
-          "gridPos": {"x": 0, "y": 21, "w": 12, "h": 8},
+          "gridPos": {"x": 0, "y": 29, "w": 12, "h": 8},
           "datasource": {"type": "prometheus", "uid": "prom"},
           "fieldConfig": {"defaults": {"min": 0, "decimals": 0}},
           "targets": [
@@ -168,7 +205,7 @@ data:
           "title": "Standby flush lag",
           "description": "Maximum measured recent flush lag per primary. PostgreSQL can omit the lag estimate on idle standbys; unmeasured lag is not zero.",
           "type": "timeseries",
-          "gridPos": {"x": 12, "y": 21, "w": 12, "h": 8},
+          "gridPos": {"x": 12, "y": 29, "w": 12, "h": 8},
           "datasource": {"type": "prometheus", "uid": "prom"},
           "fieldConfig": {"defaults": {"min": 0, "unit": "s"}},
           "targets": [
@@ -184,7 +221,7 @@ data:
           "title": "Auto Ontology deployment availability (advisory)",
           "description": "Available versus desired Deployment replica counts for collective knowledge. These are Kubernetes readiness signals, not request-level probes or trading gates.",
           "type": "timeseries",
-          "gridPos": {"x": 0, "y": 29, "w": 24, "h": 8},
+          "gridPos": {"x": 0, "y": 37, "w": 24, "h": 8},
           "datasource": {"type": "prometheus", "uid": "prom"},
           "fieldConfig": {"defaults": {"min": 0, "decimals": 0}},
           "targets": [

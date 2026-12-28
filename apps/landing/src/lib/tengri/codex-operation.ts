@@ -5,7 +5,11 @@ const pendingOperation = z.strictObject({
   id: z.uuid(),
   fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   turnId: z.string(),
-  options: z.strictObject({ model: z.string().optional(), reasoningEffort: codexReasoningEffortSchema.optional() }),
+  options: z.strictObject({
+    model: z.string().optional(),
+    reasoningEffort: codexReasoningEffortSchema.optional(),
+    fastMode: z.boolean().optional(),
+  }),
 })
 
 export async function prepareCodexOperation(

@@ -38,6 +38,7 @@ on:
       - '!services/bayn/tools/ci/postgres-test-databases.ts'
       - '!services/bayn/tools/ci/ci-*-timings.json'
       - '!services/bayn/tools/ci/verify-image-metadata.ts'
+      - '!services/bayn/scripts/test-session.sh'
       - '!services/bayn/scripts/test-streaming-integrations.sh'
       - '!services/bayn/scripts/test_verify_integration_results.py'
       - '!services/bayn/scripts/verify-integration-results.py'
@@ -100,8 +101,13 @@ jobs:
         run: test "$GITHUB_REF" = 'refs/heads/main'
       - uses: actions/checkout@v5
         with:
+          # Keep prior cohort commits reachable. The planner reads historical inputs with git show.
           fetch-depth: 0
-          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/bayn-build-push.yml
+            /packages/scripts/src/bayn/
+            /packages/scripts/src/ci/
       - name: Verify publication source
         env:
           BAYN_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
@@ -228,6 +234,7 @@ jobs:
           BROKER_FEED_DIGEST: ${{ steps.indexes.outputs.broker_feed_digest }}
         run: |
           set -euo pipefail
+          pids=()
           for member in bayn bayn-research bayn-broker-feed; do
             case "$member" in
               bayn) digest="$BAYN_DIGEST" ;;
@@ -235,13 +242,21 @@ jobs:
               bayn-broker-feed) digest="$BROKER_FEED_DIGEST" ;;
             esac
             reference="registry.ide-newton.ts.net/lab/${member}@${digest}"
-            bun run packages/scripts/src/shared/oci.ts assert "$reference" --platform linux/amd64 --platform linux/arm64
-            crane manifest "$reference" | jq -e --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" '
-              .annotations["org.opencontainers.image.revision"] == $source and
-              .annotations["org.opencontainers.image.source"] == "https://github.com/proompteng/lab" and
-              .annotations["ai.proompteng.github-actions-run-id"] == $run and
-              .annotations["ai.proompteng.github-actions-build-conclusion"] == "success"'
+            (
+              bun run packages/scripts/src/shared/oci.ts assert "$reference" --platform linux/amd64 --platform linux/arm64
+              crane manifest "$reference" | jq -e --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" '
+                .annotations["org.opencontainers.image.revision"] == $source and
+                .annotations["org.opencontainers.image.source"] == "https://github.com/proompteng/lab" and
+                .annotations["ai.proompteng.github-actions-run-id"] == $run and
+                .annotations["ai.proompteng.github-actions-build-conclusion"] == "success"'
+            ) &
+            pids+=("$!")
           done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
+          done
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
           jq -n --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg native "$BAYN_DIGEST" --arg research "$RESEARCH_DIGEST" --arg broker "$BROKER_FEED_DIGEST" \
             '{sourceRevision: $source, runId: $run, tradingDigest: $native, researchDigest: $research, brokerFeedDigest: $broker}' > bayn-image-cohort.json
       - uses: actions/upload-artifact@v6
@@ -261,6 +276,7 @@ jobs:
           BROKER_FEED_DIGEST: ${{ steps.indexes.outputs.broker_feed_digest }}
         run: |
           set -euo pipefail
+          pids=()
           for member in bayn bayn-research bayn-broker-feed; do
             case "$member" in
               bayn) digest="$BAYN_DIGEST" ;;
@@ -269,5 +285,11 @@ jobs:
             esac
             image="registry.ide-newton.ts.net/lab/${member}"
             bun run packages/scripts/src/shared/oci.ts publish-kargo-tag \
-              --image "$image" --reference "${image}@${digest}" --kargo-tag "$KARGO_TAG"
+              --image "$image" --reference "${image}@${digest}" --kargo-tag "$KARGO_TAG" &
+            pids+=("$!")
           done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
+          done
+          exit "$status"

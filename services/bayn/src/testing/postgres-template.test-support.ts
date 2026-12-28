@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, ManagedRuntime, Redacted } from 'effect'
+import { Cause, Effect, Exit, ManagedRuntime, Redacted } from 'effect'
 
 export type PostgresTestDatabase = {
   readonly url: string
@@ -10,6 +10,14 @@ export type PostgresTestDatabase = {
 export type PostgresTestTemplate = {
   readonly clone: () => Promise<PostgresTestDatabase>
   readonly dispose: () => Promise<void>
+}
+
+// The CI worker removes all databases under the file prefix even when Bun cannot run afterAll.
+// Match its 14-hex suffix to keep the complete name under PostgreSQL's 63-byte identifier limit.
+export const postgresCloneName = (parent: URL): string => {
+  const prefix = /^\/(bayn_file_[a-f0-9]{32}_)[a-f0-9]{14}_test$/.exec(parent.pathname)?.[1]
+  const id = crypto.randomUUID().replaceAll('-', '')
+  return prefix === undefined ? `bayn_${id}_test` : `${prefix}${id.slice(0, 14)}_test`
 }
 
 export const prepareClonedPostgres = async (
@@ -25,8 +33,7 @@ export const prepareClonedPostgres = async (
   )
     throw new Error('Database clones require a local PostgreSQL _test database')
 
-  const prefix = `bayn_${crypto.randomUUID().replaceAll('-', '')}`
-  const template = `${prefix}_template_test`
+  const template = postgresCloneName(url)
   const admin = ManagedRuntime.make(PgClient.layer({ url: Redacted.make(testUrl), maxConnections: 1 }))
   const databaseUrl = (name: string) => {
     const clone = new URL(url)
@@ -63,9 +70,8 @@ export const prepareClonedPostgres = async (
     }
     throw error
   }
-  let next = 0
   const clone = async (source: string): Promise<PostgresTestDatabase> => {
-    const database = `${prefix}_${next++}_test`
+    const database = postgresCloneName(url)
     await create(database, source)
     return {
       url: databaseUrl(database),
@@ -77,4 +83,33 @@ export const prepareClonedPostgres = async (
     clone: () => clone(template),
     dispose,
   }
+}
+
+export const withPostgresClone = <A, E>(
+  template: Promise<PostgresTestTemplate>,
+  use: (url: string) => Effect.Effect<A, E>,
+) =>
+  Effect.acquireUseRelease(
+    Effect.promise(async () => (await template).clone()),
+    ({ url }) => use(url),
+    (database) => Effect.promise(database.dispose),
+  )
+
+export const runPostgresTest = async <E>(
+  onTestFinished: (cleanup: () => Promise<void>, timeout: number) => void,
+  program: Effect.Effect<void, E>,
+) => {
+  const controller = new AbortController()
+  const completed = Effect.runPromiseExit(program, { signal: controller.signal })
+  // Bun stops awaiting the body on timeout. Wait for acquisition and teardown before the next test.
+  let settled = false
+  onTestFinished(async () => {
+    if (settled) return
+    controller.abort()
+    const result = await completed
+    if (Exit.isFailure(result) && !Cause.hasInterruptsOnly(result.cause)) throw Cause.squash(result.cause)
+  }, 30_000)
+  const result = await completed
+  settled = true
+  if (!controller.signal.aborted && Exit.isFailure(result)) throw Cause.squash(result.cause)
 }

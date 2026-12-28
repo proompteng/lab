@@ -216,7 +216,8 @@ PRODUCTION_VS_MODEL_CONTRAST: dict[str, dict[str, str]] = {
             "safety take-profit."
         ),
         "model": (
-            "1m panels use next-bar open / preserved planner o.stop_price / bar-close exits with flat "
+            "1m and 5m bar panels size whole shares at signal close and fill at next open. Gaps can shift "
+            "executed notional from the target. 1m retains the planner stop and uses bar-close exits with flat "
             "0/2/3/5/10 bp/side friction. HFT 5s panel uses completed 5s quote crossing at +20s latency, 5bp max "
             "spread, 10bp collar, displayed IEX depth cap, and evaluate_short_liquidity_gate_v2, still omitting "
             "wide-IEX-spread trade-anchored recovery, graceMinutes=2 retries, equityShortIsEligible, and "
@@ -1070,9 +1071,19 @@ def replay_arm_1m(
     hft_drifts: list[float] = []
 
     use_hft = q_panels is not None and t_panels is not None
+    history_length = max(pol.atr_lookback_sessions, pol.dvol_lookback_sessions)
+    incomplete_through = -1
 
-    for sess in sessions:
+    for index, sess in enumerate(sessions):
         is_scored = sess.date in scored_set
+        # A whole missing symbol changes rankings through the ATR and dollar-volume windows.
+        # Keep advancing history on unscored dates, but exclude affected returns from evidence.
+        missing_candidate = any(not sess.bars_by_sym.get(symbol) for symbol in sym_names)
+        if missing_candidate:
+            incomplete_through = index + history_length
+        session_incomplete = index <= incomplete_through
+        if is_scored and session_incomplete:
+            rejections["missing-candidate-session" if missing_candidate else "missing-candidate-history"] += 1
         open_ms = _session_open_utc_ms(sess.date) if use_hft else 0
         total_m = sess.total_minutes
         flatten_m = max(1, total_m - pol.hard_flat_before_close_minutes)
@@ -1110,7 +1121,6 @@ def replay_arm_1m(
         session_leaders: Counter[str] = Counter()
         open_pos: dict[str, dict[str, Any]] = {}
         stopped_sides: set[tuple[str, str]] = set()
-        session_incomplete = False
         day_g = 0.0
         day_t = 0.0
         day_f = 0.0
@@ -1139,8 +1149,13 @@ def replay_arm_1m(
                 v_sum += bq.volume
 
             # 1. Process exits on open positions.
+            decision_ms = open_ms + (m + 1) * 60_000
             for sym in list(open_pos.keys()):
                 pos = open_pos[sym]
+                if "release_ms" in pos:
+                    if decision_ms >= pos["release_ms"]:
+                        del open_pos[sym]
+                    continue
                 if m < pos["entry_min"]:
                     continue
                 b = sess.bars_by_sym.get(sym, {}).get(m)
@@ -1199,7 +1214,7 @@ def replay_arm_1m(
                         if stop_trigger_ms is not None:
                             ex_ms = stop_trigger_ms + HFT_LATENCY_MS
                         elif exit_reason in ("STOP", "TIME", "FLATTEN"):
-                            ex_ms = open_ms + (m + 1) * 60_000 + HFT_LATENCY_MS
+                            ex_ms = decision_ms + HFT_LATENCY_MS
                         else:
                             ex_ms = open_ms + m * 60_000 + HFT_LATENCY_MS
                         eq = _select_hft_quote(q_panels.get((sym, sess.date)), ex_ms, max_stale_ms=30_000)
@@ -1208,6 +1223,9 @@ def replay_arm_1m(
                             q_ex = (eq.last_bid_micros if side_s == 1 else eq.last_ask_micros) / 1_000_000.0
                             exit_px = q_ex
                             hft_exit_hits += 1
+                            # Post-close fills cannot fund this minute's decision.
+                            if ex_ms > decision_ms:
+                                pos["release_ms"] = ex_ms
                         else:
                             hft_unpriced_exits += 1
                             session_incomplete = True
@@ -1216,7 +1234,7 @@ def replay_arm_1m(
                             if eq is not None:
                                 reason = "hft-zero-exit-depth" if exit_depth < 1 else "hft-insufficient-exit-depth"
                             rejections[reason] += 1
-                            del open_pos[sym]
+                            pos["release_ms"] = math.inf
                             continue
                     sh = int(pos["shares"])
                     ent_n = pos["entry_px"] * sh
@@ -1259,7 +1277,8 @@ def replay_arm_1m(
                                 quote_filled=pos["quote_filled"],
                             )
                         )
-                    del open_pos[sym]
+                    if "release_ms" not in pos:
+                        del open_pos[sym]
 
             # 2. Check phase-close exit latch.
             if m == phase_close and open_pos:
@@ -1428,12 +1447,16 @@ def replay_arm_1m(
                 spread_bps: float | None = None
                 drift_bps: float | None = None
                 quote_filled = False
+                if not _is_valid_minute_bar(sig_b):
+                    if is_scored:
+                        rejections["hft-missing-signal-bar" if use_hft else "missing-signal-bar"] += 1
+                    if sleeve_tag == "P2_ROLLING":
+                        p2_complete = False
+                    if not use_hft:
+                        session_incomplete = True
+                    continue
+                limit_px = None
                 if use_hft and is_scored:
-                    if not _is_valid_minute_bar(sig_b):
-                        rejections["hft-missing-signal-bar"] += 1
-                        if sleeve_tag == "P2_ROLLING":
-                            p2_complete = False
-                        continue
                     hft_entry_attempts += 1
                     anchor_res = _check_hft_pre_submission_anchor(
                         sym=o.symbol,
@@ -1449,15 +1472,22 @@ def replay_arm_1m(
                         if sleeve_tag == "P2_ROLLING":
                             p2_complete = False
                         continue
-                    submitted_this_decision += 1
                     limit_px, requested = anchor_res
-                    nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                    if not _is_valid_minute_bar(nb):
-                        session_incomplete = True
-                        if sleeve_tag == "P2_ROLLING":
-                            p2_complete = False
-                        rejections["missing-next-open"] += 1
+                else:
+                    requested = int(o.notional_usd // sig_b.close)
+                    if requested < 1:
                         continue
+
+                submitted_this_decision += 1
+                nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
+                if not _is_valid_minute_bar(nb):
+                    session_incomplete = True
+                    if sleeve_tag == "P2_ROLLING":
+                        p2_complete = False
+                    if is_scored:
+                        rejections["missing-next-open"] += 1
+                    continue
+                if limit_px is not None:
                     res = _execute_hft_submitted_order(
                         sym=o.symbol,
                         side=o.side,
@@ -1487,19 +1517,8 @@ def replay_arm_1m(
                     if drift_bps is not None:
                         hft_drifts.append(drift_bps)
                 else:
-                    submitted_this_decision += 1
-                    nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                    if not _is_valid_minute_bar(nb):
-                        session_incomplete = True
-                        if sleeve_tag == "P2_ROLLING":
-                            p2_complete = False
-                        if is_scored:
-                            rejections["missing-next-open"] += 1
-                        continue
+                    sh = requested
                     ent_px = nb.open
-                    sh = int(o.notional_usd // ent_px)
-                    if sh < 1:
-                        continue
 
                 stop_px = o.stop_price
                 if (o.side == "LONG" and ent_px <= stop_px) or (o.side == "SHORT" and ent_px >= stop_px):
@@ -1703,7 +1722,9 @@ def replay_5m_standalone(
                     del open_pos[sym]
 
             sig_end = m + 5
-            if variant in ("noise_area_qqq", "noise_area_qqq_smh"):
+            noise_area = variant in ("noise_area_qqq", "noise_area_qqq_smh")
+            cands: list[tuple[str, float]] = []
+            if noise_area:
                 if (
                     not open_pos
                     and not entered_na
@@ -1726,26 +1747,7 @@ def replay_5m_standalone(
                         if side != 0:
                             entered_na = True
                             tsyms = ("QQQ",) if variant == "noise_area_qqq" else ("QQQ", "SMH")
-                            sess_leaders[tsyms[0]] += 1
-                            cap = 0.96 * equity_usd / float(len(tsyms))
-                            for sym in tsyms:
-                                if (sym, side) in stopped_sides:
-                                    continue
-                                nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
-                                if not _is_valid_minute_bar(nb):
-                                    session_incomplete = True
-                                    continue
-                                sh = int(cap // nb.open)
-                                if sh < 1:
-                                    continue
-                                open_pos[sym] = {
-                                    "dir": side,
-                                    "shares": sh,
-                                    "ent_px": nb.open,
-                                    "entry_m": sig_end,
-                                    "stop": nb.open * (1.0 - side * 0.015),
-                                    "max_ex": flatten_m - 5,
-                                }
+                            cands = [(sym, 0.96 * equity_usd / len(tsyms)) for sym in tsyms]
             else:
                 is_win = (
                     (sig_end == 180 and sig_end < flatten_m - 30)
@@ -1774,32 +1776,42 @@ def replay_5m_standalone(
                             if etfs:
                                 # Live signals.ts:1180 scales etfCapUsd * vsc.
                                 cands.append((etfs[0][1], 45_000.0 * vsc))
-                            if cands:
-                                sess_leaders[cands[0][0]] += 1
-                                budget = 0.96 * equity_usd
-                                used = 0.0
-                                for sym, cap in cands:
-                                    if (sym, side) in stopped_sides:
-                                        continue
-                                    n_u = min(cap, budget - used)
-                                    if n_u < 3_000.0:
-                                        continue
-                                    nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
-                                    if not _is_valid_minute_bar(nb):
-                                        session_incomplete = True
-                                        continue
-                                    sh = int(n_u // nb.open)
-                                    if sh < 1:
-                                        continue
-                                    used += sh * nb.open
-                                    open_pos[sym] = {
-                                        "dir": side,
-                                        "shares": sh,
-                                        "ent_px": nb.open,
-                                        "entry_m": sig_end,
-                                        "stop": nb.open * (1.0 - side * 0.015),
-                                        "max_ex": min(sig_end + 150, phase_close),
-                                    }
+
+            if not cands:
+                continue
+            sess_leaders[cands[0][0]] += 1
+            # Lock every leg before reading any next open. A gap or missing fill
+            # on one symbol must not change a sibling's order.
+            remaining = 0.96 * equity_usd
+            orders: list[tuple[str, int]] = []
+            for sym, cap in cands:
+                if (sym, side) in stopped_sides:
+                    continue
+                target = min(cap, remaining)
+                if not noise_area and target < 3_000.0:
+                    continue
+                signal = sess.bars_by_sym.get(sym, {}).get(m)
+                if not _is_valid_minute_bar(signal):
+                    session_incomplete = True
+                    continue
+                sh = int(target // signal.close)
+                if sh > 0:
+                    orders.append((sym, sh))
+                    remaining -= sh * signal.close
+
+            for sym, sh in orders:
+                nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
+                if not _is_valid_minute_bar(nb):
+                    session_incomplete = True
+                    continue
+                open_pos[sym] = {
+                    "dir": side,
+                    "shares": sh,
+                    "ent_px": nb.open,
+                    "entry_m": sig_end,
+                    "stop": nb.open * (1.0 - side * 0.015),
+                    "max_ex": flatten_m - 5 if noise_area else min(sig_end + 150, phase_close),
+                }
 
         if open_pos:
             session_incomplete = True

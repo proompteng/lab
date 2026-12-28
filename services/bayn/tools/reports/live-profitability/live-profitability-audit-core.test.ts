@@ -422,10 +422,10 @@ test('collar misses require executable-side evidence near submission, not just e
     audited({
       ...session,
       entries: [base],
-      orders: [order({ entryId: base.id, status: OrderStatus.Expired })],
+      orders: [order({ entryId: base.id, status: OrderStatus.Expired, submitStartedAt: at('15:00') })],
       market: {
         bars: [],
-        quotes: withQuote ? [iex('QQQ', at('15:00'), '100010000', '100030000')] : [],
+        quotes: withQuote ? [{ ...iex('QQQ', at('15:00'), '100010000', '100030000'), ingestedAt: at('15:00') }] : [],
       },
     })
   expect(audit(true).metrics).toMatchObject({ entryFillRate: 0, collarMissRate: 1, entryFullFillRate: 0 })
@@ -438,17 +438,60 @@ test('uses the latest retained quote before a microsecond submission, not a quot
   const report = audited({
     ...session,
     entries: [base],
-    orders: [order({ entryId: base.id, status: OrderStatus.Expired, openedAt: '2026-11-27T15:00:00.123456Z' })],
+    orders: [
+      order({
+        entryId: base.id,
+        status: OrderStatus.Expired,
+        openedAt: '2026-11-27T15:00:00.123456Z',
+        submitStartedAt: '2026-11-27T15:00:00.123456Z',
+      }),
+    ],
     market: {
       bars: [],
       quotes: [
         iex('QQQ', '2026-11-27T15:00:00.123456001Z', '100014000', '100015000'),
         iex('QQQ', '2026-11-27T15:00:00.123Z', '100018000', '100019000'),
         iex('QQQ', '2026-11-27T15:00:00.123455999Z', '100010000', '100030000'),
-      ],
+      ].map((quote) => ({ ...quote, ingestedAt: quote.at })),
     },
   })
   expect(report.metrics.collarMissRate).toBe(1)
+})
+
+test('collar misses require unambiguous IEX evidence available by the witnessed submit start', () => {
+  const start = '2026-11-27T15:00:00.123456Z'
+  const late = '2026-11-27T15:00:00.123456001Z'
+  const outside = iex('QQQ', at('15:00'), '100010000', '100030000')
+  const inside = { ...iex('QQQ', '2026-11-27T14:59:59.900Z', '100015000', '100020000'), ingestedAt: start }
+  const missed = (
+    quotes: Session['market']['quotes'],
+    side = OrderSide.Buy,
+    submitStartedAt: string | null = start,
+  ) => {
+    const entry = { ...healthy.entries[0]!, side }
+    return audited({
+      ...session,
+      entries: [entry],
+      orders: [order({ entryId: entry.id, side, status: OrderStatus.Canceled, openedAt: late, submitStartedAt })],
+      market: { bars: [], quotes },
+    }).entries[0]!.collarMissed
+  }
+  for (const side of [OrderSide.Buy, OrderSide.Sell]) {
+    const timely = { ...outside, ingestedAt: start }
+    expect(missed([timely], side)).toBe(true)
+    expect(missed([{ ...outside, ingestedAt: late }], side)).toBe(false)
+    expect(missed([outside], side)).toBe(false)
+    expect(missed([{ ...outside, ingestedAt: null }], side)).toBe(false)
+    expect(missed([timely], side, null)).toBe(false)
+  }
+  expect(missed([inside, { ...outside, ingestedAt: late }])).toBe(false)
+  expect(
+    missed([
+      { ...outside, ingestedAt: start },
+      { ...inside, at: outside.at },
+    ]),
+  ).toBe(false)
+  expect(missed([{ ...outside, ingestedAt: '2026-11-27T14:59:59.999999999Z' }])).toBe(false)
 })
 
 test('preserves nanoseconds when ordering stop crossings and excluding quotes at or after termination', () => {
@@ -1014,6 +1057,7 @@ test('an unavailable consolidated feed leaves the exact PAPER audit intact and f
       windowSessions: 30,
       fillSlippage: [],
       orderChurn: [],
+      postedFees: [],
       windowFilledIntents: { overall: 0, byStrategySymbol: [] },
     },
     daily: { intradayAccountId: 'intraday-paper', date: healthy.date, strategyProtocol: null },
@@ -1161,6 +1205,7 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
       windowSessions: 30,
       fillSlippage: [],
       orderChurn: [],
+      postedFees: [],
       windowFilledIntents: { overall: 0, byStrategySymbol: [] },
     },
     daily: { intradayAccountId: 'intraday-paper', date: healthy.date, strategyProtocol: null },
@@ -1378,6 +1423,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         xenonTag: 'F1_DIR_SEMI',
         barCloseAt: '2026-11-27T14:32:00.000Z',
         decidedAt: '2026-11-27T14:32:00.400Z',
+        riskExpiresAt: '2026-11-27T14:32:02.143Z',
       },
       {
         id: 'xenon-miss-1',
@@ -1391,6 +1437,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         xenonTag: 'F3_W1B_ETF',
         barCloseAt: '2026-11-27T15:00:00.000Z',
         decidedAt: '2026-11-27T15:00:00.500Z',
+        riskExpiresAt: '2026-11-27T15:00:00.649Z',
       },
     ],
     skippedEntries: [
@@ -1472,7 +1519,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         exitReferenceMicros: null,
         openedAt: '2026-11-27T15:00:00.800Z',
         terminalAt: '2026-11-27T15:01:00.000Z',
-        submitStartedAt: '2026-11-27T15:00:00.650Z',
+        submitStartedAt: '2026-11-27T15:00:00.650000Z',
         brokerAckAt: '2026-11-27T15:00:00.800Z',
         protective: false,
       },
@@ -1514,6 +1561,12 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
 
   const audit = analyzeProfitability(wrap(xenonSession))
   const session = audit.sessions[0]!
+  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(audit))
+  expect(receipt.sessions[0]?.entries.map((entry) => entry.riskRemainingAtSubmitStartMs)).toEqual([1543, -1])
+  const missingStart = analyzeProfitability(
+    wrap({ ...xenonSession, orders: xenonSession.orders.map((order) => ({ ...order, submitStartedAt: null })) }),
+  )
+  expect(missingStart.sessions[0]?.entries.every((entry) => !('riskRemainingAtSubmitStartMs' in entry))).toBe(true)
   expect(session.byTag).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),

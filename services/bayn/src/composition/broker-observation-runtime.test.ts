@@ -65,14 +65,19 @@ test.each([
   expect(result.captures).toBe(mode === 'acquisition' ? 1 : 2)
   expect(result.finalized).toBe(result.captures)
   expect(result.settlements).toBe(mode === 'defect' || mode === 'interruption' ? 0 : 1)
-  if (mode === 'retryable')
+  if (mode === 'retryable') {
+    expect(result.snapshotReasons).toEqual(['OpenProtectionChildTimeMismatch', null])
+    expect(result.metrics).not.toContain('OpenProtectionChildTimeMismatch')
+    expect(JSON.stringify(result.logs)).not.toContain('private')
     expect(result.logs).toContainEqual({
       message: ['Broker observation poll failed'],
       annotations: expect.objectContaining({
         'broker.failure_kind': 'SNAPSHOT_REJECTED',
         'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+        'broker.snapshot_failure_reason': 'OpenProtectionChildTimeMismatch',
       }),
     })
+  }
   if (mode === 'timeout')
     expect(result.logs).toContainEqual({
       message: ['Broker observation poll failed'],
@@ -232,6 +237,8 @@ test('snapshot diagnostics expose only direct typed reasons and allowlisted firs
     'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
     'broker.snapshot_failure_reason': 'FillActivitiesPending',
   })
+  Object.defineProperty(cause.failure, 'reason', { value: 'OpenProtectionChildTimeMismatch:private' })
+  expect(brokerPollFailureAnnotations(failure)).toEqual({ 'broker.poll_failure_reason': 'SNAPSHOT_REJECTED' })
   Object.defineProperty(cause, 'failure', { get: getter })
   expect(brokerPollFailureAnnotations(failure)).toEqual({ 'broker.poll_failure_reason': 'SNAPSHOT_REJECTED' })
   expect(reads).toBe(0)
