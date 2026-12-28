@@ -1911,9 +1911,33 @@ describeNativeJevPostgres((postgres) => {
           const lastIntent = basis.retainedIntents.at(-1)
           if (lastIntent === undefined) throw new Error('Missing retained intent')
           const source = yield* readMock.orderByClientId(lastIntent.clientOrderId)
+          const contradictoryTimes = [
+            { failedAt: reconciledAt },
+            { expiredAt: reconciledAt },
+            { replacedAt: reconciledAt },
+          ]
+          for (const root of [source, proof.root]) {
+            for (const change of [...contradictoryTimes, { canceledAt: reconciledAt }]) {
+              const result = yield* readProtectionRelease(
+                {
+                  ...readMock,
+                  orderByClientId: (id) =>
+                    id === root.value.clientOrderId
+                      ? Effect.succeed({ ...root, value: { ...root.value, ...change } })
+                      : readMock.orderByClientId(id),
+                },
+                basis,
+                60_000,
+              )
+              expect(result._tag).toBe('Unproven')
+            }
+          }
           for (const legChange of [
             { replacedBy: 'replacement' },
             { filledQuantityAtoms: '1' },
+            { filledAt: reconciledAt },
+            { filledAveragePriceMicros: '1' },
+            ...contradictoryTimes,
             { accountId: 'foreign' },
           ]) {
             const rejected = yield* readProtectionRelease(
@@ -1934,6 +1958,34 @@ describeNativeJevPostgres((postgres) => {
               60_000,
             )
             expect(rejected).toEqual({ _tag: 'Unproven', reason: 'broker-group' })
+          }
+          // Disjointness must hold even if the supplied book repeats the same bad identity as the nested read.
+          const leaked = proof.root.value.legs?.[0]
+          const original = source.value.legs?.[0]
+          if (leaked === undefined || original === undefined) throw new Error('Missing protection child')
+          for (const change of [{ brokerOrderId: leaked.brokerOrderId }, { clientOrderId: leaked.clientOrderId }]) {
+            const replace = <T extends { readonly brokerOrderId: string }>(o: T) =>
+              o.brokerOrderId === original.brokerOrderId ? { ...o, ...change } : o
+            const portfolio = basis.trigger.evidence.portfolio
+            const changed = {
+              ...portfolio,
+              brokerState: { ...book, orders: book.orders.map((order) => replace(order)) },
+            }
+            const result = yield* readProtectionRelease(
+              {
+                ...readMock,
+                orderByClientId: (id) =>
+                  id === lastIntent.clientOrderId
+                    ? Effect.succeed({
+                        ...source,
+                        value: { ...source.value, legs: (source.value.legs ?? []).map((order) => replace(order)) },
+                      })
+                    : readMock.orderByClientId(id),
+              },
+              { ...basis, trigger: { ...basis.trigger, evidence: { ...basis.trigger.evidence, portfolio: changed } } },
+              60_000,
+            )
+            expect(result).toEqual({ _tag: 'Unproven', reason: 'broker-group' })
           }
           if (retainedCount > 1) {
             const duplicate = { ...close, retainedBrackets: Array.from({ length: retainedCount }, () => last) }

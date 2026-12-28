@@ -98,10 +98,29 @@ const currentOrder = (
   command: NativeProtectionCancelCommand,
   requirePostRequestCancel: boolean,
 ) => {
-  if (order.observedAt !== observedAt) return false
+  const status = alpacaOrderStatusToContract(order.status)
+  if (
+    order.observedAt !== observedAt ||
+    order.replaces !== undefined ||
+    order.replacedBy !== undefined ||
+    order.replacedAt !== undefined ||
+    (order.canceledAt !== undefined && status !== OrderStatus.Canceled) ||
+    (order.expiredAt !== undefined && status !== OrderStatus.Expired) ||
+    (order.failedAt !== undefined && status !== OrderStatus.Rejected) ||
+    (order.filledQuantityAtoms === '0' &&
+      (order.filledAt !== undefined || order.filledAveragePriceMicros !== undefined))
+  )
+    return false
   const asOf = parseUtcMillis(observedAt)
   if (asOf === undefined) return false
-  for (const at of [order.createdAt, order.updatedAt, order.filledAt, order.canceledAt]) {
+  for (const at of [
+    order.createdAt,
+    order.updatedAt,
+    order.filledAt,
+    order.canceledAt,
+    order.failedAt,
+    order.expiredAt,
+  ]) {
     if (at !== undefined) {
       const atMs = parseUtcMillis(at)
       if (atMs === undefined || atMs > asOf) return false
@@ -156,7 +175,6 @@ const verifiedRetainedProtection = (
         parent.filledQuantityAtoms === '0' &&
         known.length === 2) &&
     workingLegs.length === 2 &&
-    legs.success.every((leg) => leg.legs === undefined) &&
     workingLegs.every(
       (leg) =>
         leg.quantityAtoms === intent.quantityAtoms &&
@@ -169,9 +187,6 @@ const verifiedRetainedProtection = (
         currentOrder(order, read.evidence.observedAt, command, false) &&
         order.accountId === command.accountId &&
         order.symbol === intent.symbol &&
-        order.replaces === undefined &&
-        order.replacedBy === undefined &&
-        order.canceledAt === undefined &&
         known.some((prior) => unchanged(prior, order) && prior.status === alpacaOrderStatusToContract(order.status)),
     )
   if (!valid) return undefined
@@ -332,14 +347,21 @@ export const readProtectionRelease = (
       protection,
     })
     const retainedLegs = new Map<string, string>()
+    const roots = [root.value, ...retained.map((item) => item.root.value)]
+    const allOrders = roots.flatMap((parent) => [parent, ...(parent.legs ?? [])])
     const brokerGroup =
       Result.isSuccess(legs) &&
+      roots.every(
+        (parent) => parent.parentBrokerOrderId === undefined && parent.legs?.every((leg) => leg.legs === undefined),
+      ) &&
+      new Set(allOrders.map((order) => order.brokerOrderId)).size === allOrders.length &&
+      new Set(allOrders.map((order) => order.clientOrderId)).size === allOrders.length &&
       root.value.clientOrderId === protectionIntent.clientOrderId &&
       root.evidence.observedAt >= acceptedAt &&
       retained.every(({ intent, root: row }) => {
         if (row.evidence.observedAt < acceptedAt) return false
         const ids = verifiedRetainedProtection(basis, intent, row)
-        if (ids === undefined || ids.some((id) => retainedLegs.has(id))) return false
+        if (ids === undefined) return false
         for (const id of ids) retainedLegs.set(id, intent.symbol)
         return true
       })
@@ -349,7 +371,6 @@ export const readProtectionRelease = (
       brokerGroup,
       unchanged:
         known.length === group.length &&
-        group.every((order) => !retainedLegs.has(order.brokerOrderId)) &&
         group.some(
           (order) =>
             order.brokerOrderId === command.brokerOrderId &&
@@ -362,7 +383,6 @@ export const readProtectionRelease = (
           const expectedFill =
             postedFills.find(({ orderId }) => orderId === order.brokerOrderId)?.filledQuantityAtoms ?? '0'
           if (order.filledQuantityAtoms !== expectedFill) return false
-          if (order.replacedBy !== undefined || order.replaces !== undefined) return false
           if (isWorkingStatus(member.status)) {
             return (
               observedStatus === OrderStatus.Canceled &&
