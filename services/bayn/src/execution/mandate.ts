@@ -64,6 +64,7 @@ export type ExecutionMandateAllocationFailure =
     }
   | { readonly _tag: 'InvalidPositionReferenceNotional'; readonly cause: unknown; readonly symbol: string }
   | { readonly _tag: 'MissingPositionReferencePrice'; readonly symbol: string }
+  | { readonly _tag: 'OpenOrderNotionalUnavailable'; readonly symbol: string; readonly brokerOrderId: string }
 
 const nonNegative = (value: bigint): bigint => (value < 0n ? 0n : value)
 const absolute = (value: bigint): bigint => (value < 0n ? -value : value)
@@ -129,7 +130,12 @@ const existingOpenOrderExposure = (facts: ExecutionMandateAllocationFacts) => {
       remainingAtoms === undefined
         ? BigInt(order.notionalMicros ?? '0')
         : (remainingAtoms * price + quantityScale - 1n) / quantityScale
-    if (amount <= 0n) continue
+    if (amount <= 0n)
+      return Result.fail({
+        _tag: 'OpenOrderNotionalUnavailable' as const,
+        symbol: order.symbol,
+        brokerOrderId: order.brokerOrderId,
+      })
     // Normalized OCO roots have no order class. Their stop points to the profit order's own broker ID.
     pending.push({
       symbol: order.symbol,
@@ -147,7 +153,7 @@ const existingOpenOrderExposure = (facts: ExecutionMandateAllocationFacts) => {
     sellMicros += exposure.sellMicros
     openingGrossMicros += exposure.openingGrossMicros
   }
-  return { buyMicros, sellMicros, openingGrossMicros }
+  return Result.succeed({ buyMicros, sellMicros, openingGrossMicros })
 }
 
 /**
@@ -193,7 +199,11 @@ export const executionMandateAllocationCapitalMicros = (
       grossTargetWeight,
       signedTargetWeights,
     }),
-    ({ currentReferenceGrossExposure, grossTargetWeight, signedTargetWeights }) => {
+    ({
+      currentReferenceGrossExposure,
+      grossTargetWeight,
+      signedTargetWeights,
+    }): Result.Result<bigint, ExecutionMandateAllocationFailure> => {
       if (remainingReferenceTurnover !== null && currentReferenceGrossExposure > remainingReferenceTurnover) {
         return Result.fail({
           _tag: 'CurrentExposureExceedsRemainingTurnover',
@@ -204,7 +214,9 @@ export const executionMandateAllocationCapitalMicros = (
       if (grossTargetWeight === 0n) return Result.succeed(0n)
       const capitalForNotional = (notional: bigint): bigint =>
         (nonNegative(notional) * WEIGHT_SCALE) / grossTargetWeight
-      const pendingEnvelope = existingOpenOrderExposure(facts)
+      const pending = existingOpenOrderExposure(facts)
+      if (Result.isFailure(pending)) return Result.fail(pending.failure)
+      const pendingEnvelope = pending.success
       const grossHeadroom =
         facts.disjointEntry === true
           ? nonNegative(

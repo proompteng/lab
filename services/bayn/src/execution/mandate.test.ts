@@ -128,6 +128,29 @@ describe('executionMandateAllocationCapitalMicros', () => {
     ).toBe(900_000_000n)
   })
 
+  test('refuses unbounded working commitments and counts independently executable orders under one intent', () => {
+    const working = {
+      symbol: 'NVDA',
+      side: 'BUY' as const,
+      filledQuantityAtoms: '0',
+      brokerOrderId: 'a',
+      status: 'NEW',
+      intentId: 'retained-intent',
+    }
+    const facts = { ...disjoint, positions: [] }
+    for (const order of [working, { ...working, quantityAtoms: '1000000000' }]) {
+      expect(executionMandateAllocationCapitalMicros({ ...facts, openOrders: [order] })).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'OpenOrderNotionalUnavailable', brokerOrderId: 'a', symbol: 'NVDA' },
+      })
+    }
+    const openOrders = [
+      { ...working, notionalMicros: '120000000' },
+      { ...working, brokerOrderId: 'b', quantityAtoms: '1000000000', limitPriceMicros: '90000000' },
+    ]
+    expect(Result.getOrThrow(executionMandateAllocationCapitalMicros({ ...facts, openOrders }))).toBe(790_000_000n)
+  })
+
   test('uncapped turnover ignores cumulative volume but retains equity, exposure and position validation', () => {
     const facts = {
       accountEquityMicros: 100_000_000_000n,
