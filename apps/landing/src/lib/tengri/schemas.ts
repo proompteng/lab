@@ -73,6 +73,7 @@ const codexId = z
 const codexOptions = {
   model: codexModelIdSchema.optional(),
   reasoningEffort: codexReasoningEffortSchema.optional(),
+  fastMode: z.boolean().optional(),
 }
 const terminalCreationId = z
   .string()

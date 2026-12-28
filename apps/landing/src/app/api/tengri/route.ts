@@ -207,6 +207,7 @@ async function runAction(request: Request) {
         result = await createCodexThread(identity, action.agentId, {
           model: action.model,
           reasoningEffort: action.reasoningEffort,
+          fastMode: action.fastMode,
         })
         break
       case 'list-threads':
@@ -228,6 +229,7 @@ async function runAction(request: Request) {
           {
             model: action.model,
             reasoningEffort: action.reasoningEffort,
+            fastMode: action.fastMode,
           },
           action.images,
         )

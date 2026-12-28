@@ -175,11 +175,14 @@ The composer uses a soft rounded surface with model/reasoning controls beside a 
 send/stop button. The composer has one action button: a draft uses Send/Steer, and an empty input uses Stop during a
 response. During run recovery or cancellation, a draft keeps the composer action in place and Stop appears beside the
 run status.
-Approval, model, and reasoning selectors share the same trigger and menu styles, label contrast and
-inherited chevron color. Model and reasoning controls retain that contrast while disabled during a response; native
-disabled semantics, their cursor and explanatory tooltips still communicate availability.
-New selections use GPT-6.3 Astra with explicit High reasoning. Stored native-default selections reset to High; explicit
-supported reasoning choices remain selectable. Composer height updates before paint, preserves scrolling within long drafts, and
+Select the reasoning level beside the model name to adjust effort and speed independently.
+The lightning button toggles Fast mode for models that advertise it. The filled bolt in the composer means
+Fast is on. Fast mode can use more of your allowance. New selections use GPT-6.3 Astra, High reasoning
+and Standard speed. Changes are saved for this workspace in the current browser. During a response
+you can choose effort and speed for the next turn. The running turn, steering and retries of the same
+message keep their original settings. Switching to a model without Fast selects Standard speed.
+Stored native-default reasoning selections reset to High. Explicit supported reasoning choices remain selectable.
+Composer height updates before paint, preserves scrolling within long drafts, and
 observes width changes without restarting the observer on each keystroke. The empty state is a short line plus text-link
 starters. Commands, output, diffs, and reasoning summaries expand from compact rows without outlined cards. Approvals
 use a soft surface with a muted label and Approve / Deny actions. Accepted prompts stay in the transcript while waiting
