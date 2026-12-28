@@ -486,69 +486,67 @@ test('test-session.sh fixed groups partition all five scenarios without duplicat
   const repo = join(directory, 'repo')
   const scriptsDir = join(repo, 'services/bayn/scripts')
   const binDir = join(directory, 'bin')
-  const replayDir = join(directory, 'replay')
-  const stateDir = join(directory, 'state')
   try {
     const root = join(import.meta.dir, '../../../..')
     await mkdir(scriptsDir, { recursive: true })
     await mkdir(binDir, { recursive: true })
-    await mkdir(replayDir, { recursive: true })
-    await mkdir(stateDir, { recursive: true })
     await copyFile(join(root, 'services/bayn/scripts/test-session.sh'), join(scriptsDir, 'test-session.sh'))
     await writeFile(
       join(scriptsDir, 'replay-market-feed.sh'),
       `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "\${1:-}" == build ]]; then
-  echo build >> "$BAYN_TEST_STATE/builds"
+  echo build >> "$BAYN_REPLAY_DIR/builds"
+  mkfifo "$BAYN_REPLAY_DIR/ready"
   exit 0
 fi
-trap 'exit 0' TERM INT
-sleep 30 &
-wait "$!"
+exec sleep 30
 `,
       { mode: 0o755 },
     )
-    const realCc = Bun.which('cc') ?? ''
+    // Record the sleeper itself so a shell that leaves its child behind fails the test.
+    const sleep = Bun.which('sleep')
+    if (!sleep) throw new Error('Missing sleep for the producer fixture')
     await writeFile(
-      join(binDir, 'cc'),
-      `#!/usr/bin/env bash
-set -eu
-out=''
-while (( $# > 0 )); do
-  if [[ "$1" == -o ]]; then out=$2; shift 2; else shift; fi
-done
-if [[ -n "\${BAYN_REAL_CC:-}" ]]; then
-  printf '\\n' | "$BAYN_REAL_CC" -shared -fPIC -x c - -o "$out"
-else
-  : > "$out"
-fi
-`,
+      join(binDir, 'sleep'),
+      '#!/bin/sh\necho "$$" > "$BAYN_REPLAY_DIR/ready"\nexec "$BAYN_TEST_SLEEP" "$@"\n',
       { mode: 0o755 },
     )
+    // The dynamic loader needs a valid shared object on Linux. Build one per fixture.
+    const clock = join(directory, 'clock.so')
+    const built = Bun.spawnSync(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', clock], {
+      stdin: Buffer.from('\n'),
+    })
+    expect(built.exitCode, built.stderr.toString()).toBe(0)
+    // BASH_ENV keeps lightweight commands local to the fixture, without spawning a shell for each simulated call.
+    const commands = join(directory, 'commands.sh')
     await writeFile(
-      join(binDir, 'bun'),
-      `#!/usr/bin/env bash
-set -eu
-out=''
-while (( $# > 0 )); do
-  if [[ "$1" == --outfile ]]; then out=$2; shift 2; else shift; fi
-done
-: > "$out"
+      commands,
+      `cc() {
+  while (( $# )) && [[ "$1" != -o ]]; do shift; done
+  cp "$BAYN_TEST_CLOCK" "$2"
+}
+bun() {
+  [[ "$1" == build ]]
+  while (( $# )) && [[ "$1" != --outfile ]]; do shift; done
+  : > "$2"
+}
+ps() { echo "failure diagnostics" >&2; }
+tail() { echo "feed log unavailable" >&2; return 1; }
+date() { echo 1797949800; }
+timeout() { shift; "$@"; }
+node() {
+  if [[ "$1" == *session.mjs ]]; then
+    [[ -f "$1" && -s "$BAYN_REPLAY_DIR/clock.so" ]]
+    local sleeper
+    read -r -t 2 sleeper <> "$BAYN_REPLAY_DIR/ready" || { echo "feed did not start" >&2; return 1; }
+    kill -0 "$sleeper"
+    echo "$sleeper" >> "$BAYN_REPLAY_DIR/producers"
+    echo "\${BAYN_REPLAY_CASE}:\${BAYN_REPLAY_MINUTE}" >> "$BAYN_REPLAY_DIR/scenarios"
+    return "$BAYN_TEST_EXIT"
+  fi
+}
 `,
-      { mode: 0o755 },
-    )
-    await writeFile(join(binDir, 'date'), '#!/usr/bin/env bash\necho 1797949800\n', { mode: 0o755 })
-    await writeFile(join(binDir, 'timeout'), '#!/usr/bin/env bash\nshift\nexec "$@"\n', { mode: 0o755 })
-    await writeFile(
-      join(binDir, 'node'),
-      `#!/usr/bin/env bash
-set -eu
-if [[ "$1" == *session.mjs ]]; then
-  echo "\${BAYN_REPLAY_CASE}:\${BAYN_REPLAY_MINUTE}" >> "$BAYN_TEST_STATE/scenarios"
-fi
-`,
-      { mode: 0o755 },
     )
     const gitInit = Bun.spawnSync(['git', 'init', '--quiet', '--initial-branch=main'], { cwd: repo })
     expect(gitInit.exitCode).toBe(0)
@@ -570,33 +568,51 @@ fi
     )
     expect(gitCommit.exitCode).toBe(0)
 
-    const results: Record<string, string[]> = {}
-    for (const [label, args] of [
-      ['default', []],
-      ['all', ['all']],
-      ['late', ['late']],
-      ['short', ['short']],
-    ] as const) {
-      await writeFile(join(stateDir, 'builds'), '')
-      await writeFile(join(stateDir, 'scenarios'), '')
+    const runGroup = async (label: string, args: readonly string[], exitCode = 0) => {
+      const stateDir = join(directory, label)
+      await mkdir(stateDir)
       const child = Bun.spawn(['bash', join(scriptsDir, 'test-session.sh'), ...args], {
         cwd: repo,
         env: {
           PATH: `${binDir}:${process.env.PATH ?? ''}`,
-          BAYN_REPLAY_DIR: replayDir,
-          BAYN_TEST_STATE: stateDir,
-          BAYN_REAL_CC: realCc,
+          BASH_ENV: commands,
+          BAYN_REPLAY_DIR: stateDir,
+          BAYN_TEST_CLOCK: clock,
+          BAYN_TEST_SLEEP: sleep,
+          BAYN_TEST_EXIT: String(exitCode),
         },
-        stdout: 'pipe',
+        stdout: 'ignore',
         stderr: 'pipe',
       })
       const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
-      expect({ label, exit, stderr }).toEqual({ label, exit: 0, stderr: '' })
-      const builds = (await readFile(join(stateDir, 'builds'), 'utf8')).trim().split('\n').filter(Boolean)
-      expect(builds).toEqual(['build'])
-      results[label] = (await readFile(join(stateDir, 'scenarios'), 'utf8')).trim().split('\n').filter(Boolean)
+      return { label, stateDir, exitCode, exit, stderr }
     }
-
+    const branches = await Promise.all([
+      runGroup('default', []),
+      runGroup('all', ['all']),
+      runGroup('late', ['late']),
+      runGroup('short', ['short']),
+      runGroup('failure', ['all'], 42),
+    ])
+    const results: Record<string, string[]> = {}
+    for (const { label, stateDir, exitCode, exit, stderr } of branches) {
+      expect({ label, exit, stderr }).toEqual({
+        label,
+        exit: exitCode,
+        stderr: exitCode === 0 ? '' : 'failure diagnostics\nfeed log unavailable\n',
+      })
+      const lines = async (file: string) =>
+        (await readFile(join(stateDir, file), 'utf8')).trim().split('\n').filter(Boolean)
+      expect(await lines('builds')).toEqual(['build'])
+      const scenarios = await lines('scenarios')
+      const producers = await lines('producers')
+      expect(producers).toHaveLength(scenarios.length)
+      for (const pid of producers) {
+        expect(() => process.kill(Number(pid), 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+      }
+      results[label] = scenarios
+    }
+    expect(results.failure).toEqual(['late:300'])
     expect(results.default).toEqual(['late:300', 'first:0', 'open:1', 'veto:1', 'missing:1'])
     expect(results.all).toEqual(results.default)
     expect(results.late).toEqual(['late:300'])
