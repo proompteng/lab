@@ -348,6 +348,15 @@ export interface XenonV59PairedEvidenceSummary {
     readonly topSymbolIncrementalMicros: string | null
     readonly topSymbolShareOfIncremental: number | null
     readonly incrementalExcludingTopSymbolMicros: string | null
+    readonly incrementalExcludingBestSessionMicros: string | null
+  }
+  readonly gatedConcentration: {
+    readonly distinctContributingSymbols: number
+    readonly topSymbol: string | null
+    readonly topSymbolDeltaMicros: string | null
+    readonly topSymbolShareOfDelta: number | null
+    readonly deltaExcludingTopSymbolMicros: string | null
+    readonly deltaExcludingBestSessionMicros: string | null
   }
   readonly verdict: 'INSUFFICIENT_PAIRED_EVIDENCE' | 'NEGATIVE_OR_ZERO_INCREMENTAL_EDGE' | 'POSITIVE_INCREMENTAL_EDGE'
   readonly contentHash: string
@@ -2606,6 +2615,17 @@ export const simulateXenonV59CausalShadowSuite = (
     }
   })
 
+const excludingBestSession = (values: readonly bigint[]): bigint | null => {
+  if (values.length < 2) return null
+  let total = 0n
+  let best = values[0]!
+  for (const v of values) {
+    total += v
+    if (v > best) best = v
+  }
+  return total - best
+}
+
 export const summarizeXenonV59PairedEvidence = (
   receipts: readonly XenonParityShadowReceipt[],
   options?: { readonly minPairedSessions?: number },
@@ -2646,6 +2666,7 @@ export const summarizeXenonV59PairedEvidence = (
 
   const pairedIncrementalBpsValues: number[] = []
   const sessionIncrementals: bigint[] = []
+  const sessionGatedDeltas: bigint[] = []
   const incrementalBySymbol = new Map<string, bigint>()
   const gatedDeltaBySymbol = new Map<string, bigint>()
 
@@ -2671,7 +2692,9 @@ export const summarizeXenonV59PairedEvidence = (
     }
 
     const inc = BigInt(approval.pairedApprovalIncrementalNetPnlMicros)
+    const gatedDelta = BigInt(approval.v59GatedTrajectoryVsDeterministicNetPnlMicros)
     sessionIncrementals.push(inc)
+    sessionGatedDeltas.push(gatedDelta)
     if (inc > 0n) positiveIncrementalSessions += 1
     else if (inc < 0n) negativeIncrementalSessions += 1
     else flatIncrementalSessions += 1
@@ -2687,7 +2710,7 @@ export const summarizeXenonV59PairedEvidence = (
     cumulativeConvictionVsDet += BigInt(approval.convictionVsDeterministicIncrementalNetPnlMicros)
     cumulativeConvictionVsActive += BigInt(approval.convictionVsActiveIncrementalNetPnlMicros)
     cumulativeGatedNet += BigInt(approval.v59GatedTrajectoryNetPnlMicros)
-    cumulativeGatedVsDet += BigInt(approval.v59GatedTrajectoryVsDeterministicNetPnlMicros)
+    cumulativeGatedVsDet += gatedDelta
 
     if (approval.pairedApprovalIncrementalBps !== null) {
       pairedIncrementalBpsValues.push(approval.pairedApprovalIncrementalBps)
@@ -2707,41 +2730,46 @@ export const summarizeXenonV59PairedEvidence = (
     }
   }
 
-  const sortedSymbols = [...incrementalBySymbol.entries()].toSorted((a, b) =>
-    a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0]),
-  )
+  const sortedSymbols = [...incrementalBySymbol.entries()]
+    .filter(([, v]) => v !== 0n)
+    .toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0])))
   const topEntry = sortedSymbols[0] ?? null
-  const incrementalExTop = topEntry !== null ? cumulativePairedIncremental - topEntry[1] : null
+  const attributedStaticTotal = sortedSymbols.reduce((sum, [, v]) => sum + v, 0n)
+  const incrementalExTop = topEntry !== null ? attributedStaticTotal - topEntry[1] : null
   const topSymbolShare =
     topEntry !== null && cumulativePairedIncremental !== 0n
       ? Number((Number(topEntry[1]) / Number(cumulativePairedIncremental)).toFixed(6))
       : null
+  const incrementalExBestSession = excludingBestSession(sessionIncrementals)
 
-  let bestSessionIncremental = 0n
-  if (sessionIncrementals.length > 0) {
-    bestSessionIncremental = sessionIncrementals[0]!
-    for (const v of sessionIncrementals) {
-      if (v > bestSessionIncremental) bestSessionIncremental = v
-    }
-  }
-  const singleSessionConcentrated =
-    pairedMeasuredSessions >= 2 && cumulativePairedIncremental - bestSessionIncremental <= 0n
-  const gatedTrajectoryNegative = cumulativeGatedVsDet < 0n
-  const sortedGatedSymbols = [...gatedDeltaBySymbol.entries()].toSorted((a, b) =>
-    a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0]),
-  )
-  const topGatedEntry = sortedGatedSymbols[0]
-  const gatedSymbolConcentrated =
-    cumulativeGatedVsDet > 0n && topGatedEntry !== undefined && cumulativeGatedVsDet - topGatedEntry[1] <= 0n
+  const sortedGatedSymbols = [...gatedDeltaBySymbol.entries()]
+    .filter(([, v]) => v !== 0n)
+    .toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0])))
+  const topGatedEntry = sortedGatedSymbols[0] ?? null
+  const attributedGatedTotal = sortedGatedSymbols.reduce((sum, [, v]) => sum + v, 0n)
+  const gatedDeltaExTop = topGatedEntry !== null ? attributedGatedTotal - topGatedEntry[1] : null
+  const topGatedSymbolShare =
+    topGatedEntry !== null && cumulativeGatedVsDet !== 0n
+      ? Number((Number(topGatedEntry[1]) / Number(cumulativeGatedVsDet)).toFixed(6))
+      : null
+  const gatedDeltaExBestSession = excludingBestSession(sessionGatedDeltas)
+
+  const staticNonPositive = cumulativePairedIncremental <= 0n
+  const staticSymbolConcentrated = topEntry === null || (incrementalExTop ?? 0n) <= 0n
+  const staticSessionConcentrated = incrementalExBestSession !== null && incrementalExBestSession <= 0n
+  const gatedNonPositive = cumulativeGatedVsDet <= 0n
+  const gatedSymbolConcentrated = topGatedEntry === null || (gatedDeltaExTop ?? 0n) <= 0n
+  const gatedSessionConcentrated = gatedDeltaExBestSession !== null && gatedDeltaExBestSession <= 0n
 
   const verdict: XenonV59PairedEvidenceSummary['verdict'] =
     pairedMeasuredSessions < minPairedSessions
       ? 'INSUFFICIENT_PAIRED_EVIDENCE'
-      : cumulativePairedIncremental <= 0n ||
-          (sortedSymbols.length >= 1 && (incrementalExTop ?? 0n) <= 0n) ||
-          singleSessionConcentrated ||
-          gatedTrajectoryNegative ||
-          gatedSymbolConcentrated
+      : staticNonPositive ||
+          staticSymbolConcentrated ||
+          staticSessionConcentrated ||
+          gatedNonPositive ||
+          gatedSymbolConcentrated ||
+          gatedSessionConcentrated
         ? 'NEGATIVE_OR_ZERO_INCREMENTAL_EDGE'
         : 'POSITIVE_INCREMENTAL_EDGE'
 
@@ -2777,6 +2805,15 @@ export const summarizeXenonV59PairedEvidence = (
       topSymbolIncrementalMicros: topEntry?.[1].toString() ?? null,
       topSymbolShareOfIncremental: topSymbolShare,
       incrementalExcludingTopSymbolMicros: incrementalExTop?.toString() ?? null,
+      incrementalExcludingBestSessionMicros: incrementalExBestSession?.toString() ?? null,
+    },
+    gatedConcentration: {
+      distinctContributingSymbols: sortedGatedSymbols.length,
+      topSymbol: topGatedEntry?.[0] ?? null,
+      topSymbolDeltaMicros: topGatedEntry?.[1].toString() ?? null,
+      topSymbolShareOfDelta: topGatedSymbolShare,
+      deltaExcludingTopSymbolMicros: gatedDeltaExTop?.toString() ?? null,
+      deltaExcludingBestSessionMicros: gatedDeltaExBestSession?.toString() ?? null,
     },
     verdict,
   }
