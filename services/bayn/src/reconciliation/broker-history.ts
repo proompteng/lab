@@ -828,6 +828,7 @@ export function readBrokerSnapshotOnce(
   previousHistoryHash: string | undefined,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
+  canSlideHistory?: Effect.Effect<boolean, BrokerReadError>,
 ): Effect.Effect<
   BrokerSnapshotCapture & { readonly openOrders: ReadResult<readonly BrokerOrder[]> },
   BrokerReadError | ReconciliationError
@@ -844,8 +845,16 @@ export function readBrokerSnapshotOnce(
     BrokerReadError | ReconciliationError
   > = makeFeePageReader()(read),
   readOpenOrders?: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
+  canSlideHistory?: Effect.Effect<boolean, BrokerReadError>,
 ) {
   return Effect.gen(function* () {
+    const readBracketSnapshot = () =>
+      readOpenOrders === undefined
+        ? Effect.all({ account: read.account, positions: read.positions }, { concurrency: 2 })
+        : Effect.all(
+            { account: read.account, positions: read.positions, openOrders: readOpenOrders },
+            { concurrency: 3 },
+          )
     const beforeUntil = yield* now
     let before: BrokerHistory
     const pages = pageHints ?? { orders: [] }
@@ -864,29 +873,61 @@ export function readBrokerSnapshotOnce(
         pageHints !== undefined,
       )).history
     }
-    const { account, positions, ...extra } =
-      readOpenOrders === undefined
-        ? yield* Effect.all({ account: read.account, positions: read.positions }, { concurrency: 2 })
-        : yield* Effect.all(
-            { account: read.account, positions: read.positions, openOrders: readOpenOrders },
-            { concurrency: 3 },
-          )
+    const { account, positions, ...extra } = yield* readBracketSnapshot()
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
     const after = yield* readHistory(read, afterUntil, paperActivities, pages, readFees, true, pageHints !== undefined)
-    const { history, historyHash } = yield* Effect.fromResult(
-      decideStableHistoryWithHash(before, after.history, beforeHash),
+    const stable = decideStableHistoryWithHash(before, after.history, beforeHash)
+    if (Result.isSuccess(stable)) {
+      const { history, historyHash } = stable.success
+      // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
+      // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
+      return {
+        snapshot: { account, positions, history },
+        recentOrders: after.recentOrders,
+        recentFills: after.recentFills,
+        pendingCashFeeCount: after.pendingCashFeeCount,
+        historyHash,
+        ...extra,
+      }
+    }
+    const canSlide =
+      previous === undefined &&
+      canSlideHistory !== undefined &&
+      stable.failure.failure?._tag === 'Snapshot' &&
+      stable.failure.failure.reason === 'HistoryChanged'
+    if (!canSlide || !(yield* canSlideHistory)) return yield* stable.failure
+    // A fresh post-mutation cut can read pre-convergence history before the bracket and converged
+    // history after it. Allow at most one slide while the caller confirms the ticket is unfenced.
+    const afterHash = yield* Effect.fromResult(
+      pipe(
+        historyHashResult(after.history),
+        Result.mapError((error) => historyHashFailure('after', error)),
+      ),
     )
-    // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
-    // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
+    yield* Effect.annotateCurrentSpan('broker.history.bracket_slide_used', true).pipe(Effect.ignoreCause)
+    const { account: slidAccount, positions: slidPositions, ...slidExtra } = yield* readBracketSnapshot()
+    const slidAfterUntil = yield* now
+    const slidAfter = yield* readHistory(
+      read,
+      slidAfterUntil,
+      paperActivities,
+      pages,
+      readFees,
+      true,
+      pageHints !== undefined,
+    )
+    const { history, historyHash } = yield* Effect.fromResult(
+      decideStableHistoryWithHash(after.history, slidAfter.history, afterHash),
+    )
     return {
-      snapshot: { account, positions, history },
-      recentOrders: after.recentOrders,
-      recentFills: after.recentFills,
-      pendingCashFeeCount: after.pendingCashFeeCount,
+      snapshot: { account: slidAccount, positions: slidPositions, history },
+      recentOrders: slidAfter.recentOrders,
+      recentFills: slidAfter.recentFills,
+      pendingCashFeeCount: slidAfter.pendingCashFeeCount,
       historyHash,
-      ...extra,
+      ...slidExtra,
     }
   })
 }

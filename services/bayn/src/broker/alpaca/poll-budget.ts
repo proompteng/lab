@@ -257,6 +257,18 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
       ),
     observeExternal,
     nextPollNotBeforeMs: Effect.map(Ref.get(state), nextPollAt),
+    canSpendAdditionalReads: (readCount: number): Effect.Effect<boolean> =>
+      Effect.gen(function* () {
+        if (!Number.isSafeInteger(readCount) || readCount < 0) return false
+        const now = yield* Clock.currentTimeMillis
+        const current = yield* Ref.get(state)
+        if (current.quotaResetAtMs > now) return false
+        const { headroom } = current
+        if (headroom === undefined || headroom.expiresAtMs <= now) return true
+        const reserveFloor = Math.max(1, Math.floor(headroom.limit / 4))
+        const unattested = Math.max(0, current.requests - current.quotaResponses)
+        return headroom.remaining - unattested - readCount > reserveFloor
+      }),
     protectionReadAllowance: Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis
       const current = yield* Ref.get(state)

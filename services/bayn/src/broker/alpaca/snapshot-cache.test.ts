@@ -4349,4 +4349,187 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       }),
     )
   })
+
+  test('slides bracket once on fresh HistoryChanged when unfenced and fails closed otherwise', async () => {
+    const baseTemplate = observedBrokerSnapshotFixture(
+      accountId,
+      '2026-12-28T20:01:27.000Z',
+      '2026-12-28T20:01:25.000Z',
+    ).snapshot.history
+    const baseOrder = baseTemplate.orders.rows[0]!.value
+    const baseFill = baseTemplate.fills[0]!.value
+    const convergedOrder: Order = {
+      ...baseOrder,
+      brokerOrderId: 'trade-42-sell',
+      clientOrderId: 'trade-42-sell-client',
+      submittedAt: '2026-12-28T20:01:24.592Z',
+      updatedAt: '2026-12-28T20:01:26.475Z',
+      filledAt: '2026-12-28T20:01:26.474Z',
+    }
+    const convergedFill: FillActivity = {
+      ...baseFill,
+      activityId: 'trade-42-fill',
+      brokerOrderId: 'trade-42-sell',
+      transactionTime: '2026-12-28T20:01:26.474Z',
+    }
+    const runScenario = (opts: {
+      readonly sequence: readonly (readonly Order[])[]
+      readonly fills: readonly FillActivity[]
+      readonly canSlide: boolean
+      readonly primePrevious?: boolean
+      readonly withActivityFees?: boolean
+    }) => {
+      let orders: Order[] = [...opts.sequence[0]!]
+      let fills: FillActivity[] = [...opts.fills]
+      let allHistoryReads = 0
+      let priming = false
+      let canSlideChecks = 0
+      let feeCalls = 0
+      const fees: FeeActivity[] = opts.withActivityFees
+        ? [{ accountId, activityId: 'fee-1', date: '2026-12-28', netAmountMicros: '-10000' }]
+        : []
+      const feeKey = Result.getOrThrow(
+        decodeFeeActivityWitness({
+          activity_type: 'FEE',
+          ref_id: 'streamed-fee-slide',
+          status: 'executed',
+          currency: 'USD',
+          net_amount: '-0.01',
+          details: { system_date: '2026-12-28' },
+        }),
+      ).key
+      const feeCounts = opts.withActivityFees ? new Map([[feeKey, 1]]) : new Map<string, number>()
+      const source = fixture({ orders, fills, fees })
+      const read: BrokerReadShape = {
+        ...source.read,
+        ...(opts.withActivityFees
+          ? {
+              accountActivity: currentUtcInstant.pipe(
+                Effect.map((observedAt) => ({
+                  version: 'act-v1',
+                  feeVersion: 'fee-v1',
+                  sessionEvidence: 'stable-session',
+                  fills: fills.map((value) => ({
+                    value,
+                    evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                  })),
+                  feeCounts,
+                  evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                })),
+              ),
+            }
+          : {}),
+        feeActivities: (query) => {
+          feeCalls += 1
+          return source.read.feeActivities(query)
+        },
+        orders: (query) => {
+          if (query?.status === OrderCollection.All && query.until !== undefined && !priming) {
+            const idx = Math.min(allHistoryReads, opts.sequence.length - 1)
+            orders.length = 0
+            orders.push(...opts.sequence[idx]!)
+            allHistoryReads += 1
+          }
+          return source.read.orders(query)
+        },
+      }
+      return run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-12-28T20:01:27.000Z'))
+          const capture = yield* makeBrokerObservationCapture()
+          if (opts.primePrevious) {
+            const primingOrders = [...opts.sequence[0]!]
+            priming = true
+            orders.length = 0
+            orders.push(...opts.sequence[1]!)
+            const primed = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+            expect(primed.snapshot.history.orders.rows.map((r) => r.value.brokerOrderId)).toEqual(['trade-42-sell'])
+            priming = false
+            orders.length = 0
+            orders.push(...primingOrders)
+            allHistoryReads = 0
+            feeCalls = 0
+            yield* TestClock.adjust(1_000)
+          }
+          const result = yield* capture(
+            read,
+            { generation: opts.primePrevious ? 2 : 1, startedAt: yield* currentUtcInstant },
+            15_000,
+            {
+              canSlideHistory: Effect.sync(() => {
+                canSlideChecks += 1
+                return opts.canSlide
+              }),
+            },
+          ).pipe(Effect.result)
+          return {
+            result,
+            allHistoryReads,
+            canSlideChecks,
+            feeCalls,
+            accountCalls: source.calls.filter((c) => c === 'account').length,
+          }
+        }),
+      )
+    }
+
+    // 1. Fresh post-mutation cut sees pre-convergence before, converged after; slides once & reuses fees.
+    const slid = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder]],
+      fills: [convergedFill],
+      canSlide: true,
+      withActivityFees: true,
+    })
+    expect(Result.isSuccess(slid.result)).toBe(true)
+    if (Result.isSuccess(slid.result)) {
+      expect(slid.result.success.snapshot.history.orders.rows.map((r) => r.value.brokerOrderId)).toEqual([
+        'trade-42-sell',
+      ])
+    }
+    expect(slid.canSlideChecks).toBe(1)
+    expect(slid.allHistoryReads).toBe(3)
+    expect(slid.accountCalls).toBe(2)
+    expect(slid.feeCalls).toBe(1)
+
+    // 2. Negative control: fenced ticket / insufficient budget refuses slide and fails with HistoryChanged.
+    const fenced = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder]],
+      fills: [convergedFill],
+      canSlide: false,
+    })
+    expect(fenced.canSlideChecks).toBe(1)
+    expect(fenced.allHistoryReads).toBe(2)
+    expect(fenced.result).toMatchObject({
+      _tag: 'Failure',
+      failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+    })
+
+    // 3. Negative control: continuous cached generation NEVER slides even when canSlide is true.
+    const cachedDrift = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder]],
+      fills: [convergedFill],
+      canSlide: true,
+      primePrevious: true,
+    })
+    expect(cachedDrift.canSlideChecks).toBe(0)
+    expect(cachedDrift.allHistoryReads).toBe(1)
+    expect(cachedDrift.result).toMatchObject({
+      _tag: 'Failure',
+      failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+    })
+
+    // 4. Negative control: repeated change on the slid after-read fails closed after strictly 1 slide.
+    const secondOrder: Order = { ...convergedOrder, brokerOrderId: 'trade-42-second', clientOrderId: 'second-client' }
+    const stillChanging = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder, secondOrder]],
+      fills: [convergedFill],
+      canSlide: true,
+    })
+    expect(stillChanging.canSlideChecks).toBe(1)
+    expect(stillChanging.allHistoryReads).toBe(3)
+    expect(stillChanging.result).toMatchObject({
+      _tag: 'Failure',
+      failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+    })
+  })
 })
