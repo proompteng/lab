@@ -12,9 +12,6 @@ const metrics = [
   'bayn_execution_session_condition{namespace="bayn",job="bayn",condition="preopen"}',
   'bayn_authority_effective{namespace="bayn",job="bayn",authority="execution"}',
   'torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}',
-  'torghut_ws_readyz_gate_status{namespace="bayn",service="torghut-ws"}',
-  'torghut_ws_readyz_error_class{namespace="bayn",service="torghut-ws"}',
-  'torghut_ws_market_data_channel{namespace="bayn",service="torghut-ws",feed=~"iex|us",field=~"ready|subscribed_symbol_count"}',
   'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
   'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
   'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
@@ -60,64 +57,6 @@ async function readSessionOpenAt(query, timeMs) {
     return null
   }
   return open
-}
-
-function isPreopenTorghutWsReady(series) {
-  const samples = series('torghut_ws_readyz_status')
-  if (!samples.length) return false
-  const gates = series('torghut_ws_readyz_gate_status')
-  const errors = series('torghut_ws_readyz_error_class')
-  const channels = series('torghut_ws_market_data_channel')
-  return samples.every((sample) => {
-    if (Number(sample.value[1]) > 0) return true
-    const instance = sample.metric.instance
-    const forInstance = (rows) => rows.filter((row) => row.metric.instance === instance)
-    const gateVal = (name) => {
-      const matched = forInstance(gates).filter((row) => row.metric.gate === name)
-      return matched.length === 1 ? Number(matched[0].value[1]) : NaN
-    }
-    if (
-      gateVal('alpaca_ws') !== 1 ||
-      gateVal('kafka') !== 1 ||
-      gateVal('trade_updates') !== 1 ||
-      gateVal('market_data_channels') !== 0
-    ) {
-      return false
-    }
-    const instErrors = forInstance(errors)
-    const starvation = instErrors.filter((row) => row.metric.error_class === 'market_data_channel_starvation')
-    if (
-      starvation.length !== 1 ||
-      Number(starvation[0].value[1]) !== 1 ||
-      !instErrors.every(
-        (row) => row.metric.error_class === 'market_data_channel_starvation' || Number(row.value[1]) === 0,
-      )
-    ) {
-      return false
-    }
-    const instReady = forInstance(channels).filter((row) => row.metric.field === 'ready')
-    const iexQuotes = instReady.filter((row) => row.metric.feed === 'iex' && row.metric.channel === 'quotes')
-    const iexBars = instReady.filter((row) => row.metric.feed === 'iex' && row.metric.channel === 'bars')
-    const iexTrades = instReady.filter((row) => row.metric.feed === 'iex' && row.metric.channel === 'trades')
-    const usChannels = instReady.filter((row) => row.metric.feed === 'us')
-    const iexQuotesSub = forInstance(channels).filter(
-      (row) => row.metric.feed === 'iex' && row.metric.channel === 'quotes' && row.metric.field === 'subscribed_symbol_count',
-    )
-    return (
-      iexQuotes.length === 1 &&
-      Number(iexQuotes[0].value[1]) === 0 &&
-      iexBars.length === 1 &&
-      Number(iexBars[0].value[1]) === 1 &&
-      iexTrades.length === 1 &&
-      Number(iexTrades[0].value[1]) === 1 &&
-      usChannels.length > 0 &&
-      instReady.every(
-        (row) => (row.metric.feed === 'iex' && row.metric.channel === 'quotes') || Number(row.value[1]) === 1,
-      ) &&
-      iexQuotesSub.length === 1 &&
-      Number(iexQuotesSub[0].value[1]) > 0
-    )
-  })
 }
 
 function scheduledProbe(series, open) {
@@ -212,9 +151,10 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       ),
     'stale BAYN revision',
   )
-  assert(isPreopenTorghutWsReady(series), 'torghut_ws_readyz_status')
-  const flinkUptime = series('flink_jobmanager_job_uptime')
-  assert(flinkUptime.length && flinkUptime.every((row) => Number(row.value[1]) > 0), 'flink_jobmanager_job_uptime')
+  for (const name of ['torghut_ws_readyz_status', 'flink_jobmanager_job_uptime']) {
+    const samples = series(name)
+    assert(samples.length && samples.every((row) => Number(row.value[1]) > 0), name)
+  }
   const podFilter = [...pods].toSorted().join('|')
   const streams = await read(query, logsUrl, {
     query: `{namespace="bayn",pod=~"${podFilter}"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,

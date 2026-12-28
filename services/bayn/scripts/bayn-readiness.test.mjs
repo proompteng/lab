@@ -320,57 +320,6 @@ test('late scheduled run cannot falsely report CLOSED after a trading session al
   ).rejects.toThrow(/cannot confirm closed/)
 })
 
-test('pre-open torghut-ws IEX quote silence passes only when every other gate and channel is healthy', async () => {
-  const withPreopenWs = () => {
-    const s = sample()
-    const series = (__name__, value, labels = {}) => ({
-      metric: { __name__, instance: 'ws-1', ...labels },
-      value: [s.now / 1000, String(value)],
-    })
-    const ws = s.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status')
-    ws.metric.instance = 'ws-1'
-    ws.value[1] = '0'
-    s.metrics.push(
-      series('torghut_ws_readyz_gate_status', 1, { gate: 'alpaca_ws' }),
-      series('torghut_ws_readyz_gate_status', 1, { gate: 'kafka' }),
-      series('torghut_ws_readyz_gate_status', 1, { gate: 'trade_updates' }),
-      series('torghut_ws_readyz_gate_status', 0, { gate: 'market_data_channels' }),
-      series('torghut_ws_readyz_error_class', 1, { error_class: 'market_data_channel_starvation' }),
-      series('torghut_ws_readyz_error_class', 0, { error_class: 'kafka_metadata_timeout' }),
-      series('torghut_ws_market_data_channel', 0, { feed: 'iex', channel: 'quotes', field: 'ready' }),
-      series('torghut_ws_market_data_channel', 7, { feed: 'iex', channel: 'quotes', field: 'subscribed_symbol_count' }),
-      series('torghut_ws_market_data_channel', 1, { feed: 'iex', channel: 'bars', field: 'ready' }),
-      series('torghut_ws_market_data_channel', 1, { feed: 'iex', channel: 'trades', field: 'ready' }),
-      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'bars', field: 'ready' }),
-      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'quotes', field: 'ready' }),
-      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'trades', field: 'ready' }),
-      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'orderbooks', field: 'ready' }),
-    )
-    return s
-  }
-
-  expect(await readiness(withPreopenWs())).toMatchObject({ status: 'READY' })
-
-  const mutations = [
-    (m) => m.find((r) => r.metric.gate === 'alpaca_ws'),
-    (m) => m.find((r) => r.metric.gate === 'kafka'),
-    (m) => m.find((r) => r.metric.gate === 'trade_updates'),
-    (m) => m.find((r) => r.metric.error_class === 'kafka_metadata_timeout'),
-    (m) => m.find((r) => r.metric.feed === 'iex' && r.metric.channel === 'bars' && r.metric.field === 'ready'),
-    (m) => m.find((r) => r.metric.feed === 'us' && r.metric.channel === 'quotes' && r.metric.field === 'ready'),
-    (m) =>
-      m.find(
-        (r) => r.metric.feed === 'iex' && r.metric.channel === 'quotes' && r.metric.field === 'subscribed_symbol_count',
-      ),
-  ]
-  for (const pick of mutations) {
-    const s = withPreopenWs()
-    const target = pick(s.metrics)
-    target.value[1] = target.metric.error_class ? '1' : '0'
-    await expect(readiness(s)).rejects.toThrow(/torghut_ws_readyz_status/)
-  }
-})
-
 test('Xenon history and scheduled Jev Loki queries scope to exact pod names', async () => {
   const s = sample()
   const urls = []
@@ -381,12 +330,107 @@ test('Xenon history and scheduled Jev Loki queries scope to exact pod names', as
   expect((await readiness({ ...s, query })).status).toBe('READY')
   const xenonUrl = urls.find((u) => u.pathname.includes('loki') && u.searchParams.get('query')?.includes('Xenon'))
   expect(xenonUrl?.searchParams.get('direction')).toBe('backward')
-  expect(xenonUrl?.searchParams.get('query')).toContain('pod=~"bayn-execution-controller-1|bayn-execution-controller-2"')
+  expect(xenonUrl?.searchParams.get('query')).toContain(
+    'pod=~"bayn-execution-controller-1|bayn-execution-controller-2"',
+  )
   expect(xenonUrl?.searchParams.get('query')).not.toContain('draining')
   const jevUrl = urls.find(
     (u) => u.pathname.includes('loki') && u.searchParams.get('query')?.includes('bayn-jev-rehearsal'),
   )
   expect(jevUrl?.searchParams.get('query')).toContain(`pod="${s.receipt.pod}"`)
+})
+
+test('premarket workflow enables manual replay only for passed execution on a trusted revision', async () => {
+  const workflow = Bun.YAML.parse(await Bun.file('.github/workflows/bayn-premarket.yml').text())
+  expect(workflow.on.schedule).toEqual([{ cron: '45 8 * * 1-5', timezone: 'America/New_York' }])
+  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch'")
+  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
+  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.provider_transport == 'UNVERIFIED'")
+  const verifyRun = workflow.jobs.preflight.steps.find((step) => step.id === 'verify').run
+  const match = verifyRun.match(/jq -r --arg event "\$GITHUB_EVENT_NAME" '([\s\S]*?)' "\$RUNNER_TEMP\/status\.json"/)
+  expect(match).not.toBeNull()
+  const jqExpr = match[1]
+  const evalJq = (event, statusJson) => {
+    const res = Bun.spawnSync(['jq', '-r', '--arg', 'event', event, jqExpr], {
+      stdin: new TextEncoder().encode(JSON.stringify(statusJson)),
+    })
+    expect(res.exitCode).toBe(0)
+    return Object.fromEntries(
+      res.stdout
+        .toString()
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => {
+          const i = line.indexOf('=')
+          return [line.slice(0, i), line.slice(i + 1)]
+        }),
+    )
+  }
+
+  const unverifiedManual = {
+    status: 'UNVERIFIED',
+    session: '2026-12-28',
+    revision,
+    executionReadiness: 'PASS',
+    historySymbolDays: 170,
+    providerTransport: { status: 'UNVERIFIED', scheduled: false },
+    reason: 'missing Jev rehearsal',
+  }
+  expect(evalJq('workflow_dispatch', unverifiedManual)).toEqual({
+    revision,
+    session: '2026-12-28',
+    execution_readiness: 'PASS',
+    provider_transport: 'UNVERIFIED',
+  })
+  expect(evalJq('schedule', unverifiedManual)).toEqual({
+    revision: '',
+    session: '',
+    execution_readiness: '',
+    provider_transport: '',
+  })
+  expect(
+    evalJq('schedule', { ...unverifiedManual, providerTransport: { status: 'UNVERIFIED', scheduled: true } }),
+  ).toEqual({
+    revision: '',
+    session: '',
+    execution_readiness: '',
+    provider_transport: '',
+  })
+  expect(evalJq('workflow_dispatch', { ...unverifiedManual, executionReadiness: 'FAIL' })).toEqual({
+    revision: '',
+    session: '',
+    execution_readiness: '',
+    provider_transport: '',
+  })
+  expect(evalJq('workflow_dispatch', { ...unverifiedManual, revision: 'untrusted' })).toEqual({
+    revision: '',
+    session: '',
+    execution_readiness: '',
+    provider_transport: '',
+  })
+
+  const ready = {
+    status: 'READY',
+    session: '2026-12-28',
+    revision,
+    executionReadiness: 'PASS',
+    providerTransport: { status: 'PASS', scheduled: true },
+  }
+  for (const event of ['schedule', 'workflow_dispatch']) {
+    expect(evalJq(event, ready)).toEqual({
+      revision,
+      session: '2026-12-28',
+      execution_readiness: 'PASS',
+      provider_transport: 'PASS',
+    })
+  }
+  expect(evalJq('schedule', { status: 'CLOSED', nextSession: '2026-12-28' })).toEqual({
+    revision: '',
+    session: '',
+    execution_readiness: '',
+    provider_transport: '',
+  })
 })
 
 test('shadow evidence accepts complete early-close rollovers and rejects unverified ones', async () => {
