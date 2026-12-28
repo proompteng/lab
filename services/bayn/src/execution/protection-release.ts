@@ -403,20 +403,66 @@ export const readProtectionRelease = (
     })
     if (!groupChecked.matches('ReadAccount')) return { _tag: 'Unproven', reason: groupChecked.value } as const
 
+    const heldStopIds = retained.flatMap(({ intent, root: row }) => {
+      if (intent.protection === undefined) return []
+      const candidates = isBracketProtection(intent.protection)
+        ? (row.value.legs ?? [])
+        : [row.value, ...(row.value.legs ?? [])]
+      return candidates
+        .filter(
+          (leg) =>
+            alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit && isAlpacaHeldOrderStatus(leg.status),
+        )
+        .map((leg) => leg.brokerOrderId)
+    })
     const {
       account,
       openOrders: listed,
       positions,
+      prefetchedHeldStops,
     } = yield* Effect.all(
       {
         account: read.account,
         openOrders: read.orders({ status: OrderCollection.Open, limit: retained.length === 0 ? 1 : ordersPageSize }),
         positions: read.positions,
+        prefetchedHeldStops: Effect.forEach(
+          heldStopIds,
+          (id) =>
+            read.orderById(id).pipe(
+              Effect.result,
+              Effect.map((outcome) => [id, outcome] as const),
+            ),
+          { concurrency: maximumRetainedProtections },
+        ),
       },
-      { concurrency: 3 },
+      { concurrency: 4 },
     )
+    const prefetchedById = new Map(prefetchedHeldStops)
+    const directObservedAt: string[] = []
+    const lookupHeldStop: ProtectionReleaseReadback['orderById'] = (id) => {
+      const prefetched = prefetchedById.get(id)
+      if (prefetched === undefined) {
+        return read.orderById(id).pipe(
+          Effect.tap((confirmed) =>
+            Effect.sync(() => {
+              directObservedAt.push(confirmed.evidence.observedAt)
+            }),
+          ),
+        )
+      }
+      prefetchedById.delete(id)
+      return Effect.fromResult(prefetched).pipe(
+        Effect.tap((confirmed) =>
+          Effect.sync(() => {
+            directObservedAt.push(confirmed.evidence.observedAt)
+          }),
+        ),
+      )
+    }
     // Reuse normal reconciliation's exact nested/list comparison, including an
     // independent direct read for a held stop omitted from Alpaca's open filter.
+    // Retained held stops are prefetched alongside the account/open/positions hop
+    // to keep the release readback within two HTTP round-trips.
     const retainedRoots = retained.map((item) => item.root)
     const lastRoot = retainedRoots.reduce(
       (latest, row) => (row.evidence.observedAt > latest ? row.evidence.observedAt : latest),
@@ -425,7 +471,7 @@ export const readProtectionRelease = (
     const openOrders =
       retained.length === 0
         ? listed
-        : yield* completeOpenOrders(listed, { rows: retainedRoots, observedAt: lastRoot }, read.orderById)
+        : yield* completeOpenOrders(listed, { rows: retainedRoots, observedAt: lastRoot }, lookupHeldStop)
     const checkedAtMs = yield* Clock.currentTimeMillis
     const openOrdersMatch =
       openOrders.value.length === retainedLegs.size &&
@@ -435,14 +481,23 @@ export const readProtectionRelease = (
       )
     const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
       type: 'CHECK_ACCOUNT',
-      fresh: [root, ...retainedRoots, account, openOrders, positions].every(({ evidence: { observedAt } }) => {
+      fresh: [
+        root.evidence.observedAt,
+        ...retainedRoots.map((row) => row.evidence.observedAt),
+        ...directObservedAt,
+        account.evidence.observedAt,
+        listed.evidence.observedAt,
+        openOrders.evidence.observedAt,
+        positions.evidence.observedAt,
+      ].every((observedAt) => {
         const observedAtMs = parseUtcMillis(observedAt)
         if (observedAtMs === undefined) return false
         const age = checkedAtMs - observedAtMs
         return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
       }),
       unchanged:
-        [account, openOrders, positions].every(({ evidence }) => evidence.observedAt >= lastRoot) &&
+        [account, listed, openOrders, positions].every(({ evidence }) => evidence.observedAt >= lastRoot) &&
+        directObservedAt.every((observedAt) => observedAt >= lastRoot) &&
         account.value.observedAt === account.evidence.observedAt &&
         positions.value.every(
           (p) => p.observedAt === positions.evidence.observedAt && p.accountId === command.accountId,
@@ -450,9 +505,7 @@ export const readProtectionRelease = (
         account.value.id === command.accountId &&
         account.value.cashMicros === state.account.cashMicros &&
         openOrdersMatch &&
-        openOrders.value.every(
-          (order) => order.observedAt >= listed.evidence.observedAt && Date.parse(order.observedAt) <= checkedAtMs,
-        ) &&
+        openOrders.value.every((order) => order.observedAt >= lastRoot && Date.parse(order.observedAt) <= checkedAtMs) &&
         Result.isSuccess(validateStablePositionSnapshot(state.positions, positions.value)),
     })
     if (!accountChecked.matches('DecodeReadback')) return { _tag: 'Unproven', reason: accountChecked.value } as const

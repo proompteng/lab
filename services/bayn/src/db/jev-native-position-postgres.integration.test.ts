@@ -2684,6 +2684,220 @@ describeNativeJevPostgres((postgres) => {
     )
   })
 
+  test.each([true, false])(
+    'coalesces an unpaired PAPER execution_id take-profit cancel (stop arrives during wait=%s)',
+    async (stopArrives) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { obsStore, basis, levels, revision, profitBrokerOrderId, stopBrokerOrderId, fixtureIntents } =
+            yield* seedProtectionReleaseReadback({
+              heldStop: true,
+              cancelProfit: true,
+              orderIds: {
+                profit: '11111111-1111-4111-8111-111111111111',
+                stop: '22222222-2222-4222-8222-222222222222',
+              },
+            })
+          const acceptedMs = Date.parse(basis.acceptedAt)
+          const readAt = utcInstantFromEpochMillis(acceptedMs)
+          const formatMicros = (micros: string) => {
+            const value = BigInt(micros)
+            const whole = value / 1_000_000n
+            const frac = String(value % 1_000_000n)
+              .padStart(6, '0')
+              .replace(/0+$/, '')
+            return frac.length === 0 ? String(whole) : `${whole}.${frac}`
+          }
+          const groupId = '55555555-5555-4555-8555-555555555555'
+          const makeCancel = (
+            eventId: string,
+            orderId: string,
+            clientOrderId: string,
+            orderType: 'limit' | 'stop_limit',
+            extraData: Record<string, unknown>,
+          ) => ({
+            _tag: 'TradeUpdate' as const,
+            schemaVersion: 'bayn.broker-notification.v1' as const,
+            eventId,
+            receivedAt: readAt,
+            session: {
+              identityHash: '1'.repeat(64),
+              accountId: replayAccountId,
+              environment: BrokerEnvironment.Sandbox as BrokerEnvironment.Sandbox,
+              credentialHash: '2'.repeat(64),
+              sessionId: '00000000-0000-4000-8000-000000000002',
+              sourceRevision: revision,
+              verifiedAt: readAt,
+              authenticatedAt: readAt,
+              subscribedAt: readAt,
+            },
+            frameJson: JSON.stringify({
+              stream: 'trade_updates',
+              data: {
+                event: 'canceled',
+                timestamp: readAt,
+                order: {
+                  id: orderId,
+                  client_order_id: clientOrderId,
+                  created_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
+                  updated_at: readAt,
+                  submitted_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
+                  filled_at: null,
+                  expired_at: null,
+                  canceled_at: readAt,
+                  failed_at: null,
+                  replaced_at: null,
+                  replaced_by: null,
+                  replaces: null,
+                  asset_id: '00000000-0000-4000-8000-000000000001',
+                  symbol: 'AAPL',
+                  asset_class: 'us_equity',
+                  notional: null,
+                  qty: String(BigInt(basis.protectionIntent.quantityAtoms!) / 1_000_000_000n),
+                  filled_qty: '0',
+                  filled_avg_price: null,
+                  order_class: 'bracket',
+                  order_type: orderType,
+                  type: orderType,
+                  side: 'sell',
+                  time_in_force: 'day',
+                  limit_price:
+                    orderType === 'limit'
+                      ? formatMicros(levels.profitLimitPriceMicros)
+                      : formatMicros(levels.stopLimitPriceMicros),
+                  stop_price: orderType === 'stop_limit' ? formatMicros(levels.stopPriceMicros) : null,
+                  status: 'canceled',
+                  extended_hours: false,
+                  legs: null,
+                  trail_percent: null,
+                  trail_price: null,
+                  hwm: null,
+                  group_role: orderType === 'limit' ? 'take_profit' : 'stop_loss',
+                  group_id: groupId,
+                },
+                ...extraData,
+              },
+            }),
+          })
+          // Deliver only the take-profit cancellation with execution_id before the probe starts.
+          yield* obsStore.recordNotification(
+            makeCancel('3'.repeat(64), profitBrokerOrderId, 'tp-client', 'limit', {
+              at: readAt,
+              event_id: '01JEEBQG3S45A1F64HHFTYWVNG',
+              execution_id: '66666666-6666-4666-8666-666666666666',
+            }),
+          )
+          yield* TestClock.setTime(acceptedMs)
+          const clock = yield* TestClock.testClockWith(Effect.succeed)
+          const stage = 'bayn.broker.observation.protection-probe'
+          const spans = captureProtectionSpans(false, stage)
+          let waits = 0
+          const result = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId, {
+            coalescingDelayMs: 100,
+            maximumReadMs: 1_800,
+            maximumAgeMs: 60_000,
+          }).pipe(
+            Effect.provideService(IntentStore, fixtureIntents),
+            Effect.provideService(Clock.Clock, {
+              currentTimeMillis: clock.currentTimeMillis,
+              currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+              currentTimeNanos: clock.currentTimeNanos,
+              currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+              monotonicTimeNanos: clock.monotonicTimeNanos,
+              monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+              sleep: (delay) =>
+                Effect.gen(function* () {
+                  waits += 1
+                  yield* clock.adjust(delay)
+                  if (stopArrives) {
+                    yield* obsStore
+                      .recordNotification(makeCancel('4'.repeat(64), stopBrokerOrderId, 'stop-client', 'stop_limit', {}))
+                      .pipe(Effect.orDie)
+                  }
+                }),
+            }),
+            Effect.withSpan(stage),
+            Effect.provide(spans.layer),
+          )
+          expect(waits).toBe(1)
+          if (stopArrives) {
+            expect(result?.frontier.observationSourceRevision).toBe(revision)
+            expect(spans.last()).toEqual({})
+          } else {
+            expect(result).toBeUndefined()
+            expect(spans.last()).toEqual({ 'bayn.protection_release.probe.rejection': 'cancel-pair' })
+          }
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test('prefetches retained held stops concurrently with account, positions, and open orders', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { basis, readMock, proof } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          retainedCount: 2,
+          earlyCancellation: true,
+        })
+        const lastRootMs = Math.max(
+          Date.parse(proof.root.evidence.observedAt),
+          ...(proof.retainedBrackets ?? []).map((item) => Date.parse(item.root.evidence.observedAt)),
+        )
+        const directAt = utcInstantFromEpochMillis(lastRootMs)
+        const listAt = utcInstantFromEpochMillis(lastRootMs + 50)
+        yield* TestClock.setTime(lastRootMs + 50)
+        const calls: string[] = []
+        const verified = yield* readProtectionRelease(
+          {
+            ...readMock,
+            orders: (req) => {
+              calls.push('orders')
+              return Effect.gen(function* () {
+                const res = yield* readMock.orders(req)
+                return { ...res, evidence: { ...res.evidence, observedAt: listAt } }
+              })
+            },
+            orderById: (id) => {
+              calls.push(`orderById:${id}`)
+              return Effect.gen(function* () {
+                const res = yield* readMock.orderById(id)
+                return {
+                  ...res,
+                  value: { ...res.value, observedAt: directAt },
+                  evidence: { ...res.evidence, observedAt: directAt },
+                }
+              })
+            },
+          },
+          basis,
+          60_000,
+        )
+        expect(verified._tag).toBe('VerifiedProtectionRelease')
+        expect(calls.filter((c) => c.startsWith('orderById:')).length).toBe(2)
+        // A direct read predating lastRoot must still be rejected.
+        const staleDirect = utcInstantFromEpochMillis(lastRootMs - 1)
+        const rejected = yield* readProtectionRelease(
+          {
+            ...readMock,
+            orderById: (id) =>
+              Effect.gen(function* () {
+                const res = yield* readMock.orderById(id)
+                return {
+                  ...res,
+                  value: { ...res.value, observedAt: staleDirect },
+                  evidence: { ...res.evidence, observedAt: staleDirect },
+                }
+              }),
+          },
+          basis,
+          60_000,
+        )
+        expect(rejected).toEqual({ _tag: 'Unproven', reason: 'changed-account' })
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
   test('semantic frontier rejects an unbacked PENDING row in broker_events', async () => {
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
