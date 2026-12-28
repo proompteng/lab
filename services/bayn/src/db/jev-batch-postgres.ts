@@ -1,9 +1,13 @@
 import { makeJevDispatch } from '../jev/evaluation'
 import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
-import { insertJevEvaluationReceipts, insertJevEvaluationResolutions } from './jev-evaluation-postgres'
+import {
+  hasAllInsertedRequestIds,
+  insertJevEvaluationReceipts,
+  insertJevEvaluationResolutions,
+} from './jev-evaluation-postgres'
 import { InferenceWorkPayloadPaths, ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
 import { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
+import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect'
 import type { Statement } from 'effect/sql'
 
 import { operationalError } from '../errors'
@@ -61,15 +65,8 @@ const StoredEvaluationRow = Schema.Struct({
 const OneBatch = Schema.Tuple([Schema.Struct({ batch_id: Sha256Schema })])
 const Matches = Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])
 const InsertedBatchIds = Schema.Array(Schema.Struct({ batch_id: Sha256Schema }))
-const InsertedRequestIds = Schema.Array(Schema.Struct({ request_id: Sha256Schema }))
 const InsertedSnapshotIds = Schema.Array(Schema.Struct({ snapshot_id: Sha256Schema }))
 
-const hasAllInsertedRequestIds = (rows: unknown, expectedRequestIds: readonly string[]): boolean => {
-  const decoded = Schema.decodeUnknownResult(InsertedRequestIds, strictParseOptions)(rows)
-  if (Result.isFailure(decoded) || decoded.success.length !== expectedRequestIds.length) return false
-  const insertedIds = new Set(decoded.success.map((row) => row.request_id))
-  return insertedIds.size === expectedRequestIds.length && expectedRequestIds.every((id) => insertedIds.has(id))
-}
 const SettlementBatchIds = Schema.Array(
   Schema.Struct({
     batch_id: Sha256Schema,
@@ -119,21 +116,23 @@ export const makeJevBatchStore = Effect.gen(function* () {
         strictParseOptions,
       )(
         yield* sql`
+        WITH digested AS MATERIALIZED (
+          SELECT plan.batch_id, plan.payload,
+            encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex') AS pg_sha256
+          FROM jev_batch_plans AS plan
+          WHERE plan.batch_id = ${batchId}
+        )
         SELECT
           CASE
-            WHEN ${knownPlanDigest}::text IS NOT NULL AND digest.pg_sha256 = ${knownPlanDigest}::text
+            WHEN ${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text
             THEN NULL
             ELSE plan.payload
           END AS plan,
-          digest.pg_sha256 AS plan_pg_sha256,
-          (${knownPlanDigest}::text IS NOT NULL AND digest.pg_sha256 = ${knownPlanDigest}::text) AS plan_matches,
+          plan.pg_sha256 AS plan_pg_sha256,
+          (${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text) AS plan_matches,
           result.payload AS result
-        FROM jev_batch_plans AS plan
+        FROM digested AS plan
         LEFT JOIN jev_batch_results AS result USING (batch_id)
-        CROSS JOIN LATERAL (
-          SELECT encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex') AS pg_sha256
-        ) AS digest
-        WHERE plan.batch_id = ${batchId}
       `,
       )
       const row = rows[0]
@@ -741,9 +740,12 @@ export const makeJevBatchStore = Effect.gen(function* () {
           // Everything compared here is immutable. The subsequent writes use a fresh snapshot after locking.
           yield* sql`WITH locked_plan AS MATERIALIZED (
             SELECT plan.batch_id, plan.cycle_id, plan.authority_generation_hash, plan.payload,
-              observation.payload AS observation
+              source.manifest
             FROM jev_batch_plans plan
             JOIN intraday_candidate_observations observation ON observation.content_hash=plan.observation_hash
+            CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
+              "authorityGenerationHash" text, "observedAt" text, manifest jsonb
+            )
             WHERE plan.batch_id=${plan.batchId}
               AND plan.payload=${sql.json(plan)} AND plan.observation_hash=${plan.observationHash}
               AND plan.cycle_id=${plan.cycleId} AND plan.authority_generation_hash=${plan.authorityGenerationHash}
@@ -758,14 +760,14 @@ export const makeJevBatchStore = Effect.gen(function* () {
                       AND sha256(convert_to(observation.payload::text, 'UTF8'))=work.source_sha256
                   )`
               }
-              AND ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)}=plan.authority_generation_hash
-              AND ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)}=${plan.observedAt}
-              AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)}=${plan.observedAt}
-              AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)}=${plan.snapshotId}
+              AND source."authorityGenerationHash"=plan.authority_generation_hash
+              AND source."observedAt"=${plan.observedAt}
+              AND source.manifest->>'observedAt'=${plan.observedAt}
+              AND source.manifest->>'snapshotId'=${plan.snapshotId}
             FOR UPDATE OF plan
           ), requested AS MATERIALIZED (
             SELECT candidate->>'symbol' AS symbol, candidate->'request' AS payload, plan.cycle_id,
-              plan.authority_generation_hash, ${jsonbValue('plan.observation', ObservationPayloadPaths.manifest)} AS manifest
+              plan.authority_generation_hash, plan.manifest
             FROM locked_plan plan CROSS JOIN LATERAL jsonb_array_elements(${jsonbValue('plan.payload', InferenceWorkPayloadPaths.candidates)}) candidate
             WHERE candidate->>'status'=${JevCandidatePlanStatus.Requested}
           ), locked_requests AS MATERIALIZED (
@@ -817,8 +819,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
 
           // The receipt insert trigger checks the independent committed handoff.
           // Conflicting receipts and prior abandonment cannot seal a fresh batch.
-          // When this transaction inserted every receipt and resolution row directly,
-          // no pre-existing row can conflict with result.candidates.
+          // Both inserts return only IDs whose hash and payload matched the submitted values.
           if (!allFresh) {
             yield* sql`SELECT NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(${sql.json(result.candidates)}::jsonb) candidate
