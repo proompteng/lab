@@ -1377,4 +1377,143 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       ),
     ).toBeNull()
   })
+
+  test('propagates non-terminal errors, clears baseline on rollover, guards post-close drain, and advances alarm keys', async () => {
+    const priorSessions = makeTradingSessions(priorFifteenDates.map((date) => ({ date })))
+    const calendar = [...priorSessions, mondaySession, tuesdaySession]
+    const { equityDaily, noiseDaily, noiseCheckpoints } = buildPriorDailyAndNoise(priorSessions)
+    const suspendError = new Error('Simulated Restate suspension')
+    let throwSuspend = false
+    const market: V4ShadowMarket = {
+      revision: 'a'.repeat(40),
+      calendar: async () => calendar,
+      dailyOhlc: async () => equityDaily,
+      noiseHistory: async () => ({ dailyRows: noiseDaily, checkpointRows: noiseCheckpoints }),
+      bars: async () => {
+        if (throwSuspend) throw suspendError
+        return Object.fromEntries(v4AllSymbols.map((s) => [s, []]))
+      },
+      shortableAssets: async () => ({}),
+      indications: async () => ({}),
+      quotes: async () => ({}),
+      audit: async () => ({}),
+    }
+    const handlers = v4ShadowHandlers(market, [defaultV4ShadowVariant])
+    const baseTime = mondaySession.openMs - 30 * minuteMs
+    const state = new Map<string, unknown>()
+    const sends: { readonly parameter: number; readonly idempotencyKey?: string }[] = []
+    let nowMs = baseTime
+    const ctx: V4ShadowObjectContext = {
+      key: v4ShadowKey,
+      console: { log: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      date: { now: async () => nowMs },
+      get: async <T>(name: string): Promise<T | null> =>
+        state.has(name) ? (structuredClone(state.get(name)) as T) : null,
+      set: (name: string, value: unknown) => {
+        state.set(name, structuredClone(value))
+      },
+      clear: (name: string) => {
+        state.delete(name)
+      },
+      sleep: async (ms: number) => {
+        nowMs += Math.max(0, ms)
+      },
+      run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
+      request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+      genericSend: (call: { readonly parameter: number; readonly idempotencyKey?: string }) => {
+        sends.push(call)
+      },
+    }
+
+    // 1. Non-terminal error propagates without recording a false fault or scheduling a duplicate retry.
+    await handlers.ensureScheduled(ctx)
+    const initialNext = state.get('next') as number
+    await handlers.tick(ctx, initialNext)
+    const warmupNext = state.get('next') as number
+    nowMs = warmupNext
+    await handlers.tick(ctx, warmupNext)
+    const baselineKey = `v4:${v4ShadowPolicy.hash}:2026-12-21:baseline`
+    expect(state.has(baselineKey)).toBe(true)
+
+    throwSuspend = true
+    const entryNext = state.get('next') as number
+    const sendCountBefore = sends.length
+    nowMs = entryNext
+    await expect(handlers.tick(ctx, entryNext)).rejects.toBe(suspendError)
+    expect(state.has('fault')).toBe(false)
+    expect(sends).toHaveLength(sendCountBefore)
+
+    // 2. Post-close rollover clears baselineKey alongside panelKey.
+    throwSuspend = false
+    nowMs = closeTime(mondaySession) + 20 * minuteMs
+    const closeTickNext = state.get('next') as number
+    await handlers.tick(ctx, closeTickNext)
+    expect(state.has(baselineKey)).toBe(false)
+
+    // 3. Draining a pending cut across closeTime arms post-close audit without fetching bars.
+    const nextWindow = {
+      day: mondaySession,
+      previous: priorSessions,
+      nextOpenAt: utcInstantFromEpochMillis(tuesdaySession.openMs),
+    }
+    const scheduled = closeTime(mondaySession) - 3_000
+    state.set('window', nextWindow)
+    state.set('next', scheduled)
+    state.set(baselineKey, { synthetic: true })
+    state.set(`v4:${v4ShadowPolicy.hash}:2026-12-21:journal`, {
+      session: '2026-12-21',
+      minutes: 390,
+      openMs: mondaySession.openMs,
+      warmedUpBeforeOpen: true,
+      baselineHash: 'a'.repeat(64),
+      revision: 'a'.repeat(40),
+      lastMinute: 100,
+      evaluatedTicks: 1,
+      missedDecisionWindows: 0,
+      barExpected: 0,
+      barMissing: 0,
+      cuts: [],
+      tickets: [],
+      takenSleeve1ByVariant: {},
+      completedTurnsByVariant: {},
+    })
+    state.set('pending', {
+      minute: 101,
+      at: closeTime(mondaySession) - 5_000,
+      entries: [],
+      exits: [],
+    })
+    nowMs = scheduled
+    const drainCtx: V4ShadowObjectContext = {
+      ...ctx,
+      run: async <T>(_name: string, fn: () => Promise<T>) => {
+        nowMs = closeTime(mondaySession) + 1_000
+        return fn()
+      },
+    }
+    let barFetches = 0
+    const drainHandlers = v4ShadowHandlers(
+      {
+        ...market,
+        bars: async () => {
+          barFetches++
+          return {}
+        },
+      },
+      [defaultV4ShadowVariant],
+    )
+    // Advance clock inside sleep so post-drain clock is past closeTime.
+    await drainHandlers.tick(
+      {
+        ...drainCtx,
+        sleep: async () => {
+          nowMs = closeTime(mondaySession) + 1_000
+        },
+      },
+      scheduled,
+    )
+    expect(barFetches).toBe(0)
+    expect(sends.at(-1)!.parameter).toBe(closeTime(mondaySession) + 20 * minuteMs)
+    expect(sends.at(-1)!.parameter).toBeGreaterThan(scheduled)
+  })
 })

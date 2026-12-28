@@ -353,3 +353,165 @@ test.each(['empty-latest', 'revision', 'offline', 'no-proof'] as const)(
   'shadow screen %s cannot alter the control or create an admission',
   (s) => replay(false, s),
 )
+
+test('session rollover clears stale pending cut and strictly advances alarm keys', async () => {
+  const today = { ...panel(210), session: '2026-11-27' }
+  const openMs = Date.parse(today.session + 'T14:30:00Z')
+  const day = { session: today.session, openMs, minutes: today.minutes }
+  const nextDay = { session: '2026-11-30', openMs: openMs + 3 * 86_400_000, minutes: 390 as const }
+  const dates = [{ ...history[0]!, session: '2026-08-31' }, ...history]
+  const state = new Map<string, unknown>([
+    ['window', { day, previous: dates }],
+    ['next', closeTime(day) + 20 * minuteMs],
+    ['warm', { key: 'another-protocol', hash: 'h'.repeat(64), previousClose: {} }],
+    [
+      'pending',
+      {
+        through: 10,
+        at: openMs + 11 * minuteMs,
+        entries: [],
+        exits: [],
+        screen: null,
+        gaps: {},
+        bars: { expected: 0, missing: 0, empty: false },
+        skipped: 0,
+        revision: 'a'.repeat(40),
+        inputHash: 'x'.repeat(64),
+        late: false,
+      },
+    ],
+  ])
+  const sends: { readonly parameter: number; readonly idempotencyKey?: string }[] = []
+  let now = closeTime(day) + 20 * minuteMs
+  const ctx = {
+    key: shadowKey,
+    date: { now: async () => now },
+    request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+    console: { error: () => {}, warn: () => {} },
+    get: async (name: string) => structuredClone(state.get(name) ?? null),
+    set: (name: string, value: unknown) => state.set(name, structuredClone(value)),
+    clear: (name: string) => state.delete(name),
+    genericSend: (call: { readonly parameter: number; readonly idempotencyKey?: string }) => {
+      sends.push(call)
+    },
+    sleep: async (ms: number) => {
+      now += ms
+    },
+    run: async (_name: string, step: () => unknown) => structuredClone(await step()),
+  } as unknown as restate.ObjectContext
+  const market: Market = {
+    revision: 'a'.repeat(40),
+    calendar: async () => [
+      ...dates.map((d, i) => ({ session: d.session, minutes: d.minutes, openMs: openMs - (41 - i) * 86_400_000 })),
+      day,
+      nextDay,
+    ],
+    closes: async () => ({}),
+    bars: async () => ({ one: {}, five: {} }),
+    indications: async () => ({}),
+    quotes: async () => ({}),
+    audit: async () => ({}),
+  }
+  const worker = shadowHandlers(market)
+  await worker.tick(ctx, closeTime(day) + 20 * minuteMs)
+  expect(state.has('pending')).toBe(false)
+  expect((await worker.status(ctx)).day?.session).toBe('2026-11-30')
+  expect(sends.at(-1)?.parameter).toBe(nextDay.openMs - preOpenMs)
+
+  // When due <= current next, arm() strictly increments next to avoid idempotencyKey collision.
+  const currentNext = state.get('next') as number
+  now = currentNext - 5_000
+  state.set('next', currentNext)
+  await worker.tick(ctx, currentNext)
+  expect(sends.at(-1)!.parameter).toBeGreaterThan(currentNext)
+  expect(sends.at(-1)!.idempotencyKey).toBe('shadow-' + sends.at(-1)!.parameter)
+})
+
+test('draining a pending cut across closeTime arms post-close audit without emitting a post-close cut', async () => {
+  const today = { ...panel(210), session: '2026-11-27' }
+  const openMs = Date.parse(today.session + 'T14:30:00Z')
+  const day = { session: today.session, openMs, minutes: today.minutes }
+  const hash = 'f'.repeat(64)
+  const key = 'challenge:' + (await import('./challenge')).challenge.protocol + ':' + day.session + ':result'
+  const state = new Map<string, unknown>([
+    ['window', { day, previous: history }],
+    ['warm', { key, hash, previousClose: {} }],
+    [
+      key,
+      {
+        session: day.session,
+        minutes: day.minutes,
+        openMs: day.openMs,
+        historyHash: hash,
+        cuts: [],
+        tickets: [],
+      },
+    ],
+    [
+      'pending',
+      {
+        through: day.minutes - 2,
+        at: closeTime(day) - 5_000,
+        entries: [
+          {
+            slot: 1,
+            sleeve: 'W9-1',
+            symbol: 'AMD',
+            minute: day.minutes - 2,
+            exitBy: day.minutes - 1,
+            units: 'shares',
+            intent: 1,
+            qqqShares: 0,
+            admitted: true,
+          },
+        ],
+        exits: [],
+        screen: null,
+        gaps: {},
+        bars: { expected: 0, missing: 0, empty: false },
+        skipped: 0,
+        revision: 'a'.repeat(40),
+        inputHash: 'x'.repeat(64),
+        late: false,
+      },
+    ],
+  ])
+  const scheduled = closeTime(day) - 3_000
+  state.set('next', scheduled)
+  let now = scheduled
+  let barCalls = 0
+  const sends: number[] = []
+  const ctx = {
+    key: shadowKey,
+    date: { now: async () => now },
+    request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+    console: { error: () => {}, warn: () => {} },
+    get: async (name: string) => structuredClone(state.get(name) ?? null),
+    set: (name: string, value: unknown) => state.set(name, structuredClone(value)),
+    clear: (name: string) => state.delete(name),
+    genericSend: (call: { readonly parameter: number }) => sends.push(call.parameter),
+    sleep: async (ms: number) => {
+      now += ms
+    },
+    run: async (_name: string, step: () => unknown) => structuredClone(await step()),
+  } as unknown as restate.ObjectContext
+  const market: Market = {
+    revision: 'a'.repeat(40),
+    calendar: async () => [],
+    closes: async () => ({}),
+    bars: async () => {
+      barCalls++
+      return { one: {}, five: {} }
+    },
+    indications: async () => ({}),
+    quotes: async () => {
+      now = closeTime(day) + 1_000
+      return {}
+    },
+    audit: async () => ({}),
+  }
+  const worker = shadowHandlers(market)
+  await worker.tick(ctx, scheduled)
+  expect(barCalls).toBe(0)
+  expect(sends.at(-1)).toBe(closeTime(day) + 20 * minuteMs)
+})
