@@ -2247,6 +2247,35 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       failure: { _tag: 'EntryProtectionUnverified' },
     })
   })
+  test('an unfilled or partial buy cannot spend the same remaining loss budget twice', () => {
+    const pending = order(
+      {
+        brokerOrderId: 'opening',
+        symbol: 'NVDA',
+        side: BrokerOrderSide.Buy,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Simple,
+        limitPriceMicros: '100000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    for (const opening of [
+      pending,
+      { ...pending, status: OrderStatus.PartiallyFilled, filledQuantityAtoms: '500000000' },
+    ]) {
+      expect(check([], [opening], {}, '1198000000')).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'NVDA' },
+      })
+    }
+    const activeStop = { ...stop, status: OrderStatus.New }
+    expect(Result.isSuccess(check([position()], [activeStop]))).toBe(true)
+    expect(check([position()], [activeStop, { ...pending, symbol: stop.symbol }])).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: stop.symbol },
+    })
+  })
+
   test('unknown protection and through-limit marks cannot free new entry capacity', () => {
     for (const orders of [
       [],
