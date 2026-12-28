@@ -322,6 +322,8 @@ message CreateCodexThreadRequest {
   string agent_id = 1;
   string model = 2;
   string reasoning_effort = 3;
+  // Unset inherits the native tier. Explicit false selects Standard.
+  optional bool fast_mode = 4;
 }
 message ResumeCodexThreadRequest {
   string agent_id = 1;
@@ -337,6 +339,8 @@ message SendCodexInputRequest {
   string reasoning_effort = 5;
   repeated CodexImage images = 6;
   string operation_id = 7;
+  // Explicit false clears a previous Fast choice on a resumed thread.
+  optional bool fast_mode = 8;
 }
 message CodexImage { string media_type = 1; bytes content = 2; }
 message SteerCodexInputRequest { string agent_id = 1; string thread_id = 2; string turn_id = 3; string text = 4; repeated CodexImage images = 5; string operation_id = 6; string run_id = 7; }

@@ -373,18 +373,25 @@ Confirm the current Restate registration's label selector before comparing worke
   do not relax freshness, admission, risk, or authority gates or force a trade.
 - `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
   Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
-  Jev probe sends one synthetic request through the existing restricted proxy. Check `bayn-jev-rehearsal` logs
-  for the revision, outcome and duration. A valid veto passes. The deterministic replay uses a simulated broker.
+  Jev probe sends one synthetic request through the existing restricted proxy and may start through 08:42 and finish
+  by 08:44, so the premarket check stays at 08:45 or later. Check `bayn-jev-rehearsal` logs for the revision, outcome
+  and duration. A valid veto passes. The deterministic replay uses a simulated broker. Readiness keeps strict
+  `torghut_ws_readyz_status == 1` and finite positive `flink_jobmanager_job_uptime`, using bounded read-only retries
+  (4 attempts, 15s apart) for transient flaps or probe scrape lag.
   The scheduled check joins the expected 08:40 Job to its CronJob owner, start, success and exact log pod.
   A manually created Job can share the same owner, so verify the scheduled minute in its name and the
   CronJob's last schedule timestamp. Check the Alloy scheduled Job allowlist if Mimir lacks these series.
-  A manual rerun requires a probe from the same build within 45 minutes and does not erase a missed schedule.
+  After 13:15 UTC, scheduled `CLOSED` results must confirm two-replica agreement on the 13:15 UTC session open so
+  late runs after a trading day fail instead of falsely reporting `CLOSED`.
+  A manual (`workflow_dispatch`) rerun still fails `preflight` when provider transport is `UNVERIFIED` (requiring a
+  same-build probe within 45 minutes to pass and never erasing a missed schedule), while allowing the isolated session
+  replay to run when execution checks pass on a verified embedded revision.
 - The BAYN shadow evidence workflow reports advisory warnings at 09:21 and 20:35 New York time.
   Check the premarket summary at 08:45 for earlier calendar faults. Check the shared `status` handlers for
   `BaynV4Shadow/iex` and `BaynIntradayShadow/iex` if a journal is late or a wake is overdue.
-  V4 warm-up starts at 09:10 and intraday starts at 09:15. After close, verify the V4 audit and the intraday
-  `results` coverage and quote comparison for that session. Zero trades can be valid. These warnings do not
-  restrict execution or grant trading authority.
+  V4 warm-up starts at 09:10 and intraday starts at 09:15. After close (including early-close rollovers once the
+  session's receipt is recorded), verify the V4 audit and the intraday `results` coverage and quote comparison for
+  that session. Zero trades can be valid. These warnings do not restrict execution or grant trading authority.
 - For an offline regression, download the private object named in
   `services/bayn/tools/jev/opening-chart-study.sha256` outside the checkout. Run
   `nix develop .#bayn-replay --command bash services/bayn/scripts/verify-stored-opening.sh /path/to/archive.tar.gz`

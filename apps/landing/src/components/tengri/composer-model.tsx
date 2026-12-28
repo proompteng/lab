@@ -19,6 +19,7 @@ import {
   codexOptionsForSelection,
   codexReasoningEffortSchema,
   codexReasoningLabels,
+  supportsFastMode,
   type TengriCodexModel,
   type TengriCodexReasoningEffort,
   type TengriCodexSelection,
@@ -90,6 +91,7 @@ type PickerProps = {
   models: TengriCodexModel[] | null
   onChange: (selection: TengriCodexSelection) => void
   onRetry: () => void
+  running: boolean
   selection: TengriCodexSelection
   usage: ThreadContextUsage | null | undefined
 }
@@ -98,12 +100,22 @@ function modelName(model: TengriCodexModel) {
   return model.displayName.replace(/^(GPT-\d+(?:\.\d+)?)-/, '$1 ')
 }
 
-export function CodexModelPicker({ disabled, error, models, onChange, onRetry, selection, usage }: PickerProps) {
+export function CodexModelPicker({
+  disabled,
+  error,
+  models,
+  onChange,
+  onRetry,
+  running,
+  selection,
+  usage,
+}: PickerProps) {
   const [panel, setPanel] = useState<'models' | 'effort' | null>(null)
-  if (panel && disabled) setPanel(null)
+  const modelLocked = disabled || running
+  if (panel && (disabled || (running && panel === 'models'))) setPanel(null)
   const model = models?.find((model) => model.model === selection.model)
   const validSelection = models && codexOptionsForSelection(selection, models)
-  const effort = selection.reasoningEffort
+  const { reasoningEffort: effort, fastMode } = selection
   const name = model
     ? modelName(model)
     : models
@@ -115,7 +127,11 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
     const next = models?.find((m) => m.model === id)
     if (!next) return
     const supported = next.supportedReasoningEfforts.some((option) => option.reasoningEffort === effort)
-    onChange({ model: next.model, reasoningEffort: supported ? effort : next.defaultReasoningEffort })
+    onChange({
+      model: next.model,
+      reasoningEffort: supported ? effort : next.defaultReasoningEffort,
+      fastMode: fastMode && supportsFastMode(next),
+    })
   }
   const locked = 'Model settings are available when the response and conversation recovery finish.'
   const effortLabel = codexReasoningLabels[effort]
@@ -126,14 +142,18 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
         {usage !== undefined && <ContextIndicator usage={usage} />}
         <div className={styles.pill} data-effort={effort}>
           <Select
-            disabled={disabled || !models?.length}
+            disabled={modelLocked || !models?.length}
             onValueChange={chooseModel}
             value={selection.model}
-            open={!disabled && panel === 'models'}
+            open={!modelLocked && panel === 'models'}
             onOpenChange={(open) => setPanel((current) => (open ? 'models' : current === 'models' ? null : current))}
           >
-            <SelectTrigger aria-label="Model" title={disabled ? locked : model?.description} className={styles.model}>
-              <Zap size={14} aria-hidden="true" fill="currentColor" />
+            <SelectTrigger
+              aria-label="Model"
+              title={modelLocked ? locked : model?.description}
+              className={styles.model}
+            >
+              {fastMode && <Zap size={14} aria-hidden="true" fill="currentColor" />}
               <SelectValue
                 data-reserve={
                   !models && !error
@@ -178,7 +198,8 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
               className={styles.effort}
               disabled={disabled || !model}
               aria-label={'Reasoning effort, ' + effortLabel}
-              title={disabled ? locked : 'Reasoning effort'}
+              aria-description={fastMode ? 'Fast mode on' : 'Standard speed'}
+              title={disabled ? locked : 'Reasoning effort and speed'}
             >
               {effortLabel}
             </PopoverTrigger>
@@ -195,9 +216,10 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
                   key={model.model}
                   model={model}
                   slider={slider}
-                  effort={effort}
+                  selection={selection}
+                  running={running}
                   selectModel={() => setPanel('models')}
-                  onChange={(reasoningEffort) => onChange({ model: model.model, reasoningEffort })}
+                  onChange={onChange}
                 />
               </PopoverContent>
             ) : null}
@@ -217,9 +239,11 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
         </p>
       ) : models && !validSelection ? (
         <p className="text-label-12 text-amber-200/80" role="alert">
-          {model
-            ? 'Choose a supported reasoning effort.'
-            : 'This model is unavailable for your Codex account. Choose another model or refresh.'}{' '}
+          {!model
+            ? 'This model is unavailable for your Codex account. Choose another model or refresh.'
+            : fastMode && !supportsFastMode(model)
+              ? 'Fast mode is unavailable. Turn it off in reasoning settings or choose another model.'
+              : 'Choose a supported reasoning effort.'}{' '}
           <button
             type="button"
             className="rounded underline outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
@@ -235,17 +259,26 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
 
 function ReasoningControl({
   model,
-  effort,
+  selection,
+  running,
   slider,
   selectModel,
   onChange,
 }: {
   model: TengriCodexModel
-  effort: TengriCodexReasoningEffort
+  selection: TengriCodexSelection
+  running: boolean
   slider: React.RefObject<HTMLInputElement | null>
   selectModel: () => void
-  onChange: (effort: TengriCodexReasoningEffort) => void
+  onChange: (selection: TengriCodexSelection) => void
 }) {
+  const { reasoningEffort: effort, fastMode } = selection
+  const canToggle = fastMode || supportsFastMode(model)
+  const speedHint = fastMode
+    ? 'Switch to Standard speed'
+    : canToggle
+      ? 'Turn on Fast mode. Uses more of your allowance.'
+      : 'Fast mode is unavailable for this model.'
   const levels = codexReasoningEffortSchema.options.filter((level) =>
     model.supportedReasoningEfforts.some((option) => option.reasoningEffort === level),
   )
@@ -268,12 +301,23 @@ function ReasoningControl({
   const resetLabel = 'Reset to ' + codexReasoningLabels[model.defaultReasoningEffort]
   const change = (next: TengriCodexReasoningEffort) => {
     if (next === 'persistent' && !persistent && index >= 0) lastStep.current = steps[index]
-    onChange(next)
+    onChange({ ...selection, reasoningEffort: next })
   }
   return (
     <div className={styles.content} data-effort={effort}>
       <div className={styles.heading}>
-        <Zap size={16} aria-hidden="true" fill="currentColor" />
+        <button
+          type="button"
+          className={styles.fast}
+          aria-label="Fast mode"
+          aria-pressed={fastMode}
+          aria-description={speedHint}
+          title={speedHint}
+          disabled={!canToggle}
+          onClick={() => onChange({ ...selection, fastMode: !fastMode })}
+        >
+          <Zap size={16} aria-hidden="true" fill={fastMode ? 'currentColor' : 'none'} />
+        </button>
         <PopoverTitle title={description}>{label}</PopoverTitle>
         <button
           type="button"
@@ -284,9 +328,9 @@ function ReasoningControl({
           <RotateCcw size={15} aria-hidden="true" />
         </button>
       </div>
-      <button type="button" className={styles.choose} onClick={selectModel}>
+      <button type="button" className={styles.choose} onClick={selectModel} disabled={running}>
         <span>{modelName(model)}</span>
-        <ChevronRight size={12} aria-hidden="true" />
+        {!running && <ChevronRight size={12} aria-hidden="true" />}
       </button>
       <div className={styles.levels}>
         {steps.length > 1 ? (
@@ -300,7 +344,7 @@ function ReasoningControl({
               type="range"
               aria-label="Reasoning effort"
               title={description}
-              aria-valuetext={codexReasoningLabels[steps[position]!]}
+              aria-valuetext={persistent ? label : codexReasoningLabels[steps[position]!]}
               min={0}
               max={steps.length - 1}
               step={1}
@@ -342,6 +386,7 @@ function ReasoningControl({
           </button>
         ) : null}
       </div>
+      {running && <p className={styles.nextTurn}>Applies to your next turn</p>}
     </div>
   )
 }

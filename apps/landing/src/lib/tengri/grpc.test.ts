@@ -909,24 +909,28 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('carries model and reasoning choices over protobuf for new and subsequent turns', async () => {
-    const { createCodexThread, sendCodexTurn } = client
-    const options = {
-      model: 'gpt-6.3-astra',
-      reasoningEffort: 'high',
-    } satisfies import('./codex-models').TengriCodexOptions
-    await createCodexThread(identity, 'agent-test', options)
-    expect(receivedRequest).toMatchObject({ agentId: 'agent-test', ...options })
-    await sendCodexTurn(
-      identity,
-      'agent-test',
-      'thread-selected',
-      '11111111-1111-4111-8111-111111111111',
-      'Read the workspace',
-      options,
-    )
-    expect(receivedRequest).toMatchObject({ agentId: 'agent-test', threadId: 'thread-selected', ...options })
-  })
+  test.each([true, false])(
+    'carries model, reasoning and fastMode=%s over protobuf on threads and turns',
+    async (fastMode) => {
+      const { createCodexThread, sendCodexTurn } = client
+      const options = {
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        fastMode,
+      } satisfies import('./codex-models').TengriCodexOptions
+      await createCodexThread(identity, 'agent-test', options)
+      expect(receivedRequest).toMatchObject({ agentId: 'agent-test', ...options })
+      await sendCodexTurn(
+        identity,
+        'agent-test',
+        'thread-selected',
+        '11111111-1111-4111-8111-111111111111',
+        'Read the workspace',
+        options,
+      )
+      expect(receivedRequest).toMatchObject({ agentId: 'agent-test', threadId: 'thread-selected', ...options })
+    },
+  )
 
   test('carries binary images through owner-signed mTLS for sends and steering', async () => {
     const { sendCodexTurn, steerCodexTurn } = client

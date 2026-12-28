@@ -33,6 +33,32 @@ async function read(query, url, params) {
   return payload.data.result
 }
 
+function parseJson(line) {
+  try {
+    return JSON.parse(line)
+  } catch {
+    return null
+  }
+}
+
+async function readSessionOpenAt(query, timeMs) {
+  const rows = await read(query, metricsUrl, {
+    query: `${submissionOpen}{namespace="bayn",job="bayn"}`,
+    time: timeMs / 1000,
+  })
+  const openings = rows.filter((row) => row.metric.__name__ === submissionOpen)
+  const open = Number(openings[0]?.value[1]) * 1000
+  if (
+    !Number.isFinite(open) ||
+    open <= 0 ||
+    new Set(openings.map((row) => row.metric.instance)).size !== 2 ||
+    !openings.every((row) => Number(row.value[1]) * 1000 === open)
+  ) {
+    return null
+  }
+  return open
+}
+
 function scheduledProbe(series, open) {
   const scheduledAt = open - 50 * 60_000
   const job = 'bayn-jev-rehearsal-' + scheduledAt / 60_000
@@ -85,7 +111,18 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
   const open = value(submissionOpen) * 1000
   assert(open > now, 'missing or expired exchange session')
   const session = ny.format(open)
-  if (scheduled && session !== ny.format(now)) return { status: 'CLOSED', nextSession: session }
+  const today = ny.format(now)
+  if (scheduled && session !== today) {
+    const preopenAnchor = Date.parse(today + 'T13:15:00Z')
+    if (now > preopenAnchor) {
+      const anchored = await readSessionOpenAt(query, preopenAnchor)
+      assert(anchored !== null, `cannot confirm closed exchange session for ${today}`)
+      assert(ny.format(anchored) > today, `missed exchange session ${today}`)
+      assert(anchored === open, 'conflicting next session')
+    }
+    return { status: 'CLOSED', nextSession: session }
+  }
+  if (scheduled) assert(now < open - 300_000, 'missed the 09:25 readiness deadline')
   const expected = {}
   const images = series('container_memory_working_set_bytes').map((row) => row.metric)
   const workers = new Set(series('kube_pod_info').map((row) => row.metric.pod))
@@ -116,18 +153,23 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       ),
     'stale BAYN revision',
   )
-  for (const name of ['torghut_ws_readyz_status', 'flink_jobmanager_job_uptime']) {
-    const samples = series(name)
-    assert(samples.length && samples.every((row) => Number(row.value[1]) > 0), name)
-  }
+  const wsReady = series('torghut_ws_readyz_status')
+  assert(wsReady.length && wsReady.every((row) => Number(row.value[1]) === 1), 'torghut_ws_readyz_status')
+  const flinkUptime = series('flink_jobmanager_job_uptime')
+  assert(
+    flinkUptime.length && flinkUptime.every((row) => Number.isFinite(Number(row.value[1])) && Number(row.value[1]) > 0),
+    'flink_jobmanager_job_uptime',
+  )
+  const podFilter = [...pods].toSorted().join('|')
   const streams = await read(query, logsUrl, {
-    query: `{namespace="bayn",pod=~"bayn-execution-controller-.*"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
+    query: `{namespace="bayn",pod=~"${podFilter}"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
     since: '120h',
     limit: '100',
+    direction: 'backward',
   })
   const warm = streams
     .filter(({ stream }) => pods.has(stream.pod))
-    .flatMap(({ values }) => values.map(([, line]) => JSON.parse(line).annotations))
+    .flatMap(({ values }) => values.map(([, line]) => parseJson(line)?.annotations))
     .find(
       (a) =>
         a?.sessionDate === session &&
@@ -136,7 +178,6 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
         a.symbolCount === 17,
     )
   assert(warm, `missing complete history for ${session}`)
-  if (scheduled) assert(now < open - 300_000, 'missed the 09:25 readiness deadline')
   const execution = {
     session,
     revision: source,
@@ -152,17 +193,48 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
   }
 }
 
+const isRetryableReadinessError = (error, scheduled) => {
+  const message = error?.message ?? ''
+  return (
+    message === 'torghut_ws_readyz_status' ||
+    message === 'stale BAYN projection' ||
+    (scheduled && (message === 'missing or unsuccessful scheduled Jev Job' || message === 'missing Jev rehearsal')) ||
+    /failed with HTTP 5\d\d|incomplete evidence from|fetch failed/i.test(message) ||
+    error?.name === 'TimeoutError' ||
+    error?.name === 'AbortError'
+  )
+}
+
+export async function readinessWithRetry({
+  attempts = 4,
+  delayMs = 15_000,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  clock = Date.now,
+  ...options
+}) {
+  assert(Number.isInteger(attempts) && attempts >= 1, 'invalid retry attempts')
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readiness({ ...options, now: options.now ?? clock() })
+    } catch (error) {
+      if (attempt >= attempts || !isRetryableReadinessError(error, options.scheduled === true)) throw error
+      await sleep(delayMs)
+    }
+  }
+}
+
 async function verifyProbe({ series, open, scheduled, query, source, now }) {
   const job = scheduled ? scheduledProbe(series, open) : null
   const probes = await read(query, logsUrl, {
-    query: `{namespace="bayn",pod=~"${job?.pod ?? 'bayn-jev-rehearsal-.*'}"} |= "bayn-jev-rehearsal"`,
+    query: `{namespace="bayn",${job ? `pod="${job.pod}"` : 'pod=~"bayn-jev-rehearsal-.*"'}} |= "bayn-jev-rehearsal"`,
     since: '45m',
     limit: '1',
     direction: 'backward',
   })
   const latest = probes[0]?.values[0]
   assert(latest, 'missing Jev rehearsal')
-  const jev = JSON.parse(latest[1])
+  const jev = parseJson(latest[1])
+  assert(jev, 'missing Jev rehearsal')
   const completedAt = Number(latest[0]) / 1e6
   if (job) {
     assert(
@@ -201,17 +273,8 @@ async function shadowRead(query, service, session) {
 export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
   const session = ny.format(now)
   // Both winter and summer sessions are still pre-open at 13:15 UTC.
-  const rows = await read(query, metricsUrl, {
-    query: `${submissionOpen}{namespace="bayn",job="bayn"}`,
-    time: Math.min(now, Date.parse(session + 'T13:15:00Z')) / 1000,
-  }).catch(() => [])
-  const openings = rows.filter((row) => row.metric.__name__ === submissionOpen)
-  const open = Number(openings[0]?.value[1]) * 1000
-  const verified =
-    Number.isFinite(open) &&
-    new Set(openings.map((row) => row.metric.instance)).size === 2 &&
-    openings.every((row) => Number(row.value[1]) * 1000 === open) &&
-    ny.format(open) >= session
+  const open = await readSessionOpenAt(query, Math.min(now, Date.parse(session + 'T13:15:00Z'))).catch(() => null)
+  const verified = open !== null && ny.format(open) >= session
   if (verified && ny.format(open) !== session) return { status: 'CLOSED', session }
 
   const check = async (service) => {
@@ -219,23 +282,40 @@ export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
     const data = await shadowRead(query, service)
     if (data.fault) return 'FAULT_' + data.fault.stage
     if (!verified) return 'UNVERIFIED_SESSION'
-    if (now >= open + 10 * 3_600_000) {
+    const verifyReceipt = async () => {
       if ((v4 ? data.latestReceipt?.date : data.latest) !== session) return 'STALE_RECEIPT'
       const result = await shadowRead(query, service, session)
+      if (result?.minutes !== 210 && result?.minutes !== 390) return 'INCOMPLETE'
+      const close = open + result.minutes * 60_000
+      const audited = v4 ? Date.parse(result.auditedAt) : result.comparison?.at
+      if (!Number.isFinite(audited) || audited < close || audited > now) return 'INCOMPLETE'
       if (v4) {
-        return result?.date === session &&
+        return result.date === session &&
+          Date.parse(result.openAt) === open &&
+          Date.parse(result.closeAt) === close &&
           result.auditComplete === true &&
           result.evaluationComplete === true &&
           result.warmedUpBeforeOpen === true
           ? 'COMPLETE'
           : 'INCOMPLETE'
       }
-      return result?.session === session &&
+      return result.session === session &&
+        result.openMs === open &&
         result.complete === true &&
         Number.isInteger(result.comparison?.eligible) &&
         result.comparison.eligible === result.comparison.matched
         ? 'COMPLETE'
         : 'INCOMPLETE'
+    }
+    if (now >= open + 10 * 3_600_000) return verifyReceipt()
+    const currentSession = v4 ? data.session : data.day?.session
+    if (
+      now >= open &&
+      typeof currentSession === 'string' &&
+      currentSession > session &&
+      (v4 ? data.latestReceipt?.date : data.latest) === session
+    ) {
+      return verifyReceipt()
     }
     if (
       (v4 ? data.session : data.day?.session) !== session ||
@@ -269,7 +349,7 @@ if (import.meta.main && process.argv[2] === '--shadows') {
     ).flat()
     console.log(
       JSON.stringify(
-        await readiness({
+        await readinessWithRetry({
           manifests,
           revision: process.argv[4],
           scheduled: process.env.GITHUB_EVENT_NAME === 'schedule',

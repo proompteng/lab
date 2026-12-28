@@ -10,7 +10,7 @@ import {
   type BrokerActivityError,
   type BrokerActivityEvent,
   type BrokerActivityHeartbeat,
-  type BrokerActivityHeartbeatReceipt,
+  type BrokerActivityHeartbeatResult,
   type BrokerActivityMessage,
   type BrokerActivityCatchupResult,
   type BrokerActivityPersistenceResult,
@@ -28,10 +28,7 @@ export interface BrokerActivityRuntime {
     signal: AbortSignal,
     event: BrokerActivityCatchupComplete,
   ) => Promise<BrokerActivityCatchupResult>
-  readonly heartbeat: (
-    signal: AbortSignal,
-    event: BrokerActivityHeartbeat,
-  ) => Promise<BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>>
+  readonly heartbeat: (signal: AbortSignal, event: BrokerActivityHeartbeat) => Promise<BrokerActivityHeartbeatResult>
 }
 
 export const makeBaynBrokerActivities = (
@@ -174,6 +171,10 @@ export const makeBaynBrokerActivities = (
           )
           if (result._tag === 'RetiredRevision')
             throw new restate.TerminalError('broker activity owner revision is retired', { errorCode: 409 })
+          if (result._tag === 'HeartbeatConflict')
+            throw new restate.TerminalError('broker activity heartbeat does not cover a caught-up durable cursor', {
+              errorCode: 409,
+            })
           const cursor = result.receipt
           if (cursor.activated) {
             const activityEvidence =
