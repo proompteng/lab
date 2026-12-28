@@ -34,7 +34,7 @@ const protectedStop = (stop: Order, orders: readonly Order[]) => {
         alpacaOrderTypeToContract(other.orderType) === OrderType.Limit &&
         ocoOrderGroupKey(other) === parent &&
         working(other) &&
-        remaining(other) >= remaining(stop),
+        remaining(other) === remaining(stop),
     )
   )
 }

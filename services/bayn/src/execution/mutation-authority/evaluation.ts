@@ -75,9 +75,8 @@ export const validateExecutionCapitalLimits = (
 
   const quantityEnvelope = symbolQuantityEnvelopeAfterPendingOrders(intent, snapshot)
   if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
-  const currentQuantityAtoms = snapshot.positions
-    .filter((position) => position.symbol === intent.symbol)
-    .reduce((total, position) => total + BigInt(position.quantityAtoms), 0n)
+  const envelope = quantityEnvelope.success
+  const { currentQuantityAtoms, signedIntentQuantityAtoms } = envelope
   const symbolValue = currentBySymbol.get(intent.symbol) ?? 0n
   const pendingForIntent = pendingBySymbol.get(intent.symbol) ?? emptyPendingSymbolExposure
   const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
@@ -90,9 +89,8 @@ export const validateExecutionCapitalLimits = (
         pendingForIntent,
         after ? proposedSignedNotional : 0n,
       )
-    const envelope = quantityEnvelope.success
-    const lower = absolute(after ? envelope.afterIntentMinimumMicros : envelope.beforeIntentMinimumMicros)
-    const upper = absolute(after ? envelope.afterIntentMaximumMicros : envelope.beforeIntentMaximumMicros)
+    const lower = absolute(after ? envelope.afterIntentMinimumAtoms : envelope.beforeIntentMinimumAtoms)
+    const upper = absolute(after ? envelope.afterIntentMaximumAtoms : envelope.beforeIntentMaximumAtoms)
     const held = absolute(currentQuantityAtoms)
     return (absolute(symbolValue) * (lower > upper ? lower : upper) + held - 1n) / held
   }
@@ -123,24 +121,21 @@ export const validateExecutionCapitalLimits = (
     pendingNetExposure,
     proposedSignedNotional,
   )
-  const projectedQuantityAtoms =
-    currentQuantityAtoms +
-    (intent.side === IntentOrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms))
-  const strictlyReducingClose =
+  const projectedQuantityAtoms = currentQuantityAtoms + signedIntentQuantityAtoms
+  const exposureReducingClose =
     context.closeOnly &&
     !isBracketProtection(intent.protection) &&
     currentQuantityAtoms * symbolValue > 0n &&
     (intent.side === IntentOrderSide.Sell
-      ? quantityEnvelope.success.beforeIntentMinimumMicros > 0n &&
-        quantityEnvelope.success.afterIntentMinimumMicros >= 0n &&
-        quantityEnvelope.success.afterIntentMaximumMicros < quantityEnvelope.success.beforeIntentMaximumMicros
-      : quantityEnvelope.success.beforeIntentMaximumMicros < 0n &&
-        quantityEnvelope.success.afterIntentMaximumMicros <= 0n &&
-        quantityEnvelope.success.afterIntentMinimumMicros > quantityEnvelope.success.beforeIntentMinimumMicros) &&
-    projectedSymbol < currentSymbol
-  const exposureReducingClose = strictlyReducingClose && projectedGross < currentGross
+      ? envelope.beforeIntentMinimumAtoms > 0n &&
+        envelope.afterIntentMinimumAtoms >= 0n &&
+        envelope.afterIntentMaximumAtoms < envelope.beforeIntentMaximumAtoms
+      : envelope.beforeIntentMaximumAtoms < 0n &&
+        envelope.afterIntentMaximumAtoms <= 0n &&
+        envelope.afterIntentMinimumAtoms > envelope.beforeIntentMinimumAtoms) &&
+    projectedGross < currentGross
 
-  if (context.closeOnly && !strictlyReducingClose) {
+  if (context.closeOnly && !exposureReducingClose) {
     return Result.fail({
       _tag: 'CloseOnlyOrderNotReducing',
       symbol: intent.symbol,
@@ -161,7 +156,7 @@ export const validateExecutionCapitalLimits = (
     })
   }
   if (
-    !strictlyReducingClose &&
+    !exposureReducingClose &&
     intent.side === IntentOrderSide.Buy &&
     proposedOrderNotional > BigInt(snapshot.account.buyingPowerMicros)
   ) {
@@ -185,12 +180,12 @@ export const validateExecutionCapitalLimits = (
       availableMicros: snapshot.account.buyingPowerMicros,
       proposedMicros: collateral.toString(),
     })
-  if (intent.side === IntentOrderSide.Sell && quantityEnvelope.success.afterIntentMinimumMicros < 0n && !openingShort) {
+  if (intent.side === IntentOrderSide.Sell && envelope.afterIntentMinimumAtoms < 0n && !openingShort) {
     return Result.fail({
       _tag: 'IncreasingSellUnsupported',
       symbol: intent.symbol,
-      currentQuantityAtoms: quantityEnvelope.success.beforeIntentMinimumMicros.toString(),
-      projectedQuantityAtoms: quantityEnvelope.success.afterIntentMinimumMicros.toString(),
+      currentQuantityAtoms: envelope.beforeIntentMinimumAtoms.toString(),
+      projectedQuantityAtoms: envelope.afterIntentMinimumAtoms.toString(),
     })
   }
 

@@ -148,10 +148,12 @@ export const symbolQuantityEnvelopeAfterPendingOrders = (
   snapshot: ExecutionCapitalSnapshot,
 ): Result.Result<
   {
-    readonly beforeIntentMinimumMicros: bigint
-    readonly beforeIntentMaximumMicros: bigint
-    readonly afterIntentMinimumMicros: bigint
-    readonly afterIntentMaximumMicros: bigint
+    readonly currentQuantityAtoms: bigint
+    readonly signedIntentQuantityAtoms: bigint
+    readonly beforeIntentMinimumAtoms: bigint
+    readonly beforeIntentMaximumAtoms: bigint
+    readonly afterIntentMinimumAtoms: bigint
+    readonly afterIntentMaximumAtoms: bigint
   },
   Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'OpenOrderQuantityUnavailable' | 'OpenOrderQuantityInvalid' }>
 > => {
@@ -174,15 +176,17 @@ export const symbolQuantityEnvelopeAfterPendingOrders = (
     if (alpacaOrderSideToContract(order.side) === IntentOrderSide.Buy) pendingBuys.push(entry)
     else pendingSells.push(entry)
   }
-  const beforeIntentMinimumMicros = currentQuantityAtoms - sumGroupedWorstCase(pendingSells)
-  const beforeIntentMaximumMicros = currentQuantityAtoms + sumGroupedWorstCase(pendingBuys)
+  const beforeIntentMinimumAtoms = currentQuantityAtoms - sumGroupedWorstCase(pendingSells)
+  const beforeIntentMaximumAtoms = currentQuantityAtoms + sumGroupedWorstCase(pendingBuys)
   const signedIntentQuantityAtoms =
     intent.side === IntentOrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms)
   return Result.succeed({
-    beforeIntentMinimumMicros,
-    beforeIntentMaximumMicros,
-    afterIntentMinimumMicros: beforeIntentMinimumMicros + signedIntentQuantityAtoms,
-    afterIntentMaximumMicros: beforeIntentMaximumMicros + signedIntentQuantityAtoms,
+    currentQuantityAtoms,
+    signedIntentQuantityAtoms,
+    beforeIntentMinimumAtoms,
+    beforeIntentMaximumAtoms,
+    afterIntentMinimumAtoms: beforeIntentMinimumAtoms + signedIntentQuantityAtoms,
+    afterIntentMaximumAtoms: beforeIntentMaximumAtoms + signedIntentQuantityAtoms,
   })
 }
 
