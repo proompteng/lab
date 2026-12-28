@@ -1049,119 +1049,74 @@ describe('xenon-parity-shadow', () => {
     expect(noSignal.v59ApprovalParity!.sessionClassification).toBe('CLEAN_NO_SIGNAL')
     expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(noSignal)).status).toBe('NO_FILLS')
 
-    // Single-symbol concentration guard (Codex P2 #4): 1 contributing symbol MUST NOT bypass guard.
-    const singleSymReceipt: XenonParityShadowReceipt = {
-      ...det,
-      status: 'MEASURED',
-      comparisons: [
-        {
-          key: 'NVDA|LONG|F1_DIR_SEMI',
-          symbol: 'NVDA',
-          side: 'LONG',
-          tag: 'F1_DIR_SEMI',
-          signalMinute: 1,
-          matchStatus: 'MISSED',
-          skipReason: 'JEV_VETO',
-          v59Disposition: 'VETOED',
-          theoreticalNetPnlMicros: '-500000000',
-          liveNetPnlMicros: null,
-          entrySlippageShortfallMicros: null,
-          exitParityShortfallMicros: null,
-        },
-      ],
-      v59ApprovalParity: {
-        ...alwaysApprove.v59ApprovalParity!,
-        pairedEvidenceStatus: 'MEASURED',
-        sessionClassification: 'MEASURED_ACTIVE',
-        pairedApprovalIncrementalNetPnlMicros: '500000000',
-        pairedApprovalIncrementalBps: 53.76,
-        evaluatedDeterministicNetPnlMicros: '-500000000',
-        approvedTheoreticalNetPnlMicros: '0',
-        vetoedTheoreticalNetPnlMicros: '-500000000',
-      },
-    }
-    const singleSymSummary = Result.getOrThrow(
-      summarizeXenonV59PairedEvidence(
-        ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'].map((sessionDate) => ({
-          ...singleSymReceipt,
+    // Price the same vetoes against unchanged and empty gated books, so a
+    // positive incremental result with zero absolute net remains distinguishable.
+    const controlled = (losses: Record<string, number>, unchanged: boolean) => {
+      const legs = Object.entries(losses).map(([symbol, loss]) => ({
+        ...det.theoreticalLegs[0]!,
+        symbol,
+        tag: 'P2_MID_SEMI',
+        side: 'LONG' as const,
+        signalMinute: 180,
+        entryMinute: 181,
+        exitMinute: 329,
+        shares: '100',
+        entryPriceMicros: '100000000',
+        exitPriceMicros: String(100_000_000 - loss / 100),
+        grossPnlMicros: String(-loss),
+        feesMicros: '0',
+        netPnlMicros: String(-loss),
+      }))
+      const total = Object.values(losses).reduce((sum, v) => sum + v, 0)
+      const receipts = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'].map(
+        (sessionDate): XenonParityShadowReceipt => ({
+          ...alwaysApprove,
           sessionDate,
-        })),
-        { minPairedSessions: 5 },
-      ),
-    )
+          theoreticalLegCount: legs.length,
+          theoreticalLegs: legs,
+          theoreticalNetPnlMicros: String(-total),
+          comparisons: legs.map((leg) => ({
+            ...det.comparisons[0]!,
+            key: `${leg.symbol}|LONG|${leg.tag}`,
+            symbol: leg.symbol,
+            side: leg.side,
+            tag: leg.tag,
+            signalMinute: leg.signalMinute,
+            skipReason: 'JEV_VETO',
+            v59Disposition: 'VETOED',
+            theoreticalNetPnlMicros: leg.netPnlMicros,
+          })),
+          v59ApprovalParity: {
+            ...alwaysApprove.v59ApprovalParity!,
+            evaluatedDeterministicNetPnlMicros: String(-total),
+            approvedTheoreticalNetPnlMicros: '0',
+            pairedApprovalIncrementalNetPnlMicros: String(total),
+            vetoedTheoreticalNetPnlMicros: String(-total),
+            v59GatedTrajectoryVsDeterministicNetPnlMicros: unchanged ? '0' : String(total),
+            v59GatedTrajectoryNetPnlMicros: unchanged ? String(-total) : '0',
+            v59GatedTrajectoryLegCount: unchanged ? legs.length : 0,
+            v59GatedTrajectoryLegs: unchanged ? legs : [],
+          },
+        }),
+      )
+      return Result.getOrThrow(summarizeXenonV59PairedEvidence(receipts))
+    }
+    const singleSymSummary = controlled({ NVDA: 500_000_000 }, false)
     expect(singleSymSummary.concentration.distinctContributingSymbols).toBe(1)
     expect(singleSymSummary.concentration.incrementalExcludingTopSymbolMicros).toBe('0')
     expect(singleSymSummary.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
 
-    // Multi-symbol static positive ex-top with ZERO gated trajectory delta -> NEGATIVE_OR_ZERO_INCREMENTAL_EDGE.
-    const diversifiedZeroGatedReceipt: XenonParityShadowReceipt = {
-      ...singleSymReceipt,
-      comparisons: [
-        ...singleSymReceipt.comparisons,
-        {
-          key: 'AAPL|LONG|F1_DIR_SEMI',
-          symbol: 'AAPL',
-          side: 'LONG',
-          tag: 'F1_DIR_SEMI',
-          signalMinute: 1,
-          matchStatus: 'MISSED',
-          skipReason: 'JEV_VETO',
-          v59Disposition: 'VETOED',
-          theoreticalNetPnlMicros: '-200000000',
-          liveNetPnlMicros: null,
-          entrySlippageShortfallMicros: null,
-          exitParityShortfallMicros: null,
-        },
-      ],
-      v59ApprovalParity: {
-        ...singleSymReceipt.v59ApprovalParity!,
-        pairedApprovalIncrementalNetPnlMicros: '700000000',
-        v59GatedTrajectoryVsDeterministicNetPnlMicros: '0',
-      },
-    }
-    const diversifiedZeroGatedSummary = Result.getOrThrow(
-      summarizeXenonV59PairedEvidence(
-        ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'].map((sessionDate) => ({
-          ...diversifiedZeroGatedReceipt,
-          sessionDate,
-        })),
-        { minPairedSessions: 5 },
-      ),
-    )
+    const losses = { NVDA: 500_000_000, AAPL: 200_000_000 }
+    const diversifiedZeroGatedSummary = controlled(losses, true)
     expect(BigInt(diversifiedZeroGatedSummary.concentration.incrementalExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
     expect(diversifiedZeroGatedSummary.cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros).toBe('0')
     expect(diversifiedZeroGatedSummary.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
 
-    // Multi-symbol positive ex-top on BOTH static and gated trajectories -> POSITIVE_INCREMENTAL_EDGE.
-    const makeSampleLeg = (symbol: string, netPnlMicros: string): XenonTheoreticalLeg => ({
-      ...det.theoreticalLegs[0]!,
-      symbol,
-      grossPnlMicros: netPnlMicros,
-      feesMicros: '0',
-      netPnlMicros,
-    })
-    const diversifiedReceipt: XenonParityShadowReceipt = {
-      ...diversifiedZeroGatedReceipt,
-      theoreticalLegs: [makeSampleLeg('NVDA', '-500000000'), makeSampleLeg('AAPL', '-200000000')],
-      v59ApprovalParity: {
-        ...diversifiedZeroGatedReceipt.v59ApprovalParity!,
-        v59GatedTrajectoryVsDeterministicNetPnlMicros: '700000000',
-        v59GatedTrajectoryNetPnlMicros: '0',
-        v59GatedTrajectoryLegs: [],
-      },
-    }
-    const diversifiedSummary = Result.getOrThrow(
-      summarizeXenonV59PairedEvidence(
-        ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'].map((sessionDate) => ({
-          ...diversifiedReceipt,
-          sessionDate,
-        })),
-        { minPairedSessions: 5 },
-      ),
-    )
+    const diversifiedSummary = controlled(losses, false)
     expect(BigInt(diversifiedSummary.concentration.incrementalExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
     expect(BigInt(diversifiedSummary.gatedConcentration.deltaExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
     expect(BigInt(diversifiedSummary.gatedConcentration.deltaExcludingBestSessionMicros!)).toBeGreaterThan(0n)
+    expect(diversifiedSummary.cumulativeV59GatedTrajectoryNetPnlMicros).toBe('0')
     expect(diversifiedSummary.verdict).toBe('POSITIVE_INCREMENTAL_EDGE')
 
     // Time-causality perturbation: mutating all bars strictly after m=1 cannot change m=1 planned entries.
@@ -2960,6 +2915,62 @@ describe('paired v59 attribution validity regressions', () => {
     expect(BigInt(positiveSummary.gatedConcentration.deltaExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
     expect(positiveSummary.verdict).toBe('POSITIVE_INCREMENTAL_EDGE')
 
+    const gap = '2026-12-21'
+    const after = ['2026-12-22', '2026-12-23', '2026-12-24', '2026-12-28', '2026-12-29']
+    const resumed = (series: readonly XenonParityShadowReceipt[]) =>
+      series.map((r, i) => ({ ...r, sessionDate: after[i]! }))
+    const afterGap = (prior: readonly XenonParityShadowReceipt[], fresh: readonly XenonParityShadowReceipt[]) =>
+      Result.getOrThrow(
+        summarizeXenonV59PairedEvidence([...resumed(fresh), ...prior], { unavailableSessionDates: [gap] }),
+      )
+    for (const fresh of [[], positiveReceipts.slice(0, 4)]) {
+      expect(afterGap(positiveReceipts, fresh)).toMatchObject({
+        pairedMeasuredSessions: positiveReceipts.length + fresh.length,
+        pairedMeasuredSessionsSinceLastGap: fresh.length,
+        partialOrIncompleteSessions: 1,
+        verdict: 'INSUFFICIENT_PAIRED_EVIDENCE',
+      })
+    }
+    const stale = afterGap(positiveReceipts, alwaysApproveReceipts)
+    expect(stale.cumulativePairedIncrementalNetPnlMicros).toBe(positiveSummary.cumulativePairedIncrementalNetPnlMicros)
+    expect(stale.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+    const recovered = afterGap(positiveReceipts, positiveReceipts)
+    expect(recovered).toMatchObject({
+      pairedMeasuredSessions: 10,
+      pairedMeasuredSessionsSinceLastGap: 5,
+      verdict: 'POSITIVE_INCREMENTAL_EDGE',
+    })
+    const losses = afterGap(negGatedReceipts, positiveReceipts)
+    expect(BigInt(losses.cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros)).toBe(
+      BigInt(positiveSummary.cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros) +
+        BigInt(negGatedSummary.cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros),
+    )
+    expect(losses.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+    const last = positiveReceipts[4]!
+    const extra = {
+      ...last.comparisons[0]!,
+      matchStatus: 'EXTRA_LIVE' as const,
+      v59Disposition: null,
+      theoreticalNetPnlMicros: null,
+    }
+    const withExtra = { ...last, comparisons: [...last.comparisons, extra] }
+    expect(Result.getOrThrow(summarizeXenonV59PairedEvidence([...positiveReceipts.slice(0, 4), withExtra]))).toEqual(
+      positiveSummary,
+    )
+    for (const missing of [
+      runSim(gap, bars),
+      { ...last, sessionDate: gap, comparisons: last.comparisons.slice(1) },
+      { ...last, sessionDate: gap, v59ApprovalParity: { ...last.v59ApprovalParity!, v59GatedTrajectoryLegs: [] } },
+      { ...last, sessionDate: gap, coverageGaps: ['MISSING_ENTRY_BAR'] },
+    ]) {
+      expect(Result.getOrThrow(summarizeXenonV59PairedEvidence([...positiveReceipts, missing]))).toMatchObject({
+        pairedMeasuredSessions: 5,
+        partialOrIncompleteSessions: 1,
+        pairedMeasuredSessionsSinceLastGap: 0,
+        verdict: 'INSUFFICIENT_PAIRED_EVIDENCE',
+      })
+    }
+
     const missingDay = Result.getOrThrow(
       summarizeXenonV59PairedEvidence(positiveReceipts.slice(0, 4), { unavailableSessionDates: [dates[4]!] }),
     )
@@ -3057,7 +3068,122 @@ describe('paired v59 attribution validity regressions', () => {
     })
     const spoofSummary = Result.getOrThrow(summarizeXenonV59PairedEvidence(emptyLegsSpoof))
     expect(spoofSummary.gatedConcentration.topSymbol).toBeNull()
-    expect(spoofSummary.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+    expect(spoofSummary.partialOrIncompleteSessions).toBe(5)
+    expect(spoofSummary.verdict).toBe('INSUFFICIENT_PAIRED_EVIDENCE')
+  })
+})
+
+describe('paired fixed-fill sensitivity', () => {
+  const dates = ['2026-10-12', '2026-10-13', '2026-10-14', '2026-10-15', '2026-10-16']
+  const history = makeFlatHistory()
+  const trend = { ...history, histCloses: history.histCloses.map((row, d) => row.map((price) => price + d * 0.1)) }
+  const base = (date: string) => ({
+    sessionDate: date,
+    sessionOpenAt: date + 'T13:30:00.000Z',
+    totalMinutes: 390 as const,
+    openingEquityMicros: '93005280000',
+    priorHistory: trend,
+    minuteBarsBySymbol: makeSyntheticBars(390),
+    slippageBps: 2,
+    applyRegulatoryFees: true,
+    protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+    liveLegs: [],
+  })
+  const veto = {
+    decisionStatus: 'NO_TRADE' as const,
+    activeAdmitted: false,
+    activeReason: 'VETO',
+    convictionAdmitted: false,
+    convictionReason: 'VETO',
+  }
+
+  test.each([false, true])('reprices both books symmetrically across tied fills, swap names %s', (swap) => {
+    const rename = (s: string) => (swap && s === 'NVDA' ? 'INTC' : swap && s === 'INTC' ? 'NVDA' : s)
+    const replay = (split: boolean) =>
+      dates.map((date, i) => {
+        const input = base(date)
+        // At this exit one semi earns $0.735 gross. Alphabetical fill order
+        // can assign $0.73 or $0.75 of fees without changing the session bill.
+        for (const [symbol, price] of [
+          ['INTC', 111.480175 - i * 0.00002],
+          ['NVDA', 128.123546],
+          ['QQQ', 129.127764 + i * 0.000015],
+        ] as const)
+          input.minuteBarsBySymbol[symbol]![329] = { open: price, close: price, high: price, low: price, volume: 10000 }
+        const setup = {
+          ...input,
+          symbols: defaultXenonParitySymbols.map((meta) => ({ ...meta, symbol: rename(meta.symbol) })),
+          priorHistory: { ...trend, lastSymbols: trend.lastSymbols.map(rename) },
+          minuteBarsBySymbol: Object.fromEntries(
+            Object.entries(input.minuteBarsBySymbol).map(([s, bars]) => [rename(s), bars]),
+          ),
+        }
+        const det = Result.getOrThrow(simulateXenonParityShadow(setup))
+        const jevEvaluations = approveAllEvaluations(det, { decisionDelayMs: 0 }).map((ev) =>
+          ev.tag === 'P2_MID_SEMI' && (!split || rename(ev.symbol) === ['INTC', 'NVDA'][i]) ? { ...ev, ...veto } : ev,
+        )
+        return Result.getOrThrow(simulateXenonParityShadow({ ...setup, jevEvaluations }))
+      })
+    const full = Result.getOrThrow(summarizeXenonV59PairedEvidence(replay(false)))
+    expect(full.concentration.incrementalExcludingTopSymbolMicros).toBe('-25000')
+    expect(full.gatedConcentration.deltaExcludingTopSymbolMicros).toBe('-25000')
+    expect(full.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+    const split = Result.getOrThrow(summarizeXenonV59PairedEvidence(replay(true)))
+    expect(split.verdictBasis).toBe('REPRICED_FIXED_FILLS')
+    expect(split.cumulativePairedIncrementalNetPnlMicros).toBe('413745049')
+    expect(split.concentration.repricedIncrementalNetPnlMicros).toBe('413735049')
+    expect(split.concentration.incrementalExcludingBestSessionMicros).toBe('5000')
+    expect(split.concentration.incrementalExcludingTopSymbolMicros).toBe('-5000')
+    expect(split.gatedConcentration.deltaExcludingTopSymbolMicros).toBe('-5000')
+    expect(split.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+  })
+
+  const opening = (date: string, family: string, redundant = false) => {
+    const input = { ...base(date), priorHistory: family === 'F3' ? history : trend }
+    const names = family === 'F3' ? ['NVDA'] : family === 'resized' ? ['INTC', 'AAPL'] : ['INTC', 'QQQ']
+    for (const symbol of names) {
+      const bar = input.minuteBarsBySymbol[symbol]![120]!
+      const price = bar.open * (symbol === 'AAPL' ? 0.985 : 0.996)
+      input.minuteBarsBySymbol[symbol]![120] = { ...bar, open: price, close: price, low: price, high: price }
+    }
+    const det = Result.getOrThrow(simulateXenonParityShadow(input))
+    const jevEvaluations = approveAllEvaluations(det, { decisionDelayMs: 0 }).map((ev) => {
+      if (ev.signalMinute !== 1) return ev
+      if (family === 'resized') return ev.symbol === 'INTC' ? { ...ev, ...veto } : ev
+      if (ev.symbol === 'AAPL' || (ev.symbol === 'NVDA' && redundant)) return { ...ev, ...veto }
+      if (family === 'F3' && ev.symbol !== 'NVDA') return ev
+      return {
+        ...ev,
+        decisionStatus: 'NO_TRADE' as const,
+        basketDroppedReason: family === 'F1' ? 'VETO_MISSING_HEDGE' : 'VETO_UNPAIRED_F3_EXCESS_LONG',
+      }
+    })
+    return Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations }))
+  }
+
+  test('retains the cost of resizing an approved hedge when excluding its vetoes on other dates', () => {
+    const series = dates.map((date, i) => opening(date, i === 0 ? 'resized' : 'F1'))
+    const summary = Result.getOrThrow(summarizeXenonV59PairedEvidence(series))
+    expect(BigInt(summary.gatedConcentration.deltaExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
+    expect(summary.concentration.incrementalExcludingTopVetoMicros).toBe('74567840')
+    expect(summary.gatedConcentration.deltaExcludingTopVetoMicros).toBe('-63176496')
+    expect(summary.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+  })
+
+  test.each(['F1', 'F3'])('a redundant veto cannot diversify a canceled %s basket', (family) => {
+    const first = dates.map((date) => opening(date, family))
+    const second = dates.map((date) => opening(date, family, true))
+    expect(second.map((r) => r.v59ApprovalParity!.v59GatedTrajectoryLegs)).toEqual(
+      first.map((r) => r.v59ApprovalParity!.v59GatedTrajectoryLegs),
+    )
+    for (const series of [first, second]) {
+      const summary = Result.getOrThrow(summarizeXenonV59PairedEvidence(series))
+      expect(BigInt(summary.gatedConcentration.deltaExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
+      expect(BigInt(summary.concentration.incrementalExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
+      expect(summary.concentration.incrementalExcludingTopVetoMicros).toBe('0')
+      expect(summary.gatedConcentration.deltaExcludingTopVetoMicros).toBe('0')
+      expect(summary.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
+    }
   })
 })
 
