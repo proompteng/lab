@@ -154,6 +154,12 @@ a later quote or change a decision. The review includes estimates
 with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
 These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
 
+`rollingClusterShadow.convictionOnly` compares the selected rolling entries with the same entries filtered
+by their recorded Jev conviction judgments. It leaves opening trades, unfilled attempts and posted session
+costs in place. Excluding a trade removes its fills and direct fees without assuming a replacement.
+An unverified conviction decision makes the comparison unavailable. The controls overlap, so compare each
+one with the original result independently.
+
 When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
 only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
 leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.

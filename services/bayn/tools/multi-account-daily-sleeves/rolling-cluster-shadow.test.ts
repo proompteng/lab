@@ -69,7 +69,7 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fil
     activeAdmitted: true,
     activeReason: null,
     convictionAdmitted: false,
-    convictionReason: 'LOW_CONFIDENCE',
+    convictionReason: 'THESIS_UNSUPPORTED',
     basketDroppedReason: null,
     barCloseAt,
     decidedAt,
@@ -258,6 +258,7 @@ test('without Rolling keeps the opening profit, its direct fees and all posted f
     basis: 'FIXED_RECORDED_PATH',
     grantsLiveCapitalAuthority: false,
     actualNetRealizedMicros: '-260000',
+    convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
     withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
   })
 })
@@ -322,12 +323,47 @@ test('a first expired intent still excludes the next semiconductor short and bot
   })
 })
 
+test('conviction filters the bound Rolling intent independently of order, cluster and realized result', () => {
+  const f = fixture()
+  for (const [id, pairedDeltaMicros] of [
+    ['a', '4030000'],
+    ['b', '-3970000'],
+  ] as const) {
+    const jevEvaluations = f.session.jevEvaluations!.map((row) =>
+      row.id === id ? row : { ...row, convictionAdmitted: true, convictionReason: null },
+    )
+    const day = measureRollingClusterShadow({ ...f, session: { ...f.session, jevEvaluations } })
+    if (day?.status !== 'MEASURED') throw Error('missing paired day')
+    expect(day.convictionOnly).toMatchObject({ status: 'MEASURED', pairedDeltaMicros })
+    expect(day.intents.map((i) => i.convictionAdmitted)).toEqual([true, id !== 'a', id !== 'b', true])
+    expect(day.pairedDeltaMicros).toEqual('4030000')
+  }
+})
+
+test('inconsistent or unavailable conviction evidence withholds only its own comparison', () => {
+  const f = fixture()
+  for (const invalid of [
+    { admissionMode: 'CONVICTION' as const },
+    { convictionAdmitted: true },
+    { convictionReason: null },
+    { convictionReason: 'FAIL_CLOSED_API_ERROR' },
+  ]) {
+    const jevEvaluations = f.session.jevEvaluations!.map((row) => (row.id === 'z' ? { ...row, ...invalid } : row))
+    expect(measureRollingClusterShadow({ ...f, session: { ...f.session, jevEvaluations } })).toMatchObject({
+      status: 'MEASURED',
+      pairedDeltaMicros: '4030000',
+      convictionOnly: { status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null },
+    })
+  }
+})
+
 test('an idle Rolling session counts as zero while a morning-only session has no Rolling control', () => {
   const f = fixture('empty')
   expect(measureRollingClusterShadow({ ...f, strategyProtocol: morningV59.strategyProtocol })).toBeUndefined()
   expect(measureRollingClusterShadow(f)).toMatchObject({
     status: 'MEASURED',
     rollingIntents: 0,
+    convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
     pairedDeltaMicros: '0',
     firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
     withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
@@ -410,6 +446,7 @@ test('fails closed on recording gaps, ambiguous timing, unverified selection, op
     const result = measureRollingClusterShadow({ ...f, ...change })
     expect(result).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null })
     expect(result).not.toHaveProperty('withoutRolling')
+    expect(result).not.toHaveProperty('convictionOnly')
   }
 })
 
@@ -693,6 +730,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
     rollingClusterShadow: {
       status: 'MEASURED',
       pairedDeltaMicros: '4030000',
+      convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
       withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
     },
   })
