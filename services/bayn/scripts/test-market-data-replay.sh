@@ -1,13 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# > 1 )) || [[ $# == 1 && $1 != --session ]]; then
-  echo 'Usage: test-market-data-replay.sh [--session]' >&2
+usage() {
+  echo 'Usage: test-market-data-replay.sh [--session [late|first|open|veto|missing ...]]' >&2
   exit 2
+}
+
+session_mode=false
+session_scenarios=()
+if (( $# > 0 )); then
+  [[ $1 == --session ]] || usage
+  session_mode=true
+  shift
+  declare -A seen_scenarios=()
+  for name in "$@"; do
+    case "$name" in
+      late|first|open|veto|missing) ;;
+      *) usage ;;
+    esac
+    if [[ -n "${seen_scenarios[$name]+x}" ]]; then
+      echo "Duplicate session replay scenario: $name" >&2
+      usage
+    fi
+    seen_scenarios["$name"]=1
+    session_scenarios+=("$name")
+  done
 fi
+
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 source services/bayn/scripts/integration-fixtures.sh
+
+build_pid=''
+build_log=''
+cleanup_replay() {
+  local status=$?
+  set +e
+  if [[ -n "$build_pid" ]]; then
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -P "$build_pid" 2>/dev/null || true
+    fi
+    kill -TERM "$build_pid" 2>/dev/null || true
+    wait "$build_pid" 2>/dev/null || true
+  fi
+  if (( status != 0 )) && [[ -n "$build_log" && -s "$build_log" ]]; then
+    cat "$build_log" >&2 || true
+  fi
+  (exit "$status")
+  cleanup
+}
+trap cleanup_replay EXIT
+
+if [[ "$session_mode" == true ]]; then
+  export BAYN_REPLAY_DIR="$directory"
+  ln -s "$root/services/bayn/node_modules" "$directory/node_modules"
+  build_log="$directory/session-build.log"
+  bash "$root/services/bayn/scripts/test-session.sh" --build-only >"$build_log" 2>&1 &
+  build_pid=$!
+fi
+
 export BAYN_TEST_KAFKA_USERNAME="bayn-fixture-${run_id}"
 export BAYN_TEST_KAFKA_PASSWORD
 BAYN_TEST_KAFKA_PASSWORD=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')
@@ -49,13 +100,27 @@ for ((attempt = 1; attempt <= 60; attempt++)); do
 done
 ((attempt <= 60)) || { echo 'Kafka startup timed out' >&2; exit 1; }
 
-ln -s "$root/services/bayn/node_modules" "$directory/node_modules"
-if [[ ${1:-} == --session ]]; then
+if [[ "$session_mode" == true ]]; then
   start_postgres
-  export BAYN_REPLAY_DIR="$directory"
-  bash "$root/services/bayn/scripts/test-session.sh"
+  build_status=0
+  wait "$build_pid" || build_status=$?
+  build_pid=''
+  if [[ -s "$build_log" ]]; then
+    if (( build_status == 0 )); then
+      cat "$build_log"
+    else
+      cat "$build_log" >&2
+    fi
+  fi
+  build_log=''
+  if (( build_status != 0 )); then
+    exit "$build_status"
+  fi
+  bash "$root/services/bayn/scripts/test-session.sh" --skip-build "${session_scenarios[@]}"
   exit
 fi
+
+ln -s "$root/services/bayn/node_modules" "$directory/node_modules"
 
 bun build "$root/services/bayn/src/testing/market-data-replay.integration.mjs" --target=node \
   --external @platformatic/kafka --outdir "$directory"

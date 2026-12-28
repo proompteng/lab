@@ -368,7 +368,14 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - controller
+          - session-late
+          - session-short
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -382,8 +389,10 @@ jobs:
           bun install --frozen-lockfile --ignore-scripts
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
+        if: matrix.group == 'controller'
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
       - uses: actions/setup-java@v5
+        if: matrix.group != 'controller'
         with:
           distribution: temurin
           java-version: 21
@@ -392,8 +401,12 @@ jobs:
             services/dorvud/**/*.gradle.kts
             services/dorvud/gradle/**
             services/bayn/scripts/replay-market-feed.sh
-      - name: Replay equities through Dorvud, Flink and BAYN to a simulated fill
-        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session
+      - name: Replay late equities session through Dorvud, Flink and BAYN to a simulated fill
+        if: matrix.group == 'session-late'
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session late
+      - name: Replay open, veto and guard equities sessions through Dorvud, Flink and BAYN
+        if: matrix.group == 'session-short'
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session first open veto missing
 
   streaming-integration:
     needs: changes

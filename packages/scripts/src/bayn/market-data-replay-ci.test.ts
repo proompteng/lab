@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import YAML from 'yaml'
@@ -17,6 +17,7 @@ interface WorkflowJob {
     readonly matrix?: { readonly group?: readonly string[]; readonly shard?: readonly number[] }
   }
   readonly steps: readonly {
+    readonly if?: string
     readonly name?: string
     readonly uses?: string
     readonly with?: Record<string, unknown>
@@ -373,15 +374,49 @@ esac
   },
 )
 
-test('market-data fixture runs for Bayn changes and participates in the existing release gate', () => {
+test('market-data fixture runs in isolated matrix groups for Bayn changes and participates in the existing release gate', () => {
   expect(replay.needs).toBe('changes')
-  expect(replay.steps.map((step) => step.run)).toEqual(
-    expect.arrayContaining([
-      'timeout 8m bash services/bayn/scripts/test-market-data-replay.sh',
-      'timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session',
-    ]),
-  )
+  expect(replay.strategy?.['fail-fast']).toBe(false)
+  expect(replay.strategy?.matrix?.group).toEqual(['controller', 'session-late', 'session-short'])
   expect(replay['timeout-minutes']).toBeLessThanOrEqual(15)
+
+  const controllerStep = replay.steps.find(
+    (step) => step.name === 'Verify market-data replay and controller recovery against disposable Kafka and Restate',
+  )
+  expect(controllerStep?.if).toBe("matrix.group == 'controller'")
+  expect(controllerStep?.run).toBe('timeout 8m bash services/bayn/scripts/test-market-data-replay.sh')
+
+  const javaStep = replay.steps.find((step) => step.uses === 'actions/setup-java@v5')
+  expect(javaStep?.if).toBe("matrix.group != 'controller'")
+  expect(javaStep?.with?.cache).toBe('gradle')
+  expect(javaStep?.with?.['cache-dependency-path']).toBe(
+    [
+      'services/dorvud/**/*.gradle.kts',
+      'services/dorvud/gradle/**',
+      'services/bayn/scripts/replay-market-feed.sh',
+    ].join('\n') + '\n',
+  )
+
+  const lateStep = replay.steps.find(
+    (step) => step.name === 'Replay late equities session through Dorvud, Flink and BAYN to a simulated fill',
+  )
+  const shortStep = replay.steps.find(
+    (step) => step.name === 'Replay open, veto and guard equities sessions through Dorvud, Flink and BAYN',
+  )
+  expect(lateStep?.if).toBe("matrix.group == 'session-late'")
+  expect(lateStep?.run).toBe('timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session late')
+  expect(shortStep?.if).toBe("matrix.group == 'session-short'")
+  expect(shortStep?.run).toBe(
+    'timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session first open veto missing',
+  )
+
+  const scenarioTokens = [lateStep, shortStep].flatMap((step) => {
+    const match = /--session\s+(.+)$/.exec(step?.run ?? '')
+    return match?.[1]?.trim().split(/\s+/) ?? []
+  })
+  expect(scenarioTokens.toSorted()).toEqual(['first', 'late', 'missing', 'open', 'veto'])
+  expect(new Set(scenarioTokens).size).toBe(scenarioTokens.length)
+
   for (const [job, result, selector] of [
     ['gepa', 'GEPA_RESULT', 'gepa'],
     ['research', 'RESEARCH_RESULT', 'research'],
@@ -401,6 +436,193 @@ test('market-data fixture runs for Bayn changes and participates in the existing
   }
   expect(workflow.jobs['postgres-integration']?.strategy?.matrix?.shard).toEqual([1, 2, 3, 4])
 })
+
+test.each([
+  ['--unknown'],
+  ['--session', 'bogus'],
+  ['--session', 'late', 'late'],
+  ['--session', '--skip-build', 'late'],
+  ['late'],
+])('test-market-data-replay.sh rejects invalid arguments %j before invoking docker', async (...args) => {
+  const directory = await mkdtemp(join(tmpdir(), 'bayn-replay-args-'))
+  try {
+    const marker = join(directory, 'docker-called')
+    await writeFile(join(directory, 'docker'), `#!/usr/bin/env bash\ntouch "${marker}"\nexit 99\n`, { mode: 0o755 })
+    const root = join(import.meta.dir, '../../../..')
+    const child = Bun.spawn(['bash', join(root, 'services/bayn/scripts/test-market-data-replay.sh'), ...args], {
+      cwd: root,
+      env: { PATH: `${directory}:${process.env.PATH ?? ''}` },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(exit).toBe(2)
+    expect(stderr).toContain('Usage: test-market-data-replay.sh')
+    expect(await Bun.file(marker).exists()).toBe(false)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test.each([['--build-only', 'late'], ['--skip-build', 'bogus'], ['--skip-build', 'open', 'open'], ['--unknown']])(
+  'test-session.sh rejects invalid arguments %j',
+  async (...args) => {
+    const root = join(import.meta.dir, '../../../..')
+    const child = Bun.spawn(['bash', join(root, 'services/bayn/scripts/test-session.sh'), ...args], {
+      cwd: root,
+      env: { PATH: process.env.PATH ?? '' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(exit).toBe(2)
+    expect(stderr).toContain('Usage: test-session.sh')
+  },
+)
+
+test('test-session.sh --skip-build fails closed when required built artifacts are missing', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bayn-session-artifacts-'))
+  try {
+    const root = join(import.meta.dir, '../../../..')
+    const child = Bun.spawn(['bash', join(root, 'services/bayn/scripts/test-session.sh'), '--skip-build', 'late'], {
+      cwd: root,
+      env: { PATH: process.env.PATH ?? '', BAYN_REPLAY_DIR: directory },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(exit).toBe(2)
+    expect(stderr).toContain('Missing built session replay artifact:')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  { mode: 'kafka', removed: ['a'.repeat(64)] },
+  { mode: 'restate', removed: ['a'.repeat(64), 'b'.repeat(64)] },
+  { mode: 'postgres', removed: ['a'.repeat(64), 'c'.repeat(64), 'b'.repeat(64)] },
+  { mode: 'foreign', removed: [] },
+])(
+  'test-market-data-replay.sh --session late cleans up owned containers and background build on $mode failure',
+  async ({ mode, removed: expectedRemoved }) => {
+    const directory = await mkdtemp(join(tmpdir(), 'bayn-replay-session-cleanup-'))
+    const repo = join(directory, 'repo')
+    const scriptsDir = join(repo, 'services/bayn/scripts')
+    const binDir = join(directory, 'bin')
+    const stateDir = join(directory, 'state')
+    try {
+      const root = join(import.meta.dir, '../../../..')
+      await mkdir(scriptsDir, { recursive: true })
+      await mkdir(join(repo, 'services/bayn/node_modules'), { recursive: true })
+      await mkdir(binDir, { recursive: true })
+      await mkdir(stateDir, { recursive: true })
+      for (const file of ['integration-fixtures.sh', 'test-market-data-replay.sh', 'test-session.sh']) {
+        await copyFile(join(root, 'services/bayn/scripts', file), join(scriptsDir, file))
+      }
+      await writeFile(
+        join(scriptsDir, 'replay-market-feed.sh'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+echo "build-started" >> "${stateDir}/build.log"
+trap 'echo "build-terminated" >> "${stateDir}/build.log"; exit 143' TERM INT
+sleep 30 &
+child=$!
+wait "$child"
+`,
+        { mode: 0o755 },
+      )
+      await writeFile(join(binDir, 'curl'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 })
+      await writeFile(
+        join(binDir, 'docker'),
+        `#!/usr/bin/env bash
+set -eu
+command=$1
+shift
+case "$command" in
+  pull|exec) exit 0 ;;
+  logs) echo 'Kafka Server started' ;;
+  port) printf '127.0.0.1:15432\\n' ;;
+  run)
+    name= owner=
+    while (( $# > 0 )); do
+      case "$1" in
+        --name) name=$2; shift 2 ;;
+        --label) owner=$(printf '%s' "$2" | cut -d= -f2); shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [[ "$name" == *-kafka-* ]]; then id=$(printf 'a%.0s' {1..64});
+    elif [[ "$name" == *-postgres-* ]]; then id=$(printf 'c%.0s' {1..64});
+    else id=$(printf 'b%.0s' {1..64}); fi
+    if [[ "$BAYN_FAKE_DOCKER_MODE" == foreign ]]; then owner=another-run; fi
+    printf '%s %s\\n' "$id" "$owner" > "$BAYN_FAKE_DOCKER_STATE/$name"
+    if [[ "$BAYN_FAKE_DOCKER_MODE" == kafka && "$name" == *-kafka-* ]] ||
+       [[ "$BAYN_FAKE_DOCKER_MODE" == foreign && "$name" == *-kafka-* ]] ||
+       [[ "$BAYN_FAKE_DOCKER_MODE" == restate && "$name" == *-restate-* ]] ||
+       [[ "$BAYN_FAKE_DOCKER_MODE" == postgres && "$name" == *-postgres-* ]]; then
+      for _ in $(seq 1 50); do
+        if [[ -s "$BAYN_FAKE_DOCKER_STATE/build.log" ]]; then break; fi
+        sleep 0.02
+      done
+      exit 125
+    fi
+    printf '%s\\n' "$id"
+    ;;
+  inspect) cat "$BAYN_FAKE_DOCKER_STATE/\${!#}" ;;
+  rm) printf '%s\\n' "\${!#}" >> "$BAYN_FAKE_DOCKER_STATE/removed" ;;
+  *) exit 99 ;;
+esac
+`,
+        { mode: 0o755 },
+      )
+      await writeFile(join(stateDir, 'removed'), '')
+      const gitInit = Bun.spawnSync(['git', 'init', '--quiet', '--initial-branch=main'], { cwd: repo })
+      expect(gitInit.exitCode).toBe(0)
+      const gitCommit = Bun.spawnSync(
+        [
+          'git',
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.invalid',
+          'commit',
+          '--no-gpg-sign',
+          '--allow-empty',
+          '--quiet',
+          '-m',
+          'init',
+        ],
+        { cwd: repo },
+      )
+      expect(gitCommit.exitCode).toBe(0)
+
+      const started = performance.now()
+      const child = Bun.spawn(['bash', join(scriptsDir, 'test-market-data-replay.sh'), '--session', 'late'], {
+        cwd: repo,
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ''}`,
+          BAYN_FAKE_DOCKER_STATE: stateDir,
+          BAYN_FAKE_DOCKER_MODE: mode,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+      const elapsedMs = performance.now() - started
+      expect(exit).toBe(125)
+      expect(elapsedMs).toBeLessThan(10_000)
+      const removed = (await readFile(join(stateDir, 'removed'), 'utf8')).trim().split('\n').filter(Boolean)
+      expect(removed).toEqual(expectedRemoved)
+      const buildLog = await readFile(join(stateDir, 'build.log'), 'utf8').catch(() => '')
+      expect(buildLog).toContain('build-started')
+      expect(buildLog).toContain('build-terminated')
+      expect(stderr).not.toContain('Missing built session replay artifact')
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  },
+)
 
 test.each([
   ['POSTGRES_RELEVANT', 'POSTGRES_RESULT', 'postgres'],
