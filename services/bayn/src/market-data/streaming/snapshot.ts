@@ -468,7 +468,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
     const material = {
       schemaVersion,
       sessionDate: request.sessionDate,
-      calendar: structuredClone(request.calendar),
+      calendar: Object.isFrozen(request.calendar) ? request.calendar : structuredClone(request.calendar),
       rangeStartAt: request.rangeStartAt,
       rangeEndAt: request.rangeEndAt,
       observedAt: request.observedAt,
@@ -535,11 +535,15 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
             recordReceipt({ ...entry, value: barHashSource.get(entry.value) ?? entry.value }, recordHashes),
           ),
         )).toSorted((a, b) => a.sequence - b.sequence),
-        features: structuredClone(
-          request.candidateEvidencePolicy !== undefined
-            ? featureReceipts
-            : featureReceipts.filter((feature) => !excluded.has(feature.value.material.symbol)),
-        ),
+        features: (() => {
+          const selected =
+            request.candidateEvidencePolicy !== undefined
+              ? featureReceipts
+              : featureReceipts.filter((feature) => !excluded.has(feature.value.material.symbol))
+          return selected.every((feature) => isFrozenEvidence(feature.value))
+            ? selected.map((feature) => ({ ...feature }))
+            : structuredClone(selected)
+        })(),
       },
     } as const
     const { contentHash, snapshotId } = yield* snapshotHashes(material)
@@ -552,6 +556,16 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
     })
   })
 
+const verifiedSimulatedSources = new WeakMap<
+  object,
+  {
+    readonly provenance: typeof SimulatedSnapshotSourceSchema.Type
+    readonly sourceHash: string
+    readonly marketSourcesHash: string
+  }
+>()
+const decodeSimulatedSource = Schema.decodeUnknownResult(SimulatedSnapshotSourceSchema, strictParseOptions)
+
 /** Simulation authority comes only from an ordered cursor and its frozen source manifest. */
 export const constructSimulatedSnapshot = (
   cursor: HistoricalMarketCursor,
@@ -559,21 +573,32 @@ export const constructSimulatedSnapshot = (
   query: IntradaySnapshotQuery,
 ): Result.Result<SimulatedVerifiedMarketSnapshot, IntradaySnapshotFailure> =>
   Result.gen(function* () {
-    const provenance = yield* Schema.decodeUnknownResult(
-      SimulatedSnapshotSourceSchema,
-      strictParseOptions,
-    )(source).pipe(Result.mapError((cause) => failure('hash', 'Invalid simulated source provenance', cause)))
+    const frozenSource = isFrozenEvidence(source)
+    let verified = frozenSource ? verifiedSimulatedSources.get(source) : undefined
+    if (verified === undefined) {
+      const provenance = yield* decodeSimulatedSource(source).pipe(
+        Result.mapError((cause) => failure('hash', 'Invalid simulated source provenance', cause)),
+      )
+      const sourceHash = yield* hash(provenance)
+      const marketSourcesHash = yield* hash(provenance.marketSources)
+      verified = { provenance, sourceHash, marketSourcesHash }
+      if (frozenSource) verifiedSimulatedSources.set(source, verified)
+    }
+    const { provenance, sourceHash, marketSourcesHash } = verified
     const request = yield* verifyIntradaySnapshotQuery(query)
     const state = cursor.projection
     const observedAtMs = Date.parse(request.observedAt)
-    const universe = provenance.marketSources.find((source) => source.universeId === request.universeId)
+    const universe = provenance.marketSources.find((entry) => entry.universeId === request.universeId)
+    const cursorSourceMatches = cursor.source === source || (yield* hash(cursor.source ?? null)) === sourceHash
+    const cursorMarketsMatch =
+      cursor.marketSources === provenance.marketSources || (yield* hash(cursor.marketSources)) === marketSourcesHash
     if (
       universe === undefined ||
       state.availabilityMode !== 'simulated' ||
-      (yield* hash(cursor.source ?? null)) !== (yield* hash(provenance)) ||
+      !cursorSourceMatches ||
       cursor.runId !== provenance.runId ||
       state.epoch !== `historical-${provenance.runId}` ||
-      (yield* hash(cursor.marketSources)) !== (yield* hash(provenance.marketSources)) ||
+      !cursorMarketsMatch ||
       universe.universeSymbolHash !== request.universeSymbolHash ||
       universe.topics.bars !== request.sourceTopics.bars ||
       universe.topics.quotes !== request.sourceTopics.quotes ||
@@ -593,7 +618,10 @@ export const constructSimulatedSnapshot = (
       .toSorted((a, b) => compareCodePoint(a.topic, b.topic) || a.partition - b.partition)
     const snapshot = yield* constructSnapshotMaterial(state, request, positions, {
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
-      streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
+      streaming: {
+        schemaVersion: 'bayn.simulated-input-cut.v2',
+        ...(frozenSource ? provenance : structuredClone(provenance)),
+      },
     })
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(

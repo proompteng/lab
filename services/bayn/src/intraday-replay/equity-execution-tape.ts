@@ -8,7 +8,14 @@ import { canonicalHashV1Result } from '../hash'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import type { ObservedMarketValue, ObservedQuoteSource } from '../market-data/streaming/projection'
-import { Sha256Schema, SymbolSchema, UtcInstantSchema, UtcSourceTimestampSchema, strictParseOptions } from '../schemas'
+import {
+  Sha256Schema,
+  SymbolSchema,
+  UtcInstantSchema,
+  UtcSourceTimestampSchema,
+  isUtcSourceTimestamp,
+  strictParseOptions,
+} from '../schemas'
 import { replayQuoteRejection } from './broker-execution-evidence'
 
 export const sipExecutionFeed = {
@@ -47,6 +54,55 @@ const TapeEventSchema = Schema.Union([
 ])
 const decodeHeader = Schema.decodeUnknownEffect(Schema.fromJsonString(TapeHeaderSchema), strictParseOptions)
 const decodeEvent = Schema.decodeUnknownEffect(Schema.fromJsonString(TapeEventSchema), strictParseOptions)
+
+const tapeSymbolPattern = /^(?!(?:BTCUSD|ETHUSD|SOLUSD)$)(?:[A-Z][A-Z0-9.-]{0,15}|(?:BTC|ETH|SOL)\/USD)$/
+const tryFastParseTapeEvent = (line: string): typeof TapeEventSchema.Type | undefined => {
+  let json: unknown
+  try {
+    json = JSON.parse(line)
+  } catch {
+    return undefined
+  }
+  if (typeof json !== 'object' || json === null || Array.isArray(json)) return undefined
+  const proto = Object.getPrototypeOf(json)
+  if (proto !== Object.prototype && proto !== null) return undefined
+  const obj = json as Record<string, unknown>
+  const kind = obj['kind']
+  const symbol = obj['symbol']
+  const at = obj['at']
+  if (typeof symbol !== 'string' || !tapeSymbolPattern.test(symbol)) return undefined
+  if (typeof at !== 'string' || !isUtcSourceTimestamp(at)) return undefined
+  if (kind === 'quote') {
+    if (Object.keys(obj).length !== 7) return undefined
+    const bid = obj['bid']
+    const ask = obj['ask']
+    const bidSize = obj['bidSize']
+    const askSize = obj['askSize']
+    if (
+      typeof bid !== 'number' ||
+      !Number.isFinite(bid) ||
+      bid < 0 ||
+      typeof ask !== 'number' ||
+      !Number.isFinite(ask) ||
+      ask < 0 ||
+      typeof bidSize !== 'number' ||
+      !Number.isFinite(bidSize) ||
+      bidSize < 0 ||
+      typeof askSize !== 'number' ||
+      !Number.isFinite(askSize) ||
+      askSize < 0
+    )
+      return undefined
+    return obj as typeof TapeEventSchema.Type
+  }
+  if (kind === 'trade') {
+    if (Object.keys(obj).length !== 4) return undefined
+    const price = obj['price']
+    if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return undefined
+    return obj as typeof TapeEventSchema.Type
+  }
+  return undefined
+}
 
 export class EquityExecutionTapeFailure extends Data.TaggedError('EquityExecutionTapeFailure')<{
   readonly message: string
@@ -119,32 +175,58 @@ const readVerifiedEquityExecutionTape = <E, R>(
     let quoteMinute: number | undefined
     let quoteSession: ReturnType<typeof equityClockSession> = null
 
-    const tapeLines = compressed.pipe(
-      Stream.tap((bytes) => Effect.sync(() => digest.update(bytes))),
-      NodeStream.pipeThroughDuplex({
-        evaluate: () => createGunzip(),
-        onError: (cause) =>
-          new EquityExecutionTapeFailure({ message: 'Invalid compressed equity execution tape', cause }),
-      }),
-      Stream.tap((bytes) =>
-        Effect.gen(function* () {
-          let start = 0
-          for (let newline = bytes.indexOf(10); newline !== -1; newline = bytes.indexOf(10, start)) {
-            if (lineBytes + newline - start > maxLineBytes)
-              return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape row exceeds 4096 bytes' })
-            lineBytes = 0
-            start = newline + 1
-          }
-          lineBytes += bytes.length - start
-          if (lineBytes > maxLineBytes)
-            return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape row exceeds 4096 bytes' })
-        }),
-      ),
-      Stream.decodeText({ encoding: 'utf-8' }),
-      Stream.splitLines,
-    )
+    const decoder = new TextDecoder('utf-8')
+    let remainder = ''
 
-    yield* Stream.runForEach(tapeLines, (line) =>
+    const appendEvent = (event: typeof TapeEventSchema.Type): EquityExecutionTapeFailure | null => {
+      const symbol = symbolIds.get(event.symbol)
+      const ns = intradayInstantNanos(event.at)
+      if (symbol === undefined || ns < previousNs || ns > endNs)
+        return new EquityExecutionTapeFailure({ message: 'Equity execution tape order or scope differs' })
+      if (count === 0xffff_ffff)
+        return new EquityExecutionTapeFailure({ message: 'Equity execution tape exceeds its ordinal range' })
+
+      const slot = count % blockSize
+      if (slot === 0) blocks.push(newBlock())
+      const block = blocks.at(-1)
+      if (block === undefined) return new EquityExecutionTapeFailure({ message: 'Missing equity execution tape block' })
+      const fraction = Number(((ns % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n)
+      const secondsMs = Number((ns - BigInt(fraction)) / 1_000_000n)
+      block.secondsMs[slot] = secondsMs
+      block.fractionNanos[slot] = fraction
+      block.precision[slot] = Math.max(0, event.at.length - 21)
+      block.symbol[slot] = symbol
+      previousNs = ns
+
+      if (event.kind === 'quote') {
+        // The exchange session classifier uses only the wall-clock hour and minute.
+        const minute = Math.floor(secondsMs / 60_000)
+        if (minute !== quoteMinute) {
+          quoteMinute = minute
+          quoteSession = equityClockSession(event.at)
+        }
+        const indices = quoteIndices[symbol]
+        if (quoteSession === null || indices === undefined)
+          return new EquityExecutionTapeFailure({
+            message: 'Equity execution tape quote is outside the SIP session',
+          })
+        block.session[slot] = sessions.indexOf(quoteSession)
+        block.price[slot] = event.bid
+        block.ask[slot] = event.ask
+        block.bidSize[slot] = event.bidSize
+        block.askSize[slot] = event.askSize
+        indices.push(count)
+        latest[symbol] = { index: count, ns }
+      } else {
+        const preceding = latest[symbol]
+        if (preceding !== undefined && preceding.ns < ns) block.precedingQuote[slot] = preceding.index + 1
+        block.price[slot] = event.price
+      }
+      count++
+      return null
+    }
+
+    const processLine = (line: string): Effect.Effect<void, EquityExecutionTapeFailure | Error> =>
       Effect.gen(function* () {
         if (!headerSeen) {
           const header = yield* decodeHeader(line)
@@ -166,53 +248,70 @@ const readVerifiedEquityExecutionTape = <E, R>(
           return
         }
 
-        const event = yield* decodeEvent(line)
-        const symbol = symbolIds.get(event.symbol)
-        const ns = intradayInstantNanos(event.at)
-        if (symbol === undefined || ns < previousNs || ns > endNs)
-          return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape order or scope differs' })
-        if (count === 0xffff_ffff)
-          return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape exceeds its ordinal range' })
+        const fast = tryFastParseTapeEvent(line)
+        const event = fast !== undefined ? fast : yield* decodeEvent(line)
+        const err = appendEvent(event)
+        if (err !== null) return yield* err
+      })
 
-        const slot = count % blockSize
-        if (slot === 0) blocks.push(newBlock())
-        const block = blocks.at(-1)
-        if (block === undefined) return yield* Effect.die(new Error('Missing equity execution tape block'))
-        const fraction = Number(((ns % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n)
-        const secondsMs = Number((ns - BigInt(fraction)) / 1_000_000n)
-        block.secondsMs[slot] = secondsMs
-        block.fractionNanos[slot] = fraction
-        block.precision[slot] = Math.max(0, event.at.length - 21)
-        block.symbol[slot] = symbol
-        previousNs = ns
-
-        if (event.kind === 'quote') {
-          // The exchange session classifier uses only the wall-clock hour and minute.
-          const minute = Math.floor(secondsMs / 60_000)
-          if (minute !== quoteMinute) {
-            quoteMinute = minute
-            quoteSession = equityClockSession(event.at)
+    const processLines = (lines: readonly string[]) =>
+      Effect.gen(function* () {
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!
+          if (!headerSeen) {
+            yield* processLine(line)
+            continue
           }
-          const indices = quoteIndices[symbol]
-          if (quoteSession === null || indices === undefined)
-            return yield* new EquityExecutionTapeFailure({
-              message: 'Equity execution tape quote is outside the SIP session',
-            })
-          block.session[slot] = sessions.indexOf(quoteSession)
-          block.price[slot] = event.bid
-          block.ask[slot] = event.ask
-          block.bidSize[slot] = event.bidSize
-          block.askSize[slot] = event.askSize
-          indices.push(count)
-          latest[symbol] = { index: count, ns }
-        } else {
-          const preceding = latest[symbol]
-          if (preceding !== undefined && preceding.ns < ns) block.precedingQuote[slot] = preceding.index + 1
-          block.price[slot] = event.price
+          const event = tryFastParseTapeEvent(line)
+          if (event === undefined) {
+            yield* processLine(line)
+            continue
+          }
+          const err = appendEvent(event)
+          if (err !== null) return yield* err
         }
-        count++
+      })
+
+    const tapeChunks = compressed.pipe(
+      Stream.tap((bytes) => Effect.sync(() => digest.update(bytes))),
+      NodeStream.pipeThroughDuplex({
+        evaluate: () => createGunzip(),
+        onError: (cause) =>
+          new EquityExecutionTapeFailure({ message: 'Invalid compressed equity execution tape', cause }),
       }),
     )
+
+    yield* Stream.runForEach(tapeChunks, (bytes) => {
+      let start = 0
+      for (let newline = bytes.indexOf(10); newline !== -1; newline = bytes.indexOf(10, start)) {
+        if (lineBytes + newline - start > maxLineBytes)
+          return Effect.fail(
+            new EquityExecutionTapeFailure({ message: 'Equity execution tape row exceeds 4096 bytes' }),
+          )
+        lineBytes = 0
+        start = newline + 1
+      }
+      lineBytes += bytes.length - start
+      if (lineBytes > maxLineBytes)
+        return Effect.fail(new EquityExecutionTapeFailure({ message: 'Equity execution tape row exceeds 4096 bytes' }))
+      const combined =
+        remainder.length === 0
+          ? decoder.decode(bytes, { stream: true })
+          : remainder + decoder.decode(bytes, { stream: true })
+      const lines: string[] = []
+      let lStart = 0
+      for (let idx = combined.indexOf('\n'); idx !== -1; idx = combined.indexOf('\n', lStart)) {
+        const end = idx > lStart && combined.charCodeAt(idx - 1) === 13 ? idx - 1 : idx
+        lines.push(combined.slice(lStart, end))
+        lStart = idx + 1
+      }
+      remainder = combined.slice(lStart)
+      return lines.length === 0 ? Effect.void : processLines(lines)
+    })
+    const tail = remainder + decoder.decode()
+    if (tail.length > 0) {
+      yield* processLine(tail.endsWith('\r') ? tail.slice(0, -1) : tail)
+    }
     if (digest.digest('hex') !== pin.sha256)
       return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape digest differs' })
     if (

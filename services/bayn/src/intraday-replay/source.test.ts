@@ -1198,3 +1198,28 @@ test('original source emits null on unchanged redelivery and preserves causal fr
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })
+
+test('fast arrival preflight rejects excess properties and invalid offset/partition fields', async () => {
+  const data = fixture()
+  const baseEvent = data.events[0]!
+  const cases = [
+    { ...baseEvent, extra: 1 },
+    { ...baseEvent, record: { ...baseEvent.record, extra: 1 } },
+    { ...baseEvent, record: { ...baseEvent.record, partition: -1 } },
+    { ...baseEvent, record: { ...baseEvent.record, offset: '01' } },
+  ]
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* fs.makeTempFileScoped()
+      for (const bad of cases) {
+        const events = [bad, ...data.events.slice(1)]
+        const body = gzipSync(events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+        const manifest = { ...data.manifest, dataSha256: sha256(body) }
+        yield* fs.writeFile(path, body)
+        const outcome = yield* Effect.exit(openBacktestSource(path, manifest, data.input.source.runId, data.capture))
+        expect(outcome._tag).toBe('Failure')
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})

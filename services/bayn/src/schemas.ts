@@ -95,6 +95,26 @@ const sha256Pattern = /^[a-f0-9]{64}$/
 
 export const isSha256 = (value: string): boolean => sha256Pattern.test(value)
 
+export const isCanonicalUnsignedIntString = (value: unknown): value is string => {
+  if (typeof value !== 'string') return false
+  const len = value.length
+  if (len === 0) return false
+  const first = value.charCodeAt(0)
+  if (first === 48) return len === 1
+  if (first < 49 || first > 57) return false
+  for (let i = 1; i < len; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 48 || code > 57) return false
+  }
+  return true
+}
+
+export const compareCanonicalUnsignedInt = (left: string, right: string): number => {
+  if (left === right) return 0
+  if (left.length !== right.length) return left.length < right.length ? -1 : 1
+  return left < right ? -1 : 1
+}
+
 export const StrictNonEmptyStringSchema = Schema.String.check(
   Schema.makeFilter((value: string) => value.length > 0 && value.trim() === value, {
     expected: 'a non-empty string without surrounding whitespace',

@@ -18,12 +18,15 @@ import {
   HistoricalMarketArrivalSchema,
   advanceHistoricalMarketCursor,
   advanceHistoricalMarketCursorWithQuote,
+  advanceVerifiedHistoricalMarketCursorWithQuote,
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
+  isFastHistoricalMarketArrival,
   type HistoricalMarketArrival,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
+import { freezeEvidence } from '../immutable-evidence'
 import {
   OriginalCaptureDeliverySchema,
   SimulatedSnapshotSourceSchema,
@@ -37,6 +40,8 @@ import {
   SymbolSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  compareCanonicalUnsignedInt,
+  isCanonicalUnsignedIntString,
   strictParseOptions,
 } from '../schemas'
 import { compareCodePoint } from '../compare'
@@ -386,6 +391,46 @@ export const validateBacktestSourceManifest = (input: unknown) =>
 
 const decodeArrival = Schema.decodeUnknownEffect(HistoricalMarketArrivalSchema, strictParseOptions)
 
+interface PrecomputedBound {
+  readonly startOffset: string
+  readonly endOffsetExclusive: string
+  readonly endOffsetMinusOne: string
+}
+
+const splitUtf8ChunkLines = (
+  text: string,
+  remainder: string,
+): { readonly lines: string[]; readonly remainder: string } => {
+  const combined = remainder.length === 0 ? text : remainder + text
+  const lines: string[] = []
+  let start = 0
+  for (let idx = combined.indexOf('\n'); idx !== -1; idx = combined.indexOf('\n', start)) {
+    const end = idx > start && combined.charCodeAt(idx - 1) === 13 ? idx - 1 : idx
+    lines.push(combined.slice(start, end))
+    start = idx + 1
+  }
+  return { lines, remainder: combined.slice(start) }
+}
+
+const parseJsonValue = (
+  line: string,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly cause: unknown } => {
+  try {
+    return { ok: true, value: JSON.parse(line) }
+  } catch (cause) {
+    return { ok: false, cause }
+  }
+}
+
+const compareOffsetStr = (left: string, right: string): number =>
+  isCanonicalUnsignedIntString(left) && isCanonicalUnsignedIntString(right)
+    ? compareCanonicalUnsignedInt(left, right)
+    : BigInt(left) < BigInt(right)
+      ? -1
+      : BigInt(left) > BigInt(right)
+        ? 1
+        : 0
+
 const verifyBacktestSource = (path: string, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
   Effect.gen(function* () {
     const manifest = yield* Effect.fromResult(validateBacktestSourceManifest(input))
@@ -400,15 +445,26 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
     const bounds = new Map(
       manifest.positions.map((position) => [partitionKey(position.topic, position.partition), position]),
     )
+    const precomputedBounds = new Map<string, PrecomputedBound>(
+      manifest.positions.map((position) => [
+        partitionKey(position.topic, position.partition),
+        {
+          startOffset: position.startOffset,
+          endOffsetExclusive: position.endOffsetExclusive,
+          endOffsetMinusOne:
+            position.startOffset === position.endOffsetExclusive
+              ? ''
+              : String(BigInt(position.endOffsetExclusive) - 1n),
+        },
+      ]),
+    )
     const fs = yield* FileSystem.FileSystem
     // Keep a private, unlinked snapshot open through preflight and execution. Replacing or
     // changing the caller's path cannot substitute bytes after validation.
     const snapshotPath = yield* fs.makeTempFileScoped({ prefix: 'bayn-replay-source-' })
     const snapshot = yield* fs.open(snapshotPath, { flag: 'r+' })
     yield* fs.remove(snapshotPath)
-    yield* Stream.runForEach(fs.stream(path), (chunk) => snapshot.writeAll(chunk))
-    yield* snapshot.seek(0n, 'start')
-    const source = {
+    const source = freezeEvidence({
       runId,
       sourceManifestHash,
       deliveryModel: manifest.deliveryModel,
@@ -419,19 +475,190 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
       ...(manifest.regeneratedTechnicalFeaturesRecordedAtMs === undefined
         ? {}
         : { regeneratedTechnicalFeaturesRecordedAtMs: manifest.regeneratedTechnicalFeaturesRecordedAtMs }),
-    }
+    })
     const newCursor = () =>
       Effect.fromResult(
         createHistoricalMarketCursor(runId, manifest.marketSources, manifest.regeneratedFeaturesRecordedAtMs, source),
       )
-    const read = (initial?: HistoricalMarketCursor) => {
-      const original = manifest.deliveryModel.schemaVersion === 'bayn.original-capture-arrivals.v1'
-      let validationCursor = initial
-      const digest = createHash('sha256')
+    const original = manifest.deliveryModel.schemaVersion === 'bayn.original-capture-arrivals.v1'
+    const isArchiveReconstruction = manifest.transport === 'archive-reconstruction'
+    const validateLines = (
+      lines: readonly string[],
+      state: {
+        validationCursor: HistoricalMarketCursor | undefined
+        count: number
+        firstMs: number | undefined
+        last: HistoricalMarketArrival | undefined
+        offsets: Map<string, string>
+        lastTopic: string
+        lastPartition: number
+        lastOffset: string
+        lastAvailableAtMs: number
+      },
+    ): Effect.Effect<void, ReplaySourceFailure> =>
+      Effect.gen(function* () {
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!
+          const parsedJson = parseJsonValue(line)
+          if (!parsedJson.ok) return yield* fail('Invalid arrival JSON', parsedJson.cause)
+          const json = parsedJson.value
+          let event: HistoricalMarketArrival
+          if (!original && isFastHistoricalMarketArrival(json)) {
+            event = json
+          } else {
+            event = yield* decodeArrival(json).pipe(
+              Effect.mapError((cause) => fail('Cannot verify retained replay source', cause)),
+            )
+          }
+          if ('receipt' in event && (!original || event.schemaVersion !== 'bayn.original-market-arrival.v2'))
+            return yield* fail('Original receipt export requires a separately qualified capture manifest')
+          if (original) {
+            if (!('schemaVersion' in event) || event.schemaVersion !== 'bayn.original-market-arrival.v2')
+              return yield* fail('Original capture cannot contain legacy arrival records')
+            if (event.receipt.tombstone || event.receipt.reason === 'assignment-invalidated')
+              return yield* fail('Original replay source includes termination of its native consumer epoch')
+            if (state.validationCursor !== undefined)
+              state.validationCursor = yield* Effect.fromResult(
+                advanceHistoricalMarketCursor(state.validationCursor, event),
+              ).pipe(Effect.mapError((cause) => fail('Cannot verify retained replay source', cause)))
+          }
+          const rec = event.record
+          const key = partitionKey(rec.topic, rec.partition)
+          const bound = precomputedBounds.get(key)
+          const previous = state.offsets.get(key)
+          if (
+            bound === undefined ||
+            compareOffsetStr(rec.offset, bound.startOffset) < 0 ||
+            compareOffsetStr(rec.offset, bound.endOffsetExclusive) >= 0
+          )
+            return yield* fail('Arrival is outside frozen source partition bounds')
+          if (!original && previous === undefined && rec.offset !== bound.startOffset)
+            return yield* fail('Source omits the first data record of a declared partition cut')
+          // Archive envelopes retain original coordinates, not every record in the underlying Kafka log.
+          // The separately hashed reconstruction receipt explicitly limits completeness to retained rows.
+          if (!isArchiveReconstruction && !original && previous !== undefined) {
+            if (BigInt(rec.offset) !== BigInt(previous) + 1n)
+              return yield* fail('Source partition cuts must contain every consecutive source offset')
+          }
+          if (
+            state.last !== undefined &&
+            (original
+              ? compareArrivalPositions(arrivalPosition(state.last), arrivalPosition(event)) > 0
+              : event.availableAtMs < state.lastAvailableAtMs ||
+                (event.availableAtMs === state.lastAvailableAtMs &&
+                  (rec.topic < state.lastTopic ||
+                    (rec.topic === state.lastTopic &&
+                      (rec.partition < state.lastPartition ||
+                        (rec.partition === state.lastPartition &&
+                          compareOffsetStr(rec.offset, state.lastOffset) < 0))))))
+          )
+            return yield* fail('Source arrivals reverse time or repeat/reverse a source coordinate')
+          if (
+            previous !== undefined &&
+            (original ? compareOffsetStr(rec.offset, previous) < 0 : compareOffsetStr(rec.offset, previous) <= 0)
+          )
+            return yield* fail('Source arrivals reverse time or repeat/reverse a source coordinate')
+          state.count++
+          if (state.firstMs === undefined) state.firstMs = event.availableAtMs
+          state.last = event
+          state.lastAvailableAtMs = event.availableAtMs
+          state.lastTopic = rec.topic
+          state.lastPartition = rec.partition
+          state.lastOffset = rec.offset
+          state.offsets.set(key, rec.offset)
+        }
+      })
+
+    // Single-pass preflight: copy raw bytes into the private unlinked snapshot while hashing,
+    // decompressing, and validating every arrival in chunked synchronous loops.
+    const digest = createHash('sha256')
+    const decoder = new TextDecoder('utf-8')
+    let remainder = ''
+    const validationState = {
+      validationCursor: (yield* newCursor()) as HistoricalMarketCursor | undefined,
+      count: 0,
+      firstMs: undefined as number | undefined,
+      last: undefined as HistoricalMarketArrival | undefined,
+      offsets: new Map<string, string>(),
+      lastTopic: '',
+      lastPartition: 0,
+      lastOffset: '0',
+      lastAvailableAtMs: 0,
+    }
+    yield* fs.stream(path).pipe(
+      Stream.tap((chunk) =>
+        snapshot.writeAll(chunk).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              digest.update(chunk)
+            }),
+          ),
+        ),
+      ),
+      NodeStream.pipeThroughDuplex({
+        evaluate: () => createGunzip(),
+        onError: (cause) => fail('Invalid compressed backtest source', cause),
+      }),
+      Stream.runForEach((chunk) => {
+        const text = decoder.decode(chunk, { stream: true })
+        const split = splitUtf8ChunkLines(text, remainder)
+        remainder = split.remainder
+        return split.lines.length === 0 ? Effect.void : validateLines(split.lines, validationState)
+      }),
+      Effect.andThen(
+        Effect.suspend(() => {
+          const tail = remainder + decoder.decode()
+          if (tail.length === 0) return Effect.void
+          const finalLine = tail.endsWith('\r') ? tail.slice(0, -1) : tail
+          return validateLines([finalLine], validationState)
+        }),
+      ),
+      Effect.andThen(
+        Effect.suspend(() =>
+          validationState.count !== manifest.recordCount ||
+          validationState.firstMs !== manifest.firstAvailableAtMs ||
+          validationState.last?.availableAtMs !== manifest.lastAvailableAtMs ||
+          (!original &&
+            manifest.positions.some((bound) => {
+              const key = partitionKey(bound.topic, bound.partition)
+              const pre = precomputedBounds.get(key)!
+              return bound.startOffset === bound.endOffsetExclusive
+                ? validationState.offsets.has(key)
+                : validationState.offsets.get(key) !== pre.endOffsetMinusOne
+            })) ||
+          digest.digest('hex') !== manifest.dataSha256
+            ? Effect.fail(fail('Source bytes, record count, or availability bounds differ from the frozen manifest'))
+            : Effect.void,
+        ),
+      ),
+      Effect.withSpan('bayn.backtest.source-preflight'),
+    )
+    yield* snapshot.seek(0n, 'start')
+
+    const read = () => {
       let count = 0
       let firstMs: number | undefined
       let last: HistoricalMarketArrival | undefined
-      const offsets = new Map<string, string>()
+      const readerDecoder = new TextDecoder('utf-8')
+      let readerRemainder = ''
+      let flushed = false
+      const parseLines = (
+        lines: readonly string[],
+      ): Effect.Effect<readonly HistoricalMarketArrival[], ReplaySourceFailure> =>
+        Effect.try({
+          try: () => {
+            const parsed: HistoricalMarketArrival[] = []
+            for (let i = 0; i < lines.length; i++) {
+              const event = JSON.parse(lines[i]!) as HistoricalMarketArrival
+              count++
+              if (firstMs === undefined) firstMs = event.availableAtMs
+              last = event
+              parsed.push(event)
+            }
+            return parsed
+          },
+          catch: (cause) => fail('Invalid arrival JSON', cause),
+        })
       const stream = Stream.fromPull(
         Effect.succeed(
           snapshot
@@ -441,87 +668,41 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
             ),
         ),
       ).pipe(
-        Stream.tap((chunk) =>
-          Effect.sync(() => {
-            digest.update(chunk)
-          }),
-        ),
         NodeStream.pipeThroughDuplex({
           evaluate: () => createGunzip(),
           onError: (cause) => fail('Invalid compressed backtest source', cause),
         }),
-        Stream.decodeText({ encoding: 'utf-8' }),
-        Stream.splitLines,
-        Stream.mapEffect((line) =>
-          Effect.gen(function* () {
-            const json = yield* Effect.try({
-              try: (): unknown => JSON.parse(line),
-              catch: (cause) => fail('Invalid arrival JSON', cause),
-            })
-            const event = yield* decodeArrival(json)
-            if ('receipt' in event && (!original || event.schemaVersion !== 'bayn.original-market-arrival.v2'))
-              return yield* fail('Original receipt export requires a separately qualified capture manifest')
-            if (original) {
-              if (!('schemaVersion' in event) || event.schemaVersion !== 'bayn.original-market-arrival.v2')
-                return yield* fail('Original capture cannot contain legacy arrival records')
-              if (event.receipt.tombstone || event.receipt.reason === 'assignment-invalidated')
-                return yield* fail('Original replay source includes termination of its native consumer epoch')
-              // During replay the consumer projects each event at its visibility boundary.
-              if (validationCursor !== undefined)
-                validationCursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(validationCursor, event))
-            }
-            const key = partitionKey(event.record.topic, event.record.partition)
-            const bound = bounds.get(key)
-            const offset = BigInt(event.record.offset)
-            const previous = offsets.get(key)
-            if (bound === undefined || offset < BigInt(bound.startOffset) || offset >= BigInt(bound.endOffsetExclusive))
-              return yield* fail('Arrival is outside frozen source partition bounds')
-            if (!original && previous === undefined && offset !== BigInt(bound.startOffset))
-              return yield* fail('Source omits the first data record of a declared partition cut')
-            // Archive envelopes retain original coordinates, not every record in the underlying Kafka log.
-            // The separately hashed reconstruction receipt explicitly limits completeness to retained rows.
-            if (
-              manifest.transport !== 'archive-reconstruction' &&
-              !original &&
-              previous !== undefined &&
-              offset !== BigInt(previous) + 1n
-            )
-              return yield* fail('Source partition cuts must contain every consecutive source offset')
-            if (
-              (last !== undefined && compareArrivalPositions(arrivalPosition(last), arrivalPosition(event)) > 0) ||
-              (previous !== undefined && (original ? offset < BigInt(previous) : offset <= BigInt(previous)))
-            )
-              return yield* fail('Source arrivals reverse time or repeat/reverse a source coordinate')
-            count++
-            firstMs ??= event.availableAtMs
-            last = event
-            offsets.set(key, event.record.offset)
-            return event
-          }),
+        Stream.mapEffect((chunk) => {
+          const text = readerDecoder.decode(chunk, { stream: true })
+          const split = splitUtf8ChunkLines(text, readerRemainder)
+          readerRemainder = split.remainder
+          return split.lines.length === 0
+            ? Effect.succeed([] as readonly HistoricalMarketArrival[])
+            : parseLines(split.lines)
+        }),
+        Stream.concat(
+          Stream.fromEffect(
+            Effect.suspend(() => {
+              if (flushed) return Effect.succeed([] as readonly HistoricalMarketArrival[])
+              flushed = true
+              const tail = readerRemainder + readerDecoder.decode()
+              if (tail.length === 0) return Effect.succeed([] as readonly HistoricalMarketArrival[])
+              const finalLine = tail.endsWith('\r') ? tail.slice(0, -1) : tail
+              return parseLines([finalLine])
+            }),
+          ),
         ),
+        Stream.filter((batch) => batch.length > 0),
       )
       const verify = Effect.suspend(() =>
         count !== manifest.recordCount ||
         firstMs !== manifest.firstAvailableAtMs ||
-        last?.availableAtMs !== manifest.lastAvailableAtMs ||
-        (!original &&
-          manifest.positions.some((bound) =>
-            bound.startOffset === bound.endOffsetExclusive
-              ? offsets.has(partitionKey(bound.topic, bound.partition))
-              : offsets.get(partitionKey(bound.topic, bound.partition)) !==
-                String(BigInt(bound.endOffsetExclusive) - 1n),
-          )) ||
-        digest.digest('hex') !== manifest.dataSha256
+        last?.availableAtMs !== manifest.lastAvailableAtMs
           ? Effect.fail(fail('Source bytes, record count, or availability bounds differ from the frozen manifest'))
           : Effect.void,
       )
       return { stream, verify }
     }
-    const preflight = read(yield* newCursor())
-    yield* Stream.runDrain(preflight.stream).pipe(
-      Effect.andThen(preflight.verify),
-      Effect.withSpan('bayn.backtest.source-preflight'),
-    )
     // All readers share one unlinked file descriptor and must have exclusive use of its offset.
     let inUse = false
     const reserve = Effect.suspend(() => {
@@ -532,7 +713,7 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
     const release = () => {
       inUse = false
     }
-    return { manifest, source, bounds, snapshot, newCursor, read, reserve, release }
+    return { manifest, source, bounds, snapshot, original, newCursor, read, reserve, release }
   }).pipe(Effect.mapError((cause) => fail('Cannot verify retained replay source', cause)))
 
 const openReplay = (tape: Effect.Success<ReturnType<typeof verifyBacktestSource>>) =>
@@ -570,11 +751,17 @@ const openReplay = (tape: Effect.Success<ReturnType<typeof verifyBacktestSource>
               pending.splice(0, pendingIndex)
               pendingIndex = 0
             }
-            pending.push(...chunk)
+            for (let b = 0; b < chunk.length; b++) {
+              const batch = chunk[b]!
+              for (let j = 0; j < batch.length; j++) pending.push(batch[j]!)
+            }
           }
         }
         return pending[pendingIndex + ahead]
       })
+    const advanceEvent = tape.original
+      ? advanceHistoricalMarketCursorWithQuote
+      : advanceVerifiedHistoricalMarketCursorWithQuote
     const peekNext = peek()
     const advanceTo = (
       atMs: number,
@@ -610,16 +797,21 @@ const openReplay = (tape: Effect.Success<ReturnType<typeof verifyBacktestSource>
           const consumesSource = beforeCut() && (next === undefined ? !ended : next.availableAtMs <= atMs)
           const consume = Effect.gen(function* () {
             while (beforeCut()) {
-              const next = yield* peekNext
-              if (next === undefined || next.availableAtMs > atMs) break
-              const advanced = yield* Effect.fromResult(advanceHistoricalMarketCursorWithQuote(cursor, next))
-              cursor = advanced.cursor
+              let item = pending[pendingIndex]
+              if (item === undefined) {
+                item = yield* peekNext
+                if (item === undefined) break
+              }
+              if (item.availableAtMs > atMs) break
+              const advanced = advanceEvent(cursor, item)
+              if (Result.isFailure(advanced)) return yield* advanced.failure
+              cursor = advanced.success.cursor
               pendingIndex++
               arrivalRevision++
               if (publishBroker && brokerObserver !== undefined) {
-                yield* brokerObserver(next.availableAtMs, advanced.acceptedQuote)
+                yield* brokerObserver(item.availableAtMs, advanced.success.acceptedQuote)
               }
-              if (onVisibleArrival !== undefined) onVisibleArrival(next, cursor)
+              if (onVisibleArrival !== undefined) onVisibleArrival(item, cursor)
             }
           })
           // Empty time advances do no fixture I/O. Broker deadline work still runs on the measured clock.

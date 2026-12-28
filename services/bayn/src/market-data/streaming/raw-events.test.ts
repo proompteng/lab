@@ -185,3 +185,70 @@ test('property: every live IEX roster rotation respects the Basic cap across all
     ),
   )
 })
+
+test('fast equity decoder rejects invalid optional source, seq, crossed quotes, bad OHLC, bad VWAP, and timestamp skew identically', () => {
+  const at = '2026-09-11T14:00:02.000Z'
+  const frozenUniverse: StreamingUniverse = Object.freeze({
+    ...universe,
+    symbols: Object.freeze(['AAPL']),
+  })
+  const makeQuote = (overrides: Record<string, unknown>, payloadOverrides: Record<string, unknown> = {}) => ({
+    version: 2,
+    provider: 'alpaca',
+    feed: 'iex',
+    delayClass: 'real_time_exchange_only',
+    marketSession: 'regular',
+    channel: 'quotes',
+    symbol: 'AAPL',
+    eventTs: at,
+    ingestTs: at,
+    ...overrides,
+    payload: { t: at, bp: 200, ap: 200.01, bs: 100, as: 100, ...payloadOverrides },
+  })
+  const valid = decodeRawMarketRecord(
+    {
+      topic: 'quotes',
+      partition: 0,
+      offset: '1',
+      timestampMs: Date.parse(at),
+      value: JSON.stringify(makeQuote({ source: 'iex', seq: 1 })),
+    },
+    frozenUniverse,
+  )
+  expect(Result.isSuccess(valid) && valid.success.kind).toBe(RawMarketEventKind.Quote)
+
+  const invalidRecords = [
+    { topic: 'quotes', partition: 0, offset: '1', value: JSON.stringify(makeQuote({ source: 123 })) },
+    { topic: 'quotes', partition: 0, offset: '1', value: JSON.stringify(makeQuote({ seq: 0 })) },
+    { topic: 'quotes', partition: 0, offset: '1', value: JSON.stringify(makeQuote({ seq: 1.5 })) },
+    { topic: 'quotes', partition: 0, offset: '1', value: JSON.stringify(makeQuote({}, { bp: 201, ap: 200 })) },
+    {
+      topic: 'quotes',
+      partition: 0,
+      offset: '1',
+      timestampMs: Date.parse(at) + 5_001,
+      value: JSON.stringify(makeQuote({})),
+    },
+    {
+      topic: 'bars',
+      partition: 0,
+      offset: '1',
+      value: JSON.stringify({
+        ...makeQuote({ channel: 'bars' }),
+        payload: { t: at, o: 100, h: 99, l: 98, c: 99, v: 10, vw: 98.5 },
+      }),
+    },
+    {
+      topic: 'bars',
+      partition: 0,
+      offset: '1',
+      value: JSON.stringify({
+        ...makeQuote({ channel: 'bars' }),
+        payload: { t: at, o: 100, h: 101, l: 99, c: 100, v: 10, vw: 102 },
+      }),
+    },
+  ]
+  for (const rec of invalidRecords) {
+    expect(Result.isFailure(decodeRawMarketRecord(rec, frozenUniverse))).toBe(true)
+  }
+})

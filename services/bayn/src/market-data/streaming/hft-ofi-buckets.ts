@@ -12,7 +12,12 @@ import {
 } from '../../jev/hft-ofi-gate'
 import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
 import { quantityFromNumber, quantityScale } from '../../quantity'
-import { isUtcSourceTimestamp, PositiveIntegerSchema, SymbolSchema } from '../../schemas'
+import {
+  compareCanonicalUnsignedInt,
+  isCanonicalUnsignedIntString,
+  isUtcSourceTimestamp,
+  PositiveIntegerSchema,
+} from '../../schemas'
 import type { IntradayQuote, IntradayTrade } from '../intraday/model'
 import { intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 
@@ -27,9 +32,18 @@ const MAX_SAFE_PRICE_WHOLE = 9_000_000_000
 const MAX_BUCKET_DURATION_MS = 60_000
 const MAX_BUCKETS_PER_SYMBOL = 120
 const MAX_SOURCE_PARTITION = 2_147_483_647
-const UNSIGNED_INT_PATTERN = /^(?:0|[1-9][0-9]*)$/
+const INSTRUMENT_SYMBOL_PATTERN = /^(?!(?:BTCUSD|ETHUSD|SOLUSD)$)(?:[A-Z][A-Z0-9.-]{0,15}|(?:BTC|ETH|SOL)\/USD)$/
 
-const isSymbol = Schema.is(SymbolSchema)
+const isSymbol = (value: string): boolean => INSTRUMENT_SYMBOL_PATTERN.test(value)
+const cachedDurationNanos = new Map<number, bigint>()
+const durationNanos = (ms: number): bigint => {
+  let nanos = cachedDurationNanos.get(ms)
+  if (nanos === undefined) {
+    nanos = millisecondsAsNanos(ms)
+    cachedDurationNanos.set(ms, nanos)
+  }
+  return nanos
+}
 
 export const HftOfiBucketConfigSchema = Schema.Struct({
   bucketDurationMs: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_BUCKET_DURATION_MS)),
@@ -244,7 +258,7 @@ const isValidCoordinate = (coordinate: HftOfiSourceCoordinate | undefined): bool
     Number.isSafeInteger(coordinate.sourcePartition) &&
     coordinate.sourcePartition >= 0 &&
     coordinate.sourcePartition <= MAX_SOURCE_PARTITION &&
-    UNSIGNED_INT_PATTERN.test(coordinate.sourceOffset)
+    isCanonicalUnsignedIntString(coordinate.sourceOffset)
   )
 }
 
@@ -256,7 +270,7 @@ const isCoordinateOutOfOrder = (
   if (prev.sourceTopic !== curr.sourceTopic) return false
   if (curr.sourcePartition !== prev.sourcePartition) return curr.sourcePartition < prev.sourcePartition
   if (curr.sourceOffset === prev.sourceOffset) return true
-  return BigInt(curr.sourceOffset) <= BigInt(prev.sourceOffset)
+  return compareCanonicalUnsignedInt(curr.sourceOffset, prev.sourceOffset) <= 0
 }
 
 const isValidAvailableAtMs = (availableAtMs: number): boolean =>
@@ -333,7 +347,7 @@ export const incorporateHftOfiQuoteTick = (state: HftOfiProjection, tick: HftOfi
           tick,
         )
 
-  const bucketDurationNanos = millisecondsAsNanos(state.bucketDurationMs)
+  const bucketDurationNanos = durationNanos(state.bucketDurationMs)
   const bucketStartNanos = (tick.eventAtNanos / bucketDurationNanos) * bucketDurationNanos
   const bucketStartNanosText = bucketStartNanos.toString()
   const bidPriceMicrosText = tick.bidPriceMicros.toString()
@@ -424,7 +438,7 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
     tick.sizeAtoms,
   )
 
-  const bucketDurationNanos = millisecondsAsNanos(state.bucketDurationMs)
+  const bucketDurationNanos = durationNanos(state.bucketDurationMs)
   const bucketStartNanos = (tick.eventAtNanos / bucketDurationNanos) * bucketDurationNanos
   const bucketStartNanosText = bucketStartNanos.toString()
   const prevBuckets = prev?.buckets ?? []
