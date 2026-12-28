@@ -631,13 +631,14 @@ def validate(targets):
         "webauthnAuthenticate.js": "resources/js/webauthnAuthenticate.js",
         "webauthn-authenticate.ftl": "webauthn-authenticate.ftl",
         "template.ftl": "template.ftl",
-        "tengri.css": "resources/css/tengri.css",
+        "desktop.css": "resources/css/desktop.css",
         "messages_en.properties": "messages/messages_en.properties",
-        "fruit-pear.svg": "resources/img/fruit-pear.svg",
-        "wallpaper.webp": "resources/img/wallpaper.webp",
+        "cherries.svg": "resources/img/cherries.svg",
+        "circle-user-round.svg": "resources/img/circle-user-round.svg",
+        "desktop.webp": "resources/img/desktop.webp",
         "GeistSans.woff2": "resources/fonts/GeistSans.woff2",
         "OFL.txt": "resources/fonts/OFL.txt",
-        "pictogrammers-LICENSE.txt": "resources/img/pictogrammers-LICENSE.txt",
+        "lucide-LICENSE.txt": "resources/img/lucide-LICENSE.txt",
     }
     require(
         theme["items"]
@@ -645,8 +646,13 @@ def validate(targets):
         "keycloak: branded assets must use the paths imported by the login templates",
     )
     theme_root = Path("argocd/applications/keycloak/tengri/theme/login")
+    require(
+        (theme_root / "resources/img/desktop.webp").read_bytes()
+        == Path("apps/landing/public/tengri/wallpaper.webp").read_bytes(),
+        "keycloak: passkey screens must use the Tengri desktop wallpaper",
+    )
     theme_config = resource(targets, "keycloak", "ConfigMap", theme["name"])
-    binary_assets = {"wallpaper.webp", "GeistSans.woff2"}
+    binary_assets = {"desktop.webp", "GeistSans.woff2"}
     require(
         theme_config["data"]
         == {
