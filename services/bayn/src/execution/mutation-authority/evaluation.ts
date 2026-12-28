@@ -14,11 +14,10 @@ import {
   maximumAbsoluteExposureAcrossPendingFills,
   ocoOrderGroupKey,
   signedIntentNotional,
-  sumGroupedWorstCase,
   symbolQuantityEnvelopeAfterPendingOrders,
   validatePendingSellCoverage,
-  type PendingSymbolExposure,
 } from './order-pricing'
+import { pendingExposureBySymbol, type PendingOrderAmount } from '../pending-exposure'
 
 export const validateExecutionCapitalLimits = (
   authority: MutationExecutionAuthority,
@@ -53,13 +52,7 @@ export const validateExecutionCapitalLimits = (
       (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.marketValueMicros),
     )
   }
-  const pendingEntriesBySymbol = new Map<
-    string,
-    {
-      readonly buys: { readonly group: string | undefined; readonly amount: bigint }[]
-      readonly sells: { readonly group: string | undefined; readonly amount: bigint }[]
-    }
-  >()
+  const pendingOrders: PendingOrderAmount[] = []
   for (const order of snapshot.openOrders) {
     const notional = openOrderNotionals.get(order.brokerOrderId)
     if (notional === undefined) {
@@ -69,19 +62,16 @@ export const validateExecutionCapitalLimits = (
         symbol: order.symbol,
       })
     }
-    const bucket = pendingEntriesBySymbol.get(order.symbol) ?? { buys: [], sells: [] }
-    const entry = { group: ocoOrderGroupKey(order), amount: absolute(notional) }
-    if (notional > 0n) bucket.buys.push(entry)
-    else bucket.sells.push(entry)
-    pendingEntriesBySymbol.set(order.symbol, bucket)
-  }
-  const pendingBySymbol = new Map<string, PendingSymbolExposure>()
-  for (const [symbol, bucket] of pendingEntriesBySymbol) {
-    pendingBySymbol.set(symbol, {
-      buyMicros: sumGroupedWorstCase(bucket.buys),
-      sellMicros: sumGroupedWorstCase(bucket.sells),
+    pendingOrders.push({
+      symbol: order.symbol,
+      side: notional > 0n ? 'BUY' : 'SELL',
+      amount: absolute(notional),
+      group: ocoOrderGroupKey(order),
+      remainingAtoms:
+        order.quantityAtoms === undefined ? undefined : BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms),
     })
   }
+  const pendingBySymbol = pendingExposureBySymbol(snapshot.positions, pendingOrders)
 
   const quantityEnvelope = symbolQuantityEnvelopeAfterPendingOrders(intent, snapshot)
   if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)

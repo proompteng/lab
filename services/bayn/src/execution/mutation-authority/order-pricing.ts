@@ -9,6 +9,7 @@ import {
 import { orderPriceBoundaryMicros } from '../../broker/alpaca-mutations/decisions'
 import { quantityScale } from '../../quantity'
 import { OrderSide as IntentOrderSide, OrderType, type Intent } from '../contracts'
+import { sumGroupedWorstCase } from '../pending-exposure'
 import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 
 const microsPerUnit = 1_000_000_000n
@@ -141,24 +142,6 @@ export const ocoOrderGroupKey = (
     : order.orderClass === BrokerOrderClass.OneCancelsOther
       ? order.brokerOrderId
       : undefined
-
-export const sumGroupedWorstCase = (
-  entries: readonly { readonly group: string | undefined; readonly amount: bigint }[],
-): bigint => {
-  const byGroup = new Map<string, bigint>()
-  let ungrouped = 0n
-  for (const { group, amount } of entries) {
-    if (group === undefined) {
-      ungrouped += amount
-    } else {
-      const current = byGroup.get(group) ?? 0n
-      if (amount > current) byGroup.set(group, amount)
-    }
-  }
-  let total = ungrouped
-  for (const value of byGroup.values()) total += value
-  return total
-}
 
 export const symbolQuantityEnvelopeAfterPendingOrders = (
   intent: Intent,

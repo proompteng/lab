@@ -426,6 +426,7 @@ const failureTag = (exit: Awaited<ReturnType<typeof runLiveSubmit>>['exit']): st
 
 test.each([
   'eligible',
+  'covered-long',
   'borrow-revoked',
   'shorting-disabled',
   'configuration-disabled',
@@ -446,7 +447,11 @@ test.each([
   const refreshAccount =
     scenario === 'fresh-account-with-older-projection' || scenario === 'cash-changed-after-projection'
   const projectedAt = refreshAccount ? '2026-07-28T14:29:27.976Z' : scenario === 'stale-account' ? stale : at
-  const expectedSubmit = scenario === 'eligible' || scenario === 'fresh-account-with-older-projection' || covering
+  const expectedSubmit =
+    scenario === 'eligible' ||
+    scenario === 'covered-long' ||
+    scenario === 'fresh-account-with-older-projection' ||
+    covering
   const observed = await runLiveSubmit({
     environment: BrokerEnvironment.Sandbox,
     grant,
@@ -492,6 +497,41 @@ test.each([
         scenario === 'stale-asset' ? stale : at,
       ),
     ),
+    ...(scenario === 'covered-long'
+      ? {
+          positions: [position({ symbol: 'NVDA', observedAt: at })],
+          maxNetExposureMicros: '100000000',
+          openOrders: [
+            order(
+              {
+                symbol: 'NVDA',
+                side: BrokerOrderSide.Sell,
+                brokerOrderId: 'profit',
+                parentBrokerOrderId: 'parent',
+                orderType: BrokerOrderType.Limit,
+                limitPriceMicros: '115000000',
+                observedAt: at,
+              },
+              ['notionalMicros'],
+            ),
+            order(
+              {
+                symbol: 'NVDA',
+                side: BrokerOrderSide.Sell,
+                brokerOrderId: 'stop',
+                clientOrderId: 'stop',
+                parentBrokerOrderId: 'parent',
+                orderType: BrokerOrderType.StopLimit,
+                status: OrderStatus.Held,
+                stopPriceMicros: '98000000',
+                limitPriceMicros: '97000000',
+                observedAt: at,
+              },
+              ['notionalMicros'],
+            ),
+          ],
+        }
+      : {}),
     ...(covering
       ? {
           positions: [
@@ -958,6 +998,56 @@ describe('final broker mutation authority', () => {
     expect(failureTag(observed.exit)).toBe('NetExposureLimitExceeded')
     expect(observed.submits).toBe(0)
   })
+
+  test.each([false, true])(
+    'a covered short closes to flat at any exit price without consuming extra buying power (OCO=%s)',
+    async (oco) => {
+      const held = position({
+        symbol: 'NVDA',
+        side: PositionSide.Short,
+        quantityAtoms: '-1000000000',
+        marketValueMicros: '-100000000',
+        costBasisMicros: '-100000000',
+      })
+      const profit = order(
+        {
+          symbol: held.symbol,
+          brokerOrderId: 'tp',
+          orderType: BrokerOrderType.Limit,
+          ...(oco ? { orderClass: OrderClass.OneCancelsOther } : { parentBrokerOrderId: 'parent' }),
+          limitPriceMicros: '85000000',
+        },
+        ['notionalMicros'],
+      )
+      const stop = order(
+        {
+          symbol: held.symbol,
+          brokerOrderId: 'sl',
+          clientOrderId: 'stop',
+          orderType: BrokerOrderType.StopLimit,
+          parentBrokerOrderId: oco ? 'tp' : 'parent',
+          status: OrderStatus.Held,
+          limitPriceMicros: '103000000',
+          stopPriceMicros: '102000000',
+        },
+        ['notionalMicros'],
+      )
+      const input = {
+        environment: BrokerEnvironment.Sandbox,
+        brokerAccount: account({ buyingPowerMicros: '100000000', shortingEnabled: true }),
+        assetOverrides: { equityShort: { marginable: true, shortable: true, easyToBorrow: true } },
+        positions: [held],
+        openOrders: [profit, stop],
+        maxNetExposureMicros: '100000000',
+      }
+      expect((await runLiveSubmit(input)).submits).toBe(1)
+      const aboveCap = await runLiveSubmit({ ...input, maxNetExposureMicros: '99999999' })
+      expect(failureTag(aboveCap.exit)).toBe('NetExposureLimitExceeded')
+      expect(aboveCap.submits).toBe(0)
+      const noFunding = await runLiveSubmit({ ...input, brokerAccount: account({ buyingPowerMicros: '99999999' }) })
+      expect(failureTag(noFunding.exit)).toBe('BuyingPowerExceeded')
+    },
+  )
 
   test('keeps a reducing sell eligible when refreshed broker buying power is exhausted', async () => {
     const observed = await runLiveSubmit({
