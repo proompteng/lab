@@ -10,6 +10,8 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { tryReadSipShadowParityReport } from '@/tools/market-data/verify-sip-vs-iex-shadow'
 import { measureReentries } from './reentry'
+import { measurePositionGains } from './position-gains'
+import type { readGainQuotes } from './gain-quotes'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
 import { measurePressure } from './pressure'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
@@ -37,6 +39,7 @@ export interface DailyReceipts {
 }
 
 export interface ScorePaperDayOptions<E = unknown, R = HttpClient.HttpClient> {
+  readonly gainQuotes?: typeof readGainQuotes
   readonly xenonMarket?: XenonParityMarketReaders<E, R>
 }
 
@@ -309,9 +312,17 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     positions.every(
       (row) => row.openingQuantity === '0' && row.lastLedgerQuantity === '0' && row.lastBrokerQuantity === '0',
     )
-  const { sip, v53Ct50Shadow } = yield* Effect.all(
+  const { sip, v53Ct50Shadow, positionGains } = yield* Effect.all(
     {
       sip: compareFills(session),
+      positionGains: measurePositionGains(
+        daily.strategyProtocol,
+        session,
+        analyzedSession,
+        episodes,
+        flatToFlat,
+        options?.gainQuotes,
+      ),
       v53Ct50Shadow: measureV53Ct50Shadow(
         daily.intradayAccountId,
         { ...session, flatToFlat, evidence },
@@ -358,6 +369,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
     ...(openingObserve === undefined ? {} : { openingObserve }),
     ...(rollingXenonCostShadow === undefined ? {} : { rollingXenonCostShadow }),
+    ...(positionGains === undefined ? {} : { positionGains }),
     ...(rollingClusterShadow === undefined ? {} : { rollingClusterShadow }),
     ...(analyzedSession.evidenceDriftShadow === undefined
       ? {}

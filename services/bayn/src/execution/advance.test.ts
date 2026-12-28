@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Effect, Exit, Logger, References, Tracer } from 'effect'
+import { Effect, Exit, Logger, References, Schema, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { CycleRunnerError, type CycleRunResult } from '../cycle/runner/model'
+import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import { withObservedStage } from '../telemetry'
@@ -346,6 +347,44 @@ describe('advanceExecutionOnce', () => {
     )
     expect(holding).toMatchObject({ _tag: 'Waiting', observation })
     expect(settling.receiptHash).not.toBe(holding.receiptHash)
+  })
+
+  test('concurrent hold marks cannot alter the execution receipt or include unseen prices', async () => {
+    const observedAt = '2026-08-13T17:00:01.000Z'
+    const observation = {
+      result: 'SUCCESS',
+      outcome: 'RECOVERED',
+      recoveryAction: 'WAITING',
+      waitReason: 'JEV_POSITION_HELD',
+      observedAt,
+    } as const
+    const mark = {
+      entryId: '1'.repeat(64),
+      symbol: 'NVDA',
+      side: 'BUY',
+      observedAt,
+      eventAt: '2026-08-13T17:00:00.999999998Z',
+      ingestedAt: '2026-08-13T17:00:00.999999999Z',
+      priceMicros: '140350000',
+      displayedShares: 300,
+    } as const
+    const original = await Effect.runPromise(advanceExecutionOnce(command, driver(observation)))
+    const withMark = await Effect.runPromise(
+      advanceExecutionOnce(command, driver({ ...observation, positionMarks: [mark] })),
+    )
+    if (original.observation.result !== 'SUCCESS') throw new Error('expected previous successful pass')
+    expect(withMark).toEqual({ ...original, observation: { ...original.observation, positionMarks: [mark] } })
+    const valid = Schema.is(RetainedAutonomousCyclePassObservationSchema)
+    expect(valid(withMark.observation)).toBe(true)
+    for (const positionMarks of [
+      [mark, mark],
+      [{ ...mark, ingestedAt: '2026-08-13T17:00:01.000000001Z' }],
+      [{ ...mark, ingestedAt: '2026-08-13T17:00:00.999999997Z' }],
+      [{ ...mark, observedAt: '2026-08-13T17:00:01.001Z' }],
+      [{ ...mark, displayedShares: 0 }],
+      [{ ...mark, priceMicros: '0' }],
+    ])
+      expect(valid({ ...observation, positionMarks })).toBe(false)
   })
 
   test('a pending broker cut remains a waiting receipt after the transient result is discarded', async () => {
