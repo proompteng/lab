@@ -7,9 +7,7 @@ import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
-import { makeSessionAssetRead } from './asset-cache'
 import { makeSessionMarketCalendarRead } from './calendar-cache'
-import { propagateEntryAssetCooldown } from './http'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
 import {
   OrderClass,
@@ -850,22 +848,14 @@ export const makeProjectedBrokerRead = (
   Effect.gen(function* () {
     const observations = yield* BrokerObservations
     const calendarCache = yield* makeSessionMarketCalendarRead(fresh.marketCalendar)
-    const assetCache = yield* makeSessionAssetRead(fresh.assetBySymbol)
-    const trackedFresh: BrokerReadShape = {
-      ...fresh,
-      assetBySymbol: assetCache.readFresh,
-    }
-    propagateEntryAssetCooldown(fresh, trackedFresh)
     const cached = observations.readState
-    const mutationInvalidate = calendarCache.invalidate.pipe(Effect.andThen(observations.invalidate.pipe(Effect.orDie)))
-    const invalidate = assetCache.invalidate.pipe(Effect.andThen(mutationInvalidate))
+    const invalidate = calendarCache.invalidate.pipe(Effect.andThen(observations.invalidate.pipe(Effect.orDie)))
     return {
       ...fresh,
-      assetBySymbol: assetCache.read,
       marketCalendar: calendarCache.read,
       projection: {
         healthSnapshot: cached,
-        fresh: trackedFresh,
+        fresh,
         invalidate,
         reconciliationSnapshot: observations.readForReconciliation.pipe(
           Effect.map(({ observation, ...cut }) => ({ snapshot: observation.snapshot, ...cut })),
@@ -883,7 +873,7 @@ export const makeProjectedBrokerRead = (
             })),
           ),
         withMutation: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-          mutationInvalidate.pipe(Effect.andThen(effect), Effect.ensuring(mutationInvalidate)),
+          invalidate.pipe(Effect.andThen(effect), Effect.ensuring(invalidate)),
       },
       account: cached.pipe(Effect.map((value) => value.snapshot.account)),
       positions: cached.pipe(Effect.map((value) => value.snapshot.positions)),

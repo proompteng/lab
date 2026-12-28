@@ -1,4 +1,4 @@
-import { Context, Data, Effect, type Option, Schema } from 'effect'
+import { Context, Data, Effect, Schema } from 'effect'
 
 import {
   MutationEvidenceSchema,
@@ -17,7 +17,6 @@ import {
   StrictNonEmptyStringSchema as NonEmptyString,
   UtcInstantSchema as UtcInstant,
 } from '../../schemas'
-import type { StoredIntent } from '../intents/domain'
 import type { IntentEvent } from '../intents/lifecycle'
 import type { WriterFenceError } from '../writer-fence'
 import { SubmissionDenialReasonSchema, type SubmissionDenialReason } from '../submission-denial'
@@ -191,10 +190,6 @@ export interface MutationStoreShape {
     intentId: string,
     closeOnly?: boolean,
   ) => Effect.Effect<void, MutationStoreError | WriterFenceError>
-  readonly authorizeSubmitWithIntent?: (
-    intentId: string,
-    closeOnly?: boolean,
-  ) => Effect.Effect<Option.Option<StoredIntent>, MutationStoreError | WriterFenceError>
   readonly beginSubmit: (
     intentId: string,
     requestHash: string,

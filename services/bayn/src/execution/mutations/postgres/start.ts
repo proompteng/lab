@@ -4,7 +4,6 @@ import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
 import type { ExecutionBuild } from '../../../build'
-import { decodeStoredIntentRows, type StoredIntent } from '../../intents/domain'
 import {
   decideMutationAuthority,
   decideMutationContainment,
@@ -43,10 +42,6 @@ export interface MutationStartPostgres {
     intentId: string,
     closeOnly?: boolean,
   ) => Effect.Effect<void, MutationStoreError | SqlError>
-  readonly authorizeSubmitWithIntent: (
-    intentId: string,
-    closeOnly?: boolean,
-  ) => Effect.Effect<Option.Option<StoredIntent>, MutationStoreError | SqlError>
   readonly begin: (
     operation: MutationOperation,
     intentId: string,
@@ -401,97 +396,5 @@ export const makeMutationStartPostgres = (
       yield* fromDecision(() => decideFinalSubmitAuthorization({ authority, intent }))
     })
 
-  const authorizeSubmitWithIntent = (intentId: string, closeOnly = false) =>
-    Effect.gen(function* () {
-      const authority = yield* readAuthorityBinding(MutationOperation.Submit, closeOnly)
-      const rows = yield* sql<Record<string, unknown>>`
-        SELECT
-          intent.schema_version,
-          intent.intent_id,
-          intent.risk_decision_id,
-          intent.authority_generation_hash,
-          intent.strategy_name,
-          intent.cycle_id,
-          intent.decision_hash,
-          intent.policy_hash,
-          intent.account_id,
-          intent.client_order_id,
-          intent.symbol,
-          intent.side,
-          intent.order_type,
-          intent.time_in_force,
-          intent.quantity_atoms::text,
-          intent.notional_limit_micros::text,
-          intent.limit_price_micros::text,
-          intent.protection,
-          intent.replan_generation_hash,
-          intent.state,
-          intent.terminal_outcome,
-          intent.state_version::integer,
-          to_char(intent.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
-          to_char(intent.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at,
-          generation.account_id AS generation_account_id,
-          generation.maximum AS generation_maximum,
-          generation.risk_policy_hash AS generation_risk_policy_hash,
-          generation.strategy_name AS generation_strategy_name,
-          decision.decision_id,
-          decision.input_hash,
-          decision.policy_hash AS decision_policy_hash,
-          decision.outcome,
-          decision.reason_codes,
-          to_char(decision.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS decided_at,
-          to_char(decision.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at
-        FROM intents AS intent
-        LEFT JOIN authority_generations AS generation
-          ON generation.generation_hash = intent.authority_generation_hash
-        LEFT JOIN risk_decisions AS decision
-          ON decision.intent_id = intent.intent_id
-        WHERE intent.intent_id = ${intentId}
-        FOR UPDATE OF intent
-      `
-      const intent = yield* fromDecision(() =>
-        decodeIntentSnapshot(
-          MutationOperation.Submit,
-          rows.map((row) => ({
-            account_id: row['account_id'],
-            authority_generation_hash: row['authority_generation_hash'],
-            generation_account_id: row['generation_account_id'],
-            generation_maximum: row['generation_maximum'],
-            generation_risk_policy_hash: row['generation_risk_policy_hash'],
-            generation_strategy_name: row['generation_strategy_name'],
-            policy_hash: row['policy_hash'],
-            side: row['side'],
-            state: row['state'],
-            strategy_name: row['strategy_name'],
-            updated_at: row['updated_at'],
-          })),
-        ),
-      )
-      yield* fromDecision(() => decideFinalSubmitAuthorization({ authority, intent }))
-      const decoded = yield* fromDecision(() =>
-        Result.mapError(
-          decodeStoredIntentRows(
-            rows.map(
-              ({
-                generation_account_id: _ga,
-                generation_maximum: _gm,
-                generation_risk_policy_hash: _gr,
-                generation_strategy_name: _gs,
-                ...intentRow
-              }) => intentRow,
-            ),
-          ),
-          (cause) =>
-            storeError({
-              operation: 'begin-submit',
-              failure: 'decode',
-              message: 'final submit intent rows failed schema decoding',
-              cause,
-            }),
-        ),
-      )
-      return Option.fromNullishOr(decoded[0])
-    })
-
-  return { authorizeSubmit, authorizeSubmitWithIntent, begin }
+  return { authorizeSubmit, begin }
 }

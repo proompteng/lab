@@ -570,12 +570,10 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
     }
   })
 
-  test('withPassCycleDecisionDocumentRead deduplicates reads, retains confirmed active bindDecision, refreshes completion evidence, and invalidates on failure or mismatch', async () => {
+  test('withPassCycleDecisionDocumentRead deduplicates reads across nested passes, refreshes completion evidence, and invalidates on bindDecision', async () => {
     const doc = aaplFixture.entryDocument
     let reads = 0
     let failBind = false
-    let bindState = aaplFixture.cycle.state
-    let bindDecisionHash: string | undefined = doc.contentHash
     const store: CycleStoreShape = {
       acquire: () => Effect.die('unused'),
       read: () => Effect.die('unused'),
@@ -596,15 +594,7 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
               message: 'boom',
             } as never)
           : Effect.succeed({
-              cycle: {
-                ...aaplFixture.cycle,
-                state: bindState,
-                identity: { ...aaplFixture.cycle.identity, cycleId },
-                bindings: {
-                  ...aaplFixture.cycle.bindings,
-                  ...(bindDecisionHash === undefined ? {} : { decisionHash: bindDecisionHash }),
-                },
-              },
+              cycle: { ...aaplFixture.cycle, identity: { ...aaplFixture.cycle.identity, cycleId } },
               changed: true,
             }),
       finish: () => Effect.die('unused'),
@@ -637,38 +627,19 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
           yield* readFreshBoundMutationDocument(aaplFixture.cycle)
           expect(reads).toBe(3)
 
-          // Confirmed active bindDecision with matching decisionHash retains the document in cache.
-          bindState = CycleState.Active
-          bindDecisionHash = doc.contentHash
+          // Successful bindDecision invalidates the cache.
           yield* cycleStore.bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
           yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
-          expect(reads).toBe(3)
-
-          // Fresh read still bypasses the retained bound document.
-          yield* readFreshBoundMutationDocument(aaplFixture.cycle)
           expect(reads).toBe(4)
 
-          // Blocked cycle receipt invalidates the cache.
-          bindState = CycleState.Blocked
-          yield* cycleStore.bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
-          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
-          expect(reads).toBe(5)
-
-          // Mismatched decisionHash receipt invalidates the cache.
-          bindState = CycleState.Active
-          bindDecisionHash = '0'.repeat(64)
-          yield* cycleStore.bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
-          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
-          expect(reads).toBe(6)
-
-          // Failed bindDecision also invalidates the cache.
+          // Failed bindDecision also invalidates the cache via ensuring.
           failBind = true
           const failed = yield* cycleStore
             .bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
             .pipe(Effect.result)
           expect(Result.isFailure(failed)).toBe(true)
           yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
-          expect(reads).toBe(7)
+          expect(reads).toBe(5)
         }),
       ).pipe(Effect.provideService(CycleStore, store)),
     )
@@ -678,7 +649,7 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
         Effect.gen(function* () {
           const cycleStore = yield* CycleStore
           yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
-          expect(reads).toBe(8)
+          expect(reads).toBe(6)
         }),
       ).pipe(Effect.provideService(CycleStore, store)),
     )

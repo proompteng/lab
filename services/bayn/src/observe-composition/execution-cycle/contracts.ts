@@ -229,28 +229,8 @@ export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect
         )
       },
       bindDecision: (cycleId, document, observedAt, evidence) =>
-        Effect.suspend(() => {
-          cached.delete(cycleId)
-          return store.bindDecision(cycleId, document, observedAt, evidence)
-        }).pipe(
-          Effect.tap((receipt) =>
-            Effect.sync(() => {
-              if (
-                receipt.cycle.state === CycleState.Active &&
-                receipt.cycle.bindings.decisionHash === document.contentHash
-              ) {
-                cached.set(cycleId, document)
-              } else {
-                cached.delete(cycleId)
-              }
-            }),
-          ),
-          Effect.tapError(() =>
-            Effect.sync(() => {
-              cached.delete(cycleId)
-            }),
-          ),
-          Effect.onInterrupt(() =>
+        store.bindDecision(cycleId, document, observedAt, evidence).pipe(
+          Effect.ensuring(
             Effect.sync(() => {
               cached.delete(cycleId)
             }),

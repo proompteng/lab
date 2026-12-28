@@ -117,8 +117,7 @@ export const protectionCancelCommandScopeMatches = (
   )
 }
 
-const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
-  SELECT
+const storedIntentColumns = (sql: PgClient.PgClient) => sql`
     intent.schema_version,
     intent.intent_id,
     intent.risk_decision_id,
@@ -150,6 +149,10 @@ const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
     decision.reason_codes,
     to_char(decision.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS decided_at,
     to_char(decision.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at
+`
+
+const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
+  SELECT ${storedIntentColumns(sql)}
   FROM intents AS intent
   LEFT JOIN risk_decisions AS decision ON decision.intent_id = intent.intent_id
   WHERE ${predicate}
@@ -667,38 +670,7 @@ const transitionAndReadIntent = (sql: PgClient.PgClient, intent: Intent, decisio
       AND intent.state = ${intent.state}
       AND decision.decision_id = ${decision.decisionId}
       AND decision.intent_id = intent.intent_id
-    RETURNING
-      intent.schema_version,
-      intent.intent_id,
-      intent.risk_decision_id,
-      intent.authority_generation_hash,
-      intent.strategy_name,
-      intent.cycle_id,
-      intent.decision_hash,
-      intent.policy_hash,
-      intent.account_id,
-      intent.client_order_id,
-      intent.symbol,
-      intent.side,
-      intent.order_type,
-      intent.time_in_force,
-      intent.quantity_atoms::text,
-      intent.notional_limit_micros::text,
-      intent.limit_price_micros::text,
-      intent.protection,
-      intent.replan_generation_hash,
-      intent.state,
-      intent.terminal_outcome,
-      intent.state_version::integer,
-      to_char(intent.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
-      to_char(intent.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at,
-      decision.decision_id,
-      decision.input_hash,
-      decision.policy_hash AS decision_policy_hash,
-      decision.outcome,
-      decision.reason_codes,
-      to_char(decision.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS decided_at,
-      to_char(decision.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at
+    RETURNING ${storedIntentColumns(sql)}
   `.pipe(
     Effect.mapError((cause) => {
       const expired = expiredRiskClockRejection(cause, {
@@ -790,11 +762,7 @@ const persistDecision = (
       ),
     ).pipe(Effect.mapError(writeDispositionError))
     const records = yield* decodeStoredEffect('commit', transitionRows)
-    const stored = records[0]
-    if (stored === undefined || records.length !== 1) {
-      return yield* storeError('invariant', 'commit', 'committed intent cannot be read back')
-    }
-    const verified = yield* Effect.fromResult(classifyExistingCommit([stored], prepared)).pipe(
+    const verified = yield* Effect.fromResult(classifyExistingCommit(records, prepared)).pipe(
       Effect.mapError(existingCommitError),
     )
     if (verified._tag !== 'ExactReplay') {
