@@ -393,6 +393,7 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
           observedAt,
           {
             closeOnly: input.closeOnly ?? false,
+            hardCloseLimits: freshAuthority.success.capitalAuthority.persistedGrant.grant.limits,
             maximumCryptoEntryTakerFeeBps:
               input.maximumCryptoEntryTakerFeeBps === undefined ? 25 : input.maximumCryptoEntryTakerFeeBps,
             maxBrokerStateAgeMs: 300_000,
@@ -1012,8 +1013,7 @@ describe('final broker mutation authority', () => {
   })
 
   test('keeps a gross-reducing hard close eligible for a mixed-sign account above ordinary caps', async () => {
-    const observed = await runLiveSubmit({
-      grant: persistedGrantRecord({ ...defaultLimits, maxOrderNotionalMicros: '99999999' }),
+    const close: ScenarioInput = {
       brokerAccount: account({
         buyingPowerMicros: '0',
         equityMicros: '899999999',
@@ -1038,10 +1038,21 @@ describe('final broker mutation authority', () => {
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '100000000',
       closeOnly: true,
-    })
-
-    expect(observed.exit._tag).toBe('Success')
-    expect(observed.submits).toBe(1)
+    }
+    const submit = (maxOrderNotionalMicros: string, maxDailyLossMicros: string) =>
+      runLiveSubmit({
+        ...close,
+        grant: persistedGrantRecord({ ...defaultLimits, maxOrderNotionalMicros, maxDailyLossMicros }),
+      })
+    const overOrder = await submit('99999999', '100000000')
+    expect(failureTag(overOrder.exit)).toBe('OrderNotionalLimitExceeded')
+    expect(overOrder.submits).toBe(0)
+    const overLoss = await submit('100000000', '100000000')
+    expect(failureTag(overLoss.exit)).toBe('DailyLossLimitExceeded')
+    expect(overLoss.submits).toBe(0)
+    const atGrant = await submit('100000000', '100000001')
+    expect(atGrant.exit._tag).toBe('Success')
+    expect(atGrant.submits).toBe(1)
   })
 
   test('keeps a gross-reducing hedge close eligible when temporary net exposure exceeds the cap', async () => {
@@ -1072,6 +1083,46 @@ describe('final broker mutation authority', () => {
     expect(observed.exit._tag).toBe('Success')
     expect(observed.submits).toBe(1)
   })
+
+  test.each([OrderSide.Sell, OrderSide.Buy])(
+    'a %s close preserves every possible fill of a pending partial exit',
+    async (side) => {
+      const covering = side === OrderSide.Buy
+      const pending = order(
+        {
+          side: covering ? BrokerOrderSide.Buy : BrokerOrderSide.Sell,
+          orderType: BrokerOrderType.Limit,
+          quantityAtoms: '2000000000',
+          filledQuantityAtoms: '1000000000',
+          status: OrderStatus.PartiallyFilled,
+          limitPriceMicros: '110000000',
+        },
+        ['notionalMicros'],
+      )
+      const submit = (shares: bigint) =>
+        runLiveSubmit({
+          closeOnly: true,
+          positions: [
+            position({
+              side: covering ? PositionSide.Short : PositionSide.Long,
+              quantityAtoms: covering ? '-2000000000' : '2000000000',
+              marketPriceMicros: '40000000',
+              marketValueMicros: covering ? '-80000000' : '80000000',
+            }),
+          ],
+          openOrders: [pending],
+          proposedIntent: intent({
+            side,
+            quantityAtoms: (shares * 1_000_000_000n).toString(),
+            notionalLimitMicros: (shares * 100_000_000n).toString(),
+          }),
+        })
+      expect((await submit(1n)).submits).toBe(1)
+      const overshoot = await submit(2n)
+      expect(failureTag(overshoot.exit)).toBe('CloseOnlyOrderNotReducing')
+      expect(overshoot.submits).toBe(0)
+    },
+  )
 
   test('rejects a close-only buy that is not a strictly reducing short cover', async () => {
     const observed = await runLiveSubmit({

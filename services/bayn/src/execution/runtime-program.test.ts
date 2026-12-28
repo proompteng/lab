@@ -1223,17 +1223,45 @@ describe('same-code execution program composition', () => {
     expect(posts).toBe(2)
   })
 
-  test('keeps a distinct live-grant order cap on an exposure-reducing close', async () => {
+  test.each([
+    {
+      side: OrderSide.Sell,
+      mark: '100000000',
+      orderLimit: '99999999',
+      lossLimit: '100000000',
+      failure: 'OrderNotionalLimitExceeded',
+    },
+    ...[OrderSide.Sell, OrderSide.Buy].flatMap((side) => [
+      { side, mark: '40000000', orderLimit: '100000000', lossLimit: '100000000', failure: undefined },
+      { side, mark: '40000000', orderLimit: '99999999', lossLimit: '100000000', failure: 'OrderNotionalLimitExceeded' },
+      { side, mark: '40000000', orderLimit: '100000000', lossLimit: '99999999', failure: 'DailyLossLimitExceeded' },
+    ]),
+  ])('locked grant $side at $mark, caps $orderLimit/$lossLimit', async (scenario) => {
+    const { side, mark, orderLimit, lossLimit, failure } = scenario
     const liveIdentity = identity(BrokerEnvironment.Live)
-    const grant = liveGrantFixture(liveIdentity, { maxOrderNotionalMicros: '99999999' })
+    const grant = liveGrantFixture(liveIdentity, {
+      maxOrderNotionalMicros: orderLimit,
+      maxDailyLossMicros: lossLimit,
+    })
     const authority = mutationAuthorityFixture(liveIdentity, grantedCapitalAuthority(grant))
     const source = finalLiveFixture()
-    const intent: Intent = { ...source.intent, side: OrderSide.Sell }
+    const intent: Intent = { ...source.intent, side }
     const stored: StoredIntent = { ...source.stored, intent }
     let posts = 0
     const testDependencies: ExecutionProgramDependencies = {
       ...dependencies('close-grant-cap'),
-      brokerRead: stableBrokerRead([brokerPosition()]),
+      brokerRead: stableBrokerRead(
+        [
+          brokerPosition({
+            marketPriceMicros: mark,
+            marketValueMicros: side === OrderSide.Buy ? '-' + mark : mark,
+            ...(side === OrderSide.Buy
+              ? { side: PositionSide.Short, quantityAtoms: '-1000000000', costBasisMicros: '-100000000' }
+              : {}),
+          }),
+        ],
+        brokerAccount({ lastEquityMicros: '1100000000', buyingPowerMicros: '0' }),
+      ),
       intentStore: {
         read: () => Effect.succeed(Option.some(stored)),
       } as unknown as ExecutionProgramDependencies['intentStore'],
@@ -1259,8 +1287,9 @@ describe('same-code execution program composition', () => {
       ).pipe(Effect.exit, Effect.provide(TestClock.layer())),
     )
 
-    expect(finalAuthorizationFailureTag(exit)).toBe('OrderNotionalLimitExceeded')
-    expect(posts).toBe(0)
+    expect(finalAuthorizationFailureTag(exit)).toBe(failure)
+    expect(exit._tag).toBe(failure === undefined ? 'Success' : 'Failure')
+    expect(posts).toBe(failure === undefined ? 1 : 0)
   })
 
   test('rechecks risk expiry after a blocking live-grant lock and performs zero broker posts', async () => {

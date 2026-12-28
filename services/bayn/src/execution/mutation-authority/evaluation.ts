@@ -83,32 +83,42 @@ export const validateExecutionCapitalLimits = (
     })
   }
 
-  const symbols = new Set([...currentBySymbol.keys(), ...pendingBySymbol.keys(), intent.symbol])
-  const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
-  const worstCaseGross = (includeProposed: boolean): bigint => {
-    let gross = 0n
-    for (const symbol of symbols) {
-      gross += maximumAbsoluteExposureAcrossPendingFills(
-        currentBySymbol.get(symbol) ?? 0n,
-        pendingBySymbol.get(symbol) ?? emptyPendingSymbolExposure,
-        includeProposed && symbol === intent.symbol ? proposedSignedNotional : 0n,
-      )
-    }
-    return gross
-  }
+  const quantityEnvelope = symbolQuantityEnvelopeAfterPendingOrders(intent, snapshot)
+  if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
+  const currentQuantityAtoms = snapshot.positions
+    .filter((position) => position.symbol === intent.symbol)
+    .reduce((total, position) => total + BigInt(position.quantityAtoms), 0n)
+  const symbolValue = currentBySymbol.get(intent.symbol) ?? 0n
   const pendingForIntent = pendingBySymbol.get(intent.symbol) ?? emptyPendingSymbolExposure
-  const currentSymbol = maximumAbsoluteExposureAcrossPendingFills(
-    currentBySymbol.get(intent.symbol) ?? 0n,
-    pendingForIntent,
-    0n,
-  )
-  const projectedSymbol = maximumAbsoluteExposureAcrossPendingFills(
-    currentBySymbol.get(intent.symbol) ?? 0n,
-    pendingForIntent,
-    proposedSignedNotional,
-  )
-  const currentGross = worstCaseGross(false)
-  const projectedGross = worstCaseGross(true)
+  const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
+  // Price both ends of the fill envelope at the same broker mark, rounding up.
+  // The independent order ceiling still uses the executable price below.
+  const symbolExposure = (after: boolean) => {
+    if (!context.closeOnly || currentQuantityAtoms === 0n)
+      return maximumAbsoluteExposureAcrossPendingFills(
+        symbolValue,
+        pendingForIntent,
+        after ? proposedSignedNotional : 0n,
+      )
+    const envelope = quantityEnvelope.success
+    const lower = absolute(after ? envelope.afterIntentMinimumMicros : envelope.beforeIntentMinimumMicros)
+    const upper = absolute(after ? envelope.afterIntentMaximumMicros : envelope.beforeIntentMaximumMicros)
+    const held = absolute(currentQuantityAtoms)
+    return (absolute(symbolValue) * (lower > upper ? lower : upper) + held - 1n) / held
+  }
+  const currentSymbol = symbolExposure(false)
+  const projectedSymbol = symbolExposure(true)
+  let otherGross = 0n
+  for (const symbol of new Set([...currentBySymbol.keys(), ...pendingBySymbol.keys()])) {
+    if (symbol === intent.symbol) continue
+    otherGross += maximumAbsoluteExposureAcrossPendingFills(
+      currentBySymbol.get(symbol) ?? 0n,
+      pendingBySymbol.get(symbol) ?? emptyPendingSymbolExposure,
+      0n,
+    )
+  }
+  const currentGross = otherGross + currentSymbol
+  const projectedGross = otherGross + projectedSymbol
   const currentNet = [...currentBySymbol.values()].reduce((total, notional) => total + notional, 0n)
   const pendingNetExposure = [...pendingBySymbol.values()].reduce(
     (total, pending) => ({
@@ -123,16 +133,13 @@ export const validateExecutionCapitalLimits = (
     pendingNetExposure,
     proposedSignedNotional,
   )
-  const quantityEnvelope = symbolQuantityEnvelopeAfterPendingOrders(intent, snapshot)
-  if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
-  const currentQuantityAtoms = snapshot.positions
-    .filter((position) => position.symbol === intent.symbol)
-    .reduce((total, position) => total + BigInt(position.quantityAtoms), 0n)
   const projectedQuantityAtoms =
     currentQuantityAtoms +
     (intent.side === IntentOrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms))
   const strictlyReducingClose =
     context.closeOnly &&
+    !isBracketProtection(intent.protection) &&
+    currentQuantityAtoms * symbolValue > 0n &&
     (intent.side === IntentOrderSide.Sell
       ? quantityEnvelope.success.beforeIntentMinimumMicros > 0n &&
         quantityEnvelope.success.afterIntentMinimumMicros >= 0n &&

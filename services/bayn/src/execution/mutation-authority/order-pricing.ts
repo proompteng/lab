@@ -26,7 +26,10 @@ export const boundedBrokerOrderNotional = (intent: Intent): Result.Result<bigint
       symbol: intent.symbol,
     })
   }
-  return Result.succeed((BigInt(intent.quantityAtoms) * price.success + quantityScale - 1n) / quantityScale)
+  // The per-order grant must also cover a short OCO's higher buy-stop limit.
+  const boundary =
+    intent.protection?._tag === 'EquityShortOco' ? BigInt(intent.protection.stopLimitPriceMicros) : price.success
+  return Result.succeed((BigInt(intent.quantityAtoms) * boundary + quantityScale - 1n) / quantityScale)
 }
 
 const orderHasUnboundedExecutionPrice = (order: Order): boolean =>

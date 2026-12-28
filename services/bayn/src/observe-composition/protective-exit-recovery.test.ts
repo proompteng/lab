@@ -1770,6 +1770,64 @@ describe('protective exit and flat-at-close recovery', () => {
 
       const exact = validateExecutionBrokerSubmitSnapshot(auth, limits, makeOco(60n), snapshot, observedAt, context)
       expect(exact, `${short ? 'short' : 'long'} 60-share allowed`).toMatchObject({ _tag: 'Success' })
+
+      const request = makeOco(60n)
+      // Either executable price must fit the immutable per-order cap.
+      const worstLegMicros = 60n * (short ? 102_100_000n : profitLimitMicros)
+      const submitAtCap = (cap: bigint) =>
+        validateExecutionBrokerSubmitSnapshot(auth, limits, request, snapshot, observedAt, {
+          ...context,
+          hardCloseLimits: { maxDailyLossMicros: limits.maxDailyLossMicros, maxOrderNotionalMicros: cap.toString() },
+        })
+      expect(submitAtCap(worstLegMicros)).toMatchObject({ _tag: 'Success' })
+      expect(submitAtCap(worstLegMicros - 1n)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'OrderNotionalLimitExceeded', proposedMicros: worstLegMicros.toString() },
+      })
+      if (short) {
+        const opening: Intent = {
+          ...request,
+          protection: {
+            _tag: 'Bracket',
+            stopPriceMicros: '94000000',
+            stopLimitPriceMicros: '93000000',
+            profitLimitPriceMicros: '100000000',
+          },
+        }
+        expect(
+          validateExecutionBrokerSubmitSnapshot(auth, limits, opening, snapshot, observedAt, context),
+        ).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'CloseOnlyOrderNotReducing' },
+        })
+      } else {
+        const rearm: Intent = {
+          ...request,
+          protection: {
+            _tag: 'Oco',
+            stopPriceMicros: '38000000',
+            stopLimitPriceMicros: '37900000',
+            profitLimitPriceMicros: profitLimitMicros.toString(),
+            entryDecisionHash,
+          },
+        }
+        const marked = {
+          ...brokerPosition,
+          marketPriceMicros: '40000000',
+          marketValueMicros: '2400000000',
+          unrealizedPnlMicros: '-3600000000',
+        }
+        expect(
+          validateExecutionBrokerSubmitSnapshot(
+            auth,
+            limits,
+            rearm,
+            { ...snapshot, positions: [marked] },
+            observedAt,
+            context,
+          ),
+        ).toMatchObject({ _tag: 'Success' })
+      }
     }
   })
 })
