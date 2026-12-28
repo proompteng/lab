@@ -51,6 +51,8 @@ spec:
           env:
             - name: RESTATE_INGRESS_ORIGIN
               value: http://restate.restate.svc.cluster.local:8080
+            - name: BAYN_JEV_REHEARSAL_ENABLED
+              value: "true"
             - name: BAYN_EGRESS_PROXY
               value: http://bayn-egress-proxy.bayn.svc.cluster.local:3128
             - name: BAYN_RESEARCH_CAPTURE_ENDPOINT
