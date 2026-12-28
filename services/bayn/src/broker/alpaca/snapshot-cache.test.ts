@@ -2609,6 +2609,8 @@ describe('complete history reuse between broker captures', () => {
 
   test('reads PAPER fee identities and coin prices once per streamed change and rejects a fee gap', async () => {
     const fees: FeeActivity[] = []
+    let activityRead = 0
+    let changing = false
     let feeCounts: ReadonlyMap<string, number> = new Map()
     const source = fixture({ fees })
     const read: BrokerReadShape = {
@@ -2616,7 +2618,7 @@ describe('complete history reuse between broker captures', () => {
       fillActivities: () => Effect.die('unexpected REST fill read'),
       accountActivity: currentUtcInstant.pipe(
         Effect.map((observedAt) => ({
-          version: JSON.stringify([...feeCounts]),
+          version: changing ? String(++activityRead) : JSON.stringify([...feeCounts]),
           feeVersion: JSON.stringify([...feeCounts]),
           fills: [],
           feeCounts,
@@ -2658,6 +2660,10 @@ describe('complete history reuse between broker captures', () => {
         feeCounts = new Map([[publishedFee.key, 1]])
         const missing = yield* observe(3).pipe(Effect.flip)
         expect(missing.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(missing)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeAuthorityMismatch',
+        })
         fees.push({ ...confirmed, coinDebit: { ...confirmed.coinDebit, quantityAtoms: '100000' } })
         const incorrect = yield* observe(4).pipe(Effect.flip)
         expect(incorrect.message).toBe(missing.message)
@@ -2667,6 +2673,12 @@ describe('complete history reuse between broker captures', () => {
         expect(source.calls.filter((call) => call === 'fees')).toHaveLength(4)
         yield* observe(6)
         expect(source.calls.filter((call) => call === 'fees')).toHaveLength(4)
+        changing = true
+        const changed = yield* observe(8).pipe(Effect.flip)
+        expect(brokerPollFailureAnnotations(changed)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'ActivityVersionChanged',
+        })
       }),
     )
   })
@@ -2743,10 +2755,15 @@ describe('complete history reuse between broker captures', () => {
           [key, 2],
           [key.replace('2026-11-19', '2026-11-22'), 1],
         ])
-        expect(yield* observeAfterRestart(8).pipe(Effect.result)).toMatchObject({
-          _tag: 'Failure',
-          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        yield* TestClock.setTime(Date.parse('2026-11-21T23:59:59.999Z'))
+        const future = yield* observeAfterRestart(8).pipe(Effect.flip)
+        expect(future.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(future)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeAuthorityMismatch',
         })
+        yield* TestClock.adjust(1)
+        expect((yield* observeAfterRestart(9)).pendingCashFeeCount).toBe(1)
       }),
     )
   })
@@ -2852,9 +2869,11 @@ describe('complete history reuse between broker captures', () => {
         feeCounts = new Map([[cashFeeKey, 2]])
         feeVersion = 'v4-drift'
         driftOnRead = true
-        expect(yield* observe(7).pipe(Effect.result)).toMatchObject({
-          _tag: 'Failure',
-          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        const drifted = yield* observe(7).pipe(Effect.flip)
+        expect(drifted.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(drifted)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeWitnessVersionChanged',
         })
         driftOnRead = false
         failWitnessRead = true

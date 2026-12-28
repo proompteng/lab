@@ -185,6 +185,9 @@ test('capture metrics distinguish outside-window published and invalidated outco
 test('snapshot diagnostics expose only direct typed reasons and allowlisted first-mismatch categories', () => {
   for (const reason of [
     'HistoryChanged',
+    'ActivityVersionChanged',
+    'FeeWitnessVersionChanged',
+    'FeeAuthorityMismatch',
     'FillActivitiesPending',
     'FillOrderMissing',
     'AccountBaselineMissing',
