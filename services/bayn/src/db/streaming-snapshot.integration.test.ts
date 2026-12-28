@@ -46,22 +46,30 @@ const insert = Effect.gen(function* () {
 describePostgres('PostgreSQL streaming decision source evidence', () => {
   const runtime = ManagedRuntime.make(postgres(testUrl))
   let template: Promise<PostgresTestTemplate>
-  beforeAll(() => {
+  let setupClosed = false
+  beforeAll(async () => {
     // Recreate public as the test owner. Migration 238 grants CONNECT on the current database, so run it on each clone.
     template = prepareClonedPostgres(testUrl, (url) =>
       Effect.runPromise(resetAndMigratePostgresSchemaWhere((id) => id < 238).pipe(Effect.provide(postgres(url)))),
     )
-    return template
+    try {
+      await template
+    } catch (error) {
+      if (setupClosed) return
+      setupClosed = true
+      throw error
+    }
   })
   afterAll(async () => {
+    // After a setup timeout, the teardown hook owns any late result or rejection.
+    const pending = setupClosed ? undefined : template
+    setupClosed = true
     try {
       await runtime.dispose()
     } finally {
-      // Setup reports its own errors. It can also finish opening a template after Bun times out.
-      const [opened] = await Promise.allSettled([template])
-      if (opened.status === 'fulfilled') await opened.value.dispose()
+      await (await pending)?.dispose()
     }
-  })
+  }, 30_000)
 
   const runMigrated = <E>(effect: Effect.Effect<void, E, Layer.Success<ReturnType<typeof postgres>>>) =>
     runPostgresTest(

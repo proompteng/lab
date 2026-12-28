@@ -96,7 +96,7 @@ export const withPostgresClone = <A, E>(
   )
 
 export const runPostgresTest = async <E>(
-  onTestFinished: (cleanup: () => Promise<void>) => void,
+  onTestFinished: (cleanup: () => Promise<void>, timeout: number) => void,
   program: Effect.Effect<void, E>,
 ) => {
   const controller = new AbortController()
@@ -108,7 +108,7 @@ export const runPostgresTest = async <E>(
     controller.abort()
     const result = await completed
     if (Exit.isFailure(result) && !Cause.hasInterruptsOnly(result.cause)) throw Cause.squash(result.cause)
-  })
+  }, 30_000)
   const result = await completed
   settled = true
   if (!controller.signal.aborted && Exit.isFailure(result)) throw Cause.squash(result.cause)
