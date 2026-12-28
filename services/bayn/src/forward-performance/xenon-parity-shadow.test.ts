@@ -115,6 +115,62 @@ const approveAllEvaluations = (
   det.theoreticalLegs.map((leg, idx) => makeEval(`ev-det-${idx}`, leg, overrides))
 
 describe('xenon-parity-shadow', () => {
+  test('sizes the opening hedge from admitted F1 notionals in every gated trajectory', () => {
+    const history = makeFlatHistory()
+    const base = {
+      sessionDate: '2026-12-23',
+      sessionOpenAt: '2026-12-23T14:30:00.000Z',
+      totalMinutes: 390 as const,
+      openingEquityMicros: '93005280000',
+      priorHistory: { ...history, histCloses: history.histCloses.map((row, d) => row.map((p) => p + d * 0.1)) },
+      minuteBarsBySymbol: makeSyntheticBars(390),
+      feeBpsPerSide: 0,
+      slippageBps: 0,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      liveLegs: [],
+    }
+    const det = Result.getOrThrow(simulateXenonParityShadow(base))
+    const hedge = (legs: readonly XenonTheoreticalLeg[]) => legs.find((leg) => leg.tag === 'F1_MEGA_HEDGE')
+    expect(hedge(det.theoreticalLegs)?.shares).toBe('359')
+    const jevEvaluations = approveAllEvaluations(det).map((ev) =>
+      ev.signalMinute === 1 && ev.symbol === 'NVDA' ? { ...ev, activeAdmitted: false, activeReason: 'VETO' } : ev,
+    )
+    const input = { ...base, jevEvaluations }
+    const gated = Result.getOrThrow(simulateXenonParityShadow(input))
+    const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(input, gated))
+    expect(gated.v59ApprovalParity!.v59GatedCoverageGaps).toEqual([])
+    expect(suite.coverageGaps).toEqual([])
+    for (const legs of [
+      gated.v59ApprovalParity!.v59GatedTrajectoryLegs,
+      gated.v59ApprovalParity!.v59ReentryParity!.trajectoryLegs,
+      suite.matchedControlLegs,
+      suite.p2SingleLegLegs,
+      suite.winnerHoldLegs,
+      suite.p2SingleLegWinnerHoldLegs,
+    ]) {
+      // $36,000 hedge × ($36,000 INTC + $43,402.46 QQQ) / ($115,402.46 planned) at the AAPL limit.
+      expect(hedge(legs)).toMatchObject({ symbol: 'AAPL', shares: '247', entryMinute: 3 })
+      expect(
+        legs
+          .filter((leg) => leg.signalMinute === 1)
+          .map((leg) => leg.symbol)
+          .sort(),
+      ).toEqual(['AAPL', 'INTC', 'QQQ'])
+    }
+    expect(gated.theoreticalLegs).toEqual(det.theoreticalLegs)
+
+    // A later veto cannot retroactively resize an already executable hedge.
+    const split = Result.getOrThrow(
+      simulateXenonV59CausalShadowSuite({
+        ...base,
+        jevEvaluations: jevEvaluations.map((ev) => (ev.activeAdmitted ? ev : { ...ev, decisionDelayMs: 61_000 })),
+      }),
+    )
+    expect(split.coverageGaps).toContain('GATED_INCOHERENT_F1_BASKET:m1')
+    expect(hedge(split.matchedControlLegs)).toBeUndefined()
+    expect(split.p2SingleLegNetDeltaMicros).toBeNull()
+  })
+
   test('defaultXenonParitySymbols mirrors the 17 v52CandidateSymbols exactly', () => {
     expect(defaultXenonParitySymbols.map((s) => s.symbol)).toEqual([...v52CandidateSymbols])
   })

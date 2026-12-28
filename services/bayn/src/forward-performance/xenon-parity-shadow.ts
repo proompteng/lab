@@ -21,6 +21,7 @@ import {
   type V59RollingOpportunityGatePolicy,
 } from '../jev/v59-rolling-opportunity-gate'
 import { v59P2SingleLegSelectionPolicyHash, type V59P2ConcentrationPolicy } from '../jev/v59-xenon-features'
+import { applyV59BasketHedgePolicy } from '../jev/v59-xenon-filter'
 import { quantityScale } from '../quantity'
 import { calculateSessionFees, type FeeInput } from '../strategy/execution-model/fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
@@ -35,6 +36,7 @@ import {
   type XenonHistorySnapshot,
   type XenonOpenPosition,
   type XenonPlannedEnterOrder,
+  type XenonPlannedOrder,
   type XenonSymbolMeta,
 } from '../strategy/xenon-intraday-core/signals'
 
@@ -717,6 +719,7 @@ const isV59EvaluationApproved = (ev: XenonV59JevEvaluationObservation | null): b
 
 interface AdmissionDecision {
   readonly admit: boolean
+  readonly decisionOffsetMs?: number
   readonly entryMinute?: number
 }
 
@@ -830,6 +833,13 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   const coverageGaps: string[] = []
   const occupiedDecisionMinutes = new Set<number>()
   const attemptedCandidateKeys = new Set<string>()
+  const attemptEntry =
+    admitEnterOrder === undefined
+      ? undefined
+      : (order: XenonPlannedEnterOrder, minute: number) => {
+          attemptedCandidateKeys.add(`${legKey(order.symbol, order.side, order.tag)}|${minute}`)
+          return admitEnterOrder(order, minute, closedLegsBySymbol.get(order.symbol) ?? [])
+        }
   let extendedLegCount = 0
   let p2ConcentrationDroppedCount = 0
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
@@ -1092,7 +1102,39 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       ...(val150 === undefined ? {} : { val150 }),
     })
 
-    let effectiveOrders = orders
+    let effectiveOrders: readonly XenonPlannedOrder[] = orders
+    let openingAdmission: AdmissionDecision | undefined
+    if (
+      attemptEntry !== undefined &&
+      orders.length > 0 &&
+      orders.every((order): order is XenonPlannedEnterOrder => order.action === 'ENTER' && order.tag.startsWith('F1_'))
+    ) {
+      // The audit keeps basket vetoes but loses the resized F1 hedge. Rebuild it from
+      // one decision batch and planned direction notionals before any simulated fills.
+      const batch = orders.map((order) => ({ symbol: order.symbol, decision: attemptEntry(order, m) }))
+      const offsets = new Set(batch.map(({ decision }) => decision.decisionOffsetMs))
+      if (offsets.size !== 1 || offsets.has(undefined)) {
+        coverageGaps.push(`GATED_INCOHERENT_F1_BASKET:m${m}`)
+        continue
+      }
+      openingAdmission = batch.find(({ decision }) => decision.admit)?.decision
+      if (openingAdmission === undefined) continue
+      effectiveOrders = applyV59BasketHedgePolicy({
+        orders,
+        mode: 'STRICT_HEDGE_PRESERVING',
+        // Only F3 uses quality ranks. Its recorded basket decisions remain authoritative.
+        decisionsBySymbol: Object.fromEntries(
+          batch.map(({ symbol, decision }) => [
+            symbol,
+            {
+              admitted: decision.admit,
+              rejectionReason: null,
+              compositeQualityMicros: 0n,
+            },
+          ]),
+        ),
+      }).admittedOrders
+    }
     if (isRollingMinute && rollingOpportunityGatePolicy !== undefined) {
       const p2EnterOrders = orders.filter(
         (order): order is XenonPlannedEnterOrder => order.action === 'ENTER' && order.tag.startsWith('P2_MID'),
@@ -1189,9 +1231,8 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       const signalPriceMicros = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : null
 
       let delayedEntryMinute: number | null = null
-      if (admitEnterOrder !== undefined) {
-        attemptedCandidateKeys.add(`${legKey(order.symbol, order.side, order.tag)}|${m}`)
-        const decision = admitEnterOrder(order, m, closedLegsBySymbol.get(order.symbol) ?? [])
+      if (attemptEntry !== undefined) {
+        const decision = openingAdmission ?? attemptEntry(order, m)
         if (!decision.admit) continue
         if (decision.entryMinute !== undefined && decision.entryMinute > m + 1) {
           delayedEntryMinute = decision.entryMinute
@@ -1348,14 +1389,15 @@ const makeV59AdmitEnterOrder =
       gaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
       return { admit: false }
     }
-    if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
+    const { decisionOffsetMs } = terminal.timing
+    if (!isV59EvaluationApproved(terminal.ev)) return { admit: false, decisionOffsetMs }
     // The opening print of m+1 coincides with the signal bar close. Even 1 ms later needs a new mark.
-    const entryMinute = Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS)
+    const entryMinute = Math.ceil(decisionOffsetMs / MINUTE_MS)
     if (entryMinute >= flattenMinute) {
       gaps.push(`LATE_JEV_APPROVAL:${terminal.ev.id}`)
       return { admit: false }
     }
-    return { admit: true, entryMinute }
+    return { admit: true, decisionOffsetMs, entryMinute }
   }
 
 export const simulateXenonParityShadow = (
