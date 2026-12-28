@@ -1535,6 +1535,111 @@ describe('complete open broker order capture', () => {
     )
   })
 
+  test('retains both working brackets when a flat profit order has nanosecond precision', async () => {
+    const f = protectionFixture(OrderStatus.Held)
+    const observedAt = at
+    const nested = {
+      createdAt: '2026-11-13T15:33:13.903082Z',
+      updatedAt: '2026-11-13T15:33:14.316345Z',
+      submittedAt: '2026-11-13T15:33:14.315825Z',
+    }
+    const precise = {
+      createdAt: '2026-11-13T15:33:13.903082453Z',
+      updatedAt: '2026-11-13T15:33:14.316344546Z',
+      submittedAt: '2026-11-13T15:33:14.315825334Z',
+    }
+    const template = observedBrokerSnapshotFixture(accountId, observedAt, nested.createdAt).snapshot.history
+    const parents = ['QQQ', 'SMH'].map((symbol) => ({
+      ...f.parent,
+      symbol,
+      assetId: symbol,
+      observedAt,
+      brokerOrderId: symbol,
+      clientOrderId: symbol,
+      createdAt: nested.createdAt,
+      submittedAt: nested.createdAt,
+      updatedAt: nested.submittedAt,
+      filledAt: nested.submittedAt,
+      legs: [f.profit, f.stop].map((leg) => ({
+        ...leg,
+        ...nested,
+        symbol,
+        assetId: symbol,
+        observedAt,
+        brokerOrderId: symbol + leg.brokerOrderId,
+        clientOrderId: symbol + leg.clientOrderId,
+        parentBrokerOrderId: symbol,
+      })),
+    }))
+    const legs = parents.flatMap((parent) => parent.legs)
+    const poll = (qqq: Partial<Order>) => {
+      const source = fixture({
+        orders: parents,
+        fills: parents.map(({ symbol }) => ({
+          ...template.fills[0]!.value,
+          symbol,
+          brokerOrderId: symbol,
+          activityId: symbol,
+          transactionTime: nested.submittedAt,
+        })),
+        openOrders: parents.map(({ symbol, legs }) => ({
+          ...f.standalone(legs[0]!),
+          ...(symbol === 'QQQ' ? qqq : {}),
+        })),
+        orderById: (id) => f.standalone(legs.find((leg) => leg.brokerOrderId === id)!),
+      })
+      return run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(observedAt))
+          const capture = yield* makeBrokerObservationCapture()
+          return yield* capture(source.read, { generation: 1, startedAt: observedAt }, 15_000).pipe(Effect.result)
+        }),
+      )
+    }
+    const value = Result.getOrThrow(await poll(precise))
+    expect(value.snapshot.history.orders.rows.map(({ value }) => value)).toEqual(parents)
+    expect(value.openOrders.value).toEqual([
+      { ...parents[0]!.legs[0]!, ...precise },
+      parents[1]!.legs[0]!,
+      parents[0]!.legs[1]!,
+      parents[1]!.legs[1]!,
+    ])
+    expect(Result.isSuccess(decodeObservedBrokerSnapshot(value))).toBe(true)
+    for (const change of [
+      { updatedAt: '2026-11-13T15:33:14.316344499Z' },
+      { parentBrokerOrderId: 'SMH' },
+      { limitPriceMicros: '202010000' },
+      { status: OrderStatus.Canceled },
+      { filledQuantityAtoms: '1' },
+    ]) {
+      const result = await poll({ ...precise, ...change })
+      expect(Result.isFailure(result) && result.failure.pollFailureReason).toBe(
+        BrokerPollFailureReason.SnapshotRejected,
+      )
+    }
+  })
+
+  test('requires exact timestamps on unrelated orders, nested legs and duplicate aliases', async () => {
+    const f = protectionFixture()
+    const updatedAt = '2026-11-13T17:59:00.000000123Z'
+    const flatProfit = { ...f.standalone(f.profit), updatedAt }
+    for (const orders of [
+      [f.parent, { ...f.pending, updatedAt }],
+      [{ ...f.parent, legs: [{ ...f.profit, updatedAt }, f.stop] }, f.pending],
+      [f.parent, flatProfit, f.pending],
+    ]) {
+      f.setOpen(orders)
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(f.read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+        }),
+      )
+    }
+  })
+
   test('retains a held bracket stop omitted from the open list only after an exact individual readback', async () => {
     const f = protectionFixture(OrderStatus.Held)
     f.setOpen([f.standalone(f.profit), f.pending])

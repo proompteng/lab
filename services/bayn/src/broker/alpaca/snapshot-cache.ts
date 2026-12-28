@@ -72,8 +72,8 @@ const fractionalDigits = (timestamp: string): number => {
 const roundHalfUpToMicrosecondNanos = (nanos: bigint): bigint =>
   ((nanos + halfMicrosecondNanos) / nanosPerMicrosecond) * nanosPerMicrosecond
 
-/** Nested Alpaca order history rounds legs to microseconds while direct GET /v2/orders/{id} retains nanoseconds. */
-const sameHeldLegTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
+/** Alpaca rounds nested legs to microseconds. Flat open orders and individual lookups can retain nanoseconds. */
+const sameProtectionLegTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
   if (history === undefined || direct === undefined) return history === direct
   if (!isValidUtcSourceTimestamp(history) || !isValidUtcSourceTimestamp(direct)) return false
   const historyNanos = intradayInstantNanos(history)
@@ -88,7 +88,7 @@ const sameHeldLegTimestamp = (history: string | undefined, direct: string | unde
   )
 }
 
-const heldLegMaterial = ({
+const protectionLegMaterial = ({
   observedAt: _readClock,
   legs: _nested,
   createdAt: _createdAt,
@@ -102,16 +102,16 @@ const heldLegMaterial = ({
   ...material
 }: Order) => material
 
-const sameHeldLeg = (history: Order, direct: Order): boolean =>
-  isDeepStrictEqual(heldLegMaterial(history), heldLegMaterial(direct)) &&
-  sameHeldLegTimestamp(history.createdAt, direct.createdAt) &&
-  sameHeldLegTimestamp(history.updatedAt, direct.updatedAt) &&
-  sameHeldLegTimestamp(history.submittedAt, direct.submittedAt) &&
-  sameHeldLegTimestamp(history.filledAt, direct.filledAt) &&
-  sameHeldLegTimestamp(history.expiredAt, direct.expiredAt) &&
-  sameHeldLegTimestamp(history.canceledAt, direct.canceledAt) &&
-  sameHeldLegTimestamp(history.failedAt, direct.failedAt) &&
-  sameHeldLegTimestamp(history.replacedAt, direct.replacedAt)
+const sameProtectionLeg = (history: Order, direct: Order): boolean =>
+  isDeepStrictEqual(protectionLegMaterial(history), protectionLegMaterial(direct)) &&
+  sameProtectionLegTimestamp(history.createdAt, direct.createdAt) &&
+  sameProtectionLegTimestamp(history.updatedAt, direct.updatedAt) &&
+  sameProtectionLegTimestamp(history.submittedAt, direct.submittedAt) &&
+  sameProtectionLegTimestamp(history.filledAt, direct.filledAt) &&
+  sameProtectionLegTimestamp(history.expiredAt, direct.expiredAt) &&
+  sameProtectionLegTimestamp(history.canceledAt, direct.canceledAt) &&
+  sameProtectionLegTimestamp(history.failedAt, direct.failedAt) &&
+  sameProtectionLegTimestamp(history.replacedAt, direct.replacedAt)
 
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
@@ -435,7 +435,7 @@ export const completeOpenOrders = (
     }
     const index = (
       rows: Iterable<Order>,
-      options: { readonly rejectStandaloneReplaced: boolean; readonly chainParents?: ReadonlyMap<string, string> },
+      options: { readonly source: 'history' | 'open'; readonly chainParents?: ReadonlyMap<string, string> },
     ) =>
       Result.gen(function* () {
         const indexed = new Map<string, { readonly order: Order; readonly nested: boolean }>()
@@ -445,7 +445,7 @@ export const completeOpenOrders = (
         const visit = (parent: Order, candidate: Order, nested: boolean) => {
           if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
             return unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
-          if (options.rejectStandaloneReplaced && !nested && candidate.status === OrderStatus.Replaced)
+          if (options.source === 'open' && !nested && candidate.status === OrderStatus.Replaced)
             return unavailableOpenOrders('Open broker orders differ from the complete broker history')
           const known = historyChildren.get(candidate.brokerOrderId)
           let leaf = candidate
@@ -458,8 +458,13 @@ export const completeOpenOrders = (
             resolvedParentId !== undefined && leaf.parentBrokerOrderId === undefined
               ? { ...leaf, parentBrokerOrderId: resolvedParentId }
               : leaf
-          if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
-            return unavailableOpenOrders('Open protection child differs from the complete broker history')
+          if (known !== undefined) {
+            const flatOpenLeg = options.source === 'open' && !nested && candidate.legs === undefined && openOrder(order)
+            const matches = flatOpenLeg
+              ? sameProtectionLeg(known, order)
+              : isDeepStrictEqual(orderContent(known), orderContent(order))
+            if (!matches) return unavailableOpenOrders('Open protection child differs from the complete broker history')
+          }
           const previous = indexed.get(order.brokerOrderId)
           if (
             previous !== undefined &&
@@ -490,7 +495,7 @@ export const completeOpenOrders = (
     function* historyOrderValues() {
       for (const { value } of history.rows) yield value
     }
-    const indexedHistory = yield* Effect.fromResult(index(historyOrderValues(), { rejectStandaloneReplaced: false }))
+    const indexedHistory = yield* Effect.fromResult(index(historyOrderValues(), { source: 'history' }))
     const { chainParents, chainTips } = yield* Effect.fromResult(
       resolveReplacedStopLineage(historyOrders, indexedHistory.allIndexed),
     )
@@ -504,12 +509,14 @@ export const completeOpenOrders = (
           : order,
       )
     }
-    const { openIndexed: observed } = yield* Effect.fromResult(
-      index(read.value, { rejectStandaloneReplaced: true, chainParents }),
-    )
+    const { openIndexed: observed } = yield* Effect.fromResult(index(read.value, { source: 'open', chainParents }))
     for (const [id, order] of observed) {
       const known = expected.get(id)
-      if (known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order)))
+      // visit already compared every protection child to its unique nested history record.
+      if (
+        known === undefined ||
+        (!historyChildren.has(id) && !isDeepStrictEqual(orderContent(known), orderContent(order)))
+      )
         return yield* Effect.fromResult(
           unavailableOpenOrders('Open broker orders differ from the complete broker history'),
         )
@@ -604,7 +611,7 @@ export const completeOpenOrders = (
           if (
             confirmed.value.legs !== undefined ||
             (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
-            !sameHeldLeg(order, value)
+            !sameProtectionLeg(order, value)
           ) {
             yield* Effect.annotateCurrentSpan({
               'broker.open_orders.held_leg_mismatch': true,
