@@ -798,7 +798,17 @@ describe('durable broker observations', () => {
           projected.accountConfiguration,
         ])
         expect(source.calls.length).toBe(initial)
-        expect(projected.projection?.fresh).toBe(source.read)
+        expect(projected.projection?.fresh).toMatchObject({
+          account: source.read.account,
+          positions: source.read.positions,
+          accountConfiguration: source.read.accountConfiguration,
+          orders: source.read.orders,
+          fillActivities: source.read.fillActivities,
+          feeActivities: source.read.feeActivities,
+          orderById: source.read.orderById,
+          orderByClientId: source.read.orderByClientId,
+          marketCalendar: source.read.marketCalendar,
+        })
       }),
     )
   })

@@ -5,11 +5,14 @@ import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
 
 import {
   AccountStatus,
+  AssetReadPurpose,
   type Account,
   type BrokerReadShape,
   type ReadEvidence,
   type ReadResult,
 } from '../broker/alpaca/model'
+import { BrokerObservations } from '../broker/alpaca/observed-snapshot'
+import { makeProjectedBrokerRead } from '../broker/alpaca/snapshot-cache'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
@@ -35,7 +38,10 @@ import {
 } from './authority'
 import { brokerAssetFixture, cachedBrokerStateFixture, submissionProjectionFixture } from './broker-state-cache.fixture'
 import {
+  Authority,
   IntentState,
+  intentPlanSchemaVersion,
+  KillState,
   OrderSide,
   OrderType,
   RiskOutcome,
@@ -44,6 +50,8 @@ import {
   type RiskDecision,
 } from './contracts'
 import type { StoredIntent } from './intents/domain'
+import { IntentStore, planExecutionIntent } from './intents/domain'
+import { IntentStoreLive } from './intents/postgres'
 import { MutationEventType } from './mutations/model'
 import { makeMutationEventPostgres } from './mutations/postgres/events'
 import { makeMutationStartPostgres } from './mutations/postgres/start'
@@ -1036,6 +1044,144 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
       }),
     )
   })
+
+  test('IntentStore.commit returns committed row via UPDATE ... RETURNING without a follow-up readById SELECT', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'commit-returning',
+          bigRowCount: 20,
+        })
+        const nowMs = Date.now()
+        const createdAt = new Date(nowMs - 500).toISOString()
+        const decidedAt = new Date(nowMs - 400).toISOString()
+        const expiresAt = new Date(nowMs + 60_000).toISOString()
+        const planned = yield* planExecutionIntent(
+          {
+            schemaVersion: intentPlanSchemaVersion,
+            strategyName: fixture.strategyName,
+            cycleId: fixture.cycleId,
+            decisionHash: fixture.stratDecHash,
+            policyHash: fixture.policyHash,
+            accountId: fixture.accountId,
+            symbol: 'MSFT',
+            side: OrderSide.Buy,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            notionalLimitMicros: '400000000',
+            limitPriceMicros: '400000000',
+            createdAt,
+          },
+          {
+            authority: {
+              schemaVersion: 'bayn.paper-authority.v1',
+              generationHash: fixture.genHash,
+              maximum: Authority.Execution,
+              effective: Authority.Execution,
+              kill: KillState.Clear,
+              version: 2,
+              updatedAt: fixture.now,
+            },
+          },
+        )
+        const riskInputHash = sha256(`risk-in-returning-${planned.intentId}`)
+        const riskDecisionId = Result.getOrThrow(
+          canonicalHashV1Result({
+            schemaVersion: 'bayn.paper-risk-decision.v1',
+            inputHash: riskInputHash,
+            intentId: planned.intentId,
+            policyHash: fixture.policyHash,
+            outcome: RiskOutcome.Approved,
+            reasonCodes: [],
+            decidedAt,
+            expiresAt,
+          }),
+        )
+        const riskDecision: RiskDecision = {
+          decisionId: riskDecisionId,
+          schemaVersion: 'bayn.paper-risk-decision.v1',
+          inputHash: riskInputHash,
+          intentId: planned.intentId,
+          policyHash: fixture.policyHash,
+          outcome: RiskOutcome.Approved,
+          reasonCodes: [],
+          decidedAt,
+          expiresAt,
+        }
+        const intentSelects: string[] = []
+        const updateReturning: string[] = []
+        const countingSql = new Proxy(sql, {
+          apply(target, thisArg, args) {
+            const strings = args[0]
+            if (Array.isArray(strings)) {
+              const text = strings.join('?')
+              if (/^\s*SELECT\b[\s\S]*\bFROM intents AS intent\b/i.test(text)) {
+                intentSelects.push(text)
+              }
+              if (/^\s*UPDATE intents AS intent\b[\s\S]*\bRETURNING\b/i.test(text)) {
+                updateReturning.push(text)
+              }
+            }
+            return Reflect.apply(target, thisArg, args)
+          },
+        }) as unknown as PgClient.PgClient
+
+        const receipt = yield* IntentStore.pipe(
+          Effect.flatMap((store) => store.commit(planned, riskDecision)),
+          Effect.provide(IntentStoreLive),
+          Effect.provideService(PgClient.PgClient, countingSql),
+          Effect.provideService(WriterFence, yield* WriterFence),
+        )
+        expect(receipt.deduplicated).toBe(false)
+        expect(receipt.record.intent.intentId).toBe(planned.intentId)
+        expect(receipt.record.intent.state).toBe(IntentState.Approved)
+        expect(receipt.record.intent.riskDecisionId).toBe(riskDecisionId)
+        expect(receipt.record.decision?.decisionId).toBe(riskDecisionId)
+        // Exactly 1 SELECT (readConflicts before insert) and 0 post-UPDATE readById SELECTs.
+        expect(intentSelects).toHaveLength(1)
+        expect(updateReturning).toHaveLength(1)
+      }),
+    )
+  })
+
+  test('authorizeSubmitWithIntent returns full locked StoredIntent in one intent query', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'auth-with-intent',
+          bigRowCount: 20,
+        })
+        const body = Result.getOrThrow(
+          orderRequestBody({
+            clientOrderId: 'coid-auth-with-intent',
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            notionalLimitMicros: '200000000',
+            limitPriceMicros: '200000000',
+          }),
+        )
+        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+        const events = makeMutationEventPostgres(sql)
+        const fence = yield* WriterFence
+        const start = makeMutationStartPostgres(sql, fence, events)
+        yield* start.begin(MutationOperation.Submit, fixture.intentId, reqHash, 1000, new Date().toISOString())
+
+        const loaded = yield* fence.transaction(start.authorizeSubmitWithIntent(fixture.intentId, false))
+        expect(Option.isSome(loaded)).toBe(true)
+        if (Option.isSome(loaded)) {
+          expect(loaded.value.intent.intentId).toBe(fixture.intentId)
+          expect(loaded.value.intent.state).toBe(IntentState.IoStarted)
+          expect(loaded.value.decision?.decisionId).toBe(fixture.riskDecId)
+        }
+      }),
+    )
+  })
 })
 
 describe('execution program close-only query deduplication', () => {
@@ -1247,5 +1393,58 @@ describe('execution program close-only query deduplication', () => {
     expect(authorizeSubmitCalls).toBe(1)
     expect(assetBySymbolCalls).toBe(1)
     expect(submitCalls).toBe(1)
+  })
+
+  test('makeProjectedBrokerRead reuses warm asset cache for LONG submit while fresh.assetBySymbol bypasses cache for short locates', async () => {
+    const observedAt = new Date().toISOString()
+    const readEvidence: ReadEvidence = {
+      requestId: 'asset-cache-wire-test',
+      status: 200,
+      contentHash: '4'.repeat(64),
+      observedAt,
+    }
+    const readResult = <A>(value: A): ReadResult<A> => ({ value, evidence: readEvidence })
+    let underlyingAssetCalls = 0
+    const baseRead: BrokerReadShape = {
+      account: Effect.die('unused'),
+      accountConfiguration: Effect.die('unused'),
+      positions: Effect.die('unused'),
+      orders: () => Effect.die('unused'),
+      orderById: () => Effect.die('unused'),
+      orderByClientId: () => Effect.die('unused'),
+      assetBySymbol: (symbol) =>
+        Effect.sync(() => {
+          underlyingAssetCalls += 1
+          return readResult(brokerAssetFixture(symbol, observedAt))
+        }),
+      feeActivities: () => Effect.die('unused'),
+      fillActivities: () => Effect.die('unused'),
+      marketCalendar: () => Effect.die('unused'),
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const projected = yield* makeProjectedBrokerRead(baseRead)
+        const fresh = projected.projection?.fresh
+        if (fresh === undefined) throw new Error('missing projection.fresh')
+        // Entry eligibility warms the active-asset cache via fresh.assetBySymbol.
+        yield* fresh.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+        expect(underlyingAssetCalls).toBe(1)
+        // Non-short final submit hits cached assetBySymbol without live HTTP I/O.
+        const cached = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(underlyingAssetCalls).toBe(1)
+        expect(cached.value.observedAt).toBe(observedAt)
+        // Opening short locate MUST bypass the cache and call the underlying broker reader.
+        yield* fresh.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(underlyingAssetCalls).toBe(2)
+      }).pipe(
+        Effect.provideService(BrokerObservations, {
+          read: Effect.die('unused'),
+          readForReconciliation: Effect.die('unused'),
+          readState: Effect.die('unused'),
+          readForSubmit: () => Effect.die('unused'),
+          invalidate: Effect.void,
+        }),
+      ),
+    )
   })
 })

@@ -468,6 +468,12 @@ const entryAssetCooldownSlot = createInternalSlot<Effect.Effect<void, BrokerRead
 export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void, BrokerReadError> | undefined =>
   entryAssetCooldownSlot.get(read.projection?.fresh ?? read)
 
+/** Copies the local entry-asset cooldown check when wrapping a fresh Alpaca reader. */
+export const propagateEntryAssetCooldown = (source: BrokerReadShape, target: BrokerReadShape): void => {
+  const cooldown = entryAssetCooldownSlot.get(source)
+  if (cooldown !== undefined) entryAssetCooldownSlot.attach(target, cooldown)
+}
+
 const decodeInput = <A>(
   operation: BrokerReadOperation,
   decoder: Decoder<A>,

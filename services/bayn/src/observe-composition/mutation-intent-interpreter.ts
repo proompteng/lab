@@ -357,28 +357,35 @@ export const readPreparedExecutionIntents = (
           failure: 'contract',
         })
       }
-      const stored = yield* intentStore
-        .read(intentId)
-        .pipe(
-          Effect.mapError((cause) =>
-            mutationRunnerError({ message: 'durable execution intent recovery read failed', cause, failure: 'store' }),
+      const { stored, latestSubmit, latestCancel } = yield* Effect.all(
+        {
+          stored: intentStore.read(intentId).pipe(
+            Effect.mapError((cause) =>
+              mutationRunnerError({
+                message: 'durable execution intent recovery read failed',
+                cause,
+                failure: 'store',
+              }),
+            ),
           ),
-        )
+          latestSubmit: mutationStore
+            .latest(intentId, MutationOperation.Submit)
+            .pipe(
+              Effect.mapError((cause) =>
+                mutationRunnerError({ message: 'durable submit state read failed', cause, failure: 'store' }),
+              ),
+            ),
+          latestCancel: mutationStore
+            .latest(intentId, MutationOperation.Cancel)
+            .pipe(
+              Effect.mapError((cause) =>
+                mutationRunnerError({ message: 'durable cancel state read failed', cause, failure: 'store' }),
+              ),
+            ),
+        },
+        { concurrency: 3 },
+      )
       const existing = Option.getOrUndefined(stored)
-      const latestSubmit = yield* mutationStore
-        .latest(intentId, MutationOperation.Submit)
-        .pipe(
-          Effect.mapError((cause) =>
-            mutationRunnerError({ message: 'durable submit state read failed', cause, failure: 'store' }),
-          ),
-        )
-      const latestCancel = yield* mutationStore
-        .latest(intentId, MutationOperation.Cancel)
-        .pipe(
-          Effect.mapError((cause) =>
-            mutationRunnerError({ message: 'durable cancel state read failed', cause, failure: 'store' }),
-          ),
-        )
       if (existing === undefined && (latestSubmit !== undefined || latestCancel !== undefined)) {
         return yield* mutationRunnerError({
           message: 'durable mutation exists without its authority-bound intent',
@@ -913,11 +920,22 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
         (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
       )
     for (const prepared of preparedIntentsToInspect) {
-      const stored = yield* intentStore.read(prepared.intent.intentId).pipe(
-        Effect.mapError((cause) =>
-          mutationRunnerError({ message: 'committed execution intent readback failed', cause, failure: 'store' }),
-        ),
-        withObservedStage('bayn.execution.intent.read'),
+      const { stored, latest } = yield* Effect.all(
+        {
+          stored: intentStore.read(prepared.intent.intentId).pipe(
+            Effect.mapError((cause) =>
+              mutationRunnerError({ message: 'committed execution intent readback failed', cause, failure: 'store' }),
+            ),
+            withObservedStage('bayn.execution.intent.read'),
+          ),
+          latest: mutationStore.latest(prepared.intent.intentId, MutationOperation.Submit).pipe(
+            Effect.mapError((cause) =>
+              mutationRunnerError({ message: 'durable submit state refresh failed', cause, failure: 'store' }),
+            ),
+            withObservedStage('bayn.execution.mutation.latest'),
+          ),
+        },
+        { concurrency: 2 },
       )
       const record = Option.getOrUndefined(stored)
       if (record === undefined) {
@@ -927,12 +945,6 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
           failure: 'contract',
         })
       }
-      const latest = yield* mutationStore.latest(prepared.intent.intentId, MutationOperation.Submit).pipe(
-        Effect.mapError((cause) =>
-          mutationRunnerError({ message: 'durable submit state refresh failed', cause, failure: 'store' }),
-        ),
-        withObservedStage('bayn.execution.mutation.latest'),
-      )
       const decision = yield* Effect.fromResult(decidePreparedMutationIntent(record.intent, latest)).pipe(
         Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
       )

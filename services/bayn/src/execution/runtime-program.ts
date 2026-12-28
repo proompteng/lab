@@ -171,6 +171,9 @@ const finalBrokerAuthorization = (
     const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
     let snapshot: ExecutionBrokerSubmitSnapshot
     let entryCryptoFeeBound: CryptoTakerFeeBps | null = null
+    let concurrentRiskContext:
+      | { readonly dailyTradedNotionalMicros: string; readonly peakEquityMicros: string }
+      | undefined
     if (protectionProofId === undefined) {
       const cached = yield* dependencies.brokerStateCache.take(
         yield* dependencies.currentUtcInstant,
@@ -181,9 +184,17 @@ const finalBrokerAuthorization = (
         intent.intentId,
         !closeOnly && intent.side === OrderSide.Buy && instrumentMarket(intent.symbol) === MarketKind.Crypto,
       )
-      snapshot = yield* confirmExecutionBrokerState(cached, intent, dependencies.brokerRead).pipe(
-        withObservedStage('bayn.execution.broker-state-confirmation', { dependency: 'broker' }),
+      const confirmed = yield* Effect.all(
+        {
+          snapshot: confirmExecutionBrokerState(cached, intent, dependencies.brokerRead).pipe(
+            withObservedStage('bayn.execution.broker-state-confirmation', { dependency: 'broker' }),
+          ),
+          riskContext: readRiskContext,
+        },
+        { concurrency: 2 },
       )
+      snapshot = confirmed.snapshot
+      concurrentRiskContext = confirmed.riskContext
     } else {
       if (
         !closeOnly ||
@@ -206,7 +217,7 @@ const finalBrokerAuthorization = (
         ordersConfirmedAt: proof.openOrders.evidence.observedAt,
       }
     }
-    const riskContext = protectedRiskContext ?? (yield* readRiskContext)
+    const riskContext = protectedRiskContext ?? concurrentRiskContext ?? (yield* readRiskContext)
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -294,10 +305,20 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
               : dependencies.isCloseOnlyIntent !== undefined
                 ? yield* dependencies.isCloseOnlyIntent(intent.intentId, intent)
                 : false
-          yield* dependencies.mutationStore.authorizeSubmit(intent.intentId, closeOnly)
           // The writer-fence transaction owns Bayn's PostgreSQL writer for this interval, so the started intent bytes are
           // stable until commit. Reuse them and re-evaluate only the time-bound risk decision after broker I/O.
-          const startedIntent = yield* readFinalSubmitRisk(intent.intentId, dependencies)
+          const startedIntent =
+            dependencies.mutationStore.authorizeSubmitWithIntent !== undefined
+              ? yield* dependencies.mutationStore
+                  .authorizeSubmitWithIntent(intent.intentId, closeOnly)
+                  .pipe(
+                    Effect.flatMap((stored) =>
+                      Effect.fromResult(selectStoredIntent(MutationOperation.Submit, intent.intentId, stored)),
+                    ),
+                  )
+              : yield* dependencies.mutationStore
+                  .authorizeSubmit(intent.intentId, closeOnly)
+                  .pipe(Effect.andThen(readFinalSubmitRisk(intent.intentId, dependencies)))
           if (protectionProofId !== undefined && !canonicalJsonEqualV1(intent, startedIntent.intent))
             return yield* Effect.fail({ _tag: 'ProtectionCloseIntentChanged' as const })
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)

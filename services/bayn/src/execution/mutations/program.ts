@@ -42,6 +42,8 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
 
     return {
       authorizeSubmit: (intentId, closeOnly) => run('begin-submit', start.authorizeSubmit(intentId, closeOnly)),
+      authorizeSubmitWithIntent: (intentId, closeOnly) =>
+        run('begin-submit', start.authorizeSubmitWithIntent(intentId, closeOnly)),
       beginSubmit: (
         intentId,
         requestHash,

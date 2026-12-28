@@ -289,7 +289,7 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
             ? ['activate', 'build']
             : kind === 'activation-expired'
               ? ['activate', 'block']
-              : [...(kind === 'discovery' ? ['acquire'] : []), 'activate', 'build', 'verify', 'bind', 'read-bound'],
+              : [...(kind === 'discovery' ? ['acquire'] : []), 'activate', 'build', 'verify', 'bind'],
       )
     }
   },
