@@ -248,17 +248,17 @@ export const evaluateExecutableProfitLockQuoteTrace = (
     const priceMicros = BigInt(q.priceMicros)
     if (q.oppositePriceMicros === undefined) {
       missingSpreadSamples += 1
-    } else {
-      const oppMicros = BigInt(q.oppositePriceMicros)
-      const bidMicros = long ? priceMicros : oppMicros
-      const askMicros = long ? oppMicros : priceMicros
-      if (bidMicros > askMicros) {
-        return null
-      }
-      if (!isTightTwoSidedQuoteMicros(bidMicros, askMicros, policy.maximumSpreadBps)) {
-        rejectedWideSpreadSamples += 1
-        continue
-      }
+      continue
+    }
+    const oppMicros = BigInt(q.oppositePriceMicros)
+    const bidMicros = long ? priceMicros : oppMicros
+    const askMicros = long ? oppMicros : priceMicros
+    if (bidMicros > askMicros) {
+      return null
+    }
+    if (!isTightTwoSidedQuoteMicros(bidMicros, askMicros, policy.maximumSpreadBps)) {
+      rejectedWideSpreadSamples += 1
+      continue
     }
 
     tightSamples += 1

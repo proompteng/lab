@@ -202,14 +202,14 @@ def evaluate_executable_profit_lock(
 
         if q.opposite_price_micros is None:
             missing_spread += 1
-        else:
-            bid_m = q.price_micros if long else q.opposite_price_micros
-            ask_m = q.opposite_price_micros if long else q.price_micros
-            if bid_m > ask_m:
-                return None
-            if not is_tight_two_sided_quote_micros(bid_m, ask_m, policy.maximum_spread_bps):
-                rejected_wide += 1
-                continue
+            continue
+        bid_m = q.price_micros if long else q.opposite_price_micros
+        ask_m = q.opposite_price_micros if long else q.price_micros
+        if bid_m > ask_m:
+            return None
+        if not is_tight_two_sided_quote_micros(bid_m, ask_m, policy.maximum_spread_bps):
+            rejected_wide += 1
+            continue
 
         tight_samples += 1
         if cutoff_ns is not None and q.tick_ns >= cutoff_ns:
@@ -490,8 +490,8 @@ def _eval_bar_panel(
         ("BAR_MG50_75m_50", "active", 50, 75, 0.5, 0.0),
         ("Q_V5_30_75m_50_BAR", "active", 30, 75, 0.5, 0.0),
         ("REM60_50_50_ACTIVE", "rem_active", 50, 60, 0.5, 0.0),
-        ("EPL_RAT_50_75_50", "ratchet", 50, 75, 0.5, 0.0),
-        ("EPL_RAT_30_75_50", "ratchet", 30, 75, 0.5, 0.0),
+        ("BAR_PROXY_RAT_50_75_50", "ratchet", 50, 75, 0.5, 0.0),
+        ("BAR_PROXY_RAT_30_75_50", "ratchet", 30, 75, 0.5, 0.0),
     ]
     arms_out: dict[str, Any] = {}
     for name, mode, arm_b, thr, gb, slip in arms_spec:
@@ -513,10 +513,15 @@ def _eval_bar_panel(
         stress_out[f"+{extra:g}bp"] = round(delta_s, 2)
     return {
         "panel": panel_name,
+        "basis": "UNGUARDED_BAR_CLOSE_RATCHET_PROXY",
+        "limitations": (
+            "OHLC bar panels lack two-sided quote spread and 15s sustained-peak evidence; "
+            "BAR_PROXY_RAT_* arms are unguarded bar-close proxies, not the guarded EPL quote policy."
+        ),
         "completeDays": len(dates),
         "trades": len(trades),
         "arms": arms_out,
-        "epl50StopSlippageStressDeltaPerDayUsd": stress_out,
+        "barProxy50StopSlippageStressDeltaPerDayUsd": stress_out,
     }
 
 
@@ -668,8 +673,10 @@ def _eval_hft_5s_panel(
         if tr.session_date not in dates:
             continue
         open_ms = _session_open_utc_ms(tr.session_date)
-        entry_ms = open_ms + (tr.entry_minute + 1) * 60_000 + 5_000
-        exit_ms = open_ms + (tr.exit_minute + 1) * 60_000 + 5_000
+        # In rolling_xenon_economics.replay_arm_1m, entry_minute already indexes the fill bar open
+        # (ent_px = nb.open, entry_min = m + 1), and exit_minute indexes the exit bar open.
+        entry_ms = open_ms + tr.entry_minute * 60_000
+        exit_ms = open_ms + tr.exit_minute * 60_000
         sess = smap[tr.session_date]
         flatten_m = sess.total_minutes - 5
         phase_close = min(329, flatten_m - 5)
@@ -887,7 +894,7 @@ def _eval_dec21_24_panel(current_dir: Path) -> dict[str, Any]:
         base_gross[day] += act_gross
         t_in_ms = max(_iso_to_ms(t) for _, _, t in rt["entries"])
         t_out_ms = min(_iso_to_ms(t) for _, _, t in rt["exits"])
-        pts: list[QuoteTracePoint] = []
+        by_tick: dict[int, tuple[int, int, int, int, int, int]] = {}
         qpath = current_dir / f"scratch/price-tape/{day}-{sym}-quotes.tsv"
         with qpath.open(encoding="utf-8") as fh:
             for line in fh:
@@ -897,24 +904,29 @@ def _eval_dec21_24_panel(current_dir: Path) -> dict[str, Any]:
                 ask_m, asz = round(float(p[5]) * 1_000_000), int(float(p[6]))
                 if ing_ms <= t_in_ms or ing_ms >= t_out_ms or ev_ms <= t_in_ms or ev_ms > ing_ms:
                     continue
-                if bid_m <= 0 or ask_m < bid_m or bsz <= 0 or asz <= 0:
-                    continue
                 tick_ms = ((ing_ms + 999) // 1_000) * 1_000
-                if tick_ms <= t_in_ms or tick_ms >= t_out_ms or (tick_ms - ev_ms) > 10_000:
+                if tick_ms <= t_in_ms or tick_ms >= t_out_ms:
                     continue
-                tick_ns = tick_ms * 1_000_000
-                if pts and tick_ns <= pts[-1].tick_ns:
-                    continue
-                pts.append(
-                    QuoteTracePoint(
-                        tick_ns=tick_ns,
-                        event_ns=ev_ms * 1_000_000,
-                        ingest_ns=ing_ms * 1_000_000,
-                        price_micros=bid_m if long else ask_m,
-                        opposite_price_micros=ask_m if long else bid_m,
-                        displayed_shares=bsz if long else asz,
-                    )
+                prev = by_tick.get(tick_ms)
+                if prev is None or (ing_ms, ev_ms) >= (prev[1], prev[0]):
+                    by_tick[tick_ms] = (ev_ms, ing_ms, bid_m, bsz, ask_m, asz)
+        pts: list[QuoteTracePoint] = []
+        for tick_ms in sorted(by_tick):
+            ev_ms, ing_ms, bid_m, bsz, ask_m, asz = by_tick[tick_ms]
+            if (tick_ms - ev_ms) > 10_000:
+                continue
+            if bid_m <= 0 or ask_m < bid_m or bsz <= 0 or asz <= 0:
+                continue
+            pts.append(
+                QuoteTracePoint(
+                    tick_ns=tick_ms * 1_000_000,
+                    event_ns=ev_ms * 1_000_000,
+                    ingest_ns=ing_ms * 1_000_000,
+                    price_micros=bid_m if long else ask_m,
+                    opposite_price_micros=ask_m if long else bid_m,
+                    displayed_shares=bsz if long else asz,
                 )
+            )
         res = evaluate_executable_profit_lock(
             side=side,
             entry_notional_micros=cost_micros,
@@ -992,16 +1004,16 @@ def _eval_dec28_diagnostic(session_dir: Path) -> dict[str, Any]:
         start_ns = max(t for _, _, t in tr["buys"])
         end_ns = min(t for _, _, t in tr["sells"])
 
-        by_sec: dict[int, tuple[int, int, int, int, int]] = {}
+        by_sec: dict[int, tuple[int, int, int, int, int, int]] = {}
         for ev, ing, bid, ask, bs, as_ in quotes_by_sym[sym]:
             if ing <= start_ns or ing >= end_ns or ev <= start_ns or ev > ing:
                 continue
-            if bid <= 0 or ask < bid or bs <= 0 or as_ <= 0:
-                continue
             t1 = ((ing + 999_999_999) // 1_000_000_000) * 1_000_000_000
-            if t1 >= end_ns or (t1 - ev) > 10_000_000_000:
+            if t1 >= end_ns:
                 continue
-            by_sec[t1] = (ev, ing, bid, ask, bs)
+            prev = by_sec.get(t1)
+            if prev is None or (ing, ev) >= (prev[1], prev[0]):
+                by_sec[t1] = (ev, ing, bid, ask, bs, as_)
         pts = [
             QuoteTracePoint(
                 tick_ns=t1,
@@ -1012,6 +1024,7 @@ def _eval_dec28_diagnostic(session_dir: Path) -> dict[str, Any]:
                 displayed_shares=val[4],
             )
             for t1, val in sorted(by_sec.items())
+            if (t1 - val[0]) <= 10_000_000_000 and val[2] > 0 and val[3] >= val[2] and val[4] > 0 and val[5] > 0
         ]
         res = evaluate_executable_profit_lock(
             side="LONG",
@@ -1061,6 +1074,10 @@ def _render_markdown(metrics: Mapping[str, Any]) -> str:
             "- **Policy**: `50bp` arm, `75m` min hold, `50%` peak giveback, "
             "`<=15bp` two-sided spread guard, `>=15s` sustained peak, "
             "`>=10bp` & `>=$0.01` market separation."
+        ),
+        (
+            "- **Basis note**: SIP OHLC panels use unguarded bar-close ratchet proxies "
+            "(`BAR_PROXY_RAT_*`); HFT 5s, Dec 21-24 1s, and Dec 28 1s run the guarded quote evaluator (`EPL_RAT_*`)."
         ),
         "",
         "## Multi-Panel Summary (+2bp/side headline)",

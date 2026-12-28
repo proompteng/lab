@@ -179,6 +179,28 @@ describe('evaluateExecutableProfitLockQuoteTrace', () => {
     })
   })
 
+  test('excludes quotes missing oppositePriceMicros from peaks, arming, and triggers', () => {
+    const missingOpp: ExecutableProfitLockQuote[] = [
+      quote(4_500, 141_400_000),
+      quote(4_506, 141_400_000),
+      quote(4_512, 141_400_000),
+      quote(4_518, 141_400_000),
+      quote(4_600, 140_500_000),
+    ]
+    const result = evaluateExecutableProfitLockQuoteTrace(baseInput(missingOpp))
+    expect(result).toMatchObject({
+      samples: 5,
+      tightSamples: 0,
+      missingSpreadSamples: 5,
+      rejectedWideSpreadSamples: 0,
+      sustainedPeak: null,
+      armed: null,
+      finalStopPriceMicros: null,
+      ratchetUpdateCount: 0,
+      triggered: null,
+    })
+  })
+
   test('fails closed on crossed, non-monotonic, stale, or out-of-window quotes', () => {
     const valid = quote(4_500, 140_500_000, 140_520_000)
     for (const bad of [

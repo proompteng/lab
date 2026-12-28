@@ -177,6 +177,61 @@ def test_long_and_short_gap_fill_causality_and_determinism() -> None:
     assert short_res.triggered_full_size_confirmed is True
 
 
+def test_missing_spread_quotes_excluded_from_guarded_decisions() -> None:
+    quotes = [
+        _pt(4_500, 141_400_000),
+        _pt(4_506, 141_400_000),
+        _pt(4_512, 141_400_000),
+        _pt(4_518, 141_400_000),
+        _pt(4_600, 140_500_000),
+    ]
+    res = epl.evaluate_executable_profit_lock(
+        side="LONG",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=quotes,
+    )
+    assert res is not None
+    assert res.samples == 5
+    assert res.tight_samples == 0
+    assert res.missing_spread_samples == 5
+    assert res.sustained_peak_gross_micros is None
+    assert res.armed_tick_ns is None
+    assert res.triggered_tick_ns is None
+
+
+def test_dec21_24_keeps_latest_received_quote_per_second(tmp_path) -> None:
+    # Early $141.40 quote withdrawn to $140.10 before the same 1s tick must NOT arm.
+    tape_dir = tmp_path / "scratch/price-tape"
+    tape_dir.mkdir(parents=True)
+    base_ms = 1_798_040_400_000  # 2026-12-23T15:40:00Z
+    entry_iso = "2026-12-23T15:40:00.000000000Z"
+    exit_iso = "2026-12-23T17:00:00.000000000Z"
+    (tmp_path / "paper.csv").write_text(
+        "fill_utc,symbol,side,shares,price_usd,order_type,limit_usd,intent_utc\n"
+        f"{entry_iso},NVDA,BUY,200,140.00,LIMIT,140.05,{entry_iso}\n"
+        f"{exit_iso},NVDA,SELL,200,140.10,LIMIT,140.00,{exit_iso}\n",
+        encoding="utf-8",
+    )
+    lines = []
+    for s in (4_500, 4_506, 4_512, 4_518):
+        t = base_ms + s * 1_000
+        # Earlier quote in same second at $141.40 (above arm), later quote at $140.10 (below arm).
+        lines.append(f"{t}\t{t + 100}\t{t + 150}\t141.40\t300\t141.42\t300\n")
+        lines.append(f"{t}\t{t + 200}\t{t + 250}\t140.10\t300\t140.12\t300\n")
+    (tape_dir / "2026-12-23-NVDA-quotes.tsv").write_text("".join(lines), encoding="utf-8")
+    # Write matching SHA256SUMS for _eval_dec21_24_panel
+    sums = []
+    for rel in ("paper.csv", "scratch/price-tape/2026-12-23-NVDA-quotes.tsv"):
+        sums.append(f"{epl._sha256_file(tmp_path / rel)}  {rel}\n")
+    (tmp_path / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+    panel = epl._eval_dec21_24_panel(tmp_path)
+    assert panel["epl50Armed"] == 0
+    assert panel["epl50Triggered"] == 0
+
+
 def test_fail_closed_and_markdown_rendering() -> None:
     valid = _pt(4_500, 140_500_000, 140_520_000)
     assert (
