@@ -182,6 +182,32 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' = 'semi-first'
   }
 }
 
+test('the first-intent control withholds later clusters and ignores ties after the first intent', () => {
+  const f = fixture()
+  // SMH now comes first. The unfilled NVDA and profitable QQQ tie for second.
+  const decisions = new Map(f.clocks.decisions).set('z', at(48.02))
+  expect(measureRollingClusterShadow({ ...f, clocks: { ...f.clocks, decisions } })).toMatchObject({
+    status: 'MEASURED',
+    pairedDeltaMicros: '0',
+    firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '-3970000', matchedNetRealizedMicros: '-4230000' },
+  })
+})
+
+test('a tie across clusters for the earliest intent invalidates only the first-intent control', () => {
+  const f = fixture('index-first')
+  const decisions = new Map(f.clocks.decisions).set('z', at(47.02))
+  expect(measureRollingClusterShadow({ ...f, clocks: { ...f.clocks, decisions } })).toMatchObject({
+    status: 'MEASURED',
+    pairedDeltaMicros: '-3970000',
+    firstIntentOnly: {
+      status: 'UNAVAILABLE',
+      reason: 'AMBIGUOUS_INTENT_ORDER',
+      pairedDeltaMicros: null,
+      matchedNetRealizedMicros: null,
+    },
+  })
+})
+
 test('a first expired intent still excludes the next semiconductor short and both linked exits', () => {
   const f = fixture()
   const before = JSON.stringify(f)
@@ -197,6 +223,7 @@ test('a first expired intent still excludes the next semiconductor short and bot
     unallocatedPostedFeesMicros: '200000',
     matchedNetRealizedMicros: '3770000',
     pairedDeltaMicros: '4030000',
+    firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
   })
   if (day?.status !== 'MEASURED') throw Error('missing paired day')
   expect(day.intents.map((i) => [i.symbol, i.skipped])).toEqual([
@@ -215,6 +242,7 @@ test('a first expired intent still excludes the next semiconductor short and bot
     status: 'MEASURED',
     rollingIntents: 0,
     pairedDeltaMicros: '0',
+    firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
   })
 })
 
