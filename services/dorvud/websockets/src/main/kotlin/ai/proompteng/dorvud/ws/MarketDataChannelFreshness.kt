@@ -56,6 +56,7 @@ internal class MarketDataChannelFreshnessTracker(
   private val subscribedSymbolsByChannel = AtomicReference<Map<String, Set<String>>>(emptyMap())
   private val latestSubscriptionAckAtMsByChannel = ConcurrentHashMap<String, AtomicLong>()
   private val subscribedSinceMs = AtomicLong(0)
+  private val quoteCheck = AtomicReference<IexQuoteComparison?>(null)
 
   fun recordSubscription(symbols: Collection<String>) {
     recordSubscriptionByChannel(requiredChannels.associateWith { symbols })
@@ -92,6 +93,7 @@ internal class MarketDataChannelFreshnessTracker(
 
   fun clearSubscription() {
     subscribedSymbolsByChannel.set(emptyMap())
+    quoteCheck.set(null)
     latestSubscriptionAckAtMsByChannel.clear()
     latestByChannel.values.forEach { state -> state.retainSubscribedSymbols(emptySet()) }
     subscribedSinceMs.set(0)
@@ -120,9 +122,46 @@ internal class MarketDataChannelFreshnessTracker(
     channel: String?,
     symbol: String?,
     serializedSequence: Long? = null,
+    eventAt: Instant? = null,
   ) {
     if (channel == null) return
-    state(channel)?.recordKafkaSuccess(nowMs(), symbol, serializedSequence)
+    val quoteAt = eventAt?.takeIf { equityFeed == EquityFeed.Iex && channel == "quotes" }
+    state(channel)?.recordKafkaSuccess(nowMs(), symbol, serializedSequence, quoteAt)
+  }
+
+  // A quiet IEX book can outlast the freshness budget in extended hours. Only compare
+  // books we have actually streamed and acknowledged on this subscription.
+  fun iexQuoteCheckSymbols(prefetchMs: Long): Set<String> {
+    if (marketType != AlpacaMarketType.EQUITY || equityFeed != EquityFeed.Iex) return emptySet()
+    val now = nowMs()
+    val instant = Instant.ofEpochMilli(now)
+    val session = marketSessionState(instant, marketType, marketHolidays)
+    if (session !in setOf("pre", "post") || !marketDataFreshnessGateActive(session, equityFeed, instant)) return emptySet()
+    val symbols = subscribedSymbolsByChannel.get()["quotes"].orEmpty()
+    val quotes = latestByChannel["quotes"] ?: return emptySet()
+    if (now - quotes.latestKafkaSuccessAtMs.get() < maxLagMs - prefetchMs) return emptySet()
+    if (!quotes.acknowledgedQuoteTimes.keys.containsAll(symbols)) return emptySet()
+    return symbols
+  }
+
+  fun recordQuoteCheck(check: IexQuoteComparison?) {
+    quoteCheck.set(check)
+  }
+
+  private fun iexQuotesUnchanged(
+    now: Long,
+    symbols: Set<String>,
+  ): Boolean {
+    val check = quoteCheck.get() ?: return false
+    if (now !in check.checkedAtMs..check.expiresAtMs || symbols.isEmpty() || check.times.keys != symbols) return false
+    val bars = latestByChannel["bars"] ?: return false
+    val quotes = latestByChannel["quotes"] ?: return false
+    if (now - bars.latestKafkaSuccessAtMs.get() !in 0..maxLagMs || now - bars.latestProviderEventAtMs.get() !in 0..maxLagMs) return false
+    return check.times.all { (symbol, time) ->
+      quotes.acknowledgedQuoteTimes[symbol] == time &&
+        !quotes.pendingKafkaDeliveryBySymbol.containsKey(symbol) &&
+        (quotes.latestObservedInputAtMsBySymbol[symbol]?.get() ?: 0) <= (quotes.latestKafkaSuccessAtMsBySymbol[symbol]?.get() ?: 0)
+    }
   }
 
   fun ready(): Boolean = snapshot().all { it.ready }
@@ -232,6 +271,10 @@ internal class MarketDataChannelFreshnessTracker(
           pendingKafkaSince.any { (symbol, sinceAt) ->
             symbol in channelSymbols && sinceAt > 0 && now - sinceAt > maxLagMs
           }
+      val providerQuiet =
+        gateActive && channel == "quotes" && equityFeed == EquityFeed.Iex &&
+          sessionState in setOf("pre", "post") && lagMs != null && lagMs > maxLagMs &&
+          iexQuotesUnchanged(now, channelSymbols)
       val ready =
         when {
           !gateActive -> true
@@ -242,7 +285,7 @@ internal class MarketDataChannelFreshnessTracker(
           gatedMissingSymbols.isNotEmpty() -> false
           gatedStaleSymbols.isNotEmpty() -> false
           lagMs == null -> false
-          else -> lagMs <= maxLagMs
+          else -> lagMs <= maxLagMs || providerQuiet
         }
       MarketDataChannelReadiness(
         channel = channel,
@@ -273,6 +316,7 @@ internal class MarketDataChannelFreshnessTracker(
         reason =
           when {
             ready && !gateActive -> "market_data_channel_gate_inactive"
+            ready && providerQuiet -> "market_data_channel_provider_quiet"
             ready && !freshnessRequired && latestObservedInputAt == null -> "market_data_channel_conditional_no_events"
             ready && !freshnessRequired && latestKafkaSuccessAt == null -> "market_data_channel_conditional_pending_kafka_success"
             ready && !freshnessRequired -> "market_data_channel_conditional_observed"
@@ -303,6 +347,7 @@ internal class MarketDataChannelFreshnessTracker(
     val latestSymbol = AtomicReference<String?>(null)
     val latestObservedInputAtMsBySymbol = ConcurrentHashMap<String, AtomicLong>()
     val latestKafkaSuccessAtMsBySymbol = ConcurrentHashMap<String, AtomicLong>()
+    val acknowledgedQuoteTimes = ConcurrentHashMap<String, Instant>()
     val pendingKafkaDeliveryBySymbol = ConcurrentHashMap<String, PendingKafkaDelivery>()
     private val latestSerializedSequenceBySymbol = ConcurrentHashMap<String, AtomicLong>()
 
@@ -343,6 +388,7 @@ internal class MarketDataChannelFreshnessTracker(
       atMs: Long,
       symbol: String?,
       serializedSequence: Long?,
+      quoteAt: Instant?,
     ) {
       latestKafkaSuccessAtMs.set(atMs)
       updateSymbol(symbol)
@@ -354,7 +400,12 @@ internal class MarketDataChannelFreshnessTracker(
         serializedSequence ?: latestSerializedSequenceBySymbol[normalized]?.get()
       if (acknowledgedSequence != null) {
         pendingKafkaDeliveryBySymbol.computeIfPresent(normalized) { _, pending ->
-          if (acknowledgedSequence >= pending.latestRequiredSequence) null else pending
+          if (acknowledgedSequence >= pending.latestRequiredSequence) {
+            if (quoteAt != null && serializedSequence == pending.latestRequiredSequence) acknowledgedQuoteTimes[normalized] = quoteAt
+            null
+          } else {
+            pending
+          }
         }
       }
     }
@@ -363,6 +414,7 @@ internal class MarketDataChannelFreshnessTracker(
       latestObservedInputAtMsBySymbol.keys.retainAll(symbols)
       latestKafkaSuccessAtMsBySymbol.keys.retainAll(symbols)
       pendingKafkaDeliveryBySymbol.keys.retainAll(symbols)
+      acknowledgedQuoteTimes.keys.retainAll(symbols)
       latestSerializedSequenceBySymbol.keys.retainAll(symbols)
       if (latestSymbol.get() !in symbols) {
         latestSymbol.set(null)

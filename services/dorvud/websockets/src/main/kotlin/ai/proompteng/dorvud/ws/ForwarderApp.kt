@@ -100,6 +100,7 @@ private class SipAdmissionRejected(
 internal data class KafkaDeliveryObservation(
   val channel: String?,
   val symbol: String,
+  val eventAt: Instant,
 )
 
 internal fun kafkaDeliveryObservation(
@@ -109,6 +110,7 @@ internal fun kafkaDeliveryObservation(
   KafkaDeliveryObservation(
     channel = marketDataFreshnessChannelFor(env, marketDataChannel),
     symbol = env.symbol,
+    eventAt = env.eventTs,
   )
 
 internal fun alpacaMarketDataStreamUrl(config: ForwarderConfig): String =
@@ -1345,7 +1347,7 @@ class ForwarderApp(
   }
 
   internal suspend fun pollLatestMarketData(producer: KafkaProducer<String, String>) {
-    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next) { envelopes, onAcknowledged ->
+    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next, coreMarketDataFeed.channelFreshness) { envelopes, onAcknowledged ->
       // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
       // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
       val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
@@ -1788,6 +1790,7 @@ class ForwarderApp(
             delivery.channel,
             delivery.symbol,
             serializedSequence,
+            delivery.eventAt,
           )
           recordKafkaSuccess(feed)
         }

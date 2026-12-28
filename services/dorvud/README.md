@@ -238,6 +238,13 @@ exclusive with `ALPACA_LATEST_SYMBOLS`, allowing asymmetric WebSocket quote and 
 bars + 7 quotes + 1 trade within the 30-unit IEX Basic limit). The configuration requires one shard and the existing
 IEX feed. Absent symbol lists disable polling.
 
+During IEX premarket and postmarket, the existing latest-quote request can also check quiet WebSocket symbols.
+The forwarder reports `market_data_channel_provider_quiet` only when each provider timestamp exactly matches
+a WebSocket quote acknowledged by Kafka on this subscription and streamed bars remain current. The comparison
+expires after `ALPACA_LATEST_MAX_AGE_MS`. These checks leave the reported quote age and fresh symbol count intact.
+They never publish a quote, advance a sequence or relax regular-session readiness. Missing evidence, a changed
+quote or an outstanding delivery keeps the stale channel unhealthy.
+
 `ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 1,000 to 60,000 ms. Each pass requests both
 channels and pipelines Kafka sends per channel before awaiting broker acknowledgements; the next pass starts after the
 current pass finishes and any remaining interval from pass start elapses. `ALPACA_LATEST_MAX_AGE_MS`
