@@ -52,6 +52,20 @@ test('writes are single, revision-bound, encoded data with no interpolated shell
   const exchange = new ReviewExchange('123', [review], () => {})
   expect(() => exchange.receive(bytes('\x1eready\x1f\x1econnected\x1f\x1estale\x1f'))).toThrow('New commits arrived')
 })
+test('the CLI preserves a full 32 KiB UTF-8 payload and rejects one extra byte', () => {
+  const { pull } = fixture()
+  const comment = (body: string) => feedbackCall(pr, pull, { kind: 'comment', body })
+  const prefix = '改善案\n🍪'.repeat(2000)
+  const space = 32_768 - bytes(JSON.stringify(comment(prefix).body)).byteLength
+  const full = prefix + 'a'.repeat(space)
+  const input = cliInput([comment(full)])
+  const [line, done, end] = input.split('\n')
+  expect([done, end]).toEqual(['done', ''])
+  const decoded = Buffer.from(line.split(' ')[4], 'base64')
+  expect(decoded.byteLength).toBe(32_768)
+  expect(JSON.parse(decoded.toString('utf8'))).toEqual({ body: full })
+  expect(() => cliInput([comment(full + 'a')])).toThrow('Shorten')
+})
 test('only allow explicit, typed review endpoints and methods', () => {
   for (const resource of [
     'https://api.github.com/user',

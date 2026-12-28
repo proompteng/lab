@@ -97,7 +97,10 @@ export function cliInput(calls: GitHubCall[]) {
         if (c.body !== undefined) {
           const bytes = new TextEncoder().encode(JSON.stringify(c.body))
           if (bytes.length > 32_768) throw new Error('Shorten the comment before submitting it.')
-          payload = btoa(String.fromCharCode(...bytes))
+          // Preserve UTF-8 without passing the entire comment as function arguments.
+          let binary = ''
+          for (const byte of bytes) binary += String.fromCharCode(byte)
+          payload = btoa(binary)
         }
         return (
           [c.method ?? 'GET', c.endpoint, c.revision?.endpoint ?? '-', c.revision?.sha ?? '-', payload].join(' ') + '\n'
