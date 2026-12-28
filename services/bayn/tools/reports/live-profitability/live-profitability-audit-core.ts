@@ -362,7 +362,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
-    .map((entry) => {
+    .map(({ riskExpiresAt, ...entry }) => {
       const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
         (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
       )
@@ -457,6 +457,10 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         versusReferenceBps: displaySlip(() => entry.referenceMicros),
         versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
         ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
+        // Keep signed risk time separate from elapsed latencies. Broker open and fill times cannot substitute for submit.
+        ...(riskExpiresAt !== undefined && submitStartedAt !== null
+          ? { riskRemainingAtSubmitStartMs: Number(intradayAgeNanos(riskExpiresAt, submitStartedAt)) / 1_000_000 }
+          : {}),
         ...(hasAnyLatency ? { latenciesMs } : {}),
       }
     })
