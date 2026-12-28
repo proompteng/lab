@@ -3546,4 +3546,48 @@ describe('v59 strong-rolling and mature-giveback causal shadow arms', () => {
       expect(leg.exitPriceMicros).toBe('98500000')
     }
   })
+
+  test('measures MATURE_GIVEBACK hold age at completed-bar close (75m at m=120 for entryMinute=46)', () => {
+    const { base, sessionOpenMs } = buildSingleDriverP2Input({
+      atrBps: 100,
+      driverCloses: (m) => {
+        if (m < 30) return { open: 100, high: 100, low: 100, close: 100 }
+        if (m < 100) return { open: 100.6, high: 100.6, low: 100.6, close: 100.6 }
+        if (m < 119) return { open: 101.3, high: 101.3, low: 101.3, close: 101.3 }
+        // At m=119 close (74m held), giveback reaches 50% but must NOT trigger yet.
+        if (m === 119) return { open: 101.3, high: 101.3, low: 100.9, close: 100.9 }
+        // At m=120 close (closes at m=121 -> 75m held), giveback triggers and fills at m=121 open.
+        if (m === 120) return { open: 101.1, high: 101.1, low: 100.9, close: 100.9 }
+        if (m === 121) return { open: 100.85, high: 100.85, low: 100.85, close: 100.85 }
+        return { open: 101.2, high: 101.2, low: 101.2, close: 101.2 }
+      },
+    })
+    const det = Result.getOrThrow(simulateXenonParityShadow(base))
+    const jevEvaluations = det.theoreticalLegs.map((leg, i) => ({
+      id: `hold75-${i}`,
+      decisionStatus: 'PLANNED' as const,
+      symbol: leg.symbol,
+      side: leg.side,
+      tag: leg.tag,
+      admissionMode: 'VETO_ONLY' as const,
+      usable: true,
+      activeAdmitted: true,
+      activeReason: null,
+      convictionAdmitted: true,
+      convictionReason: null,
+      basketDroppedReason: null,
+      signalMinute: leg.signalMinute,
+      barCloseAt: new Date(sessionOpenMs + (leg.signalMinute + 1) * 60_000).toISOString(),
+      decisionDelayMs: 0,
+    }))
+    const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite({ ...base, jevEvaluations }))
+    const mgLegs = suite.strongRollingWinnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK')
+    expect(mgLegs.length).toBeGreaterThanOrEqual(1)
+    for (const leg of mgLegs) {
+      expect(leg.entryMinute).toBe(46)
+      expect(leg.exitMinute).toBe(121)
+      expect(leg.exitPriceMicros).toBe('100850000')
+      expect(leg.exitBenchmarkMicros).toBe('100900000')
+    }
+  })
 })

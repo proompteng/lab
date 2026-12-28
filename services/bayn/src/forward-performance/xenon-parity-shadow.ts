@@ -1040,7 +1040,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
             entryPriceMicros: pos.entryPriceMicros,
             peakCompletedCloseMicros: updatedPeakMicros,
             completedBarCloseMicros: closeMicros,
-            holdMinutes: m - pos.entryMinute,
+            holdMinutes: m + 1 - pos.entryMinute,
             currentMinute: m,
             flattenMinute,
           })

@@ -30,14 +30,18 @@ import numpy as np
 from bayn_research.jev import rolling_xenon_economics as rxe
 from bayn_research.jev.compound_stack_w2 import resolve_session_close_minutes
 from bayn_research.jev.exchange_sessions import _get_exchange_calendar
+from bayn_research.jev.hft_ofi_microstructure import _session_open_utc_ms
 from bayn_research.jev.jev_metalabel_calibration import load_iex_bars
 from bayn_research.jev.xenon_unseen_regime import (
     XenonBarInput,
     XenonSessionData,
+    _stop_bps_for_tag,
     build_xenon_sessions_from_rth_bars,
 )
 
 SCHEMA_VERSION = "bayn.jev-edge-study.v1"
+MICROS_SCALE = 1_000_000
+BPS_SCALE = 10_000
 REFERENCE_EQUITY_USD = 93_005.28
 ESTIMATED_JEV_COST_PER_SESSION_USD = 0.012993 / 4.0
 COST_TIERS_BPS: tuple[float, ...] = (0.0, 2.0, 3.0, 5.0, 10.0)
@@ -143,14 +147,21 @@ def evaluate_mature_giveback_exit(
         return False, "INELIGIBLE_TAG"
     if hold_minutes < min_hold_minutes:
         return False, "HOLD_TOO_SHORT"
-    sign = 1.0 if side == "LONG" else -1.0
-    peak_bps = sign * (peak_completed_close - entry_price) / entry_price * 10_000.0
-    cur_bps = sign * (completed_close - entry_price) / entry_price * 10_000.0
-    if peak_bps < arm_bps:
+    sign = 1 if side == "LONG" else -1
+    entry_micros = round(entry_price * MICROS_SCALE)
+    peak_micros = round(peak_completed_close * MICROS_SCALE)
+    close_micros = round(completed_close * MICROS_SCALE)
+    if entry_micros <= 0 or peak_micros <= 0 or close_micros <= 0:
+        return False, "INVALID_PRICE"
+    arm_bps_int = round(arm_bps)
+    giveback_bps_int = round(giveback_fraction * BPS_SCALE)
+    peak_fav = sign * (peak_micros - entry_micros)
+    cur_fav = sign * (close_micros - entry_micros)
+    if peak_fav <= 0 or peak_fav * BPS_SCALE < entry_micros * arm_bps_int:
         return False, "PEAK_NOT_ARMED"
-    if peak_bps <= cur_bps:
+    if peak_fav <= cur_fav:
         return False, "GIVEBACK_BELOW_THRESHOLD"
-    if (peak_bps - cur_bps) >= peak_bps * giveback_fraction:
+    if (peak_fav - cur_fav) * BPS_SCALE >= peak_fav * giveback_bps_int:
         return True, "MATURE_GIVEBACK_TRIGGERED"
     return False, "GIVEBACK_BELOW_THRESHOLD"
 
@@ -174,31 +185,75 @@ def _simulate_trade_exit_overlay(
     tr: rxe.TradeRecord,
     session: XenonSessionData,
     mode: str,
-) -> tuple[float, int, str]:
-    """Strictly causal 1m exit overlay on a fixed entry trade."""
-    if mode == "base":
+    *,
+    q_panels: Mapping[tuple[str, str], Mapping[int, rxe.HftQuoteBucket5s]] | None = None,
+    t_panels: Mapping[tuple[str, str], Mapping[int, rxe.HftTradeBucket5s]] | None = None,
+) -> tuple[float, int, str] | None:
+    """Strictly causal 1m (or 5s quote-crossed HFT) exit overlay on a fixed entry trade.
+
+    Returns ``None`` when the overlay encounters a missing/zero-volume execution bar or an
+    unpriced/insufficient-depth HFT exit quote so callers exclude the incomplete session.
+    """
+    if mode == "base" or tr.tag not in DIRECTIONAL_TAGS:
         return tr.exit_price, tr.exit_minute, tr.exit_reason
     bars = session.bars_by_sym.get(tr.symbol, {})
+    sig_b = bars.get(tr.signal_minute)
+    if sig_b is None or not math.isfinite(sig_b.close) or sig_b.close <= 0.0:
+        return None
     sign = 1.0 if tr.side == "LONG" else -1.0
     ep = tr.entry_price
-    stop_bps = 300.0 if tr.tag.startswith("F3_") else 150.0
-    stop_px = ep * (1.0 - stop_bps / 10_000.0) if sign > 0 else ep * (1.0 + stop_bps / 10_000.0)
-    is_dir = tr.tag in DIRECTIONAL_TAGS
+    stop_bps = _stop_bps_for_tag(rxe.DEFAULT_XENON_V2D_POLICY, tr.tag)
+    stop_px = round(sig_b.close * (1.0 - sign * stop_bps / 10_000.0), 4)
     flatten_m = max(1, session.total_minutes - rxe.HARD_FLAT_BEFORE_CLOSE_MINUTES)
     orig_xp, orig_xm = tr.exit_price, tr.exit_minute
-    can_extend = mode in ("wh", "wh_mg50") and is_dir and tr.exit_reason == "TIME"
-    end_m = flatten_m - 1 if can_extend else orig_xm
+    can_extend = mode in ("wh", "wh_mg50") and tr.exit_reason == "TIME"
+    end_m = flatten_m if can_extend else orig_xm
+    use_hft = q_panels is not None
+    open_ms = _session_open_utc_ms(tr.session_date) if use_hft else 0
+    entry_exec_ms = open_ms + tr.entry_minute * 60_000 + rxe.HFT_LATENCY_MS if use_hft else 0
+
+    def _finalize(xp: float, xm: int, xr: str, stop_trigger_ms: int | None = None) -> tuple[float, int, str] | None:
+        if use_hft and (xm != orig_xm or xr != tr.exit_reason):
+            if stop_trigger_ms is not None:
+                ex_ms = stop_trigger_ms + rxe.HFT_LATENCY_MS
+            elif xr in ("STOP", "TIME", "FLATTEN"):
+                ex_ms = open_ms + (xm + 1) * 60_000 + rxe.HFT_LATENCY_MS
+            else:
+                ex_ms = open_ms + xm * 60_000 + rxe.HFT_LATENCY_MS
+            eq = rxe._select_hft_quote(q_panels.get((tr.symbol, tr.session_date)), ex_ms, max_stale_ms=30_000)
+            exit_depth = (eq.last_bid_size if sign > 0 else eq.last_ask_size) if eq is not None else 0
+            if eq is None or exit_depth < tr.shares:
+                return None
+            q_xp = (eq.last_bid_micros if sign > 0 else eq.last_ask_micros) / float(MICROS_SCALE)
+            if not math.isfinite(q_xp) or q_xp <= 0.0:
+                return None
+            return q_xp, xm, xr
+        return xp, xm, xr
 
     peak_close = ep
     extended = False
     for m in range(tr.entry_minute, min(end_m + 1, session.total_minutes)):
         b = bars.get(m)
-        if b is None or b.volume <= 0:
-            continue
-        if m > tr.entry_minute and ((sign > 0 and b.open <= stop_px) or (sign < 0 and b.open >= stop_px)):
-            return b.open, m, "STOP"
-        if (sign > 0 and b.low <= stop_px) or (sign < 0 and b.high >= stop_px):
-            return stop_px, m, "STOP"
+        if b is None or b.volume <= 0 or not math.isfinite(b.open) or b.open <= 0.0:
+            return None
+        if use_hft and m == tr.entry_minute:
+            tp = t_panels.get((tr.symbol, tr.session_date)) if t_panels is not None else None
+            if tp:
+                min_end_ms = open_ms + (m + 1) * 60_000
+                start_scan = ((entry_exec_ms + 4_999) // 5_000) * 5_000
+                for b_ms in range(start_scan, min_end_ms, 5_000):
+                    tb = tp.get(b_ms)
+                    if tb is None:
+                        continue
+                    if (sign > 0 and tb.low_micros / float(MICROS_SCALE) <= stop_px) or (
+                        sign < 0 and tb.high_micros / float(MICROS_SCALE) >= stop_px
+                    ):
+                        return _finalize(stop_px, m, "STOP", stop_trigger_ms=b_ms + 5_000)
+        else:
+            if m > tr.entry_minute and ((sign > 0 and b.open <= stop_px) or (sign < 0 and b.open >= stop_px)):
+                return _finalize(b.open, m, "STOP")
+            if (sign > 0 and b.low <= stop_px) or (sign < 0 and b.high >= stop_px):
+                return _finalize(stop_px, m, "STOP")
         if (sign > 0 and b.close > peak_close) or (sign < 0 and b.close < peak_close):
             peak_close = b.close
         if mode == "wh_mg50" and m < flatten_m:
@@ -208,31 +263,29 @@ def _simulate_trade_exit_overlay(
                 entry_price=ep,
                 peak_completed_close=peak_close,
                 completed_close=b.close,
-                hold_minutes=m - tr.entry_minute,
+                hold_minutes=(m + 1) - tr.entry_minute,
                 current_minute=m,
                 flatten_minute=flatten_m,
             )
             if should_exit:
                 nx = m + 1
                 nb = bars.get(nx)
-                if nb is not None and nb.volume > 0:
-                    if (sign > 0 and nb.open <= stop_px) or (sign < 0 and nb.open >= stop_px):
-                        return nb.open, nx, "STOP"
-                    return nb.open, nx, "MATURE_GIVEBACK"
-                return b.close, m, "MATURE_GIVEBACK"
+                if nb is None or nb.volume <= 0 or not math.isfinite(nb.open) or nb.open <= 0.0:
+                    return None
+                if (sign > 0 and nb.open <= stop_px) or (sign < 0 and nb.open >= stop_px):
+                    return _finalize(nb.open, nx, "STOP")
+                return _finalize(nb.open, nx, "MATURE_GIVEBACK")
         if m == orig_xm:
             cur_bps = sign * (b.close - ep) / ep * 10_000.0
-            if can_extend and cur_bps > 0.0:
+            if can_extend and cur_bps > 0.0 and m < flatten_m:
                 extended = True
                 continue
             return orig_xp, orig_xm, tr.exit_reason
+        if extended and m >= flatten_m:
+            return _finalize(b.close, m, "FLATTEN")
 
     if extended:
-        fm = min(end_m, session.total_minutes - 1)
-        while fm > tr.entry_minute and (bars.get(fm) is None or bars.get(fm).volume <= 0):
-            fm -= 1
-        fb = bars.get(fm)
-        return (fb.close if fb is not None else orig_xp), fm, "FLATTEN"
+        return None
     return orig_xp, orig_xm, tr.exit_reason
 
 
@@ -242,23 +295,47 @@ def compute_overlay_daily_net(
     *,
     mode: str,
     jev_cost_per_session: float = ESTIMATED_JEV_COST_PER_SESSION_USD,
-) -> dict[float, dict[str, float]]:
-    """Compute per-date net USD across COST_TIERS_BPS after regulatory fees and Jev cost."""
+    q_panels: Mapping[tuple[str, str], Mapping[int, rxe.HftQuoteBucket5s]] | None = None,
+    t_panels: Mapping[tuple[str, str], Mapping[int, rxe.HftTradeBucket5s]] | None = None,
+) -> tuple[dict[float, dict[str, float]], set[str]]:
+    """Compute per-date net USD across COST_TIERS_BPS and any overlay-incomplete dates."""
     result: dict[float, dict[str, float]] = {
         bps: {d: -jev_cost_per_session for d in out.dates} for bps in COST_TIERS_BPS
     }
+    incomplete_dates: set[str] = set()
     for tr in out.trades:
         if mode == "base":
             gross = tr.gross_pnl_usd
             turn = tr.turnover_usd
+            fees = tr.fees_usd
         else:
-            xp, _xm, _xr = _simulate_trade_exit_overlay(tr, sess_by_date[tr.session_date], mode)
-            sign = 1.0 if tr.side == "LONG" else -1.0
+            sim = _simulate_trade_exit_overlay(
+                tr,
+                sess_by_date[tr.session_date],
+                mode,
+                q_panels=q_panels,
+                t_panels=t_panels,
+            )
+            if sim is None:
+                incomplete_dates.add(tr.session_date)
+                continue
+            xp, xm, xr = sim
+            sign = 1 if tr.side == "LONG" else -1
             gross = sign * (xp - tr.entry_price) * tr.shares
             turn = (tr.entry_price + xp) * tr.shares
+            if xm == tr.exit_minute and xr == tr.exit_reason and xp == tr.exit_price:
+                fees = tr.fees_usd
+            else:
+                fees = rxe.calculate_effective_regulatory_fees(
+                    tr.shares,
+                    tr.entry_price * tr.shares,
+                    xp * tr.shares,
+                    sign,
+                    tr.session_date,
+                )
         for bps in COST_TIERS_BPS:
-            result[bps][tr.session_date] += gross - tr.fees_usd - turn * bps / 10_000.0
-    return result
+            result[bps][tr.session_date] += gross - fees - turn * bps / 10_000.0
+    return result, incomplete_dates
 
 
 def verify_causality_invariance() -> dict[str, Any]:
@@ -406,7 +483,19 @@ def _evaluate_panel(
         ("A4_WH_0BP", a4, "wh"),
         ("A4_WH0_MG50", a4, "wh_mg50"),
     )
-    series_by_label = {lbl: compute_overlay_daily_net(out, smap, mode=mode) for lbl, out, mode in specs}
+    series_by_label: dict[str, dict[float, dict[str, float]]] = {}
+    overlay_incomplete: set[str] = set()
+    for lbl, out, mode in specs:
+        series, inc = compute_overlay_daily_net(
+            out,
+            smap,
+            mode=mode,
+            q_panels=q_panels,
+            t_panels=t_panels,
+        )
+        series_by_label[lbl] = series
+        overlay_incomplete |= inc
+    dates = [d for d in dates if d not in overlay_incomplete]
     base2 = np.array([series_by_label["A2_ROLLING_CURRENT"][2.0][d] for d in dates], dtype=float)
     base3 = np.array([series_by_label["A2_ROLLING_CURRENT"][3.0][d] for d in dates], dtype=float)
 
@@ -477,25 +566,19 @@ def _evaluate_panel(
                 equity_usd=REFERENCE_EQUITY_USD,
                 meta_list=sub_meta,
             )
-            cd = [
-                d
-                for d in o2.dates
-                if d in set(o2.complete_dates()) and d in set(o0.complete_dates()) and d in set(o4.complete_dates())
-            ]
+            s2, inc2_l = compute_overlay_daily_net(o2, smap, mode="base", q_panels=q_panels, t_panels=t_panels)
+            s0_mg, inc0_l = compute_overlay_daily_net(o0, smap, mode="wh_mg50", q_panels=q_panels, t_panels=t_panels)
+            s4, inc4_l = compute_overlay_daily_net(o4, smap, mode="base", q_panels=q_panels, t_panels=t_panels)
+            s4_mg, inc4m_l = compute_overlay_daily_net(o4, smap, mode="wh_mg50", q_panels=q_panels, t_panels=t_panels)
+            loso_inc = inc2_l | inc0_l | inc4_l | inc4m_l
+            c2_set, c0_set, c4_set = set(o2.complete_dates()), set(o0.complete_dates()), set(o4.complete_dates())
+            cd = [d for d in o2.dates if d in c2_set and d in c0_set and d in c4_set and d not in loso_inc]
             loso_out[ex_sym] = {
                 "completePairedSessions": len(cd),
-                "A2_ROLLING_CURRENT": round(
-                    float(np.mean([compute_overlay_daily_net(o2, smap, mode="base")[2.0][d] for d in cd])), 2
-                ),
-                "A0_WH0_MG50": round(
-                    float(np.mean([compute_overlay_daily_net(o0, smap, mode="wh_mg50")[2.0][d] for d in cd])), 2
-                ),
-                "A4_ROLLING_STRONG_1X": round(
-                    float(np.mean([compute_overlay_daily_net(o4, smap, mode="base")[2.0][d] for d in cd])), 2
-                ),
-                "A4_WH0_MG50": round(
-                    float(np.mean([compute_overlay_daily_net(o4, smap, mode="wh_mg50")[2.0][d] for d in cd])), 2
-                ),
+                "A2_ROLLING_CURRENT": round(float(np.mean([s2[2.0][d] for d in cd])), 2) if cd else 0.0,
+                "A0_WH0_MG50": round(float(np.mean([s0_mg[2.0][d] for d in cd])), 2) if cd else 0.0,
+                "A4_ROLLING_STRONG_1X": round(float(np.mean([s4[2.0][d] for d in cd])), 2) if cd else 0.0,
+                "A4_WH0_MG50": round(float(np.mean([s4_mg[2.0][d] for d in cd])), 2) if cd else 0.0,
             }
 
     return {
