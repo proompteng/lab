@@ -8,7 +8,8 @@ import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option } from 'effect'
+import { Effect, Option, Schema } from 'effect'
+import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
@@ -28,7 +29,13 @@ import {
   isStopProtection,
   type Order,
 } from '../execution/contracts'
-import { IntentStore, planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
+import {
+  IntentStore,
+  NativeProtectionCancelReceiptSchema,
+  planExecutionIntent,
+  type NativeProtectionCancelReceipt,
+  type StoredIntent,
+} from '../execution/intents/domain'
 import { MutationStore } from '../execution/mutations/model'
 import {
   decidePositionProtection,
@@ -333,6 +340,65 @@ const mergeWaitHoldTiming = (
       ? {}
       : { maximumHoldEvaluatedAt: earliestWake.maximumHoldEvaluatedAt }),
   }
+}
+
+// Only the first verified bracket exit can explain the later release latch. A
+// retry, reanchor or sibling cancel cannot stand in for that original command.
+const acceptedExitOrigin = (
+  { order, exitTarget: target, reanchor }: Extract<CoordinatorAction, { _tag: 'CancelProtection' }>,
+  receipt: NativeProtectionCancelReceipt,
+  { identity }: AutonomousCycle,
+  document: ExecutionDecisionDocument,
+) => {
+  if (
+    reanchor ||
+    target === undefined ||
+    order.parentBrokerOrderId === undefined ||
+    !Schema.is(NativeProtectionCancelReceiptSchema)(receipt)
+  )
+    return undefined
+  const { command, evidence } = receipt
+  const { portfolio } = target.evidence
+  if (
+    evidence.status !== 204 ||
+    command.accountId !== order.accountId ||
+    command.accountId !== document.bindings.accountId ||
+    command.intentId !== order.intentId ||
+    command.brokerOrderId !== order.brokerOrderId ||
+    target.cycleId !== identity.cycleId ||
+    target.cycleId !== document.bindings.cycleId ||
+    target.sessionDate !== identity.executionSessionDate ||
+    identity.strategyProtocolHash !== document.bindings.strategyProtocolHash ||
+    target.entryDecisionHash !== document.contentHash ||
+    target.symbols[0] !== order.symbol ||
+    target.reason !== target.evidence.trigger.reason ||
+    target.observedAt !== target.evidence.observedAt ||
+    command.requestedAt >= target.commitDeadlineAt ||
+    portfolio.purpose !== JevPurpose.Manage ||
+    portfolio.exitRequestedAt !== null ||
+    portfolio.entryDecisionHash !== document.contentHash ||
+    !portfolio.entryFills.some(
+      (f) =>
+        f.intentId === order.intentId &&
+        f.brokerOrderId === order.parentBrokerOrderId &&
+        f.symbol === order.symbol &&
+        f.occurredAt <= target.observedAt,
+    )
+  )
+    return undefined
+  const origin = {
+    strategyProtocolHash: identity.strategyProtocolHash,
+    entryDecisionHash: document.contentHash,
+    entryId: command.intentId,
+    parentId: order.parentBrokerOrderId,
+    brokerOrderId: command.brokerOrderId,
+    symbol: order.symbol,
+    reason: target.reason,
+    observedAt: target.observedAt,
+    requestedAt: command.requestedAt,
+    acceptedAt: evidence.observedAt,
+  }
+  return Schema.is(JevProtectionExitOriginSchema)(origin) ? origin : undefined
 }
 
 /** One account writer owns entry settlement, native coverage, cancellation and residual liquidation. */
@@ -1342,13 +1408,15 @@ export const advancePositionProtection = (request: {
                 )
               }),
             )
-          if (advanced._tag === 'Accepted' && advanced.phase === 'Fresh')
+          if (advanced._tag === 'Accepted' && advanced.phase === 'Fresh') {
+            const origin = acceptedExitOrigin(winner, advanced.receipt, cycle, document)
             return {
               _tag: 'PostMutationReconciliation',
               cycle,
               delayMs: mutationConsistencyDelayMs,
               observedAt,
               protectionReleaseCycleId: cycle.identity.cycleId,
+              ...(origin === undefined ? {} : { protectionExitOrigin: origin }),
               logContext: {
                 cycleId: cycle.identity.cycleId,
                 intentId: winner.order.intentId,
@@ -1356,6 +1424,7 @@ export const advancePositionProtection = (request: {
                 mutationPhase: 'CLOSE',
               },
             } as const
+          }
           if (advanced._tag === 'Accepted') return wait('PROTECTION_PUBLICATION_PENDING')
           return wait('PROTECTION_CANCEL_PENDING')
         }

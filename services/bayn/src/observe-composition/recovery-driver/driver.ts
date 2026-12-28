@@ -281,18 +281,27 @@ export const makeRecoveryFirstCycleDriverEffect = (
           )
           return {
             result: deferPostMutationReconciliation(result),
+            origin: result.protectionExitOrigin,
             nextDelayMs:
               result.brokerRefreshRequired === false
                 ? Math.max(1, Math.min(input.reconciliationIntervalMs, result.delayMs))
                 : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
-        return { result }
+        return { result, origin: undefined }
       }).pipe(
-        Effect.flatMap(({ result, nextDelayMs }) =>
+        Effect.flatMap(({ result, nextDelayMs, origin }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
             Effect.map((observation) => ({
-              observation: retainPositionMarks(observation, timedWaits),
+              observation: retainPositionMarks(
+                origin !== undefined &&
+                  observation.result === 'SUCCESS' &&
+                  observation.protectionReleaseCycleId !== undefined &&
+                  origin.acceptedAt <= observation.observedAt
+                  ? { ...observation, protectionExitOrigin: origin }
+                  : observation,
+                timedWaits,
+              ),
               result,
               ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
             })),

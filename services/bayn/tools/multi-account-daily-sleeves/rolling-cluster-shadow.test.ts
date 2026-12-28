@@ -16,7 +16,7 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { GainQuoteError } from './gain-quotes'
-import { measureExitTiming } from './position-gains'
+import { measureExitTiming, measurePositionGains } from './position-gains'
 import { scorePaperDay } from './paper-results'
 import { makeBaynDailySleevesHandlers } from './restate-daily-sleeves'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
@@ -69,7 +69,7 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fil
     activeAdmitted: true,
     activeReason: null,
     convictionAdmitted: false,
-    convictionReason: 'LOW_CONFIDENCE',
+    convictionReason: 'THESIS_UNSUPPORTED',
     basketDroppedReason: null,
     barCloseAt,
     decidedAt,
@@ -186,6 +186,71 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fil
   }
 }
 
+test('measures joint downside only from simultaneous, fully entered holdings and never credits thin marks as exits', async () => {
+  const { session, audit, episodes } = fixture()
+  const mark = (entryId: string, minute: number, price: number, displayedShares = 2, stillDisplayed = true) => ({
+    entryId,
+    tickAt: at(minute),
+    eventAt: at(minute),
+    ingestedAt: at(minute),
+    priceMicros: String(price * 1_000_000),
+    displayedShares,
+    stillDisplayed,
+  })
+  const rows = [
+    mark('a', 48.2, 200),
+    mark('b', 48.25, 98),
+    mark('a', 48.25, 99),
+    mark('a', 48.3, 98),
+    mark('b', 48.3, 103, 1, false),
+    mark('a', 48.35, 120),
+    mark('b', 48.4, 80),
+    mark('a', 48.45, 104, 2, false),
+    mark('b', 48.45, 97),
+    mark('b', 49, 1),
+  ]
+  const read = (quotes: typeof rows) =>
+    Effect.runPromise(
+      measurePositionGains(strategyProtocol, session, audit, episodes, true, () => Effect.succeed(quotes)).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die('unexpected network')),
+        ),
+      ),
+    )
+  const result = await read(rows)
+  expect(result).toMatchObject({
+    status: 'OBSERVED',
+    jointExposure: {
+      windows: [
+        {
+          entryIds: ['a', 'b'],
+          possibleTicks: 15,
+          synchronizedTicks: 3,
+          fullSizeTicks: 2,
+          confirmedTicks: 1,
+          longEntryMicros: '200000000',
+          shortEntryMicros: '200000000',
+          allLosingTicks: 1,
+          peak: { at: at(48.3), grossMicros: '10000000', fullSize: false },
+          trough: { at: at(48.45), grossMicros: '-14000000', fullSize: true, confirmed: false },
+          maxDrawdown: { from: at(48.3), through: at(48.45), lossMicros: '24000000' },
+        },
+      ],
+    },
+  })
+  if (result?.status !== 'OBSERVED') throw Error('missing position report')
+  expect(result.positions.find((row) => row.entryId === 'b')?.samples).toBe(4)
+  const missing = await read(rows.filter((q) => q.entryId === 'a'))
+  expect(missing).toMatchObject({
+    status: 'INCOMPLETE',
+    jointExposure: {
+      status: 'NO_SYNCHRONIZED_MARKS',
+      windows: [{ synchronizedTicks: 0, peak: null, trough: null, maxDrawdown: null }],
+    },
+  })
+})
+
 test('without Rolling keeps the opening profit, its direct fees and all posted fees without requiring quotes', () => {
   const f = fixture('opening-fill')
   expect(f.session.market.quotes).toEqual([])
@@ -193,6 +258,7 @@ test('without Rolling keeps the opening profit, its direct fees and all posted f
     basis: 'FIXED_RECORDED_PATH',
     grantsLiveCapitalAuthority: false,
     actualNetRealizedMicros: '-260000',
+    convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
     withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
   })
 })
@@ -257,12 +323,47 @@ test('a first expired intent still excludes the next semiconductor short and bot
   })
 })
 
+test('conviction filters the bound Rolling intent independently of order, cluster and realized result', () => {
+  const f = fixture()
+  for (const [id, pairedDeltaMicros] of [
+    ['a', '4030000'],
+    ['b', '-3970000'],
+  ] as const) {
+    const jevEvaluations = f.session.jevEvaluations!.map((row) =>
+      row.id === id ? row : { ...row, convictionAdmitted: true, convictionReason: null },
+    )
+    const day = measureRollingClusterShadow({ ...f, session: { ...f.session, jevEvaluations } })
+    if (day?.status !== 'MEASURED') throw Error('missing paired day')
+    expect(day.convictionOnly).toMatchObject({ status: 'MEASURED', pairedDeltaMicros })
+    expect(day.intents.map((i) => i.convictionAdmitted)).toEqual([true, id !== 'a', id !== 'b', true])
+    expect(day.pairedDeltaMicros).toEqual('4030000')
+  }
+})
+
+test('inconsistent or unavailable conviction evidence withholds only its own comparison', () => {
+  const f = fixture()
+  for (const invalid of [
+    { admissionMode: 'CONVICTION' as const },
+    { convictionAdmitted: true },
+    { convictionReason: null },
+    { convictionReason: 'FAIL_CLOSED_API_ERROR' },
+  ]) {
+    const jevEvaluations = f.session.jevEvaluations!.map((row) => (row.id === 'z' ? { ...row, ...invalid } : row))
+    expect(measureRollingClusterShadow({ ...f, session: { ...f.session, jevEvaluations } })).toMatchObject({
+      status: 'MEASURED',
+      pairedDeltaMicros: '4030000',
+      convictionOnly: { status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null },
+    })
+  }
+})
+
 test('an idle Rolling session counts as zero while a morning-only session has no Rolling control', () => {
   const f = fixture('empty')
   expect(measureRollingClusterShadow({ ...f, strategyProtocol: morningV59.strategyProtocol })).toBeUndefined()
   expect(measureRollingClusterShadow(f)).toMatchObject({
     status: 'MEASURED',
     rollingIntents: 0,
+    convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
     pairedDeltaMicros: '0',
     firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
     withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
@@ -345,6 +446,7 @@ test('fails closed on recording gaps, ambiguous timing, unverified selection, op
     const result = measureRollingClusterShadow({ ...f, ...change })
     expect(result).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null })
     expect(result).not.toHaveProperty('withoutRolling')
+    expect(result).not.toHaveProperty('convictionOnly')
   }
 })
 
@@ -586,6 +688,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
   const gains = (await read())?.positionGains
   expect(gains).toMatchObject({ status: 'OBSERVED', policy: { grantsLiveCapitalAuthority: false }, missing: 0 })
   if (gains?.status !== 'OBSERVED') throw Error('missing refreshed gains')
+  expect(gains.jointExposure.status).toBe('NO_SYNCHRONIZED_MARKS')
   expect(gains.positions).toHaveLength(2)
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
     exitTiming: timing,
@@ -627,6 +730,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
     rollingClusterShadow: {
       status: 'MEASURED',
       pairedDeltaMicros: '4030000',
+      convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
       withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
     },
   })

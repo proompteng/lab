@@ -3,7 +3,7 @@ import { OrderSide } from '@/src/execution/contracts'
 import type { AuditFill } from '@/tools/reports/live-profitability/evidence'
 import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import type { GainQuote } from './gain-quotes'
-import { replayPositionGains } from './position-gains'
+import { measureJointExposure, replayPositionGains } from './position-gains'
 
 const at = (seconds: number) => new Date(Date.parse('2026-12-28T15:00:00Z') + seconds * 1000).toISOString()
 const position = (long = true): ClosedEpisode => {
@@ -270,6 +270,28 @@ test('preserves better fills, missing depth and short-side sign without fabricat
   })
 })
 
+test('finds the best floor across consecutive confirmed ticks separately on each side of the decision', () => {
+  const quotes = [9, 12, 15, 18, 21, 24, 27, 30, 33, 36].map((t) =>
+    mark(t, t === 9 ? 101000000 : t === 21 ? 102000000 : 103000000),
+  )
+  const windows = (rows: GainQuote[]) =>
+    replayPositionGains(position(), rows, undefined, [], { triggerObservedAt: at(33), exitRequestedAt: at(36) })
+      ?.exitWindows
+  expect(windows(quotes)?.beforeExit.sampledFloors).toEqual([
+    { spanSeconds: 3, best: { from: at(12), through: at(15), grossMicros: '6000000' } },
+    { spanSeconds: 15, best: { from: at(12), through: at(27), grossMicros: '4000000' } },
+    { spanSeconds: 30, best: null },
+  ])
+  expect(windows(quotes)?.duringExit.sampledFloors[0]?.best?.from).toBe(at(33))
+  for (const broken of [
+    quotes.filter((q) => q.tickAt !== at(21)),
+    quotes.map((q) => (q.tickAt === at(21) ? { ...q, stillDisplayed: false } : q)),
+  ])
+    expect(windows(broken)?.beforeExit.sampledFloors[1]?.best).toBeNull()
+  const short = replayPositionGains(position(false), quotes, undefined, [], { exitRequestedAt: at(33) })
+  expect(short?.exitWindows?.beforeExit.sampledFloors[0]?.best?.grossMicros).toBe('-6000000')
+})
+
 test('keeps archive results independent of missing, misbound or unusable HOLD observations', () => {
   const h = hold(30, 101000000)
   const run = (values?: Parameters<typeof replayPositionGains>[2]) =>
@@ -326,5 +348,28 @@ test('broker marks explain displayed gains separately from visible and executabl
   ).toMatchObject({
     peak: { grossMicros: '4000000' },
     givebackMicros: '5000000',
+  })
+})
+
+test('excludes partial inventory, distinguishes no overlap, and never counts the same book twice', () => {
+  const first = position()
+  const second = {
+    ...first,
+    entry: { ...first.entry, id: 'two', symbol: 'QQQ' },
+    entered: first.entered.map((fill) => ({ ...fill, symbol: 'QQQ' })),
+    exited: first.exited.map((fill) => ({ ...fill, symbol: 'QQQ' })),
+  }
+  const quotes = new Map([
+    ['one', [mark(9, 99000000)]],
+    ['two', [{ ...mark(9, 98000000), entryId: 'two' }]],
+  ])
+  expect(measureJointExposure([first], quotes).status).toBe('NO_OVERLAP')
+  expect(measureJointExposure([second, first], quotes)).toMatchObject({
+    partialFillTicks: 1,
+    windows: [{ after: at(6), before: at(5700), synchronizedTicks: 1, maxDrawdown: null }],
+  })
+  expect(measureJointExposure([first, { ...second, entry: { ...second.entry, symbol: 'NVDA' } }], quotes)).toEqual({
+    status: 'UNAVAILABLE',
+    reason: 'OVERLAPPING_SYMBOL',
   })
 })
