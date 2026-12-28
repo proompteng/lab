@@ -2230,6 +2230,90 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
         action: 'WAITING',
         waitReason: 'POST_MUTATION_RECONCILIATION',
       })
+
+      // A transient guarded-quote rejection (quotePending: true) retains CLOSE_QUOTE_PENDING so the controller keeps lastProtectionRelease.
+      const wideQuoteRecords = {
+        ...releaseRecords,
+        rawArrivals: releaseRecords.rawArrivals.map((arrival) => {
+          const parsed = JSON.parse(arrival.value) as Record<string, unknown>
+          if (parsed['symbol'] !== 'AAPL' || parsed['channel'] !== 'quotes') return arrival
+          const payload = parsed['payload'] as Record<string, unknown>
+          const value = JSON.stringify({ ...parsed, payload: { ...payload, bp: 100, ap: 110 } })
+          return { ...arrival, value, rawByteLength: Buffer.byteLength(value) }
+        }),
+      }
+      const staleQuoteOutcome = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(wideQuoteRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt),
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: setup.makeClosureStore().store,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () =>
+              Effect.succeed({
+                _tag: 'ProtectionRelease' as const,
+                trigger: {
+                  ...releaseTrigger,
+                  entryDecisionHash: setup.document.contentHash,
+                  commitDeadlineAt: new Date(Date.parse(releaseAt) + 10_000).toISOString(),
+                },
+                reconciliation: {
+                  brokerState: releaseBrokerState,
+                  riskContext: {
+                    tradingDate: v44EntryQuery.sessionDate,
+                    authority: {
+                      schemaVersion: 'bayn.paper-authority.v1' as const,
+                      generationHash,
+                      maximum: Authority.Execution,
+                      effective: Authority.Execution,
+                      kill: KillState.Clear,
+                      version: 1,
+                      updatedAt: releaseAt,
+                    },
+                    authorityObservedAt: releaseAt,
+                    unknownMutationCount: 0,
+                    dailyTradedNotionalMicros: '0',
+                    dayStartEquityMicros: releaseAccount.equityMicros,
+                    peakEquityMicros: releaseAccount.equityMicros,
+                  },
+                },
+                protectionClose: {
+                  proofId: releaseProofId,
+                  accountId,
+                  cycleId: setup.cycle.identity.cycleId,
+                  reconciliationId: releaseRecId,
+                  authorityGenerationHash: generationHash,
+                  protectionIntentId,
+                  symbol: setup.filledEntryOrder.symbol,
+                  signedQuantityAtoms: setup.openPosition.quantityAtoms,
+                  checkedAt: releaseAt,
+                  releasedOrderIds: ['prot-leg-1', 'prot-leg-2'],
+                },
+              }),
+          })
+          // Wait until a pass runs against a stale quote (advance clock past quote freshness window using an old arrival).
+          const pass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, submitted: harness.submitted }
+        }),
+      )
+      expect(staleQuoteOutcome.submitted).toEqual([])
+      expect(staleQuoteOutcome.pass.result).toMatchObject({
+        outcome: 'RECOVERED',
+        action: 'WAITING',
+        waitReason: 'CLOSE_QUOTE_PENDING',
+      })
+      expect(staleQuoteOutcome.pass.observation).toMatchObject({
+        result: 'SUCCESS',
+        outcome: 'RECOVERED',
+        recoveryAction: 'WAITING',
+        waitReason: 'CLOSE_QUOTE_PENDING',
+      })
     })
   })
 })
