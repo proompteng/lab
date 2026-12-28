@@ -323,3 +323,48 @@ def test_overlay_preserves_original_hft_quote_on_unchanged_stops() -> None:
         }
         for mode in ("base", "wh", "wh_mg50"):
             assert jes._simulate_trade_exit_overlay(tr, sess, mode, q_panels=q_panels) == (actual_px, 80, "STOP")
+
+
+def test_hft_giveback_opening_gap_stop_uses_next_open_quote_timestamp() -> None:
+    bars = _flat_bars(100.60)
+    for m in range(100, 120):
+        bars[m] = jes.rxe.MinuteBar(open=101.30, high=101.30, low=101.30, close=101.30, vwap=101.30, volume=10_000.0)
+    bars[120] = jes.rxe.MinuteBar(open=101.10, high=101.10, low=100.90, close=100.90, vwap=100.90, volume=10_000.0)
+    bars[121] = jes.rxe.MinuteBar(open=98.50, high=98.50, low=98.50, close=98.50, vwap=98.50, volume=10_000.0)
+    sess = jes.XenonSessionData(date="2026-12-07", total_minutes=390, bars_by_sym={"QQQ": bars})
+    tr = _make_trade(entry_price=100.60, exit_price=100.85, exit_minute=194, shares=100)
+    # Scheduled next open is minute 121 (+latency), NOT minute 122 (+latency).
+    open_ms = jes._session_open_utc_ms("2026-12-07")
+    m121_bucket = ((open_ms + 121 * 60_000 + jes.rxe.HFT_LATENCY_MS - 5_000) // 5_000) * 5_000
+    m122_bucket = ((open_ms + 122 * 60_000 + jes.rxe.HFT_LATENCY_MS - 5_000) // 5_000) * 5_000
+    q_panels = {
+        ("QQQ", "2026-12-07"): {
+            m121_bucket: jes.rxe.HftQuoteBucket5s(
+                symbol="QQQ",
+                bucket_start_ms=m121_bucket,
+                last_bid_micros=98_420_000,
+                last_ask_micros=98_440_000,
+                last_bid_size=150,
+                last_ask_size=150,
+                med_spread_bps=2.0,
+                cks_ofi_shares=0.0,
+                bucket_start_iso="",
+                first_bid_micros=98_420_000,
+                first_ask_micros=98_440_000,
+            ),
+            m122_bucket: jes.rxe.HftQuoteBucket5s(
+                symbol="QQQ",
+                bucket_start_ms=m122_bucket,
+                last_bid_micros=97_100_000,
+                last_ask_micros=97_120_000,
+                last_bid_size=150,
+                last_ask_size=150,
+                med_spread_bps=2.0,
+                cks_ofi_shares=0.0,
+                bucket_start_iso="",
+                first_bid_micros=97_100_000,
+                first_ask_micros=97_120_000,
+            ),
+        }
+    }
+    assert jes._simulate_trade_exit_overlay(tr, sess, "wh_mg50", q_panels=q_panels) == (98.42, 121, "STOP")

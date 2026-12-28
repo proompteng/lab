@@ -212,11 +212,19 @@ def _simulate_trade_exit_overlay(
     open_ms = _session_open_utc_ms(tr.session_date) if use_hft else 0
     entry_exec_ms = open_ms + tr.entry_minute * 60_000 + rxe.HFT_LATENCY_MS if use_hft else 0
 
-    def _finalize(xp: float, xm: int, xr: str, stop_trigger_ms: int | None = None) -> tuple[float, int, str] | None:
+    def _finalize(
+        xp: float,
+        xm: int,
+        xr: str,
+        stop_trigger_ms: int | None = None,
+        exec_ms: int | None = None,
+    ) -> tuple[float, int, str] | None:
         if xm == orig_xm and xr == tr.exit_reason:
             return orig_xp, orig_xm, tr.exit_reason
         if use_hft:
-            if stop_trigger_ms is not None:
+            if exec_ms is not None:
+                ex_ms = exec_ms
+            elif stop_trigger_ms is not None:
                 ex_ms = stop_trigger_ms + rxe.HFT_LATENCY_MS
             elif xr in ("STOP", "TIME", "FLATTEN"):
                 ex_ms = open_ms + (xm + 1) * 60_000 + rxe.HFT_LATENCY_MS
@@ -274,9 +282,10 @@ def _simulate_trade_exit_overlay(
                 nb = bars.get(nx)
                 if nb is None or nb.volume <= 0 or not math.isfinite(nb.open) or nb.open <= 0.0:
                     return None
+                next_open_exec_ms = open_ms + nx * 60_000 + rxe.HFT_LATENCY_MS
                 if (sign > 0 and nb.open <= stop_px) or (sign < 0 and nb.open >= stop_px):
-                    return _finalize(nb.open, nx, "STOP")
-                return _finalize(nb.open, nx, "MATURE_GIVEBACK")
+                    return _finalize(nb.open, nx, "STOP", exec_ms=next_open_exec_ms)
+                return _finalize(nb.open, nx, "MATURE_GIVEBACK", exec_ms=next_open_exec_ms)
         if m == orig_xm:
             cur_bps = sign * (b.close - ep) / ep * 10_000.0
             if can_extend and cur_bps > 0.0 and m < flatten_m:
