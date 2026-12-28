@@ -1,14 +1,14 @@
-import { Data, Effect, Result, Stream } from 'effect'
+import { Data, Effect, Result, Schema, Stream } from 'effect'
 import type { HttpClient } from 'effect/http'
 
 import { OrderSide } from '@/src/execution/contracts'
 import { currentEquityMarketProfile as market } from '@/src/jev/markets'
 import { intradayInstantNanos as ns, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { quantityScale } from '@/src/quantity'
-import { isUtcSourceTimestamp } from '@/src/schemas'
+import { isUtcSourceTimestamp, NonNegativeFiniteSchema, strictParseOptions } from '@/src/schemas'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
-import { decodeQuoteLine } from '@/tools/market-data/sip-vs-iex-shadow-core'
+import { decodeQuoteRow } from '@/tools/market-data/sip-vs-iex-shadow-core'
 import { makeMarketArchiveReader } from '@/tools/market-data/verify-sip-vs-iex-shadow'
 import { before } from '@/tools/reports/live-profitability/evidence'
 import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
@@ -26,24 +26,29 @@ export interface GainQuote {
   readonly ingestedAt: string
   readonly priceMicros: string
   readonly displayedShares: number
+  // True only for full-size depth in both views. Never use exchange chronology to form a trigger.
+  readonly stillDisplayed: boolean
 }
 
 export class GainQuoteError extends Data.TaggedError('GainQuoteError')<{
   readonly reason: 'invalid-input' | 'limit' | 'archive' | 'decode' | 'timeout'
 }> {}
 
-// Freshness is shorter than one tick. Each quote can be used only at the first tick at or after
-// its event. Pick the newest visible observation before checking its market or displayed size.
+// A quote expires before the next 3s tick. Keep the newest ingested event for detection.
+// The same group also has the last exchange event at that tick, including events still in transit.
+// Select both before checking market quality or depth so withdrawals supersede older prices.
 const query = `
 SELECT provider,feed,delay_class,source_topic,universe_id,universe_symbol_hash,symbol,schema_version,
   concat(replaceOne(toString(best.1,'UTC'),' ','T'),'Z') AS event_at,
   concat(replaceOne(toString(best.2,'UTC'),' ','T'),'Z') AS ingested_at,
-  best.3 AS bid_price,best.4 AS ask_price,best.5 AS bid_size,best.6 AS ask_size
+  best.3 AS bid_price,best.4 AS ask_price,best.5 AS bid_size,best.6 AS ask_size,exchange
 FROM (
   SELECT provider,feed,delay_class,source_topic,universe_id,universe_symbol_hash,symbol,schema_version,
     intDiv(toUnixTimestamp64Nano(event_ts) + ${tickNs - 1n}, ${tickNs}) * ${tickNs} AS tick,
-    argMax((event_ts,ingest_ts,bid_price,ask_price,bid_size,ask_size),
-           (event_ts,source_partition,source_offset,ingest_ts)) AS best
+    argMaxIf((event_ts,ingest_ts,bid_price,ask_price,bid_size,ask_size),
+           (event_ts,source_partition,source_offset,ingest_ts),toUnixTimestamp64Nano(ingest_ts) <= tick) AS best,
+    argMax((bid_price,ask_price,bid_size,ask_size),
+           (event_ts,source_partition,source_offset,ingest_ts)) AS exchange
   FROM signal.intraday_quotes_v1 FINAL
   WHERE symbol = {symbol:String} AND provider = 'alpaca' AND feed = 'iex'
     AND market_session = 'regular' AND delay_class = 'real_time_exchange_only'
@@ -52,10 +57,35 @@ FROM (
     AND event_ts > parseDateTime64BestEffort({start:String},9,'UTC')
     AND event_ts < parseDateTime64BestEffort({end:String},9,'UTC')
     AND tick < toUnixTimestamp64Nano(parseDateTime64BestEffort({end:String},9,'UTC'))
-    AND toUnixTimestamp64Nano(ingest_ts) <= tick
   GROUP BY provider,feed,delay_class,source_topic,universe_id,universe_symbol_hash,symbol,schema_version,tick
+  HAVING countIf(toUnixTimestamp64Nano(ingest_ts) <= tick) > 0
 )
 ORDER BY tick LIMIT ${sessionTicks + 1} FORMAT JSONEachRow`
+
+const book = Schema.Tuple([
+  NonNegativeFiniteSchema,
+  NonNegativeFiniteSchema,
+  NonNegativeFiniteSchema,
+  NonNegativeFiniteSchema,
+])
+const decodeRow = Schema.decodeUnknownResult(
+  Schema.fromJsonString(
+    Schema.StructWithRest(Schema.Struct({ exchange: book }), [Schema.Record(Schema.String, Schema.Unknown)]),
+  ),
+  { ...strictParseOptions, reportInput: false },
+)
+
+const hasDepth = ([bid, ask, bidSize, askSize]: typeof book.Type, long: boolean, quantity = 0n) => {
+  const size = long ? bidSize : askSize
+  return (
+    bid > 0 &&
+    ask >= bid &&
+    bidSize > 0 &&
+    askSize > 0 &&
+    Number.isSafeInteger(size) &&
+    BigInt(size) * quantityScale >= quantity
+  )
+}
 
 export const readGainQuotes = (
   episodes: readonly ClosedEpisode[],
@@ -126,7 +156,10 @@ export const readGainQuotes = (
         Stream.runForEachArray((lines) =>
           Effect.gen(function* () {
             for (const line of lines) {
-              const decoded = decodeQuoteLine(line)
+              const row = decodeRow(line)
+              if (Result.isFailure(row)) return yield* new GainQuoteError({ reason: 'decode' })
+              const { exchange, ...visible } = row.success
+              const decoded = decodeQuoteRow(visible)
               if (Result.isFailure(decoded)) return yield* new GainQuoteError({ reason: 'decode' })
               const q = decoded.success
               const event = ns(q.event_at),
@@ -144,28 +177,27 @@ export const readGainQuotes = (
               )
                 return yield* new GainQuoteError({ reason: 'decode' })
               previous = tick
-              const size = long ? q.bid_size : q.ask_size
               if (
                 ingest < event ||
                 tick - event > maxAgeNs ||
-                q.bid_price <= 0 ||
-                q.ask_price < q.bid_price ||
-                q.ask_size <= 0 ||
-                q.bid_size <= 0 ||
-                !Number.isSafeInteger(size) ||
-                BigInt(size) * quantityScale < quantity
+                !hasDepth([q.bid_price, q.ask_price, q.bid_size, q.ask_size], long)
               )
                 continue
               const price = priceNumberToMicros(long ? q.bid_price : q.ask_price, 'exit', long ? 'DOWN' : 'UP')
               if (Result.isFailure(price) || price.success === 0n)
                 return yield* new GainQuoteError({ reason: 'decode' })
+              const displayedShares = long ? q.bid_size : q.ask_size
               samples.push({
                 entryId: entry.id,
                 tickAt: utcInstantFromEpochMillis(Number(tick / 1_000_000n)),
                 eventAt: q.event_at,
                 ingestedAt: q.ingested_at,
                 priceMicros: price.success.toString(),
-                displayedShares: size,
+                displayedShares,
+                stillDisplayed:
+                  BigInt(displayedShares) * quantityScale >= quantity &&
+                  hasDepth(exchange, long, quantity) &&
+                  (long ? exchange[0] >= q.bid_price : exchange[1] <= q.ask_price),
               })
             }
           }),

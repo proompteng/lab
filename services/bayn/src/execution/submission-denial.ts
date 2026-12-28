@@ -41,6 +41,8 @@ export enum SubmissionDenialReason {
   DailyTradedNotionalLimitExceeded = 'DAILY_TURNOVER_EXCEEDED',
   DailyLossLimitExceeded = 'DAILY_LOSS_EXCEEDED',
   DrawdownLimitExceeded = 'DRAWDOWN_EXCEEDED',
+  ProjectedEntryRiskExceeded = 'PROJECTED_ENTRY_RISK_EXCEEDED',
+  EntryProtectionUnverified = 'ENTRY_PROTECTION_UNVERIFIED',
   OpenOrderLimitExceeded = 'OPEN_ORDERS_EXCEEDED',
   CloseOnlyOrderNotReducing = 'CLOSE_NOT_REDUCING',
   PendingSellUncovered = 'PENDING_SELL_UNCOVERED',

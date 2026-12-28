@@ -92,6 +92,19 @@ const sameProtectionLegTimestamp = (history: string | undefined, direct: string 
   )
 }
 
+/** Bind a nested broker read to the exact fill-free cancellation observed on the stream. */
+export const matchesUnfilledBracketCancel = (leg: Order, canceledAt: string): boolean =>
+  leg.status === OrderStatus.Canceled &&
+  leg.filledQuantityAtoms === '0' &&
+  leg.filledAt === undefined &&
+  leg.filledAveragePriceMicros === undefined &&
+  leg.expiredAt === undefined &&
+  leg.failedAt === undefined &&
+  leg.replacedAt === undefined &&
+  leg.replaces === undefined &&
+  leg.replacedBy === undefined &&
+  sameProtectionLegTimestamp(leg.canceledAt, canceledAt)
+
 const protectionLegMaterial = ({
   observedAt: _readClock,
   legs: _nested,
@@ -121,6 +134,13 @@ const unavailableOpenOrders = (message: string, reason: SnapshotFailureReason = 
   Result.fail(
     observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected),
   )
+
+const feeAuthorityUnavailable = (
+  reason: 'ActivityVersionChanged' | 'FeeWitnessVersionChanged' | 'FeeAuthorityMismatch',
+) => {
+  const message = 'Alpaca Activity SSE and fee authority have not converged'
+  return observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected)
+}
 
 interface ResolvedReplacedStopLineage {
   readonly chainParents: ReadonlyMap<string, string>
@@ -674,13 +694,11 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
     timeoutMs: number,
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
-    let capturedOrderPageCursors: readonly string[] | undefined
     let capturedHistoryHash: string | undefined
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
-          capturedOrderPageCursors = undefined
           capturedHistoryHash = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
@@ -711,12 +729,9 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     const fees = yield* readFeePages(fresh)
                     const confirmed = yield* accountActivity
                     const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
-                    if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
-                      return yield* observationUnavailable(
-                        'Alpaca Activity SSE and fee authority have not converged',
-                        undefined,
-                        BrokerPollFailureReason.SnapshotRejected,
-                      )
+                    if (confirmed.version !== cut.version)
+                      return yield* feeAuthorityUnavailable('ActivityVersionChanged')
+                    if (pendingCashFeeCount === undefined) return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                     if (pendingCashFeeCount === 0) {
                       verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
                     }
@@ -737,14 +752,11 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                       if (
                         confirmed.feeVersion !== witnesses.feeVersion ||
                         (capturedRetainedFeeVersion !== undefined &&
-                          capturedRetainedFeeVersion !== witnesses.feeVersion) ||
-                        pendingCashFeeCount === undefined
+                          capturedRetainedFeeVersion !== witnesses.feeVersion)
                       )
-                        return yield* observationUnavailable(
-                          'Alpaca Activity SSE and fee authority have not converged',
-                          undefined,
-                          BrokerPollFailureReason.SnapshotRejected,
-                        )
+                        return yield* feeAuthorityUnavailable('FeeWitnessVersionChanged')
+                      if (pendingCashFeeCount === undefined)
+                        return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                       capturedRetainedFeeVersion = witnesses.feeVersion
                       return { fees, pendingCashFeeCount }
                     }),
@@ -780,7 +792,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 currentUtcInstant,
                 previous?.history,
                 paperActivities,
-                pages.orders,
+                pages,
                 previous?.historyHash,
                 readFeePages(fresh),
                 Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
@@ -789,8 +801,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             },
             { concurrency: 2 },
           )
-          const { orderPageCursors, historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
-          capturedOrderPageCursors = orderPageCursors
+          const { historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
           capturedHistoryHash = historyHash
           const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
@@ -813,9 +824,6 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
         }).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
-              if (Exit.isSuccess(exit) && capturedOrderPageCursors !== undefined) {
-                pages.orders = capturedOrderPageCursors
-              }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
               if (Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined) {
                 previous = {

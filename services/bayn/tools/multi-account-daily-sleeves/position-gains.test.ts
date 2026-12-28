@@ -3,7 +3,7 @@ import { OrderSide } from '@/src/execution/contracts'
 import type { AuditFill } from '@/tools/reports/live-profitability/evidence'
 import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import type { GainQuote } from './gain-quotes'
-import { replayPositionGains } from './position-gains'
+import { measureJointExposure, replayPositionGains } from './position-gains'
 
 const at = (seconds: number) => new Date(Date.parse('2026-12-28T15:00:00Z') + seconds * 1000).toISOString()
 const position = (long = true): ClosedEpisode => {
@@ -37,6 +37,7 @@ const position = (long = true): ClosedEpisode => {
 }
 const mark = (second: number, priceMicros: number): GainQuote => ({
   entryId: 'one',
+  stillDisplayed: true,
   tickAt: at(second),
   eventAt: at(second - 0.1),
   ingestedAt: at(second - 0.05),
@@ -74,6 +75,7 @@ test('locks a decision to the first mature reversal, independent of later highs 
           deltaAfter5BpsMicros: '1699600',
         },
         { delaySeconds: 30, mark: null, deltaMicros: null },
+        { delaySeconds: 60, mark: null, deltaMicros: null },
       ],
     },
   })
@@ -96,6 +98,7 @@ test('measures buy-to-cover gains, keeps negative breaches, and prices the next 
         { mark: { tickAt: at(4518) } },
         { mark: { grossMicros: '-3000000' } },
         { deltaMicros: '-2000000', deltaAfter2BpsMicros: '-2040600' },
+        { mark: null },
         { mark: null },
       ],
     },
@@ -140,4 +143,233 @@ test('rejects misbound, off-grid, stale, out-of-window or undersized marks and i
     { ...p, exited: [{ ...p.exited[0]!, symbol: 'SMH' }, p.exited[1]!] },
   ])
     expect(replayPositionGains(changed, [q])).toBeNull()
+})
+
+const hold = (second: number, priceMicros: number) => {
+  const { stillDisplayed: _, tickAt, ...q } = mark(second, priceMicros)
+  return { ...q, symbol: 'NVDA', side: OrderSide.Buy, observedAt: tickAt }
+}
+
+test('keeps HOLD peaks causal and never skips a withdrawn quote in favor of the next mark', () => {
+  const holds = [
+    hold(6, 150000000),
+    hold(8.5, 101000000),
+    { ...hold(120, 135000000), displayedShares: 1 },
+    { ...hold(200, 135000000), eventAt: at(197.999) },
+    hold(4506.5, 100400000),
+    hold(5700, 150000000),
+  ]
+  const received = [
+    { ...mark(9, 100500000), stillDisplayed: false },
+    mark(4509, 100200000),
+    { ...mark(4512, 120000000), stillDisplayed: false },
+    mark(4515, 100300000),
+    mark(4569, 100600000),
+  ]
+  const result = replayPositionGains(position(), received, holds)
+  expect(result).toMatchObject({
+    samples: 5,
+    confirmedSamples: 3,
+    peak: { grossMicros: '40000000' },
+    reversal: {
+      trigger: { tickAt: at(4509) },
+      delayedMarks: [
+        { mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null },
+        { mark: { tickAt: at(4515) } },
+        { mark: null },
+        { mark: null },
+        { mark: { tickAt: at(4569) } },
+      ],
+    },
+    controller: {
+      status: 'OBSERVED',
+      holds: 6,
+      samples: 2,
+      profitableSamples: 2,
+      peak: { grossMicros: '2000000', tickAt: at(8.5) },
+      givebackMicros: '3000000',
+      reversal: {
+        trigger: { tickAt: at(4506.5) },
+        delayedMarks: [
+          { mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null },
+          { mark: { tickAt: at(4515) } },
+          { mark: null },
+          { mark: null },
+          { mark: { tickAt: at(4569) } },
+        ],
+      },
+    },
+  })
+  expect(replayPositionGains(position(), [], holds)?.controller).toMatchObject({
+    status: 'OBSERVED',
+    peak: { grossMicros: '2000000' },
+  })
+})
+
+test('separates confirmed opportunities strictly before the request from prices reached during exit', () => {
+  const rows = [
+    mark(9, 101000000),
+    { ...mark(12, 109000000), stillDisplayed: false },
+    mark(15, 101000000),
+    mark(4506, 100200000),
+    mark(4512, 103000000),
+  ]
+  const atRequest = replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: at(4506) })
+  expect(atRequest).toMatchObject({
+    peak: { grossMicros: '18000000' },
+    reversal: null,
+    exitWindows: {
+      beforeExit: {
+        confirmedSamples: 2,
+        peak: { tickAt: at(9), grossMicros: '2000000' },
+        peakLessActualMicros: '3000000',
+      },
+      duringExit: {
+        confirmedSamples: 2,
+        peak: { tickAt: at(4512), grossMicros: '6000000' },
+        peakLessActualMicros: '7000000',
+      },
+    },
+  })
+  const justAfter = at(4506).replace('.000Z', '.000000001Z')
+  const later = replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: justAfter })
+  expect(later?.exitWindows?.beforeExit.confirmedSamples).toBe(3)
+  expect(later?.reversal?.trigger.tickAt).toBe(at(4506))
+  expect(later?.exitWindows?.boundary).toBe('EXIT_REQUESTED')
+  const observed = replayPositionGains(position(), rows, undefined, [], {
+    triggerObservedAt: at(4506),
+    exitRequestedAt: justAfter,
+  })
+  expect(observed?.exitWindows).toMatchObject({
+    boundary: 'TRIGGER_OBSERVED',
+    splitAt: at(4506),
+    beforeExit: { confirmedSamples: 2 },
+    duringExit: { confirmedSamples: 2 },
+  })
+  expect(observed?.reversal).toBeNull()
+  for (const triggerObservedAt of [at(5), at(4509), 'invalid'])
+    expect(
+      replayPositionGains(position(), rows, undefined, [], { triggerObservedAt, exitRequestedAt: justAfter }),
+    ).toBeNull()
+  expect(replayPositionGains(position(), rows)?.exitWindows).toBeNull()
+  for (const invalid of ['invalid', at(5), at(5701)])
+    expect(replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: invalid })).toBeNull()
+})
+
+test('preserves better fills, missing depth and short-side sign without fabricating an earlier price', () => {
+  const p = position(false)
+  const rows = [mark(9, 101000000), { ...mark(15, 98000000), stillDisplayed: false }]
+  const result = replayPositionGains(p, rows, undefined, [], { exitRequestedAt: at(10) })
+  expect(result?.exitWindows).toMatchObject({
+    beforeExit: {
+      confirmedSamples: 1,
+      peak: { grossMicros: '-2000000' },
+      peakLessActualMicros: '-1000000',
+    },
+    duringExit: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
+  })
+})
+
+test('finds the best floor across consecutive confirmed ticks separately on each side of the decision', () => {
+  const quotes = [9, 12, 15, 18, 21, 24, 27, 30, 33, 36].map((t) =>
+    mark(t, t === 9 ? 101000000 : t === 21 ? 102000000 : 103000000),
+  )
+  const windows = (rows: GainQuote[]) =>
+    replayPositionGains(position(), rows, undefined, [], { triggerObservedAt: at(33), exitRequestedAt: at(36) })
+      ?.exitWindows
+  expect(windows(quotes)?.beforeExit.sampledFloors).toEqual([
+    { spanSeconds: 3, best: { from: at(12), through: at(15), grossMicros: '6000000' } },
+    { spanSeconds: 15, best: { from: at(12), through: at(27), grossMicros: '4000000' } },
+    { spanSeconds: 30, best: null },
+  ])
+  expect(windows(quotes)?.duringExit.sampledFloors[0]?.best?.from).toBe(at(33))
+  for (const broken of [
+    quotes.filter((q) => q.tickAt !== at(21)),
+    quotes.map((q) => (q.tickAt === at(21) ? { ...q, stillDisplayed: false } : q)),
+  ])
+    expect(windows(broken)?.beforeExit.sampledFloors[1]?.best).toBeNull()
+  const short = replayPositionGains(position(false), quotes, undefined, [], { exitRequestedAt: at(33) })
+  expect(short?.exitWindows?.beforeExit.sampledFloors[0]?.best?.grossMicros).toBe('-6000000')
+})
+
+test('keeps archive results independent of missing, misbound or unusable HOLD observations', () => {
+  const h = hold(30, 101000000)
+  const run = (values?: Parameters<typeof replayPositionGains>[2]) =>
+    replayPositionGains(position(), [mark(9, 100500000)], values)
+  expect(run()?.controller.status).toBe('NO_HOLDS')
+  expect(run([{ ...h, displayedShares: 1 }])?.controller.status).toBe('NO_ELIGIBLE_HOLDS')
+  for (const rows of [
+    null,
+    [{ ...h, entryId: 'other' }],
+    [{ ...h, side: OrderSide.Sell }],
+    [{ ...h, symbol: 'QQQ' }],
+    [h, h],
+  ]) {
+    expect(run(rows)).toMatchObject({
+      controller: { status: 'INVALID_EVIDENCE' },
+      actualGrossMicros: '-1000000',
+      peak: { grossMicros: '1000000' },
+    })
+  }
+})
+
+test('broker marks explain displayed gains separately from visible and executable quotes', () => {
+  const p = position()
+  const m = { symbol: 'NVDA', at: at(320), quantityAtoms: '2000000000', priceMicros: '103000000' }
+  const marks = [m, m, { ...m, at: at(60) }, { ...m, at: at(220), priceMicros: '98000000' }]
+  const high = { ...m, priceMicros: '150000000' }
+  const ignored = [
+    { ...high, at: at(6) },
+    { ...high, at: at(5700) },
+    { ...high, symbol: 'SMH' },
+    { ...high, quantityAtoms: '1000000000' },
+    { ...high, quantityAtoms: '-2000000000' },
+  ]
+  expect(replayPositionGains(p, [], undefined, [...marks, ...ignored])).toMatchObject({
+    actualGrossMicros: '-1000000',
+    samples: 0,
+    peak: null,
+    reversal: null,
+    broker: {
+      status: 'OBSERVED',
+      samples: 3,
+      profitableSamples: 2,
+      peak: { at: at(60), grossMicros: '6000000' },
+      givebackMicros: '7000000',
+    },
+    controller: { status: 'NO_HOLDS' },
+  })
+  expect(replayPositionGains(p, [], undefined, ignored)?.broker.status).toBe('NO_MARKS')
+  expect(replayPositionGains(p, [], undefined, [m, high])?.broker.status).toBe('CONFLICTING_MARKS')
+  expect(
+    replayPositionGains(position(false), [], undefined, [
+      { ...m, quantityAtoms: '-2000000000', priceMicros: '98000000' },
+    ])?.broker,
+  ).toMatchObject({
+    peak: { grossMicros: '4000000' },
+    givebackMicros: '5000000',
+  })
+})
+
+test('excludes partial inventory, distinguishes no overlap, and never counts the same book twice', () => {
+  const first = position()
+  const second = {
+    ...first,
+    entry: { ...first.entry, id: 'two', symbol: 'QQQ' },
+    entered: first.entered.map((fill) => ({ ...fill, symbol: 'QQQ' })),
+    exited: first.exited.map((fill) => ({ ...fill, symbol: 'QQQ' })),
+  }
+  const quotes = new Map([
+    ['one', [mark(9, 99000000)]],
+    ['two', [{ ...mark(9, 98000000), entryId: 'two' }]],
+  ])
+  expect(measureJointExposure([first], quotes).status).toBe('NO_OVERLAP')
+  expect(measureJointExposure([second, first], quotes)).toMatchObject({
+    partialFillTicks: 1,
+    windows: [{ after: at(6), before: at(5700), synchronizedTicks: 1, maxDrawdown: null }],
+  })
+  expect(measureJointExposure([first, { ...second, entry: { ...second.entry, symbol: 'NVDA' } }], quotes)).toEqual({
+    status: 'UNAVAILABLE',
+    reason: 'OVERLAPPING_SYMBOL',
+  })
 })

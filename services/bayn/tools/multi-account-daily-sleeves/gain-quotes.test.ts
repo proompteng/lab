@@ -58,6 +58,7 @@ const quote = (s: string) => ({
   ask_price: 100.03,
   bid_size: 4,
   ask_size: 3,
+  exchange: [100.001, 100.03, 4, 3],
 })
 const run = (episodes: ClosedEpisode[], reply: (url: URL) => Response) => {
   const mock = Object.assign(
@@ -87,7 +88,7 @@ const run = (episodes: ClosedEpisode[], reply: (url: URL) => Response) => {
   )
 }
 const body = (...rows: unknown[]) => new Response(rows.map((r) => JSON.stringify(r)).join('\n') + '\n')
-test('requests a bounded visible IEX cut and requires full exit-side depth after all entries', async () => {
+test('retains fresh shallow marks for risk and certifies only full exit-side depth after all entries', async () => {
   for (const side of [OrderSide.Buy, OrderSide.Sell]) {
     const long = side === OrderSide.Buy
     const result = await Effect.runPromise(
@@ -100,14 +101,16 @@ test('requests a bounded visible IEX cut and requires full exit-side depth after
         const sql = url.searchParams.get('query')
         for (const term of [
           "market_session = 'regular'",
-          'argMax',
-          'toUnixTimestamp64Nano(ingest_ts) <= tick',
+          'argMaxIf((event_ts,ingest_ts,bid_price,ask_price,bid_size,ask_size)',
+          'argMax((bid_price,ask_price,bid_size,ask_size)',
+          'HAVING countIf(toUnixTimestamp64Nano(ingest_ts) <= tick) > 0',
           'LIMIT 7801',
         ])
           expect(sql).toContain(term)
+        expect(sql).not.toContain('AND toUnixTimestamp64Nano(ingest_ts) <= tick')
         return body(
           { ...quote('01'), ingested_at: at('03') },
-          { ...quote('06'), bid_size: 3, ask_size: 4 },
+          { ...quote('06'), bid_size: 3, ask_size: 4, exchange: [100.001, 100.03, 3, 4] },
           quote('06.999999999'),
           { ...quote('11'), ask_price: 99 },
           { ...quote('14'), ingested_at: at('13') },
@@ -115,7 +118,9 @@ test('requests a bounded visible IEX cut and requires full exit-side depth after
         )
       }),
     )
-    expect(Result.getOrThrow(result)).toEqual([
+    const rows = Result.getOrThrow(result)
+    expect(rows).toHaveLength(2)
+    expect(rows.filter((q) => q.stillDisplayed)).toEqual([
       {
         entryId: 'private-id',
         tickAt: long ? at('03.000') : at('06.000'),
@@ -123,14 +128,50 @@ test('requests a bounded visible IEX cut and requires full exit-side depth after
         ingestedAt: long ? at('03') : at('06'),
         priceMicros: long ? '100001000' : '100030000',
         displayedShares: 4,
+        stillDisplayed: true,
       },
+    ])
+    expect(rows.filter((q) => !q.stillDisplayed)).toMatchObject([
+      { displayedShares: 3, tickAt: long ? at('06.000') : at('03.000') },
     ])
   }
 })
+test('exchange updates certify lagged exit depth without changing any visible sample', async () => {
+  for (const side of [OrderSide.Buy, OrderSide.Sell]) {
+    const long = side === OrderSide.Buy
+    const visible = ['02', '05', '08', '11', '14', '17'].map((t) => ({
+      ...quote(t),
+      bid_size: 7,
+      ask_size: 7,
+      exchange: [100.001, 100.03, 7, 7],
+    }))
+    const updates = [
+      [100.001, 100.03, 4, 4],
+      [100.002, 100.02, 4, 4],
+      long ? [100, 100.03, 7, 7] : [100.001, 100.04, 7, 7],
+      long ? [100.002, 100.02, 3, 7] : [100.002, 100.02, 7, 3],
+      [100.1, 100.01, 7, 7],
+      long ? [100.001, 0, 7, 0] : [0, 100.03, 0, 7],
+    ]
+    const read = async (rows: unknown[]) =>
+      Result.getOrThrow(await Effect.runPromise(run([episode(side)], () => body(...rows))))
+    const baseline = await read(visible)
+    const marks = await read(visible.map((row, i) => ({ ...row, exchange: updates[i] })))
+    expect(marks.map((row) => row.stillDisplayed)).toEqual([true, true, false, false, false, false])
+    expect(marks.map((row) => ({ ...row, stillDisplayed: true }))).toEqual([...baseline])
+  }
+})
+
 test('rejects conflicting ticks, out-of-window observations, wrong routes and partial responses without leaking data', async () => {
   const q = quote('02')
   for (const response of [
     body(q, q),
+    body({ ...q, exchange: undefined }),
+    body({ ...q, exchange: [100, 101, 7] }),
+    body({ ...q, exchange: [100, 101, 7, 8, 9] }),
+    body({ ...q, exchange: [100, 101, -1, 1] }),
+    body({ ...q, exchange: [100, 101, '7', 7] }),
+    body({ ...q, extra: true }),
     body(quote('00.999999999')),
     body(quote('20')),
     body({ ...q, ingested_at: at('03.000000001') }),

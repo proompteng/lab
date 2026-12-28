@@ -74,6 +74,7 @@ describe('Bayn cycle operations alert contract', () => {
       'BaynCycleObservationUnavailable',
       'BaynRuntimeDegraded',
       'BaynRepeatedEntryExpiry',
+      'BaynReleasedStopGap',
       'BaynCycleStalled',
       'BaynCycleFailed',
     ])
@@ -85,6 +86,7 @@ describe('Bayn cycle operations alert contract', () => {
         .filter(
           (rule) =>
             ![
+              'BaynReleasedStopGap',
               'BaynPremarketReplayMissing',
               'BaynInputWindowUnavailable',
               'BaynBrokerSourceProjectionFallbackHigh',
@@ -164,6 +166,8 @@ describe('Bayn cycle operations alert contract', () => {
     expect(expressions.BaynRuntimeDegraded).toMatch(/condition="stalled"\s*\} == 0/)
     expect(expressions.BaynRuntimeDegraded).toMatch(/condition="failed"\s*\} == 0/)
     expect(expressions.BaynRuntimeDegraded.match(/and on\(job, namespace, service, instance\)/g)).toHaveLength(4)
+    expect(expressions.BaynReleasedStopGap).toContain('bayn_cycle_released_stop_gap_seconds')
+    expect(rules.find((rule) => rule.alert === 'BaynReleasedStopGap')?.for).toBe('0s')
     expect(expressions.BaynCycleStalled).toContain('condition="stalled"')
     expect(expressions.BaynCycleFailed).toContain('condition="failed"')
     expect(
@@ -241,8 +245,10 @@ describe('Bayn cycle operations alert contract', () => {
       /source_labels = \["__meta_kubernetes_pod_container_name"\]\s+regex\s+=\s+"([^"]+)"/s.exec(alloy)?.[1]
     if (baynContainerKeepRule === undefined) throw new Error('Bayn container log keep rule is missing')
     const retainedBaynContainer = new RegExp(`^(?:${baynContainerKeepRule})$`)
-    const rehearsal = YAML.parse(readRepoFile('argocd/applications/bayn/jev-rehearsal.yaml'))
-    expect(rehearsal.spec.jobTemplate.spec.template.spec.containers[0].name).toMatch(retainedBaynContainer)
+    const research = YAML.parse(readRepoFile('argocd/applications/bayn/research-worker.yaml'))
+    expect(research.spec.template.spec.containers[0].name).toMatch(retainedBaynContainer)
+    expect(alloy).not.toContain('bayn-jev-rehearsal-')
+    expect(readRepoFile('argocd/applications/bayn/kustomization.yaml')).not.toContain('jev-rehearsal.yaml')
     expect(
       ['bayn', 'execution-controller', 'activate', 'postgres', 'vllm', 'provision-model'].filter((container) =>
         retainedBaynContainer.test(container),

@@ -184,6 +184,7 @@ describe('prometheus metric descriptors and formatter', () => {
           updatedAt: '2026-09-16T19:55:00.000Z',
           terminalAt: '2026-09-16T19:55:00.000Z',
         },
+        releasedStopGap: { awaitingMs: 28231, confirmedMs: 119415 },
         mutations: {
           eventCount: 4,
           recoveryFoundCount: 1,
@@ -292,11 +293,17 @@ describe('prometheus metric descriptors and formatter', () => {
     const rendered = renderPrometheusMetrics(richState, config, provenance, config.build.verification, true)
 
     expect(descriptors.length).toBeGreaterThan(60)
+    expect(rendered).toContain('bayn_cycle_released_stop_gap_seconds{evidence="awaiting"} 28.231\n')
+    expect(rendered).toContain('bayn_cycle_released_stop_gap_seconds{evidence="confirmed"} 119.415\n')
     expect(rendered).toContain('bayn_runtime_ready 1\n')
     expect(rendered).toContain('bayn_broker_unrealized_pnl_dollars -25.500000\n')
     expect(rendered).toContain('bayn_forward_performance_total_costs_dollars 1.500000\n')
     expect(rendered).toContain('bayn_cycle_risk_block_info{reason="buying_power_exceeded"} 1\n')
     expect(rendered).toContain('bayn_execution_session_condition{condition="executing"} 1\n')
     expect(rendered.endsWith('\n')).toBe(true)
+    const unavailable = { ...richState, cycle: { ...richState.cycle, condition: CycleOperationsCondition.Unknown } }
+    expect(renderPrometheusMetrics(unavailable, config, provenance, config.build.verification, false)).not.toContain(
+      'bayn_cycle_released_stop_gap_seconds',
+    )
   })
 })

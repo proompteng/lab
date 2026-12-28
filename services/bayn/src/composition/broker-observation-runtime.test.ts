@@ -58,6 +58,7 @@ test.each([
   const retained = mode === 'retryable'
   expect(result.first).toBe(mode === 'defect' || mode === 'interruption' ? 'Failed' : 'Unavailable')
   expect(result.recovered).toBe('Published')
+  if (mode === 'transport') expect(result.hints).toEqual(['2026-11-09T14:20:00.000Z'])
   expect(result.publications).toBe(1)
   expect(result.acquisitions).toBe(retained ? 1 : 2)
   expect(result.disposedAfterFirst).toBe(retained || mode === 'acquisition' ? 0 : 1)
@@ -184,6 +185,9 @@ test('capture metrics distinguish outside-window published and invalidated outco
 test('snapshot diagnostics expose only direct typed reasons and allowlisted first-mismatch categories', () => {
   for (const reason of [
     'HistoryChanged',
+    'ActivityVersionChanged',
+    'FeeWitnessVersionChanged',
+    'FeeAuthorityMismatch',
     'FillActivitiesPending',
     'FillOrderMissing',
     'AccountBaselineMissing',
@@ -609,6 +613,12 @@ const activityStates = [
   ['ready', 0, 0, expectedActivityEvidence],
   ['db-failure', 0, 0, null],
   ['handoff-arrives', 0, 12_000, expectedActivityEvidence],
+  ['handoff-reconnect', 0, 28_000, expectedActivityEvidence],
+  ['handoff-lost-after-claim', 2, 18_000, null],
+  ['handoff-expires', 2, 22_000, null],
+  ['handoff-no-successor', 2, 30_000, null],
+  ['handoff-short-timeout', 2, 8_000, null],
+  ['handoff-unverified', 2, 15_000, null],
   ['handoff-ready', 0, 0, expectedActivityEvidence],
   ['handoff-session-changed', 0, 0, null],
   ['handoff-stale', 2, 15_000, null],

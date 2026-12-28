@@ -89,6 +89,7 @@ export interface KafkaMarketConfig {
 export class KafkaMarketFailure extends Data.TaggedError('KafkaMarketFailure')<{
   readonly operation: 'connect' | 'bootstrap' | 'consume' | 'close' | 'read'
   readonly message: string
+  readonly httpStatus?: number
   readonly cause?: unknown
   readonly retryable?: false
 }> {}

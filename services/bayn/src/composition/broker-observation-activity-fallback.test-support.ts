@@ -69,7 +69,10 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
       if (claimAtMs !== undefined) cursorReadsAfterClaim += 1
       if (mode === 'handoff-absent') return []
       const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
-      const arrived = mode === 'handoff-arrives' && elapsed >= 12_000
+      const arrived =
+        (mode === 'handoff-arrives' && elapsed >= 12_000) ||
+        (mode === 'handoff-reconnect' && elapsed >= 27_873) ||
+        (mode === 'handoff-lost-after-claim' && elapsed >= 17_411)
       const reconnectedMidCapture = mode === 'handoff-session-changed' && cursorReadsAfterClaim >= 2
       if (mode === 'db-failure') return yield* Effect.fail(new Error('injected activity cursor query failure'))
       return [
@@ -89,9 +92,12 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
           bootstrapEventCount: 2n,
           bootstrapPrefixHash: '1'.repeat(64),
           rangeRequestHash: '2'.repeat(64),
-          completionHash: '3'.repeat(64),
+          completionHash: mode === 'handoff-unverified' ? null : '3'.repeat(64),
           fillFeeComplete: mode !== 'handoff-missing-fees',
-          fresh: mode !== 'handoff-stale',
+          fresh:
+            mode !== 'handoff-stale' &&
+            !(mode === 'handoff-expires' && elapsed >= 22_000) &&
+            !(mode === 'handoff-lost-after-claim' && claimAtMs !== undefined),
           sessionId: reconnectedMidCapture ? 'reconnected-activity-session' : 'activity-session',
           requestId: reconnectedMidCapture ? 'reconnected-activity-request' : 'activity-request',
         },
@@ -141,7 +147,7 @@ const result = await Effect.runPromise(
       yield* TestClock.setTime(Date.parse(capturedAt))
       const { runtime } = yield* acquireBrokerObservationRuntime({
         config: {
-          operationTimeoutMs: 30_000,
+          operationTimeoutMs: mode === 'handoff-short-timeout' ? 8_000 : 30_000,
           alpaca: { environment: BrokerEnvironment.Sandbox, expectedAccountId: accountId },
           build: { sourceRevision: activeRevision },
         },
@@ -151,7 +157,7 @@ const result = await Effect.runPromise(
       ).pipe(Effect.forkChild({ startImmediately: true }))
       if (handoff) {
         yield* Effect.promise(() => firstCursor.promise)
-        yield* TestClock.adjust(15_000)
+        yield* TestClock.adjust(30_000)
       }
       const outcome = yield* Fiber.join(pending)
       for (const [key, entry] of cache.values) {

@@ -63,6 +63,7 @@ import { readProtectionRelease } from '../execution/protection-release'
 import { BrokerEnvironment } from '../broker/identity'
 import {
   coalescingDelayMs,
+  maximumOrderPageHints,
   type BrokerObservationPoll,
   type BrokerObservationRuntime,
 } from '../restate/restate-broker-observations'
@@ -137,6 +138,9 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
     typeof reason !== 'string' ||
     ![
       'HistoryChanged',
+      'ActivityVersionChanged',
+      'FeeWitnessVersionChanged',
+      'FeeAuthorityMismatch',
       'OpenOrderHistoryRejected',
       'OpenProtectionChildTimeMismatch',
       'OpenProtectionChildConflict',
@@ -655,7 +659,7 @@ export const acquireBrokerObservationRuntime = (
                 basis.command,
                 claimId,
                 maximumReadMs,
-                basis.retainedIntent !== undefined,
+                basis.retainedIntents.length,
               )
               if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
               const brokerBackoff = yield* Ref.make(0)
@@ -711,23 +715,26 @@ export const acquireBrokerObservationRuntime = (
           const poll = Effect.gen(function* () {
             // The durable claim must precede HTTP and remain outside completed-work error recovery.
             const persistence = yield* store
-            // A new PAPER feed can confirm an already complete cursor after ownership changes. Give it
-            // one heartbeat before spending quota on full fill history. Never hold a claim while waiting.
+            // A healthy predecessor gives the new PAPER feed time to reconnect before its first
+            // heartbeat. Recheck freshness while waiting and never hold a claim or spend broker quota.
             if (reservation.handoff === true && sandboxActivity !== undefined) {
               const started = yield* Clock.currentTimeMillis
-              const deadline = started + Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
-              while (yield* persistence.activityHandoffPending) {
+              const heartbeatMs = Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
+              let status = yield* persistence.activityHandoffStatus
+              while (status === 'AwaitHeartbeat' || status === 'AwaitReconnect') {
                 const now = yield* Clock.currentTimeMillis
                 if (now < started)
                   return yield* observationUnavailable('Broker clock regressed during activity handoff')
+                const deadline = started + (status === 'AwaitReconnect' ? 2 * heartbeatMs : heartbeatMs)
                 const remaining = deadline - now
                 if (remaining <= 0) break
                 yield* Effect.sleep(Math.min(1_000, remaining))
+                status = yield* persistence.activityHandoffStatus
               }
-              yield* Effect.annotateCurrentSpan(
-                'broker.activity_handoff_wait_ms',
-                (yield* Clock.currentTimeMillis) - started,
-              )
+              yield* Effect.annotateCurrentSpan({
+                'broker.activity_handoff_wait_ms': (yield* Clock.currentTimeMillis) - started,
+                'broker.activity_handoff_status': status,
+              })
             }
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
@@ -811,6 +818,12 @@ export const acquireBrokerObservationRuntime = (
                   captureClock = yield* Clock.Clock
                   captureWindow = classifyQuarterHourWindow(yield* Clock.currentTimeMillis)
                   captureStartedNanos = captureClock.monotonicTimeNanosUnsafe()
+                  if (pages.orders.length === 0 && reservation.orderPageHints !== undefined) {
+                    pages.orders = reservation.orderPageHints
+                    yield* Effect.annotateCurrentSpan('broker.order_page.restored_hints', pages.orders.length).pipe(
+                      Effect.ignoreCause,
+                    )
+                  }
                   let sessionVerified = false
                   const capture = Effect.gen(function* () {
                     const broker = yield* Ref.get(brokerRuntimes)
@@ -975,6 +988,7 @@ export const acquireBrokerObservationRuntime = (
                     _tag: 'Published',
                     snapshotHash,
                     observedAt: snapshot.observedAt,
+                    orderPageHints: pages.orders.slice(0, maximumOrderPageHints),
                     ...(activityEvidence === undefined ? {} : { activityEvidence }),
                     nextPollNotBeforeMs,
                   } as const

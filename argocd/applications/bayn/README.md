@@ -18,6 +18,16 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
+## Jev premarket rehearsal
+
+The existing research worker hosts `BaynJevRehearsal/daily`. It uses the same provider, synthetic input and
+weekday 08:40 New York slot. Only a future slot can be armed. The read-only `status` handler returns the build,
+the next slot and the last receipt. Readiness checks that receipt independently of execution and replay.
+
+Only `bayn-research` sets `BAYN_JEV_REHEARSAL_ENABLED=true`. Check `POST /BaynJevRehearsal/daily/status`
+on Restate ingress for the next scheduled time. During rollback disable the probe through GitOps first,
+verify it has drained and avoid restoring another owner within the same slot. An ambiguous result stays unverified.
+
 ## Intraday shadow worker and scorecard
 
 `bayn-intraday-shadow` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
@@ -222,11 +232,14 @@ source, projection and cursor records. Verify the promoted Bayn worker and broke
 revision, then verify the new worker owns broker observations before accepting its Activity receipts. The finite
 publication range and live heartbeat must both be accepted before the feed reports Activity readiness.
 
-During a PAPER revision change, a complete activity cursor gets up to 15 seconds (at most half the operation
-timeout) for the new feed to confirm its heartbeat before the first broker read. The wait holds no database
-transaction or broker claim. An absent or incomplete cursor uses the full history read immediately. Check
-`broker.activity_handoff_wait_ms` on the poll span, the fill-history request count and the time to exact
-reconciliation. An expired wait does not authorize use of the previous revision's feed.
+During a PAPER revision change, Bayn waits up to 15 seconds (at most half the operation timeout) for a
+complete activity cursor to receive a heartbeat from the new feed. While the previous session remains fresh
+and complete, the replacement also gets time to reconnect, up to 30 seconds total (at most one operation
+timeout). The wait ends as soon as the new session is ready. It holds no transaction or broker claim.
+An absent or incomplete cursor triggers full history reads immediately. The capture rechecks its own revision
+after claiming, even if the wait expired. Check `broker.activity_handoff_wait_ms` and
+`broker.activity_handoff_status` on the poll span, the fill-history request count and the time to exact
+reconciliation.
 
 Verify one durable cursor across a feed restart, inclusive redelivery with unchanged source and projection identities,
 and canonical PostgreSQL and TigerBeetle reconciliation for the same PAPER account. Use the

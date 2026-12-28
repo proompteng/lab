@@ -287,6 +287,8 @@ describeRestate('Real always-replay Restate broker ingress', () => {
     let activations = 0
     let captures = 0
     let wakes = 0
+    const boundaries = ['2026-11-10T17:32:01.323452101Z', '2026-11-09T19:22:11.000Z']
+    const received: (readonly string[] | undefined)[] = []
     const captureCountsAtProbe: number[] = []
     const proofReads = new Map<string, ProtectionReleaseReference>()
     const protectionWakes: unknown[] = []
@@ -320,7 +322,8 @@ describeRestate('Real always-replay Restate broker ingress', () => {
       activate: async () => {
         activations += 1
       },
-      poll: async () => {
+      poll: async (_, reservation) => {
+        received.push(reservation.orderPageHints)
         captures += 1
         const now = clock.currentTimeMillisUnsafe()
         return {
@@ -329,6 +332,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
             snapshotHash: captures.toString(16).padStart(64, '0'),
             observedAt: new Date(now).toISOString(),
             nextPollNotBeforeMs: captures === 2 ? now : now + 3_000,
+            orderPageHints: captures === 1 ? boundaries : [],
           },
           startedAtMs: now,
           completedAtMs: now,
@@ -468,6 +472,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           yield* json(`${ingress}/BaynBrokerObservations/${config.controllerKey}/notify`, fixture.notification)
           yield* Effect.sleep('300 millis')
           expect(captures).toBe(2)
+          expect(received).toEqual([undefined, boundaries])
           expect(yield* invoke('status')).toMatchObject({ captureScheduled: false, sequence: 3 })
           yield* waitFor(() => Effect.sync(() => wakes === 2))
           const counts = yield* json(
@@ -512,6 +517,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
             ),
           )
           expect(captures).toBe(3)
+          expect(received[2]).toBeUndefined()
           yield* waitFor(() => Effect.sync(() => wakes === 3))
           const rejectedHash = '3'.padStart(64, '0')
           yield* invoke('reject', rejectedHash)

@@ -16,6 +16,7 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { GainQuoteError } from './gain-quotes'
+import { measureExitTiming, measurePositionGains } from './position-gains'
 import { scorePaperDay } from './paper-results'
 import { makeBaynDailySleevesHandlers } from './restate-daily-sleeves'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
@@ -68,7 +69,7 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fil
     activeAdmitted: true,
     activeReason: null,
     convictionAdmitted: false,
-    convictionReason: 'LOW_CONFIDENCE',
+    convictionReason: 'THESIS_UNSUPPORTED',
     basketDroppedReason: null,
     barCloseAt,
     decidedAt,
@@ -185,6 +186,71 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fil
   }
 }
 
+test('measures joint downside only from simultaneous, fully entered holdings and never credits thin marks as exits', async () => {
+  const { session, audit, episodes } = fixture()
+  const mark = (entryId: string, minute: number, price: number, displayedShares = 2, stillDisplayed = true) => ({
+    entryId,
+    tickAt: at(minute),
+    eventAt: at(minute),
+    ingestedAt: at(minute),
+    priceMicros: String(price * 1_000_000),
+    displayedShares,
+    stillDisplayed,
+  })
+  const rows = [
+    mark('a', 48.2, 200),
+    mark('b', 48.25, 98),
+    mark('a', 48.25, 99),
+    mark('a', 48.3, 98),
+    mark('b', 48.3, 103, 1, false),
+    mark('a', 48.35, 120),
+    mark('b', 48.4, 80),
+    mark('a', 48.45, 104, 2, false),
+    mark('b', 48.45, 97),
+    mark('b', 49, 1),
+  ]
+  const read = (quotes: typeof rows) =>
+    Effect.runPromise(
+      measurePositionGains(strategyProtocol, session, audit, episodes, true, () => Effect.succeed(quotes)).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die('unexpected network')),
+        ),
+      ),
+    )
+  const result = await read(rows)
+  expect(result).toMatchObject({
+    status: 'OBSERVED',
+    jointExposure: {
+      windows: [
+        {
+          entryIds: ['a', 'b'],
+          possibleTicks: 15,
+          synchronizedTicks: 3,
+          fullSizeTicks: 2,
+          confirmedTicks: 1,
+          longEntryMicros: '200000000',
+          shortEntryMicros: '200000000',
+          allLosingTicks: 1,
+          peak: { at: at(48.3), grossMicros: '10000000', fullSize: false },
+          trough: { at: at(48.45), grossMicros: '-14000000', fullSize: true, confirmed: false },
+          maxDrawdown: { from: at(48.3), through: at(48.45), lossMicros: '24000000' },
+        },
+      ],
+    },
+  })
+  if (result?.status !== 'OBSERVED') throw Error('missing position report')
+  expect(result.positions.find((row) => row.entryId === 'b')?.samples).toBe(4)
+  const missing = await read(rows.filter((q) => q.entryId === 'a'))
+  expect(missing).toMatchObject({
+    status: 'INCOMPLETE',
+    jointExposure: {
+      status: 'NO_SYNCHRONIZED_MARKS',
+      windows: [{ synchronizedTicks: 0, peak: null, trough: null, maxDrawdown: null }],
+    },
+  })
+})
+
 test('without Rolling keeps the opening profit, its direct fees and all posted fees without requiring quotes', () => {
   const f = fixture('opening-fill')
   expect(f.session.market.quotes).toEqual([])
@@ -192,6 +258,7 @@ test('without Rolling keeps the opening profit, its direct fees and all posted f
     basis: 'FIXED_RECORDED_PATH',
     grantsLiveCapitalAuthority: false,
     actualNetRealizedMicros: '-260000',
+    convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
     withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
   })
 })
@@ -256,12 +323,47 @@ test('a first expired intent still excludes the next semiconductor short and bot
   })
 })
 
+test('conviction filters the bound Rolling intent independently of order, cluster and realized result', () => {
+  const f = fixture()
+  for (const [id, pairedDeltaMicros] of [
+    ['a', '4030000'],
+    ['b', '-3970000'],
+  ] as const) {
+    const jevEvaluations = f.session.jevEvaluations!.map((row) =>
+      row.id === id ? row : { ...row, convictionAdmitted: true, convictionReason: null },
+    )
+    const day = measureRollingClusterShadow({ ...f, session: { ...f.session, jevEvaluations } })
+    if (day?.status !== 'MEASURED') throw Error('missing paired day')
+    expect(day.convictionOnly).toMatchObject({ status: 'MEASURED', pairedDeltaMicros })
+    expect(day.intents.map((i) => i.convictionAdmitted)).toEqual([true, id !== 'a', id !== 'b', true])
+    expect(day.pairedDeltaMicros).toEqual('4030000')
+  }
+})
+
+test('inconsistent or unavailable conviction evidence withholds only its own comparison', () => {
+  const f = fixture()
+  for (const invalid of [
+    { admissionMode: 'CONVICTION' as const },
+    { convictionAdmitted: true },
+    { convictionReason: null },
+    { convictionReason: 'FAIL_CLOSED_API_ERROR' },
+  ]) {
+    const jevEvaluations = f.session.jevEvaluations!.map((row) => (row.id === 'z' ? { ...row, ...invalid } : row))
+    expect(measureRollingClusterShadow({ ...f, session: { ...f.session, jevEvaluations } })).toMatchObject({
+      status: 'MEASURED',
+      pairedDeltaMicros: '4030000',
+      convictionOnly: { status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null },
+    })
+  }
+})
+
 test('an idle Rolling session counts as zero while a morning-only session has no Rolling control', () => {
   const f = fixture('empty')
   expect(measureRollingClusterShadow({ ...f, strategyProtocol: morningV59.strategyProtocol })).toBeUndefined()
   expect(measureRollingClusterShadow(f)).toMatchObject({
     status: 'MEASURED',
     rollingIntents: 0,
+    convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
     pairedDeltaMicros: '0',
     firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
     withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
@@ -344,11 +446,102 @@ test('fails closed on recording gaps, ambiguous timing, unverified selection, op
     const result = measureRollingClusterShadow({ ...f, ...change })
     expect(result).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null })
     expect(result).not.toHaveProperty('withoutRolling')
+    expect(result).not.toHaveProperty('convictionOnly')
   }
 })
 
+const releaseFixture = () => {
+  const f = fixture()
+  const parent = f.session.orders.find((o) => o.id === 'b')!
+  const child = { ...parent, parentId: parent.id, side: Sell, protective: true, status: OrderStatus.Canceled }
+  const orders = [
+    ...f.session.orders.map((o) => (o.id === 'b-exit' ? { ...o, submitStartedAt: at(49) } : o)),
+    { ...child, id: 'profit', terminalAt: at(48.515), limitMicros: '105000000' },
+    {
+      ...child,
+      id: 'stop',
+      type: OrderType.StopLimit,
+      terminalAt: at(48.51),
+      limitMicros: '98000000',
+      stopMicros: '99000000',
+    },
+  ]
+  const input = Result.getOrThrow(decodeAuditInput({ ...f.input, sessions: [{ ...f.session, orders }] }))
+  const session = input.sessions[0]!
+  const plan = {
+    entryId: 'b',
+    parentId: 'b',
+    triggerReason: 'UNAVAILABLE' as const,
+    maximumHoldDueAt: at(197.2),
+    maximumHoldExitAt: at(196.7),
+    exitRequestedAt: at(48.5),
+    ordersObservedAt: at(48.7),
+    planObservedAt: at(48.8),
+    intentCreatedAt: at(48.9),
+  }
+  const clocks = {
+    ...f.clocks,
+    // Accounting observed the first partial fill last.
+    available: new Map([
+      ['b2', at(51.5)],
+      ['b3', at(51.2)],
+    ]),
+    exitTiming: {
+      releases: new Map([['b-exit', plan]]),
+      canceledObserved: new Map([
+        ['stop', at(48.52)],
+        ['profit', at(48.53)],
+      ]),
+      fillObserved: new Map([
+        ['b2', at(50.1)],
+        ['b3', at(51.01)],
+      ]),
+    },
+  }
+  return { session, input, clocks, plan, episode: f.episodes.find((ep) => ep.entry.id === 'b')! }
+}
+
+test('release clocks require the matching bracket, bound intent and every partial fill in causal order', () => {
+  const { session, clocks, plan, episode } = releaseFixture()
+  const { orders } = session
+  const check = (patch: Partial<typeof clocks.exitTiming>, rows: readonly AuditOrder[] = orders) =>
+    measureExitTiming(
+      episode,
+      { ...session, orders: rows },
+      { ...clocks, exitTiming: { ...clocks.exitTiming, ...patch } },
+    ).status
+  expect(check({})).toBe('OBSERVED')
+  for (const override of [
+    { entryId: 'a' },
+    { parentId: 'a' },
+    { exitRequestedAt: at(48.52) },
+    { ordersObservedAt: at(48.505) },
+    { planObservedAt: at(48.95) },
+    { intentCreatedAt: at(49.01) },
+  ])
+    expect(check({ releases: new Map([['b-exit', { ...plan, ...override }]]) })).toBe('UNAVAILABLE')
+  expect(check({ canceledObserved: new Map() })).toBe('UNAVAILABLE')
+  expect(check({ fillObserved: new Map([['b3', at(51.01)]]) })).toBe('UNAVAILABLE')
+  expect(
+    check({
+      fillObserved: new Map([
+        ['b2', at(50.1)],
+        ['b3', at(50.999)],
+      ]),
+    }),
+  ).toBe('UNAVAILABLE')
+  for (const override of [{ parentId: 'a' }, { quantityAtoms: '1' }, { status: OrderStatus.Replaced }, { side: Buy }])
+    expect(
+      check(
+        {},
+        orders.map((o) => (o.id === 'stop' ? { ...o, ...override } : o)),
+      ),
+    ).toBe('UNAVAILABLE')
+  expect(check({}, [...orders, { ...orders.at(-1)!, id: 'new-stop' }])).toBe('UNAVAILABLE')
+})
+
 test('the scheduled refresh replaces the provisional result exactly once without changing the official ledger', async () => {
-  const { input, clocks, session } = fixture()
+  const { input, clocks, session } = releaseFixture()
   const entries: AuditSession['entries'] = session.entries.map((entry, i) => ({
     ...entry,
     evidenceDriftShadow: {
@@ -387,7 +580,21 @@ test('the scheduled refresh replaces the provisional result exactly once without
           receipts,
           {
             input: now === due ? { ...input, sessions: [{ ...session, entries }] } : input,
-            clocks,
+            clocks: {
+              ...clocks,
+              positionMarks: [
+                {
+                  entryId: 'b',
+                  symbol: 'QQQ',
+                  side: Buy,
+                  observedAt: at(49.011),
+                  eventAt: at(49),
+                  ingestedAt: at(49.005),
+                  priceMicros: '101500000',
+                  displayedShares: 3,
+                },
+              ],
+            },
             daily: { intradayAccountId: '11111111-1234-4234-8123-000000000001', date, strategyProtocol },
             overnightCash: now === due ? overnightCash : null,
             executionQuality: {
@@ -406,6 +613,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
                       const tickAt = new Date(Date.parse(entered[0]!.at) + 3_000).toISOString()
                       return {
                         entryId: entry.id,
+                        stillDisplayed: true,
                         tickAt,
                         eventAt: tickAt,
                         ingestedAt: tickAt,
@@ -437,7 +645,37 @@ test('the scheduled refresh replaces the provisional result exactly once without
   const read = () => handlers.intradayResult(ctx, { session: date })
   expect(await read()).not.toHaveProperty('evidenceDriftShadow')
   expect((await read())?.rollingClusterShadow).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null })
-  expect((await read())?.positionGains).toMatchObject({ status: 'UNAVAILABLE', reason: 'archive' })
+  const unavailable = (await read())?.positionGains
+  expect(unavailable).toMatchObject({ status: 'UNAVAILABLE', reason: 'archive' })
+  if (unavailable === undefined || !('positions' in unavailable)) throw Error('controller evidence missing')
+  expect(unavailable.positions.find((p) => p.entryId === 'b')?.controller).toMatchObject({
+    status: 'OBSERVED',
+    peak: { grossMicros: '3000000' },
+    reversal: null,
+  })
+  const timing = unavailable.positions.find((p) => p.entryId === 'b')?.exitTiming
+  expect(timing).toMatchObject({
+    status: 'OBSERVED',
+    closeReason: 'PROTECTION_RELEASED',
+    triggerReason: 'UNAVAILABLE',
+    maximumHoldExitAt: at(196.7),
+    exitRequestedAt: at(48.5),
+    stopCanceledUpdateAt: at(48.51),
+    stopObservedAt: at(48.52),
+    submittedAt: at(49),
+    firstFillAt: at(50),
+    finalFillAt: at(51),
+    allFillsObservedAt: at(51.01),
+    allFillsAvailableAt: at(51.5),
+    elapsedMs: {
+      requestToStopCanceled: 600,
+      stopCanceledToSubmit: 29400,
+      submitToFirstFill: 60000,
+      stopCanceledToFinalFill: 149400,
+      finalFillToAllObserved: 600,
+      finalFillToAllAvailable: 30000,
+    },
+  })
   now = due
   expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
     skipped: false,
@@ -450,15 +688,27 @@ test('the scheduled refresh replaces the provisional result exactly once without
   const gains = (await read())?.positionGains
   expect(gains).toMatchObject({ status: 'OBSERVED', policy: { grantsLiveCapitalAuthority: false }, missing: 0 })
   if (gains?.status !== 'OBSERVED') throw Error('missing refreshed gains')
+  expect(gains.jointExposure.status).toBe('NO_SYNCHRONIZED_MARKS')
   expect(gains.positions).toHaveLength(2)
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
+    exitTiming: timing,
+    exitWindows: {
+      boundary: 'EXIT_REQUESTED',
+      splitAt: at(48.5),
+      beforeExit: { confirmedSamples: 1, peak: { grossMicros: '2000000' }, peakLessActualMicros: '-2000000' },
+      duringExit: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
+    },
     samples: 1,
+    controller: { status: 'OBSERVED', samples: 1, peak: { grossMicros: '3000000' } },
     actualGrossMicros: '4000000',
     peak: { grossMicros: '2000000' },
     givebackMicros: '0',
   })
   expect(gains.positions.find((row) => row.symbol === 'SMH')).toMatchObject({
+    exitTiming: { status: 'UNAVAILABLE', reason: 'NO_BOUND_RELEASE_PLAN' },
+    exitWindows: null,
     samples: 1,
+    controller: { status: 'NO_HOLDS' },
     actualGrossMicros: '-4000000',
     peak: { grossMicros: '-2000000' },
     givebackMicros: '0',
@@ -480,6 +730,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
     rollingClusterShadow: {
       status: 'MEASURED',
       pairedDeltaMicros: '4030000',
+      convictionOnly: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
       withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
     },
   })

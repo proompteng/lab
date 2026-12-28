@@ -99,6 +99,7 @@ const emptyRow = (): CycleObservabilityProjectionRow => ({
   account_mismatch: false,
   unfinished_cycle_count: 0,
   concurrent_holdings: null,
+  released_stop_gap: { awaitingMs: 0, confirmedMs: 0 },
   authority_generation_hash: null,
   authority_maximum: null,
   authority_effective: null,
@@ -220,6 +221,7 @@ describe('cycle observability projection', () => {
       Result.succeed({
         current: null,
         last: null,
+        releasedStopGap: { awaitingMs: 0, confirmedMs: 0 },
         unfinishedCycleCount: 0,
         authority: null,
         reconciliation: null,

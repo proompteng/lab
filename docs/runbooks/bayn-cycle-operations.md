@@ -52,6 +52,59 @@ Check the deployed revision and the controller's `RECOVERED` pass, then verify `
 the active kill state and current reconciliation in `GET /v1/status`. Confirm an actual usable decision or an explicit
 waiting reason in the native pass. A restored authority alone does not prove a decision, order or fill.
 
+### Verify a timed exit
+
+Jev warns when broker evidence is missing inside the exit window and logs an error if it is missing at the
+deadline. Both report `fillTiming=UNVERIFIED`. Check open orders, protection and remaining exposure immediately.
+The observation gap can end before the exit fills. `deadlineOverrunMs` measures when Bayn checked the deadline.
+
+Match the log's `cycleId` to its intents and broker fills. Reconcile the full entry quantity against all exit
+fills, including protective legs. Compare the final closing fill's `source_timestamp` with `maximumHoldDueAt`
+in UTC. An early fill can appear in a later snapshot. Treat any residual quantity or incomplete history as
+unresolved.
+
+### Confirm protection release before a close
+
+If a PAPER take-profit cancellation carries an execution ID, require both canceled bracket children in the
+same group. Verify the requested order, exact cancellation times, zero fills, current account and remaining
+quantity against a fresh broker read. Any contradiction, pending fill or other mutation invalidates the proof.
+A sale still requires the normal authority, risk, price, quantity and deadline checks.
+
+A close can leave up to three other protected positions. Verify each original bracket or OCO group, including
+a separate broker read for each held stop absent from the open list. Reserve headroom for ten reads and charge
+four plus two per retained group. The 1.8 second timeout and quota reserve still apply. Incomplete evidence
+requires full broker reconciliation.
+
+Recovery revisits the earliest requested protection release first within the session. If that position
+still has shares, keep the other brackets intact for scheduled phase closes, rebalances and early maximum
+hold exits. The original release can retry. Protective stops, hard holding deadlines and mandatory liquidation
+can still proceed. Reanchoring a stop does not start this sequence. Check remaining broker quantity before
+interpreting an unfinished cycle as exposure. Accounting can finish after the last share sells.
+
+For migration, confirm no live close or stored proof depends on the former singular retained bracket field.
+Records without a retained position keep their original shape. Once a close has recorded a list of retained
+brackets, do not roll back its reader while the close is active. Reconcile the close on a revision that reads
+the proof first.
+
+### Investigate a released stop
+
+`BaynReleasedStopGap` warns on the first fresh evaluation above 15 seconds. Check open orders, positions and fills
+at the broker immediately. Do not submit a second close based on an alert. In
+`bayn_cycle_released_stop_gap_seconds`, inspect both evidence series across all active cycles.
+
+- `awaiting` measures the oldest open gap after a stop cancellation. The remaining shares come from fills.
+  A pending order alone cannot confirm coverage. A pending OCO stop needs its own working parent, and both
+  must cover the remaining quantity. Verify the broker feed because delayed observations can overstate this age.
+- `confirmed` measures the longest gap that ended in the last two minutes with a matching NEW order.
+  Each cancellation and restoration has its own interval. A second release cannot erase the first.
+  A completed gap can outlive the position in the alert so a 30-second scrape can capture it.
+
+Match the account, cycle, symbol and closing side. Include standalone stops and bracket or OCO children.
+Compare residual shares at each replacement's broker timestamp with its unfilled quantity. A later fill
+cannot retroactively qualify an undersized order. Check the final fills separately. A flat book or adequate
+working coverage ends the awaiting signal. The alert resolves when neither series exceeds 15 seconds.
+Missing telemetry cannot establish recovery.
+
 ### Expired entry recovery during a reconciliation outage
 
 An accepted BUY may still be working when its original approval or submission deadline expires. On a scheduled
@@ -209,8 +262,9 @@ no-trade records remain readable for investigation; reading one grants no permis
    `routing.requestDispatchedAt` is non-null, `waiting_response` marks Undici `onRequestStart` before wire writes,
    and `last_response_wait_ms` absorbs event-loop stalls); `bayn.alpaca.mutation.body` and
    `broker.mutation.response_observed_at` / `after_response_ms` measure application body completion and monotonic
-   post-response classification plus projection invalidation; durable `routing.{startedAt, requestDispatchedAt,
-   completedAt}` and `SUBMIT_ACCEPTED.occurred_at` remain wall-clock boundaries that exclude final-authorization
+   post-response classification plus projection invalidation. The durable routing timestamps
+   `startedAt`, `requestDispatchedAt` and `completedAt`, along with `SUBMIT_ACCEPTED.occurred_at`,
+   remain wall-clock boundaries that exclude final-authorization
    and receipt commit. Reconcile an interrupted or unknown response through durable recovery before considering
    another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
@@ -380,19 +434,21 @@ Confirm the current Restate registration's label selector before comparing worke
   Alertmanager inhibits only the duplicate `KafkaDependentDeploymentUnavailable` email for
   `bayn/torghut-ws`. Both rules remain visible. A deployment outage without that feed alert pages independently.
   Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
-  Jev probe sends one synthetic request through the existing restricted proxy and may start through 08:42 and finish
-  by 08:44, so the premarket check stays at 08:45 or later. Check `bayn-jev-rehearsal` logs for the revision, outcome
-  and duration. A valid veto passes. The deterministic replay uses a simulated broker. Readiness keeps strict
-  `torghut_ws_readyz_status == 1` and finite positive `flink_jobmanager_job_uptime`, using bounded read-only retries
-  (4 attempts, 15s apart) for transient flaps or probe scrape lag.
-  The scheduled check joins the expected 08:40 Job to its CronJob owner, start, success and exact log pod.
-  A manually created Job can share the same owner, so verify the scheduled minute in its name and the
-  CronJob's last schedule timestamp. Check the Alloy scheduled Job allowlist if Mimir lacks these series.
-  After 13:15 UTC, scheduled `CLOSED` results must confirm two-replica agreement on the 13:15 UTC session open so
-  late runs after a trading day fail instead of falsely reporting `CLOSED`.
-  A manual (`workflow_dispatch`) rerun still fails `preflight` when provider transport is `UNVERIFIED` (requiring a
-  same-build probe within 45 minutes to pass and never erasing a missed schedule), while allowing the isolated session
-  replay to run when execution checks pass on a verified embedded revision.
+  Jev probe runs in the existing Bayn research worker. Read the shared Restate handler with
+  `POST /BaynJevRehearsal/daily/status` and `{}`. Verify `enabled`, the deployed revision, today's `lastReceipt`
+  and the following weekday's `nextScheduledFor`. The 08:40 New York slot expires at 08:42. The probe sends one
+  synthetic request through the existing proxy. A valid veto passes. A missing, late or ambiguous response
+  does not qualify. Never rerun an ambiguous request. A durable claim prevents a crash from spending twice.
+  The scheduled check requires a successful receipt for this session's slot within the past 45 minutes.
+  If GitHub has not started the scheduled check by 08:45 New York time, dispatch the same strict check from main.
+  Run `gh workflow run bayn-premarket.yml --ref main -f mode=preopen` and verify its receipt and replay finish.
+  This consumes the existing receipt and uses a simulated broker. The dispatch cannot erase a missing scheduled run.
+  On a disconnected feed or stale IEX quote, the strict check refreshes both Kargo manifests and runtime evidence
+  every 30 seconds through 09:04. Other transient failures have up to four attempts 15 seconds apart. It requires
+  `torghut_ws_readyz_status == 1`, finite positive Flink uptime and a completed replay before 09:25.
+  After 13:15 UTC a scheduled `CLOSED` result requires two-replica agreement on the 13:15 UTC session open.
+  Use `-f mode=diagnostic` only for isolated troubleshooting. An unverified provider still fails preflight even
+  when the execution and deployed revision checks qualify for a diagnostic replay.
 - The BAYN shadow evidence workflow reports advisory warnings at 09:21 and 20:35 New York time.
   Check the premarket summary at 08:45 for earlier calendar faults. Check the shared `status` handlers for
   `BaynV4Shadow/iex` and `BaynIntradayShadow/iex` if a journal is late or a wake is overdue.
