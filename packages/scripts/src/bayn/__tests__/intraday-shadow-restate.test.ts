@@ -111,9 +111,16 @@ test('intraday shadow worker and scorecard run on Restate without legacy CronJob
   expect(secretRefs(container)).toEqual({
     BAYN_ALPACA_KEY_ID: { name: 'bayn-alpaca-auth', key: 'key-id' },
     BAYN_ALPACA_SECRET_KEY: { name: 'bayn-alpaca-auth', key: 'secret-key' },
+    BAYN_GAIN_CLICKHOUSE_USERNAME: { name: 'bayn-clickhouse-auth', key: 'username' },
+    BAYN_GAIN_CLICKHOUSE_PASSWORD: { name: 'bayn-clickhouse-auth', key: 'password' },
     BAYN_SCORECARD_POSTGRES_USERNAME: { name: 'bayn-audit-ro-db', key: 'username' },
     BAYN_SCORECARD_POSTGRES_PASSWORD: { name: 'bayn-audit-ro-db', key: 'password' },
   })
+  expect(container.env).toContainEqual({
+    name: 'BAYN_GAIN_CLICKHOUSE_URL',
+    value: 'http://torghut-clickhouse.torghut.svc.cluster.local:8123',
+  })
+  expect(container.env.some(({ name }) => name.startsWith('BAYN_CLICKHOUSE_'))).toBe(false)
   expect(container.env).toContainEqual({
     name: 'RESTATE_REQUEST_IDENTITY_KEYS',
     value: 'publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL',
@@ -160,6 +167,24 @@ test('bayn-intraday-shadow network policy allows only Restate ingress and least-
     to: [{ podSelector: { matchLabels: { 'cnpg.io/cluster': 'bayn-db', 'cnpg.io/instanceRole': 'replica' } } }],
     ports: [{ port: 5432, protocol: 'TCP' }],
   })
+  expect(
+    policy.spec.egress.filter((rule: { ports: { port: number }[] }) => rule.ports.some((p) => p.port === 8123)),
+  ).toEqual([
+    {
+      to: [
+        {
+          namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'torghut' } },
+          podSelector: {
+            matchLabels: {
+              'clickhouse.altinity.com/chi': 'torghut-clickhouse',
+              'clickhouse.altinity.com/cluster': 'default',
+            },
+          },
+        },
+      ],
+      ports: [{ port: 8123, protocol: 'TCP' }],
+    },
+  ])
   expect(policy.spec.egress).toContainEqual({
     to: [
       {
@@ -168,5 +193,27 @@ test('bayn-intraday-shadow network policy allows only Restate ingress and least-
       },
     ],
     ports: [{ port: 8080, protocol: 'TCP' }],
+  })
+})
+
+test('archive ingress admits only the Bayn daily worker on the ClickHouse HTTP port', () => {
+  const file = 'bayn-intraday-shadow-networkpolicy.yaml'
+  expect(read('../torghut/clickhouse/kustomization.yaml').resources).toContain(file)
+  const service = read('../torghut/clickhouse/clickhouse-service.yaml')
+  const ingress = read('../torghut/clickhouse/' + file)
+  expect(ingress.spec).toEqual({
+    podSelector: { matchLabels: service.spec.selector },
+    policyTypes: ['Ingress'],
+    ingress: [
+      {
+        from: [
+          {
+            namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'bayn' } },
+            podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } },
+          },
+        ],
+        ports: [{ port: 8123, protocol: 'TCP' }],
+      },
+    ],
   })
 })

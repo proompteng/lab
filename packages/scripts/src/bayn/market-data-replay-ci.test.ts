@@ -40,6 +40,13 @@ const gate = required.steps.find((step) => step.name === 'Require every applicab
 if (gate?.run === undefined) throw new Error('Missing executable release gate')
 const command = gate.run
 
+test('a stalled HTTP fetch can retry before consuming a Bayn integration shard', () => {
+  for (const job of ['postgres-integration', 'ledger-integration']) {
+    const checkout = workflow.jobs[job]?.steps.find((step) => step.uses === 'actions/checkout@v5')
+    expect(checkout?.env).toMatchObject({ GIT_HTTP_LOW_SPEED_LIMIT: '1024', GIT_HTTP_LOW_SPEED_TIME: '60' })
+  }
+})
+
 test('the root gate requires the complete Bayn workflow on queued revisions', () => {
   const router = YAML.parse(
     readFileSync(join(import.meta.dir, '../../../../.github/workflows/pull-request.yml'), 'utf8'),
