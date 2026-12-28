@@ -369,9 +369,11 @@ export const controllerTickRetryMachine = setup({
       action: () => 'DropExhaustedProbe' as const,
     }),
     recordScheduleRecoveryWindow: assign({
+      deadlineTickId: () => undefined,
       action: () => 'ScheduleRecoveryWindow' as const,
     }),
     scheduleRecoveryWindowAndClear: assign({
+      deadlineTickId: () => undefined,
       recoveryTickHash: () => undefined,
       action: () => 'ScheduleRecoveryWindow' as const,
     }),
@@ -418,7 +420,7 @@ export const controllerTickRetryMachine = setup({
         TICK_FAILED: [
           { guard: 'canRetryAttempt', target: 'DeadlineArmed', actions: 'recordRetryAttempt' },
           { guard: 'isSourceCatchUp', target: 'DeadlineArmed', actions: 'recordDropExhaustedProbe' },
-          { target: 'DeadlineArmed', actions: 'recordScheduleRecoveryWindow' },
+          { target: 'Idle', actions: 'recordScheduleRecoveryWindow' },
         ],
         TICK_COMPLETED: [
           { guard: 'hasNextDeadline', target: 'DeadlineArmed', actions: 'completeWithDeadline' },
@@ -463,8 +465,8 @@ export const controllerTickRetryMachine = setup({
             target: 'DeadlineAndRecoveryProbeArmed',
             actions: 'recordDropExhaustedProbe',
           },
-          { guard: 'matchingRecoveryHash', target: 'DeadlineArmed', actions: 'scheduleRecoveryWindowAndClear' },
-          { target: 'DeadlineAndRecoveryProbeArmed', actions: 'recordScheduleRecoveryWindow' },
+          { guard: 'matchingRecoveryHash', target: 'Idle', actions: 'scheduleRecoveryWindowAndClear' },
+          { target: 'RecoveryProbeArmed', actions: 'recordScheduleRecoveryWindow' },
         ],
         TICK_COMPLETED: [
           { guard: 'hasNextDeadline', target: 'DeadlineArmed', actions: 'completeWithDeadline' },
@@ -721,6 +723,9 @@ interface RecoveryWaitingState {
   readonly invocationId: string
   readonly retryWindowHash: string
   readonly preempted: boolean
+  readonly scheduledByInvocationId?: string
+  readonly issuedAt?: string
+  readonly recoveryWindow?: number
 }
 
 type ControllerObjectState = {
@@ -1227,11 +1232,11 @@ export const makeBaynExecutionController = (
             })
             return
           }
-          if (state !== null && tick.retryWindowHash !== undefined) {
+          if (state !== null && tick.retryWindowHash !== undefined && tick.sourceCatchUpRevision === undefined) {
             const recoveryWaiting = await ctx.get(recoveryWaitingStateKey)
             if (recoveryWaiting !== null && recoveryWaiting.sequence === state.nextSequence) {
               if (tick.retryWindowHash !== recoveryWaiting.retryWindowHash) {
-                if (recoveryWaiting.preempted) {
+                if (recoveryWaiting.scheduledByInvocationId !== ctx.request().id) {
                   return
                 }
               } else if (!recoveryWaiting.preempted) {
@@ -1370,6 +1375,9 @@ export const makeBaynExecutionController = (
               invocationId: recoveryInvocationId,
               retryWindowHash,
               preempted: false,
+              scheduledByInvocationId: ctx.request().id,
+              ...(issuedAt === undefined ? {} : { issuedAt }),
+              recoveryWindow: nextRecoveryWindow,
             })
             await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller scheduled a recovery window', {
               controllerKey: ctx.key,
@@ -1549,6 +1557,51 @@ export const makeBaynExecutionController = (
             }
           }
           if (nextState !== state) ctx.set(stateKey, nextState)
+          const recoveryWaiting = await ctx.get(recoveryWaitingStateKey)
+          if (recoveryWaiting !== null && recoveryWaiting.sequence < state.nextSequence) {
+            ctx.invocation(restate.InvocationIdParser.fromString(recoveryWaiting.invocationId)).cancel()
+            ctx.clear(recoveryWaitingStateKey)
+          } else if (recoveryWaiting !== null && recoveryWaiting.sequence === state.nextSequence) {
+            if (event._tag === 'MarketChanged' && event.reason === MarketChangeReason.Data) return
+            if (!recoveryWaiting.preempted) {
+              ctx.invocation(restate.InvocationIdParser.fromString(recoveryWaiting.invocationId)).cancel()
+              const preemptHash =
+                event._tag === 'BrokerObservation'
+                  ? sha256(`broker-recovery:${event.snapshotHash}`)
+                  : sha256(`wake-recovery:${event._tag}:${event.eventId}`)
+              const recoveryWindow = recoveryWaiting.recoveryWindow ?? 1
+              const preemptHandle = scheduleTick(
+                ctx,
+                nextState,
+                0,
+                0,
+                recoveryWaiting.issuedAt,
+                undefined,
+                preemptHash,
+                recoveryWindow,
+              )
+              const preemptInvocationId = await preemptHandle.invocationId
+              ctx.set(recoveryWaitingStateKey, {
+                sequence: state.nextSequence,
+                invocationId: preemptInvocationId,
+                retryWindowHash: preemptHash,
+                preempted: true,
+                ...(recoveryWaiting.issuedAt === undefined ? {} : { issuedAt: recoveryWaiting.issuedAt }),
+                recoveryWindow,
+              })
+              if (event._tag === 'MarketChanged')
+                await writeRuntimeLog(ctx, runtime, 'info', 'Bayn scheduled the owner from a market change', {
+                  controllerKey: ctx.key,
+                  eventId: event.eventId,
+                  producerId: event.producerId,
+                  hintSequence: event.sequence,
+                  reason: event.reason,
+                  epoch: state.epoch,
+                  nextSequence: state.nextSequence,
+                })
+            }
+            return
+          }
           // A closed owner has no quote-dependent work. Canonical broker snapshots and source events still recheck
           // its authority and calendar; source recovery and inference completion remain immediate.
           let scheduling = inspectWakeHint(
@@ -1562,25 +1615,6 @@ export const makeBaynExecutionController = (
             scheduling = checkWakeEligibility(scheduling, state, eligibilityCheckedAt)
           }
           if (!scheduling.matches('Schedule')) {
-            if (event._tag === 'BrokerObservation') {
-              const recoveryWaiting = await ctx.get(recoveryWaitingStateKey)
-              if (
-                recoveryWaiting !== null &&
-                recoveryWaiting.sequence === state.nextSequence &&
-                !recoveryWaiting.preempted
-              ) {
-                ctx.invocation(restate.InvocationIdParser.fromString(recoveryWaiting.invocationId)).cancel()
-                const preemptHash = sha256(`broker-recovery:${event.snapshotHash}`)
-                const preemptHandle = scheduleTick(ctx, nextState, 0, 0, undefined, undefined, preemptHash, 1)
-                const preemptInvocationId = await preemptHandle.invocationId
-                ctx.set(recoveryWaitingStateKey, {
-                  sequence: state.nextSequence,
-                  invocationId: preemptInvocationId,
-                  retryWindowHash: preemptHash,
-                  preempted: true,
-                })
-              }
-            }
             return
           }
           // The event only accelerates the serialized owner. Every account, quote, authority and deadline check

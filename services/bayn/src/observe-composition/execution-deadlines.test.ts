@@ -1,10 +1,15 @@
 import { expect, test } from 'bun:test'
-import { Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { AutonomousCycleSchema, CycleState, CycleTerminalReason } from '../cycle/model'
+import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
 import type { CycleRunResult } from '../cycle/runner/model'
+import { ClosedEntryWindowSchema } from '../cycle/runner/pass-observation'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { nativeJevFixture } from '../jev/native.test-support'
+import { testHash } from '../system-assessment/fixtures.test-support'
+import { operationalRegistrationFixture } from '../system-assessment/operational-period.test-support'
 import type { RecoveryFirstCycleAdvance } from './model'
 import { executionAdvanceDeadline, ExecutionDeadlineReason } from './recovery-driver'
 
@@ -237,4 +242,63 @@ test('an expired unbound admission hands off once before the unchanged cutoff', 
     reason: ExecutionDeadlineReason.StateTransition,
   })
   expect(executionAdvanceDeadline(expired, cycle.window.submissionCutoffAt, policy)).toBeUndefined()
+})
+
+test('WINDOW_CLOSED crossing firstIntradayObservationAtMs schedules immediate eligibility instead of disappearing', () => {
+  const registration = operationalRegistrationFixture()
+  const candidate = registration.policies[0]
+  const executionPolicy = Result.getOrThrow(
+    makeCycleExecutionPolicyFromModel(registration.obligations.configuration.protocol.executionModel),
+  )
+  const session = selectIntradayExecutionSession(
+    registration.calendar.marketCalendar,
+    executionPolicy,
+    '2026-11-04T14:30:00.000Z',
+  )
+  expect(session).toBeDefined()
+  const eligibleAtMs = firstIntradayObservationAtMs(session!, executionPolicy)
+  const evaluatedAt = new Date(eligibleAtMs - 10).toISOString()
+  const crossedAt = new Date(eligibleAtMs + 5).toISOString()
+  const closedEntryWindow = Schema.decodeUnknownSync(ClosedEntryWindowSchema)({
+    schemaVersion: 'bayn.closed-entry-window.v1',
+    accountId: candidate.riskPolicy.accountId,
+    authorityGenerationHash: candidate.authorityGenerationHash,
+    strategyProtocolHash: candidate.protocolHash,
+    executionPolicy,
+    evaluatedAt,
+    decidedAt: new Date(eligibleAtMs + 2).toISOString(),
+    calendar: registration.calendar.marketCalendar,
+    calendarRead: {
+      requestId: 'calendar-read-open-boundary',
+      status: 200,
+      contentHash: testHash('calendar-read-open-boundary'),
+      observedAt: evaluatedAt,
+    },
+  })
+  expect(
+    executionAdvanceDeadline(
+      {
+        observation: { result: 'SUCCESS', outcome: 'WINDOW_CLOSED', observedAt: crossedAt },
+        result: { outcome: 'WINDOW_CLOSED', observedAt: crossedAt, closedEntryWindow },
+      },
+      crossedAt,
+      policy,
+    ),
+  ).toEqual({
+    at: new Date(eligibleAtMs + 6).toISOString(),
+    reason: ExecutionDeadlineReason.Eligibility,
+  })
+  const afterLastSession = new Date(
+    Date.parse(registration.calendar.marketCalendar.sessions.at(-1)!.closeAt) + 60_000,
+  ).toISOString()
+  expect(
+    executionAdvanceDeadline(
+      {
+        observation: { result: 'SUCCESS', outcome: 'WINDOW_CLOSED', observedAt: afterLastSession },
+        result: { outcome: 'WINDOW_CLOSED', observedAt: afterLastSession, closedEntryWindow },
+      },
+      afterLastSession,
+      policy,
+    ),
+  ).toBeUndefined()
 })

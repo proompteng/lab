@@ -10,10 +10,17 @@ import { Result, Schema } from 'effect'
 
 import {
   executionControllerMaximumRecoveryWindow,
+  executionControllerSuccessorSchedule,
   executionDeploymentProgress,
   decodeExecutionControllerState,
   type ExecutionControllerState,
 } from '../execution/controller'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
+import { ClosedEntryWindowSchema } from '../cycle/runner/pass-observation'
+import { executionAdvanceDeadline } from '../observe-composition/recovery-driver'
+import { testHash } from '../system-assessment/fixtures.test-support'
+import { operationalRegistrationFixture } from '../system-assessment/operational-period.test-support'
 import { TransientExecutionFailure } from '../execution/advance'
 import { sha256 } from '../hash'
 import { ExecutionControllerOutcome } from '../execution/controller-status'
@@ -3834,5 +3841,330 @@ describe('native Restate execution controller', () => {
     state = { ...state, nextSequence: 15, lastProtectionRelease: { proofId, cycleId, checkedAt, sequence: 15 } }
     await noObsObject.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 15 })
     expect(state.lastProtectionRelease).toBeUndefined()
+  })
+
+  test('pre-open WINDOW_CLOSED pass crossing session open keeps scheduling enabled instead of suppressing wakes', async () => {
+    const registration = operationalRegistrationFixture()
+    const candidate = registration.policies[0]
+    const executionPolicy = Result.getOrThrow(
+      makeCycleExecutionPolicyFromModel(registration.obligations.configuration.protocol.executionModel),
+    )
+    const session = selectIntradayExecutionSession(
+      registration.calendar.marketCalendar,
+      executionPolicy,
+      '2026-11-04T14:30:00.000Z',
+    )!
+    const eligibleAtMs = firstIntradayObservationAtMs(session, executionPolicy)
+    const evaluatedAt = new Date(eligibleAtMs - 10).toISOString()
+    const crossedAt = new Date(eligibleAtMs + 5).toISOString()
+    const closedEntryWindow = Schema.decodeUnknownSync(ClosedEntryWindowSchema)({
+      schemaVersion: 'bayn.closed-entry-window.v1',
+      accountId: candidate.riskPolicy.accountId,
+      authorityGenerationHash: candidate.authorityGenerationHash,
+      strategyProtocolHash: candidate.protocolHash,
+      executionPolicy,
+      evaluatedAt,
+      decidedAt: new Date(eligibleAtMs + 2).toISOString(),
+      calendar: registration.calendar.marketCalendar,
+      calendarRead: {
+        requestId: 'controller-open-boundary',
+        status: 200,
+        contentHash: testHash('controller-open-boundary'),
+        observedAt: evaluatedAt,
+      },
+    })
+    const deadline = executionAdvanceDeadline(
+      {
+        observation: { result: 'SUCCESS', outcome: 'WINDOW_CLOSED', observedAt: crossedAt },
+        result: { outcome: 'WINDOW_CLOSED', observedAt: crossedAt, closedEntryWindow },
+      },
+      crossedAt,
+      { recoveryDelayMs: 30_000, financialFreshnessMs: 30_000, sessionCloseStartLeadMs: 5 * 60_000 },
+    )
+    expect(deadline).toBeDefined()
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 4,
+      nextSequence: 12,
+      nextDueAt: new Date(eligibleAtMs).toISOString(),
+    })
+    const deliveries: Delivery[] = []
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        date: { toJSON: async () => crossedAt },
+        request: () => ({ id: 'inv_openBoundary', attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    const object = controllerFixture(
+      config,
+      {
+        advance: async () => ({
+          completedAt: crossedAt,
+          observation: { result: 'SUCCESS' as const, outcome: 'WINDOW_CLOSED' as const, observedAt: crossedAt },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: 'd'.repeat(64),
+            nextDelayMs: 1_000,
+            nextWakeAt: deadline!.at,
+          },
+        }),
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => eligibleAtMs + 5 },
+    )
+    const preview = Result.getOrThrow(
+      executionControllerSuccessorSchedule(state, {
+        completedAt: crossedAt,
+        observation: { result: 'SUCCESS', outcome: 'WINDOW_CLOSED', observedAt: crossedAt },
+        outcome: { _tag: ExecutionControllerOutcome.Waiting, nextWakeAt: deadline!.at },
+      }),
+    )
+    expect(preview.marketDataWakeSuppressed).toBeUndefined()
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 12 })
+    expect(state.marketDataWakeSuppressed).toBeUndefined()
+    expect(state.nextDueAt).toBe(deadline!.at)
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        method: 'tick',
+        delay: 1,
+        parameter: expect.objectContaining({ sequence: 13, attempt: 0 }),
+      }),
+    ])
+  })
+
+  test('enforces single recovery schedule ownership across rollover, probes, armed deadlines, and overlapping wakes', async () => {
+    const maxAttempts = executionControllerAdvanceMaximumAttempts(false)
+    const originalIssuedAt = '2026-08-13T18:00:00.000Z'
+    const freshHash = '1'.repeat(64)
+    const secondHash = '2'.repeat(64)
+    const probeHash = sha256('same-revision-probe')
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 4,
+      nextSequence: 12,
+      nextDueAt: '2026-08-13T18:01:00.000Z',
+    })
+    const deliveries: Delivery[] = []
+    const cancelled: string[] = []
+    let sends = 0
+    let currentInvocationId = 'inv_deadline'
+    let advances = 0
+    let failAdvance = true
+    const privateState = new Map<string, unknown>([['deadlineTick', 'inv_armedDeadline']])
+    const context = {
+      key: controllerKey,
+      get: async (key: string) => (key === 'controller' ? state : (privateState.get(key) ?? null)),
+      set: (key: string, value: unknown) => {
+        if (key === 'controller') state = Result.getOrThrow(decodeExecutionControllerState(value))
+        else privateState.set(key, value)
+      },
+      clear: (key: string) => {
+        privateState.delete(key)
+      },
+      run: async <A>(_name: string, action: () => Promise<A>) => action(),
+      date: {
+        now: async () => Date.parse(originalIssuedAt),
+        toJSON: async () => originalIssuedAt,
+      },
+      request: () => ({ id: currentInvocationId, attemptCompletedSignal: new AbortController().signal }),
+      invocation: (id: { toString(): string }) => ({
+        cancel: () => cancelled.push(id.toString()),
+      }),
+      genericSend: (delivery: Delivery) => {
+        deliveries.push(delivery)
+        return { invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_rec${++sends}`)) }
+      },
+    } as unknown as TestContext
+    const object = makeController(
+      config,
+      {
+        prepareActivation: async () => undefined,
+        projectState: async () => undefined,
+        log: async () => undefined,
+        advance: async () => {
+          advances += 1
+          if (failAdvance) throw new Error('transient outage')
+          return {
+            completedAt: '2026-08-13T18:00:10.000Z',
+            outcome: {
+              _tag: ExecutionControllerOutcome.Waiting,
+              receiptHash: 'e'.repeat(64),
+              nextDelayMs: 1_000,
+              nextWakeAt: '2026-08-13T18:00:40.000Z',
+            },
+          }
+        },
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => Date.parse(originalIssuedAt) },
+    )
+    const rawObject = (
+      object as unknown as {
+        readonly object: {
+          readonly tick: (ctx: TestContext, candidate: unknown) => Promise<void>
+          readonly wake: (ctx: TestContext, candidate: unknown) => Promise<void>
+          readonly rotate: (ctx: TestContext, candidate: unknown) => Promise<ExecutionControllerState>
+        }
+      }
+    ).object
+
+    // Deadline tick exhausting retries cancels any armed deadlineTick and enters recoveryWaiting H1.
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: maxAttempts - 1,
+    })
+    expect(cancelled).toEqual(['inv_armedDeadline'])
+    expect(privateState.get('deadlineTick')).toBeUndefined()
+    const h1 = deliveries[0].parameter as { retryWindowHash: string; recoveryWindow: number }
+    const h1Id = `inv_rec${sends}`
+    deliveries.length = 0
+    cancelled.length = 0
+
+    // MarketChanged(Data) during deadline-originated recovery wait is suppressed without colliding on bayn-execution-wake.
+    await rawObject.wake(context, marketChange(1))
+    expect(deliveries).toHaveLength(0)
+    expect(cancelled).toHaveLength(0)
+
+    // Explicit wake (BrokerObservation) preempts H1 once, preserving issuedAt and recoveryWindow without bayn-execution-wake.
+    await rawObject.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision,
+      eventId: freshHash,
+      snapshotHash: freshHash,
+      observedAt: '2026-08-13T18:00:05.000Z',
+    })
+    const preemptId = `inv_rec${sends}`
+    expect(cancelled).toEqual([h1Id])
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        method: 'tick',
+        delay: 0,
+        parameter: expect.objectContaining({
+          issuedAt: originalIssuedAt,
+          recoveryWindow: 1,
+          retryWindowHash: sha256(`broker-recovery:${freshHash}`),
+        }),
+      }),
+    ])
+    deliveries.length = 0
+    cancelled.length = 0
+
+    // Preempted recovery exhausting retries rolls over to H2 (preempted: false, recoveryWindow: 2).
+    currentInvocationId = preemptId
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: maxAttempts - 1,
+      issuedAt: originalIssuedAt,
+      recoveryWindow: 1,
+      retryWindowHash: sha256(`broker-recovery:${freshHash}`),
+    })
+    const h2Id = `inv_rec${sends}`
+    const h2 = deliveries[0].parameter as { retryWindowHash: string; recoveryWindow: number }
+    expect(h2.recoveryWindow).toBe(2)
+    expect(deliveries[0].parameter).toEqual(expect.objectContaining({ issuedAt: originalIssuedAt }))
+    deliveries.length = 0
+
+    // Cancelled H1 arriving after rollover to H2 (preempted: false) is dropped without invoking advance.
+    const advancesBeforeStaleH1 = advances
+    currentInvocationId = h1Id
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: 0,
+      issuedAt: originalIssuedAt,
+      recoveryWindow: h1.recoveryWindow,
+      retryWindowHash: h1.retryWindowHash,
+    })
+    expect(advances).toBe(advancesBeforeStaleH1)
+    expect(deliveries).toHaveLength(0)
+
+    // Non-BrokerObservation explicit signals preempt H2 once (InferenceCompleted -> preempted: true; ProtectionRelease suppressed).
+    await rawObject.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'InferenceCompleted',
+      sourceRevision,
+      eventId: secondHash,
+      epoch: 7,
+      jobId: secondHash,
+      batchId: '3'.repeat(64),
+      cycleId: '4'.repeat(64),
+      authorityGenerationHash: '5'.repeat(64),
+      expiresAt: '2026-08-13T18:00:30.000Z',
+      completedAt: '2026-08-13T18:00:06.000Z',
+    })
+    expect(cancelled).toEqual([h2Id])
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        method: 'tick',
+        delay: 0,
+        parameter: expect.objectContaining({
+          issuedAt: originalIssuedAt,
+          recoveryWindow: 2,
+          retryWindowHash: sha256(`wake-recovery:InferenceCompleted:${secondHash}`),
+        }),
+      }),
+    ])
+    deliveries.length = 0
+    cancelled.length = 0
+    await rawObject.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: '6'.repeat(64),
+      proofId: '6'.repeat(64),
+      cycleId: '7'.repeat(64),
+      checkedAt: '2026-08-13T18:00:07.000Z',
+    })
+    expect(deliveries).toHaveLength(0)
+    expect(cancelled).toHaveLength(0)
+
+    // Same-revision catch-up probe runs even while recoveryWaiting.preempted === true and clears recoveryTick & recoveryWaiting on success.
+    privateState.set('recoveryTick', probeHash)
+    failAdvance = false
+    const advancesBeforeProbe = advances
+    currentInvocationId = 'inv_probe'
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: 0,
+      sourceCatchUpRevision: sourceRevision,
+      retryWindowHash: probeHash,
+      recoveryWindow: 1,
+    })
+    expect(advances).toBe(advancesBeforeProbe + 1)
+    expect(privateState.get('recoveryTick')).toBeUndefined()
+    expect(privateState.get('recoveryWaiting')).toBeUndefined()
+    expect(state.nextSequence).toBe(13)
+
+    // Stale recoveryWaiting from sequence 12 is cleared cleanly when wake arrives at sequence 13.
+    privateState.set('recoveryWaiting', {
+      sequence: 12,
+      invocationId: 'inv_staleSeq12',
+      retryWindowHash: h2.retryWindowHash,
+      preempted: false,
+      recoveryWindow: 2,
+    })
+    deliveries.length = 0
+    cancelled.length = 0
+    await rawObject.wake(context, marketChange(2))
+    expect(cancelled).toEqual(['inv_staleSeq12'])
+    expect(privateState.get('recoveryWaiting')).toBeUndefined()
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        method: 'tick',
+        idempotencyKey: 'bayn-execution-wake-7-13',
+      }),
+    ])
   })
 })
