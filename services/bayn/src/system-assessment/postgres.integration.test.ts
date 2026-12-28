@@ -3239,7 +3239,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   const activeEvaluation = async (retained = false) => {
     if (!retained) await restorePriorAdmission(206)
     const base = retainedRegistration(20, retained ? JevAcceptanceVersion.RetainedV3 : JevAcceptanceVersion.Current)
-    const { opens, sessions } = activeEvaluationSessions(Date.now())
+    const { opens, sessions } = activeEvaluationSessions(Date.parse(await runtime.runPromise(databaseNow)))
     const value = withRegistrationCommitments({ ...base, calendar: { ...base.calendar, sessions } })
     const registered = await runtime.runPromise(
       Effect.gen(function* () {
@@ -3264,9 +3264,10 @@ postgres('PostgreSQL prospective system qualification', () => {
          broker_identity_hash, broker_provider, broker_environment, activated_at)
         VALUES (${definition.authorityGenerationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1,
           ${account}, 'bayn.broker-identity.v2', ${sha256('identity')}, 'alpaca', 'sandbox', clock_timestamp())`
+        // The evidence trigger compares PostgreSQL timestamps to the registered window.
+        yield* sql`SELECT pg_sleep_until(${new Date(opens).toISOString()}::timestamptz)`
       }),
     )
-    await runtime.runPromise(Effect.sleep(Math.max(0, opens - Date.now() + 10)))
     return { registered, definition, account, opens }
   }
 
@@ -3375,13 +3376,13 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* (yield* makeCandidateObservationStore).record(observation)
         const evidence = nativeJevDecisionEvidence({ protocol: native.protocol, observation })
         // Exercise storage visibility independently of market hours. Semantic calibration rejects this changed plan.
-        const plan = { ...evidence.batchPlan, observedAt: new Date().toISOString() }
+        const plan = { ...evidence.batchPlan, observedAt: yield* databaseNow }
         yield* sql`INSERT INTO jev_batch_plans(batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
         VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})`
+        yield* sql`SELECT pg_sleep_until(${evidence.batchResult.completedAt}::timestamptz)`
         return evidence.batchResult
       }),
     )
-    await runtime.runPromise(Effect.sleep(Math.max(0, Date.parse(batch.completedAt) - Date.now() + 1)))
     await runtime.runPromise(
       asApplication(
         Effect.gen(function* () {
@@ -3925,10 +3926,11 @@ postgres('PostgreSQL prospective system qualification', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
+        const reconciledAt = yield* databaseNow
         for (const [accountId, hash, at] of [
-          [account, source, new Date().toISOString()],
+          [account, source, reconciledAt],
           [account, sha256('pre-window source'), new Date(opens - 1).toISOString()],
-          ['foreign-account', sha256('foreign source before migration'), new Date().toISOString()],
+          ['foreign-account', sha256('foreign source before migration'), reconciledAt],
         ] as const) {
           yield* sql`INSERT INTO reconciliations
           (reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash, status, discrepancies, reconciled_at)
@@ -3978,6 +3980,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         ).pipe(Effect.forkScoped({ startImmediately: true }))
         yield* Deferred.await(entered).pipe(Effect.timeout('5 seconds'))
         yield* asApplication(insertReconciliation(later))
+        expect(yield* sql`SELECT source_hash FROM system_pending_evidence`).toEqual([{ source_hash: later }])
         for (const query of [
           sql`DELETE FROM system_pending_evidence`,
           sql`UPDATE system_pending_evidence SET correct = false`,
