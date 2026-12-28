@@ -1615,7 +1615,7 @@ function AgentChatView({
       sentOperation = { key: operationKey, id: operation.id }
       submission.current = { threadId: currentThread.id, operation }
       if (!operation.turnId && JSON.stringify(operation.options) !== JSON.stringify(optionsRef.current)) {
-        setSelectionWarning('This retry uses the original message model and reasoning settings.')
+        setSelectionWarning('This retry uses the original model, reasoning effort and speed.')
       }
       setSubmittedPrompts((current) =>
         current.map((submitted) =>
@@ -2619,7 +2619,8 @@ function AgentChatView({
                   </Select>
                   <CodexModelPicker
                     usage={settings.showUsage ? contextUsage : undefined}
-                    disabled={Boolean(activeTurnId) || submitting || replayRecovering}
+                    disabled={submitting || replayRecovering}
+                    running={Boolean(activeTurnId)}
                     error={modelError}
                     models={models}
                     onChange={selectOptions}
