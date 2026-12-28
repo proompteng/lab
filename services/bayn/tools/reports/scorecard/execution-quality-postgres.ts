@@ -1,7 +1,10 @@
 import type { PgClient } from '@effect/sql-pg'
-import { Effect, Schema } from 'effect'
+import { Effect, Result, Schema } from 'effect'
 
+import { brokerFeeLedgerPlan } from '@/src/accounting/domain'
+import { hashLedgerPlanResult } from '@/src/ledger-plan'
 import { feeActivitiesCovered } from '@/src/db/fee-posting'
+import { FeeDataJsonbPaths, jsonbTimestamptz } from '@/src/db/jsonb-paths'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
 import {
   NonNegativeIntegerSchema,
@@ -72,6 +75,71 @@ export const readOvernightCash = (sql: PgClient.PgClient, date: string, account:
   `.pipe(
     decodeRows(Schema.Struct({ reconciledAt: UtcInstantSchema, cashMicros: SignedMicrosSchema })),
     Effect.map((rows) => rows.at(0) ?? null),
+  )
+
+const decodePriorFees = Schema.decodeUnknownResult(
+  Schema.Array(
+    Schema.Struct({
+      id: StrictNonEmptyStringSchema,
+      amount: SignedMicrosSchema,
+      ledger: NonNegativeIntegerSchema,
+      hash: StrictNonEmptyStringSchema,
+    }),
+  ),
+  strictParseOptions,
+)
+
+// A closed date can contain a debit for the preceding session. Anchor the
+// comparison to the same pre-midnight account snapshot as the daily audit.
+export const readClosedDayFeeDebit = (
+  sql: PgClient.PgClient,
+  account: string,
+  date: string,
+  openingEquity: string,
+  reconciledAt: string,
+) =>
+  sql`
+    WITH bounds AS (
+      SELECT ${date}::date AS day, ${date}::date::timestamp AT TIME ZONE 'America/New_York' AS midnight,
+        ${reconciledAt}::timestamptz AS through_at
+    ), opening AS (
+      SELECT e.occurred_at, a.account_id, a.cash_micros, a.equity_micros
+      FROM account_snapshots a JOIN broker_events e USING (event_id, account_id) CROSS JOIN bounds b
+      WHERE a.account_id=${account} AND e.occurred_at BETWEEN b.midnight - interval '24 hours' AND b.midnight
+      ORDER BY e.occurred_at DESC,e.source_sequence DESC LIMIT 1
+    )
+    SELECT COALESCE((
+      SELECT jsonb_agg(CASE WHEN f.fee_date < b.day AND f.net_amount_micros < 0
+        AND NOT (f.data ? 'coinDebit' OR f.data ? 'cryptoCashFee')
+        AND f.data->>'date'=f.fee_date::text AND f.data->>'netAmountMicros'=f.net_amount_micros::text
+        AND f.data->>'activityId'=f.activity_id AND f.data->>'accountId'=f.account_id
+        AND f.first_observed_at = ${jsonbTimestamptz('f.read_evidence', FeeDataJsonbPaths.observedAt)}
+        AND f.first_observed_at > o.occurred_at AND f.posted_at BETWEEN f.first_observed_at AND b.through_at
+        THEN jsonb_build_object('id',f.activity_id,'amount',f.net_amount_micros::text,
+          'ledger',f.tigerbeetle_ledger,'hash',f.ledger_plan_hash) END)
+      FROM broker_fee_accounting f WHERE f.account_id=o.account_id
+        AND (f.fee_date >= b.day OR f.posted_at IS NULL OR f.posted_at >= o.occurred_at OR f.first_observed_at >= o.occurred_at)
+    ),'[]'::jsonb) AS fees
+    FROM opening o CROSS JOIN bounds b
+    WHERE o.cash_micros=o.equity_micros AND o.equity_micros=${openingEquity}::numeric
+      AND NOT EXISTS (SELECT 1 FROM autonomous_cycles c
+        WHERE c.account_id=o.account_id AND c.execution_session_date=b.day)
+      AND NOT EXISTS (SELECT 1 FROM broker_events e
+        WHERE e.account_id=o.account_id AND e.event_kind IN ('ORDER','FILL') AND e.occurred_at>=o.occurred_at)
+  `.pipe(
+    Effect.map(([row]) => {
+      const fees = decodePriorFees(row?.['fees'])
+      if (Result.isFailure(fees)) return null
+      let debit = 0n
+      for (const fee of fees.success) {
+        // A matching accrual reduces the posted transfer. Require the immutable
+        // plan for the full debit. The audit reader cannot read accrual matches.
+        const plan = hashLedgerPlanResult(brokerFeeLedgerPlan(account, fee.id, fee.amount, fee.ledger))
+        if (Result.isFailure(plan) || plan.success !== fee.hash) return null
+        debit -= BigInt(fee.amount)
+      }
+      return debit.toString()
+    }),
   )
 
 export const readExecutionQuality = (

@@ -6,16 +6,19 @@ import { fileURLToPath } from 'node:url'
 
 import * as restate from '@restatedev/restate-sdk'
 import { describe, expect, test } from 'bun:test'
-import { Effect, Fiber } from 'effect'
+import { Effect, Fiber, Result } from 'effect'
+import { HttpClient } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { makeIntradayShadow } from './intraday-shadow/runtime'
-import type { IntradayResult } from './paper-results'
+import { scorePaperDay, type DailyReceipts, type IntradayResult } from './paper-results'
+import { decodeAuditInput, type AuditSession } from '@/tools/reports/live-profitability/evidence'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
 import { makeV4Shadow, v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
-import { buildXenonShadowDay } from './xenon-shadow'
+import { buildXenonShadowDay, xenonShadowPolicy } from './xenon-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   makeBaynDailySleeves,
@@ -334,6 +337,7 @@ describe('overnight fee refresh', () => {
       overnightCash: { reconciledAt: due, cashMicros: '100000000000' },
     }
     const xenonShadowDay = buildXenonShadowDay({
+      nextOpen: '2026-12-15T14:30:00.000Z',
       strategyProtocol: jevPrograms.JEV_V59.strategyProtocol,
       accountId: '11111111-1234-4234-8123-000000000001',
       analyzed: {
@@ -465,6 +469,27 @@ describe('overnight fee refresh', () => {
     expect(status.xenonShadow).toMatchObject({
       v59PairedSummary: { totalSessions: 1, pairedMeasuredSessions: 0, partialOrIncompleteSessions: 1 },
     })
+
+    // A retry may still settle. Only the exhausted attempt blocks the dated result and leaves the raw day intact.
+    const failed = start(async () => ({ ok: false, ranAt: due, error: 'standby unavailable' }))
+    failed.state.set('xenonShadowDay:' + sessionDate, xenonShadowDay)
+    await failed.handlers.ensureScheduled(failed.ctx)
+    failed.setNow(Date.parse(due))
+    await failed.refresh()
+    expect(await failed.handlers.xenonShadowResult(failed.ctx, { session: sessionDate })).toBeNull()
+    const retry = '2026-12-15T11:50:00.000Z'
+    failed.setNow(Date.parse(retry))
+    await failed.handlers.refreshScorecard(failed.ctx, { scheduledFor: retry })
+    const blocked = await failed.handlers.xenonShadowResult(failed.ctx, { session: sessionDate })
+    expect(blocked).toEqual({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      session: sessionDate,
+      blocked: 'settlement',
+    })
+    expect((await failed.handlers.status(failed.ctx)).xenonShadow).toEqual(blocked)
+    expect(await failed.handlers.xenonShadowDayResult(failed.ctx, { session: sessionDate })).toEqual(xenonShadowDay)
+    expect(failed.state.has('xenonShadow:' + xenonShadowDay.policy)).toBe(false)
 
     // Corrupted xenonShadow track must isolate failure without breaking scorecard settlement.
     const badHarness = start(async () => ({
@@ -1326,5 +1351,203 @@ describe('reporting worker recovery guards', () => {
     expect(mock.state.get('latestScorecard')).toEqual(friCard)
     expect(mock.state.get('latestScorecardSessionDate')).toBe('2026-12-18')
     expect(mock.state.get('nextScheduledFor')).toBe(monSlot)
+  })
+})
+
+describe('closed weekday reporting', () => {
+  const date = '2026-12-25'
+  const opening = '2026-12-25T14:15:00.000Z'
+  const evening = '2026-12-26T01:20:00.000Z'
+  const due = '2026-12-26T10:20:00.000Z'
+  const midnight = '2026-12-26T05:00:00.000Z'
+  const gap = {
+    status: 'CLOSED',
+    previousSession: '2026-12-24',
+    nextSession: '2026-12-28',
+    calendarHash: 'b'.repeat(64),
+  } as const
+  const capture = { sessionDate: date, sourceRevision, ...gap }
+  const reconciliation = {
+    at: '2026-12-26T04:59:58.000Z',
+    positionsAt: '2026-12-26T04:59:56.000Z',
+    exact: true,
+    coversActivity: true,
+    positionCount: 0,
+    positions: [],
+  }
+  const day = Result.getOrThrow(
+    decodeAuditInput({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [
+        {
+          date,
+          dayStartAt: '2026-12-25T05:00:00.000Z',
+          asOf: midnight,
+          calendar: null,
+          expectedSession: null,
+          openingEquityMicros: '93007010000',
+          openingPositions: [],
+          positionMarks: [],
+          reconciliation,
+          entries: [],
+          orders: [],
+          fills: [],
+          controller: [],
+          market: { bars: [], quotes: [] },
+          postedFeeDebitMicros: '0',
+          pendingFees: 0,
+          missingFillEvents: 0,
+          unverifiedDecisions: 0,
+        },
+      ],
+    }),
+  ).sessions[0]!
+  const score = (
+    receipts: DailyReceipts,
+    changes: Partial<AuditSession> = {},
+    debit: string | null = '1730000',
+    cash: string | null = '93005280000',
+  ) =>
+    Effect.runPromise(
+      scorePaperDay(receipts, {
+        input: { schemaVersion: 'bayn.live-profitability-evidence.v3', sessions: [{ ...day, ...changes }] },
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: [],
+          postedFees: [],
+          windowFilledIntents: { overall: 0, byStrategySymbol: [] },
+        },
+        overnightCash: cash === null ? null : { reconciledAt: '2026-12-26T10:19:59.000Z', cashMicros: cash },
+        clocks: undefined,
+        daily: { intradayAccountId: '11111111-1234-4234-8123-000000000001', date, strategyProtocol: null },
+        ...(debit === null ? {} : { closedDayFees: debit }),
+      }).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die('unexpected market request')),
+        ),
+      ),
+    )
+
+  test('the scheduled refresh reconciles prior fees once without settling shadows or qualifying a trading day', async () => {
+    const prior = { sessionDate: '2026-12-24' }
+    const priorDay = emptyDay('2026-12-24', '2026-12-25T01:20:00.000Z')
+    const mock = createMockContext(Date.parse(opening), {
+      openingDueAt: opening,
+      ['latestXenonShadow:' + xenonShadowPolicy.version]: prior,
+      latestPressure: prior,
+      latestReentry: prior,
+      latestV4Shadow: prior,
+      'intraday:2026-12-24': priorDay,
+    })
+    const ctx = mock.ctx as unknown as restate.ObjectContext
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => gap,
+      runScorecard: async (receipts) => {
+        const overnight = mock.state.has('scorecardRefresh')
+        const scored = overnight
+          ? await score(receipts)
+          : await score(receipts, { asOf: evening, reconciliation: null }, null, null)
+        return { ok: true, ranAt: overnight ? due : evening, ...scored }
+      },
+    })
+    await handlers.captureOpeningHistory(ctx, { scheduledFor: opening })
+    expect(mock.state.get('opening:' + date)).toEqual(capture)
+    mock.setNow(Date.parse(evening))
+    await handlers.runScheduled(ctx, { scheduledFor: evening })
+    expect(mock.state.get('scorecardRefresh')).toMatchObject({ dueAt: due, completedAt: null })
+    expect(mock.state.get('nextScheduledFor')).toBe('2026-12-29T01:20:00.000Z')
+    mock.setNow(Date.parse(due))
+    expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
+      skipped: false,
+      sessionDate: date,
+      error: null,
+      outcome: 'closed_day',
+    })
+    expect(mock.state.get('scorecardRefresh')).toMatchObject({ outcome: 'closed_day', error: null, completedAt: due })
+    expect(await handlers.intradayResult(ctx, { session: date })).toMatchObject({
+      date,
+      flatToFlat: false,
+      evidence: { eodEvidence: false },
+      netRealizedMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      closedDay: { calendarHash: gap.calendarHash, priorSessionPostedFeeDebitMicros: '1730000' },
+    })
+    expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({ skipped: true })
+    expect(mock.runCalls.map((call) => call.name)).toEqual(['opening-history', 'daily-scorecard', 'refresh-scorecard'])
+    expect(await handlers.status(ctx)).toMatchObject({
+      latestScorecard: { scorecard: { QUALIFICATION_GATE: Gate.Incomplete, cleanPaperSessions: 0 } },
+      reentry: prior,
+      pressure: prior,
+      v4Shadow: prior,
+      xenonShadow: prior,
+    })
+    expect(await handlers.intradayResult(ctx, { session: '2026-12-24' })).toEqual(priorDay)
+    expect(await handlers.intradayResult(ctx, { session: '2026-12-23' })).toBeNull()
+    expect(await handlers.xenonShadowDayResult(ctx, { session: date })).toBeNull()
+  })
+
+  test('cash equality alone cannot certify a missing or anomalous ledger', async () => {
+    const receipts = { sessionDate: date, openingCapture: capture }
+    expect((await score(receipts, {}, '0', '93007010000')).intraday.closedDay?.priorSessionPostedFeeDebitMicros).toBe(
+      '0',
+    )
+    for (const changes of [
+      { asOf: evening },
+      { pendingFees: 1 },
+      { postedFeeDebitMicros: '1' },
+      { openingEquityMicros: null },
+      { unverifiedDecisions: 1 },
+      { missingFillEvents: 1 },
+      { reconciliation: null },
+      { reconciliation: { ...reconciliation, exact: false } },
+      { reconciliation: { ...reconciliation, coversActivity: false } },
+      { reconciliation: { ...reconciliation, positionsAt: '2026-12-25T15:59:00.000Z' } },
+      { reconciliation: { ...reconciliation, positionCount: 1 } },
+      {
+        expectedSession: {
+          date,
+          submissionOpenAt: '2026-12-25T14:30:00.000Z',
+          firstObservationAt: '2026-12-25T14:31:02.000Z',
+          submissionCutoffAt: '2026-12-25T20:55:00.000Z',
+        },
+      },
+    ] satisfies Partial<AuditSession>[])
+      expect((await score(receipts, changes)).intraday.closedDay).toBeUndefined()
+    expect((await score(receipts, {}, null, '93007010000')).intraday.closedDay).toBeUndefined()
+    expect((await score(receipts, {}, '1730000', '93005280001')).intraday.closedDay).toBeUndefined()
+    expect((await score({ sessionDate: date })).intraday.closedDay).toBeUndefined()
+    expect(
+      (await score({ ...receipts, openingCapture: { ...capture, status: 'READ_FAILED' } })).intraday.closedDay,
+    ).toBeUndefined()
+    expect(
+      (await score({ ...receipts, openingCapture: { ...capture, nextSession: '2026-12-29' } })).intraday.closedDay,
+    ).toBeUndefined()
+  })
+
+  test('a previously journaled CLOSED label without calendar proof keeps the failure and retry', async () => {
+    const mock = createMockContext(Date.parse(evening), {
+      ['opening:' + date]: { sessionDate: date, sourceRevision, status: 'CLOSED' },
+    })
+    const ctx = mock.ctx as unknown as restate.ObjectContext
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async (receipts) => ({ ok: true, ranAt: due, ...(await score(receipts)) }),
+    })
+    await handlers.runScheduled(ctx, { scheduledFor: evening })
+    mock.setNow(Date.parse(due))
+    expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
+      skipped: false,
+      sessionDate: date,
+      error: 'Incomplete intraday ledger',
+    })
+    expect(mock.state.get('scorecardRefresh')).toMatchObject({
+      error: 'Incomplete intraday ledger',
+      completedAt: null,
+      dueAt: '2026-12-26T11:50:00.000Z',
+    })
   })
 })

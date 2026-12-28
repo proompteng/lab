@@ -216,6 +216,7 @@ export interface XenonShadowDay {
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
   readonly sessionDate: string
+  readonly nextOpen: string | null
   readonly accountHash: string
   readonly policy: string
   readonly liveSession: LiveSessionSummaryForComparison
@@ -231,6 +232,7 @@ export interface XenonShadowDay {
 export interface XenonShadowTrackObservation {
   readonly policy: string
   readonly sessionDate: string
+  readonly nextOpen: string | null
   readonly liveSession: LiveSessionSummaryForComparison
   readonly parity: XenonParityShadowReceipt | null
   readonly challengers: readonly ShadowChallengerReceiptLike[]
@@ -250,6 +252,7 @@ export interface XenonShadowReport {
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
   readonly session: string
+  readonly nextOpen: string | null
   readonly frozenAt: string
   readonly revision: string
   readonly policy: string
@@ -633,6 +636,7 @@ export const measureXenonParity = <E, R>(
 export const buildXenonShadowDay = (input: {
   readonly accountId: string
   readonly strategyProtocol: string | null
+  readonly nextOpen: string | null
   readonly analyzed: AnalyzedAuditSession
   readonly parity: XenonParityMeasurement
   readonly shadowComparison: ProspectiveShadowComparisonReceipt | null
@@ -677,6 +681,7 @@ export const buildXenonShadowDay = (input: {
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
     sessionDate: input.analyzed.date,
+    nextOpen: input.nextOpen,
     accountHash: sha256(input.accountId),
     policy: policyHash(input.strategyProtocol),
     liveSession,
@@ -723,6 +728,7 @@ export const learnXenonShadow = (
   const observationMaterial = {
     policy: day.policy,
     sessionDate: day.sessionDate,
+    nextOpen: day.nextOpen,
     liveSession: day.liveSession,
     parity: day.parity.status === 'ok' ? day.parity.parity : null,
     challengers,
@@ -757,8 +763,25 @@ export const learnXenonShadow = (
   if (Result.isFailure(comparisonResult)) return null
   let v59PairedSummary: XenonV59PairedEvidenceSummary | null = null
   if (isV59) {
+    const unavailableSessionDates: string[] = []
+    let unverifiedAfter = ''
+    for (const [index, row] of observations.entries()) {
+      if (row.parity === null) unavailableSessionDates.push(row.sessionDate)
+      const priorDay = observations[index - 1]
+      if (priorDay === undefined) continue
+      // Failed or skipped settlements have no row. Count only the missed open
+      // proven by the previous decision calendar, never guessed weekdays.
+      const expected = priorDay.nextOpen?.slice(0, 10)
+      if (expected === row.sessionDate) continue
+      if (expected !== undefined && priorDay.sessionDate < expected && expected < row.sessionDate) {
+        unavailableSessionDates.push(expected)
+      } else {
+        unverifiedAfter = priorDay.sessionDate
+      }
+    }
     const summaryResult = summarizeXenonV59PairedEvidence(allParityReceipts, {
-      unavailableSessionDates: observations.filter((row) => row.parity === null).map((row) => row.sessionDate),
+      unavailableSessionDates,
+      unverifiedAfter,
     })
     if (Result.isFailure(summaryResult)) return null
     v59PairedSummary = summaryResult.success
@@ -822,6 +845,7 @@ export const learnXenonShadow = (
     mode: 'shadow',
     grantsLiveCapitalAuthority: false,
     session: day.sessionDate,
+    nextOpen: day.nextOpen,
     frozenAt,
     revision,
     policy: day.policy,
