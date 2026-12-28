@@ -88,7 +88,7 @@ const run = (episodes: ClosedEpisode[], reply: (url: URL) => Response) => {
   )
 }
 const body = (...rows: unknown[]) => new Response(rows.map((r) => JSON.stringify(r)).join('\n') + '\n')
-test('requests a bounded visible IEX cut and requires full exit-side depth after all entries', async () => {
+test('retains fresh shallow marks for risk and certifies only full exit-side depth after all entries', async () => {
   for (const side of [OrderSide.Buy, OrderSide.Sell]) {
     const long = side === OrderSide.Buy
     const result = await Effect.runPromise(
@@ -118,7 +118,9 @@ test('requests a bounded visible IEX cut and requires full exit-side depth after
         )
       }),
     )
-    expect(Result.getOrThrow(result)).toEqual([
+    const rows = Result.getOrThrow(result)
+    expect(rows).toHaveLength(2)
+    expect(rows.filter((q) => q.stillDisplayed)).toEqual([
       {
         entryId: 'private-id',
         tickAt: long ? at('03.000') : at('06.000'),
@@ -128,6 +130,9 @@ test('requests a bounded visible IEX cut and requires full exit-side depth after
         displayedShares: 4,
         stillDisplayed: true,
       },
+    ])
+    expect(rows.filter((q) => !q.stillDisplayed)).toMatchObject([
+      { displayedShares: 3, tickAt: long ? at('06.000') : at('03.000') },
     ])
   }
 })

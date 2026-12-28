@@ -26,7 +26,7 @@ export interface GainQuote {
   readonly ingestedAt: string
   readonly priceMicros: string
   readonly displayedShares: number
-  // Retrospective execution evidence only. Never use exchange chronology to form a trigger.
+  // True only for full-size depth in both views. Never use exchange chronology to form a trigger.
   readonly stillDisplayed: boolean
 }
 
@@ -75,7 +75,7 @@ const decodeRow = Schema.decodeUnknownResult(
   { ...strictParseOptions, reportInput: false },
 )
 
-const hasDepth = ([bid, ask, bidSize, askSize]: typeof book.Type, long: boolean, quantity: bigint) => {
+const hasDepth = ([bid, ask, bidSize, askSize]: typeof book.Type, long: boolean, quantity = 0n) => {
   const size = long ? bidSize : askSize
   return (
     bid > 0 &&
@@ -180,20 +180,22 @@ export const readGainQuotes = (
               if (
                 ingest < event ||
                 tick - event > maxAgeNs ||
-                !hasDepth([q.bid_price, q.ask_price, q.bid_size, q.ask_size], long, quantity)
+                !hasDepth([q.bid_price, q.ask_price, q.bid_size, q.ask_size], long)
               )
                 continue
               const price = priceNumberToMicros(long ? q.bid_price : q.ask_price, 'exit', long ? 'DOWN' : 'UP')
               if (Result.isFailure(price) || price.success === 0n)
                 return yield* new GainQuoteError({ reason: 'decode' })
+              const displayedShares = long ? q.bid_size : q.ask_size
               samples.push({
                 entryId: entry.id,
                 tickAt: utcInstantFromEpochMillis(Number(tick / 1_000_000n)),
                 eventAt: q.event_at,
                 ingestedAt: q.ingested_at,
                 priceMicros: price.success.toString(),
-                displayedShares: long ? q.bid_size : q.ask_size,
+                displayedShares,
                 stillDisplayed:
+                  BigInt(displayedShares) * quantityScale >= quantity &&
                   hasDepth(exchange, long, quantity) &&
                   (long ? exchange[0] >= q.bid_price : exchange[1] <= q.ask_price),
               })
