@@ -2158,20 +2158,21 @@ function AgentChatView({
             <Plus className="size-4 text-blue-300" aria-hidden="true" />
             New chat
           </button>
+          {!side && (
+            <button
+              type="button"
+              aria-label="Code review"
+              title="Code review"
+              className="grid size-8 shrink-0 place-items-center rounded-lg text-violet-300 outline-none hover:bg-white/5 hover:text-violet-100 focus-visible:ring-2 focus-visible:ring-blue-400 active:bg-white/10 [@media(pointer:coarse)]:size-11"
+              onClick={() => {
+                setDrawerOpen(false)
+                preview.openReview()
+              }}
+            >
+              <GitPullRequest className="size-4" aria-hidden />
+            </button>
+          )}
         </div>
-        {!side && (
-          <button
-            type="button"
-            className="mx-2 mb-1 inline-flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2.5 text-label-14 text-zinc-300 hover:bg-white/5 hover:text-zinc-100 focus-visible:outline-2 focus-visible:outline-blue-400"
-            onClick={() => {
-              setDrawerOpen(false)
-              preview.openReview()
-            }}
-          >
-            <GitPullRequest className="size-4 text-violet-300" aria-hidden />
-            Code review
-          </button>
-        )}
         <WorkspacePinnedResources
           userId={user.id}
           onOpen={() => {
