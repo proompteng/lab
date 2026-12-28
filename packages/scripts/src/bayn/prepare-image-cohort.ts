@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 
+import { execFile } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
+import { promisify } from 'node:util'
 
 import { repoRoot } from '../shared/cli'
-import { createOciIndex } from '../shared/oci'
 
 const members = [
   { name: 'bayn', buildResult: 'BAYN_BUILD_RESULT', output: 'bayn_digest' },
@@ -12,31 +13,34 @@ const members = [
 ] as const
 const architectures = ['amd64', 'arm64'] as const
 const registry = 'registry.ide-newton.ts.net/lab'
-const publisher = 'https://github.com/proompteng/lab'
 
-type BaynCohortDigests = {
-  bayn_digest: string
-  research_digest: string
-  broker_feed_digest: string
+const execute = promisify(execFile)
+const readCommand = async (command: string, ...args: string[]): Promise<string> => {
+  // Only the parent may append digests, after all three immutable indexes have been verified.
+  const { stdout } = await execute(command, args, { cwd: repoRoot, env: { ...process.env, GITHUB_OUTPUT: '' } })
+  return stdout.trim()
 }
 
-const readCommand = (command: string, args: string[]): string => {
-  const result = Bun.spawnSync([command, ...args], { cwd: repoRoot, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-  if (result.exitCode !== 0) throw new Error(`${command} ${args.join(' ')} failed with exit ${result.exitCode}`)
-  return result.stdout.toString().trim()
-}
+const parallel = async <T, U>(inputs: readonly T[], operation: (input: T) => Promise<U>) =>
+  (await Promise.allSettled(inputs.map(operation))).map((result) => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  })
 
 const object = (value: unknown): Record<string, unknown> => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an OCI object')
   return value as Record<string, unknown>
 }
 
-const digest = (value: string | undefined, reference: string): string => {
-  if (!value || !/^sha256:[0-9a-f]{64}$/.test(value)) throw new Error(`Missing or invalid OCI digest for ${reference}`)
+const digest = (value: unknown, reference: string): string => {
+  if (typeof value !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(value))
+    throw new Error(`Missing or invalid OCI digest for ${reference}`)
   return value
 }
 
-const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDigests => {
+const prepareBaynImageCohort = async (environment: NodeJS.ProcessEnv) => {
+  const output = environment.GITHUB_OUTPUT
+  if (!output) throw new Error('Bayn image cohort preparation requires GITHUB_OUTPUT')
   if (
     environment.GITHUB_REPOSITORY !== 'proompteng/lab' ||
     environment.GITHUB_REF !== 'refs/heads/main' ||
@@ -51,20 +55,20 @@ const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDiges
     if (environment[member.buildResult] !== 'success')
       throw new Error(`Both platform builds must succeed for ${member.name}`)
   }
-  if (readCommand('git', ['rev-parse', 'HEAD']) !== source)
+  if ((await readCommand('git', 'rev-parse', 'HEAD')) !== source)
     throw new Error('Bayn image cohort checkout does not match its source commit')
-  const timestamp = readCommand('git', ['show', '-s', '--format=%cI', 'HEAD'])
+  const timestamp = await readCommand('git', 'show', '-s', '--format=%cI', 'HEAD')
   if (!timestamp) throw new Error('Bayn image cohort requires the source commit timestamp')
   const tag = `sha-${source}`
 
-  // Complete all six checks before creating even an undiscoverable preparation index.
-  const prepared = members.map((member) => {
+  // Verify all six platform images before writing the first preparation index.
+  const prepared = await parallel(members, async (member) => {
     const image = `${registry}/${member.name}`
-    const platforms = architectures.map((architecture) => {
+    const platforms = await parallel(architectures, async (architecture) => {
       const platformTag = `${image}:${tag}-${architecture}`
-      const platformDigest = digest(readCommand('crane', ['digest', platformTag]), platformTag)
+      const platformDigest = digest(await readCommand('crane', 'digest', platformTag), platformTag)
       const reference = `${image}@${platformDigest}`
-      const parsed: unknown = JSON.parse(readCommand('crane', ['config', reference]))
+      const parsed: unknown = JSON.parse(await readCommand('crane', 'config', reference))
       const config = object(parsed)
       const labels = object(object(config.config).Labels)
       if (config.os !== 'linux' || config.architecture !== architecture)
@@ -75,31 +79,39 @@ const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDiges
       ) {
         throw new Error(`Platform image does not match the source commit metadata: ${reference}`)
       }
-      return { platform: `linux/${architecture}`, architecture, digest: platformDigest, reference }
+      return { architecture, digest: platformDigest, reference }
     })
     return { member, image, platforms }
   })
 
-  const outputs = new Map<string, string>()
-  for (const { member, image, platforms } of prepared) {
-    const result = createOciIndex({
+  const annotations = Object.entries({
+    'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
+    'org.opencontainers.image.revision': source,
+    'ai.proompteng.github-actions-run-id': runId,
+    'ai.proompteng.github-actions-build-conclusion': 'success',
+  })
+  const entries = await parallel(prepared, async ({ member, image, platforms }) => {
+    const result = await readCommand(
+      process.execPath,
+      'packages/scripts/src/shared/oci.ts',
+      'create-index',
+      '--image',
       image,
+      '--tag',
       tag,
-      archTags: platforms.map((platform) => ({ platform: platform.platform, tag: platform.reference })),
-      annotations: {
-        'org.opencontainers.image.source': publisher,
-        'org.opencontainers.image.revision': source,
-        'ai.proompteng.github-actions-run-id': runId,
-        'ai.proompteng.github-actions-build-conclusion': 'success',
-      },
-      latest: false,
-      kargoTag: `kargo-sha-${source}-run-${runId}`,
-      deferKargoTag: true,
-    })
-    const indexDigest = digest(result.digest, image)
+      ...platforms.flatMap(({ architecture, reference }) => ['--arch-tag', `linux/${architecture}=${reference}`]),
+      ...annotations.flatMap(([key, value]) => ['--annotation', `${key}=${value}`]),
+      '--kargo-tag',
+      `kargo-sha-${source}-run-${runId}`,
+      '--defer-kargo-tag',
+    )
+    const indexDigest = digest(object(JSON.parse(result)).digest, image)
     const reference = `${image}@${indexDigest}`
     // Re-read by digest: a mutable preparation tag cannot substitute another child set between checks.
-    const manifest = object(JSON.parse(readCommand('crane', ['manifest', reference])))
+    const manifest = object(JSON.parse(await readCommand('crane', 'manifest', reference)))
+    const pinned = object(manifest.annotations)
+    if (annotations.some(([key, value]) => pinned[key] !== value))
+      throw new Error(`Prepared index has incorrect build provenance: ${reference}`)
     const descriptors = manifest.manifests
     if (!Array.isArray(descriptors) || descriptors.length !== platforms.length)
       throw new Error(`Prepared index does not contain the verified platform digests: ${reference}`)
@@ -127,26 +139,9 @@ const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDiges
       )
     )
       throw new Error(`Prepared index does not contain the verified platform digests: ${reference}`)
-    outputs.set(member.output, indexDigest)
-  }
-  return {
-    bayn_digest: digest(outputs.get('bayn_digest'), 'bayn'),
-    research_digest: digest(outputs.get('research_digest'), 'bayn-research'),
-    broker_feed_digest: digest(outputs.get('broker_feed_digest'), 'bayn-broker-feed'),
-  }
+    return `${member.output}=${indexDigest}\n`
+  })
+  appendFileSync(output, entries.join(''))
 }
 
-export const writeBaynImageCohortOutputs = (environment: NodeJS.ProcessEnv) => {
-  const output = environment.GITHUB_OUTPUT
-  if (!output) throw new Error('Bayn image cohort preparation requires GITHUB_OUTPUT')
-  const digests = prepareBaynImageCohort(environment)
-  // Never expose a partial set to the verification/artifact/discovery steps.
-  appendFileSync(
-    output,
-    Object.entries(digests)
-      .map(([name, value]) => `${name}=${value}\n`)
-      .join(''),
-  )
-}
-
-if (import.meta.main) writeBaynImageCohortOutputs(process.env)
+if (import.meta.main) await prepareBaynImageCohort(process.env)
