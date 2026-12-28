@@ -368,3 +368,7 @@ def test_hft_giveback_opening_gap_stop_uses_next_open_quote_timestamp() -> None:
         }
     }
     assert jes._simulate_trade_exit_overlay(tr, sess, "wh_mg50", q_panels=q_panels) == (98.42, 121, "STOP")
+    # Even when baseline also recorded STOP at minute 121 (priced at minute 122 quote 97.10),
+    # the scheduled giveback opening-gap exit must honor minute 121 (+latency) quote 98.42.
+    tr_same_stop = _make_trade(entry_price=100.60, exit_price=97.10, exit_minute=121, exit_reason="STOP", shares=100)
+    assert jes._simulate_trade_exit_overlay(tr_same_stop, sess, "wh_mg50", q_panels=q_panels) == (98.42, 121, "STOP")

@@ -219,7 +219,7 @@ def _simulate_trade_exit_overlay(
         stop_trigger_ms: int | None = None,
         exec_ms: int | None = None,
     ) -> tuple[float, int, str] | None:
-        if xm == orig_xm and xr == tr.exit_reason:
+        if exec_ms is None and xm == orig_xm and xr == tr.exit_reason:
             return orig_xp, orig_xm, tr.exit_reason
         if use_hft:
             if exec_ms is not None:
