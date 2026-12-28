@@ -347,6 +347,102 @@ describe('event-driven Restate broker observation owner', () => {
     ])
   })
 
+  test('re-probes protection release on up to two late source reconciliations only when no broker quota was spent', async () => {
+    const cycleId = '2'.repeat(64)
+    const proof = { proofId: '1'.repeat(64), cycleId, checkedAt: new Date(initialNow).toISOString() }
+    const claims: string[] = []
+    let probeCalls = 0
+    const h = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async (_signal, id, claimId) => {
+          expect(id).toBe(cycleId)
+          claims.push(claimId)
+          probeCalls += 1
+          return probeCalls === 3 ? { proof } : undefined
+        },
+      },
+    })
+    await h.handlers.refresh(h.context, { sourceRevision, cycleId })
+    expect(probeCalls).toBe(1)
+    expect(h.deliveries.filter((d) => d.method === 'wake')).toEqual([])
+    // Activity heartbeats and activity events do not consume retry attempts.
+    await h.handlers.reconcile(h.context, { eventId: 'a'.repeat(64), activityEvidence: 'b'.repeat(64) })
+    await h.handlers.reconcile(h.context, { eventId: 'c'.repeat(64), activityEvent: true })
+    expect(probeCalls).toBe(1)
+    // First late trade-update notification returns undefined (still waiting).
+    await h.handlers.reconcile(h.context, { eventId: 'd'.repeat(64) })
+    expect(probeCalls).toBe(2)
+    // Second late trade-update notification arrives while pendingNotificationId is set and succeeds.
+    await h.handlers.reconcile(h.context, { eventId: 'e'.repeat(64) })
+    expect(probeCalls).toBe(3)
+    expect(claims[1]).toMatch(/:reconcile$/)
+    expect(claims[2]).toMatch(/:reconcile$/)
+    expect(h.deliveries).toContainEqual(
+      expect.objectContaining({
+        service: 'BaynExecutionController',
+        method: 'wake',
+        parameter: {
+          schemaVersion: 'bayn.execution-wakeup.v1',
+          _tag: 'ProtectionRelease',
+          sourceRevision,
+          eventId: proof.proofId,
+          ...proof,
+        },
+      }),
+    )
+    // Proof cleared pending protection state, so later notifications do not re-probe.
+    await h.handlers.reconcile(h.context, { eventId: 'f'.repeat(64) })
+    expect(probeCalls).toBe(3)
+
+    // A refresh that reserved broker quota (nextPollNotBeforeMs set) never arms reconcile re-probes.
+    let quotaCalls = 0
+    const quotaSpent = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          quotaCalls += 1
+          return { nextPollNotBeforeMs: initialNow + 2_400 }
+        },
+      },
+    })
+    await quotaSpent.handlers.refresh(quotaSpent.context, { sourceRevision, cycleId })
+    await quotaSpent.handlers.reconcile(quotaSpent.context, { eventId: '1'.repeat(64) })
+    expect(quotaCalls).toBe(1)
+
+    // A thrown probe error never arms reconcile re-probes (quota state is unknown).
+    let thrownCalls = 0
+    const thrownProbe = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          thrownCalls += 1
+          throw new Error('injected failure')
+        },
+      },
+    })
+    await thrownProbe.handlers.refresh(thrownProbe.context, { sourceRevision, cycleId })
+    await thrownProbe.handlers.reconcile(thrownProbe.context, { eventId: '2'.repeat(64) })
+    expect(thrownCalls).toBe(1)
+
+    // Reconcile retries are capped at two attempts when no proof becomes available.
+    let capCalls = 0
+    const capped = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          capCalls += 1
+          return undefined
+        },
+      },
+    })
+    await capped.handlers.refresh(capped.context, { sourceRevision, cycleId })
+    await capped.handlers.reconcile(capped.context, { eventId: '3'.repeat(64) })
+    await capped.handlers.reconcile(capped.context, { eventId: '4'.repeat(64) })
+    await capped.handlers.reconcile(capped.context, { eventId: '5'.repeat(64) })
+    expect(capCalls).toBe(3)
+  })
+
   test('activation publishes one canonical cut, wakes the account and arms only its completeness deadline', async () => {
     const h = harness()
     const state = await h.handlers.activate(h.context, { sourceRevision })

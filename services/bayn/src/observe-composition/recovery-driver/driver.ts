@@ -447,6 +447,25 @@ export const makeRecoveryFirstCycleDriverEffect = (
         if (Result.isFailure(accelerated)) return yield* observeCycleFailure(accelerated.failure)
         if (accelerated.success?._tag === 'PostMutationReconciliation')
           return yield* completeCycleAdvance(accelerated.success)
+        if (
+          accelerated.success?._tag === 'Wait' &&
+          accelerated.success.waitReason === 'CLOSE_QUOTE_PENDING' &&
+          releaseCycle !== undefined
+        ) {
+          const waitResult: CycleRunResult = {
+            outcome: 'RECOVERED',
+            action: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+            observedAt: accelerated.success.observedAt,
+            cycle: releaseCycle,
+          }
+          const advanced = yield* completeCycleAdvance(waitResult)
+          return capability._tag !== 'Mutation' ||
+            input.intradayMarketData === undefined ||
+            advanced.observation.result === 'FAILURE'
+            ? advanced
+            : yield* checkAdvancedMarketProjection(advanced, input.intradayMarketData.check, observeCycleFailure)
+        }
       }
       for (const candidate of unfinished?.cycles ?? []) {
         const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(

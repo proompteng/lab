@@ -262,6 +262,7 @@ const verifyPostReconciliationCancelEvents = (
     readonly protectionIntent: CancelVerificationIntent
     readonly trigger: JevExitTarget
     readonly readback?: typeof VerifiedProtectionReleaseSchema.Type
+    readonly allowPendingCancelPair?: boolean
   },
 ) =>
   Effect.gen(function* () {
@@ -493,6 +494,9 @@ const verifyPostReconciliationCancelEvents = (
       )
         return notification('cancel-target')
       const sibling = terminalCancels.find((event) => event.order.brokerOrderId === stop.brokerOrderId)
+      if (sibling === undefined && input.allowPendingCancelPair === true && input.readback === undefined) {
+        return Result.succeed(false)
+      }
       if (sibling?.bracketCancel === undefined) return notification('cancel-pair')
       for (const event of terminalCancels) {
         const cancel = event.bracketCancel
@@ -547,25 +551,38 @@ export const readProtectionReleaseBasis = (
     if (Option.isNone(stored)) return yield* reject('missing-intent')
     const reconciliation = latch.trigger.evidence.portfolio.brokerState.reconciliation
     const load = readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
-    const checkFrontier = Effect.gen(function* () {
-      const candidate = yield* load
-      if (candidate === undefined) return yield* reject('frontier-unavailable')
-      if (candidate.authorityGenerationHash !== stored.value.intent.authorityGenerationHash)
-        return yield* reject('frontier-authority-generation')
-      if (candidate.reconciliationId !== reconciliation.reconciliationId)
-        return yield* reject('frontier-reconciliation')
-      if (candidate.mutations !== '0') return yield* reject('frontier-mutations')
-      if (candidate.protectionCommands !== '1') return yield* reject('frontier-protection-commands')
-      if (!canonicalJsonEqualV1(candidate.latestCommand, latch.command)) return yield* reject('frontier-latest-command')
-      const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
-        command: latch.command,
-        protectionIntent: stored.value.intent,
-        trigger: latch.trigger,
+    const checkFrontier = (allowPendingCancelPair: boolean) =>
+      Effect.gen(function* () {
+        const candidate = yield* load
+        if (candidate === undefined) return yield* reject('frontier-unavailable')
+        if (candidate.authorityGenerationHash !== stored.value.intent.authorityGenerationHash)
+          return yield* reject('frontier-authority-generation')
+        if (candidate.reconciliationId !== reconciliation.reconciliationId)
+          return yield* reject('frontier-reconciliation')
+        if (candidate.mutations !== '0') return yield* reject('frontier-mutations')
+        if (candidate.protectionCommands !== '1') return yield* reject('frontier-protection-commands')
+        if (!canonicalJsonEqualV1(candidate.latestCommand, latch.command))
+          return yield* reject('frontier-latest-command')
+        const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+          command: latch.command,
+          protectionIntent: stored.value.intent,
+          trigger: latch.trigger,
+          allowPendingCancelPair,
+        })
+        if (cancelCheck._tag === 'Failure') return yield* reject(cancelCheck.failure.reason)
+        return { frontier: candidate, allCanceled: cancelCheck.success }
       })
-      if (cancelCheck._tag === 'Failure') return yield* reject(cancelCheck.failure.reason)
-      return { frontier: candidate, allCanceled: cancelCheck.success }
-    })
-    let checked = yield* checkFrontier
+    let initialWaitMs = 0
+    if (probe !== undefined && probe.coalescingDelayMs > 0) {
+      const now = yield* Clock.currentTimeMillis
+      const accepted = Date.parse(latch.acceptedAt)
+      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
+      if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
+        initialWaitMs = waitMs
+      }
+    }
+    let checked = yield* checkFrontier(initialWaitMs > 0)
     if (checked === undefined) return undefined
     // If Alpaca has not yet emitted canceled for every working leg, give it at most one
     // coalescing interval from acceptance so readback avoids an unnecessary premature miss.
@@ -576,7 +593,10 @@ export const readProtectionReleaseBasis = (
       const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
       if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
         yield* Effect.sleep(waitMs)
-        checked = yield* checkFrontier
+        checked = yield* checkFrontier(false)
+        if (checked === undefined) return undefined
+      } else if (initialWaitMs > 0) {
+        checked = yield* checkFrontier(false)
         if (checked === undefined) return undefined
       }
     }
