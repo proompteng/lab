@@ -848,6 +848,7 @@ test('retained Jev marks use the existing controller page and cannot affect the 
     { ...pass, positionMarks: [] },
     { ...pass, positionMarks: [tick, tick] },
     { ...pass, positionMarks: [{ ...tick, priceMicros: '100000001' }] },
+    { ...pass, positionMarks: [{ ...tick, oppositePriceMicros: '99999999' }] },
     { ...pass, positionMarks: [{ ...tick, displayedShares: 0 }] },
     { ...pass, positionMarks: [{ ...tick, ingestedAt: `${date}T15:01:00.999000001Z` }] },
     { ...pass, positionMarks: [{ ...tick, eventAt: `${date}T04:59:59.999999999Z` }] },

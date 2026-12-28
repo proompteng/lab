@@ -206,6 +206,16 @@ export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Obje
   maximumEntryLimitOffsetBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 })
 
+/**
+ * Opt-in shadow policy for Xenon v59 entry execution: preserves strict trade-anchored pricing on
+ * wide single-venue IEX spreads (> 5bp), while avoiding pre-Jev touch clamping on tight spreads
+ * (<= 5bp) so the configured 10bp entry limit offset remains intact across Jev/dispatch latency.
+ */
+export const v59MarketableTightTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
+  ...v59XenonTradeAnchoredEntryPolicy,
+  clampTightQuoteToDisplayedTouch: false,
+})
+
 const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, PortfolioRiskPolicy>> = Object.freeze({
   v52: v52PortfolioRiskPolicy,
   v53: v53PortfolioRiskPolicy,

@@ -15,7 +15,13 @@ import { nativeJevDecisionEvidence } from './native.test-support'
 import { ShortLiquidityGateMode } from './short-liquidity-gate'
 import { TradeAnchoredEntrySide } from './trade-anchored-entry'
 import { xenonEntryFixture } from './xenon-entry.test-support'
-import { evaluateXenonGraceAntiChaseGuard, fundXenonEntry } from './xenon-orders'
+import {
+  compareXenonEntryExecutionShadow,
+  evaluateXenonGraceAntiChaseGuard,
+  fundXenonEntry,
+  v59MarketableTightEntryShadowCandidate,
+  v59MarketableTightTradeAnchoredEntryPolicy,
+} from './xenon-orders'
 import { xenonEntryOrders } from './xenon-signals'
 
 const fixture = (shortAllowed: boolean, minute = 1, bidSize = 1_000) => {
@@ -523,4 +529,130 @@ test('v59 L3 anti-chase grace guard enforces <= 25bp adverse drift fail-closed',
     }),
   )
   expect(chasedGrace).toBeNull()
+})
+
+test('paired shadow comparator exposes unclamped tight-quote headroom without mutating control', () => {
+  const { fundingObservation, signalObservation } = fixtureFunding(true, 1, 1000)
+  const longOrder = Result.getOrThrow(xenonEntryOrders(signalObservation)).find((o) => o.side === 'LONG')!
+  const symbol = longOrder.symbol
+  const quote = fundingObservation.snapshot.latestQuotes[symbol]!
+  const tightSnapshot = {
+    ...fundingObservation.snapshot,
+    latestQuotes: {
+      ...fundingObservation.snapshot.latestQuotes,
+      [symbol]: { ...quote, bidPrice: 100.18, askPrice: 100.2, bidSize: 200, askSize: 200 },
+    },
+    trades: fundingObservation.snapshot.trades.map((trade) =>
+      trade.symbol === symbol ? { ...trade, price: 100.19 } : trade,
+    ),
+  }
+  const tightObservation = { ...fundingObservation, snapshot: tightSnapshot }
+  const first = Result.getOrThrow(
+    compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }),
+  )
+  const second = Result.getOrThrow(
+    compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }),
+  )
+  expect(first.comparison.contentHash).toBe(second.comparison.contentHash)
+  expect(first.comparison.grantsLiveCapitalAuthority).toBe(false)
+  expect(first.comparison.mode).toBe('shadow')
+  expect(first.comparison.candidatePolicyHash).toBe(v59MarketableTightEntryShadowCandidate.policyHash)
+  expect(first.comparison.controlAdmitted).toBe(true)
+  expect(first.comparison.candidateAdmitted).toBe(true)
+  // Control clamps 100.19 + 10bp down to pre-Jev ask 100.20; candidate preserves 100.20 + 10bp = 100.30.
+  expect(first.comparison.controlClampedToDisplayedQuote).toBe(true)
+  expect(first.comparison.candidateClampedToDisplayedQuote).toBe(false)
+  expect(first.comparison.controlEntryLimitMicros).toBe('100200000')
+  expect(first.comparison.candidateEntryLimitMicros).toBe('100300000')
+  expect(first.comparison.diverged).toBe(true)
+  expect(BigInt(first.comparison.limitHeadroomGainBpsMicros!)).toBeGreaterThan(9_000_000n)
+
+  // Standalone control fundXenonEntry must match comparison.control byte-for-byte.
+  const controlOnly = Result.getOrThrow(
+    fundXenonEntry(tightObservation, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }),
+  )
+  expect(first.control).toEqual(controlOnly)
+  expect(v59MarketableTightTradeAnchoredEntryPolicy.clampTightQuoteToDisplayedTouch).toBe(false)
+
+  // Omitting options defaults to v59_bundle_l1_l2t10_l3_g2 and yields the identical comparison hash.
+  const omittedMode = Result.getOrThrow(compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares))
+  expect(omittedMode.comparison).toEqual(first.comparison)
+
+  // Explicitly passing v58_legacy fails closed instead of silently skipping the candidate policy.
+  const legacyMode = compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
+    executionParityMode: 'v58_legacy',
+  })
+  expect(Result.isFailure(legacyMode)).toBe(true)
+  if (Result.isFailure(legacyMode)) {
+    expect(legacyMode.failure.message).toContain('v59_bundle_l1_l2t10_l3_g2')
+  }
+})
+
+test('unclamped tight-quote candidate applies grace anti-chase guard to displayed touch reference', () => {
+  const { fundingObservation, signalObservation } = fixtureFunding(true, 1, 1000)
+  const longOrder = Result.getOrThrow(xenonEntryOrders(signalObservation)).find((o) => o.side === 'LONG')!
+  const symbol = longOrder.symbol
+  const quote = fundingObservation.snapshot.latestQuotes[symbol]!
+  const divergedQuoteSnapshot = {
+    ...fundingObservation.snapshot,
+    latestQuotes: {
+      ...fundingObservation.snapshot.latestQuotes,
+      [symbol]: { ...quote, bidPrice: 100.28, askPrice: 100.3, bidSize: 200, askSize: 200 },
+    },
+    trades: fundingObservation.snapshot.trades.map((trade) =>
+      trade.symbol === symbol ? { ...trade, price: 100.2 } : trade,
+    ),
+  }
+  const graceObservation = { ...fundingObservation, snapshot: divergedQuoteSnapshot }
+  const graceOrder: XenonPlannedEnterOrder = {
+    ...longOrder,
+    bracketMicros: planXenonProtectiveBracket({
+      symbol,
+      side: 'LONG',
+      refPriceMicros: 100_000_000n,
+      stopBps: longOrder.bracketMicros.stopDistanceBps,
+      stopLimitSlippageBps: 20,
+      entryLimitSlippageBps: v59MarketableTightTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps,
+    })!,
+  }
+  // Same snapshot is admitted outside the grace window (proving rejection is specifically grace anti-chase).
+  const nonGraceCandidate = Result.getOrThrow(
+    fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute: 1,
+      originatingMinute: 1,
+      originatingBarCloseMicros: 100_000_000n,
+      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(nonGraceCandidate).not.toBeNull()
+
+  // Control anchors anti-chase to the $100.20 trade (+20bp <= 25bp) and admits clamped at $100.30.
+  const controlGrace = Result.getOrThrow(
+    fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute: 2,
+      originatingMinute: 1,
+      originatingBarCloseMicros: 100_000_000n,
+    }),
+  )
+  expect(controlGrace).not.toBeNull()
+
+  // Candidate prices off the $100.30 displayed ask (+30bp > 25bp) and must fail closed on grace anti-chase.
+  const candidateGrace = Result.getOrThrow(
+    fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute: 2,
+      originatingMinute: 1,
+      originatingBarCloseMicros: 100_000_000n,
+      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(candidateGrace).toBeNull()
 })

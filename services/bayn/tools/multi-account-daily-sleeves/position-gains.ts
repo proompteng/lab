@@ -15,6 +15,13 @@ import {
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, xenonV59Protocols } from '@/tools/reports/scorecard/jev-cohort'
+import {
+  evaluateExecutableProfitLockQuoteTrace,
+  xenonExecutableProfitLockPolicy,
+  xenonExecutableProfitLockPolicyHash,
+  xenonExecutableProfitLockPolicyId,
+  type ExecutableProfitLockQuote,
+} from '@/src/jev/executable-profit-lock'
 import { gainMaxAgeMs, gainTickMs, readGainQuotes, type GainQuote } from './gain-quotes'
 import type { AuditClocks } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import type { PaperAudit } from './settled-paper'
@@ -49,6 +56,7 @@ export const replayPositionGains = (
   holds?: readonly JevPositionMark[] | null,
   brokerMarks: AuditSession['positionMarks'] = [],
   timing?: { readonly triggerObservedAt?: string; readonly exitRequestedAt: string },
+  allQuotes?: readonly GainQuote[],
 ) => {
   const lastEntry = entered.at(-1)
   const firstExit = exited[0]
@@ -236,6 +244,64 @@ export const replayPositionGains = (
   }
   const archive = measure(quotes, true)
   if (archive === null) return null
+  const profitLockSide = sign === 1n ? 'LONG' : 'SHORT'
+  const profitLockBase = {
+    symbol: entry.symbol,
+    side: profitLockSide,
+    entryNotionalMicros: cost,
+    quantityAtoms: qty,
+    entryCompletedAt: lastEntry.at,
+    firstExitAt: firstExit.at,
+    actualGrossMicros: actual,
+    cutoffAt: timing?.triggerObservedAt ?? timing?.exitRequestedAt ?? null,
+  } as const
+  const archiveLockQuotes: readonly ExecutableProfitLockQuote[] = (allQuotes ?? quotes).filter(
+    (q) =>
+      q.entryId === entry.id &&
+      Number.isSafeInteger(q.displayedShares) &&
+      q.displayedShares > 0 &&
+      isUtcSourceTimestamp(q.tickAt) &&
+      isUtcSourceTimestamp(q.eventAt) &&
+      ns(q.tickAt) > start &&
+      ns(q.tickAt) < end &&
+      ns(q.eventAt) > start &&
+      ns(q.tickAt) - ns(q.eventAt) <= ageNs,
+  )
+  const profitLockArchive = evaluateExecutableProfitLockQuoteTrace({
+    ...profitLockBase,
+    maximumQuoteAgeMs: gainMaxAgeMs,
+    quotes: archiveLockQuotes,
+  })
+  const profitLockController = () => {
+    if (holds === null) return { status: 'INVALID_EVIDENCE' } as const
+    if (holds === undefined || holds.length === 0) return { status: 'NO_HOLDS' } as const
+    const eligible: ExecutableProfitLockQuote[] = []
+    const holdMaxAgeNs = millisecondsAsNanos(10_000)
+    for (const h of holds) {
+      if (h.entryId !== entry.id || h.symbol !== entry.symbol || h.side !== entry.side)
+        return { status: 'INVALID_EVIDENCE' } as const
+      const tick = ns(h.observedAt),
+        event = ns(h.eventAt)
+      if (tick <= start || tick >= end || event <= start || tick - event > holdMaxAgeNs || h.displayedShares <= 0)
+        continue
+      eligible.push({
+        tickAt: h.observedAt,
+        eventAt: h.eventAt,
+        ingestedAt: h.ingestedAt,
+        priceMicros: h.priceMicros,
+        ...(h.oppositePriceMicros === undefined ? {} : { oppositePriceMicros: h.oppositePriceMicros }),
+        displayedShares: h.displayedShares,
+      })
+    }
+    if (eligible.length === 0) return { status: 'NO_ELIGIBLE_HOLDS', holds: holds.length } as const
+    const result = evaluateExecutableProfitLockQuoteTrace({
+      ...profitLockBase,
+      maximumQuoteAgeMs: 10_000,
+      quotes: eligible,
+    })
+    if (result === null) return { status: 'INVALID_EVIDENCE' } as const
+    return { status: 'OBSERVED', holds: holds.length, ...result } as const
+  }
   const observed = () => {
     if (holds === null) return { status: 'INVALID_EVIDENCE' } as const
     if (holds === undefined || holds.length === 0) return { status: 'NO_HOLDS' } as const
@@ -283,6 +349,10 @@ export const replayPositionGains = (
     ...archive,
     controller: observed(),
     broker: broker(),
+    profitLock: {
+      archive: profitLockArchive,
+      controller: profitLockController(),
+    },
   }
 }
 
@@ -496,7 +566,16 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   clocks?: Pick<AuditClocks, 'positionMarks' | 'exitTiming' | 'available'>,
 ) {
   if (strategyProtocol === null || !xenonV59Protocols.includes(strategyProtocol)) return undefined
-  const identity = { policy, sessionDate: session.date, strategyProtocol }
+  const identity = {
+    policy,
+    profitLockPolicy: {
+      id: xenonExecutableProfitLockPolicyId,
+      policyHash: xenonExecutableProfitLockPolicyHash,
+      ...xenonExecutableProfitLockPolicy,
+    },
+    sessionDate: session.date,
+    strategyProtocol,
+  }
   const unavailable = (reason: string) => ({ ...identity, status: 'UNAVAILABLE', reason }) as const
   const { evidence, entries } = audit
   if (
@@ -555,6 +634,7 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
       invalid ? null : holds.get(ep.entry.id),
       session.positionMarks,
       exitTiming.status === 'OBSERVED' ? exitTiming : undefined,
+      grouped.get(ep.entry.id) ?? [],
     )
     if (row === null) return unavailable('INVALID_EPISODE')
     positions.push({ ...row, exitTiming })
