@@ -446,7 +446,7 @@ type XenonShadowStatus =
       readonly session: string
       readonly blocked: 'evidence' | 'continuity'
     }
-const xenonShadowTrackKey = 'xenonShadow:' + xenonShadowPolicy.hash
+const latestXenonShadowKey = 'latestXenonShadow:' + xenonShadowPolicy.version
 const settleXenonShadow = async (
   ctx: restate.ObjectContext,
   record: ScorecardRecord,
@@ -456,6 +456,7 @@ const settleXenonShadow = async (
   const intraday = record.intraday
   const day = record.xenonShadowDay
   if (intraday == null || day == null) return
+  const xenonShadowTrackKey = 'xenonShadow:' + day.policy
   try {
     const complete =
       day.sessionDate === intraday.date &&
@@ -483,7 +484,7 @@ const settleXenonShadow = async (
       session: intraday.date,
       blocked: complete ? 'continuity' : 'evidence',
     }
-    ctx.set('latestXenonShadow', status)
+    ctx.set(latestXenonShadowKey, status)
     ctx.set(xenonShadowTrackKey + ':' + intraday.date, status)
   } catch {
     const status: XenonShadowStatus = {
@@ -492,7 +493,7 @@ const settleXenonShadow = async (
       session: intraday.date,
       blocked: 'evidence',
     }
-    ctx.set('latestXenonShadow', status)
+    ctx.set(latestXenonShadowKey, status)
     ctx.set(xenonShadowTrackKey + ':' + intraday.date, status)
   }
 }
@@ -637,7 +638,10 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<XenonShadowStatus | null> => {
       if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
         return null
-      return ctx.get<XenonShadowStatus>(xenonShadowTrackKey + ':' + input.session)
+      // The dated day identifies the policy that produced its report, including archived generations.
+      const day = await ctx.get<XenonShadowDay>('xenonShadowDay:' + input.session)
+      if (day?.sessionDate !== input.session) return null
+      return ctx.get<XenonShadowStatus>('xenonShadow:' + day.policy + ':' + input.session)
     },
   ),
   xenonShadowDayResult: restate.handlers.object.shared(
@@ -755,7 +759,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
       v4Shadow: await ctx.get<V4ShadowStatus>('latestV4Shadow'),
-      xenonShadow: await ctx.get<XenonShadowStatus>('latestXenonShadow'),
+      xenonShadow: await ctx.get<XenonShadowStatus>(latestXenonShadowKey),
     }),
   ),
 })
