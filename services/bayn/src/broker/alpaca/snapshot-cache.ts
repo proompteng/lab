@@ -692,7 +692,9 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
-    options?: { readonly canSlideHistory?: Effect.Effect<boolean, BrokerReadError> },
+    options?: {
+      readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+    },
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
     let capturedHistoryHash: string | undefined

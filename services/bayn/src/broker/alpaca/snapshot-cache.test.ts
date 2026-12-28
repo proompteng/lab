@@ -4384,6 +4384,7 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       let allHistoryReads = 0
       let priming = false
       let canSlideChecks = 0
+      const canSlideEstimates: number[] = []
       let feeCalls = 0
       const fees: FeeActivity[] = opts.withActivityFees
         ? [{ accountId, activityId: 'fee-1', date: '2026-12-28', netAmountMicros: '-10000' }]
@@ -4456,16 +4457,19 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
             { generation: opts.primePrevious ? 2 : 1, startedAt: yield* currentUtcInstant },
             15_000,
             {
-              canSlideHistory: Effect.sync(() => {
-                canSlideChecks += 1
-                return opts.canSlide
-              }),
+              canSlideHistory: (estimatedAdditionalReads) =>
+                Effect.sync(() => {
+                  canSlideChecks += 1
+                  canSlideEstimates.push(estimatedAdditionalReads)
+                  return opts.canSlide
+                }),
             },
           ).pipe(Effect.result)
           return {
             result,
             allHistoryReads,
             canSlideChecks,
+            canSlideEstimates,
             feeCalls,
             accountCalls: source.calls.filter((c) => c === 'account').length,
           }
@@ -4487,17 +4491,20 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       ])
     }
     expect(slid.canSlideChecks).toBe(1)
+    expect(slid.canSlideEstimates).toEqual([4])
     expect(slid.allHistoryReads).toBe(3)
     expect(slid.accountCalls).toBe(2)
     expect(slid.feeCalls).toBe(1)
 
     // 2. Negative control: fenced ticket / insufficient budget refuses slide and fails with HistoryChanged.
+    // Without a ready activity stream, estimate includes fill + fee page reads (3 + 1 + 1 + 1 = 6).
     const fenced = await runScenario({
       sequence: [[], [convergedOrder], [convergedOrder]],
       fills: [convergedFill],
       canSlide: false,
     })
     expect(fenced.canSlideChecks).toBe(1)
+    expect(fenced.canSlideEstimates).toEqual([6])
     expect(fenced.allHistoryReads).toBe(2)
     expect(fenced.result).toMatchObject({
       _tag: 'Failure',

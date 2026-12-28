@@ -282,13 +282,17 @@ export const captureBrokerObservationWithActivity = (
     read: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
-    options?: { readonly canSlideHistory?: Effect.Effect<boolean, BrokerReadError> },
+    options?: {
+      readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+    },
   ) => Effect.Effect<ObservedBrokerSnapshot, BrokerReadError>,
   read: BrokerReadShape,
   ticket: BrokerObservationTicket,
   timeoutMs: number,
   sandboxActivity?: SandboxActivityBinding,
-  options?: { readonly canSlideHistory?: Effect.Effect<boolean, BrokerReadError> },
+  options?: {
+    readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+  },
 ): Effect.Effect<{ readonly snapshot: ObservedBrokerSnapshot; readonly activityEvidence?: string }, BrokerReadError> =>
   Effect.gen(function* () {
     if (sandboxActivity === undefined) return { snapshot: yield* capture(read, ticket, timeoutMs, options) }
@@ -866,20 +870,20 @@ export const acquireBrokerObservationRuntime = (
                     )
                   }
                   const minimumBracketSlideRemainingMs = 8_000
-                  const canSlideHistory: Effect.Effect<boolean, BrokerReadError> = Effect.gen(function* () {
-                    const elapsedMs = Math.max(
-                      0,
-                      Number(captureClock!.monotonicTimeNanosUnsafe() - captureStartedNanos) / 1_000_000,
-                    )
-                    if (captureTimeoutMs - elapsedMs < minimumBracketSlideRemainingMs) return false
-                    const additionalReads = Math.max(4, pages.orders.length + 4)
-                    if (!(yield* budget.canSpendAdditionalReads(additionalReads))) return false
-                    return yield* runStoreActivity((value) => value.isTicketUnfenced(ticket)).pipe(
-                      Effect.catchCause((cause) =>
-                        Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(false),
-                      ),
-                    )
-                  })
+                  const canSlideHistory = (estimatedAdditionalReads: number): Effect.Effect<boolean, BrokerReadError> =>
+                    Effect.gen(function* () {
+                      const elapsedMs = Math.max(
+                        0,
+                        Number(captureClock!.monotonicTimeNanosUnsafe() - captureStartedNanos) / 1_000_000,
+                      )
+                      if (captureTimeoutMs - elapsedMs < minimumBracketSlideRemainingMs) return false
+                      if (!(yield* budget.canSpendAdditionalReads(estimatedAdditionalReads))) return false
+                      return yield* runStoreActivity((value) => value.isTicketUnfenced(ticket)).pipe(
+                        Effect.catchCause((cause) =>
+                          Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(false),
+                        ),
+                      )
+                    })
                   let sessionVerified = false
                   const capture = Effect.gen(function* () {
                     const broker = yield* Ref.get(brokerRuntimes)

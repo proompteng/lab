@@ -828,7 +828,7 @@ export function readBrokerSnapshotOnce(
   previousHistoryHash: string | undefined,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
-  canSlideHistory?: Effect.Effect<boolean, BrokerReadError>,
+  canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>,
 ): Effect.Effect<
   BrokerSnapshotCapture & { readonly openOrders: ReadResult<readonly BrokerOrder[]> },
   BrokerReadError | ReconciliationError
@@ -845,7 +845,7 @@ export function readBrokerSnapshotOnce(
     BrokerReadError | ReconciliationError
   > = makeFeePageReader()(read),
   readOpenOrders?: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
-  canSlideHistory?: Effect.Effect<boolean, BrokerReadError>,
+  canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>,
 ) {
   return Effect.gen(function* () {
     const readBracketSnapshot = () =>
@@ -897,7 +897,17 @@ export function readBrokerSnapshotOnce(
       canSlideHistory !== undefined &&
       stable.failure.failure?._tag === 'Snapshot' &&
       stable.failure.failure.reason === 'HistoryChanged'
-    if (!canSlide || !(yield* canSlideHistory)) return yield* stable.failure
+    const estimatedSlideReads =
+      (readOpenOrders === undefined ? 2 : 3) +
+      pages.orders.length +
+      1 +
+      (paperActivities?._tag === 'Complete'
+        ? 0
+        : Math.floor(after.history.fills.length / fillsPageSize) +
+          1 +
+          Math.floor(after.history.fees.length / fillsPageSize) +
+          1)
+    if (!canSlide || !(yield* canSlideHistory(estimatedSlideReads))) return yield* stable.failure
     // A fresh post-mutation cut can read pre-convergence history before the bracket and converged
     // history after it. Allow at most one slide while the caller confirms the ticket is unfenced.
     const afterHash = yield* Effect.fromResult(
