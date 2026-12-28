@@ -1,4 +1,4 @@
-import { Effect, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
+import { Effect, Exit, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
@@ -362,16 +362,19 @@ const readMissingStopPredecessors = (
     )
   })
 
+interface OrderPageHints {
+  orders: readonly string[]
+}
+
 const readOrderPages = (
   read: BrokerReadShape,
   until: string,
-  cursorHints: readonly string[],
+  pages: OrderPageHints,
   prefetchHead: boolean,
 ): Effect.Effect<
   {
     readonly history: OrderRead
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
-    readonly cursors: readonly string[]
   },
   BrokerReadError | ReconciliationError
 > =>
@@ -404,7 +407,16 @@ const readOrderPages = (
         }),
       )
 
-    const firstPage = yield* readCursorPages(fetchPage, applyPage, cursorHints, orderPageConcurrency, prefetchHead)
+    // An interrupted scan may have discovered a shifted head. Keep only the request boundaries
+    // from validated pages, preserving a longer previous chain if its prefix still matches.
+    const hints = pages.orders
+    const firstPage = yield* readCursorPages(fetchPage, applyPage, hints, orderPageConcurrency, prefetchHead).pipe(
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          if (Exit.isSuccess(exit) || cursors.some((cursor, i) => cursor !== hints[i])) pages.orders = cursors
+        }),
+      ),
+    )
     for (const prior of yield* readMissingStopPredecessors(rows, ids, read.orderById)) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
@@ -412,7 +424,6 @@ const readOrderPages = (
     return {
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },
-      cursors,
     }
   })
 
@@ -529,13 +540,13 @@ const readHistory = (
   read: BrokerReadShape,
   until: string,
   paperActivities: ReadPaperActivities | undefined,
-  orderCursorHints: readonly string[],
+  pages: OrderPageHints,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
   prefetchOrderHead = false,
 ) =>
   Effect.all(
     {
-      orders: readOrderPages(read, until, orderCursorHints, prefetchOrderHead),
+      orders: readOrderPages(read, until, pages, prefetchOrderHead),
       activities:
         paperActivities === undefined
           ? Effect.all({ fills: readFillPages(read, until), fees: readFees }, { concurrency: 2 }).pipe(
@@ -570,7 +581,6 @@ const readHistory = (
       recentOrders: orders.recentOrders,
       recentFills: fills.recentFills,
       pendingCashFeeCount,
-      orderPageCursors: orders.cursors,
     })),
   )
 
@@ -679,7 +689,6 @@ interface BrokerSnapshotCapture {
   readonly recentOrders: ReadResult<readonly BrokerOrder[]>
   readonly recentFills: ReadResult<FillActivityPage>
   readonly pendingCashFeeCount: number
-  readonly orderPageCursors: readonly string[]
   readonly historyHash: string
 }
 
@@ -688,7 +697,7 @@ export function readBrokerSnapshotOnce(
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities?: ReadPaperActivities,
-  orderCursorHints?: readonly string[],
+  pageHints?: OrderPageHints,
   previousHistoryHash?: string,
   readFees?: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
 ): Effect.Effect<BrokerSnapshotCapture, BrokerReadError | ReconciliationError>
@@ -697,7 +706,7 @@ export function readBrokerSnapshotOnce(
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities: ReadPaperActivities | undefined,
-  orderCursorHints: readonly string[] | undefined,
+  pageHints: OrderPageHints | undefined,
   previousHistoryHash: string | undefined,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
@@ -710,7 +719,7 @@ export function readBrokerSnapshotOnce(
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities?: ReadPaperActivities,
-  orderCursorHints: readonly string[] = [],
+  pageHints?: OrderPageHints,
   previousHistoryHash?: string,
   readFees: Effect.Effect<
     readonly Observed<FeeActivity>[],
@@ -721,16 +730,13 @@ export function readBrokerSnapshotOnce(
   return Effect.gen(function* () {
     const beforeUntil = yield* now
     let before: BrokerHistory
-    let afterCursorHints: readonly string[]
+    const pages = pageHints ?? { orders: [] }
     let beforeHash: string | undefined
     if (previous !== undefined) {
       before = previous
-      afterCursorHints = orderCursorHints
       beforeHash = previousHistoryHash
     } else {
-      const beforeRead = yield* readHistory(read, beforeUntil, paperActivities, orderCursorHints, readFees)
-      before = beforeRead.history
-      afterCursorHints = beforeRead.orderPageCursors
+      before = (yield* readHistory(read, beforeUntil, paperActivities, pages, readFees)).history
     }
     const { account, positions, ...extra } =
       readOpenOrders === undefined
@@ -742,7 +748,7 @@ export function readBrokerSnapshotOnce(
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
-    const after = yield* readHistory(read, afterUntil, paperActivities, afterCursorHints, readFees, true)
+    const after = yield* readHistory(read, afterUntil, paperActivities, pages, readFees, true)
     const { history, historyHash } = yield* Effect.fromResult(
       decideStableHistoryWithHash(before, after.history, beforeHash),
     )
@@ -753,7 +759,6 @@ export function readBrokerSnapshotOnce(
       recentOrders: after.recentOrders,
       recentFills: after.recentFills,
       pendingCashFeeCount: after.pendingCashFeeCount,
-      orderPageCursors: after.orderPageCursors,
       historyHash,
       ...extra,
     }
