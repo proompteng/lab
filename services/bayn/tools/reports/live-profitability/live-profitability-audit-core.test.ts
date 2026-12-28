@@ -422,10 +422,10 @@ test('collar misses require executable-side evidence near submission, not just e
     audited({
       ...session,
       entries: [base],
-      orders: [order({ entryId: base.id, status: OrderStatus.Expired })],
+      orders: [order({ entryId: base.id, status: OrderStatus.Expired, submitStartedAt: at('15:00') })],
       market: {
         bars: [],
-        quotes: withQuote ? [iex('QQQ', at('15:00'), '100010000', '100030000')] : [],
+        quotes: withQuote ? [{ ...iex('QQQ', at('15:00'), '100010000', '100030000'), ingestedAt: at('15:00') }] : [],
       },
     })
   expect(audit(true).metrics).toMatchObject({ entryFillRate: 0, collarMissRate: 1, entryFullFillRate: 0 })
@@ -438,17 +438,60 @@ test('uses the latest retained quote before a microsecond submission, not a quot
   const report = audited({
     ...session,
     entries: [base],
-    orders: [order({ entryId: base.id, status: OrderStatus.Expired, openedAt: '2026-11-27T15:00:00.123456Z' })],
+    orders: [
+      order({
+        entryId: base.id,
+        status: OrderStatus.Expired,
+        openedAt: '2026-11-27T15:00:00.123456Z',
+        submitStartedAt: '2026-11-27T15:00:00.123456Z',
+      }),
+    ],
     market: {
       bars: [],
       quotes: [
         iex('QQQ', '2026-11-27T15:00:00.123456001Z', '100014000', '100015000'),
         iex('QQQ', '2026-11-27T15:00:00.123Z', '100018000', '100019000'),
         iex('QQQ', '2026-11-27T15:00:00.123455999Z', '100010000', '100030000'),
-      ],
+      ].map((quote) => ({ ...quote, ingestedAt: quote.at })),
     },
   })
   expect(report.metrics.collarMissRate).toBe(1)
+})
+
+test('collar misses require unambiguous IEX evidence available by the witnessed submit start', () => {
+  const start = '2026-11-27T15:00:00.123456Z'
+  const late = '2026-11-27T15:00:00.123456001Z'
+  const outside = iex('QQQ', at('15:00'), '100010000', '100030000')
+  const inside = { ...iex('QQQ', '2026-11-27T14:59:59.900Z', '100015000', '100020000'), ingestedAt: start }
+  const missed = (
+    quotes: Session['market']['quotes'],
+    side = OrderSide.Buy,
+    submitStartedAt: string | null = start,
+  ) => {
+    const entry = { ...healthy.entries[0]!, side }
+    return audited({
+      ...session,
+      entries: [entry],
+      orders: [order({ entryId: entry.id, side, status: OrderStatus.Canceled, openedAt: late, submitStartedAt })],
+      market: { bars: [], quotes },
+    }).entries[0]!.collarMissed
+  }
+  for (const side of [OrderSide.Buy, OrderSide.Sell]) {
+    const timely = { ...outside, ingestedAt: start }
+    expect(missed([timely], side)).toBe(true)
+    expect(missed([{ ...outside, ingestedAt: late }], side)).toBe(false)
+    expect(missed([outside], side)).toBe(false)
+    expect(missed([{ ...outside, ingestedAt: null }], side)).toBe(false)
+    expect(missed([timely], side, null)).toBe(false)
+  }
+  expect(missed([inside, { ...outside, ingestedAt: late }])).toBe(false)
+  expect(
+    missed([
+      { ...outside, ingestedAt: start },
+      { ...inside, at: outside.at },
+    ]),
+  ).toBe(false)
+  expect(missed([{ ...outside, ingestedAt: '2026-11-27T14:59:59.999999999Z' }])).toBe(false)
 })
 
 test('preserves nanoseconds when ordering stop crossings and excluding quotes at or after termination', () => {

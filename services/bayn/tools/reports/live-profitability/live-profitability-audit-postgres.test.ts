@@ -497,6 +497,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   const quote = {
     symbol,
     at: `${date}T15:02:02.000000001Z`,
+    ingestedAt: `${date}T15:02:02.000000002Z`,
     feed: 'iex' as const,
     bidMicros: '271080000',
     askMicros: '271090000',
@@ -561,7 +562,9 @@ test('measures timed and regular-close fills against separate benchmarks when a 
           return Effect.succeed([{ count: Array.isArray(values[0]) ? values[0].length : 0 }])
         if (statement.includes("'{rows,quotes}'")) {
           expect(values[0]).toEqual(marketReads++ === 0 ? observations.slice(0, 16) : observations.slice(16))
-          return Effect.succeed([quote])
+          expect(statement).toContain(`raw->>'ingested_at' AS "ingestedAt"`)
+          // A later archive copy of the same quote cannot move its first availability.
+          return Effect.succeed([marketReads === 1 ? quote : { ...quote, ingestedAt: `${date}T15:02:02.000000003Z` }])
         }
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
