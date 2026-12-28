@@ -101,8 +101,13 @@ jobs:
         run: test "$GITHUB_REF" = 'refs/heads/main'
       - uses: actions/checkout@v5
         with:
+          # Keep prior cohort commits reachable. The planner reads historical inputs with git show.
           fetch-depth: 0
-          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/bayn-build-push.yml
+            /packages/scripts/src/bayn/
+            /packages/scripts/src/ci/
       - name: Verify publication source
         env:
           BAYN_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
