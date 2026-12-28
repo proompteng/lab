@@ -31,10 +31,7 @@ if [[ "${#layers[@]}" -eq 0 ]]; then
   exit 1
 fi
 for layer in "${layers[@]}"; do
-  tar -tf "${archive}/${layer}" > "${work}/layer-entries.txt"
-  if grep -Eq '^(\./)?(bin/|app/services/bayn/|nix/store/[^/]+/(bin/|app/services/bayn/))' "${work}/layer-entries.txt"; then
-    tar --no-same-owner -xf "${archive}/${layer}" -C "${rootfs}"
-  fi
+  tar --no-same-owner -xf "${archive}/${layer}" -C "${rootfs}"
 done
 
 resolve_image_entry() {
@@ -115,40 +112,20 @@ verify_bundle_closure() {
 
     local imports="${chunk_imports_cache[${current}]}"
     [[ -n "${imports}" ]] || continue
-    local current_dir="${current%/*}"
     local rel
     while IFS= read -r rel; do
       [[ -n "${rel}" ]] || continue
-      local normalized
-      if [[ "${rel}" == ./* && "${rel}" != */../* && "${rel}" != */./* ]]; then
-        normalized="${current_dir}/${rel#./}"
-      else
-        local -a parts=()
-        local -a stack=()
-        local saved_ifs="$IFS"
-        IFS='/' read -r -a parts <<< "${current_dir}/${rel}"
-        IFS="$saved_ifs"
-        local part
-        for part in "${parts[@]}"; do
-          case "${part}" in
-            ''|'.') ;;
-            '..')
-              if [[ "${#stack[@]}" -gt 0 ]]; then
-                unset 'stack[${#stack[@]}-1]'
-              fi
-              ;;
-            *) stack+=("${part}") ;;
-          esac
-        done
-        normalized=""
-        for part in "${stack[@]}"; do
-          normalized="${normalized}/${part}"
-        done
-      fi
-      if [[ "${normalized}" != /app/services/bayn/dist/* ]]; then
-        echo "Bayn image bundle ${command} imports path outside dist root: ${rel} (${normalized})" >&2
+      local basename_rel
+      if [[ "${rel}" != ./* ]]; then
+        echo "Bayn image bundle ${command} imports path outside flat dist directory: ${rel}" >&2
         return 1
       fi
+      basename_rel="${rel#./}"
+      if [[ -z "${basename_rel}" || "${basename_rel}" == */* || "${basename_rel}" == ..* ]]; then
+        echo "Bayn image bundle ${command} imports non-flat chunk path: ${rel}" >&2
+        return 1
+      fi
+      local normalized="/app/services/bayn/dist/${basename_rel}"
       if [[ -z "${visited[${normalized}]+x}" ]]; then
         queue+=("${normalized}")
       fi

@@ -216,7 +216,7 @@ test('the equity-screen wrapper invokes image Node and preserves pinned input ar
 const makeSplitTradingArchive = (options: {
   chunkBody?: string
   includeChunk?: boolean
-  extraUnrelatedLayer?: boolean
+  importSpecifier?: string
 }) => {
   const path = scratch()
   const fs = join(path, 'rootfs')
@@ -227,8 +227,9 @@ const makeSplitTradingArchive = (options: {
     options.chunkBody ??
     'this.#connectController?.abort()\nthis.#connectWithSignal(retries, controller.signal)\nAbortSignal.any([withDefaults.signal, signal])\n'
   if (options.includeChunk !== false) {
-    put(fs, 'app/services/bayn/dist/chunks/redis-abc123.js', chunkContent)
+    put(fs, 'app/services/bayn/dist/chunk-redis-abc123.js', chunkContent)
   }
+  const importSpecifier = options.importSpecifier ?? './chunk-redis-abc123.js'
   const commands = [
     'index',
     'restate-execution-server',
@@ -250,7 +251,7 @@ const makeSplitTradingArchive = (options: {
       fs,
       `app/services/bayn/dist/${command}.js`,
       ['index', 'restate-execution-server', 'valkey-command'].includes(command)
-        ? 'import "./chunks/redis-abc123.js";\n'
+        ? `import "${importSpecifier}";\n`
         : 'export const ok = true;\n',
     )
   }
@@ -259,14 +260,7 @@ const makeSplitTradingArchive = (options: {
   }
   put(fs, 'app/services/bayn/dist/jev-compiler-dependencies.json', '{}')
   expect(run(['tar', '-cf', join(tarRoot, 'layer-app.tar'), '-C', fs, '.']).code).toBe(0)
-  const layers = ['layer-app.tar']
-  if (options.extraUnrelatedLayer) {
-    const unrelated = join(path, 'unrelated')
-    put(unrelated, 'nix/store/00000000000000000000000000000000-python-3.12/lib/marker.bin', 'x'.repeat(1024 * 64))
-    expect(run(['tar', '-cf', join(tarRoot, 'layer-unrelated.tar'), '-C', unrelated, '.']).code).toBe(0)
-    layers.unshift('layer-unrelated.tar')
-  }
-  put(tarRoot, 'manifest.json', JSON.stringify([{ Layers: layers }]))
+  put(tarRoot, 'manifest.json', JSON.stringify([{ Layers: ['layer-app.tar'] }]))
   const result = join(path, 'image.tar')
   expect(run(['tar', '-cf', result, '-C', tarRoot, '.']).code).toBe(0)
   return run(['bash', join(root, 'nix/verify-bayn-image-command.sh'), result, 'trading'], {
@@ -274,16 +268,24 @@ const makeSplitTradingArchive = (options: {
   })
 }
 
-test('trading verifier accepts split chunks containing Redis cancellation and skips unrelated layers', () => {
-  const result = makeSplitTradingArchive({ extraUnrelatedLayer: true })
+test('trading verifier accepts flat split chunks containing Redis cancellation', () => {
+  const result = makeSplitTradingArchive({})
   expect(result.code, result.stderr).toBe(0)
   expect(result.stdout).toContain('verified in archive')
 })
 
-test('trading verifier rejects a split bundle with a missing chunk or missing Redis cancellation', () => {
+test('trading verifier rejects missing, non-flat, escaping, or non-cancelling split chunks', () => {
   const missingChunk = makeSplitTradingArchive({ includeChunk: false })
   expect(missingChunk.code).not.toBe(0)
-  expect(missingChunk.stderr).toContain('redis-abc123.js')
+  expect(missingChunk.stderr).toContain('chunk-redis-abc123.js')
+
+  const nestedChunk = makeSplitTradingArchive({ importSpecifier: './chunks/redis-abc123.js' })
+  expect(nestedChunk.code).not.toBe(0)
+  expect(nestedChunk.stderr).toContain('non-flat chunk path')
+
+  const escapingChunk = makeSplitTradingArchive({ importSpecifier: '../redis-abc123.js' })
+  expect(escapingChunk.code).not.toBe(0)
+  expect(escapingChunk.stderr).toContain('outside flat dist directory')
 
   const missingNeedle = makeSplitTradingArchive({ chunkBody: 'export const broken = true;\n' })
   expect(missingNeedle.code).not.toBe(0)
