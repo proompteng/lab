@@ -32,7 +32,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
-      - uses: actions/cache@v4
+      - id: lean-toolchain-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/lean-${{ env.LEAN_VERSION }}-linux.tar.zst
           key: bayn-lean-toolchain-linux-${{ env.LEAN_VERSION }}-${{ env.LEAN_SHA256 }}
@@ -55,24 +56,21 @@ jobs:
               "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/$toolchain.tar.zst"
           fi
           echo "$LEAN_SHA256  $archive" | sha256sum -c -
-          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          tar -I 'zstd -T0' -xf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$toolchain/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/save@v4
+        if: steps.lean-toolchain-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/lean-${{ env.LEAN_VERSION }}-linux.tar.zst
+          key: bayn-lean-toolchain-linux-${{ env.LEAN_VERSION }}-${{ env.LEAN_SHA256 }}
       - id: lake-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: services/bayn/formal/.lake
           key: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
           restore-keys: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-
       - name: Install TypeScript dependencies
-        run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
-      - name: Check isolated formal TypeScript
-        working-directory: services/bayn
-        run: |
-          formal_tsc="$(bun node_modules/@effect/tsgo/dist/effect-tsgo.js get-exe-path)"
-          chmod +x "$formal_tsc"
-          "$formal_tsc" --noEmit --project formal/tsconfig.json
-          bun ../../node_modules/oxfmt/bin/oxfmt --check formal/conformance formal/verify-tla.ts formal/tsconfig.json
-          bun ../../node_modules/oxlint/bin/oxlint --config ../../.oxlintrc.json formal/conformance formal/verify-tla.ts
+        run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/bayn
       - name: Build, independently recheck proofs, and verify Lean and PostgreSQL conformance
         working-directory: services/bayn/formal
         env:
@@ -83,12 +81,18 @@ jobs:
           if [[ "${LAKE_CACHE_HIT}" != 'true' ]]; then
             env -u POSTGRES_CONTAINER -u BAYN_TEST_POSTGRES_URL \
               lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
+            rm -f .lake/packages/mathlib/.lake/build/bin/cache
           fi
           docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
             -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
           env -u POSTGRES_CONTAINER \
             BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
             bun ../tools/formal/orchestrate-lean.ts verify:formal --with-postgres
+      - uses: actions/cache/save@v4
+        if: steps.lake-cache.outputs.cache-hit != 'true'
+        with:
+          path: services/bayn/formal/.lake
+          key: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -106,7 +110,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
-      - uses: actions/cache@v4
+      - id: temurin-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz
           key: bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}
@@ -121,6 +126,11 @@ jobs:
               https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.9%2B10/OpenJDK21U-jdk_x64_linux_hotspot_21.0.9_10.tar.gz
           fi
           echo "$TEMURIN_SHA256  $archive" | sha256sum -c -
+      - uses: actions/cache/save@v4
+        if: steps.temurin-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz
+          key: bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}
       - uses: actions/setup-java@v5
         with:
           distribution: jdkfile
@@ -129,6 +139,14 @@ jobs:
           architecture: x64
       - name: Install TypeScript dependencies
         run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
+      - name: Check isolated formal TypeScript
+        working-directory: services/bayn
+        run: |
+          formal_tsc="$(bun node_modules/@effect/tsgo/dist/effect-tsgo.js get-exe-path)"
+          chmod +x "$formal_tsc"
+          "$formal_tsc" --noEmit --project formal/tsconfig.json
+          bun ../../node_modules/oxfmt/bin/oxfmt --check formal/conformance formal/verify-tla.ts formal/tsconfig.json
+          bun ../../node_modules/oxlint/bin/oxlint --config ../../.oxlintrc.json formal/conformance formal/verify-tla.ts
       - name: Check TLA+ safety, liveness, fault detection and production conformance
         env:
           BAYN_TLA_OUTPUT_DIR: ${{ runner.temp }}/bayn-tla
