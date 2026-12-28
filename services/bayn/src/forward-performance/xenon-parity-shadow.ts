@@ -164,6 +164,7 @@ export type XenonV59CandidateDisposition =
   | 'BASKET_DROPPED'
   | 'JEV_UNAVAILABLE'
   | 'NOT_EVALUATED_PRE_FILTER'
+  | 'NOT_EVALUATED_PATH_DIVERGENT'
   | 'NOT_EVALUATED_UNATTRIBUTED'
 
 export interface XenonParityLegComparison {
@@ -372,6 +373,8 @@ const computeSideFeeMicros = (notionalMicros: bigint, feeBpsPerSide: number): bi
 
 const legKey = (symbol: string, side: 'LONG' | 'SHORT', tag: string) => `${symbol}|${side}|${tag}`
 
+type PendingExitReason = 'MAX_HOLD' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
+
 interface ActiveSimPosition {
   readonly order: XenonPlannedEnterOrder
   readonly signalMinute: number
@@ -383,7 +386,7 @@ interface ActiveSimPosition {
   readonly stopPriceMicros: bigint
   readonly exitDeadlineMinute: number
   readonly winnerExtended: boolean
-  readonly pendingMaxHoldExit: boolean
+  readonly pendingExitReason: PendingExitReason | null
   readonly pendingExitBenchmarkMicros: bigint | null
 }
 
@@ -620,6 +623,12 @@ const resolveEvaluationTiming = (
   return { ok: true, timing: { signalMinute, decisionOffsetMs: closeOffsetMs + delay } }
 }
 
+const sameV59EvaluationVerdict = (a: XenonV59JevEvaluationObservation, b: XenonV59JevEvaluationObservation): boolean =>
+  a.usable === b.usable &&
+  a.activeAdmitted === b.activeAdmitted &&
+  a.convictionAdmitted === b.convictionAdmitted &&
+  a.basketDroppedReason === b.basketDroppedReason
+
 // The audit checks inference availability against the request deadline separately from bar age.
 const matchJevEvaluations = (
   evaluationsByKey: ReadonlyMap<string, readonly TimedJevEvaluation[]>,
@@ -644,17 +653,29 @@ const matchJevEvaluations = (
       terminal !== null &&
       isV59EvaluationApproved(terminal.ev) &&
       timing.decisionOffsetMs > Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS) * MINUTE_MS
-    if (timing.decisionOffsetMs >= deadline || entered) {
+    if (timing.decisionOffsetMs >= deadline) {
+      // Allow a consistent grace-minute-2 retry only when a strictly timely verdict already exists
+      // and the retry itself completed within 60s of its own bar close.
+      const consistentGraceRetry =
+        terminal !== null &&
+        timing.signalMinute === signalMinute + GRACE_WINDOW_MINUTES &&
+        ev.usable &&
+        sameV59EvaluationVerdict(terminal.ev, ev) &&
+        timing.decisionOffsetMs - (timing.signalMinute + 1) * MINUTE_MS < MINUTE_MS
+      if (consistentGraceRetry) continue
+      gaps.push(isV59EvaluationApproved(ev) ? `LATE_JEV_APPROVAL:${ev.id}` : `LATE_JEV_DECISION:${ev.id}`)
+      continue
+    }
+    if (entered) {
+      // Benign reconciled-basket re-evaluation confirming the already-executable approval.
+      if (terminal !== null && ev.usable && sameV59EvaluationVerdict(terminal.ev, ev)) continue
       gaps.push(isV59EvaluationApproved(ev) ? `LATE_JEV_APPROVAL:${ev.id}` : `LATE_JEV_DECISION:${ev.id}`)
       continue
     }
     if (
       terminal !== null &&
       terminal.timing.decisionOffsetMs === timing.decisionOffsetMs &&
-      (terminal.ev.usable !== ev.usable ||
-        terminal.ev.activeAdmitted !== ev.activeAdmitted ||
-        terminal.ev.convictionAdmitted !== ev.convictionAdmitted ||
-        terminal.ev.basketDroppedReason !== ev.basketDroppedReason)
+      !sameV59EvaluationVerdict(terminal.ev, ev)
     ) {
       gaps.push(`CONFLICTING_JEV_EVALUATIONS:${symbol}:${side}:${tag}:m${signalMinute}`)
       return null
@@ -702,6 +723,8 @@ interface TrajectoryResult {
   readonly netPnlMicros: bigint
   readonly extendedLegCount: number
   readonly p2ConcentrationDroppedCount: number
+  readonly occupiedDecisionMinutes: ReadonlySet<number>
+  readonly attemptedCandidateKeys: ReadonlySet<string>
   readonly rollingGateStats?: RollingGateTrajectoryStats
 }
 
@@ -772,6 +795,8 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     else list.push(leg)
   }
   const coverageGaps: string[] = []
+  const occupiedDecisionMinutes = new Set<number>()
+  const attemptedCandidateKeys = new Set<string>()
   let extendedLegCount = 0
   let p2ConcentrationDroppedCount = 0
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
@@ -834,7 +859,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
           exitDeadlineMinute: Math.min(flattenMinute, pending.signalMinute + pending.order.maxHoldMinutes),
           winnerExtended: false,
-          pendingMaxHoldExit: false,
+          pendingExitReason: null,
           pendingExitBenchmarkMicros: null,
         })
       }
@@ -848,7 +873,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       const bar = barAt(symbol, m)
       if (bar === null) {
         coverageGaps.push(`MISSING_ACTIVE_BAR:${symbol}:m${m}`)
-        if (pos.pendingMaxHoldExit && m < flattenMinute) {
+        if (pos.pendingExitReason !== null && m < flattenMinute) {
           coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
         }
         if (m >= flattenMinute) {
@@ -875,7 +900,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       }
       const isLong = pos.order.side === 'LONG'
       const stopMicros = pos.stopPriceMicros
-      if (pos.pendingMaxHoldExit) {
+      if (pos.pendingExitReason !== null) {
         if (!finitePositive(bar.open)) {
           coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
           continue
@@ -889,13 +914,13 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           m,
           barOpenMicros,
           exitBenchmark,
-          openingGapStopHit ? 'STOP' : 'MAX_HOLD',
+          openingGapStopHit ? 'STOP' : pos.pendingExitReason,
           input.slippageBps,
           feeBpsPerSide,
           sessionDateForRegulatoryFees,
         )
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
-        theoreticalLegs.push(closed.success)
+        recordClosedLeg(closed.success)
         openPositions.delete(symbol)
         continue
       }
@@ -976,7 +1001,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           // Causal exit: decide on completed bar[m].close, execute strictly on bar[m+1].open (opening-gap check only).
           openPositions.set(symbol, {
             ...pos,
-            pendingMaxHoldExit: true,
+            pendingExitReason: 'MAX_HOLD',
             pendingExitBenchmarkMicros: closeMicros,
           })
           continue
@@ -1036,6 +1061,10 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       ? symbols.map((meta) => lookbackMinute >= 0 && barAt(meta.symbol, lookbackMinute) !== null)
       : undefined
 
+    if (openPositions.size > 0 || pendingEntries.length > 0) {
+      occupiedDecisionMinutes.add(m)
+    }
+
     const orders = planner.onBar(m, {
       totalMinutes: input.totalMinutes,
       positions: toOpenPositions(openPositions, input.minuteBarsBySymbol, m),
@@ -1089,8 +1118,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     for (const order of effectiveOrders) {
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
-        if (active === undefined || active.pendingMaxHoldExit) continue
-        const nextBar = m + 1 < input.totalMinutes ? barAt(order.symbol, m + 1) : null
+        if (active === undefined || active.pendingExitReason !== null) continue
         const currBar = barAt(order.symbol, m)
         if (winnerHoldExtension && order.tag === 'P2_EXIT') {
           if (active.winnerExtended) continue
@@ -1119,25 +1147,27 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
             }
           }
         }
-        const hasNextOpen = nextBar !== null && finitePositive(nextBar.open)
-        const rawExit = hasNextOpen
-          ? toMicros(nextBar.open)
-          : currBar !== null && finitePositive(currBar.close)
-            ? toMicros(currBar.close)
-            : null
-        if (rawExit === null) {
+        const reason: PendingExitReason =
+          order.tag === 'F3_W1B_DROP' ? 'F3_W1B_DROP' : order.tag === 'P2_EXIT' ? 'P2_EXIT' : 'EOD_FLATTEN'
+        const exitBenchmark = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : null
+        // Causal exit: decide on bar[m], execute strictly on bar[m+1].open with opening-gap stop check.
+        if (m + 1 < input.totalMinutes) {
+          openPositions.set(order.symbol, {
+            ...active,
+            pendingExitReason: reason,
+            pendingExitBenchmarkMicros: exitBenchmark,
+          })
+          continue
+        }
+        if (exitBenchmark === null) {
           coverageGaps.push(`MISSING_EXIT_BAR:${order.symbol}:m${m}`)
           continue
         }
-        if (!hasNextOpen) {
-          coverageGaps.push(`EXIT_CLOSE_FALLBACK:${order.symbol}:m${m}`)
-        }
-        const exitBenchmark = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : rawExit
-        const reason = order.tag === 'F3_W1B_DROP' ? 'F3_W1B_DROP' : order.tag === 'P2_EXIT' ? 'P2_EXIT' : 'EOD_FLATTEN'
+        coverageGaps.push(`EXIT_CLOSE_FALLBACK:${order.symbol}:m${m}`)
         const closed = closeSimPosition(
           active,
-          hasNextOpen ? m + 1 : m,
-          rawExit,
+          m,
+          exitBenchmark,
           exitBenchmark,
           reason,
           input.slippageBps,
@@ -1157,6 +1187,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
 
       let delayedEntryMinute: number | null = null
       if (admitEnterOrder !== undefined) {
+        attemptedCandidateKeys.add(`${legKey(order.symbol, order.side, order.tag)}|${m}`)
         const decision = admitEnterOrder(order, m, closedLegsBySymbol.get(order.symbol) ?? [])
         if (!decision.admit) continue
         if (decision.entryMinute !== undefined && decision.entryMinute > m + 1) {
@@ -1218,7 +1249,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         stopPriceMicros: order.bracketMicros.stopPriceMicros,
         exitDeadlineMinute: Math.min(flattenMinute, m + order.maxHoldMinutes),
         winnerExtended: false,
-        pendingMaxHoldExit: false,
+        pendingExitReason: null,
         pendingExitBenchmarkMicros: null,
       })
       if (p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && isP2Order) {
@@ -1261,6 +1292,8 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     netPnlMicros,
     extendedLegCount,
     p2ConcentrationDroppedCount,
+    occupiedDecisionMinutes,
+    attemptedCandidateKeys,
     ...(rollingOpportunityGatePolicy !== undefined
       ? {
           rollingGateStats: {
@@ -1286,14 +1319,11 @@ const sumTrajectoryMicros = (
 const makeV59AdmitEnterOrder =
   (
     evaluationsByKey: ReadonlyMap<string, readonly TimedJevEvaluation[]>,
-    sim1CandidateKeys: ReadonlySet<string>,
     flattenMinute: number,
     consumedEvalIds: Set<string>,
     gaps: string[],
   ) =>
   (order: XenonPlannedEnterOrder, signalMinute: number): AdmissionDecision => {
-    const candidateKey = `${legKey(order.symbol, order.side, order.tag)}|${signalMinute}`
-    const isSim1Candidate = sim1CandidateKeys.has(candidateKey)
     const terminal = matchJevEvaluations(
       evaluationsByKey,
       order.symbol,
@@ -1304,15 +1334,11 @@ const makeV59AdmitEnterOrder =
       gaps,
     )
     if (terminal === null) {
-      if (!isSim1Candidate) {
-        gaps.push(`GATED_MISSING_JEV_EVALUATION:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`)
-      }
+      gaps.push(`GATED_MISSING_JEV_EVALUATION:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`)
       return { admit: false }
     }
     if (!terminal.ev.usable) {
-      if (!isSim1Candidate) {
-        gaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
-      }
+      gaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
       return { admit: false }
     }
     if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
@@ -1411,9 +1437,25 @@ export const simulateXenonParityShadow = (
     }
   }
   const consumedEvalIds = new Set<string>()
-  const sim1CandidateKeys = new Set(
-    theoreticalLegs.map((leg) => `${legKey(leg.symbol, leg.side, leg.tag)}|${leg.signalMinute}`),
-  )
+  const sim2ConsumedEvalIds = new Set<string>()
+  const sim2Gaps: string[] = []
+  let sim2Result: TrajectoryResult | null = null
+  if (includeV59Parity) {
+    const sim2 = runXenonCausalTrajectory({
+      input,
+      symbols,
+      equityUsd,
+      feeBpsPerSide,
+      rollingEntries,
+      sessionDateForRegulatoryFees,
+      admitEnterOrder: makeV59AdmitEnterOrder(evaluationsByKey, flattenMinute, sim2ConsumedEvalIds, sim2Gaps),
+    })
+    if (Result.isFailure(sim2)) return Result.fail(sim2.failure)
+    sim2Result = sim2.success
+    sim2Gaps.push(...sim2.success.coverageGaps)
+    for (const id of sim2ConsumedEvalIds) consumedEvalIds.add(id)
+    v59GatedCoverageGaps.push(...sim2Gaps)
+  }
 
   const comparisons: XenonParityLegComparison[] = []
   let matchedLegCount = 0
@@ -1511,6 +1553,13 @@ export const simulateXenonParityShadow = (
         v59Disposition = 'NOT_EVALUATED_PRE_FILTER'
         preFilterBlockedCount += 1
         preFilterBlockedTheoreticalNet += theoNet
+      } else if (
+        sim2Result !== null &&
+        sim2Result.occupiedDecisionMinutes.has(theo.signalMinute) &&
+        !sim2Result.attemptedCandidateKeys.has(`${key}|${theo.signalMinute}`)
+      ) {
+        // Causally unreachable in the Jev-gated trajectory because an earlier Jev-approved position occupied the slot.
+        v59Disposition = 'NOT_EVALUATED_PATH_DIVERGENT'
       } else {
         v59Disposition = 'NOT_EVALUATED_UNATTRIBUTED'
         unattributedMissedCount += 1
@@ -1613,35 +1662,17 @@ export const simulateXenonParityShadow = (
         : 'MEASURED'
 
   let v59ApprovalParity: XenonV59ApprovalParity | null = null
-  if (includeV59Parity) {
-    const sim2 = runXenonCausalTrajectory({
-      input,
-      symbols,
-      equityUsd,
-      feeBpsPerSide,
-      rollingEntries,
-      sessionDateForRegulatoryFees,
-      admitEnterOrder: makeV59AdmitEnterOrder(
-        evaluationsByKey,
-        sim1CandidateKeys,
-        flattenMinute,
-        consumedEvalIds,
-        v59GatedCoverageGaps,
-      ),
-    })
-    if (Result.isFailure(sim2)) return Result.fail(sim2.failure)
-    v59GatedCoverageGaps.push(...sim2.success.coverageGaps)
+  if (includeV59Parity && sim2Result !== null) {
     const dedupedGatedGaps = [...new Set(v59GatedCoverageGaps)].sort()
 
-    const gatedLegs = sim2.success.legs
+    const gatedLegs = sim2Result.legs
     const { gross: gatedGross, fees: gatedFees, notional: gatedNotional } = sumTrajectoryMicros(gatedLegs)
-    const gatedNet = sim2.success.netPnlMicros
+    const gatedNet = sim2Result.netPnlMicros
 
     const reentryConsumedEvalIds = new Set<string>()
     const v59ReentryGatedCoverageGaps: string[] = []
     const admitReentryJevOrder = makeV59AdmitEnterOrder(
       evaluationsByKey,
-      sim1CandidateKeys,
       flattenMinute,
       reentryConsumedEvalIds,
       v59ReentryGatedCoverageGaps,
@@ -1656,6 +1687,10 @@ export const simulateXenonParityShadow = (
       rollingEntries,
       sessionDateForRegulatoryFees,
       admitEnterOrder: (order, signalMinute, closedLegsForSymbol) => {
+        // Evaluate Jev first so Jev vetoes are never miscounted as reentry blocks and
+        // missing/unusable/late Jev evaluations on counterfactual paths still fail closed.
+        const jevDecision = admitReentryJevOrder(order, signalMinute)
+        if (!jevDecision.admit) return jevDecision
         const closedRoundTrips: readonly SessionClosedRoundTrip[] = closedLegsForSymbol.map((leg) => ({
           symbol: leg.symbol,
           side: leg.side,
@@ -1680,7 +1715,7 @@ export const simulateXenonParityShadow = (
           reentryBlockedByReasonBig.set(reason, (reentryBlockedByReasonBig.get(reason) ?? 0) + 1)
           return { admit: false }
         }
-        return admitReentryJevOrder(order, signalMinute)
+        return jevDecision
       },
     })
     if (Result.isFailure(sim3)) return Result.fail(sim3.failure)
@@ -2204,7 +2239,6 @@ interface V59CausalShadowContext {
   readonly flattenMinute: number
   readonly timingGaps: readonly string[]
   readonly evaluationsByKey: ReadonlyMap<string, readonly TimedJevEvaluation[]>
-  readonly sim1CandidateKeys: ReadonlySet<string>
 }
 
 interface V59CausalArmRun {
@@ -2253,10 +2287,6 @@ const prepareV59CausalShadowContext = (
       else list.push(entry)
     }
 
-    const sim1CandidateKeys = new Set(
-      controlReceipt.theoreticalLegs.map((leg) => `${legKey(leg.symbol, leg.side, leg.tag)}|${leg.signalMinute}`),
-    )
-
     return {
       input,
       controlReceipt,
@@ -2269,7 +2299,6 @@ const prepareV59CausalShadowContext = (
       flattenMinute,
       timingGaps,
       evaluationsByKey,
-      sim1CandidateKeys,
     }
   })
 
@@ -2293,13 +2322,7 @@ const runV59CausalArm = (
       causalNextOpenMaxHold: true,
       winnerHoldExtension: options.winnerHoldExtension,
       p2ConcentrationPolicy: options.p2ConcentrationPolicy,
-      admitEnterOrder: makeV59AdmitEnterOrder(
-        ctx.evaluationsByKey,
-        ctx.sim1CandidateKeys,
-        ctx.flattenMinute,
-        consumedEvalIds,
-        gaps,
-      ),
+      admitEnterOrder: makeV59AdmitEnterOrder(ctx.evaluationsByKey, ctx.flattenMinute, consumedEvalIds, gaps),
     })
     gaps.push(...sim.coverageGaps)
     const { gross, fees, notional } = sumTrajectoryMicros(sim.legs)
@@ -2622,14 +2645,18 @@ export const summarizeXenonV59PairedEvidence = (
   let cumulativeGatedVsDet = 0n
 
   const pairedIncrementalBpsValues: number[] = []
+  const sessionIncrementals: bigint[] = []
   const incrementalBySymbol = new Map<string, bigint>()
+  const gatedDeltaBySymbol = new Map<string, bigint>()
 
   for (const receipt of v59Receipts) {
     const approval = receipt.v59ApprovalParity
     if (
       approval === null ||
       receipt.status === 'INCOMPLETE' ||
-      approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED'
+      approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
+      approval.preFilterBlockedCount > 0 ||
+      approval.v59GatedCoverageGaps.length > 0
     ) {
       partialOrIncompleteSessions += 1
       continue
@@ -2644,6 +2671,7 @@ export const summarizeXenonV59PairedEvidence = (
     }
 
     const inc = BigInt(approval.pairedApprovalIncrementalNetPnlMicros)
+    sessionIncrementals.push(inc)
     if (inc > 0n) positiveIncrementalSessions += 1
     else if (inc < 0n) negativeIncrementalSessions += 1
     else flatIncrementalSessions += 1
@@ -2671,6 +2699,12 @@ export const summarizeXenonV59PairedEvidence = (
       const contribution = -BigInt(cmp.theoreticalNetPnlMicros)
       incrementalBySymbol.set(cmp.symbol, (incrementalBySymbol.get(cmp.symbol) ?? 0n) + contribution)
     }
+    for (const leg of approval.v59GatedTrajectoryLegs) {
+      gatedDeltaBySymbol.set(leg.symbol, (gatedDeltaBySymbol.get(leg.symbol) ?? 0n) + BigInt(leg.netPnlMicros))
+    }
+    for (const leg of receipt.theoreticalLegs) {
+      gatedDeltaBySymbol.set(leg.symbol, (gatedDeltaBySymbol.get(leg.symbol) ?? 0n) - BigInt(leg.netPnlMicros))
+    }
   }
 
   const sortedSymbols = [...incrementalBySymbol.entries()].toSorted((a, b) =>
@@ -2683,10 +2717,31 @@ export const summarizeXenonV59PairedEvidence = (
       ? Number((Number(topEntry[1]) / Number(cumulativePairedIncremental)).toFixed(6))
       : null
 
+  let bestSessionIncremental = 0n
+  if (sessionIncrementals.length > 0) {
+    bestSessionIncremental = sessionIncrementals[0]!
+    for (const v of sessionIncrementals) {
+      if (v > bestSessionIncremental) bestSessionIncremental = v
+    }
+  }
+  const singleSessionConcentrated =
+    pairedMeasuredSessions >= 2 && cumulativePairedIncremental - bestSessionIncremental <= 0n
+  const gatedTrajectoryNegative = cumulativeGatedVsDet < 0n
+  const sortedGatedSymbols = [...gatedDeltaBySymbol.entries()].toSorted((a, b) =>
+    a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0]),
+  )
+  const topGatedEntry = sortedGatedSymbols[0]
+  const gatedSymbolConcentrated =
+    cumulativeGatedVsDet > 0n && topGatedEntry !== undefined && cumulativeGatedVsDet - topGatedEntry[1] <= 0n
+
   const verdict: XenonV59PairedEvidenceSummary['verdict'] =
     pairedMeasuredSessions < minPairedSessions
       ? 'INSUFFICIENT_PAIRED_EVIDENCE'
-      : cumulativePairedIncremental <= 0n || (sortedSymbols.length >= 1 && (incrementalExTop ?? 0n) <= 0n)
+      : cumulativePairedIncremental <= 0n ||
+          (sortedSymbols.length >= 1 && (incrementalExTop ?? 0n) <= 0n) ||
+          singleSessionConcentrated ||
+          gatedTrajectoryNegative ||
+          gatedSymbolConcentrated
         ? 'NEGATIVE_OR_ZERO_INCREMENTAL_EDGE'
         : 'POSITIVE_INCREMENTAL_EDGE'
 

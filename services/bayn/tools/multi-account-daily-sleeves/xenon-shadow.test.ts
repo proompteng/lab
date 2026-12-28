@@ -894,4 +894,84 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(row?.cumulativeChallengerNetMicros).toBe('0')
     }
   })
+
+  test('scorePaperDay and learnXenonShadow resolve consistent reconciled-basket sig=1->2 re-evaluations to MEASURED across all 6 challengers', async () => {
+    const day = '2026-12-23'
+    const panel = makePanel(390)
+    const history = makeHistory()
+    const reader = {
+      readPriorHistory: () => Effect.succeed(history),
+      readOneMinBars: () => Effect.succeed(panel),
+    }
+    const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+    const probe = await runScore(
+      day,
+      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: [] }),
+      reader,
+      v59Protocol,
+    )
+    expect(probe.xenonShadowDay?.parity.status).toBe('ok')
+    const detLegs =
+      probe.xenonShadowDay?.parity.status === 'ok' ? probe.xenonShadowDay.parity.parity.theoreticalLegs : []
+    expect(detLegs.length).toBeGreaterThan(0)
+    const openMs = Date.parse(at(day, '14:30'))
+    const makeAuditEval = (
+      id: string,
+      symbol: string,
+      side: 'LONG' | 'SHORT',
+      tag: string,
+      signalMinute: number,
+      delayMs: number,
+    ) => {
+      const barCloseMs = openMs + (signalMinute + 1) * 60_000
+      return {
+        id,
+        cycleId: `${day}-cycle-${signalMinute}`,
+        decisionHash: `hash-${id}`,
+        decisionStatus: 'PLANNED' as const,
+        symbol,
+        side: side === 'LONG' ? OrderSide.Buy : OrderSide.Sell,
+        xenonTag: tag as NonNullable<AuditInput['sessions'][number]['jevEvaluations']>[number]['xenonTag'],
+        admissionMode: 'VETO_ONLY' as const,
+        usable: true,
+        activeAdmitted: true,
+        activeReason: null,
+        convictionAdmitted: false,
+        convictionReason: 'CONVICTION_FILTER',
+        basketDroppedReason: null,
+        barCloseAt: new Date(barCloseMs).toISOString(),
+        decidedAt: new Date(barCloseMs + delayMs).toISOString(),
+      }
+    }
+    const evals = detLegs.flatMap((leg, idx) => [
+      makeAuditEval(`ov-${idx}-s1`, leg.symbol, leg.side, leg.tag, leg.signalMinute, 4_140),
+      makeAuditEval(`ov-${idx}-s2`, leg.symbol, leg.side, leg.tag, leg.signalMinute + 1, 3_840),
+    ])
+    const scored = await runScore(
+      day,
+      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: evals }),
+      reader,
+      v59Protocol,
+    )
+    expect(scored.xenonShadowDay?.parity.status).toBe('ok')
+    if (scored.xenonShadowDay?.parity.status === 'ok') {
+      const p = scored.xenonShadowDay.parity
+      expect(p.parity.v59ApprovalParity?.pairedEvidenceStatus).toBe('MEASURED')
+      expect(p.parity.v59ApprovalParity?.v59GatedCoverageGaps).toEqual([])
+      for (const c of [
+        p.v59ApprovedChallenger,
+        p.v59CausalControlChallenger,
+        p.v59P2SingleLegChallenger,
+        p.v59WinnerHoldChallenger,
+        p.v59P2SingleLegWinnerHoldChallenger,
+        p.v59ReentryGatedChallenger,
+      ]) {
+        expect(c?.status).toBe('MEASURED')
+      }
+    }
+    const learned = learnXenonShadow(null, scored.xenonShadowDay!, '2026-12-24T10:20:00.000Z', 'f'.repeat(40))
+    expect(learned).not.toBeNull()
+    expect(learned!.report.v59PairedSummary?.pairedMeasuredSessions).toBe(1)
+    expect(learned!.report.v59PairedSummary?.partialOrIncompleteSessions).toBe(0)
+  })
 })
