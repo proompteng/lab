@@ -14,7 +14,7 @@ import {
   analyzeProfitability,
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { scorePaperDay } from './paper-results'
 import { makeBaynDailySleevesHandlers } from './restate-daily-sleeves'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
@@ -25,12 +25,14 @@ const { Buy, Sell } = OrderSide
 const strategyProtocol = jevPrograms.JEV_V59.strategyProtocol
 const overnightCash = { cashMicros: '99999740000', reconciledAt: '2026-12-15T10:20:00.000Z' }
 
-const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' = 'semi-first') => {
+const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fill' = 'semi-first') => {
   const empty = scenario === 'empty'
   // Deliberately out of order. The opening leg doesn't consume the first semiconductor slot.
   const plans = [
     ['a', 'SMH', Sell, 47, 'P2_MID_SEMI', TerminalOutcome.Filled],
-    ['b', 'QQQ', Buy, 48, 'P2_MID_ETF', TerminalOutcome.Filled],
+    scenario === 'opening-fill'
+      ? (['b', 'QQQ', Buy, 30, 'F3_W1B_ETF', TerminalOutcome.Filled] as const)
+      : (['b', 'QQQ', Buy, 48, 'P2_MID_ETF', TerminalOutcome.Filled] as const),
     scenario === 'index-first'
       ? (['z', 'QQQ', Buy, 46, 'P2_MID_ETF', TerminalOutcome.Expired] as const)
       : (['z', 'NVDA', Buy, 46, 'P2_MID_SEMI', TerminalOutcome.Expired] as const),
@@ -46,7 +48,7 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' = 'semi-first'
     quantityAtoms,
     signalMicros: '100000000',
     referenceMicros: '100000000',
-    holdMinutes: t === 2 ? 119 : 149,
+    holdMinutes: t === 2 ? 119 : t === 30 ? 90 : 149,
     xenonTag,
     intentTerminalOutcome,
     barCloseAt: at(t),
@@ -182,6 +184,17 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' = 'semi-first'
   }
 }
 
+test('without Rolling keeps the opening profit, its direct fees and all posted fees without requiring quotes', () => {
+  const f = fixture('opening-fill')
+  expect(f.session.market.quotes).toEqual([])
+  expect(measureRollingClusterShadow(f)).toMatchObject({
+    basis: 'FIXED_RECORDED_PATH',
+    grantsLiveCapitalAuthority: false,
+    actualNetRealizedMicros: '-260000',
+    withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '4030000', matchedNetRealizedMicros: '3770000' },
+  })
+})
+
 test('the first-intent control withholds later clusters and ignores ties after the first intent', () => {
   const f = fixture()
   // SMH now comes first. The unfilled NVDA and profitable QQQ tie for second.
@@ -199,6 +212,7 @@ test('a tie across clusters for the earliest intent invalidates only the first-i
   expect(measureRollingClusterShadow({ ...f, clocks: { ...f.clocks, decisions } })).toMatchObject({
     status: 'MEASURED',
     pairedDeltaMicros: '-3970000',
+    withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
     firstIntentOnly: {
       status: 'UNAVAILABLE',
       reason: 'AMBIGUOUS_INTENT_ORDER',
@@ -232,17 +246,24 @@ test('a first expired intent still excludes the next semiconductor short and bot
     ['QQQ', false],
     ['NVDA', true],
   ])
+  expect(day.intents.map((i) => i.entryNotionalMicros)).toEqual(['0', '200000000', '200000000', '0'])
   expect(day.intents[1]).toMatchObject({ directFeesMicros: '30000', realizedMicros: '-4000000' })
   expect(measureRollingClusterShadow(fixture('index-first'))).toMatchObject({
     status: 'MEASURED',
     pairedDeltaMicros: '-3970000',
     matchedNetRealizedMicros: '-4230000',
   })
-  expect(measureRollingClusterShadow(fixture('empty'))).toMatchObject({
+})
+
+test('an idle Rolling session counts as zero while a morning-only session has no Rolling control', () => {
+  const f = fixture('empty')
+  expect(measureRollingClusterShadow({ ...f, strategyProtocol: morningV59.strategyProtocol })).toBeUndefined()
+  expect(measureRollingClusterShadow(f)).toMatchObject({
     status: 'MEASURED',
     rollingIntents: 0,
     pairedDeltaMicros: '0',
     firstIntentOnly: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
+    withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '0', matchedNetRealizedMicros: '0' },
   })
 })
 
@@ -272,14 +293,26 @@ test('a protective OCO stop requires both exit legs to identify its partial entr
     const orders = f.session.orders
       .filter((o) => o.id !== exit.id)
       .map((o) => (o.id === 'a' ? { ...o, quantityAtoms: '3000000000', status: OrderStatus.Canceled } : o))
-    const session = { ...f.session, entries, orders: [...orders, parent, stop] }
+    // Two shares filled out of three. Truncating these fills separately would lose a microdollar.
+    const fills = f.session.fills.flatMap((fill) =>
+      fill.id === 'a'
+        ? [
+            { ...fill, quantityAtoms: '333333333' },
+            { ...fill, id: 'a-rest', quantityAtoms: '1666666667', feeMicros: '0' },
+          ]
+        : [fill],
+    )
+    const session = { ...f.session, entries, orders: [...orders, parent, stop], fills }
     const input = Result.getOrThrow(decodeAuditInput({ ...f.input, sessions: [session] }))
     const episodes: ClosedEpisode[] = []
     const audit = analyzeProfitability(input, (ep) => episodes.push(ep)).sessions[0]!
     return measureRollingClusterShadow({ ...f, session, audit, episodes })
   }
 
-  expect(measure('a', 'a')).toMatchObject({ status: 'MEASURED', pairedDeltaMicros: '4030000' })
+  const partial = measure('a', 'a')
+  expect(partial).toMatchObject({ status: 'MEASURED', pairedDeltaMicros: '4030000' })
+  if (partial?.status !== 'MEASURED') throw Error('missing partial fill')
+  expect(partial.intents[1]).toMatchObject({ filledQuantityAtoms: '2000000000', entryNotionalMicros: '200000000' })
   for (const result of [measure('b', 'a'), measure('a', 'b'), measure(null, 'a'), measure('a', null)]) {
     expect(result).toMatchObject({ status: 'UNAVAILABLE', reason: 'UNVERIFIED_EPISODE', pairedDeltaMicros: null })
   }
@@ -300,17 +333,17 @@ test('fails closed on recording gaps, ambiguous timing, unverified selection, op
     { session: { ...session, orders: session.orders.map((o) => (o.id === 'a-exit' ? { ...o, entryId: 'b' } : o)) } },
     { episodes: episodes.slice(1) },
     { episodes: [...episodes, episodes[0]!] },
+    { session: { ...session, jevEvaluations: [] } },
     { clocks: { ...clocks, entryBindings: new Map() } },
     { clocks: { ...clocks, decisions: new Map(clocks.decisions).set('z', at(47.02)) } },
     { clocks: { ...clocks, decisions: new Map(clocks.decisions).set('a', at(49)) } },
     { session: { ...session, jevEvaluations: session.jevEvaluations!.map((e) => ({ ...e, activeAdmitted: false })) } },
   ]
-  for (const change of missingEvidence)
-    expect(measureRollingClusterShadow({ ...f, ...change })).toMatchObject({
-      status: 'UNAVAILABLE',
-      pairedDeltaMicros: null,
-      matchedNetRealizedMicros: null,
-    })
+  for (const change of missingEvidence) {
+    const result = measureRollingClusterShadow({ ...f, ...change })
+    expect(result).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null, matchedNetRealizedMicros: null })
+    expect(result).not.toHaveProperty('withoutRolling')
+  }
 })
 
 test('the scheduled refresh replaces the provisional result exactly once without changing the official ledger', async () => {
@@ -382,7 +415,11 @@ test('the scheduled refresh replaces the provisional result exactly once without
   expect([...state.keys()].filter((k) => k.startsWith('intraday:'))).toEqual(['intraday:' + date])
   expect(await read()).toMatchObject({
     netRealizedMicros: '-260000',
-    rollingClusterShadow: { status: 'MEASURED', pairedDeltaMicros: '4030000' },
+    rollingClusterShadow: {
+      status: 'MEASURED',
+      pairedDeltaMicros: '4030000',
+      withoutRolling: { status: 'MEASURED', pairedDeltaMicros: '60000', matchedNetRealizedMicros: '-200000' },
+    },
   })
   expect(await handlers.intradayResult(ctx, { session: '2026-12-15' })).toBeNull()
 })
