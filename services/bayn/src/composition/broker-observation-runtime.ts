@@ -63,6 +63,7 @@ import { readProtectionRelease } from '../execution/protection-release'
 import { BrokerEnvironment } from '../broker/identity'
 import {
   coalescingDelayMs,
+  maximumOrderPageHints,
   type BrokerObservationPoll,
   type BrokerObservationRuntime,
 } from '../restate/restate-broker-observations'
@@ -811,6 +812,12 @@ export const acquireBrokerObservationRuntime = (
                   captureClock = yield* Clock.Clock
                   captureWindow = classifyQuarterHourWindow(yield* Clock.currentTimeMillis)
                   captureStartedNanos = captureClock.monotonicTimeNanosUnsafe()
+                  if (pages.orders.length === 0 && reservation.orderPageHints !== undefined) {
+                    pages.orders = reservation.orderPageHints
+                    yield* Effect.annotateCurrentSpan('broker.order_page.restored_hints', pages.orders.length).pipe(
+                      Effect.ignoreCause,
+                    )
+                  }
                   let sessionVerified = false
                   const capture = Effect.gen(function* () {
                     const broker = yield* Ref.get(brokerRuntimes)
@@ -975,6 +982,7 @@ export const acquireBrokerObservationRuntime = (
                     _tag: 'Published',
                     snapshotHash,
                     observedAt: snapshot.observedAt,
+                    orderPageHints: pages.orders.slice(0, maximumOrderPageHints),
                     ...(activityEvidence === undefined ? {} : { activityEvidence }),
                     nextPollNotBeforeMs,
                   } as const

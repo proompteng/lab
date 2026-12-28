@@ -7,13 +7,24 @@ import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import type { BrokerNotification, BrokerNotificationError } from '../broker/notifications'
 import type { BrokerSourceProjectionAttempt } from '../broker/trade-update-projection'
 import type { ExecutionWakeup, ProtectionReleaseReference } from '../execution/events'
-import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import {
+  GitSourceRevisionSchema,
+  Sha256Schema,
+  UtcInstantSchema,
+  UtcSourceTimestampSchema,
+  strictParseOptions,
+} from '../schemas'
 import { parseUtcMillis } from '../time'
 
 const key = 'observation'
 const previousKey = 'polling'
 const budgetKey = 'next-poll-not-before-ms'
 const activityEvidenceKey = 'activity-evidence'
+const orderPageHintsKey = 'order-page-hints'
+export const maximumOrderPageHints = 8
+const validHints = Schema.is(
+  Schema.Array(UtcSourceTimestampSchema).check(Schema.isMinLength(1), Schema.isMaxLength(maximumOrderPageHints)),
+)
 const recoveryDelayMs = 1_000
 export const coalescingDelayMs = 100
 export const brokerObservationMaximumQuotaWaitRetries = 2
@@ -194,6 +205,7 @@ export type BrokerObservationPoll = (
       readonly snapshotHash: string
       readonly observedAt: string
       readonly activityEvidence?: string
+      readonly orderPageHints?: readonly string[]
     }
   | { readonly _tag: 'Invalidated' }
   | { readonly _tag: 'QuotaWait' }
@@ -244,7 +256,11 @@ export interface BrokerObservationRuntime {
   ) => Promise<ProtectionReleaseProbeResult | undefined>
   readonly poll: (
     signal: AbortSignal,
-    reservation: { readonly captureId: string; readonly handoff?: boolean },
+    reservation: {
+      readonly captureId: string
+      readonly handoff?: boolean
+      readonly orderPageHints?: readonly string[]
+    },
   ) => Promise<{
     readonly poll: BrokerObservationPoll
     readonly startedAtMs: number
@@ -310,6 +326,14 @@ export const makeBaynBrokerObservations = (
     reason: 'handoff' | 'activate' | 'refresh',
   ): Promise<{ readonly poll: BrokerObservationPoll; readonly snapshot: BrokerObservationOwnerSnapshot }> => {
     const request = ctx.request()
+    // Cursor timestamps only schedule fresh GETs. Retain them across failed cuts and revision
+    // handoffs separately from the snapshot and its readiness, which must both be re-established.
+    const stored = await ctx.get<unknown>(orderPageHintsKey)
+    const orderPageHints = validHints(stored) ? stored : undefined
+    if (stored !== null && orderPageHints === undefined) {
+      ctx.console.warn('Discarding invalid broker page hints and rereading history from the head')
+      ctx.clear(orderPageHintsKey)
+    }
     let handoff = reason === 'handoff'
     let ownerSnapshot = initialSnapshot
     while (true) {
@@ -317,7 +341,12 @@ export const makeBaynBrokerObservations = (
       try {
         sampled = await ctx.run(
           'capture and publish broker observation',
-          () => runtime.poll(request.attemptCompletedSignal, { captureId: request.id, handoff }),
+          () =>
+            runtime.poll(request.attemptCompletedSignal, {
+              captureId: request.id,
+              handoff,
+              ...(orderPageHints === undefined ? {} : { orderPageHints }),
+            }),
           { maxRetryAttempts: 0 },
         )
       } catch (cause: unknown) {
@@ -337,6 +366,11 @@ export const makeBaynBrokerObservations = (
         }
       }
       if (sampled.poll._tag === 'Published') {
+        const next = sampled.poll.orderPageHints
+        if (validHints(next)) {
+          if (next.length !== orderPageHints?.length || next.some((value, i) => value !== orderPageHints[i]))
+            ctx.set(orderPageHintsKey, next)
+        } else if (orderPageHints !== undefined) ctx.clear(orderPageHintsKey)
         return {
           poll: sampled.poll,
           snapshot: getNextSnapshot(brokerObservationOwnerMachine, ownerSnapshot, { type: 'POLL_PUBLISHED' }),
