@@ -44,6 +44,113 @@ test.each([
 })
 
 describe('executionMandateAllocationCapitalMicros', () => {
+  const disjoint = {
+    accountEquityMicros: 1_000_000_000n,
+    dailyTradedNotionalMicros: 0n,
+    maxGrossExposureMicros: 1_100_000_000n,
+    maxNetExposureMicros: 1_000_000_000n,
+    maxDailyTradedNotionalMicros: null,
+    maxAdverseSlippageBps: 0n,
+    disjointEntry: true,
+    targetWeights: { AMD: 1 },
+    signedTargetWeights: { AMD: 1 },
+    referencePriceMicros: { AMD: '100000000' },
+  }
+
+  test.each([false, true])(
+    'prices a fully covered exit at held value across bracket and normalized OCO groups (short=%s)',
+    (short) => {
+      const positions = [
+        {
+          symbol: 'NVDA',
+          quantityAtoms: short ? '-1000000000' : '1000000000',
+          marketValueMicros: short ? '-100000000' : '100000000',
+        },
+      ]
+      const terms = {
+        symbol: 'NVDA',
+        side: short ? ('BUY' as const) : ('SELL' as const),
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '0',
+        intentId: 'a'.repeat(64),
+      }
+      for (const oco of [false, true]) {
+        const openOrders = [
+          {
+            ...terms,
+            brokerOrderId: 'tp',
+            ...(oco ? {} : { parentBrokerOrderId: 'parent' }),
+            status: 'NEW',
+            limitPriceMicros: short ? '85000000' : '115000000',
+          },
+          {
+            ...terms,
+            brokerOrderId: 'sl',
+            parentBrokerOrderId: oco ? 'tp' : 'parent',
+            status: 'PENDING',
+            limitPriceMicros: short ? '103000000' : '97000000',
+            stopPriceMicros: short ? '102000000' : '98000000',
+          },
+        ]
+        const facts = { ...disjoint, positions, openOrders, signedTargetWeights: { AMD: short ? 1 : -1 } }
+        expect(Result.getOrThrow(executionMandateAllocationCapitalMicros(facts))).toBe(1_000_000_000n)
+        expect(
+          Result.getOrThrow(
+            executionMandateAllocationCapitalMicros({ ...facts, maxGrossExposureMicros: 990_000_000n }),
+          ),
+        ).toBe(890_000_000n)
+      }
+    },
+  )
+
+  test('reserves only the unfilled opening quantity against disjoint gross headroom', () => {
+    const working = {
+      symbol: 'NVDA',
+      side: 'BUY' as const,
+      quantityAtoms: '5000000000',
+      filledQuantityAtoms: '2000000000',
+      limitPriceMicros: '101000000',
+      brokerOrderId: 'entry',
+      status: 'PARTIALLY_FILLED',
+    }
+    const facts = {
+      ...disjoint,
+      maxNetExposureMicros: 2_000_000_000n,
+      positions: [{ symbol: 'NVDA', quantityAtoms: '2000000000', marketValueMicros: '200000000' }],
+    }
+    expect(Result.getOrThrow(executionMandateAllocationCapitalMicros({ ...facts, openOrders: [working] }))).toBe(
+      597_000_000n,
+    )
+    expect(
+      Result.getOrThrow(
+        executionMandateAllocationCapitalMicros({ ...facts, openOrders: [{ ...working, status: 'CANCELED' }] }),
+      ),
+    ).toBe(900_000_000n)
+  })
+
+  test('refuses unbounded working commitments and counts independently executable orders under one intent', () => {
+    const working = {
+      symbol: 'NVDA',
+      side: 'BUY' as const,
+      filledQuantityAtoms: '0',
+      brokerOrderId: 'a',
+      status: 'NEW',
+      intentId: 'retained-intent',
+    }
+    const facts = { ...disjoint, positions: [] }
+    for (const order of [working, { ...working, quantityAtoms: '1000000000' }]) {
+      expect(executionMandateAllocationCapitalMicros({ ...facts, openOrders: [order] })).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'OpenOrderNotionalUnavailable', brokerOrderId: 'a', symbol: 'NVDA' },
+      })
+    }
+    const openOrders = [
+      { ...working, notionalMicros: '120000000' },
+      { ...working, brokerOrderId: 'b', quantityAtoms: '1000000000', limitPriceMicros: '90000000' },
+    ]
+    expect(Result.getOrThrow(executionMandateAllocationCapitalMicros({ ...facts, openOrders }))).toBe(790_000_000n)
+  })
+
   test('uncapped turnover ignores cumulative volume but retains equity, exposure and position validation', () => {
     const facts = {
       accountEquityMicros: 100_000_000_000n,

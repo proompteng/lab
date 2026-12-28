@@ -332,6 +332,7 @@ export const replayFill = async (input: {
               maxNetExposureMicros: policy.maxNetExposureMicros,
               currentDailyTradedNotionalMicros: intent.notionalLimitMicros,
               maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
+              dayStartEquityMicros: reconciledAccount.value.equityMicros,
               peakEquityMicros: reconciledAccount.value.equityMicros,
               maxDrawdownMicros: policy.maxDrawdownMicros,
               ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
