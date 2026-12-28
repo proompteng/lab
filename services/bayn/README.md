@@ -114,6 +114,9 @@ prospective session boundaries, costs, risk, controls and statistical evidence.
 The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
 Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
 expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
+only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
+leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.
 The Rolling Xenon report groups the first selected order of each of the last 20 complete prior sessions
 by symbol in `priorFirstSelectionsBySymbol`. Only matching account and protocol observations enter the
 15-minute markout. Missing or mixed identities return `UNAVAILABLE`. This estimate has no order authority.
