@@ -2158,6 +2158,9 @@ def test_permutation_and_ranking_order_invariant_for_blank_ids_and_reject_ambigu
         _perm([x, x, z])
     with pytest.raises(ValueError, match="Ambiguous duplicate proposal"):
         _perm([x, replace(x), z])
+    # JSON permits both 101 and 101.0 for the same price.
+    with pytest.raises(ValueError, match="Ambiguous duplicate proposal"):
+        _perm([x, replace(x, target_price_usd=101), z])
 
     # Replay ranking must be strictly order-invariant on full primary-key ties with blank proposal_id.
     t1 = replace(

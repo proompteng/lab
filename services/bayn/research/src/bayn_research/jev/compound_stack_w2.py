@@ -1762,7 +1762,7 @@ def replay_compound_portfolio(
                 continue
 
             last_completed_m = math.floor(cur_t) - 1
-            ranked: list[tuple[tuple[float, float, float, float, str, str], float, JevProposalRecord]] = []
+            ranked: list[tuple[tuple[Any, ...], float, JevProposalRecord]] = []
             for p in by_t[cur_t]:
                 if p.stop_bps < cfg.min_plan_stop_bps:
                     skip_counts["PLAN_STOP_FLOOR"] += 1
@@ -2056,31 +2056,20 @@ def _summarize_compound_result(cres: CompoundReplayResult) -> dict[str, Any]:
     }
 
 
+_PROPOSAL_ORDER = ("decision_minute", "symbol", "proposal_id", "direction", "setup")
+_PROPOSAL_FIELDS = _PROPOSAL_ORDER + tuple(f.name for f in fields(JevProposalRecord) if f.name not in _PROPOSAL_ORDER)
+
+
 def _canonical_field_key(value: Any) -> tuple[Any, ...]:
     if value is None:
         return (0,)
-    if isinstance(value, bool):
-        return (1, int(value))
-    if isinstance(value, float):
-        if math.isnan(value):
-            return (2, 1, 0.0)
-        return (2, 0, 0.0 if value == 0.0 else value)
+    if isinstance(value, float) and math.isnan(value):
+        return (2,)
     return (1, value)
 
 
 def _proposal_sort_key(p: JevProposalRecord) -> tuple[Any, ...]:
-    return (
-        _canonical_field_key(p.decision_minute),
-        _canonical_field_key(p.symbol),
-        _canonical_field_key(p.proposal_id),
-        _canonical_field_key(p.direction),
-        _canonical_field_key(p.setup),
-        *(
-            _canonical_field_key(getattr(p, f.name))
-            for f in fields(JevProposalRecord)
-            if f.name not in ("decision_minute", "symbol", "proposal_id", "direction", "setup")
-        ),
-    )
+    return tuple(_canonical_field_key(getattr(p, name)) for name in _PROPOSAL_FIELDS)
 
 
 def _run_compound_loso(
@@ -2204,19 +2193,19 @@ def _run_compound_permutation(
     perm_totals = np.empty(n_draws, dtype=float)
     incomplete_draws = 0
     for draw in range(n_draws):
-        key_lookup: dict[tuple[str, tuple[Any, ...]], float] = {}
+        key_lookup: dict[tuple[str, JevProposalRecord], float] = {}
         for d in eval_dates:
             arr = base_mults[d].copy()
             rng.shuffle(arr)
-            for (k, _p), val in zip(keyed_by_date[d], arr, strict=True):
-                key_lookup[(d, k)] = val
+            for (_, proposal), val in zip(keyed_by_date[d], arr, strict=True):
+                key_lookup[(d, proposal)] = val
 
         def _perm_mfn(
             d: str,
             p: JevProposalRecord,
-            lk: dict[tuple[str, tuple[Any, ...]], float] = key_lookup,
+            lk: dict[tuple[str, JevProposalRecord], float] = key_lookup,
         ) -> float:
-            return lk[(d, _proposal_sort_key(p))]
+            return lk[(d, p)]
 
         draw_res = replay_compound_portfolio(
             proposals_by_date,
