@@ -6,7 +6,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import type { ObjectContext, ObjectSharedContext } from '@restatedev/restate-sdk'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Ref, Result, Schema, Tracer } from 'effect'
+import {
+  Clock,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Redacted,
+  Ref,
+  Result,
+  Schedule,
+  Schema,
+  Tracer,
+} from 'effect'
 import { TestClock } from 'effect/testing'
 import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
 
@@ -542,7 +555,7 @@ const rolloutReadiness = (sql: PgClient.PgClient, store: ReturnType<typeof makeB
       freshness,
     }
   })
-const reserve = (sql: PgClient.PgClient, id: string, at: string) =>
+const reserve = (sql: PgClient.PgClient, id: string, at: string, occurredAt = at) =>
   Effect.gen(function* () {
     yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
     VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${at}) ON CONFLICT DO NOTHING`
@@ -559,7 +572,7 @@ const reserve = (sql: PgClient.PgClient, id: string, at: string) =>
     )
     yield* sql`UPDATE intents SET state = 'IO_STARTED', state_version = 3, updated_at = updated_at + interval '1 millisecond' WHERE intent_id = ${id}`
     yield* sql`INSERT INTO mutation_events (event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type, request_hash, consistency_delay_ms, occurred_at)
-    VALUES (${id}, 'bayn.paper-mutation-event.v1', ${id}, ${id}, 1, 'SUBMIT', 'SUBMIT_STARTED', ${'f'.repeat(64)}, 1000, ${at})`
+    VALUES (${id}, 'bayn.paper-mutation-event.v1', ${id}, ${id}, 1, 'SUBMIT', 'SUBMIT_STARTED', ${'f'.repeat(64)}, 1000, ${occurredAt})`
   })
 
 describePostgres('Durable per-account broker observations', () => {
@@ -3771,7 +3784,15 @@ describePostgres('Durable per-account broker observations', () => {
               "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=$1 AND objid=$2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
               [1_111_578_958, 1],
             )
-            .pipe(Effect.repeat({ until: (rows) => rows[0]?.[0] === true, times: 100 }))
+            .pipe(
+              // Let the other connection reach PostgreSQL while the test's domain clock stays frozen.
+              Effect.repeat({
+                until: (rows) => rows[0]?.[0] === true,
+                times: 100,
+                schedule: Schedule.spaced('5 millis'),
+              }),
+              TestClock.withLive,
+            )
           expect(waiting).toEqual([[true]])
           yield* owner.executeUnprepared('COMMIT', [], undefined)
           expect(yield* Fiber.join(renewal)).toEqual({
@@ -5184,7 +5205,8 @@ describePostgres('Durable per-account broker observations', () => {
         // Place a non-exempt mutation BETWEEN poll_started_at and the exempt terminal RECOVERY_FOUND
         // so the ordered DESC LIMIT 1 probe must skip the exempt newest row and still reject.
         const otherIntentId = '9'.repeat(64)
-        yield* reserve(sql, otherIntentId, afterPoll)
+        // Only the mutation belongs after the poll. Its risk decision must already be valid on the database clock.
+        yield* reserve(sql, otherIntentId, setupAt, afterPoll)
       }
 
       const [obsAfter] = yield* sql<{ available: boolean }>`
