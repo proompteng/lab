@@ -1,7 +1,7 @@
 import { brokerObservationPostgresFixture } from './broker-observation-postgres.test-support'
 import { mock } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Clock, Effect, Exit, Fiber, Layer, Logger, Metric, References } from 'effect'
+import { Cause, Clock, Effect, Exit, Fiber, Layer, Logger, Metric, References, Tracer } from 'effect'
 import { HttpClient } from 'effect/http'
 import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
@@ -14,6 +14,7 @@ import * as actualPostgres from '../db/postgres-client'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
+import { snapshotFailure } from '../reconciliation/broker-reconciler-model'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import { ValkeyCache } from '../valkey-cache'
 import { valkeyFixture } from '../testing/valkey-fixture'
@@ -30,6 +31,14 @@ let publications = 0
 let startedAt = ''
 let generation = 0
 const entered = Promise.withResolvers<void>()
+const polls: Tracer.NativeSpan[] = []
+const tracer = Tracer.make({
+  span(options) {
+    const span = new Tracer.NativeSpan(options)
+    if (span.name === 'bayn.broker.observation.poll') polls.push(span)
+    return span
+  },
+})
 const logs: { message: unknown; annotations: unknown }[] = []
 const logger = Logger.make(({ message, fiber }) => {
   logs.push({ message, annotations: fiber.getRef(References.CurrentLogAnnotations) })
@@ -105,8 +114,8 @@ await mock.module('../broker/alpaca/snapshot-cache', () => ({
             })
           if (mode === 'retryable')
             return yield* observationUnavailable(
-              'pending fill history',
-              undefined,
+              'private wrapper',
+              snapshotFailure('OpenProtectionChildTimeMismatch', 'private detail'),
               BrokerPollFailureReason.SnapshotRejected,
             )
           const failure = new BrokerReadError({
@@ -165,11 +174,13 @@ const result = await Effect.runPromise(
         settlements,
         publications,
         metrics,
+        snapshotReasons: polls.map((span) => span.attributes.get('broker.snapshot_failure_reason')),
       }
     }),
   ).pipe(
     Effect.provideService(ValkeyCache, valkeyFixture().cache),
     Effect.provideService(Metric.MetricRegistry, new Map()),
+    Effect.provideService(Tracer.Tracer, tracer),
     Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
     Effect.provide(TestClock.layer()),
   ),

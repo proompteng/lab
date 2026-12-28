@@ -1613,9 +1613,17 @@ describe('complete open broker order capture', () => {
       { filledQuantityAtoms: '1' },
     ]) {
       const result = await poll({ ...precise, ...change })
-      expect(Result.isFailure(result) && result.failure.pollFailureReason).toBe(
-        BrokerPollFailureReason.SnapshotRejected,
-      )
+      if (Result.isSuccess(result)) throw new Error('Accepted conflicting protection evidence')
+      expect(result.failure).toMatchObject({
+        operation: 'preflight',
+        kind: BrokerReadErrorKind.Timeout,
+        retryable: true,
+      })
+      expect(brokerPollFailureAnnotations(result.failure)).toEqual({
+        'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+        'broker.snapshot_failure_reason':
+          'updatedAt' in change ? 'OpenProtectionChildTimeMismatch' : 'OpenProtectionChildConflict',
+      })
     }
   })
 
@@ -1623,18 +1631,21 @@ describe('complete open broker order capture', () => {
     const f = protectionFixture()
     const updatedAt = '2026-11-13T17:59:00.000000123Z'
     const flatProfit = { ...f.standalone(f.profit), updatedAt }
-    for (const orders of [
-      [f.parent, { ...f.pending, updatedAt }],
-      [{ ...f.parent, legs: [{ ...f.profit, updatedAt }, f.stop] }, f.pending],
-      [f.parent, flatProfit, f.pending],
-    ]) {
+    for (const [orders, reason] of [
+      [[f.parent, { ...f.pending, updatedAt }], 'OpenOrderHistoryRejected'],
+      [[{ ...f.parent, legs: [{ ...f.profit, updatedAt }, f.stop] }, f.pending], 'OpenProtectionChildTimeMismatch'],
+      [[f.parent, flatProfit, f.pending], 'OpenOrderHistoryRejected'],
+    ] as const) {
       f.setOpen(orders)
       await run(
         Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse(at))
           const capture = yield* makeBrokerObservationCapture()
           const failure = yield* capture(f.read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
-          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(brokerPollFailureAnnotations(failure)).toEqual({
+            'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+            'broker.snapshot_failure_reason': reason,
+          })
         }),
       )
     }

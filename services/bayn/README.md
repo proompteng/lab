@@ -490,6 +490,10 @@ Open orders and other ordinary reads retain five-second attempts. The original w
 every retry, response body and validation. Every attempt remains quota-accounted.
 Defects and interruption retain their original failure semantics.
 
+For transport diagnosis, query `bayn.alpaca.read` spans by `broker.operation`, `broker.read.retry_policy`
+and `broker.read.outcome`. The operation and `broker.read.failure_kind` are recorded on completion,
+including failures and interruptions. Count each logical read once, even when a retry succeeded.
+
 During a partial bracket entry, the broker can omit dormant children from the open-order list.
 Bayn checks the visible parent against complete history and reads each missing held child by ID.
 Both children must have zero fills and match the parent terms. The existing protection flow can then cancel
@@ -506,7 +510,10 @@ including lazy acquisition and capture; it does not identify which stage was slo
 includes unstable history; the existing broad `TIMEOUT` kind alone does not establish a network timeout. This diagnostic
 reads only allowlisted data fields from the direct typed reconciliation cause, never messages,
 accessors, payloads or recursively nested causes. Snapshot failures additionally report
-`broker.snapshot_failure_reason`. Fill convergence failures describe only the first rejected
+`broker.snapshot_failure_reason` on the warning and the `bayn.broker.observation.poll` span.
+For open orders, `OpenProtectionChildTimeMismatch` means only time fields differ after the precision check.
+`OpenProtectionChildConflict` means other child terms differ. `OpenOrderHistoryRejected` covers remaining
+local completeness and lineage rejections. Fill convergence failures describe only the first rejected
 member: no matching fill activities, summed fills below or above the order quantity, order versus
 nested leg, and fixed broker order status. These are mismatch observations, not proof of provider
 lag or a root cause; no identifiers, symbols, amounts or quantities are logged. History-change
