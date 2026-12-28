@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import { readiness, readinessWithRetry, shadowEvidence } from './bayn-readiness.mjs'
 
+const statusUrl = 'http://restate.restate.svc.cluster.local:8080/BaynJevRehearsal/daily/status'
+const iso = (time) => new Date(time).toISOString()
 const image = 'registry.ide-newton.ts.net/lab/'
 const digest = 'sha256:' + 'a'.repeat(64)
 const revision = 'b'.repeat(40)
@@ -63,84 +65,137 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
     symbolCount: 17,
   }
   const scheduled = Date.parse(sessionOpen) - 50 * 60_000
-  const job = 'bayn-jev-rehearsal-' + scheduled / 60_000
-  const pod = job + '-abcde'
-  metrics.push(
-    series('kube_cronjob_status_last_schedule_time', scheduled / 1000),
-    series('kube_job_owner', 1, {
-      job_name: job,
-      owner_name: 'bayn-jev-rehearsal',
-      owner_kind: 'CronJob',
-      owner_is_controller: 'true',
-    }),
-    series('kube_job_status_start_time', scheduled / 1000 + 10, { job_name: job }),
-    series('kube_job_status_succeeded', 1, { job_name: job }),
-    series('kube_pod_info', 1, { pod, created_by_kind: 'Job', created_by_name: job }),
-  )
   const stream = { pod: 'bayn-execution-controller-1' }
-  const probe = { check: 'bayn-jev-rehearsal', status: 'PASS', revision, durationMs: 620 }
-  const receipt = { pod, at: scheduled + 15_000 }
-  const query = async (url) =>
-    Response.json({
-      status: 'success',
-      data: {
-        result:
-          String(url).includes('loki') && String(url).includes('bayn-jev-rehearsal')
-            ? [
-                {
-                  stream: { pod: receipt.pod },
-                  values: [[String(BigInt(receipt.at) * 1_000_000n), JSON.stringify(probe)]],
-                },
-              ]
-            : String(url).includes('loki')
-              ? [
-                  {
-                    stream,
-                    values: [['123', JSON.stringify({ annotations: history })]],
-                  },
-                ]
-              : metrics,
-      },
-    })
-  return { now, manifests, revision, metrics, history, stream, probe, receipt, query, scheduled: true }
+  const probe = {
+    check: 'bayn-jev-rehearsal',
+    revision,
+    status: 'PASS',
+    scheduledFor: iso(scheduled),
+    startedAt: iso(scheduled + 10_000),
+    completedAt: iso(scheduled + 10_620),
+    durationMs: 620,
+    usage: { model: 'jev-1.16.0', startedAt: iso(scheduled + 10_100), inputTokens: 300, outputTokens: 25 },
+  }
+  const rehearsal = {
+    enabled: true,
+    sourceRevision: revision,
+    nextScheduledFor: iso(scheduled + 86_400_000),
+    lastReceipt: probe,
+  }
+  const query = async (url) => {
+    if (url === statusUrl) return Response.json(rehearsal)
+    const result = String(url).includes('loki')
+      ? [{ stream, values: [['123', JSON.stringify({ annotations: history })]] }]
+      : metrics
+    return Response.json({ status: 'success', data: { result } })
+  }
+  return { now, manifests, revision, metrics, history, stream, probe, rehearsal, query, scheduled: true }
 }
 
-test('a manual Jev run cannot pass for the automatic rehearsal', async () => {
+test('only a weekday 08:40 Eastern receipt for this exchange session can pass scheduled verification', async () => {
+  for (const open of ['2026-12-26T14:30:00Z', '2026-12-27T14:30:00Z', '2026-12-22T13:30:00Z', '2026-07-01T14:30:00Z']) {
+    await expect(readiness(sample(open))).rejects.toThrow(/scheduled Jev/)
+  }
+  const wrongOpen = sample('2026-12-22T14:31:00Z')
+  Object.assign(wrongOpen.rehearsal, sample().rehearsal)
+  await expect(readiness(wrongOpen)).rejects.toThrow(/scheduled Jev rehearsal session/)
   const s = sample()
-  s.receipt.pod = 'bayn-jev-rehearsal-manual-abcde'
+  s.probe.scheduledFor = '2026-12-22T13:40:00.001Z'
   await expect(readiness(s)).rejects.toThrow(/scheduled Jev/)
+  await expect(readiness({ ...s, scheduled: false })).rejects.toThrow(/scheduled Jev/)
+})
+
+test('a fresh holiday rehearsal can verify manual transport while scheduled readiness stays closed', async () => {
+  const now = Date.parse('2026-12-25T13:45:00Z')
+  const s = sample('2026-12-28T14:30:00Z', now)
+  const today = sample('2026-12-25T14:30:00Z')
+  today.rehearsal.nextScheduledFor = '2026-12-28T13:40:00.000Z'
+  Object.assign(s.rehearsal, today.rehearsal)
+  expect(await readiness(s)).toEqual({ status: 'CLOSED', nextSession: '2026-12-28' })
   expect(await readiness({ ...s, scheduled: false })).toMatchObject({
     status: 'READY',
-    providerTransport: { scheduled: false },
+    providerTransport: { status: 'PASS', scheduled: false, scheduledFor: today.probe.scheduledFor },
   })
 })
 
-test('scheduled Jev requires the exact owner, successful job, start time and matching pod', async () => {
-  for (const name of [
-    'kube_job_owner',
-    'kube_job_status_start_time',
-    'kube_job_status_succeeded',
-    'kube_cronjob_status_last_schedule_time',
+test('a Friday receipt must be rearmed for Monday across both DST transitions', async () => {
+  for (const [open, next] of [
+    ['2026-03-06T14:30:00Z', '2026-03-09T12:40:00.000Z'],
+    ['2026-10-30T13:30:00Z', '2026-11-02T13:40:00.000Z'],
+  ]) {
+    const s = sample(open)
+    s.rehearsal.nextScheduledFor = next
+    expect((await readiness(s)).status).toBe('READY')
+    s.rehearsal.nextScheduledFor = iso(Date.parse(next) + 86_400_000)
+    await expect(readiness(s)).rejects.toThrow(/next Jev rehearsal/)
+  }
+})
+
+test('workflow derives the rehearsal revision from the deployed build on both replicas', async () => {
+  const s = { ...sample(), revision: undefined }
+  expect((await readiness(s)).revision).toBe(revision)
+  s.rehearsal.sourceRevision = 'c'.repeat(40)
+  s.probe.revision = s.rehearsal.sourceRevision
+  await expect(readiness(s)).rejects.toThrow(/Jev rehearsal worker/)
+})
+
+test('a disabled or mismatched rehearsal worker cannot attest a successful receipt', async () => {
+  for (const patch of [
+    { enabled: false },
+    { enabled: 'true' },
+    { sourceRevision: 'c'.repeat(40) },
+    { sourceRevision: null },
+    { lastReceipt: null },
+    { nextScheduledFor: null },
+    { nextScheduledFor: '2026-12-22T13:40:00.000Z' },
   ]) {
     const s = sample()
-    s.metrics.find((row) => row.metric.__name__ === name).value[1] = '0'
-    await expect(readiness(s)).rejects.toThrow(/scheduled Jev/)
+    Object.assign(s.rehearsal, patch)
+    for (const scheduled of [true, false]) {
+      await expect(readiness({ ...s, scheduled })).rejects.toThrow(/Jev rehearsal/)
+    }
   }
-  const s = sample()
-  s.metrics.find((row) => row.metric.__name__ === 'kube_job_owner').metric.owner_name = 'another-probe'
-  await expect(readiness(s)).rejects.toThrow(/scheduled Jev/)
-  const early = sample()
-  early.receipt.at -= 10_000
-  await expect(readiness(early)).rejects.toThrow(/scheduled Jev/)
-  const late = sample()
-  late.receipt.at += 120_000
-  await expect(readiness(late)).rejects.toThrow(/scheduled Jev/)
-  const missingOwner = sample()
-  missingOwner.metrics.splice(
-    missingOwner.metrics.findIndex((row) => row.metric.__name__ === 'kube_job_owner'),
-    1,
-  )
-  await expect(readiness(missingOwner)).rejects.toThrow(/scheduled Jev/)
+})
+
+test('rehearsal requires a timely start, exact duration and a causal provider request', async () => {
+  for (const [delay, duration, valid] of [
+    [0, 1, true],
+    [119_999, 9_999, true],
+    [-1, 620, false],
+    [120_000, 620, false],
+    [0, 0, false],
+    [0, 10_000, false],
+  ]) {
+    const s = sample()
+    const started = Date.parse(s.probe.scheduledFor) + delay
+    Object.assign(s.probe, { startedAt: iso(started), completedAt: iso(started + duration), durationMs: duration })
+    s.probe.usage.startedAt = iso(started)
+    if (valid) expect((await readiness(s)).providerTransport.durationMs).toBe(duration)
+    else await expect(readiness(s)).rejects.toThrow(/Jev rehearsal/)
+  }
+  for (const patch of [
+    { startedAt: '2026-12-22T13:40:09.999Z' },
+    { startedAt: '2026-12-22T13:40:10.621Z' },
+    { model: 'unknown' },
+    { inputTokens: 0 },
+    { outputTokens: 1.5 },
+  ]) {
+    const s = sample()
+    Object.assign(s.probe.usage, patch)
+    await expect(readiness(s)).rejects.toThrow(/Jev rehearsal/)
+  }
+})
+
+test('both checks reject future completion and manual verification expires at exactly 45 minutes', async () => {
+  const open = '2026-12-22T14:30:00Z'
+  const completed = Date.parse(sample(open).probe.completedAt)
+  for (const scheduled of [true, false]) {
+    await expect(readiness({ ...sample(open, completed - 1), scheduled })).rejects.toThrow(/Jev rehearsal/)
+    expect((await readiness({ ...sample(open, completed), scheduled })).status).toBe('READY')
+  }
+  const expiry = completed + 45 * 60_000
+  expect((await readiness({ ...sample(open, expiry - 1), scheduled: false })).status).toBe('READY')
+  await expect(readiness({ ...sample(open, expiry), scheduled: false })).rejects.toThrow(/Jev rehearsal/)
 })
 
 test('exchange session follows the broker calendar on both sides of DST and holidays', async () => {
@@ -193,8 +248,18 @@ test('mismatched Flink image and broker or feed failures never pass', async () =
   }
 })
 
-test('a veto is valid but a failed, expired or different-build Jev rehearsal is not', async () => {
-  for (const patch of [{ status: 'FAIL' }, { durationMs: 10_000 }, { revision: 'c'.repeat(40) }]) {
+test('a valid veto is acceptable, but malformed, failed and different-build receipts fail closed', async () => {
+  for (const patch of [
+    { check: 'manual' },
+    { status: 'FAIL' },
+    { status: 'MISSED' },
+    { status: 'AMBIGUOUS' },
+    { revision: 'c'.repeat(40) },
+    { durationMs: 619 },
+    { startedAt: null },
+    { completedAt: '2026-12-22T13:40:10.620' },
+    { usage: null },
+  ]) {
     const s = sample()
     Object.assign(s.probe, patch)
     await expect(readiness(s)).rejects.toThrow(/Jev rehearsal/)
@@ -405,24 +470,54 @@ test('late scheduled run cannot falsely report CLOSED after a trading session al
   ).rejects.toThrow(/cannot confirm closed/)
 })
 
-test('Xenon history and scheduled Jev Loki queries scope to exact pod names', async () => {
-  const s = sample()
-  const urls = []
-  const query = async (url) => {
-    urls.push(new URL(String(url)))
-    return s.query(url)
+test('only Xenon uses Loki and both preflight modes read only the daily Restate status', async () => {
+  for (const scheduled of [true, false]) {
+    const s = sample()
+    const reads = []
+    const query = async (url, options) => {
+      reads.push({ url: new URL(String(url)), options })
+      return s.query(url)
+    }
+    expect((await readiness({ ...s, scheduled, query })).status).toBe('READY')
+    expect(reads).toHaveLength(3)
+    const [metrics, history, rehearsal] = reads
+    expect(metrics.url.searchParams.get('query')).not.toMatch(/bayn-jev-rehearsal|kube_(cron)?job_/)
+    expect(history.url.pathname).toContain('loki')
+    expect(history.url.searchParams.get('direction')).toBe('backward')
+    expect(history.url.searchParams.get('query')).toContain(
+      'pod=~"bayn-execution-controller-1|bayn-execution-controller-2"',
+    )
+    expect(history.url.searchParams.get('query')).toContain('Xenon history')
+    expect(history.url.searchParams.get('query')).not.toMatch(/draining|bayn-jev-rehearsal/)
+    expect(rehearsal.url.href).toBe(statusUrl)
+    expect(rehearsal.options).toMatchObject({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+      redirect: 'error',
+    })
+    expect(rehearsal.options.signal).toBeInstanceOf(AbortSignal)
   }
-  expect((await readiness({ ...s, query })).status).toBe('READY')
-  const xenonUrl = urls.find((u) => u.pathname.includes('loki') && u.searchParams.get('query')?.includes('Xenon'))
-  expect(xenonUrl?.searchParams.get('direction')).toBe('backward')
-  expect(xenonUrl?.searchParams.get('query')).toContain(
-    'pod=~"bayn-execution-controller-1|bayn-execution-controller-2"',
-  )
-  expect(xenonUrl?.searchParams.get('query')).not.toContain('draining')
-  const jevUrl = urls.find(
-    (u) => u.pathname.includes('loki') && u.searchParams.get('query')?.includes('bayn-jev-rehearsal'),
-  )
-  expect(jevUrl?.searchParams.get('query')).toContain(`pod="${s.receipt.pod}"`)
+})
+
+test('an unavailable or malformed Restate response never falls back to logs or a provider call', async () => {
+  for (const response of [
+    new Response('unavailable', { status: 503 }),
+    new Response('broken JSON'),
+    Response.json(null),
+  ]) {
+    const s = sample()
+    const urls = []
+    const query = async (url) => {
+      urls.push(url)
+      return url === statusUrl ? response : s.query(url)
+    }
+    await expect(readiness({ ...s, query })).rejects.toMatchObject({
+      evidence: { executionReadiness: 'PASS', providerTransport: { status: 'UNVERIFIED', scheduled: true } },
+    })
+    expect(urls).toHaveLength(3)
+    expect(urls.at(-1)).toBe(statusUrl)
+  }
 })
 
 test('premarket workflow enables manual replay only for passed execution on a trusted revision', async () => {
@@ -502,10 +597,10 @@ test('premarket workflow enables manual replay only for passed execution on a tr
     session: '2026-12-28',
     revision,
     executionReadiness: 'PASS',
-    providerTransport: { status: 'PASS', scheduled: true },
   }
   for (const event of ['schedule', 'workflow_dispatch']) {
-    expect(evalJq(event, ready)).toEqual({
+    const providerTransport = { status: 'PASS', scheduled: event === 'schedule' }
+    expect(evalJq(event, { ...ready, providerTransport })).toEqual({
       revision,
       session: '2026-12-28',
       execution_readiness: 'PASS',
@@ -685,7 +780,7 @@ test('readinessWithRetry retries bounded transient flaps without relaxing strict
   let attempt = 0
   const flap = sample()
   const flapQuery = async (url) => {
-    if (!String(url).includes('loki')) {
+    if (String(url).includes('mimir')) {
       attempt += 1
       flap.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status').value[1] = attempt < 3 ? '0' : '1'
     }
@@ -714,13 +809,13 @@ test('readinessWithRetry retries bounded transient flaps without relaxing strict
     expect(sleeps).toEqual([50, 50])
   }
 
-  // Scheduled probe still finishing/scraping at 08:45 retries and passes once receipt lands.
+  // The scheduled check retries the status read while the receipt is missing.
   let probeReads = 0
   const lateProbe = sample()
   const probeQuery = async (url) => {
-    if (String(url).includes('loki') && String(url).includes('bayn-jev-rehearsal')) {
+    if (url === statusUrl) {
       probeReads += 1
-      if (probeReads === 1) return Response.json({ status: 'success', data: { result: [] } })
+      if (probeReads === 1) return Response.json({ ...lateProbe.rehearsal, lastReceipt: null })
     }
     return lateProbe.query(url)
   }
@@ -742,18 +837,12 @@ test('readinessWithRetry retries bounded transient flaps without relaxing strict
   // Manual missing Jev rehearsal fails immediately without retrying and preserves executionReadiness.
   const manual = sample()
   const manualSleeps = []
-  const manualQuery = async (url) => {
-    if (String(url).includes('loki') && String(url).includes('bayn-jev-rehearsal')) {
-      return Response.json({ status: 'success', data: { result: [] } })
-    }
-    return manual.query(url)
-  }
+  manual.rehearsal.lastReceipt = null
   let manualError
   try {
     await readinessWithRetry({
       ...manual,
       scheduled: false,
-      query: manualQuery,
       attempts: 4,
       delayMs: 25,
       sleep: async (ms) => {
@@ -765,6 +854,7 @@ test('readinessWithRetry retries bounded transient flaps without relaxing strict
   }
   expect(manualError?.message).toBe('missing Jev rehearsal')
   expect(manualError?.evidence?.executionReadiness).toBe('PASS')
+  expect(manualError?.evidence?.providerTransport).toEqual({ status: 'UNVERIFIED', scheduled: false })
   expect(manualSleeps).toEqual([])
 
   // Permanent failure (stale revision) fails immediately without retrying.

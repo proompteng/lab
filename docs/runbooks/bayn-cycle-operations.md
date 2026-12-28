@@ -380,14 +380,14 @@ Confirm the current Restate registration's label selector before comparing worke
   Alertmanager inhibits only the duplicate `KafkaDependentDeploymentUnavailable` email for
   `bayn/torghut-ws`. Both rules remain visible. A deployment outage without that feed alert pages independently.
   Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
-  Jev probe sends one synthetic request through the existing restricted proxy and may start through 08:42 and finish
-  by 08:44, so the premarket check stays at 08:45 or later. Check `bayn-jev-rehearsal` logs for the revision, outcome
-  and duration. A valid veto passes. The deterministic replay uses a simulated broker. Readiness keeps strict
-  `torghut_ws_readyz_status == 1` and finite positive `flink_jobmanager_job_uptime`, using bounded read-only retries
-  (4 attempts, 15s apart) for transient flaps or probe scrape lag.
-  The scheduled check joins the expected 08:40 Job to its CronJob owner, start, success and exact log pod.
-  A manually created Job can share the same owner, so verify the scheduled minute in its name and the
-  CronJob's last schedule timestamp. Check the Alloy scheduled Job allowlist if Mimir lacks these series.
+  Jev probe runs in the existing Bayn research worker. Read the shared Restate handler with
+  `POST /BaynJevRehearsal/daily/status` and `{}`. Verify `enabled`, the deployed revision, today's `lastReceipt`
+  and the following weekday's `nextScheduledFor`. The 08:40 New York slot expires at 08:42. The probe sends one
+  synthetic request through the existing proxy. A valid veto passes. A missing, late or ambiguous response
+  does not qualify. Never rerun an ambiguous request. A durable claim prevents a crash from spending twice.
+  The scheduled check requires a successful receipt for this session's slot within the past 45 minutes.
+  The deterministic replay uses a simulated broker. Readiness keeps strict `torghut_ws_readyz_status == 1`
+  and finite positive `flink_jobmanager_job_uptime`, with four read attempts 15 seconds apart for scrape lag.
   After 13:15 UTC, scheduled `CLOSED` results must confirm two-replica agreement on the 13:15 UTC session open so
   late runs after a trading day fail instead of falsely reporting `CLOSED`.
   A manual (`workflow_dispatch`) rerun still fails `preflight` when provider transport is `UNVERIFIED` (requiring a

@@ -4,6 +4,7 @@ const registry = 'registry.ide-newton.ts.net/lab/'
 const metricsUrl = 'http://observability-mimir-gateway.observability.svc/prometheus/api/v1/query'
 const logsUrl = 'http://observability-loki-v3-gateway.observability.svc/loki/api/v1/query_range'
 const ny = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
+const nyClock = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit' })
 const required = ['up', 'bayn_execution_session_ready', 'bayn_broker_execution_eligible', 'bayn_reconciliation_exact']
 const projection = 'bayn_runtime_projection_timestamp_seconds'
 const submissionOpen = 'bayn_execution_session_submission_open_timestamp_seconds'
@@ -16,9 +17,6 @@ const metrics = [
   'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
   'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
   'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
-  'kube_pod_info{namespace="bayn",created_by_kind="Job",created_by_name=~"bayn-jev-rehearsal-[0-9]+"}',
-  'kube_cronjob_status_last_schedule_time{namespace="bayn",cronjob="bayn-jev-rehearsal"}',
-  '{namespace="bayn",job_name=~"bayn-jev-rehearsal-[0-9]+",__name__=~"kube_job_(owner|status_start_time|status_succeeded)"}',
   'container_memory_working_set_bytes{namespace=~"torghut|bayn",pod=~"torghut-ta-.*|torghut-ws-.*|bayn-execution-controller-.*",image=~".*/lab/(bayn|torghut-ws|torghut-ta)@sha256:.*"}',
 ].join(' or ')
 
@@ -58,30 +56,6 @@ async function readSessionOpenAt(query, timeMs) {
     return null
   }
   return open
-}
-
-function scheduledProbe(series, open) {
-  const scheduledAt = open - 50 * 60_000
-  const job = 'bayn-jev-rehearsal-' + scheduledAt / 60_000
-  const jobSample = (name) => series(name).find((row) => row.metric.job_name === job)
-  const owner = jobSample('kube_job_owner')
-  const startedAt = Number(jobSample('kube_job_status_start_time')?.value[1]) * 1000
-  const pod = series('kube_pod_info').find(
-    (row) => row.metric.created_by_kind === 'Job' && row.metric.created_by_name === job,
-  )?.metric.pod
-  assert(
-    series('kube_cronjob_status_last_schedule_time').some((row) => Number(row.value[1]) * 1000 === scheduledAt) &&
-      owner?.metric.owner_kind === 'CronJob' &&
-      owner.metric.owner_name === 'bayn-jev-rehearsal' &&
-      owner.metric.owner_is_controller === 'true' &&
-      Number(owner.value[1]) === 1 &&
-      startedAt >= scheduledAt &&
-      startedAt <= scheduledAt + 120_000 &&
-      Number(jobSample('kube_job_status_succeeded')?.value[1]) === 1 &&
-      pod?.startsWith(job + '-'),
-    'missing or unsuccessful scheduled Jev Job',
-  )
-  return { pod, startedAt }
 }
 
 export async function readiness({ manifests, revision, now = Date.now(), scheduled = false, query = fetch }) {
@@ -202,7 +176,7 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     historySymbolDays: warm.symbolCount * warm.sessionCount,
   }
   try {
-    const providerTransport = await verifyProbe({ series, open, scheduled, query, source, now })
+    const providerTransport = await verifyRehearsal({ open, scheduled, query, source, now })
     return { status: 'READY', ...execution, providerTransport }
   } catch (error) {
     throw Object.assign(error, { evidence: { ...execution, providerTransport: { status: 'UNVERIFIED', scheduled } } })
@@ -215,7 +189,7 @@ const isRetryableReadinessError = (error, scheduled) => {
     message === 'torghut_ws_readyz_status' ||
     message === 'missing or stale IEX quote' ||
     message === 'stale BAYN projection' ||
-    (scheduled && (message === 'missing or unsuccessful scheduled Jev Job' || message === 'missing Jev rehearsal')) ||
+    (scheduled && message === 'missing Jev rehearsal') ||
     /failed with HTTP 5\d\d|incomplete evidence from|fetch failed/i.test(message) ||
     error?.name === 'TimeoutError' ||
     error?.name === 'AbortError'
@@ -240,51 +214,89 @@ export async function readinessWithRetry({
   }
 }
 
-async function verifyProbe({ series, open, scheduled, query, source, now }) {
-  const job = scheduled ? scheduledProbe(series, open) : null
-  const probes = await read(query, logsUrl, {
-    query: `{namespace="bayn",${job ? `pod="${job.pod}"` : 'pod=~"bayn-jev-rehearsal-.*"'}} |= "bayn-jev-rehearsal"`,
-    since: '45m',
-    limit: '1',
-    direction: 'backward',
-  })
-  const latest = probes[0]?.values[0]
-  assert(latest, 'missing Jev rehearsal')
-  const jev = parseJson(latest[1])
-  assert(jev, 'missing Jev rehearsal')
-  const completedAt = Number(latest[0]) / 1e6
-  if (job) {
-    assert(
-      probes[0].stream.pod === job.pod && completedAt >= job.startedAt && completedAt <= job.startedAt + 120_000,
-      'mismatched scheduled Jev receipt',
-    )
-  }
-  const age = now - completedAt
-  assert(
-    age >= 0 &&
-      age < 45 * 60_000 &&
-      jev.check === 'bayn-jev-rehearsal' &&
-      jev.revision === source &&
-      jev.status === 'PASS' &&
-      Number.isFinite(jev.durationMs) &&
-      jev.durationMs > 0 &&
-      jev.durationMs < 10_000,
-    'stale or failed Jev rehearsal',
-  )
-  return { status: 'PASS', scheduled, durationMs: jev.durationMs, ...job }
-}
-
-async function shadowRead(query, service, session) {
-  const path = !session ? 'status' : service === 'BaynV4Shadow' ? 'dayReceipt' : 'results'
-  const response = await query(`http://restate.restate.svc.cluster.local:8080/${service}/iex/${path}`, {
+async function readRestate(query, path, body = {}) {
+  const response = await query(`http://restate.restate.svc.cluster.local:8080/${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(session ? { session } : {}),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(10_000),
     redirect: 'error',
   })
-  assert(response.ok, 'unavailable shadow status')
+  assert(response.status === 200, `${path} failed with HTTP ${response.status}`)
   return response.json()
+}
+
+function rehearsalTime(value) {
+  const ms = Date.parse(value)
+  assert(Number.isFinite(ms) && new Date(ms).toISOString() === value, 'invalid Jev rehearsal timestamp')
+  return ms
+}
+
+function rehearsalSlot(value) {
+  const ms = rehearsalTime(value)
+  // At 08:40 in New York the local and UTC weekdays are identical, including through DST changes.
+  const weekday = new Date(ms).getUTCDay()
+  assert(
+    weekday >= 1 && weekday <= 5 && ms % 60_000 === 0 && nyClock.format(ms) === '08:40',
+    'invalid scheduled Jev rehearsal slot',
+  )
+  return ms
+}
+
+async function verifyRehearsal({ open, scheduled, query, source, now }) {
+  const state = await readRestate(query, 'BaynJevRehearsal/daily/status')
+  assert(state?.enabled === true, 'Jev rehearsal worker disabled')
+  assert(state.sourceRevision === source, 'stale Jev rehearsal worker revision')
+  const receipt = state.lastReceipt
+  assert(receipt, 'missing Jev rehearsal')
+  assert(receipt.check === 'bayn-jev-rehearsal' && receipt.revision === source, 'mismatched Jev rehearsal receipt')
+  if (receipt.status !== 'PASS') {
+    const reason = ['FAIL', 'MISSED', 'AMBIGUOUS'].includes(receipt.status) ? receipt.status : 'UNKNOWN'
+    assert.fail(`Jev rehearsal returned ${reason}`)
+  }
+  const slot = rehearsalSlot(receipt.scheduledFor)
+  if (scheduled) assert(slot === open - 50 * 60_000, 'wrong scheduled Jev rehearsal session')
+  const nextDay = new Date(slot)
+  nextDay.setUTCDate(nextDay.getUTCDate() + (nextDay.getUTCDay() === 5 ? 3 : 1))
+  const next = rehearsalSlot(state.nextScheduledFor)
+  assert(next > now && ny.format(next) === ny.format(nextDay), 'missing next Jev rehearsal')
+  const started = rehearsalTime(receipt.startedAt)
+  const completed = rehearsalTime(receipt.completedAt)
+  const { durationMs, usage } = receipt
+  assert(
+    started >= slot &&
+      started - slot < 120_000 &&
+      durationMs === completed - started &&
+      durationMs > 0 &&
+      durationMs < 10_000 &&
+      completed <= now &&
+      now - completed < 45 * 60_000,
+    'stale or mistimed Jev rehearsal',
+  )
+  const requested = rehearsalTime(usage?.startedAt)
+  assert(
+    requested >= started &&
+      requested <= completed &&
+      usage.model === 'jev-1.16.0' &&
+      Number.isSafeInteger(usage.inputTokens) &&
+      usage.inputTokens > 0 &&
+      Number.isSafeInteger(usage.outputTokens) &&
+      usage.outputTokens > 0,
+    'invalid Jev rehearsal usage',
+  )
+  return {
+    status: 'PASS',
+    scheduled,
+    scheduledFor: receipt.scheduledFor,
+    startedAt: receipt.startedAt,
+    completedAt: receipt.completedAt,
+    durationMs,
+  }
+}
+
+function shadowRead(query, service, session) {
+  const path = !session ? 'status' : service === 'BaynV4Shadow' ? 'dayReceipt' : 'results'
+  return readRestate(query, `${service}/iex/${path}`, session ? { session } : {})
 }
 
 // An evening workflow can start after midnight. Target the last weekday 20:35 New York slot,
