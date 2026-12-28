@@ -1,7 +1,20 @@
 import { createHash } from 'node:crypto'
 import { createGunzip } from 'node:zlib'
 import { NodeStream } from '@effect/platform-node'
-import { Cause, Data, Effect, Exit, FileSystem, Option, Pull, Result, Schema, Semaphore, Stream } from 'effect'
+import {
+  Array as Arr,
+  Cause,
+  Data,
+  Effect,
+  Exit,
+  FileSystem,
+  Option,
+  Pull,
+  Result,
+  Schema,
+  Semaphore,
+  Stream,
+} from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { cryptoMarketProfile } from '../jev/markets'
 import { ModeledAlphaWarmupSchema } from '../market-data/alpaca-history/modeled-alpha-warmup'
@@ -398,7 +411,10 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
     )
       return yield* fail('Source availability bounds are reversed')
     const bounds = new Map(
-      manifest.positions.map((position) => [partitionKey(position.topic, position.partition), position]),
+      manifest.positions.map((position) => [
+        partitionKey(position.topic, position.partition),
+        { ...position, start: BigInt(position.startOffset), end: BigInt(position.endOffsetExclusive) },
+      ]),
     )
     const fs = yield* FileSystem.FileSystem
     // Keep a private, unlinked snapshot open through preflight and execution. Replacing or
@@ -431,7 +447,7 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
       let count = 0
       let firstMs: number | undefined
       let last: HistoricalMarketArrival | undefined
-      const offsets = new Map<string, string>()
+      const offsets = new Map<string, bigint>()
       const stream = Stream.fromPull(
         Effect.succeed(
           snapshot
@@ -452,51 +468,57 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
         }),
         Stream.decodeText({ encoding: 'utf-8' }),
         Stream.splitLines,
-        Stream.mapEffect((line) =>
+        // Decode one bounded stream chunk at a time. The replay clock still publishes each arrival separately.
+        Stream.mapArrayEffect((lines) =>
           Effect.gen(function* () {
-            const json = yield* Effect.try({
-              try: (): unknown => JSON.parse(line),
-              catch: (cause) => fail('Invalid arrival JSON', cause),
-            })
-            const event = yield* decodeArrival(json)
-            if ('receipt' in event && (!original || event.schemaVersion !== 'bayn.original-market-arrival.v2'))
-              return yield* fail('Original receipt export requires a separately qualified capture manifest')
-            if (original) {
-              if (!('schemaVersion' in event) || event.schemaVersion !== 'bayn.original-market-arrival.v2')
-                return yield* fail('Original capture cannot contain legacy arrival records')
-              if (event.receipt.tombstone || event.receipt.reason === 'assignment-invalidated')
-                return yield* fail('Original replay source includes termination of its native consumer epoch')
-              // During replay the consumer projects each event at its visibility boundary.
-              if (validationCursor !== undefined)
-                validationCursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(validationCursor, event))
+            const events: HistoricalMarketArrival[] = []
+            for (const line of lines) {
+              const json = yield* Effect.try({
+                try: (): unknown => JSON.parse(line),
+                catch: (cause) => fail('Invalid arrival JSON', cause),
+              })
+              const event = yield* decodeArrival(json)
+              if ('receipt' in event && (!original || event.schemaVersion !== 'bayn.original-market-arrival.v2'))
+                return yield* fail('Original receipt export requires a separately qualified capture manifest')
+              if (original) {
+                if (!('schemaVersion' in event) || event.schemaVersion !== 'bayn.original-market-arrival.v2')
+                  return yield* fail('Original capture cannot contain legacy arrival records')
+                if (event.receipt.tombstone || event.receipt.reason === 'assignment-invalidated')
+                  return yield* fail('Original replay source includes termination of its native consumer epoch')
+                // During replay the consumer projects each event at its visibility boundary.
+                if (validationCursor !== undefined)
+                  validationCursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(validationCursor, event))
+              }
+              const key = partitionKey(event.record.topic, event.record.partition)
+              const bound = bounds.get(key)
+              const offset = BigInt(event.record.offset)
+              const previous = offsets.get(key)
+              if (bound === undefined || offset < bound.start || offset >= bound.end)
+                return yield* fail('Arrival is outside frozen source partition bounds')
+              if (!original && previous === undefined && offset !== bound.start)
+                return yield* fail('Source omits the first data record of a declared partition cut')
+              // Archive envelopes retain original coordinates, not every record in the underlying Kafka log.
+              // The separately hashed reconstruction receipt explicitly limits completeness to retained rows.
+              if (
+                manifest.transport !== 'archive-reconstruction' &&
+                !original &&
+                previous !== undefined &&
+                offset !== previous + 1n
+              )
+                return yield* fail('Source partition cuts must contain every consecutive source offset')
+              if (
+                (last !== undefined && compareArrivalPositions(arrivalPosition(last), arrivalPosition(event)) > 0) ||
+                (previous !== undefined && (original ? offset < previous : offset <= previous))
+              )
+                return yield* fail('Source arrivals reverse time or repeat/reverse a source coordinate')
+              count++
+              firstMs ??= event.availableAtMs
+              last = event
+              offsets.set(key, offset)
+              events.push(event)
             }
-            const key = partitionKey(event.record.topic, event.record.partition)
-            const bound = bounds.get(key)
-            const offset = BigInt(event.record.offset)
-            const previous = offsets.get(key)
-            if (bound === undefined || offset < BigInt(bound.startOffset) || offset >= BigInt(bound.endOffsetExclusive))
-              return yield* fail('Arrival is outside frozen source partition bounds')
-            if (!original && previous === undefined && offset !== BigInt(bound.startOffset))
-              return yield* fail('Source omits the first data record of a declared partition cut')
-            // Archive envelopes retain original coordinates, not every record in the underlying Kafka log.
-            // The separately hashed reconstruction receipt explicitly limits completeness to retained rows.
-            if (
-              manifest.transport !== 'archive-reconstruction' &&
-              !original &&
-              previous !== undefined &&
-              offset !== BigInt(previous) + 1n
-            )
-              return yield* fail('Source partition cuts must contain every consecutive source offset')
-            if (
-              (last !== undefined && compareArrivalPositions(arrivalPosition(last), arrivalPosition(event)) > 0) ||
-              (previous !== undefined && (original ? offset < BigInt(previous) : offset <= BigInt(previous)))
-            )
-              return yield* fail('Source arrivals reverse time or repeat/reverse a source coordinate')
-            count++
-            firstMs ??= event.availableAtMs
-            last = event
-            offsets.set(key, event.record.offset)
-            return event
+            if (!Arr.isArrayNonEmpty(events)) return yield* fail('Empty replay chunk')
+            return events
           }),
         ),
       )
@@ -508,8 +530,7 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
           manifest.positions.some((bound) =>
             bound.startOffset === bound.endOffsetExclusive
               ? offsets.has(partitionKey(bound.topic, bound.partition))
-              : offsets.get(partitionKey(bound.topic, bound.partition)) !==
-                String(BigInt(bound.endOffsetExclusive) - 1n),
+              : offsets.get(partitionKey(bound.topic, bound.partition)) !== BigInt(bound.endOffsetExclusive) - 1n,
           )) ||
         digest.digest('hex') !== manifest.dataSha256
           ? Effect.fail(fail('Source bytes, record count, or availability bounds differ from the frozen manifest'))
@@ -610,7 +631,7 @@ const openReplay = (tape: Effect.Success<ReturnType<typeof verifyBacktestSource>
           const consumesSource = beforeCut() && (next === undefined ? !ended : next.availableAtMs <= atMs)
           const consume = Effect.gen(function* () {
             while (beforeCut()) {
-              const next = yield* peekNext
+              const next = pending[pendingIndex] ?? (yield* peekNext)
               if (next === undefined || next.availableAtMs > atMs) break
               const advanced = yield* Effect.fromResult(advanceHistoricalMarketCursorWithQuote(cursor, next))
               cursor = advanced.cursor
