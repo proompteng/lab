@@ -12,6 +12,9 @@ const metrics = [
   'bayn_execution_session_condition{namespace="bayn",job="bayn",condition="preopen"}',
   'bayn_authority_effective{namespace="bayn",job="bayn",authority="execution"}',
   'torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}',
+  'torghut_ws_readyz_gate_status{namespace="bayn",service="torghut-ws"}',
+  'torghut_ws_readyz_error_class{namespace="bayn",service="torghut-ws"}',
+  'torghut_ws_market_data_channel{namespace="bayn",service="torghut-ws",feed=~"iex|us",field=~"ready|subscribed_symbol_count"}',
   'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
   'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
   'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
@@ -31,6 +34,90 @@ async function read(query, url, params) {
   const payload = await res.json()
   assert(payload.status === 'success' && !payload.warnings?.length, `incomplete evidence from ${url}`)
   return payload.data.result
+}
+
+function parseJson(line) {
+  try {
+    return JSON.parse(line)
+  } catch {
+    return null
+  }
+}
+
+async function readSessionOpenAt(query, timeMs) {
+  const rows = await read(query, metricsUrl, {
+    query: `${submissionOpen}{namespace="bayn",job="bayn"}`,
+    time: timeMs / 1000,
+  })
+  const openings = rows.filter((row) => row.metric.__name__ === submissionOpen)
+  const open = Number(openings[0]?.value[1]) * 1000
+  if (
+    !Number.isFinite(open) ||
+    open <= 0 ||
+    new Set(openings.map((row) => row.metric.instance)).size !== 2 ||
+    !openings.every((row) => Number(row.value[1]) * 1000 === open)
+  ) {
+    return null
+  }
+  return open
+}
+
+function isPreopenTorghutWsReady(series) {
+  const samples = series('torghut_ws_readyz_status')
+  if (!samples.length) return false
+  const gates = series('torghut_ws_readyz_gate_status')
+  const errors = series('torghut_ws_readyz_error_class')
+  const channels = series('torghut_ws_market_data_channel')
+  return samples.every((sample) => {
+    if (Number(sample.value[1]) > 0) return true
+    const instance = sample.metric.instance
+    const forInstance = (rows) => rows.filter((row) => row.metric.instance === instance)
+    const gateVal = (name) => {
+      const matched = forInstance(gates).filter((row) => row.metric.gate === name)
+      return matched.length === 1 ? Number(matched[0].value[1]) : NaN
+    }
+    if (
+      gateVal('alpaca_ws') !== 1 ||
+      gateVal('kafka') !== 1 ||
+      gateVal('trade_updates') !== 1 ||
+      gateVal('market_data_channels') !== 0
+    ) {
+      return false
+    }
+    const instErrors = forInstance(errors)
+    const starvation = instErrors.filter((row) => row.metric.error_class === 'market_data_channel_starvation')
+    if (
+      starvation.length !== 1 ||
+      Number(starvation[0].value[1]) !== 1 ||
+      !instErrors.every(
+        (row) => row.metric.error_class === 'market_data_channel_starvation' || Number(row.value[1]) === 0,
+      )
+    ) {
+      return false
+    }
+    const instReady = forInstance(channels).filter((row) => row.metric.field === 'ready')
+    const iexQuotes = instReady.filter((row) => row.metric.feed === 'iex' && row.metric.channel === 'quotes')
+    const iexBars = instReady.filter((row) => row.metric.feed === 'iex' && row.metric.channel === 'bars')
+    const iexTrades = instReady.filter((row) => row.metric.feed === 'iex' && row.metric.channel === 'trades')
+    const usChannels = instReady.filter((row) => row.metric.feed === 'us')
+    const iexQuotesSub = forInstance(channels).filter(
+      (row) => row.metric.feed === 'iex' && row.metric.channel === 'quotes' && row.metric.field === 'subscribed_symbol_count',
+    )
+    return (
+      iexQuotes.length === 1 &&
+      Number(iexQuotes[0].value[1]) === 0 &&
+      iexBars.length === 1 &&
+      Number(iexBars[0].value[1]) === 1 &&
+      iexTrades.length === 1 &&
+      Number(iexTrades[0].value[1]) === 1 &&
+      usChannels.length > 0 &&
+      instReady.every(
+        (row) => (row.metric.feed === 'iex' && row.metric.channel === 'quotes') || Number(row.value[1]) === 1,
+      ) &&
+      iexQuotesSub.length === 1 &&
+      Number(iexQuotesSub[0].value[1]) > 0
+    )
+  })
 }
 
 function scheduledProbe(series, open) {
@@ -85,7 +172,16 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
   const open = value(submissionOpen) * 1000
   assert(open > now, 'missing or expired exchange session')
   const session = ny.format(open)
-  if (scheduled && session !== ny.format(now)) return { status: 'CLOSED', nextSession: session }
+  const today = ny.format(now)
+  if (scheduled && session !== today) {
+    const preopenAnchor = Date.parse(today + 'T13:15:00Z')
+    if (now > preopenAnchor) {
+      const anchored = await readSessionOpenAt(query, preopenAnchor)
+      assert(anchored !== null, `cannot confirm closed exchange session for ${today}`)
+      assert(ny.format(anchored) > today, `missed exchange session ${today}`)
+    }
+    return { status: 'CLOSED', nextSession: session }
+  }
   const expected = {}
   const images = series('container_memory_working_set_bytes').map((row) => row.metric)
   const workers = new Set(series('kube_pod_info').map((row) => row.metric.pod))
@@ -116,18 +212,19 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       ),
     'stale BAYN revision',
   )
-  for (const name of ['torghut_ws_readyz_status', 'flink_jobmanager_job_uptime']) {
-    const samples = series(name)
-    assert(samples.length && samples.every((row) => Number(row.value[1]) > 0), name)
-  }
+  assert(isPreopenTorghutWsReady(series), 'torghut_ws_readyz_status')
+  const flinkUptime = series('flink_jobmanager_job_uptime')
+  assert(flinkUptime.length && flinkUptime.every((row) => Number(row.value[1]) > 0), 'flink_jobmanager_job_uptime')
+  const podFilter = [...pods].toSorted().join('|')
   const streams = await read(query, logsUrl, {
-    query: `{namespace="bayn",pod=~"bayn-execution-controller-.*"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
+    query: `{namespace="bayn",pod=~"${podFilter}"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
     since: '120h',
     limit: '100',
+    direction: 'backward',
   })
   const warm = streams
     .filter(({ stream }) => pods.has(stream.pod))
-    .flatMap(({ values }) => values.map(([, line]) => JSON.parse(line).annotations))
+    .flatMap(({ values }) => values.map(([, line]) => parseJson(line)?.annotations))
     .find(
       (a) =>
         a?.sessionDate === session &&
@@ -155,14 +252,15 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
 async function verifyProbe({ series, open, scheduled, query, source, now }) {
   const job = scheduled ? scheduledProbe(series, open) : null
   const probes = await read(query, logsUrl, {
-    query: `{namespace="bayn",pod=~"${job?.pod ?? 'bayn-jev-rehearsal-.*'}"} |= "bayn-jev-rehearsal"`,
+    query: `{namespace="bayn",${job ? `pod="${job.pod}"` : 'pod=~"bayn-jev-rehearsal-.*"'}} |= "bayn-jev-rehearsal"`,
     since: '45m',
     limit: '1',
     direction: 'backward',
   })
   const latest = probes[0]?.values[0]
   assert(latest, 'missing Jev rehearsal')
-  const jev = JSON.parse(latest[1])
+  const jev = parseJson(latest[1])
+  assert(jev, 'missing Jev rehearsal')
   const completedAt = Number(latest[0]) / 1e6
   if (job) {
     assert(
@@ -201,17 +299,8 @@ async function shadowRead(query, service, session) {
 export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
   const session = ny.format(now)
   // Both winter and summer sessions are still pre-open at 13:15 UTC.
-  const rows = await read(query, metricsUrl, {
-    query: `${submissionOpen}{namespace="bayn",job="bayn"}`,
-    time: Math.min(now, Date.parse(session + 'T13:15:00Z')) / 1000,
-  }).catch(() => [])
-  const openings = rows.filter((row) => row.metric.__name__ === submissionOpen)
-  const open = Number(openings[0]?.value[1]) * 1000
-  const verified =
-    Number.isFinite(open) &&
-    new Set(openings.map((row) => row.metric.instance)).size === 2 &&
-    openings.every((row) => Number(row.value[1]) * 1000 === open) &&
-    ny.format(open) >= session
+  const open = await readSessionOpenAt(query, Math.min(now, Date.parse(session + 'T13:15:00Z'))).catch(() => null)
+  const verified = open !== null && ny.format(open) >= session
   if (verified && ny.format(open) !== session) return { status: 'CLOSED', session }
 
   const check = async (service) => {
@@ -219,7 +308,7 @@ export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
     const data = await shadowRead(query, service)
     if (data.fault) return 'FAULT_' + data.fault.stage
     if (!verified) return 'UNVERIFIED_SESSION'
-    if (now >= open + 10 * 3_600_000) {
+    const verifyReceipt = async () => {
       if ((v4 ? data.latestReceipt?.date : data.latest) !== session) return 'STALE_RECEIPT'
       const result = await shadowRead(query, service, session)
       if (v4) {
@@ -236,6 +325,16 @@ export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
         result.comparison.eligible === result.comparison.matched
         ? 'COMPLETE'
         : 'INCOMPLETE'
+    }
+    if (now >= open + 10 * 3_600_000) return verifyReceipt()
+    const currentSession = v4 ? data.session : data.day?.session
+    if (
+      now >= open &&
+      typeof currentSession === 'string' &&
+      currentSession > session &&
+      (v4 ? data.latestReceipt?.date : data.latest) === session
+    ) {
+      return verifyReceipt()
     }
     if (
       (v4 ? data.session : data.day?.session) !== session ||

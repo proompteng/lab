@@ -2,7 +2,7 @@ name: BAYN premarket
 
 on:
   schedule:
-    - cron: '45 8 * * 1-5'
+    - cron: '43 8 * * 1-5'
       timezone: America/New_York
   workflow_dispatch:
 
@@ -74,7 +74,10 @@ jobs:
           set -euo pipefail
           bash services/bayn/scripts/test-market-data-replay.sh --session | tee "$RUNNER_TEMP/replay.log"
           grep -E '^\{"scenario"|^Replay fill' "$RUNNER_TEMP/replay.log" >> "$GITHUB_STEP_SUMMARY"
-          echo '{"strategyEvidence":"SIMULATED_REPLAY_PASS"}' >> "$GITHUB_STEP_SUMMARY"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            [[ $(date +%s) -lt $(TZ=America/New_York date -d "$SESSION 09:25" +%s) ]]
+            if [[ $(date +%s) -ge $(TZ=America/New_York date -d "$SESSION 09:25" +%s) ]]; then
+              echo '{"strategyEvidence":"MISSED_PREOPEN_DEADLINE"}' | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              exit 1
+            fi
           fi
+          echo '{"strategyEvidence":"SIMULATED_REPLAY_PASS"}' >> "$GITHUB_STEP_SUMMARY"

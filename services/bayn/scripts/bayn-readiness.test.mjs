@@ -287,3 +287,176 @@ test('missing broker telemetry cannot hide a shadow calendar fault', async () =>
     intraday: 'UNVERIFIED_SESSION',
   })
 })
+
+test('late scheduled run cannot falsely report CLOSED after a trading session already opened', async () => {
+  const makeQuery = (base, anchoredRows) => async (url) => {
+    const parsed = new URL(String(url))
+    if (parsed.pathname.includes('/prometheus/') && parsed.searchParams.has('time')) {
+      return Response.json({ status: 'success', data: { result: anchoredRows } })
+    }
+    return base.query(url)
+  }
+  const makeAnchor = (openIso, nowMs) =>
+    ['a', 'b'].map((instance) => ({
+      metric: { __name__: 'bayn_execution_session_submission_open_timestamp_seconds', instance },
+      value: [nowMs / 1000, String(Date.parse(openIso) / 1000)],
+    }))
+
+  const dec24Now = Date.parse('2026-12-24T19:41:07Z')
+  const missed = sample('2026-12-28T14:30:00Z', dec24Now)
+  await expect(
+    readiness({ ...missed, query: makeQuery(missed, makeAnchor('2026-12-24T14:30:00Z', dec24Now)) }),
+  ).rejects.toThrow(/missed exchange session 2026-12-24/)
+
+  const dec25Now = Date.parse('2026-12-25T19:59:38Z')
+  const holiday = sample('2026-12-28T14:30:00Z', dec25Now)
+  expect(
+    await readiness({ ...holiday, query: makeQuery(holiday, makeAnchor('2026-12-28T14:30:00Z', dec25Now)) }),
+  ).toMatchObject({ status: 'CLOSED', nextSession: '2026-12-28' })
+
+  await expect(readiness({ ...missed, query: makeQuery(missed, []) })).rejects.toThrow(/cannot confirm closed/)
+  await expect(
+    readiness({ ...missed, query: makeQuery(missed, makeAnchor('2026-12-24T14:30:00Z', dec24Now).slice(0, 1)) }),
+  ).rejects.toThrow(/cannot confirm closed/)
+})
+
+test('pre-open torghut-ws IEX quote silence passes only when every other gate and channel is healthy', async () => {
+  const withPreopenWs = () => {
+    const s = sample()
+    const series = (__name__, value, labels = {}) => ({
+      metric: { __name__, instance: 'ws-1', ...labels },
+      value: [s.now / 1000, String(value)],
+    })
+    const ws = s.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status')
+    ws.metric.instance = 'ws-1'
+    ws.value[1] = '0'
+    s.metrics.push(
+      series('torghut_ws_readyz_gate_status', 1, { gate: 'alpaca_ws' }),
+      series('torghut_ws_readyz_gate_status', 1, { gate: 'kafka' }),
+      series('torghut_ws_readyz_gate_status', 1, { gate: 'trade_updates' }),
+      series('torghut_ws_readyz_gate_status', 0, { gate: 'market_data_channels' }),
+      series('torghut_ws_readyz_error_class', 1, { error_class: 'market_data_channel_starvation' }),
+      series('torghut_ws_readyz_error_class', 0, { error_class: 'kafka_metadata_timeout' }),
+      series('torghut_ws_market_data_channel', 0, { feed: 'iex', channel: 'quotes', field: 'ready' }),
+      series('torghut_ws_market_data_channel', 7, { feed: 'iex', channel: 'quotes', field: 'subscribed_symbol_count' }),
+      series('torghut_ws_market_data_channel', 1, { feed: 'iex', channel: 'bars', field: 'ready' }),
+      series('torghut_ws_market_data_channel', 1, { feed: 'iex', channel: 'trades', field: 'ready' }),
+      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'bars', field: 'ready' }),
+      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'quotes', field: 'ready' }),
+      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'trades', field: 'ready' }),
+      series('torghut_ws_market_data_channel', 1, { feed: 'us', channel: 'orderbooks', field: 'ready' }),
+    )
+    return s
+  }
+
+  expect(await readiness(withPreopenWs())).toMatchObject({ status: 'READY' })
+
+  const mutations = [
+    (m) => m.find((r) => r.metric.gate === 'alpaca_ws'),
+    (m) => m.find((r) => r.metric.gate === 'kafka'),
+    (m) => m.find((r) => r.metric.gate === 'trade_updates'),
+    (m) => m.find((r) => r.metric.error_class === 'kafka_metadata_timeout'),
+    (m) => m.find((r) => r.metric.feed === 'iex' && r.metric.channel === 'bars' && r.metric.field === 'ready'),
+    (m) => m.find((r) => r.metric.feed === 'us' && r.metric.channel === 'quotes' && r.metric.field === 'ready'),
+    (m) =>
+      m.find(
+        (r) => r.metric.feed === 'iex' && r.metric.channel === 'quotes' && r.metric.field === 'subscribed_symbol_count',
+      ),
+  ]
+  for (const pick of mutations) {
+    const s = withPreopenWs()
+    const target = pick(s.metrics)
+    target.value[1] = target.metric.error_class ? '1' : '0'
+    await expect(readiness(s)).rejects.toThrow(/torghut_ws_readyz_status/)
+  }
+})
+
+test('Xenon history and scheduled Jev Loki queries scope to exact pod names', async () => {
+  const s = sample()
+  const urls = []
+  const query = async (url) => {
+    urls.push(new URL(String(url)))
+    return s.query(url)
+  }
+  expect((await readiness({ ...s, query })).status).toBe('READY')
+  const xenonUrl = urls.find((u) => u.pathname.includes('loki') && u.searchParams.get('query')?.includes('Xenon'))
+  expect(xenonUrl?.searchParams.get('direction')).toBe('backward')
+  expect(xenonUrl?.searchParams.get('query')).toContain('pod=~"bayn-execution-controller-1|bayn-execution-controller-2"')
+  expect(xenonUrl?.searchParams.get('query')).not.toContain('draining')
+  const jevUrl = urls.find(
+    (u) => u.pathname.includes('loki') && u.searchParams.get('query')?.includes('bayn-jev-rehearsal'),
+  )
+  expect(jevUrl?.searchParams.get('query')).toContain(`pod="${s.receipt.pod}"`)
+})
+
+test('shadow evidence accepts complete early-close rollovers and rejects unverified ones', async () => {
+  const open = Date.parse('2026-12-24T14:30:00Z')
+  const session = '2026-12-24'
+  const hash = 'a'.repeat(64)
+  const v4 = {
+    fault: null,
+    session: '2026-12-28',
+    openAt: '2026-12-28T14:30:00.000Z',
+    nextTickAt: '2026-12-28T14:10:00.000Z',
+    warmedUpBeforeOpen: false,
+    baselineHash: null,
+    latestReceipt: { date: session, auditComplete: true },
+  }
+  const intraday = {
+    fault: null,
+    day: { session: '2026-12-28', openMs: Date.parse('2026-12-28T14:30:00Z') },
+    next: Date.parse('2026-12-28T14:15:00Z'),
+    historyHash: null,
+    latest: session,
+  }
+  const v4Receipt = { date: session, evaluationComplete: true, auditComplete: true, warmedUpBeforeOpen: true }
+  const results = { session, complete: true, comparison: { matched: 0, eligible: 0 } }
+  const makeQuery = () => async (url) => {
+    if (url.includes('mimir')) {
+      return Response.json({
+        status: 'success',
+        data: {
+          result: ['a', 'b'].map((instance) => ({
+            metric: { __name__: 'bayn_execution_session_submission_open_timestamp_seconds', instance },
+            value: [open / 1000, String(open / 1000)],
+          })),
+        },
+      })
+    }
+    if (url.endsWith('/dayReceipt')) return Response.json(v4Receipt)
+    if (url.includes('BaynV4Shadow')) return Response.json(v4)
+    if (url.endsWith('/results')) return Response.json(results)
+    return Response.json(intraday)
+  }
+
+  const afterEarlyClose = Date.parse('2026-12-24T19:41:08Z')
+  expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toEqual({
+    status: 'PASS',
+    session,
+    v4: 'COMPLETE',
+    intraday: 'COMPLETE',
+  })
+
+  v4Receipt.evaluationComplete = false
+  expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toMatchObject({
+    status: 'WARNING',
+    v4: 'INCOMPLETE',
+    intraday: 'COMPLETE',
+  })
+
+  v4Receipt.evaluationComplete = true
+  v4.latestReceipt.date = '2026-12-23'
+  expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toMatchObject({
+    status: 'WARNING',
+    v4: 'STALE_SESSION',
+    intraday: 'COMPLETE',
+  })
+
+  v4.latestReceipt.date = session
+  v4.baselineHash = hash
+  expect(await shadowEvidence({ now: open - 5 * 60_000, query: makeQuery() })).toMatchObject({
+    status: 'WARNING',
+    v4: 'STALE_SESSION',
+    intraday: 'STALE_SESSION',
+  })
+})
