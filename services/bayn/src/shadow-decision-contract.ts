@@ -1113,69 +1113,6 @@ export const decodeExecutionDecisionDocument = (
   )
 }
 
-interface RegisteredJevDecodeContext {
-  readonly protocol: JevProtocol
-  readonly capture: { readonly target: object | undefined; readonly targetHash: string | undefined }
-}
-
-const registeredJevProtocolSchemaCache = new WeakMap<
-  JevProtocol,
-  {
-    readonly protocol: JevProtocol
-    readonly decode: (input: unknown) => Result.Result<ExecutionDecisionDocument, Schema.SchemaError>
-  }
->()
-
-let activeRegisteredJevDecodeContext: RegisteredJevDecodeContext | undefined
-
-const registeredJevExecutionSchema = ExecutionDecisionDocumentBaseSchema.check(
-  Schema.makeFilter((document) => {
-    const ctx = activeRegisteredJevDecodeContext
-    if (ctx === undefined) {
-      return [{ path: ['bindings', 'strategyProtocolHash'], issue: 'missing registered Jev protocol context' }]
-    }
-    const issues = [...executionMaterialIssues(document, ctx.protocol, ctx.capture)]
-    if (
-      document.bindings.strategyName !== 'jev' ||
-      !recordedJevProtocolIdentityMatches(ctx.protocol, document.bindings.strategyProtocolHash, ctx.protocol)
-    ) {
-      issues.push({
-        path: ['bindings', 'strategyProtocolHash'],
-        issue: 'must match the preregistered Jev protocol identity',
-      })
-    }
-    const { contentHash, ...material } = document
-    const expectedHash = canonicalHashV1Result(material)
-    if (Result.isFailure(expectedHash) || expectedHash.success !== contentHash) {
-      issues.push({ path: ['contentHash'], issue: 'must match the canonical execution decision material' })
-    }
-    return issues
-  }),
-)
-
-const decodeRegisteredJevSchema = Schema.decodeUnknownResult(registeredJevExecutionSchema, strictParseOptions)
-
-const resolveRegisteredJevProtocol = (
-  expectedProtocol: JevProtocol,
-): Result.Result<
-  {
-    readonly protocol: JevProtocol
-    readonly decode: (input: unknown) => Result.Result<ExecutionDecisionDocument, Schema.SchemaError>
-  },
-  ShadowDecisionContractFailure
-> => {
-  const cached = registeredJevProtocolSchemaCache.get(expectedProtocol)
-  if (cached !== undefined) return Result.succeed(cached)
-  return decodeChartJevProtocol(expectedProtocol).pipe(
-    Result.mapError((cause) => decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause)),
-    Result.map((protocol) => {
-      const entry = { protocol, decode: decodeRegisteredJevSchema }
-      if (Object.isFrozen(expectedProtocol)) registeredJevProtocolSchemaCache.set(expectedProtocol, entry)
-      return entry
-    }),
-  )
-}
-
 export interface DecodedRegisteredJevExecutionDecision {
   readonly document: ExecutionDecisionDocument
   readonly verifiedJevEvidence: VerifiedJevDecisionEvidence | undefined
@@ -1187,15 +1124,31 @@ export const decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence = (
   expectedProtocol: JevProtocol,
 ): Result.Result<DecodedRegisteredJevExecutionDecision, ShadowDecisionContractFailure> =>
   Result.gen(function* () {
-    const { protocol, decode } = yield* resolveRegisteredJevProtocol(expectedProtocol)
+    const protocol = yield* Result.mapError(decodeChartJevProtocol(expectedProtocol), (cause) =>
+      decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause),
+    )
     const { result, capture } = withVerifiedJevTargetCapture((jevCapture) => {
-      const previous = activeRegisteredJevDecodeContext
-      activeRegisteredJevDecodeContext = { protocol, capture: jevCapture }
-      try {
-        return decode(input)
-      } finally {
-        activeRegisteredJevDecodeContext = previous
-      }
+      const schema = ExecutionDecisionDocumentBaseSchema.check(
+        Schema.makeFilter((document) => {
+          const issues = [...executionMaterialIssues(document, protocol, jevCapture)]
+          if (
+            document.bindings.strategyName !== 'jev' ||
+            !recordedJevProtocolIdentityMatches(protocol, document.bindings.strategyProtocolHash, protocol)
+          ) {
+            issues.push({
+              path: ['bindings', 'strategyProtocolHash'],
+              issue: 'must match the preregistered Jev protocol identity',
+            })
+          }
+          const { contentHash, ...material } = document
+          const expectedHash = canonicalHashV1Result(material)
+          if (Result.isFailure(expectedHash) || expectedHash.success !== contentHash) {
+            issues.push({ path: ['contentHash'], issue: 'must match the canonical execution decision material' })
+          }
+          return issues
+        }),
+      )
+      return Schema.decodeUnknownResult(schema, strictParseOptions)(input)
     })
     const document = yield* Result.mapError(result, (cause) =>
       decodeDocumentFailure(

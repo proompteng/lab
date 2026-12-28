@@ -1282,6 +1282,16 @@ export type DecisionWorkerReply = { readonly id: number } & (
 
 const minWorkerRefCount = 4
 const maxDecisionWorkers = 8
+const decisionWorkerLimits = { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
+const decisionWorkerBytes = Object.values(decisionWorkerLimits).reduce((sum, size) => sum + size, 0) * 1024 ** 2
+
+export const auditDecisionWorkerCount = (rows: number, cpus: number, availableBytes: number): number => {
+  // Leave one worker's worth of headroom for the reader, including in-flight batches and structured clones.
+  const slots = Math.floor(availableBytes / decisionWorkerBytes) - 1
+  const count = Math.min(cpus, maxDecisionWorkers, rows, slots)
+  return rows >= minWorkerRefCount && count > 1 ? count : 0
+}
+
 const decisionWorkerUrl = new URL(
   import.meta.url.endsWith('.ts')
     ? './live-profitability-audit-decision-worker.ts'
@@ -1322,7 +1332,7 @@ const makeDecisionWorkerPool = (workerCount: number) =>
           new Worker(decisionWorkerUrl, {
             name: 'bayn-audit-decision-worker',
             env: {},
-            resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 },
+            resourceLimits: decisionWorkerLimits,
           }),
         catch: (cause) =>
           new AuditScopeError({
@@ -1437,12 +1447,11 @@ const readDecisions = (
         entries.push(...projected.entries)
       }
 
-      const useWorkers =
-        refs.length >= minWorkerRefCount && decisionWorkerPath !== null && existsSync(decisionWorkerPath)
-      const workerCount = useWorkers
-        ? Math.min(Math.max(1, availableParallelism()), maxDecisionWorkers, refs.length)
-        : 0
-      const pool = useWorkers && workerCount > 1 ? yield* makeDecisionWorkerPool(workerCount) : null
+      const workerCount =
+        decisionWorkerPath !== null && existsSync(decisionWorkerPath)
+          ? auditDecisionWorkerCount(refs.length, availableParallelism(), process.availableMemory())
+          : 0
+      const pool = workerCount > 0 ? yield* makeDecisionWorkerPool(workerCount) : null
       const maxInFlight = pool === null ? 0 : workerCount * 2
       const inFlight: Fiber.Fiber<ProjectedAuditDecision, AuditScopeError>[] = []
 

@@ -35,6 +35,7 @@ import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-suppor
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import {
+  auditDecisionWorkerCount,
   projectAuditDecisionRow,
   readProfitability,
   readTimedProfitability,
@@ -1971,6 +1972,16 @@ test('evaluates compositeReversalDriftShadowCandidate on retained non-Xenon JEV_
     rejectedByKind: { POST_OBSERVATION_REVERSAL: 1 },
     rejectedUnfilledEntries: 1,
   })
+})
+
+test('audit parallelism respects available memory as well as cores and retained rows', () => {
+  const MiB = 1024 ** 2
+  expect(auditDecisionWorkerCount(24, 4, 512 * MiB)).toBe(0)
+  expect(auditDecisionWorkerCount(24, 4, 2048 * MiB)).toBe(2)
+  expect(auditDecisionWorkerCount(24, 1, 8192 * MiB)).toBe(0)
+  expect(auditDecisionWorkerCount(3, 4, 8192 * MiB)).toBe(0)
+  expect(auditDecisionWorkerCount(4, 16, 8192 * MiB)).toBe(4)
+  expect(auditDecisionWorkerCount(24, 16, 8192 * MiB)).toBe(8)
 })
 
 test('worker-pool readDecisions matches inline projectAuditDecisionRow across mixed JEV_V59 rows and rejects tampered payloads', async () => {
