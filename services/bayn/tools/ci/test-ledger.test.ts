@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 
-import { executeInferenceGroup, inferenceExecutionWaves, ledgerGroups } from '@/tools/ci/test-ledger'
+import {
+  compositeLedgerGroups,
+  executeCompositeLatencyInferenceGroup,
+  executeInferenceGroup,
+  inferenceExecutionWaves,
+  ledgerGroups,
+} from '@/tools/ci/test-ledger'
 
 describe('ledger CI group orchestration', () => {
   test('retains every required integration file across the six ledger groups', () => {
@@ -69,5 +75,51 @@ describe('ledger CI group orchestration', () => {
       files === inferenceExecutionWaves.concurrentTracks[1] ? 5 : 0,
     )
     expect(isolatedFailure).toBe(5)
+  })
+
+  test('composite latency-non-trading-and-inference runs inference before latency-non-trading and fails closed', async () => {
+    expect(compositeLedgerGroups['latency-non-trading-and-inference']).toEqual(['inference', 'latency-non-trading'])
+    const combinedFiles = compositeLedgerGroups['latency-non-trading-and-inference'].flatMap(
+      (name) => ledgerGroups[name],
+    )
+    expect(new Set(combinedFiles).size).toBe(combinedFiles.length)
+    expect(combinedFiles).toHaveLength(ledgerGroups.inference.length + ledgerGroups['latency-non-trading'].length)
+
+    const order: string[] = []
+    expect(
+      await executeCompositeLatencyInferenceGroup({
+        runInference: async () => {
+          order.push('inference')
+          return 0
+        },
+        runLatencyNonTrading: async () => {
+          order.push('latency-non-trading')
+          return 0
+        },
+      }),
+    ).toBe(0)
+    expect(order).toEqual(['inference', 'latency-non-trading'])
+
+    const stopOrder: string[] = []
+    expect(
+      await executeCompositeLatencyInferenceGroup({
+        runInference: async () => {
+          stopOrder.push('inference')
+          return 9
+        },
+        runLatencyNonTrading: async () => {
+          stopOrder.push('latency-non-trading')
+          return 0
+        },
+      }),
+    ).toBe(9)
+    expect(stopOrder).toEqual(['inference'])
+
+    expect(
+      await executeCompositeLatencyInferenceGroup({
+        runInference: async () => 0,
+        runLatencyNonTrading: async () => 11,
+      }),
+    ).toBe(11)
   })
 })

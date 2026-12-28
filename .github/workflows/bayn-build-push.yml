@@ -82,16 +82,15 @@ on:
       - '!argocd/applications/bayn/README.md'
       - 'argocd/applicationsets/product.yaml'
 
-concurrency:
-  # Keep one pending run. Its planner compares against the last published cohort, not the previous push.
-  group: >-
-    ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
-        && format('{0}-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
-  cancel-in-progress: false
-
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    concurrency:
+      # Cancel superseded planning runs; keep invalid/wrong-ref dispatches isolated.
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-plan-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
+    runs-on: arc-amd64
     outputs:
       image: ${{ steps.plan.outputs.image }}
       base_sha: ${{ steps.plan.outputs.base_sha }}
@@ -122,6 +121,11 @@ jobs:
         run: bun run packages/scripts/src/bayn/plan-publication.ts
 
   validation:
+    concurrency:
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-validation-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
     needs: changes
     if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/bayn-ci.yml
@@ -130,11 +134,21 @@ jobs:
     secrets: inherit
 
   broker-feed-validation:
+    concurrency:
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-broker-feed-validation-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
     needs: changes
     if: needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'
     uses: ./.github/workflows/bayn-broker-feed-validation.yml
 
   image:
+    concurrency:
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-image-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
     needs: [changes]
     if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
@@ -154,6 +168,11 @@ jobs:
     secrets: inherit
 
   research-image:
+    concurrency:
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-research-image-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
     needs: [changes]
     if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
@@ -172,6 +191,11 @@ jobs:
     secrets: inherit
 
   broker-feed-image:
+    concurrency:
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-broker-feed-image-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
     needs: [changes]
     if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
@@ -190,6 +214,12 @@ jobs:
     secrets: inherit
 
   publish-cohort:
+    concurrency:
+      # Never cancel an active publisher mid-tag.
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+            && format('{0}-publish-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: false
     needs: [changes, validation, broker-feed-validation, image, research-image, broker-feed-image]
     if: >-
       !failure() && !cancelled() &&
