@@ -138,6 +138,9 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
     typeof reason !== 'string' ||
     ![
       'HistoryChanged',
+      'ActivityVersionChanged',
+      'FeeWitnessVersionChanged',
+      'FeeAuthorityMismatch',
       'OpenOrderHistoryRejected',
       'OpenProtectionChildTimeMismatch',
       'OpenProtectionChildConflict',
