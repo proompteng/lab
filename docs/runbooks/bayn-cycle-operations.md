@@ -92,17 +92,18 @@ the proof first.
 at the broker immediately. Do not submit a second close based on an alert. In
 `bayn_cycle_released_stop_gap_seconds`, inspect both evidence series across all active cycles.
 
-- `awaiting` measures the oldest canceled stop with a fill-backed residual and no recorded working replacement
-  covering that quantity. A pending submit or cancellation acknowledgement cannot confirm a live exit.
-  Delayed observations can overstate this duration. Check the broker feed and reconcile missing events.
-- `confirmed` measures the longest interval from a canceled stop to a matching NEW stop or closing order in the last
-  two minutes. Broker event times keep delivery lag out of this measurement. A completed gap can outlive the
-  position in the alert so a 30-second scrape can capture it. Verify the final fills separately.
+- `awaiting` measures the oldest open gap after a stop cancellation. The remaining shares come from fills.
+  A pending order alone cannot confirm coverage. A pending OCO stop needs its own working parent, and both
+  must cover the remaining quantity. Verify the broker feed because delayed observations can overstate this age.
+- `confirmed` measures the longest gap that ended in the last two minutes with a matching NEW order.
+  Each cancellation and restoration has its own interval. A second release cannot erase the first.
+  A completed gap can outlive the position in the alert so a 30-second scrape can capture it.
 
-Match the account, cycle, symbol and closing side across intents, orders and fills. Check the canceled stop's
-broker event time and the replacement's first NEW event. Compare both with ingestion times. Every release must
-have a matching residual before it counts. A flat book or adequate working coverage ends the awaiting signal.
-The alert resolves when neither series exceeds 15 seconds. Missing telemetry cannot establish recovery.
+Match the account, cycle, symbol and closing side. Include standalone stops and bracket or OCO children.
+Compare residual shares at each replacement's broker timestamp with its unfilled quantity. A later fill
+cannot retroactively qualify an undersized order. Check the final fills separately. A flat book or adequate
+working coverage ends the awaiting signal. The alert resolves when neither series exceeds 15 seconds.
+Missing telemetry cannot establish recovery.
 
 ### Expired entry recovery during a reconciliation outage
 

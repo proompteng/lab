@@ -504,6 +504,134 @@ describePostgres('PostgreSQL intraday observability projection', () => {
     )
   })
 
+  test.each([
+    { name: 'a released standalone stop', original: 'StopLimit', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'a short standalone stop', original: 'EquityShortStopLimit', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'standalone coverage of a bracket', replacement: 'StopLimit', awaitingMs: 0, confirmedMs: 20000 },
+    {
+      name: 'short standalone coverage of a bracket',
+      replacement: 'EquityShortStopLimit',
+      awaitingMs: 0,
+      confirmedMs: 20000,
+    },
+    { name: 'a pending standalone stop', replacement: 'StopLimit', pending: true, awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'a fill at the NEW clock', soldAt: 20, awaitingMs: 0, confirmedMs: 20000 },
+    {
+      name: 'an OCO with an undersized parent',
+      pending: true,
+      parent: 'undersized',
+      awaitingMs: 30000,
+      confirmedMs: 0,
+    },
+    { name: 'a partial exit before NEW', soldAt: 10, awaitingMs: 0, confirmedMs: 20000 },
+    { name: 'a partial exit after NEW', soldAt: 25, awaitingMs: 0, confirmedMs: 0 },
+    { name: 'a suspended stop without a parent', pending: true, awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'an OCO with a working parent', pending: true, parent: 'NEW', awaitingMs: 0, confirmedMs: 21000 },
+    { name: 'an OCO with an inactive parent', pending: true, parent: 'PENDING', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'an OCO with a different parent', pending: true, parent: 'unrelated', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'an OCO after losing its parent', pending: true, parent: 'CANCELED', awaitingMs: 6000, confirmedMs: 21000 },
+    { name: 'a second release before a scrape', second: 'CANCELED', awaitingMs: 9000, confirmedMs: 20000 },
+    { name: 'a second release and recovery', second: 'NEW', awaitingMs: 0, confirmedMs: 20000 },
+  ])('retains the source-time replacement interval for $name', async (scenario) => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const read = (yield* CycleObservability).read(qualificationRunId, accountId)
+        yield* seedSafetyState
+        yield* (yield* CycleStore).acquire(draft(), activatedAt)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
+            yield* sql`CREATE TEMP TABLE fills ON COMMIT DROP AS TABLE public.fills`
+            yield* sql`CREATE TEMP TABLE broker_events ON COMMIT DROP AS TABLE public.broker_events`
+            const short =
+              scenario.original === 'EquityShortStopLimit' || scenario.replacement === 'EquityShortStopLimit'
+            const entry = short ? 'SELL' : 'BUY'
+            const closing = short ? 'BUY' : 'SELL'
+            // The transaction clock is t=30s. Release at t=0 and vary the first replacement at t=20.
+            const replacement = scenario.replacement ?? (scenario.pending || scenario.second ? 'Oco' : null)
+            const quantity = scenario.soldAt === undefined ? 67 : 27
+            const intent = (id: string, tag: string | null, side: string, shares: number) =>
+              sql`INSERT INTO intents (intent_id, client_order_id, cycle_id, account_id, symbol, side, quantity_atoms, protection, state)
+              SELECT ${id}, ${id}, cycle_id, account_id, 'SMH', ${side}, ${shares}::bigint*1000000000,
+                CASE WHEN ${tag}::text IS NOT NULL THEN jsonb_build_object('_tag',${tag}::text) END, 'ACKNOWLEDGED'
+              FROM autonomous_cycles WHERE entry_attempt_ordinal=1`
+            yield* intent('entry', short ? 'EquityShortBracket' : 'Bracket', entry, 67)
+            if (scenario.original) yield* intent('prior', scenario.original, closing, 67)
+            if (scenario.soldAt !== undefined) yield* intent('partial', null, closing, 40)
+            yield* intent('next', replacement, closing, quantity)
+            yield* intent('last', null, closing, 67)
+            let seq = 0
+            const event = (id: string, seconds: number) => sql`
+              INSERT INTO broker_events (account_id,event_id,source_sequence,occurred_at,observed_at)
+              VALUES (${accountId},${id},${++seq},CURRENT_TIMESTAMP - ${30 - seconds}::integer * interval '1 second',CURRENT_TIMESTAMP)`
+            const order = (
+              at: number,
+              id: string,
+              owner: string,
+              status: string,
+              kind: string,
+              parent: string | null = null,
+            ) =>
+              Effect.gen(function* () {
+                const key = id + status
+                yield* event(key, at)
+                yield* sql`INSERT INTO orders (event_id,account_id,intent_id,broker_order_id,parent_broker_order_id,client_order_id,symbol,side,order_type,status,quantity_atoms,filled_quantity_atoms)
+                  SELECT ${key},account_id,intent_id,${id},${parent},client_order_id,symbol,${closing},${kind},${status},quantity_atoms,0
+                  FROM intents WHERE intent_id=${owner}`
+              })
+            const fill = (id: string, at: number) =>
+              Effect.gen(function* () {
+                yield* event(id, at)
+                yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms)
+                  SELECT ${id},account_id,intent_id,symbol,side,quantity_atoms FROM intents WHERE intent_id=${id}`
+              })
+            yield* fill('entry', -10)
+            yield* order(
+              0,
+              'old-stop',
+              scenario.original ? 'prior' : 'entry',
+              'CANCELED',
+              'STOP_LIMIT',
+              scenario.original ? null : 'bracket',
+            )
+            if (scenario.soldAt !== undefined) yield* fill('partial', scenario.soldAt)
+            if (!scenario.original)
+              yield* order(
+                20,
+                'next',
+                'next',
+                scenario.pending ? 'PENDING' : 'NEW',
+                replacement ? 'STOP_LIMIT' : 'LIMIT',
+                replacement === 'Oco' ? 'oco' : null,
+              )
+            if (scenario.parent) {
+              yield* order(
+                21,
+                scenario.parent === 'unrelated' ? 'other' : 'oco',
+                'next',
+                scenario.parent === 'PENDING' ? 'PENDING' : 'NEW',
+                'LIMIT',
+              )
+              if (scenario.parent === 'undersized')
+                yield* sql`UPDATE orders SET quantity_atoms=66000000000 WHERE broker_order_id='oco'`
+              if (scenario.parent === 'CANCELED') yield* order(24, 'oco', 'next', 'CANCELED', 'LIMIT')
+            }
+            if (scenario.second) {
+              yield* order(21, 'next', 'next', 'CANCELED', 'STOP_LIMIT', 'oco')
+              if (scenario.second === 'NEW') yield* order(22, 'last', 'last', 'NEW', 'LIMIT')
+            }
+            expect((yield* read).releasedStopGap).toEqual({
+              awaitingMs: scenario.awaitingMs,
+              confirmedMs: scenario.confirmedMs,
+            })
+          }),
+        )
+      }),
+    )
+  })
+
   test('projects the active intraday cycle with exact safety and zero execution facts', async () => {
     const candidate = draft()
     const projection = await runtime.runPromise(
