@@ -156,6 +156,16 @@ const stateKeys = {
 } as const
 
 const dailyOwner = 'daily'
+const earlyDeliveryGraceMs = 60_000
+
+const sleepUntilDue = async (ctx: restate.ObjectContext, dueMs: number): Promise<number> => {
+  let now = await ctx.date.now()
+  while (now < dueMs) {
+    await ctx.sleep(dueMs - now)
+    now = await ctx.date.now()
+  }
+  return now
+}
 
 interface ScorecardRefresh {
   readonly scheduledFor: string
@@ -523,13 +533,14 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const key = 'opening:' + sessionDate
     if ((await ctx.get(key)) !== null) return
     const at = Date.parse(input.scheduledFor)
+    let now = await ctx.date.now()
+    if (!Number.isFinite(at) || at - now > earlyDeliveryGraceMs) return
+    if (now < at) now = await sleepUntilDue(ctx, at)
     const open = at + 15 * 60_000
-    const delay = at - (await ctx.date.now())
-    if (delay > 0) await ctx.sleep(delay)
     const source = { sessionDate, sourceRevision: runtime.sourceRevision }
     const signal = ctx.request().attemptCompletedSignal
     const capture: OpeningCapture =
-      (await ctx.date.now()) >= open
+      now >= open
         ? { ...source, status: 'LATE' }
         : await ctx.run(
             'opening-history',
@@ -576,6 +587,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       key: shadowKey,
       parameter: {},
       inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
+      idempotencyKey: `ensure-scheduled-${shadowService}-${shadowKey}`,
     })
     ctx.genericSend({
       service: v4ShadowService,
@@ -583,6 +595,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       key: v4ShadowKey,
       parameter: {},
       inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
+      idempotencyKey: `ensure-scheduled-${v4ShadowService}-${v4ShadowKey}`,
     })
     return { ...next, sourceRevision: runtime.sourceRevision }
   },
@@ -638,17 +651,20 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   ),
   refreshScorecard: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
     const refresh = await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)
-    const now = await ctx.date.now()
+    let now = await ctx.date.now()
     if (
       ctx.key !== dailyOwner ||
       refresh === null ||
       refresh.completedAt !== null ||
       refresh.dueAt !== input?.scheduledFor ||
-      now < Date.parse(refresh.dueAt) ||
       (await ctx.get<string>(stateKeys.lastScheduledRun)) !== refresh.scheduledFor ||
       (await ctx.get<string>(stateKeys.lastRunAt)) !== refresh.lastRunAt
     )
       return { skipped: true }
+
+    const dueMs = Date.parse(refresh.dueAt)
+    if (!Number.isFinite(dueMs) || dueMs - now > earlyDeliveryGraceMs) return { skipped: true }
+    if (now < dueMs) now = await sleepUntilDue(ctx, dueMs)
 
     const start = Date.parse(refresh.scheduledFor)
     if (!Number.isFinite(start) || nextWeekdayEveningRunMs(start - 1).scheduledFor !== refresh.scheduledFor)
@@ -683,13 +699,31 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     return { skipped: false, sessionDate, error }
   },
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
+    if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
+    const scheduledMs = typeof input?.scheduledFor === 'string' ? Date.parse(input.scheduledFor) : Number.NaN
+    if (!Number.isFinite(scheduledMs) || nextWeekdayEveningRunMs(scheduledMs - 1).scheduledFor !== input.scheduledFor) {
+      const next = await armNextWeekdayRun(ctx)
+      return { skipped: true, scheduledFor: typeof input?.scheduledFor === 'string' ? input.scheduledFor : '', next }
+    }
+    let now = await ctx.date.now()
+    if (scheduledMs - now > earlyDeliveryGraceMs) {
+      const next = await armNextWeekdayRun(ctx)
+      return { skipped: true, scheduledFor: input.scheduledFor, next }
+    }
+    if (now < scheduledMs) now = await sleepUntilDue(ctx, scheduledMs)
     const lastScheduledRun = (await ctx.get<string>(stateKeys.lastScheduledRun)) ?? null
     const next = await armNextWeekdayRun(ctx)
-    if (lastScheduledRun === input.scheduledFor) return { skipped: true, scheduledFor: input.scheduledFor, next }
+    const lastMs = lastScheduledRun === null ? Number.NaN : Date.parse(lastScheduledRun)
+    const nextAfterScheduledMs = Date.parse(nextWeekdayEveningRunMs(scheduledMs).scheduledFor)
+    if (
+      lastScheduledRun === input.scheduledFor ||
+      (Number.isFinite(lastMs) && scheduledMs <= lastMs) ||
+      now >= nextAfterScheduledMs
+    ) {
+      return { skipped: true, scheduledFor: input.scheduledFor, next }
+    }
     ctx.set(stateKeys.lastScheduledRun, input.scheduledFor)
-    const sessionDate = Number.isNaN(Date.parse(input.scheduledFor))
-      ? accountTradingDate(utcInstantFromEpochMillis(await ctx.date.now()))
-      : accountTradingDate(input.scheduledFor)
+    const sessionDate = accountTradingDate(input.scheduledFor)
     const result = await executeDailySession(ctx, runtime, sessionDate)
     await armScorecardRefresh(ctx)
     return { skipped: false, scheduledFor: input.scheduledFor, result, next }
@@ -710,9 +744,17 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   ),
 })
 
-export const makeBaynDailySleeves = (runtime: DailySleevesRuntime, hooks: readonly restate.HooksProvider[] = []) =>
-  restate.object({
+export const makeBaynDailySleeves = (runtime: DailySleevesRuntime, hooks: readonly restate.HooksProvider[] = []) => {
+  const handlers = makeBaynDailySleevesHandlers(runtime)
+  return restate.object({
     name: baynDailySleevesName,
     options: { inactivityTimeout: 300_000, abortTimeout: 15_000, hooks: [...hooks] },
-    handlers: makeBaynDailySleevesHandlers(runtime),
+    handlers: {
+      ...handlers,
+      ensureScheduled: restate.handlers.object.exclusive(
+        { idempotencyRetention: 0, journalRetention: 0 },
+        handlers.ensureScheduled,
+      ),
+    },
   })
+}

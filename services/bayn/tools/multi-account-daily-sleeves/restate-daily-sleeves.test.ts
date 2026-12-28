@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { connect, createServer } from 'node:http2'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,14 +9,16 @@ import { describe, expect, test } from 'bun:test'
 import { Effect, Fiber } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import { makeIntradayShadow } from './intraday-shadow/runtime'
 import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
-import { v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
+import { makeV4Shadow, v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
 import { buildXenonShadowDay, xenonShadowPolicy } from './xenon-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
+  makeBaynDailySleeves,
   makeBaynDailySleevesHandlers,
   nextWeekdayEveningRunMs,
   type DailySleevesRuntime,
@@ -24,6 +27,7 @@ import {
 const createMockContext = (nowMs: number, initial: Record<string, unknown> = {}, key = 'daily') => {
   const state = new Map<string, unknown>(Object.entries(initial))
   const sends: unknown[] = []
+  const sleeps: number[] = []
   const runCalls: { readonly name: string; readonly maxRetryAttempts: number | undefined }[] = []
   const controller = new AbortController()
   let now = nowMs
@@ -32,6 +36,10 @@ const createMockContext = (nowMs: number, initial: Record<string, unknown> = {},
     get: async <T>(name: string) => (state.has(name) ? (state.get(name) as T) : null),
     set: (name: string, value: unknown) => {
       state.set(name, value)
+    },
+    sleep: async (ms: number) => {
+      sleeps.push(ms)
+      now += Math.max(0, ms)
     },
     date: {
       now: async () => now,
@@ -49,6 +57,7 @@ const createMockContext = (nowMs: number, initial: Record<string, unknown> = {},
     ctx,
     state,
     sends,
+    sleeps,
     runCalls,
     setNow: (value: number) => {
       now = value
@@ -877,4 +886,218 @@ test('timeouts and restarts attach to a single queued bootstrap until the lock c
   )
   expect(requests).toBe(26)
   expect(queued.size).toBe(1)
+})
+
+describe('reporting worker recovery guards', () => {
+  test('slightly-early runScheduled sleeps to due time, advances next weekday and arms refresh; far-early skips', async () => {
+    const tuesdayRun = '2026-12-16T01:20:00.000Z' // Tue 2026-12-15 20:20 EST
+    const wednesdayRun = '2026-12-17T01:20:00.000Z' // Wed 2026-12-16 20:20 EST
+    const farEarly = createMockContext(Date.parse(tuesdayRun) - 120_000)
+    const farHandlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => ({ ok: true, ranAt: tuesdayRun }),
+    })
+    const farResult = await farHandlers.runScheduled(farEarly.ctx as unknown as restate.ObjectContext, {
+      scheduledFor: tuesdayRun,
+    })
+    expect(farResult.skipped).toBe(true)
+    expect(farEarly.sleeps).toEqual([])
+    expect(farEarly.runCalls).toHaveLength(0)
+
+    const early = createMockContext(Date.parse(tuesdayRun) - 50)
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => ({ ok: true, ranAt: tuesdayRun, intraday: emptyDay('2026-12-15', tuesdayRun) }),
+    })
+    const res = await handlers.runScheduled(early.ctx as unknown as restate.ObjectContext, {
+      scheduledFor: tuesdayRun,
+    })
+    expect(res.skipped).toBe(false)
+    expect(early.sleeps).toEqual([50])
+    expect(early.state.get('nextScheduledFor')).toBe(wednesdayRun)
+    expect(early.sends).toContainEqual(
+      expect.objectContaining({ method: 'runScheduled', parameter: { scheduledFor: wednesdayRun } }),
+    )
+    expect(early.sends).toContainEqual(
+      expect.objectContaining({ method: 'refreshScorecard', parameter: { scheduledFor: '2026-12-16T10:20:00.000Z' } }),
+    )
+    expect(early.runCalls).toHaveLength(1)
+  })
+
+  test('stale out-of-order and multi-day backlog runScheduled cannot overwrite newer scorecards or pending refresh', async () => {
+    const mondayRun = '2026-12-15T01:20:00.000Z'
+    const tuesdayRun = '2026-12-16T01:20:00.000Z'
+    const wednesdayRun = '2026-12-17T01:20:00.000Z'
+    const tuesdayCard = { ok: true, ranAt: tuesdayRun, scorecard: { session: '2026-12-15' } }
+    const pendingRefresh = {
+      scheduledFor: tuesdayRun,
+      lastRunAt: tuesdayRun,
+      dueAt: '2026-12-16T10:20:00.000Z',
+      completedAt: null,
+      error: null,
+    }
+    const mock = createMockContext(Date.parse(tuesdayRun) + 60_000, {
+      lastScheduledRun: tuesdayRun,
+      lastRunAt: tuesdayRun,
+      latestScorecard: tuesdayCard,
+      scorecardRefresh: pendingRefresh,
+    })
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => {
+        throw new Error('stale runScheduled must not execute')
+      },
+    })
+    const stale = await handlers.runScheduled(mock.ctx as unknown as restate.ObjectContext, {
+      scheduledFor: mondayRun,
+    })
+    expect(stale.skipped).toBe(true)
+    expect(mock.state.get('lastScheduledRun')).toBe(tuesdayRun)
+    expect(mock.state.get('latestScorecard')).toEqual(tuesdayCard)
+    expect(mock.state.get('scorecardRefresh')).toEqual(pendingRefresh)
+
+    // Multi-day backlog arriving at or after the next weekday 20:20 NY run is also skipped.
+    const backlog = createMockContext(Date.parse(wednesdayRun))
+    const backlogRes = await handlers.runScheduled(backlog.ctx as unknown as restate.ObjectContext, {
+      scheduledFor: tuesdayRun,
+    })
+    expect(backlogRes.skipped).toBe(true)
+    expect(backlog.runCalls).toHaveLength(0)
+    expect(backlog.state.has('latestScorecard')).toBe(false)
+  })
+
+  test('slightly-early refreshScorecard sleeps to dueAt and settles without stranding shadow tracks', async () => {
+    const scheduledFor = '2026-12-15T01:20:00.000Z'
+    const lastRunAt = '2026-12-15T01:20:20.000Z'
+    const due = '2026-12-15T10:20:00.000Z'
+    const sessionDate = '2026-12-14'
+    const mock = createMockContext(Date.parse(due) - 50, {
+      lastScheduledRun: scheduledFor,
+      lastRunAt,
+      scorecardRefresh: { scheduledFor, lastRunAt, dueAt: due, completedAt: null, error: null },
+    })
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => ({ ok: true, ranAt: due, intraday: emptyDay(sessionDate, due) }),
+    })
+    const res = await handlers.refreshScorecard(mock.ctx as unknown as restate.ObjectContext, { scheduledFor: due })
+    expect(res).toEqual({ skipped: false, sessionDate, error: null })
+    expect(mock.sleeps).toEqual([50])
+    expect(mock.state.get('intraday:' + sessionDate)).toBeDefined()
+    expect((await handlers.status(mock.ctx as unknown as restate.ObjectContext)).scorecardRefresh).toMatchObject({
+      completedAt: due,
+      error: null,
+    })
+  })
+
+  test('ensureScheduled keys shadow fan-out sends and captureOpeningHistory rejects far-early calls', async () => {
+    const scheduledFor = '2026-12-22T14:15:00.000Z'
+    const mock = createMockContext(Date.parse(scheduledFor) - 3_600_000)
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => ({ ok: true, ranAt: scheduledFor }),
+    })
+    await handlers.ensureScheduled(mock.ctx as unknown as restate.ObjectContext)
+    expect(mock.sends).toContainEqual(
+      expect.objectContaining({
+        service: 'BaynIntradayShadow',
+        method: 'ensureScheduled',
+        key: 'iex',
+        idempotencyKey: 'ensure-scheduled-BaynIntradayShadow-iex',
+      }),
+    )
+    expect(mock.sends).toContainEqual(
+      expect.objectContaining({
+        service: 'BaynV4Shadow',
+        method: 'ensureScheduled',
+        key: 'iex',
+        idempotencyKey: 'ensure-scheduled-BaynV4Shadow-iex',
+      }),
+    )
+    await handlers.captureOpeningHistory(mock.ctx as unknown as restate.ObjectContext, { scheduledFor })
+    expect(mock.sleeps).toEqual([])
+    expect(mock.runCalls).toHaveLength(0)
+    expect(mock.state.has('opening:2026-12-22')).toBe(false)
+  })
+
+  test('Restate discovery manifest declares zero completion retention on all three ensureScheduled handlers', async () => {
+    const unused = async (): Promise<never> => {
+      throw new Error('Unexpected handler invocation during discovery')
+    }
+    const dailySleeves = makeBaynDailySleeves({
+      sourceRevision,
+      readOpeningHistory: unused,
+      runScorecard: unused,
+    })
+    const intradayShadow = makeIntradayShadow({
+      revision: sourceRevision,
+      calendar: unused,
+      closes: unused,
+      bars: unused,
+      audit: unused,
+      indications: unused,
+      quotes: unused,
+    })
+    const v4Shadow = makeV4Shadow({
+      revision: sourceRevision,
+      calendar: unused,
+      dailyOhlc: unused,
+      noiseHistory: unused,
+      bars: unused,
+      shortableAssets: unused,
+      indications: unused,
+      quotes: unused,
+      audit: unused,
+    })
+    const server = createServer(restate.createEndpointHandler({ services: [dailySleeves, intradayShadow, v4Shadow] }))
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const address = server.address()
+    if (address === null || typeof address === 'string') {
+      server.close()
+      throw new Error('Expected TCP address from discovery server')
+    }
+    const client = connect(`http://127.0.0.1:${address.port}`)
+    try {
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = client.request({
+          ':path': '/discover',
+          accept: 'application/vnd.restate.endpointmanifest.v4+json',
+        })
+        const chunks: Buffer[] = []
+        req.on('data', (chunk: Buffer) => chunks.push(chunk))
+        req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+        req.on('error', reject)
+        req.end()
+      })
+      const manifest = JSON.parse(body) as {
+        readonly services: readonly {
+          readonly name: string
+          readonly handlers: readonly {
+            readonly name: string
+            readonly ty: string
+            readonly idempotencyRetention?: number
+            readonly journalRetention?: number
+          }[]
+        }[]
+      }
+      for (const name of ['BaynDailySleeves', 'BaynIntradayShadow', 'BaynV4Shadow']) {
+        const service = manifest.services.find((s) => s.name === name)
+        expect(service).toBeDefined()
+        expect(service?.handlers.find((h) => h.name === 'ensureScheduled')).toMatchObject({
+          name: 'ensureScheduled',
+          ty: 'EXCLUSIVE',
+          idempotencyRetention: 0,
+          journalRetention: 0,
+        })
+      }
+    } finally {
+      client.close()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 })
