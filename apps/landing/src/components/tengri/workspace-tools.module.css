@@ -316,9 +316,10 @@
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
 }
-.page textarea:focus-visible {
-  outline: 1px solid #56565a;
-  outline-offset: -1px;
+@media (forced-colors: none) {
+  .page textarea {
+    outline: none;
+  }
 }
 .reading :is(p, h1, h2, h3, ul, ol, pre, blockquote) {
   margin-bottom: 0.75em;
