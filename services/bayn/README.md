@@ -114,6 +114,14 @@ prospective session boundaries, costs, risk, controls and statistical evidence.
 The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
 Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
 expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+For closed V59 trades, `positionGains` compares gross fills with full-size IEX bids for longs and asks for shorts.
+The archive samples every three seconds between the last entry and first exit fill. Quotes must have arrived
+by the sample and be at most two seconds old. Compare `samples` with `possibleTicks` before interpreting peaks.
+The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
+75 minutes. It records later marks at 3, 6, 12 and 30 seconds with up to 9 seconds of slack, including estimates
+with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
+These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
+
 When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
 only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
 leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.

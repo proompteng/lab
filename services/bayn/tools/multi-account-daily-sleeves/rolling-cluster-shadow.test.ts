@@ -15,6 +15,7 @@ import {
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
+import { GainQuoteError } from './gain-quotes'
 import { scorePaperDay } from './paper-results'
 import { makeBaynDailySleevesHandlers } from './restate-daily-sleeves'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
@@ -398,6 +399,22 @@ test('the scheduled refresh replaces the provisional result exactly once without
             },
           },
           {
+            gainQuotes: (episodes) =>
+              now === due
+                ? Effect.succeed(
+                    episodes.map(({ entry, entered }) => {
+                      const tickAt = new Date(Date.parse(entered[0]!.at) + 3_000).toISOString()
+                      return {
+                        entryId: entry.id,
+                        tickAt,
+                        eventAt: tickAt,
+                        ingestedAt: tickAt,
+                        priceMicros: '101000000',
+                        displayedShares: 2,
+                      }
+                    }),
+                  )
+                : Effect.fail(new GainQuoteError({ reason: 'archive' })),
             xenonMarket: {
               readPriorHistory: () => Effect.fail('no archive'),
               readOneMinBars: () => Effect.fail('no archive'),
@@ -412,6 +429,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
         ),
       )
       expect(JSON.stringify(result.scorecard)).not.toContain('rolling-xenon-first-intent-per-risk-cluster')
+      expect(JSON.stringify(result.scorecard)).not.toContain('xenon-mature-giveback')
       return { ok: true, ranAt: now, ...result }
     },
   })
@@ -419,6 +437,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
   const read = () => handlers.intradayResult(ctx, { session: date })
   expect(await read()).not.toHaveProperty('evidenceDriftShadow')
   expect((await read())?.rollingClusterShadow).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null })
+  expect((await read())?.positionGains).toMatchObject({ status: 'UNAVAILABLE', reason: 'archive' })
   now = due
   expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
     skipped: false,
@@ -428,6 +447,22 @@ test('the scheduled refresh replaces the provisional result exactly once without
   expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({ skipped: true })
   expect(calls).toBe(2)
   expect([...state.keys()].filter((k) => k.startsWith('intraday:'))).toEqual(['intraday:' + date])
+  const gains = (await read())?.positionGains
+  expect(gains).toMatchObject({ status: 'OBSERVED', policy: { grantsLiveCapitalAuthority: false }, missing: 0 })
+  if (gains?.status !== 'OBSERVED') throw Error('missing refreshed gains')
+  expect(gains.positions).toHaveLength(2)
+  expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
+    samples: 1,
+    actualGrossMicros: '4000000',
+    peak: { grossMicros: '2000000' },
+    givebackMicros: '0',
+  })
+  expect(gains.positions.find((row) => row.symbol === 'SMH')).toMatchObject({
+    samples: 1,
+    actualGrossMicros: '-4000000',
+    peak: { grossMicros: '-2000000' },
+    givebackMicros: '0',
+  })
   expect(await read()).toMatchObject({
     netRealizedMicros: '-260000',
     evidenceDriftShadow: {
