@@ -262,5 +262,41 @@ describe('xenon-allocation', () => {
       }),
     )
     expect(hedged.allocatedOrders.some((o) => o.tag === 'F1_MEGA_HEDGE')).toBe(true)
+
+    // When all directional legs are pruned (e.g. TOB below min notional), reject orphan hedge.
+    const orphan = Result.getOrThrow(
+      allocateXenonMarginalBasket({
+        orders,
+        equityMicros,
+        availableCashMicros: equityMicros,
+        remainingOpenRiskMicros: (equityMicros * 375n) / 10_000n,
+        history: hist,
+        tobDepthMicrosBySymbol: {
+          NVDA: 500_000_000n,
+          INTC: 500_000_000n,
+          QQQ: 500_000_000n,
+        },
+      }),
+    )
+    expect(orphan.allocatedOrders).toEqual([])
+    expect(orphan.droppedReasons['AAPL']).toBe('F1_ORPHAN_HEDGE')
+  })
+
+  test('regression: rejects unpaired F3_W1A basket when TOB drops one side', () => {
+    const hist = makeCorrelatedHistory()
+    const equityMicros = 93_005_280_000n
+    const orders = [makeOrder('NVDA', 'LONG', 'F3_W1A_L', 21_000), makeOrder('SMH', 'SHORT', 'F3_W1A_S', 21_000)]
+    const receipt = Result.getOrThrow(
+      allocateXenonMarginalBasket({
+        orders,
+        equityMicros,
+        availableCashMicros: equityMicros,
+        remainingOpenRiskMicros: (equityMicros * 375n) / 10_000n,
+        history: hist,
+        tobDepthMicrosBySymbol: { SMH: 1_000_000_000n },
+      }),
+    )
+    expect(receipt.allocatedOrders).toEqual([])
+    expect(receipt.droppedReasons['NVDA']).toBe('F3_UNPAIRED_AFTER_PRUNE')
   })
 })

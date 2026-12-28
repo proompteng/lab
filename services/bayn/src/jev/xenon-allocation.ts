@@ -297,9 +297,11 @@ const projectBudgetRiskBox = (
   stopFracs: readonly number[],
   riskLimU: number,
 ): number[] => {
-  if (stopFracs.every((s) => s <= 0)) {
-    return projectWeightedBoxSimplex(v, budgetWeights, upper, 1)
-  }
+  const initial = projectWeightedBoxSimplex(v, budgetWeights, upper, 1)
+  if (stopFracs.every((s) => s <= 0)) return initial
+  let initRisk = 0
+  for (let i = 0; i < initial.length; i += 1) initRisk += (stopFracs[i] ?? 0) * (initial[i] ?? 0)
+  if (initRisk <= riskLimU + 1e-12) return initial
   // Dykstra's alternating projection onto {0 <= w <= upper, bw^T w <= 1} ∩ {sf^T w <= riskLimU}.
   const k = v.length
   let x = [...v]
@@ -800,19 +802,42 @@ export const allocateXenonMarginalBasket = (
               : 'BELOW_MIN_NOTIONAL'
       }
     }
+    let finalOrders: XenonPlannedEnterOrder[] = allocatedOrders
     if (allocatedOrders.length === 0) {
       binding = policy.enableCashHurdle ? 'CASH_HURDLE' : 'MIN_NOTIONAL'
-    } else if (
-      isF1 &&
-      enters.some((o) => o.tag === 'F1_MEGA_HEDGE') &&
-      !allocatedOrders.some((o) => o.tag === 'F1_MEGA_HEDGE')
-    ) {
-      return yield* dropAll('F1_HEDGE_DROPPED')
+    } else if (isF1 && enters.some((o) => o.tag === 'F1_MEGA_HEDGE')) {
+      const hasHedge = allocatedOrders.some((o) => o.tag === 'F1_MEGA_HEDGE')
+      const hasDir = allocatedOrders.some((o) => o.tag !== 'F1_MEGA_HEDGE')
+      if (!hasHedge) {
+        return yield* dropAll('F1_HEDGE_DROPPED')
+      }
+      if (!hasDir) {
+        return yield* dropAll('F1_ORPHAN_HEDGE')
+      }
+    } else if (isF3a) {
+      const survivingLongs = allocatedOrders.filter((o) => o.side === 'LONG')
+      const survivingShorts = allocatedOrders.filter((o) => o.side === 'SHORT')
+      const pairCount = Math.min(survivingLongs.length, survivingShorts.length)
+      if (pairCount === 0) {
+        return yield* dropAll('F3_UNPAIRED_AFTER_PRUNE')
+      }
+      if (survivingLongs.length !== survivingShorts.length) {
+        const keepSyms = new Set<string>([
+          ...survivingLongs.slice(0, pairCount).map((o) => o.symbol),
+          ...survivingShorts.slice(0, pairCount).map((o) => o.symbol),
+        ])
+        for (const o of allocatedOrders) {
+          if (!keepSyms.has(o.symbol)) droppedReasons[o.symbol] = 'F3_UNPAIRED_AFTER_PRUNE'
+        }
+        finalOrders = allocatedOrders.filter((o) => keepSyms.has(o.symbol))
+      }
     }
-    const divRatio = diversificationRatioBps(finalNotionals, covEst.atrBps, signedCov)
+    const finalOrderSet = new Set(finalOrders.map((o) => o.symbol))
+    const reconciledNotionals = enters.map((o, i) => (finalOrderSet.has(o.symbol) ? (finalNotionals[i] ?? 0n) : 0n))
+    const divRatio = diversificationRatioBps(reconciledNotionals, covEst.atrBps, signedCov)
     return yield* finalizeReceipt(
       policyHash,
-      allocatedOrders,
+      finalOrders,
       droppedReasons,
       binding,
       divRatio,

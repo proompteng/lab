@@ -263,8 +263,11 @@ def _project_budget_risk_box(
     max_risk: float | None,
 ) -> np.ndarray:
     """Dykstra projection onto {0 <= w <= upper, weights^T w <= budget, stop_fracs^T w <= max_risk}."""
+    initial = _project_weighted_box_simplex(v, weights, upper, budget)
     if stop_fracs is None or max_risk is None or float(np.max(stop_fracs)) <= 0.0:
-        return _project_weighted_box_simplex(v, weights, upper, budget)
+        return initial
+    if float(stop_fracs @ initial) <= max_risk + 1e-12:
+        return initial
     x = v.copy()
     p1 = np.zeros_like(v)
     p2 = np.zeros_like(v)
@@ -422,6 +425,18 @@ def _vol_parity_split(
 # ---------------------------------------------------------------------------
 
 
+def _reconcile_f3_pairs(res: list[float], sides: np.ndarray) -> list[float]:
+    longs = [i for i in range(len(res)) if sides[i] > 0 and res[i] >= MIN_ORDER_NOTIONAL_USD]
+    shorts = [i for i in range(len(res)) if sides[i] < 0 and res[i] >= MIN_ORDER_NOTIONAL_USD]
+    pair_count = min(len(longs), len(shorts))
+    if pair_count == 0:
+        return [0.0] * len(res)
+    if len(longs) == len(shorts):
+        return res
+    keep = set(longs[:pair_count]) | set(shorts[:pair_count])
+    return [x if i in keep else 0.0 for i, x in enumerate(res)]
+
+
 def _enforce_collateral_and_risk(
     out: list[float],
     budget_weights: np.ndarray,
@@ -429,6 +444,10 @@ def _enforce_collateral_and_risk(
     reserve_budget: float,
     risk_cap: float,
     binding: str,
+    *,
+    is_f3a: bool = False,
+    sides: np.ndarray | None = None,
+    tags: Sequence[str] | None = None,
 ) -> tuple[list[float], str]:
     """Scale down uniformly so cash+1.5x short collateral and stop-risk never exceed limits."""
     res = list(out)
@@ -443,6 +462,13 @@ def _enforce_collateral_and_risk(
         res = [x * scale for x in res]
         binding = "RISK_BUDGET"
     res = [x if x >= MIN_ORDER_NOTIONAL_USD else 0.0 for x in res]
+    if is_f3a and sides is not None:
+        res = _reconcile_f3_pairs(res, sides)
+    if tags is not None and any(t == "F1_MEGA_HEDGE" for t in tags):
+        has_hedge = any(res[i] > 0.0 and tags[i] == "F1_MEGA_HEDGE" for i in range(len(res)))
+        has_dir = any(res[i] > 0.0 and tags[i] != "F1_MEGA_HEDGE" for i in range(len(res)))
+        if not (has_hedge and has_dir):
+            res = [0.0] * len(res)
     return res, binding
 
 
@@ -549,7 +575,9 @@ def compute_wave_allocation(
         else:
             for i in range(k):
                 out[i] = min(base_notionals[i], eff_caps[i])
-        out, bnd = _enforce_collateral_and_risk(out, budget_weights, stop_fracs, reserve_budget, risk_cap, "INV_VOL")
+        out, bnd = _enforce_collateral_and_risk(
+            out, budget_weights, stop_fracs, reserve_budget, risk_cap, "INV_VOL", is_f3a=is_f3a, sides=sides, tags=tags
+        )
         return out, tob_clips, bnd
 
     if arm in ("M2_CORR_MDP_ALLOC", "M2R_CORR_MDP_RISK_MATCHED"):
@@ -612,7 +640,9 @@ def compute_wave_allocation(
             for i in range(k):
                 out[i] = min(base_notionals[i], eff_caps[i], reserve_budget / float(budget_weights[i]))
             binding = "PER_LEG_CAP"
-        out, binding = _enforce_collateral_and_risk(out, budget_weights, stop_fracs, reserve_budget, risk_cap, binding)
+        out, binding = _enforce_collateral_and_risk(
+            out, budget_weights, stop_fracs, reserve_budget, risk_cap, binding, is_f3a=is_f3a, sides=sides, tags=tags
+        )
         return out, tob_clips, binding
 
     # M3_ALLOC_EDGE_CASH_QP & M4_ALLOC_EDGE_STACKED_CONC: Cash competes as Option 0
@@ -651,7 +681,7 @@ def compute_wave_allocation(
             for i, v in split.items():
                 out[i] = v if v >= MIN_ORDER_NOTIONAL_USD else 0.0
         out, bnd = _enforce_collateral_and_risk(
-            out, budget_weights, stop_fracs, reserve_budget, risk_cap, "VOL_PARITY_PAIR"
+            out, budget_weights, stop_fracs, reserve_budget, risk_cap, "VOL_PARITY_PAIR", is_f3a=True, sides=sides
         )
         return out, tob_clips, bnd
 
@@ -693,7 +723,9 @@ def compute_wave_allocation(
         )
         for j, i in enumerate(dir_i):
             out[i] = float(alloc[j])
-        out, bnd = _enforce_collateral_and_risk(out, budget_weights, stop_fracs, reserve_budget, risk_cap, binding)
+        out, bnd = _enforce_collateral_and_risk(
+            out, budget_weights, stop_fracs, reserve_budget, risk_cap, binding, tags=tags
+        )
         return out, tob_clips, bnd
 
     out_fb = [min(base_notionals[i], eff_caps[i]) for i in range(k)]
@@ -1188,7 +1220,7 @@ def replay_alloc_arm(
                     "entry_min": m + 1,
                     "entry_exec_ms": entry_exec_ms,
                     "sig_min": m,
-                    "deadline": m + 1 + o.max_hold_minutes,
+                    "deadline": m + o.max_hold_minutes,
                     "tag": o.tag,
                     "pending_exit": None,
                 }

@@ -244,3 +244,50 @@ def test_qp_projects_onto_risk_constraint_optimally() -> None:
     assert alloc[0] > 19_000.0
     assert alloc[1] < 1_000.0
     assert 0.015 * float(np.sum(alloc)) <= 300.0 + 1e-6
+
+
+def test_f3_and_f1_preserve_topology_after_pruning() -> None:
+    closes, ranges = _make_hist()
+    equity = 93_005.28
+    risk_cap = 0.0375 * equity
+    f3_enters = [
+        _make_order("NVDA", "LONG", 21_000.0, "F3_W1A_LONG"),
+        _make_order("SMH", "SHORT", 21_000.0, "F3_W1A_SHORT"),
+    ]
+    alloc_f3, _clips, _bnd = compute_wave_allocation(
+        arm="M2_CORR_MDP_ALLOC",
+        enters=f3_enters,
+        equity_usd=equity,
+        avail_cash_usd=equity,
+        remaining_risk_usd=risk_cap,
+        hist_closes=closes,
+        hist_ranges=ranges,
+        rq_bps=0.0,
+        benchmark_atr10_bps=120.0,
+        macro_bps=0.0,
+        signal_minute=1,
+        p2_baskets_done=0,
+        tob_depth_usd={"SMH": 1_000.0},
+    )
+    assert alloc_f3 == [0.0, 0.0]
+
+    f1_enters = [
+        _make_order("AAPL", "SHORT", 36_000.0, "F1_MEGA_HEDGE"),
+        _make_order("NVDA", "LONG", 36_000.0, "F1_DIR_SEMI"),
+    ]
+    alloc_f1, _clips, _bnd = compute_wave_allocation(
+        arm="M2_CORR_MDP_ALLOC",
+        enters=f1_enters,
+        equity_usd=equity,
+        avail_cash_usd=equity,
+        remaining_risk_usd=risk_cap,
+        hist_closes=closes,
+        hist_ranges=ranges,
+        rq_bps=0.0,
+        benchmark_atr10_bps=120.0,
+        macro_bps=40.0,
+        signal_minute=1,
+        p2_baskets_done=0,
+        tob_depth_usd={"NVDA": 1_000.0},
+    )
+    assert alloc_f1 == [0.0, 0.0]
