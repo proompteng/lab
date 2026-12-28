@@ -985,6 +985,7 @@ const seedProtectionReleaseReadback = (options?: {
   readonly withBenignActivity?: boolean
   readonly earlyCancellation?: boolean
   readonly heldStop?: boolean
+  readonly cancelProfit?: boolean
   readonly concurrent?: boolean
   readonly partialProfitAtoms?: string
   readonly orderIds?: { readonly profit: string; readonly stop: string }
@@ -1167,6 +1168,20 @@ const seedProtectionReleaseReadback = (options?: {
       { parent: parentBrokerOrderId, filled: '0' },
     )
 
+    if (options?.cancelProfit)
+      yield* insertProtectionOrderEvent(
+        sql,
+        '6'.repeat(64),
+        99,
+        reconciledAt,
+        intentId,
+        profitBrokerOrderId,
+        remainingAtoms,
+        levels,
+        'NEW',
+        { parent: parentBrokerOrderId, filled: '0', profitPrice: levels.profitLimitPriceMicros },
+      )
+
     const cancelMs = Date.parse(observedAt) + (options?.cancelDelayMs ?? 123)
     yield* TestClock.setTime(cancelMs)
     yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${utcInstantFromEpochMillis(cancelMs)} WHERE account_id = ${replayAccountId}`
@@ -1196,13 +1211,14 @@ const seedProtectionReleaseReadback = (options?: {
         },
       }
     }
-    const started = yield* intents.beginProtectionCancel(intentId, stopBrokerOrderId, observedAt, target)
+    const canceledId = options?.cancelProfit ? profitBrokerOrderId : stopBrokerOrderId
+    const started = yield* intents.beginProtectionCancel(intentId, canceledId, observedAt, target)
     if (started._tag !== 'New') throw new Error(`Expected new cancel command, got ${started._tag}`)
     const acceptMs = cancelMs + 50
     const accepted = yield* intents.recordProtectionCancelAccepted(started.command, {
-      brokerOrderId: stopBrokerOrderId,
+      brokerOrderId: canceledId,
       requestHash: Result.getOrThrow(
-        canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: stopBrokerOrderId }),
+        canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: canceledId }),
       ),
       evidence: {
         requestId: 'protection-cancel-receipt',
@@ -1341,7 +1357,7 @@ const seedProtectionReleaseReadback = (options?: {
                 side: BrokerOrderSide.Sell,
                 limitPriceMicros: levels.profitLimitPriceMicros,
                 status: BrokerOrderStatus.Canceled,
-                ...(partialProfitAtoms === undefined ? {} : { canceledAt: readAt }),
+                ...(partialProfitAtoms === undefined && !options?.cancelProfit ? {} : { canceledAt: readAt }),
               },
               {
                 ...orderBase,
@@ -1355,6 +1371,7 @@ const seedProtectionReleaseReadback = (options?: {
                 limitPriceMicros: levels.stopLimitPriceMicros,
                 stopPriceMicros: levels.stopPriceMicros,
                 status: BrokerOrderStatus.Canceled,
+                ...(options?.cancelProfit ? { canceledAt: readAt } : {}),
               },
             ],
           },
@@ -2216,7 +2233,14 @@ describeNativeJevPostgres((postgres) => {
     )
   })
 
-  test.each(['cancel-event', 'cancel-execution-id'])('rejects %s after valid cancels', async (reason) => {
+  const invalidCancels = [
+    'cancel-event',
+    'cancel-execution-id',
+    'cancel-target',
+    'cancel-group',
+    'cancel-conflict',
+  ] as const
+  test.each([...invalidCancels])('rejects %s after valid cancels', async (reason) => {
     const stage = 'bayn.broker.observation.protection-probe'
     const probe = (id: string, fail = false) =>
       Effect.gen(function* () {
@@ -2230,14 +2254,26 @@ describeNativeJevPostgres((postgres) => {
       })
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
-        const { obsStore, basis, proof, claimId, readAt, levels, revision, profitBrokerOrderId, stopBrokerOrderId } =
-          yield* seedProtectionReleaseReadback({
-            heldStop: true,
-            orderIds: {
-              profit: '11111111-1111-4111-8111-111111111111',
-              stop: '22222222-2222-4222-8222-222222222222',
-            },
-          })
+        const cancelProfit = reason === 'cancel-group' || reason === 'cancel-conflict'
+        const {
+          obsStore,
+          basis,
+          proof,
+          claimId,
+          readAt,
+          levels,
+          revision,
+          profitBrokerOrderId,
+          stopBrokerOrderId,
+          readMock,
+        } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          cancelProfit,
+          orderIds: {
+            profit: '11111111-1111-4111-8111-111111111111',
+            stop: '22222222-2222-4222-8222-222222222222',
+          },
+        })
         const formatMicros = (micros: string) => {
           const value = BigInt(micros)
           const whole = value / 1_000_000n
@@ -2318,14 +2354,49 @@ describeNativeJevPostgres((postgres) => {
           }),
         })
 
-        // pending_cancel + canceled for BOTH children (4 unprojected TradeUpdates, profit-first).
+        const groupId = '55555555-5555-4555-8555-555555555555'
+        const executionId = '66666666-6666-4666-8666-666666666666'
+        const reportedProfit = (id: string, group = groupId, execution = executionId) =>
+          makeNotification(
+            id,
+            'canceled',
+            profitBrokerOrderId,
+            'tp-client',
+            'limit',
+            { group_role: 'take_profit', group_id: group },
+            { at: readAt, event_id: '01JEEBQG3S45A1F64HHFTYWVNG', execution_id: execution },
+          )
+        // Both children are still awaiting projection. A PAPER venue report may carry an ID on the requested limit.
         const events = [
           makeNotification('1'.repeat(64), 'pending_cancel', profitBrokerOrderId, 'tp-client', 'limit'),
           makeNotification('2'.repeat(64), 'pending_cancel', stopBrokerOrderId, 'stop-client', 'stop_limit'),
-          makeNotification('3'.repeat(64), 'canceled', profitBrokerOrderId, 'tp-client', 'limit'),
-          makeNotification('4'.repeat(64), 'canceled', stopBrokerOrderId, 'stop-client', 'stop_limit'),
-        ]
-        // First record proof BEFORE the 4 unprojected notifications arrive.
+          cancelProfit
+            ? reportedProfit('3'.repeat(64))
+            : makeNotification('3'.repeat(64), 'canceled', profitBrokerOrderId, 'tp-client', 'limit'),
+          makeNotification('4'.repeat(64), 'canceled', stopBrokerOrderId, 'stop-client', 'stop_limit', {
+            group_role: 'stop_loss',
+            group_id: groupId,
+          }),
+        ] as const
+        if (cancelProfit) {
+          yield* obsStore.recordNotification(events[2])
+          expect((yield* probe(nativeInput.cycleId)).basis).toBeUndefined()
+          yield* obsStore.recordNotification(events[3])
+          const current = (yield* probe(nativeInput.cycleId)).basis
+          if (current === undefined) throw new Error('Expected a paired cancellation to permit the exact read')
+          expect(yield* readProtectionRelease(readMock, current, 60_000)).toEqual(proof)
+          const changed = {
+            ...proof,
+            root: {
+              ...proof.root,
+              value: {
+                ...proof.root.value,
+                legs: proof.root.value.legs!.map((leg) => ({ ...leg, filledAt: readAt })),
+              },
+            },
+          }
+          expect(yield* recordProtectionReleaseProof(current, changed, 60_000, claimId)).toBeUndefined()
+        }
         const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
         if (proofId === undefined) throw new Error('Expected proof')
         const reopen = withCurrentProtectionReleaseProof(
@@ -2334,7 +2405,8 @@ describeNativeJevPostgres((postgres) => {
           (stored) => Effect.succeed(stored.readback),
         )
         // Deliver all 4 notifications via obsStore.recordNotification (each bumps broker_observations.generation!).
-        for (const notification of events) yield* obsStore.recordNotification(notification)
+        for (const notification of cancelProfit ? events.slice(0, 2) : events)
+          yield* obsStore.recordNotification(notification)
         // Proof MUST remain valid across generation bumps and all 4 fill-free cancel notifications.
         expect(yield* reopen).toEqual(proof)
         const nextBasis = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
@@ -2345,28 +2417,30 @@ describeNativeJevPostgres((postgres) => {
           attributes: { 'bayn.protection_release.probe.rejection': 'no-latch' },
         })
         expect(yield* probe(nativeInput.cycleId)).toEqual({ basis: nextBasis, attributes: {} })
-        yield* obsStore.recordNotification(
-          reason === 'cancel-event'
-            ? makeNotification(
-                '5'.repeat(64),
-                'order_cancel_rejected',
-                stopBrokerOrderId,
-                'stop-client',
-                'stop_limit',
-                {
-                  status: 'new',
-                },
-              )
-            : makeNotification(
-                '5'.repeat(64),
-                'canceled',
-                stopBrokerOrderId,
-                'stop-client',
-                'stop_limit',
-                {},
-                { execution_id: '33333333-3333-4333-8333-333333333333' },
-              ),
-        )
+        const conflictId = '5'.repeat(64)
+        const invalid = {
+          'cancel-event': makeNotification(
+            conflictId,
+            'order_cancel_rejected',
+            stopBrokerOrderId,
+            'stop-client',
+            'stop_limit',
+            { status: 'new' },
+          ),
+          'cancel-execution-id': makeNotification(
+            conflictId,
+            'canceled',
+            stopBrokerOrderId,
+            'stop-client',
+            'stop_limit',
+            {},
+            { execution_id: executionId },
+          ),
+          'cancel-target': reportedProfit(conflictId),
+          'cancel-group': reportedProfit(conflictId, '77777777-7777-4777-8777-777777777777'),
+          'cancel-conflict': reportedProfit(conflictId, groupId, '88888888-8888-4888-8888-888888888888'),
+        }
+        yield* obsStore.recordNotification(invalid[reason])
         expect(yield* reopen).toBeUndefined()
         expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
         expect(yield* probe(nativeInput.cycleId)).toEqual({
