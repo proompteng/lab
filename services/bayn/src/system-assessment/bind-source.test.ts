@@ -1270,10 +1270,7 @@ describe('immutable source binding', () => {
       identity: f0.identity,
       forward: {
         ...f1.forward,
-        accountTransactions: [
-          ...(f0.forward.accountTransactions ?? []),
-          ...(f1.forward.accountTransactions ?? []),
-        ],
+        accountTransactions: [...(f0.forward.accountTransactions ?? []), ...(f1.forward.accountTransactions ?? [])],
         accountBrokerFees: [...(f0.forward.accountBrokerFees ?? []), ...(f1.forward.accountBrokerFees ?? [])],
       },
       settlementAnchors: [...f0.evidence.anchors, ...s1Anchors],

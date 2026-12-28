@@ -4,6 +4,7 @@ import { canonicalHashV1Result } from '../hash'
 import { decodeInferenceCostEvidence, makeInferenceCostReport, prepareInferenceRateCard } from '../inference-costs'
 import { makeOperatingCostReport, OperatingCostEvidenceSchema } from '../operating-costs'
 import { IsoDateSchema, Sha256Schema, SignedMicrosSchema, UnsignedMicrosSchema, UtcInstantSchema } from '../schemas'
+import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import {
   cashInventoryTradingPnl,
   netTradingPnl,
@@ -99,6 +100,7 @@ export const assessSession = (
 ) =>
   Result.gen(function* () {
     const legacy = usesLegacyAcceptance(version)
+    const current = version === JevAcceptanceVersion.Current
     const terms = registeredFinancialTerms(registration, definition.riskPolicy)
     const missing: string[] = []
     const violations: string[] = []
@@ -112,7 +114,10 @@ export const assessSession = (
     const calendar = registration.calendar.sessions.find((s) => s.sessionDate === session.sessionDate)
     if (calendar === undefined)
       return yield* Result.fail(new SystemAssessmentError({ message: 'Session is outside the registered calendar' }))
-    if (Date.parse(asOf) < Date.parse(calendar.closeAt)) {
+    const openAtNanos = intradayInstantNanos(calendar.openAt)
+    const closeAtNanos = intradayInstantNanos(calendar.closeAt)
+    const asOfNanos = intradayInstantNanos(asOf)
+    if (asOfNanos < closeAtNanos) {
       const evidenceHash = yield* canonicalHashV1Result({ session, asOf })
       return {
         sessionDate: session.sessionDate,
@@ -142,14 +147,14 @@ export const assessSession = (
       if (
         inference.accountBindingHash !== definition.accountBindingHash ||
         inference.sessionDate !== session.sessionDate ||
-        Date.parse(inference.asOf) < Date.parse(calendar.closeAt) ||
-        Date.parse(inference.asOf) > Date.parse(asOf)
+        (current &&
+          (intradayInstantNanos(inference.asOf) < closeAtNanos || intradayInstantNanos(inference.asOf) > asOfNanos))
       )
         violations.push('INFERENCE_SCOPE_MISMATCH')
     }
-    if (Date.parse(session.operatingCosts.asOf) > Date.parse(asOf)) violations.push('FUTURE_COST_EVIDENCE')
-    if (Date.parse(session.operatingCosts.asOf) < Date.parse(calendar.closeAt))
-      violations.push('PREMATURE_COST_EVIDENCE')
+    const operatingCostsAsOfNanos = intradayInstantNanos(session.operatingCosts.asOf)
+    if (operatingCostsAsOfNanos > asOfNanos) violations.push('FUTURE_COST_EVIDENCE')
+    if (current && operatingCostsAsOfNanos < closeAtNanos) violations.push('PREMATURE_COST_EVIDENCE')
     for (const source of yield* validateFrozenCostAllocations(registration.costAllocationPlans, session.operatingCosts))
       requireSource(source)
     const costs =
@@ -169,7 +174,7 @@ export const assessSession = (
         })
       )
         violations.push('CASH_FLOW_SCOPE_MISMATCH')
-      if (isNativeSystemRegistration(registration) && session.cashFlows.movements.length > 0)
+      if (current && isNativeSystemRegistration(registration) && session.cashFlows.movements.length > 0)
         violations.push('UNSUPPORTED_NATIVE_CASH_FLOW')
       const totals = cashFlowTotals(session.cashFlows, calendar.closeAt)
       if (
@@ -191,6 +196,7 @@ export const assessSession = (
       )
         violations.push('OPENING_ALLOCATION_MISMATCH')
       if (
+        current &&
         isNativeSystemRegistration(registration) &&
         session.sessionDate !== registration.calendar.sessions[0]?.sessionDate &&
         previousClosingEquityMicros !== undefined &&
@@ -215,7 +221,10 @@ export const assessSession = (
         violations.push('DUPLICATE_ECONOMIC_EVIDENCE')
       if (
         financial.fillIds.length === 0 &&
-        (BigInt(financial.filledNotionalMicros) !== 0n || financial.completedEpisodes !== 0)
+        (BigInt(financial.filledNotionalMicros) !== 0n ||
+          financial.completedEpisodes !== 0 ||
+          (current &&
+            (BigInt(financial.grossRealizedPnlMicros) !== 0n || BigInt(financial.cashSettlementRoundingMicros) !== 0n)))
       )
         violations.push('ACTIVITY_WITHOUT_FILLS')
     }
@@ -235,8 +244,8 @@ export const assessSession = (
     const economicEvidenceComplete = missing.length === 0 && violations.length === 0 && actual !== null
     if (financial !== null && (financial.openingPositionCount !== 0 || financial.closingPositionCount !== 0))
       missing.push('NONFLAT_SESSION')
-    let previousAt: number | undefined
-    let maximumMarkGapMs = 0
+    let previousAt: bigint | undefined
+    let maximumMarkGapNanos = 0n
     const first = session.marks[0]
     const equity: bigint[] = first === undefined ? [] : [BigInt(first.cashFlowAdjustedTradingEquityMicros)]
     const costsAt =
@@ -244,14 +253,10 @@ export const assessSession = (
     let completeCostPath = costsAt !== null
     for (const mark of session.marks) {
       requireSource(mark.sourceHash)
-      const at = Date.parse(mark.at)
-      if (
-        at < Date.parse(calendar.openAt) ||
-        at > Date.parse(calendar.closeAt) ||
-        (previousAt !== undefined && at <= previousAt)
-      )
+      const at = intradayInstantNanos(mark.at)
+      if (at < openAtNanos || at > closeAtNanos || (previousAt !== undefined && at <= previousAt))
         violations.push('INVALID_MARK_ORDER')
-      if (previousAt !== undefined) maximumMarkGapMs = Math.max(maximumMarkGapMs, at - previousAt)
+      if (previousAt !== undefined && at - previousAt > maximumMarkGapNanos) maximumMarkGapNanos = at - previousAt
       previousAt = at
       const accrued = costsAt?.(mark.at) ?? null
       if (accrued === null) completeCostPath = false
@@ -267,11 +272,12 @@ export const assessSession = (
     if (
       first === undefined ||
       last === undefined ||
-      Date.parse(first.at) !== Date.parse(calendar.openAt) ||
-      Date.parse(last.at) !== Date.parse(calendar.closeAt) ||
-      maximumMarkGapMs > terms.maximumMarkGapMs
+      intradayInstantNanos(first.at) !== openAtNanos ||
+      intradayInstantNanos(last.at) !== closeAtNanos ||
+      maximumMarkGapNanos > millisecondsAsNanos(terms.maximumMarkGapMs)
     )
       missing.push('INCOMPLETE_MARK_COVERAGE')
+    const maximumMarkGapMs = Number((maximumMarkGapNanos + 999_999n) / 1_000_000n)
     const opening = equity[0]
     const closing = equity.at(-1)
     if (
