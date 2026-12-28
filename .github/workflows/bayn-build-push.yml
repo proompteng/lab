@@ -38,6 +38,7 @@ on:
       - '!services/bayn/tools/ci/postgres-test-databases.ts'
       - '!services/bayn/tools/ci/ci-*-timings.json'
       - '!services/bayn/tools/ci/verify-image-metadata.ts'
+      - '!services/bayn/scripts/test-session.sh'
       - '!services/bayn/scripts/test-streaming-integrations.sh'
       - '!services/bayn/scripts/test_verify_integration_results.py'
       - '!services/bayn/scripts/verify-integration-results.py'
