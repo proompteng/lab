@@ -65,8 +65,8 @@ test.each(['success', 'validation', 'lock', 'receipts', 'evidence', 'result'])(
               const [query] = statement.compile()
               if (query.includes('WITH locked_plan AS MATERIALIZED'))
                 return phase('lock').pipe(Effect.as([{ matches: true }]))
-              if (query.includes('INSERT INTO jev_evaluation_receipts')) return phase('receipts')
-              if (query.includes('INSERT INTO jev_evaluation_resolutions')) return Effect.succeed([])
+              if (query.includes('WITH inserted_receipts AS'))
+                return phase('receipts').pipe(Effect.as([{ inserted_receipts: [], inserted_resolutions: [] }]))
               if (query.includes('SELECT NOT EXISTS')) return phase('evidence').pipe(Effect.as([{ matches: true }]))
               if (query.includes('INSERT INTO jev_batch_results'))
                 return phase('result').pipe(Effect.as([{ matches: true }]))
@@ -134,7 +134,7 @@ test.each(['success', 'result'])(
     const fixture = nativeJevFixture()
     const { batchPlan: plan, batchResult: result } = nativeJevDecisionEvidence(fixture)
     const requestIds = plan.candidates.flatMap((candidate) =>
-      candidate.status === JevCandidatePlanStatus.Requested ? [{ request_id: candidate.request.requestId }] : [],
+      candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request.requestId] : [],
     )
     const order: string[] = []
     const phase = (name: string) =>
@@ -153,9 +153,10 @@ test.each(['success', 'result'])(
               const [query] = statement.compile()
               if (query.includes('WITH locked_plan AS MATERIALIZED'))
                 return phase('lock').pipe(Effect.as([{ matches: true }]))
-              if (query.includes('INSERT INTO jev_evaluation_receipts'))
-                return phase('receipts').pipe(Effect.as(requestIds))
-              if (query.includes('INSERT INTO jev_evaluation_resolutions')) return Effect.succeed(requestIds)
+              if (query.includes('WITH inserted_receipts AS'))
+                return phase('receipts').pipe(
+                  Effect.as([{ inserted_receipts: requestIds, inserted_resolutions: requestIds }]),
+                )
               if (query.includes('SELECT NOT EXISTS')) return phase('evidence').pipe(Effect.as([{ matches: true }]))
               if (query.includes('INSERT INTO jev_batch_results'))
                 return phase('result').pipe(Effect.as([{ matches: true }]))

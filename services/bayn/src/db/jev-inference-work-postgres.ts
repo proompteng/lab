@@ -47,6 +47,7 @@ const WorkRow = Schema.Struct({
 )
 const WorkClaimRow = Schema.Struct({
   plan: Schema.Unknown,
+  plan_seal: Sha256Schema,
   source_matches: Schema.Boolean,
   source_seal: Schema.NullOr(Sha256Schema),
   dispatches: Schema.Array(
@@ -297,7 +298,9 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
             }
           RETURNING batch_id, dispatches, source_sha256
         )
-        SELECT claimed.dispatches, plan.payload AS plan, encode(claimed.source_sha256, 'hex') AS source_seal,
+        SELECT claimed.dispatches, plan.payload AS plan,
+          encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex') AS plan_seal,
+          encode(claimed.source_sha256, 'hex') AS source_seal,
           COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = claimed.source_sha256, false) AS source_matches
         FROM claimed JOIN jev_batch_plans AS plan USING (batch_id)
         JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash`.pipe(
@@ -370,7 +373,7 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
       ).pipe(withObservedStage('bayn.jev.worker.dispatch-replay'))
       return {
         admission: { plan, result: null, dispatches },
-        completionSource: makeClaimedJevSource(plan, row.source_seal),
+        completionSource: makeClaimedJevSource(plan, row.source_seal, row.plan_seal),
       }
     }).pipe(Effect.mapError(failure), withObservedStage('bayn.jev.worker.claim'))
 
