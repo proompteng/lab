@@ -74,6 +74,7 @@ describe('Bayn cycle operations alert contract', () => {
       'BaynCycleObservationUnavailable',
       'BaynRuntimeDegraded',
       'BaynRepeatedEntryExpiry',
+      'BaynReleasedStopGap',
       'BaynCycleStalled',
       'BaynCycleFailed',
     ])
@@ -85,6 +86,7 @@ describe('Bayn cycle operations alert contract', () => {
         .filter(
           (rule) =>
             ![
+              'BaynReleasedStopGap',
               'BaynPremarketReplayMissing',
               'BaynInputWindowUnavailable',
               'BaynBrokerSourceProjectionFallbackHigh',
@@ -164,6 +166,8 @@ describe('Bayn cycle operations alert contract', () => {
     expect(expressions.BaynRuntimeDegraded).toMatch(/condition="stalled"\s*\} == 0/)
     expect(expressions.BaynRuntimeDegraded).toMatch(/condition="failed"\s*\} == 0/)
     expect(expressions.BaynRuntimeDegraded.match(/and on\(job, namespace, service, instance\)/g)).toHaveLength(4)
+    expect(expressions.BaynReleasedStopGap).toContain('bayn_cycle_released_stop_gap_seconds')
+    expect(rules.find((rule) => rule.alert === 'BaynReleasedStopGap')?.for).toBe('0s')
     expect(expressions.BaynCycleStalled).toContain('condition="stalled"')
     expect(expressions.BaynCycleFailed).toContain('condition="failed"')
     expect(

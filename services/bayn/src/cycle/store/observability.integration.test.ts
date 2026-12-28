@@ -430,6 +430,80 @@ describePostgres('PostgreSQL intraday observability projection', () => {
     )
   })
 
+  test('tracks all released brackets from broker clocks across active cycles and delayed observations', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        const observer = yield* CycleObservability
+        yield* seedSafetyState
+        yield* store.acquire(draft(), activatedAt)
+        yield* store.acquire(draft(2), '2026-08-28T14:32:00.000Z')
+        const read = observer.read(qualificationRunId, accountId)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE position_snapshots ON COMMIT DROP AS TABLE public.position_snapshots`
+            // Keep the public evidence immutable. The transaction clock freezes the age at each assertion.
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
+            yield* sql`CREATE TEMP TABLE fills ON COMMIT DROP AS TABLE public.fills`
+            yield* sql`CREATE TEMP TABLE broker_events ON COMMIT DROP AS TABLE public.broker_events`
+            yield* sql`INSERT INTO intents (intent_id, cycle_id, account_id, symbol, side, quantity_atoms, protection, state, terminal_outcome)
+            SELECT 'entry', cycle_id, account_id, 'SMH','BUY',67000000000,'{"_tag":"Bracket"}','TERMINAL','FILLED'
+            FROM autonomous_cycles WHERE entry_attempt_ordinal = 1`
+            yield* sql`INSERT INTO broker_events (account_id, event_id, source_sequence, occurred_at, observed_at)
+            SELECT ${accountId}, name, seq, CURRENT_TIMESTAMP - age, CURRENT_TIMESTAMP
+            FROM (VALUES ('bought',1,interval '1 hour'),('stop',2,interval '120 seconds'),
+              ('pending',3,interval '0.590 seconds'),('live',4,interval '0.585 seconds'),
+              ('partial',5,interval '0.1 seconds'),('ended',6,interval '0 seconds')) AS events(name,seq,age)`
+            yield* sql`INSERT INTO orders (event_id,account_id,intent_id,broker_order_id,parent_broker_order_id,symbol,side,order_type,status,quantity_atoms,filled_quantity_atoms)
+            VALUES ('stop',${accountId},'entry','stop','parent','SMH','SELL','STOP_LIMIT','CANCELED',67000000000,0)`
+            const clear = { awaitingMs: 0, confirmedMs: 0 }
+            // Canceled unfilled entry, then a held but protected position.
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms) VALUES ('bought',${accountId},'entry','SMH','BUY',67000000000)`
+            yield* sql`UPDATE orders SET status='PENDING' WHERE event_id='stop'`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`UPDATE orders SET status='CANCELED' WHERE event_id='stop'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 120000, confirmedMs: 0 })
+            yield* sql`INSERT INTO intents (intent_id, cycle_id, account_id, symbol, side, quantity_atoms, state)
+            SELECT 'exit', cycle_id, account_id, 'SMH','SELL',67000000000,'ACKNOWLEDGED'
+            FROM autonomous_cycles WHERE entry_attempt_ordinal = 2`
+            yield* sql`INSERT INTO orders (event_id,account_id,intent_id,broker_order_id,symbol,side,order_type,status,quantity_atoms,filled_quantity_atoms)
+            VALUES ('pending',${accountId},'exit','sell','SMH','SELL','LIMIT','PENDING',67000000000,0),
+              ('live',${accountId},'exit','sell','SMH','SELL','LIMIT','NEW',67000000000,0)`
+            // Same symbol on another cycle cannot close this gap. PENDING alone cannot close it either.
+            expect((yield* read).releasedStopGap?.awaitingMs).toBe(120000)
+            yield* sql`UPDATE intents SET cycle_id=(SELECT cycle_id FROM intents WHERE intent_id='entry') WHERE intent_id='exit'`
+            yield* sql`UPDATE orders SET status='PENDING' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBe(120000)
+            yield* sql`UPDATE orders SET status='NEW' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 0, confirmedMs: 119415 })
+            yield* sql`UPDATE orders SET quantity_atoms=66000000000 WHERE event_id='live'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 120000, confirmedMs: 0 })
+            yield* sql`UPDATE orders SET quantity_atoms=67000000000 WHERE event_id='live'`
+            // Delayed ingestion cannot turn a two-second broker gap into a two-minute confirmed exposure.
+            yield* sql`UPDATE broker_events SET occurred_at=CURRENT_TIMESTAMP - interval '118 seconds' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 0, confirmedMs: 2000 })
+            yield* sql`UPDATE broker_events SET occurred_at=occurred_at - interval '3 minutes'`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`UPDATE orders SET status='CANCELED' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBeGreaterThan(0)
+            yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms) VALUES ('partial',${accountId},'exit','SMH','SELL',40000000000)`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBeGreaterThan(0)
+            yield* sql`INSERT INTO position_snapshots (account_id,snapshot_id,observed_at,position_count,ingestion_order_trusted)
+              VALUES (${accountId},'flat',CURRENT_TIMESTAMP,0,true)`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`UPDATE position_snapshots SET observed_at=CURRENT_TIMESTAMP - interval '1 hour'`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBeGreaterThan(0)
+            yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms) VALUES ('ended',${accountId},'exit','SMH','SELL',27000000000)`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+          }),
+        )
+      }),
+    )
+  })
+
   test('projects the active intraday cycle with exact safety and zero execution facts', async () => {
     const candidate = draft()
     const projection = await runtime.runPromise(
