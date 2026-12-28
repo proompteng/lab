@@ -80,6 +80,8 @@ import {
 } from '@/src/strategy/xenon-intraday-core/signals'
 import {
   AuditInput,
+  quoteArrival,
+  before,
   EntrySkipReason,
   jevAuditSleeve,
   type AuditJevEvaluation,
@@ -183,8 +185,10 @@ const auditSnapshot =
     forwardPerformanceSnapshot(sql)
       .withTransaction(
         Effect.gen(function* () {
-          yield* sql`SET LOCAL statement_timeout = '25s'`
-          yield* sql`SET LOCAL lock_timeout = '2s'`
+          yield* sql`
+            SELECT pg_catalog.set_config('statement_timeout', '25s', true),
+                   pg_catalog.set_config('lock_timeout', '2s', true)
+          `
           return yield* effect
         }),
       )
@@ -263,7 +267,7 @@ const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof Decisi
 
 const batchSize = 4
 const marketBatchSize = 16
-const controllerBatchSize = 512
+const controllerBatchSize = 2048
 
 const mapTargetPlanSkipReason = (reason: string | null): EntrySkipReason => {
   switch (reason) {
@@ -1977,7 +1981,7 @@ const readMarket = (
           const quotes = includeQuotes
             ? yield* sql`
       SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
-        (raw->>'bid_size')::double precision AS "bidShares",
+        raw->>'ingested_at' AS "ingestedAt", (raw->>'bid_size')::double precision AS "bidShares",
         (raw->>'ask_size')::double precision AS "askShares",
         CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
         CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
@@ -1992,11 +1996,14 @@ const readMarket = (
         }),
       )
       for (const row of market.bars) bars.set(JSON.stringify([row.symbol, row.at, row.feed, row.closeMicros]), row)
-      for (const row of market.quotes)
-        quotes.set(
-          JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros, row.bidShares, row.askShares]),
-          row,
-        )
+      for (const row of market.quotes) {
+        // Repeated snapshots of the same market event must preserve its earliest valid arrival.
+        const { symbol, at, feed, bidMicros, askMicros, bidShares, askShares } = row
+        const key = JSON.stringify([symbol, at, feed, bidMicros, askMicros, bidShares, askShares])
+        const prior = quoteArrival(quotes.get(key))
+        const arrival = quoteArrival(row)
+        if (prior === null || (arrival !== null && before(arrival, prior))) quotes.set(key, row)
+      }
     }
     return { bars: [...bars.values()], quotes: [...quotes.values()] }
   })
