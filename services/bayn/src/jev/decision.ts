@@ -47,6 +47,7 @@ import {
   isPreparedJevBatch,
   jevEntryQuoteExclusion,
   jevTradeAnchoredQuoteExclusion,
+  reproduceDecodedJevTradingSignalBatchEvidence,
   reproduceJevTradingSignalBatchEvidence,
   signalPriceMicros,
   type PreparedJevBatch,
@@ -249,21 +250,27 @@ export const prepareRestoredJevDecisionEvidence = (input: {
     return yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input)
   })
 
-export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBatchPlanVersion) =>
+export type VerifiedJevDecisionEvidence = {
+  readonly evidence: JevDecisionEvidence
+  readonly observation: Result.Result.Success<
+    ReturnType<typeof reproduceDecodedJevTradingSignalBatchEvidence>
+  >['observation']
+  readonly plan: Result.Result.Success<ReturnType<typeof reproduceDecodedJevTradingSignalBatchEvidence>>['plan']
+  readonly preparedPlan: Result.Result.Success<
+    ReturnType<typeof reproduceDecodedJevTradingSignalBatchEvidence>
+  >['preparedPlan']
+  readonly inferences: Result.Result.Success<ReturnType<typeof usablePreparedJevBatchInferences>>
+  readonly calendar: { readonly executionCalendarHash: string }
+}
+
+const finalizeVerifiedDecisionEvidence = (
+  evidence: JevDecisionEvidence,
+  observation: VerifiedJevDecisionEvidence['observation'],
+  plan: VerifiedJevDecisionEvidence['plan'],
+  preparedPlan: VerifiedJevDecisionEvidence['preparedPlan'],
+  expectedVersion: JevBatchPlanVersion,
+): Result.Result<VerifiedJevDecisionEvidence, JevContractError> =>
   Result.gen(function* () {
-    const prepared = isFrozenEvidence(input) ? decisionPreparationSlot.get(input) : undefined
-    const restored =
-      prepared === undefined && isFrozenEvidence(input) && restoredDecisionEvidenceFlag.has(input)
-        ? (input as JevDecisionEvidence)
-        : undefined
-    const evidence =
-      prepared?.evidence ??
-      restored ??
-      (yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input))
-    const { observation, preparedPlan } =
-      prepared === undefined
-        ? yield* reproduceJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan)
-        : { observation: prepared.batch.source.verified, preparedPlan: prepared.batch.preparedPlan }
     if (observation.schemaVersion !== 'bayn.jev-observation.v1')
       return yield* unavailable('Native Jev decisions require native observations')
     const inferences = yield* usablePreparedJevBatchInferences(
@@ -293,7 +300,42 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     )
       return yield* unavailable('Jev decision is beyond its market decision cutoff')
     const calendar = { executionCalendarHash: yield* canonicalHashV1Result(hours) }
-    return { evidence, observation, inferences, calendar }
+    return { evidence, observation, plan, preparedPlan, inferences, calendar }
+  }).pipe(
+    Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
+  )
+
+const reproduceDecodedDecisionEvidence = (
+  evidence: JevDecisionEvidence,
+  expectedVersion: JevBatchPlanVersion,
+): Result.Result<VerifiedJevDecisionEvidence, JevContractError> =>
+  reproduceDecodedJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan).pipe(
+    Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
+    Result.flatMap(({ observation, plan, preparedPlan }) =>
+      finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion),
+    ),
+  )
+
+export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBatchPlanVersion) =>
+  Result.gen(function* () {
+    const prepared = isFrozenEvidence(input) ? decisionPreparationSlot.get(input) : undefined
+    const restored =
+      prepared === undefined && isFrozenEvidence(input) && restoredDecisionEvidenceFlag.has(input)
+        ? (input as JevDecisionEvidence)
+        : undefined
+    const evidence =
+      prepared?.evidence ??
+      restored ??
+      (yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input))
+    const { observation, plan, preparedPlan } =
+      prepared === undefined
+        ? yield* reproduceJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan)
+        : {
+            observation: prepared.batch.source.verified,
+            plan: prepared.batch.plan,
+            preparedPlan: prepared.batch.preparedPlan,
+          }
+    return yield* finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion)
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
@@ -1154,9 +1196,8 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
     }
   })
 
-export const decideJevEntry = (input: unknown) =>
+const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence) =>
   Result.gen(function* () {
-    const source = yield* reproduceDecisionEvidence(input, JevBatchPlanVersion.V8)
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
     const selection = yield* selectJevEntryCandidates(
@@ -1177,12 +1218,17 @@ export const decideJevEntry = (input: unknown) =>
     return freezeEvidence(target)
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })))
 
-export const decideJevEntryWithPostInferencePolicy = (
-  input: unknown,
+export const decideJevEntry = (input: unknown) =>
+  reproduceDecisionEvidence(input, JevBatchPlanVersion.V8).pipe(
+    Result.flatMap(deriveEntryTargetFromSource),
+    Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })),
+  )
+
+export const decideJevEntryWithPostInferencePolicyFromSource = (
+  source: VerifiedJevDecisionEvidence,
   options: { readonly v59P2ConcentrationPolicy: V59P2ConcentrationPolicy },
 ) =>
   Result.gen(function* () {
-    const source = yield* reproduceDecisionEvidence(input, JevBatchPlanVersion.V8)
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
     const selection = yield* selectJevEntryCandidates(
@@ -1205,6 +1251,17 @@ export const decideJevEntryWithPostInferencePolicy = (
     }
     return freezeEvidence(target)
   }).pipe(
+    Result.mapError(
+      (cause) => new JevContractError({ message: 'Jev entry shadow decision could not be derived', cause }),
+    ),
+  )
+
+export const decideJevEntryWithPostInferencePolicy = (
+  input: unknown,
+  options: { readonly v59P2ConcentrationPolicy: V59P2ConcentrationPolicy },
+) =>
+  reproduceDecisionEvidence(input, JevBatchPlanVersion.V8).pipe(
+    Result.flatMap((source) => decideJevEntryWithPostInferencePolicyFromSource(source, options)),
     Result.mapError(
       (cause) => new JevContractError({ message: 'Jev entry shadow decision could not be derived', cause }),
     ),
@@ -1279,21 +1336,60 @@ export const retainOwnedWorkerEntryTarget = (input: unknown): JevEntryTarget | u
   return target
 }
 
+export interface VerifiedJevTargetCapture {
+  target: object | undefined
+  targetHash: string | undefined
+  source: VerifiedJevDecisionEvidence | undefined
+}
+
+let activeJevTargetCapture: VerifiedJevTargetCapture | undefined
+
+/** Synchronously capture the verified evidence and hash produced during a single JevEntryTargetSchema decode. */
+export const withVerifiedJevTargetCapture = <A>(
+  run: (capture: VerifiedJevTargetCapture) => A,
+): { readonly result: A; readonly capture: VerifiedJevTargetCapture } => {
+  const capture: VerifiedJevTargetCapture = { target: undefined, targetHash: undefined, source: undefined }
+  const previous = activeJevTargetCapture
+  activeJevTargetCapture = capture
+  try {
+    return { result: run(capture), capture }
+  } finally {
+    activeJevTargetCapture = previous
+  }
+}
+
 export const JevEntryTargetSchema = TargetBase.check(
   Schema.makeFilter((target) => {
+    const capture = activeJevTargetCapture
     const fingerprint = canonicalHashV1Result(target)
-    if (Result.isSuccess(fingerprint) && verifiedEntryTargetHashes.delete(fingerprint.success)) {
+    if (
+      capture === undefined &&
+      Result.isSuccess(fingerprint) &&
+      verifiedEntryTargetHashes.delete(fingerprint.success)
+    ) {
       verifiedEntryTargetHashes.add(fingerprint.success)
       return []
     }
     const { evidence, ...material } = target
-    const reproduced = decideJevEntry(evidence).pipe(
+    const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8)
+    const reproduced = verifiedSource.pipe(
+      Result.flatMap(deriveEntryTargetFromSource),
       Result.flatMap(({ evidence: _, ...derived }) => canonicalHashV1Result(derived)),
     )
     const supplied = canonicalHashV1Result(material)
-    if (Result.isSuccess(reproduced) && Result.isSuccess(supplied) && reproduced.success === supplied.success) {
+    if (
+      Result.isSuccess(verifiedSource) &&
+      Result.isSuccess(reproduced) &&
+      Result.isSuccess(supplied) &&
+      reproduced.success === supplied.success
+    ) {
       if (Result.isSuccess(fingerprint)) {
         recordVerifiedEntryTargetHash(fingerprint.success)
+        if (capture !== undefined) {
+          capture.target = target
+          capture.targetHash = fingerprint.success
+          capture.source = verifiedSource.success
+        }
       }
       return []
     }
