@@ -51,6 +51,7 @@ import {
   type RecoveryFirstCycleDriver,
   type RecoveryFirstCyclePassResult,
   type RecoveryFirstRuntime,
+  type RecoveryFirstWaitingCycleResult,
 } from '../model'
 import {
   confirmAcceptedCancellation,
@@ -249,10 +250,20 @@ export const makeRecoveryFirstCycleDriverEffect = (
         ),
         Effect.flatMap(selectDeadline),
       )
-    const completeCycleAdvance = (result: RecoveryFirstCyclePassResult) =>
+    const completeCycleAdvance = (
+      result: RecoveryFirstCyclePassResult,
+      timedWaits: readonly RecoveryFirstWaitingCycleResult[] = [],
+    ) =>
       Effect.gen(function* () {
         const observedAt = yield* currentUtcInstant
-        yield* timedExitTracker.observePassResult(result, observedAt)
+        // Report raw waits once, outside the timed pass. A borrowed wake is not an observation of the lending cycle.
+        for (const wait of timedWaits) yield* timedExitTracker.observePassResult(wait, observedAt)
+        const observed = timedWaits.some(
+          (wait) =>
+            wait === result ||
+            ('maximumHoldCycleId' in result && result.maximumHoldCycleId === wait.cycle.identity.cycleId),
+        )
+        if (!observed) yield* timedExitTracker.observePassResult(result, observedAt)
         if (isPostMutationReconciliation(result)) {
           yield* Ref.set(
             cancellationContinuation,
@@ -326,6 +337,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
           buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
         }
+        const timedWaits: RecoveryFirstWaitingCycleResult[] = []
         const result = yield* runMutationPassWithinTimeout(
           runRecoveryFirstCyclePass(
             input,
@@ -335,11 +347,17 @@ export const makeRecoveryFirstCycleDriverEffect = (
             capability,
             preflight,
             unfinished,
+            (wait) => timedWaits.push(wait),
           ),
           cyclePassTimeoutMs,
         )
-        return result
-      }).pipe(Effect.matchEffect({ onFailure: observeCycleFailure, onSuccess: completeCycleAdvance }))
+        return { result, timedWaits }
+      }).pipe(
+        Effect.matchEffect({
+          onFailure: observeCycleFailure,
+          onSuccess: ({ result, timedWaits }) => completeCycleAdvance(result, timedWaits),
+        }),
+      )
     const reconciliationPreflight = (requirePreflight: boolean) =>
       reconcileMutationBeforeExternallyDrivenAdvance(
         input,
