@@ -495,6 +495,11 @@ Bayn checks the visible parent against complete history and reads each missing h
 Both children must have zero fills and match the parent terms. The existing protection flow can then cancel
 the remaining entry and reconcile the filled quantity before restoring protection.
 
+Alpaca can round a nested protection leg's timestamps to microseconds while a flat open order or
+individual lookup retains nanoseconds. Bayn preserves both observations and accepts the precision
+difference only when the finer timestamp rounds to the nested value. Identity, lineage, status,
+fills, prices and all other order terms must still agree. Duplicate aliases must match exactly.
+
 Failed-capture warnings also emit the fixed `broker.poll_failure_reason`: acquisition deadline,
 poll deadline, snapshot rejected, or unknown. The acquisition deadline covers the outer runtime,
 including lazy acquisition and capture; it does not identify which stage was slow. Snapshot rejection
