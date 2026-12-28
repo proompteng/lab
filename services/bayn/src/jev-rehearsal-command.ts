@@ -58,8 +58,16 @@ const openingInference = Effect.gen(function* () {
   )
   const jev = yield* JevClient
   const inference = yield* jev.evaluate(request, budget)
-  yield* Effect.fromResult(decodeV59JevResponse(request, inference.response))
-  return requestHash
+  const { usage } = yield* Effect.fromResult(decodeV59JevResponse(request, inference.response))
+  return {
+    requestHash,
+    usage: {
+      model: request.model,
+      startedAt: inference.startedAt,
+      inputTokens: usage.input_tokens,
+      outputTokens: usage.output_tokens,
+    },
+  }
 }).pipe(Effect.timeout(budget))
 
 export const rehearseJev = (client: Layer.Layer<JevClient, JevError>) =>
@@ -68,6 +76,18 @@ export const rehearseJev = (client: Layer.Layer<JevClient, JevError>) =>
       Effect.flatMap((context) => Effect.provide(openingInference, context)),
     ),
   )
+
+export const rehearsalReceipt = (
+  exit: Exit.Exit<Effect.Success<typeof openingInference>, unknown>,
+  durationMs: number,
+) => ({
+  check: 'bayn-jev-rehearsal',
+  revision: embeddedBuildMetadata?.sourceRevision,
+  status: Exit.isSuccess(exit) && durationMs > 0 && durationMs < budget ? 'PASS' : 'FAIL',
+  durationMs,
+  // Keep the synthetic probe separate from trading expenses. Missing usage has no known price.
+  usage: Exit.isSuccess(exit) ? exit.value.usage : null,
+})
 
 if (import.meta.main) {
   const request = Effect.gen(function* () {
@@ -82,16 +102,9 @@ if (import.meta.main) {
       const start = yield* Clock.currentTimeMillis
       const exit = yield* Effect.exit(request)
       const durationMs = (yield* Clock.currentTimeMillis) - start
-      const ok = Exit.isSuccess(exit) && durationMs > 0 && durationMs < budget
-      console.log(
-        JSON.stringify({
-          check: 'bayn-jev-rehearsal',
-          revision: embeddedBuildMetadata?.sourceRevision,
-          status: ok ? 'PASS' : 'FAIL',
-          durationMs,
-        }),
-      )
-      if (!ok) return yield* Effect.fail('Jev premarket request failed or expired')
+      const receipt = rehearsalReceipt(exit, durationMs)
+      console.log(JSON.stringify(receipt))
+      if (receipt.status !== 'PASS') return yield* Effect.fail('Jev premarket request failed or expired')
     }),
   )
 }
