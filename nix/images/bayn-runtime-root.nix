@@ -9,7 +9,6 @@
   buildCommands,
   runtimeInstallPhase,
   disallowedReferences ? [ ],
-  separateRuntimeDeps ? false,
 }:
 
 let
@@ -134,35 +133,6 @@ let
       runHook postInstall
     '';
   };
-  copyRuntimeDepsScript = builtins.path {
-    path = repoRoot + "/services/bayn/scripts/copy-runtime-dependencies.mjs";
-    name = "copy-runtime-dependencies.mjs";
-  };
-  runtimeDeps = pkgs.stdenvNoCC.mkDerivation {
-    pname = "bayn-runtime-deps";
-    version = "0";
-    dontUnpack = true;
-    dontConfigure = true;
-    dontBuild = true;
-
-    nativeBuildInputs = [
-      nodejs
-      pkgs.coreutils
-    ];
-
-    installPhase = ''
-      runHook preInstall
-
-      mkdir -p "$TMPDIR/work/services/bayn" "$out/app/services/bayn"
-      ln -s ${deps}/node_modules "$TMPDIR/work/node_modules"
-      ln -s ${deps}/services/bayn/node_modules "$TMPDIR/work/services/bayn/node_modules"
-      cp ${dependencySource}/services/bayn/package.json "$TMPDIR/work/services/bayn/package.json"
-      node ${copyRuntimeDepsScript} "$TMPDIR/work/services/bayn" "$out/app/services/bayn"
-      chmod -R u+w "$out/app/services/bayn/node_modules"
-
-      runHook postInstall
-    '';
-  };
 in
 pkgs.stdenvNoCC.mkDerivation ({
   pname = "bayn-runtime-root";
@@ -202,10 +172,6 @@ pkgs.stdenvNoCC.mkDerivation ({
 
     mkdir -p "$out/app"
     ${runtimeInstallPhase}
-    ${lib.optionalString separateRuntimeDeps ''
-    mkdir -p "$out/app/services/bayn"
-    ln -s ${runtimeDeps}/app/services/bayn/node_modules "$out/app/services/bayn/node_modules"
-    ''}
     find "$out/app" -path '*/node_modules/.bun/node_modules' -type d -exec find {} -xtype l -delete \;
 
     runHook postInstall

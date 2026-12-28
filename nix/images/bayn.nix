@@ -47,7 +47,7 @@ let
     "control-study-command"
     "frozen-control-command"
   ];
-  bundledEntrypoints = runtimeEntrypoints;
+  bundledEntrypoints = runtimeEntrypoints ++ [ "src/verify-build-contract.ts" ];
   helpCommands = builtins.filter (command: builtins.elem command runtimeCommands) [
     "backtest-command"
     "research-command"
@@ -184,14 +184,9 @@ let
         set -eo pipefail
 
         (
-          bun --cwd=services/bayn build ${lib.concatStringsSep " " bundledEntrypoints} --target=node --splitting --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --chunk-naming 'chunk-[name]-[hash].js' --outdir=dist ${buildDefines}
+          bun --cwd=services/bayn build ${lib.concatStringsSep " " bundledEntrypoints} --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist ${buildDefines}
         ) >"$bayn_build_logs/bun-build.log" 2>&1 &
         pid_main=$!
-
-        (
-          bun --cwd=services/bayn build src/verify-build-contract.ts --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist ${buildDefines}
-        ) >"$bayn_build_logs/verify-build-contract.log" 2>&1 &
-        pid_contract=$!
 
         (
           bun services/bayn/tools/jev/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}
@@ -214,10 +209,6 @@ let
           echo "Bayn bundle build failed: main entrypoints" >&2
           bundle_status=1
         fi
-        if ! wait "$pid_contract"; then
-          echo "Bayn bundle build failed: verify-build-contract" >&2
-          bundle_status=1
-        fi
         if ! wait "$pid_jev"; then
           echo "Bayn bundle build failed: record-jev-compiler-dependencies" >&2
           bundle_status=1
@@ -228,19 +219,14 @@ let
           bundle_status=1
         fi
         ''}
-        cat "$bayn_build_logs/bun-build.log" "$bayn_build_logs/verify-build-contract.log" "$bayn_build_logs/jev-compiler-deps.log" ${lib.optionalString research "\"$bayn_build_logs/frozen-control.log\""}
+        cat "$bayn_build_logs/bun-build.log" "$bayn_build_logs/jev-compiler-deps.log" ${lib.optionalString research "\"$bayn_build_logs/frozen-control.log\""}
         if [ "$bundle_status" -ne 0 ]; then
           return "$bundle_status"
         fi
 
         node services/bayn/dist/verify-build-contract.js
         node --check services/bayn/dist/forward-performance-verification-worker.js
-        for chunk_file in services/bayn/dist/chunk-*.js; do
-          [ -f "$chunk_file" ] || continue
-          node --check "$chunk_file"
-        done
-        node services/bayn/scripts/verify-bundle-closure.mjs --smoke-worker services/bayn/dist/forward-performance-verification-worker.js
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/forward-performance-command.js ${lib.escapeShellArg repoRevision}
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/forward-performance-command.js
         grep -Fq -- ${lib.escapeShellArg strategyName} services/bayn/dist/verify-build-contract.js
         grep -Fq -- ${lib.escapeShellArg strategyProtocolHash} services/bayn/dist/verify-build-contract.js
         grep -Fq -- ${lib.escapeShellArg executionRiskPolicyHash} services/bayn/dist/verify-build-contract.js
@@ -275,16 +261,16 @@ let
         fi
 
         ${if research then ''
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/restate-research-server.js ${lib.escapeShellArg repoRevision}
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/restate-daily-sleeves-server.js ${lib.escapeShellArg repoRevision}
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-research-server.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-daily-sleeves-server.js
         '' else ''
         node --check services/bayn/dist/market-projection-worker.js
         node --check services/bayn/dist/decision-construction-worker.js
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/market-projection-worker.js
-        node services/bayn/scripts/verify-bundle-closure.mjs --smoke-worker services/bayn/dist/decision-construction-worker.js
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/index.js ${lib.escapeShellArg repoRevision} ${lib.escapeShellArg strategyBehaviorHash} ${lib.escapeShellArg strategyParameterHash}
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/restate-execution-server.js ${lib.escapeShellArg repoRevision}
-        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/restate-execution-activate.js ${lib.escapeShellArg repoRevision}
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/index.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-server.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-activate.js
+        grep -Fq -- ${lib.escapeShellArg strategyBehaviorHash} services/bayn/dist/index.js
+        grep -Fq -- ${lib.escapeShellArg strategyParameterHash} services/bayn/dist/index.js
         ''}
       }
 
@@ -328,10 +314,6 @@ let
     for command in ${lib.concatStringsSep " " runtimeCommands}; do
       cp "$TMPDIR/work/services/bayn/dist/$command.js" "$out/app/services/bayn/dist/"
     done
-    for chunk_file in "$TMPDIR/work/services/bayn/dist"/chunk-*.js; do
-      [ -f "$chunk_file" ] || continue
-      cp "$chunk_file" "$out/app/services/bayn/dist/"
-    done
     cp "$TMPDIR/work/services/bayn/dist/jev-compiler-dependencies.json" "$out/app/services/bayn/dist/jev-compiler-dependencies.json"
     ${lib.optionalString research ''
     cp "$TMPDIR/work/services/bayn/dist/frozen-control-compiler.json" "$out/app/services/bayn/dist/frozen-control-compiler.json"
@@ -339,6 +321,8 @@ let
     cp "$TMPDIR/work/services/bayn/gepa/runner.py" "$TMPDIR/work/services/bayn/gepa/native.py" "$out/app/services/bayn/gepa/"
     ''}
     cp "$TMPDIR/work/services/bayn/package.json" "$out/app/services/bayn/package.json"
+    node "$TMPDIR/work/services/bayn/scripts/copy-runtime-dependencies.mjs" \
+      "$TMPDIR/work/services/bayn" "$out/app/services/bayn"
   '';
   runtimeRoot = import ./bayn-runtime-root.nix {
     inherit
@@ -352,7 +336,6 @@ let
       buildCommands
       runtimeInstallPhase
       ;
-    separateRuntimeDeps = true;
     disallowedReferences = lib.optionals research [
       frozenControl.dependencies
     ];
@@ -383,7 +366,6 @@ import ./bun-workspace-service.nix {
     (if research then "dist/restate-research-server.js" else "dist/index.js")
   ];
   workingDir = "/app/services/bayn";
-  maxLayers = 26;
   includeBunRuntime = false;
   extraContents = [
     nodejs

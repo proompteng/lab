@@ -47,31 +47,10 @@ export type PublishOciKargoTagResult = {
 }
 
 type SpawnSync = typeof Bun.spawnSync
-type SpawnAsync = (cmd: string[], options?: { cwd?: string }) => Promise<ProbeResult>
 type SleepSync = typeof Bun.sleepSync
-type SleepAsync = (ms: number) => Promise<void>
-
-const defaultSpawnAsync: SpawnAsync = async (cmd, options) => {
-  const proc = Bun.spawn(cmd, {
-    cwd: options?.cwd ?? repoRoot,
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  const [exitCode, stdout, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ])
-  return { exitCode, stdout: stdout.trim(), stderr: stderr.trim() }
-}
-
-const defaultSleepAsync: SleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 let spawnSyncImpl: SpawnSync = Bun.spawnSync
-let spawnAsyncImpl: SpawnAsync = defaultSpawnAsync
 let sleepSyncImpl: SleepSync = Bun.sleepSync
-let sleepAsyncImpl: SleepAsync = defaultSleepAsync
 
 const labRegistryPrefix = 'registry.ide-newton.ts.net/lab/'
 const writeFreezeDelaysMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000, 60_000] as const
@@ -100,29 +79,6 @@ const isLabRegistryWriteFreeze = (command: string, output: string): boolean =>
         output,
       ))
 
-const isRetryableLabWriteError = (
-  attempt: number,
-  maxAttempts: number,
-  delayMs: number | undefined,
-  exitCode: number,
-  command: string,
-  output: string,
-): delayMs is number =>
-  attempt < maxAttempts &&
-  delayMs !== undefined &&
-  exitCode === 1 &&
-  isLabRegistryWriteFreeze(command, output)
-
-const formatWriteFreezeRetryMessage = (
-  command: string,
-  action: string | undefined,
-  retryLabWriteImage: string | undefined,
-  attempt: number,
-  maxAttempts: number,
-  delayMs: number,
-): string =>
-  `Lab registry write gate active (HTTP 405) during ${command} ${action ?? 'write'} on ${retryLabWriteImage} (attempt ${attempt}/${maxAttempts}); retrying in ${delayMs / 1000}s.`
-
 const runRequired = (command: string, args: string[], retryLabWriteImage?: string): string => {
   ensureCli(command)
   const maxAttempts = retryLabWriteImage?.startsWith(labRegistryPrefix) ? writeFreezeDelaysMs.length + 1 : 1
@@ -134,10 +90,17 @@ const runRequired = (command: string, args: string[], retryLabWriteImage?: strin
     }
     const output = [stdout, readProcessOutput(result.stderr).trim()].filter(Boolean).join('\n')
     const delayMs = writeFreezeDelaysMs[attempt - 1]
-    if (!isRetryableLabWriteError(attempt, maxAttempts, delayMs, result.exitCode, command, output)) {
+    if (
+      attempt >= maxAttempts ||
+      delayMs === undefined ||
+      result.exitCode !== 1 ||
+      !isLabRegistryWriteFreeze(command, output)
+    ) {
       throw new Error(`${command} ${args.join(' ')} failed${output ? `:\n${output}` : ''}`)
     }
-    console.error(formatWriteFreezeRetryMessage(command, args[0], retryLabWriteImage, attempt, maxAttempts, delayMs))
+    console.error(
+      `Lab registry write gate active (HTTP 405) during ${command} ${args[0] ?? 'write'} on ${retryLabWriteImage} (attempt ${attempt}/${maxAttempts}); retrying in ${delayMs / 1000}s.`,
+    )
     sleepSyncImpl(delayMs)
   }
 }
@@ -175,7 +138,8 @@ const runProbe = (command: string, args: string[]): ProbeResult => {
 const isVerifiedManifestNotFound = (diagnostic: string): boolean =>
   /manifest[\s_-]+(?:unknown|not[\s_-]+found)|(?:manifest|tag)[^\n]*\b404\b/i.test(diagnostic)
 
-const parseProbeDigestResult = (reference: string, result: ProbeResult): string | undefined => {
+const probeDigest = (reference: string): string | undefined => {
+  const result = runProbe('crane', ['digest', reference])
   if (result.exitCode === 0) {
     if (!/^sha256:[0-9a-f]{64}$/.test(result.stdout)) {
       throw new Error(`Registry returned an invalid digest for ${reference}: ${result.stdout || '<empty>'}`)
@@ -190,9 +154,6 @@ const parseProbeDigestResult = (reference: string, result: ProbeResult): string 
 
   throw new Error(`Unable to inspect immutable OCI tag ${reference}: ${diagnostic || `exit ${result.exitCode}`}`)
 }
-
-const probeDigest = (reference: string): string | undefined =>
-  parseProbeDigestResult(reference, runProbe('crane', ['digest', reference]))
 
 const imageReference = (image: string, tag: string): string => `${image}:${tag}`
 
@@ -249,11 +210,21 @@ const validateKargoReceipt = (kargoTag: string | undefined, annotations: Array<[
 const publishImmutableKargoTag = (image: string, reference: string, digest: string, kargoTag: string): void => {
   const kargoReference = imageReference(image, kargoTag)
   const existingDigest = probeDigest(kargoReference)
-  assertExistingKargoTagMatches(kargoReference, existingDigest, digest)
+  if (existingDigest && existingDigest !== digest) {
+    throw new Error(
+      `Refusing to move immutable Kargo tag ${kargoReference}: existing digest ${existingDigest} differs from ${digest}`,
+    )
+  }
   if (!existingDigest) {
     runRequired('crane', ['tag', reference, kargoTag], image)
   }
-  assertPublishedKargoTagMatches(kargoReference, probeDigest(kargoReference), digest)
+  const observedKargoDigest = probeDigest(kargoReference)
+  if (!observedKargoDigest) {
+    throw new Error(`Kargo tag ${kargoReference} was not found after creation`)
+  }
+  if (observedKargoDigest !== digest) {
+    throw new Error(`Kargo tag ${kargoReference} resolved to ${observedKargoDigest}, expected ${digest}`)
+  }
 }
 
 const stripTagOrDigest = (reference: string): string => {
@@ -352,11 +323,8 @@ export const inspectOciPlatforms = (imageRef: string): OciPlatformDigest[] => {
   return digest && configBody ? parseConfigPlatform(configBody, digest) : []
 }
 
-const verifyRequiredPlatforms = (
-  imageRef: string,
-  observedPlatforms: OciPlatformDigest[],
-  requiredPlatforms: string[],
-): OciPlatformDigest[] => {
+export const assertOciPlatforms = (imageRef: string, requiredPlatforms: string[]): OciPlatformDigest[] => {
+  const observedPlatforms = inspectOciPlatforms(imageRef)
   const observed = new Set(observedPlatforms.map((entry) => entry.platform))
   const missing = requiredPlatforms
     .map((platform) => platform.trim())
@@ -373,13 +341,11 @@ const verifyRequiredPlatforms = (
   return observedPlatforms
 }
 
-export const assertOciPlatforms = (imageRef: string, requiredPlatforms: string[]): OciPlatformDigest[] =>
-  verifyRequiredPlatforms(imageRef, inspectOciPlatforms(imageRef), requiredPlatforms)
-
-const prepareCreateIndexContext = (options: CreateOciIndexOptions) => {
+export const createOciIndex = (options: CreateOciIndexOptions): CreateOciIndexResult => {
   if (options.archTags.length === 0) {
     throw new Error('createOciIndex requires at least one architecture tag')
   }
+
   const reference = imageReference(options.image, options.tag)
   const annotations = normalizeAnnotations(options.annotations)
   const kargoTag = options.kargoTag
@@ -387,76 +353,30 @@ const prepareCreateIndexContext = (options: CreateOciIndexOptions) => {
   if (options.deferKargoTag && !kargoTag) {
     throw new Error('createOciIndex deferKargoTag requires kargoTag')
   }
-  return { reference, annotations, kargoTag }
-}
-
-const buildIndexCreateArgs = (
-  reference: string,
-  digestReferences: string[],
-  annotations: Array<[string, string]>,
-): string[] => {
   const args = ['index', 'create', reference]
-  for (const digestReference of digestReferences) {
+
+  for (const archTag of options.archTags) {
+    const archReference = resolveArchReference(options.image, archTag)
+    const digestReference = resolveDigestReference(archReference)
     args.push('--digest', digestReference.slice(digestReference.lastIndexOf('@') + 1))
   }
+
   for (const [key, value] of annotations) {
     args.push('--annotation', `${key}=${value}`)
   }
-  return args
-}
-
-const verifyManifestAnnotations = (
-  reference: string,
-  manifestBody: string,
-  annotations: Array<[string, string]>,
-): void => {
-  const manifest = JSON.parse(manifestBody) as { annotations?: Record<string, string> }
-  for (const [key, value] of annotations) {
-    if (manifest.annotations?.[key] !== value) {
-      throw new Error(`OCI index ${reference} is missing required annotation ${key}`)
-    }
-  }
-}
-
-const buildCreateIndexResult = (
-  options: CreateOciIndexOptions,
-  digest: string,
-  platformDigests: OciPlatformDigest[],
-): CreateOciIndexResult => ({
-  image: options.image,
-  tag: options.tag,
-  reference: `${options.image}@${digest}`,
-  digest,
-  platformDigests,
-})
-
-const assertExistingKargoTagMatches = (kargoReference: string, existingDigest: string | undefined, digest: string) => {
-  if (existingDigest && existingDigest !== digest) {
-    throw new Error(
-      `Refusing to move immutable Kargo tag ${kargoReference}: existing digest ${existingDigest} differs from ${digest}`,
-    )
-  }
-}
-
-const assertPublishedKargoTagMatches = (kargoReference: string, observedDigest: string | undefined, digest: string) => {
-  if (!observedDigest) {
-    throw new Error(`Kargo tag ${kargoReference} was not found after creation`)
-  }
-  if (observedDigest !== digest) {
-    throw new Error(`Kargo tag ${kargoReference} resolved to ${observedDigest}, expected ${digest}`)
-  }
-}
-
-export const createOciIndex = (options: CreateOciIndexOptions): CreateOciIndexResult => {
-  const { reference, annotations, kargoTag } = prepareCreateIndexContext(options)
-  const digestReferences = options.archTags.map((archTag) =>
-    resolveDigestReference(resolveArchReference(options.image, archTag)),
-  )
-  runRequired('regctl', buildIndexCreateArgs(reference, digestReferences, annotations), options.image)
+  runRequired('regctl', args, options.image)
 
   if (annotations.length > 0) {
-    verifyManifestAnnotations(reference, runRequired('crane', ['manifest', reference]), annotations)
+    const manifest = JSON.parse(runRequired('crane', ['manifest', reference])) as {
+      annotations?: Record<string, string>
+    }
+    for (const [key, value] of annotations) {
+      if (manifest.annotations?.[key] !== value) {
+        throw new Error(`OCI index ${reference} is missing required annotation ${key}`)
+      }
+    }
   }
+
   if (options.latest) {
     runRequired('crane', ['tag', reference, 'latest'], options.image)
   }
@@ -468,110 +388,14 @@ export const createOciIndex = (options: CreateOciIndexOptions): CreateOciIndexRe
   if (kargoTag && !options.deferKargoTag) {
     publishImmutableKargoTag(options.image, reference, digest, kargoTag)
   }
-  return buildCreateIndexResult(options, digest, platformDigests)
-}
 
-const runRequiredAsync = async (command: string, args: string[], retryLabWriteImage?: string): Promise<string> => {
-  ensureCli(command)
-  const maxAttempts = retryLabWriteImage?.startsWith(labRegistryPrefix) ? writeFreezeDelaysMs.length + 1 : 1
-  for (let attempt = 1; ; attempt += 1) {
-    const result = await spawnAsyncImpl([command, ...args], { cwd: repoRoot })
-    if (result.exitCode === 0) {
-      return result.stdout.trim()
-    }
-    const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n')
-    const delayMs = writeFreezeDelaysMs[attempt - 1]
-    if (!isRetryableLabWriteError(attempt, maxAttempts, delayMs, result.exitCode, command, output)) {
-      throw new Error(`${command} ${args.join(' ')} failed${output ? `:\n${output}` : ''}`)
-    }
-    console.error(formatWriteFreezeRetryMessage(command, args[0], retryLabWriteImage, attempt, maxAttempts, delayMs))
-    await sleepAsyncImpl(delayMs)
+  return {
+    image: options.image,
+    tag: options.tag,
+    reference: `${options.image}@${digest}`,
+    digest,
+    platformDigests,
   }
-}
-
-const runOptionalAsync = async (command: string, args: string[]): Promise<string | undefined> => {
-  if (!Bun.which(command)) {
-    return undefined
-  }
-  const result = await spawnAsyncImpl([command, ...args], { cwd: repoRoot })
-  if (result.exitCode !== 0) {
-    return undefined
-  }
-  const stdout = result.stdout.trim()
-  return stdout.length > 0 ? stdout : undefined
-}
-
-const runProbeAsync = async (command: string, args: string[]): Promise<ProbeResult> => {
-  ensureCli(command)
-  const result = await spawnAsyncImpl([command, ...args], { cwd: repoRoot })
-  return { exitCode: result.exitCode, stdout: result.stdout.trim(), stderr: result.stderr.trim() }
-}
-
-const probeDigestAsync = async (reference: string): Promise<string | undefined> =>
-  parseProbeDigestResult(reference, await runProbeAsync('crane', ['digest', reference]))
-
-const resolveDigestReferenceAsync = async (reference: string): Promise<string> =>
-  reference.includes('@sha256:')
-    ? reference
-    : `${stripTagOrDigest(reference)}@${await runRequiredAsync('crane', ['digest', reference])}`
-
-const inspectOciPlatformsAsync = async (imageRef: string): Promise<OciPlatformDigest[]> => {
-  const manifestBody =
-    (await runOptionalAsync('crane', ['manifest', imageRef])) ??
-    (await runRequiredAsync('regctl', ['manifest', 'get', imageRef, '--format', 'raw-body']))
-
-  const indexPlatforms = parseManifestPlatforms(manifestBody)
-  if (indexPlatforms.length > 0) {
-    return indexPlatforms
-  }
-
-  const digest =
-    (await runOptionalAsync('crane', ['digest', imageRef])) ??
-    (await runOptionalAsync('regctl', ['image', 'digest', imageRef]))
-  const configBody =
-    (await runOptionalAsync('crane', ['config', imageRef])) ??
-    (await runOptionalAsync('regctl', ['image', 'inspect', imageRef]))
-  return digest && configBody ? parseConfigPlatform(configBody, digest) : []
-}
-
-const publishImmutableKargoTagAsync = async (
-  image: string,
-  reference: string,
-  digest: string,
-  kargoTag: string,
-): Promise<void> => {
-  const kargoReference = imageReference(image, kargoTag)
-  const existingDigest = await probeDigestAsync(kargoReference)
-  assertExistingKargoTagMatches(kargoReference, existingDigest, digest)
-  if (!existingDigest) {
-    await runRequiredAsync('crane', ['tag', reference, kargoTag], image)
-  }
-  assertPublishedKargoTagMatches(kargoReference, await probeDigestAsync(kargoReference), digest)
-}
-
-export const createOciIndexAsync = async (options: CreateOciIndexOptions): Promise<CreateOciIndexResult> => {
-  const { reference, annotations, kargoTag } = prepareCreateIndexContext(options)
-  const digestReferences = await Promise.all(
-    options.archTags.map((archTag) => resolveDigestReferenceAsync(resolveArchReference(options.image, archTag))),
-  )
-  await runRequiredAsync('regctl', buildIndexCreateArgs(reference, digestReferences, annotations), options.image)
-
-  if (annotations.length > 0) {
-    verifyManifestAnnotations(reference, await runRequiredAsync('crane', ['manifest', reference]), annotations)
-  }
-  if (options.latest) {
-    await runRequiredAsync('crane', ['tag', reference, 'latest'], options.image)
-  }
-
-  const digest = await runRequiredAsync('crane', ['digest', reference])
-  const observedPlatforms = await inspectOciPlatformsAsync(reference)
-  const platformDigests = kargoTag
-    ? verifyRequiredPlatforms(reference, observedPlatforms, ['linux/amd64', 'linux/arm64'])
-    : observedPlatforms
-  if (kargoTag && !options.deferKargoTag) {
-    await publishImmutableKargoTagAsync(options.image, reference, digest, kargoTag)
-  }
-  return buildCreateIndexResult(options, digest, platformDigests)
 }
 
 export const publishOciKargoTag = (options: PublishOciKargoTagOptions): PublishOciKargoTagResult => {
@@ -815,13 +639,7 @@ export const __private = {
   setSpawnSync: (impl: SpawnSync = Bun.spawnSync) => {
     spawnSyncImpl = impl
   },
-  setSpawnAsync: (impl: SpawnAsync = defaultSpawnAsync) => {
-    spawnAsyncImpl = impl
-  },
   setSleepSync: (impl: SleepSync = Bun.sleepSync) => {
     sleepSyncImpl = impl
-  },
-  setSleepAsync: (impl: SleepAsync = defaultSleepAsync) => {
-    sleepAsyncImpl = impl
   },
 }

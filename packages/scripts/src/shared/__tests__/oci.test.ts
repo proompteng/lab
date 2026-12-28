@@ -5,14 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 import { afterEach, describe, expect, it } from 'bun:test'
 
-import {
-  __private,
-  assertOciPlatforms,
-  createOciIndex,
-  createOciIndexAsync,
-  inspectOciPlatforms,
-  publishOciKargoTag,
-} from '../oci'
+import { __private, assertOciPlatforms, createOciIndex, inspectOciPlatforms, publishOciKargoTag } from '../oci'
 
 const originalWhich = Bun.which
 const repoRoot = new URL('../../../../../', import.meta.url)
@@ -124,9 +117,7 @@ const nixImageHelperInputs = [
 
 afterEach(() => {
   __private.setSpawnSync()
-  __private.setSpawnAsync()
   __private.setSleepSync()
-  __private.setSleepAsync()
   Bun.which = originalWhich
 })
 
@@ -682,71 +673,6 @@ describe('createOciIndex', () => {
       }),
     ).toThrow(stderr)
     expect([count, sleeps]).toEqual([attempts, [...expectedSleeps]])
-  })
-
-  it.each([false, true])('createOciIndexAsync publishes or defers Kargo tag and retries HTTP 405 (defer=%s)', async (defer) => {
-    const [sha, kargoTag, digest] = [
-      '1'.repeat(40),
-      `kargo-sha-${'1'.repeat(40)}-run-123456`,
-      `sha256:${'d'.repeat(64)}`,
-    ]
-    const ref = `${labImage}:sha-${sha}`
-    const annotations = {
-      'ai.proompteng.github-actions-build-conclusion': 'success',
-      'ai.proompteng.github-actions-run-id': '123456',
-      'org.opencontainers.image.revision': sha,
-      'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
-    }
-    const sleeps: number[] = []
-    const calls: string[] = []
-    let hitIndex405 = false
-    let kargoReady = false
-    Bun.which = ((b: string) => (b === 'crane' || b === 'regctl' ? `/bin/${b}` : null)) as typeof Bun.which
-    __private.setSleepAsync(async (ms: number) => {
-      sleeps.push(ms)
-    })
-    __private.setSpawnAsync(async (cmd: string[]) => {
-      const s = cmd.join(' ')
-      calls.push(s)
-      if (s === `crane digest ${ref}-amd64`) return { exitCode: 0, stdout: `sha256:${'a'.repeat(64)}`, stderr: '' }
-      if (s === `crane digest ${ref}-arm64`) return { exitCode: 0, stdout: `sha256:${'c'.repeat(64)}`, stderr: '' }
-      if (s.startsWith(`regctl index create ${ref} `)) {
-        if (!hitIndex405) {
-          hitIndex405 = true
-          return { exitCode: 1, stdout: '', stderr: regctl405(labImage, `sha-${sha}`) }
-        }
-        return { exitCode: 0, stdout: '', stderr: '' }
-      }
-      if (s === `crane manifest ${ref}`)
-        return { exitCode: 0, stdout: JSON.stringify({ ...JSON.parse(manifestList), annotations }), stderr: '' }
-      if (s === `crane digest ${ref}`) return { exitCode: 0, stdout: digest, stderr: '' }
-      if (s === `crane digest ${labImage}:${kargoTag}`)
-        return kargoReady
-          ? { exitCode: 0, stdout: digest, stderr: '' }
-          : { exitCode: 1, stdout: '', stderr: 'MANIFEST_UNKNOWN: manifest unknown' }
-      if (s === `crane tag ${ref} ${kargoTag}`) {
-        kargoReady = true
-        return { exitCode: 0, stdout: '', stderr: '' }
-      }
-      return { exitCode: 1, stdout: '', stderr: `unexpected: ${s}` }
-    })
-
-    const result = await createOciIndexAsync({
-      image: labImage,
-      tag: `sha-${sha}`,
-      kargoTag,
-      deferKargoTag: defer,
-      annotations,
-      archTags: [
-        { platform: 'linux/amd64', tag: `sha-${sha}-amd64` },
-        { platform: 'linux/arm64', tag: `sha-${sha}-arm64` },
-      ],
-    })
-
-    expect(result).toMatchObject({ image: labImage, digest, reference: `${labImage}@${digest}` })
-    expect(result.platformDigests).toHaveLength(2)
-    expect(sleeps).toEqual([15_000])
-    expect(calls.some((call) => call === `crane tag ${ref} ${kargoTag}`)).toBe(!defer)
   })
 })
 

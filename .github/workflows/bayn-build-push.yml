@@ -228,7 +228,7 @@ jobs:
           BROKER_FEED_DIGEST: ${{ steps.indexes.outputs.broker_feed_digest }}
         run: |
           set -euo pipefail
-          verify_pids=()
+          pids=()
           for member in bayn bayn-research bayn-broker-feed; do
             case "$member" in
               bayn) digest="$BAYN_DIGEST" ;;
@@ -244,17 +244,13 @@ jobs:
                 .annotations["ai.proompteng.github-actions-run-id"] == $run and
                 .annotations["ai.proompteng.github-actions-build-conclusion"] == "success"'
             ) &
-            verify_pids+=("$!")
+            pids+=("$!")
           done
-          verify_status=0
-          for pid in "${verify_pids[@]}"; do
-            if ! wait "$pid"; then
-              verify_status=1
-            fi
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
           done
-          if [ "$verify_status" -ne 0 ]; then
-            exit "$verify_status"
-          fi
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
           jq -n --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg native "$BAYN_DIGEST" --arg research "$RESEARCH_DIGEST" --arg broker "$BROKER_FEED_DIGEST" \
             '{sourceRevision: $source, runId: $run, tradingDigest: $native, researchDigest: $research, brokerFeedDigest: $broker}' > bayn-image-cohort.json
       - uses: actions/upload-artifact@v6
@@ -274,7 +270,7 @@ jobs:
           BROKER_FEED_DIGEST: ${{ steps.indexes.outputs.broker_feed_digest }}
         run: |
           set -euo pipefail
-          publish_pids=()
+          pids=()
           for member in bayn bayn-research bayn-broker-feed; do
             case "$member" in
               bayn) digest="$BAYN_DIGEST" ;;
@@ -284,14 +280,10 @@ jobs:
             image="registry.ide-newton.ts.net/lab/${member}"
             bun run packages/scripts/src/shared/oci.ts publish-kargo-tag \
               --image "$image" --reference "${image}@${digest}" --kargo-tag "$KARGO_TAG" &
-            publish_pids+=("$!")
+            pids+=("$!")
           done
-          publish_status=0
-          for pid in "${publish_pids[@]}"; do
-            if ! wait "$pid"; then
-              publish_status=1
-            fi
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
           done
-          if [ "$publish_status" -ne 0 ]; then
-            exit "$publish_status"
-          fi
+          exit "$status"

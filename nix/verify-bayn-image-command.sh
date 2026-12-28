@@ -61,91 +61,6 @@ resolve_image_entry() {
   printf '%s\n' "${entry}"
 }
 
-declare -A chunk_resolved_cache=()
-declare -A chunk_imports_cache=()
-
-resolve_chunk_cached() {
-  local logical_path="$1"
-  if [[ -n "${chunk_resolved_cache[${logical_path}]+x}" ]]; then
-    return 0
-  fi
-  local resolved
-  resolved="$(resolve_image_entry "${logical_path}")"
-  test -f "${resolved}"
-  chunk_resolved_cache["${logical_path}"]="${resolved}"
-
-  # Extract static and dynamic relative .js import/export specifiers in one pass per file.
-  local imports
-  imports="$(awk '
-    {
-      line = $0
-      while (match(line, /(from[[:space:]]*|import[[:space:]]*\(?[[:space:]]*)['\''"]\.\.?\/[^'\''"]+\.js['\''"]/)) {
-        token = substr(line, RSTART, RLENGTH)
-        line = substr(line, RSTART + RLENGTH)
-        sub(/^(from[[:space:]]*|import[[:space:]]*\(?[[:space:]]*)['\''"]/, "", token)
-        sub(/['\''"]$/, "", token)
-        print token
-      }
-    }
-  ' "${resolved}")"
-  chunk_imports_cache["${logical_path}"]="${imports}"
-}
-
-verify_bundle_closure() {
-  local command="$1"
-  local check_redis="${2:-false}"
-  local entry_logical="/app/services/bayn/dist/${command}.js"
-  local -a queue=("${entry_logical}")
-  local -A visited=()
-  local -a resolved_files=()
-  local idx=0
-
-  while (( idx < ${#queue[@]} )); do
-    local current="${queue[${idx}]}"
-    idx=$((idx + 1))
-    if [[ -n "${visited[${current}]+x}" ]]; then
-      continue
-    fi
-    visited["${current}"]=1
-    resolve_chunk_cached "${current}"
-    resolved_files+=("${chunk_resolved_cache[${current}]}")
-
-    local imports="${chunk_imports_cache[${current}]}"
-    [[ -n "${imports}" ]] || continue
-    local rel
-    while IFS= read -r rel; do
-      [[ -n "${rel}" ]] || continue
-      local basename_rel
-      if [[ "${rel}" != ./* ]]; then
-        echo "Bayn image bundle ${command} imports path outside flat dist directory: ${rel}" >&2
-        return 1
-      fi
-      basename_rel="${rel#./}"
-      if [[ -z "${basename_rel}" || "${basename_rel}" == */* || "${basename_rel}" == ..* ]]; then
-        echo "Bayn image bundle ${command} imports non-flat chunk path: ${rel}" >&2
-        return 1
-      fi
-      local normalized="/app/services/bayn/dist/${basename_rel}"
-      if [[ -z "${visited[${normalized}]+x}" ]]; then
-        queue+=("${normalized}")
-      fi
-    done <<< "${imports}"
-  done
-
-  if [[ "${check_redis}" = true ]]; then
-    local needle
-    for needle in \
-      'this.#connectController?.abort()' \
-      'this.#connectWithSignal(retries, controller.signal)' \
-      'AbortSignal.any([withDefaults.signal, signal])'; do
-      if ! grep -Fq -- "${needle}" "${resolved_files[@]}"; then
-        echo "Bayn image bundle is missing native Redis connection cancellation: ${command}" >&2
-        return 1
-      fi
-    done
-  fi
-}
-
 role="$2"
 image_node="$(resolve_image_entry /bin/node)"
 test -x "${image_node}"
@@ -154,16 +69,6 @@ if [[ "${role}" = trading ]]; then
   for command in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker \
     forward-performance-command forward-performance-verification-worker control-opening-command inference-cost-command streaming-diagnostics-command glitchtip-smoke-command jev-rehearsal-command valkey-command backtest-command; do
     test -f "$(resolve_image_entry "/app/services/bayn/dist/${command}.js")"
-    # Inspect the bundled client closure, not just its dependency manifest: the fixed-output
-    # dependency closure must preserve cancellation of stalled Redis connections.
-    case "${command}" in
-      index|restate-execution-server|valkey-command)
-        verify_bundle_closure "${command}" true
-        ;;
-      *)
-        verify_bundle_closure "${command}"
-        ;;
-    esac
   done
   test -x "$(resolve_image_entry /bin/bayn-inference-cost)"
   test -x "$(resolve_image_entry /bin/bayn-forward-performance)"
@@ -186,6 +91,18 @@ if [[ "${role}" = trading ]]; then
     echo 'Trading image contains GEPA sources.' >&2
     exit 1
   fi
+
+  # Inspect the bundled client, not just its dependency manifest: the fixed-output
+  # dependency closure must preserve cancellation of stalled Redis connections.
+  for command in index restate-execution-server valkey-command; do
+    bundle="$(resolve_image_entry "/app/services/bayn/dist/${command}.js")"
+    if ! grep -Fq 'this.#connectController?.abort()' "${bundle}" ||
+      ! grep -Fq 'this.#connectWithSignal(retries, controller.signal)' "${bundle}" ||
+      ! grep -Fq 'AbortSignal.any([withDefaults.signal, signal])' "${bundle}"; then
+      echo "Bayn image bundle is missing native Redis connection cancellation: ${command}" >&2
+      exit 1
+    fi
+  done
 else
   for command in system-assessment forward-performance research jev-evaluate backtest frozen-control-backtest control-study native-arrival-export jev-study-export equity-edge-screen gepa gepa-native; do
     test -x "$(resolve_image_entry "/bin/bayn-${command}")"
@@ -195,7 +112,6 @@ else
     native-arrival-export-command jev-study-export-command equity-edge-screen \
     bayn-daily-scorecard; do
     test -f "$(resolve_image_entry "/app/services/bayn/dist/${command}.js")"
-    verify_bundle_closure "${command}"
   done
   for receipt in jev-compiler-dependencies frozen-control-compiler; do
     test -f "$(resolve_image_entry "/app/services/bayn/dist/${receipt}.json")"
