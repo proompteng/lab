@@ -186,11 +186,15 @@
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell/callback",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:mcp-confidential/callback",
+        "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:agents-shell-openwebui/callback",
+        "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:agents-shell/callback",
+        "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:mcp-confidential/callback",
         "https://agent.meta.ai/api/hatch/oauth/callback"
       ],
       "webOrigins": [
         "https://chatgpt.com",
         "https://openwebui.k8s.proompteng.ai",
+        "https://openwebui.ide-newton.ts.net",
         "https://agent.meta.ai"
       ],
       "pkceRequired": false,
@@ -221,11 +225,15 @@
         "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
         "https://oauth-redirect-test.googleusercontent.com/a/*",
         "https://vertexaisearch.cloud.google.com/oauth-redirect",
+        "https://agent.meta.ai/api/hatch/oauth/callback",
+        "https://muse.ai/api/hatch/oauth/callback",
         "http://127.0.0.1/*",
         "http://localhost/*"
       ],
       "webOrigins": [
-        "https://gemini.google.com"
+        "https://gemini.google.com",
+        "https://agent.meta.ai",
+        "https://muse.ai"
       ],
       "pkceRequired": true,
       "fullScopeAllowed": false,
@@ -258,6 +266,10 @@
     "cimd": {
       "profileName": "platform-mcp-cimd",
       "policyName": "platform-mcp-cimd",
+      "redirectDomains": [
+        "127.0.0.1",
+        "localhost"
+      ],
       "trustedDomains": [
         "*.google",
         "*.google.com",
@@ -274,9 +286,11 @@
         "*.github.com",
         "*.github.dev",
         "*.proompteng.ai",
+        "*.ide-newton.ts.net",
         "*.modelcontextprotocol.io",
         "*.meta.ai",
         "*.meta.com",
+        "*.muse.ai",
         "*.opencode.ai",
         "*.windsurf.com",
         "*.codeium.com",

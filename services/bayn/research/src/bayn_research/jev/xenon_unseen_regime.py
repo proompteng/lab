@@ -44,6 +44,7 @@ from bayn_research.jev.compound_stack_w2 import (
     filter_v54_proposals,
     precompute_causal_breadth,
     precompute_flow_exhaustion,
+    replay_compound_portfolio,
     resolve_session_close_minutes,
 )
 from bayn_research.jev.hft_ofi_microstructure import (
@@ -63,7 +64,6 @@ from bayn_research.jev.iex_starvation_recovery import (
     DEFAULT_TRADE_ANCHORED_POLICY_V2,
     ShortLiquidityGateV2Observation,
     TradeAnchoredEntryV2Observation,
-    _replay_short_liquidity_gated_portfolio,
     evaluate_short_liquidity_gate_v2,
     evaluate_trade_anchored_entry_v2,
 )
@@ -2681,7 +2681,7 @@ def run_study2_synergy(
     )
 
     # Parity anchor: raw V7_2.5X_CAPPED without short liquidity gate (+$477.34/d 34d / +$568.50/d 23d).
-    raw_v7_34 = _replay_short_liquidity_gated_portfolio(
+    raw_v7_34 = replay_compound_portfolio(
         v54_proposals,
         oos_dates,
         rth_bars,
@@ -2692,7 +2692,7 @@ def run_study2_synergy(
         short_liquidity_gate_fn=None,
         session_close_minutes_by_date=close_mins_oos,
     )
-    raw_v7_23 = _replay_short_liquidity_gated_portfolio(
+    raw_v7_23 = replay_compound_portfolio(
         v54_proposals,
         overlap_q_dates,
         rth_bars,
@@ -2724,7 +2724,7 @@ def run_study2_synergy(
     for bp in (2.0, 3.0, 5.0, 10.0):
         k = f"{int(bp)}bp"
         c_bp = replace(v7_cfg, slippage_bps_per_side=bp)
-        v57_34 = _replay_short_liquidity_gated_portfolio(
+        v57_34 = replay_compound_portfolio(
             v54_proposals,
             oos_dates,
             rth_bars,
@@ -2736,7 +2736,7 @@ def run_study2_synergy(
             short_liquidity_gate_fn=_v57_short_gate,
             session_close_minutes_by_date=close_mins_oos,
         )
-        v57_23 = _replay_short_liquidity_gated_portfolio(
+        v57_23 = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,

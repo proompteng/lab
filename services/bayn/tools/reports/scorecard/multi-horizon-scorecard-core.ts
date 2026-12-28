@@ -978,7 +978,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
           `- Shadow challenger comparison (${scorecard.shadowComparison.challengers.length} challengers, ${scorecard.shadowComparison.totalLiveSessions} live sessions): ${scorecard.shadowComparison.challengers
             .map(
               (c) =>
-                `${c.challengerId} [${c.status}] matched=${c.matchedSessions} live=${dollars(c.cumulativeLiveNetMicros)} shadow=${dollars(c.cumulativeChallengerNetMicros)} excess=${dollars(c.cumulativeExcessNetMicros)} (${bp(c.meanDailyExcessBps)} bp/d)`,
+                `${c.challengerId} [${c.status}] matched=${c.matchedSessions} live=${dollars(c.cumulativeLiveNetMicros)} shadow=${dollars(c.cumulativeChallengerNetMicros)} excess=${dollars(c.cumulativeExcessNetMicros)} (${bp(c.meanDailyExcessBps)} bp/d) excluding each metric’s best three dates shadow=${dollars(c.netExcludingBestThreeMicros)} excess=${dollars(c.excessExcludingBestThreeMicros)}`,
             )
             .join('; ')}.`,
         ]

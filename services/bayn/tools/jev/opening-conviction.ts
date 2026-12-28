@@ -12,6 +12,7 @@ import {
   openingBasketReport,
   openingBasketStress,
   openingLegDetail,
+  openingExcursion30m,
   type OpeningUnpricedReason,
 } from './opening-outcomes'
 
@@ -113,7 +114,7 @@ export const scoreOpeningConviction = (
   const { sessionDate } = session
   const legs = decisions.map((base, index) => {
     const { symbol, tag, side, catalystBand, excursionBand, redFlagBand, rejectionReason } = base
-    const { order } = pairs[index]!
+    const { order, favorablePrice } = pairs[index]!
     const { request, requestHash } = pairs[index]![arm]
     const { answers } = Result.getOrThrow(decodeV59JevResponse(request, responses.get(requestHash)))
     const score = (key: string) => {
@@ -141,6 +142,7 @@ export const scoreOpeningConviction = (
       side,
       requestHash,
       readability: chart.noul,
+      excursion30m: openingExcursion30m(order, favorablePrice, bars),
       ...conviction,
       corridorTail: corridor.tail,
       tapeTail: tape.tail,
@@ -324,6 +326,12 @@ export function summarizeOpeningConviction(rows: readonly Row[]) {
     byConviction: group((l) => (l.blocked ? 'BLOCK' : 'PASS')),
     byCatalyst: group((l) => String(l.catalystBand)),
     byExcursion: group((l) => String(l.excursionBand)),
+    excursion30m: Array.from(new Set(legs.map((leg) => leg.excursionBand)), (band) => {
+      const members = legs.filter((leg) => leg.excursionBand === band)
+      const outcomes = { FAVORABLE_FIRST: 0, STOP_FIRST: 0, NEITHER: 0, AMBIGUOUS: 0, UNOBSERVED: 0 }
+      for (const leg of members) outcomes[leg.excursion30m]++
+      return { band, count: members.length, outcomes }
+    }),
     byRedFlag: group((l) => String(l.redFlagBand)),
     byComposite: group((leg) =>
       leg.requiredComposite === null

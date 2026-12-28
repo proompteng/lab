@@ -110,7 +110,7 @@ describe('prospective-shadow-challenger', () => {
       makeChallenger('xenon-v2d-theoretical-parity', '2026-12-22', '60000000'),
     ]
     const result = Result.getOrThrow(compareLiveVsShadowChallengers(live, challengers))
-    expect(result.schemaVersion).toBe('bayn.prospective-shadow-comparison.v1')
+    expect(result.schemaVersion).toBe('bayn.prospective-shadow-comparison.v2')
     expect(result.mode).toBe('shadow')
     expect(result.grantsLiveCapitalAuthority).toBe(false)
     expect(result.totalLiveSessions).toBe(4)
@@ -126,6 +126,58 @@ describe('prospective-shadow-challenger', () => {
     expect(v57.entryFillRateDelta).toBeCloseTo(0.2, 6)
     expect(v57.entryVsSignalSlippageDeltaBps).toBe(-0.5)
     expect(v57.roundTripSlippageDeltaBps).toBe(-1)
+  })
+
+  test('rejects repeated live dates before they can compound statistical evidence', () => {
+    const day = makeLiveSession('2026-12-21', '0')
+    const candidate = makeChallenger('jev-v57-shadow', day.date, '7000000000')
+    const days = [day, makeLiveSession('2026-12-22', '0'), day]
+    expect(Result.isFailure(compareLiveVsShadowChallengers(days, [candidate]))).toBe(true)
+  })
+
+  test('stresses absolute net and paired lift independently on settled dates, including idle days', () => {
+    const days = ['01', '02', '03', '04', '07', '08'].map((day) => '2026-12-' + day)
+    const live = ['100', '100', '100', '-100', '1', null].map((net, i) => makeLiveSession(days[i]!, net))
+    const shadow = ['101', '102', '103', '-10', '0', '1000'].map((net, i) =>
+      makeChallenger('jev-v57-shadow', days[i]!, net, i === 4 ? 'NO_FILLS' : 'MEASURED'),
+    )
+    const comparison = Result.getOrThrow(compareLiveVsShadowChallengers(live, shadow))
+    expect(comparison.challengers[0]).toMatchObject({
+      matchedSessions: 5,
+      incompleteSessions: 1,
+      cumulativeChallengerNetMicros: '296',
+      cumulativeExcessNetMicros: '95',
+      netExcludingBestThreeMicros: '-10',
+      excessExcludingBestThreeMicros: '0',
+    })
+    const feedback = Result.getOrThrow(
+      buildSelfLearningFeedbackReceipt({ liveSessions: live, shadowComparison: comparison }),
+    )
+    expect(feedback.signals).toContainEqual(
+      expect.objectContaining({ code: 'CHALLENGER_CONCENTRATION', severity: 'WATCH' }),
+    )
+    expect(Result.getOrThrow(compareLiveVsShadowChallengers(live.toReversed(), shadow.toReversed()))).toEqual(
+      comparison,
+    )
+  })
+
+  test('keeps sequential selection visible but withholds outperformance for an unprofitable challenger', () => {
+    const live = Array.from({ length: 15 }, (_, i) =>
+      makeLiveSession('2026-12-' + String(i + 1).padStart(2, '0'), '-6000000000'),
+    )
+    for (const net of ['-1000000000', '0', '1000000000']) {
+      const shadow = live.map((day) => makeChallenger('jev-v57-shadow', day.date, net))
+      const comparison = Result.getOrThrow(compareLiveVsShadowChallengers(live, shadow))
+      const positive = BigInt(net) > 0n
+      expect(comparison.challengers[0]).toMatchObject({
+        qualified: true,
+        status: positive ? 'PROMOTED_SIGNAL' : 'CONTINUE',
+      })
+      const feedback = Result.getOrThrow(
+        buildSelfLearningFeedbackReceipt({ liveSessions: live, shadowComparison: comparison }),
+      )
+      expect(feedback.signals.some((s) => s.code === 'CHALLENGER_OUTPERFORMANCE_SIGNAL')).toBe(positive)
+    }
   })
 
   test('emits self-learning feedback signals for collar miss, short bid depth, latency, and negative tag', () => {

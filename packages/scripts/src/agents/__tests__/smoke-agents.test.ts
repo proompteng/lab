@@ -708,10 +708,10 @@ describe('scheduled AgentRun templates', () => {
     expect(deploymentTemplate).toContain('value: {{ $workspaceBootstrap.depth | quote }}')
     expect(deploymentTemplate).not.toContain('default 1 $workspaceBootstrap.depth')
     expect(deploymentTemplate).toContain('git -C "${GIT_TARGET_PATH}" fetch --unshallow origin "${GIT_BRANCH}"')
-    expect(deploymentTemplate).toContain('timeout 60s git -C "${GIT_TARGET_PATH}" diff --quiet')
-    expect(deploymentTemplate).toContain('/workspace/.agents-shell/checkouts')
-    expect(deploymentTemplate).toContain('preserve_checkout "local changes or git dirty-check timeout"')
-    expect(deploymentTemplate).toContain('preserve_checkout "target exists and is not an empty git checkout"')
+    expect(deploymentTemplate).toContain('timeout 60s git -C "${GIT_TARGET_PATH}" status --porcelain')
+    expect(deploymentTemplate).toContain('git -C "${GIT_TARGET_PATH}" merge --ff-only FETCH_HEAD')
+    expect(deploymentTemplate).not.toContain('reset --hard')
+    expect(deploymentTemplate).not.toContain('remote set-url')
   })
 
   it('runs the primitives workflow smoke through the polling Argo hook', () => {

@@ -69,6 +69,7 @@ test('the root gate requires the complete Bayn workflow on queued revisions', ()
         LANDING_RESULT: 'success',
         LANDING_EXPECTED: 'success',
         AGENTS_RESULT: 'success',
+        ARANZAL_RESULT: 'success',
         BAYN_RESULT: baynResult,
         OFZ_RESULT: 'success',
         RELAY_RESULT: 'success',

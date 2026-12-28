@@ -20,10 +20,15 @@ record, Wings owns its container, and Argo CD continues owning the existing plat
 No host configuration, public exposure, additional PVC or Kubernetes workload is required.
 
 Runtime and installer images are digest-pinned. SteamCMD anonymously installs public
-branch app 343050 and validates the files. The launcher is embedded from reviewed source.
+branch app 343050 and validates the files. The launcher is embedded from reviewed source
+and refreshes `.steam/sdk{32,64}/steamclient.so` whenever SteamCMD updates them.
 Configuration files are created only when absent; a reinstall preserves worlds, passwords
-and tokens. Steam updates can be requested with Pelican's `AUTO_UPDATE` startup setting;
-it defaults to `0` so restarting does not implicitly change the installed build.
+and tokens. Pelican's `AUTO_UPDATE` startup setting defaults to `1` so restarts apply
+SteamCMD delta updates automatically before launching both shards, paired with an
+idempotent daily Pelican schedule (`Daily DST update check`, `0 12 * * *` UTC,
+`only_when_online: true`, `power: restart`) that saves both shards via `c_shutdown()`
+and picks up new Klei builds overnight. Set `AUTO_UPDATE=0` or disable the schedule in
+Pelican if you need to pin a specific build.
 
 The upstream reference was `pelican-eggs/games-steamcmd` commit
 `0547150ac32eceac7a1aefb2353aae36b5d2f321`, `dont_starve/egg-don-t-starve-together.json`.

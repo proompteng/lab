@@ -2,10 +2,6 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: torghut
 resources:
-  - clickhouse-upgrade-25-8-checkpoints.yaml
-  - clickhouse-upgrade-26-3-checkpoints.yaml
-  - keeper-upgrade-snapshot.yaml
-  - keeper-pre-nvme-snapshot.yaml
   - clickhouse-keeper.yaml
   - keeper-pdb.yaml
   - sealed-secret.yaml

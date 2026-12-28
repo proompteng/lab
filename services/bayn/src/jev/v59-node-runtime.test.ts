@@ -16,6 +16,7 @@ import { FetchHttpClient } from 'effect/http'
 import { envProxyFetchLayer } from ${JSON.stringify(join(import.meta.dir, '../env-proxy-fetch.ts'))}
 import {
   applyV59BasketHedgePolicy,
+  v59P2SingleLegSelectionPolicyHash,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicyHash,
 } from ${JSON.stringify(join(import.meta.dir, './v59-xenon-jev-questions.ts'))}
@@ -34,6 +35,7 @@ const main = async () => {
     decisionsBySymbol: {},
     equityUsd: 100_000,
     minOrderNotionalUsd: 3_000,
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
   })
   process.stdout.write(
     JSON.stringify({
@@ -42,6 +44,7 @@ const main = async () => {
       usesWrappedFetch: fetchImpl !== globalThis.fetch,
       v59PolicyHash: v59XenonJevPolicyHash,
       v59CompleteHashLength: v59XenonJevCompletePolicyHash.length,
+      v59P2SingleLegHashLength: v59P2SingleLegSelectionPolicyHash.length,
       halfDay165: isRollingXenonMinute(165, 210),
       halfDay180: isRollingXenonMinute(180, 210),
       admittedCount: basket.admittedOrders.length,
@@ -80,6 +83,7 @@ main().catch((err) => {
         usesWrappedFetch: true,
         v59PolicyHash: '77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4',
         v59CompleteHashLength: 64,
+        v59P2SingleLegHashLength: 64,
         halfDay165: true,
         halfDay180: false,
         admittedCount: 0,

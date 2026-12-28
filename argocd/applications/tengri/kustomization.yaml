@@ -21,9 +21,9 @@ resources:
 configMapGenerator:
 - name: tengri-release
   literals:
-  - NANOAGENT_IMAGE=registry.ide-newton.ts.net/lab/nanoagent@sha256:5780f63591488efc600470676748243d63bcea88b2d3a138c32f4a03df623487
+  - NANOAGENT_IMAGE=registry.ide-newton.ts.net/lab/nanoagent@sha256:f9d2f525aa3830d6bda4f3e7ad16a00356fc164769800af9ec625c90723200d9
 configurations:
 - kustomizeconfig.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/tengri
-  digest: sha256:b217f54d60c1363541d24d83e761e16d149dcd2bbe889dc39f79780732c1c1fe
+  digest: sha256:69d0a078cfab387d619375ef99ec7c89a33ae54dc1935a378f4b285b8eabe723

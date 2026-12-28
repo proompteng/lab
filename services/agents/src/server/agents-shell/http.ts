@@ -179,10 +179,13 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
             'cache-control': 'no-store',
           },
         })
-      } else if (pathname === '/mcp' && ['DELETE', 'GET', 'POST'].includes(request.method)) {
+      } else if (pathname === '/mcp' && request.method === 'POST') {
         response = await handleMcp(request, requestId, observation)
       } else if (pathname === '/mcp') {
-        response = new Response('Method Not Allowed', { status: 405 })
+        response = new Response('Method Not Allowed', {
+          status: 405,
+          headers: { allow: 'POST' },
+        })
       } else {
         response = new Response('Not Found', { status: 404 })
       }
