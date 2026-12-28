@@ -17,11 +17,7 @@ import { IntentStoreLive } from '../execution/intents/postgres'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { makeCycleStore, withWriterFenceCycleStore } from '../cycle/store/postgres'
 import { CycleStoreError } from '../cycle/store/model'
-import {
-  prepareMigratedPostgres,
-  type PostgresTestDatabase,
-  type PostgresTestTemplate,
-} from '../testing/postgres-template.test-support'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_risk_test'
@@ -71,51 +67,24 @@ const cases: ReadonlyArray<{
 ]
 
 integration('PostgreSQL risk-clock rejection evidence', () => {
-  let template: PostgresTestTemplate
-  let baseDatabase: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
-  const makeRuntime = (databaseUrl: string) =>
+  const makeRuntime = () =>
     ManagedRuntime.make(
       IntentStoreLive.pipe(
         Layer.provideMerge(WriterFenceLive),
-        Layer.provideMerge(PgClient.layer({ url: Redacted.make(databaseUrl), maxConnections: 1 })),
+        Layer.provideMerge(PgClient.layer({ url: Redacted.make(url), maxConnections: 1 })),
         Layer.provideMerge(NodeServices.layer),
       ),
     )
-
-  const runCloned = async <A, E>(body: Effect.Effect<A, E, PgClient.PgClient | WriterFence | IntentStore>) => {
-    const database: PostgresTestDatabase = await template.clone()
-    const clonedRuntime = makeRuntime(database.url)
-    try {
-      return await clonedRuntime.runPromise(body)
-    } finally {
-      try {
-        await clonedRuntime.dispose()
-      } finally {
-        await database.dispose()
-      }
-    }
-  }
 
   beforeAll(async () => {
     const parsed = new URL(url)
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
       throw new Error('Risk-clock tests require an isolated local _test database')
-    template = await prepareMigratedPostgres(url)
-    baseDatabase = await template.clone()
-    runtime = makeRuntime(baseDatabase.url)
+    runtime = makeRuntime()
+    await runtime.runPromise(resetAndMigratePostgresSchema)
   }, 30_000)
-  afterAll(async () => {
-    try {
-      await runtime?.dispose()
-    } finally {
-      try {
-        await baseDatabase?.dispose()
-      } finally {
-        await template?.dispose()
-      }
-    }
-  })
+  afterAll(async () => runtime?.dispose())
 
   test.each([...cases])(
     '$name preserves the exact guard and retains actionable rejection evidence',
@@ -216,9 +185,10 @@ integration('PostgreSQL risk-clock rejection evidence', () => {
         throw new Error('Missing complete native entry risk context')
       expect(document.dispatchable).toBe(true)
       expect(document.orderedIntentIds.length).toBeGreaterThan(0)
-      await runCloned(
+      await runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
+          yield* resetAndMigratePostgresSchema
           const r = native.portfolio.brokerState.reconciliation
           const generation = document.bindings.authorityGenerationHash
           const initialGeneration = sha256('risk-binding:initial-generation')

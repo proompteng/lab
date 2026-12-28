@@ -21,7 +21,7 @@ import {
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeNativeArrivalJournal } from '../market-data/streaming/native-arrival-journal'
 import {
-  prepareMigratedPostgres,
+  prepareClonedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -61,7 +61,14 @@ describePostgres('PostgreSQL native arrival retention', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareMigratedPostgres(testUrl)
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const initializer = makeRuntime(url, 5000)
+      try {
+        await initializer.runPromise(postgresMigrations)
+      } finally {
+        await initializer.dispose()
+      }
+    })
   })
   beforeEach(async () => {
     database = await template.clone()

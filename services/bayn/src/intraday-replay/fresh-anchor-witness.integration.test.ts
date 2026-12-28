@@ -7,6 +7,7 @@ import { Cause, Effect, Exit, Layer, ManagedRuntime, Redacted, Result, Schema } 
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { sourceTimestamp } from '../broker/observations'
 import { readProtectionEvidence } from '../db/jev-position-postgres'
+import { postgresMigrations } from '../db/postgres-migrations'
 import { CycleState } from '../cycle/model'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { makeCycleStore } from '../cycle/store/postgres'
@@ -53,7 +54,7 @@ import {
 } from '../target-planner/index'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareMigratedPostgres,
+  prepareClonedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -617,7 +618,14 @@ describePostgres('PostgreSQL native fresh-anchor witness integration (long + sho
   let runtime: ReturnType<typeof makeRuntime>
 
   beforeAll(async () => {
-    template = await prepareMigratedPostgres(testUrl)
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const init = makeRuntime(url)
+      try {
+        await init.runPromise(postgresMigrations)
+      } finally {
+        await init.dispose()
+      }
+    })
   })
 
   afterAll(async () => {

@@ -227,91 +227,20 @@ describe('PostgreSQL CI shard planner and worker scheduler', () => {
     expect(plan.concurrent).toHaveLength(0)
 
     const ran: string[] = []
-    let hookCalled = false
-    const outcome = await runTaskPlan(
-      plan,
-      2,
-      async (task, workerId): Promise<TaskExecutionResult> => {
-        expect(workerId).toBe(0)
-        ran.push(task.file)
-        return {
-          task,
-          exitCode: 0,
-          elapsedMs: 12,
-          recordedTimings: { [task.file]: 12 },
-        }
-      },
-      {
-        beforeConcurrent: async () => {
-          hookCalled = true
-        },
-        afterConcurrent: async () => {
-          hookCalled = true
-        },
-      },
-    )
+    const outcome = await runTaskPlan(plan, 2, async (task, workerId): Promise<TaskExecutionResult> => {
+      expect(workerId).toBe(0)
+      ran.push(task.file)
+      return {
+        task,
+        exitCode: 0,
+        elapsedMs: 12,
+        recordedTimings: { [task.file]: 12 },
+      }
+    })
 
     expect(outcome.exitCode).toBe(0)
     expect(outcome.errors).toEqual([])
-    expect(hookCalled).toBe(false)
     expect(ran).toEqual(['src/db/audit-reader-grants.integration.test.ts'])
-  })
-
-  test('runTaskPlan orders exclusive phase before concurrent hooks and cleans up on error', async () => {
-    const plan = buildShardTasks(
-      ['src/db/audit-reader-grants.integration.test.ts', 'concurrent-a.test.ts', 'concurrent-b.test.ts'],
-      1,
-      {
-        'src/db/audit-reader-grants.integration.test.ts': 1000,
-        'concurrent-a.test.ts': 1000,
-        'concurrent-b.test.ts': 1000,
-      },
-    )
-    const events: string[] = []
-    const outcome = await runTaskPlan(
-      plan,
-      2,
-      async (task, workerId): Promise<TaskExecutionResult> => {
-        events.push(`run:${workerId}:${task.file}`)
-        if (task.file === 'concurrent-a.test.ts') throw new Error('boom')
-        return { task, exitCode: 0, elapsedMs: 1, recordedTimings: {} }
-      },
-      {
-        beforeConcurrent: async () => {
-          events.push('hook:before')
-        },
-        afterConcurrent: async () => {
-          events.push('hook:after')
-        },
-      },
-    )
-    expect(events[0]).toBe('run:0:src/db/audit-reader-grants.integration.test.ts')
-    expect(events[1]).toBe('hook:before')
-    expect(events.at(-1)).toBe('hook:after')
-    expect(outcome.exitCode).toBe(1)
-    expect(outcome.errors).toHaveLength(1)
-
-    const skippedEvents: string[] = []
-    const failedPrepare = await runTaskPlan(
-      plan,
-      2,
-      async (task, workerId): Promise<TaskExecutionResult> => {
-        skippedEvents.push(`run:${workerId}:${task.file}`)
-        return { task, exitCode: 0, elapsedMs: 1, recordedTimings: {} }
-      },
-      {
-        beforeConcurrent: async () => {
-          skippedEvents.push('hook:before')
-          throw new Error('template failed')
-        },
-        afterConcurrent: async () => {
-          skippedEvents.push('hook:after')
-        },
-      },
-    )
-    expect(skippedEvents).toEqual(['run:0:src/db/audit-reader-grants.integration.test.ts', 'hook:before'])
-    expect(failedPrepare.exitCode).toBe(1)
-    expect(failedPrepare.errors).toHaveLength(1)
   })
 
   test('ci-postgres-timings.json has valid version 1 positive integer durations', () => {

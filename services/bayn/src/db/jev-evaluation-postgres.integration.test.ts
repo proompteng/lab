@@ -35,7 +35,7 @@ import { inferenceFixture } from '../jev/test-support'
 import { decodeJevResolution, JevResolutionStatus, makeJevResolution } from '../jev/resolution'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareMigratedPostgres,
+  prepareClonedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -45,6 +45,7 @@ import { CandidateObservationStoreLive } from './candidate-observation-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { PostgresClientLive } from './postgres-client'
+import { postgresMigrations } from './postgres-migrations'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -120,7 +121,14 @@ describePostgres('PostgreSQL Jev evaluation evidence', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareMigratedPostgres(testUrl)
+    template = await prepareClonedPostgres(testUrl, async (templateUrl) => {
+      const migrated = makeRuntime(templateUrl)
+      try {
+        await migrated.runPromise(postgresMigrations)
+      } finally {
+        await migrated.dispose()
+      }
+    })
   })
   beforeEach(async () => {
     database = await template.clone()

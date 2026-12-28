@@ -23,7 +23,7 @@ import { CandidateObservationStore } from '../observe-composition/candidate-obse
 import { makeJevObservation } from '../jev/observation'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareMigratedPostgres,
+  prepareClonedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -34,6 +34,7 @@ import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
 import { JevInferenceWorkStoreLive } from './jev-inference-work-postgres'
 import { PostgresClientLive } from './postgres-client'
+import { postgresMigrations } from './postgres-migrations'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -152,12 +153,13 @@ export const describeJevBatchPostgres = (
     let database: PostgresTestDatabase
     let runtime: ReturnType<typeof makeRuntime>
     beforeAll(async () => {
-      template = await prepareMigratedPostgres(testUrl, async (url) => {
+      template = await prepareClonedPostgres(testUrl, async (url) => {
         const priorSchema = makeRuntime(url)
         try {
           await priorSchema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
+              yield* postgresMigrations
               yield* sql`INSERT INTO simulated_execution_clocks (account_id,source_manifest_hash,observed_at)
               VALUES (${replayAccountId},${replaySourceHash},${seed.snapshot.manifest.observedAt})`
               yield* (yield* CycleStore).acquire(seed.draft, seed.snapshot.manifest.observedAt)

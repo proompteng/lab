@@ -40,7 +40,7 @@ import { makeBrokerEventInterpreter } from './execution-store/broker-events'
 import { makeExecutionPersistence } from './execution-store/postgres'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareMigratedPostgres,
+  prepareClonedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -59,6 +59,7 @@ import {
 } from './execution-store/contract'
 import { BrokerProjectionStoreLive, ExecutionStoreLive } from './execution-store'
 import { PostgresClientLive } from './postgres-client'
+import { postgresMigrations } from './postgres-migrations'
 import cashSettlementMigration from '../../migrations/0112_broker_cash_settlements'
 import { migrationLoader } from './migrations'
 import { prepareFeeAccrual } from '../accounting/fee-accrual'
@@ -483,7 +484,14 @@ describePostgres('PostgreSQL execution persistence', () => {
   let runtime: ReturnType<typeof makeRuntime>
 
   beforeAll(async () => {
-    template = await prepareMigratedPostgres(testUrl)
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const initializer = makeRuntime(makeConfig(url), journalControl)
+      try {
+        await initializer.runPromise(postgresMigrations.pipe(Effect.provide(NodeServices.layer)))
+      } finally {
+        await initializer.dispose()
+      }
+    })
   })
 
   beforeEach(async () => {

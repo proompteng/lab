@@ -15,11 +15,12 @@ import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { makeBrokerObservationStore } from '../db/broker-observations'
 import { PostgresClientLive } from '../db/postgres-client'
+import { postgresMigrations } from '../db/postgres-migrations'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { BrokerMode, type Policy } from '../risk'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
-  prepareMigratedPostgres,
+  prepareClonedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -482,7 +483,14 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
   let runtime: ReturnType<typeof makeRuntime>
 
   beforeAll(async () => {
-    template = await prepareMigratedPostgres(testUrl)
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const schema = makeRuntime(url)
+      try {
+        await schema.runPromise(postgresMigrations)
+      } finally {
+        await schema.dispose()
+      }
+    })
   })
 
   afterAll(async () => {

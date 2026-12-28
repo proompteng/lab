@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
@@ -20,52 +20,43 @@ import { CandidateObservationStore } from '../observe-composition/candidate-obse
 import { candidateObservationFixture } from '../testing/candidate-observation-fixture'
 import { CandidateObservationStoreLive } from './candidate-observation-postgres'
 import { defaultJevProtocolDocument } from '../jev/protocol'
-import {
-  prepareMigratedPostgres,
-  type PostgresTestDatabase,
-  type PostgresTestTemplate,
-} from '../testing/postgres-template.test-support'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
-const makeConfig = (url: string) => ({
+const config = {
   ...fixtureConfig,
   operationTimeoutMs: 5_000,
-  postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
-})
+  postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
+}
 
-const makeRuntime = (url: string) =>
+const makeRuntime = () =>
   ManagedRuntime.make(
     Layer.mergeAll(ExecutionControllerStatusStoreLive, CandidateObservationStoreLive).pipe(
-      Layer.provideMerge(PostgresClientLive(makeConfig(url))),
+      Layer.provideMerge(PostgresClientLive(config)),
       Layer.provideMerge(NodeServices.layer),
     ),
   )
 
+const resetDatabase = resetAndMigratePostgresSchema
+
 describePostgres('PostgreSQL execution controller diagnostics', () => {
-  let template: PostgresTestTemplate
-  let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
 
-  beforeAll(async () => {
-    template = await prepareMigratedPostgres(testUrl)
+  beforeAll(() => {
+    const parsed = new URL(testUrl)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test')) {
+      throw new Error('BAYN_TEST_POSTGRES_URL must target a local database whose name ends in _test')
+    }
+    runtime = makeRuntime()
   })
 
   beforeEach(async () => {
-    database = await template.clone()
-    runtime = makeRuntime(database.url)
-  })
-
-  afterEach(async () => {
-    try {
-      await runtime?.dispose()
-    } finally {
-      await database?.dispose()
-    }
+    await runtime.runPromise(resetDatabase)
   })
 
   afterAll(async () => {
-    await template?.dispose()
+    await runtime?.dispose()
   })
 
   test('records exact candidate evidence once and rejects conflicting replay, mutation, and orphaned cycles', async () => {

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { ConfigProvider, Effect, FileSystem, Layer, ManagedRuntime, Redacted, Result, Schedule, Schema } from 'effect'
@@ -13,33 +13,25 @@ import {
   standbyDnsServerName,
   startPostgresTlsListener,
 } from './testing/postgres-tls-fixture.test-support'
-import {
-  prepareMigratedPostgres,
-  type PostgresTestDatabase,
-  type PostgresTestTemplate,
-} from './testing/postgres-template.test-support'
+import { resetAndMigratePostgresSchema } from './testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_native_arrival_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
-const makeReader = (url: string) => {
-  const writableUrl = new URL(url)
-  writableUrl.searchParams.set('options', '-c default_transaction_read_only=off')
-  return PostgresClientLive(
-    {
-      postgres: { url: Redacted.make(writableUrl.toString()), tls: false, caPath: '/unused' },
-      operationTimeoutMs: 30_000,
-    },
-    {
-      maxConnections: 1,
-      applicationName: 'bayn-native-arrival-export',
-      readOnly: true,
-    },
-  )
-}
-const makeRuntime = (url: string) =>
+const postgres = { url: Redacted.make(testUrl), tls: false, caPath: '/unused' }
+const writableUrl = new URL(testUrl)
+writableUrl.searchParams.set('options', '-c default_transaction_read_only=off')
+const reader = PostgresClientLive(
+  { postgres: { ...postgres, url: Redacted.make(writableUrl.toString()) }, operationTimeoutMs: 30_000 },
+  {
+    maxConnections: 1,
+    applicationName: 'bayn-native-arrival-export',
+    readOnly: true,
+  },
+)
+const makeRuntime = () =>
   ManagedRuntime.make(
     PostgresClientLive(
-      { postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' }, operationTimeoutMs: 5_000 },
+      { postgres, operationTimeoutMs: 5_000 },
       {
         maxConnections: 1,
         applicationName: 'bayn-export-observer',
@@ -48,27 +40,15 @@ const makeRuntime = (url: string) =>
   )
 
 describePostgres('read-only native prefix command lifecycle', () => {
-  let template: PostgresTestTemplate
-  let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
-  beforeAll(async () => {
+  beforeAll(() => {
     const parsed = new URL(testUrl)
     if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
       throw new Error('Native export integration requires a local _test database')
-    template = await prepareMigratedPostgres(testUrl)
+    runtime = makeRuntime()
   })
-  beforeEach(async () => {
-    database = await template.clone()
-    runtime = makeRuntime(database.url)
-  })
-  afterEach(async () => {
-    try {
-      await runtime?.dispose()
-    } finally {
-      await database?.dispose()
-    }
-  })
-  afterAll(async () => template?.dispose())
+  beforeEach(async () => runtime.runPromise(resetAndMigratePostgresSchema))
+  afterAll(async () => runtime?.dispose())
 
   test('the archive reader overrides a writable URL and recovers from a rejected write without an open transaction', async () => {
     await runtime.runPromise(
@@ -84,7 +64,7 @@ describePostgres('read-only native prefix command lifecycle', () => {
             )(attempted.failure),
           ).toBe(true)
         expect(yield* sql`SELECT 1 AS alive`).toEqual([{ alive: 1 }])
-      }).pipe(Effect.provide(makeReader(database.url))),
+      }).pipe(Effect.provide(reader)),
     )
   })
 
@@ -117,7 +97,7 @@ describePostgres('read-only native prefix command lifecycle', () => {
           Effect.provideService(
             ConfigProvider.ConfigProvider,
             ConfigProvider.fromUnknown({
-              BAYN_POSTGRES_URL: database.url,
+              BAYN_POSTGRES_URL: testUrl,
               BAYN_POSTGRES_TLS: 'false',
             }),
           ),
@@ -151,7 +131,7 @@ describePostgres('read-only native prefix command lifecycle', () => {
 
         const root = yield* fs.makeTempDirectoryScoped()
         const certs = yield* Effect.promise(() => createPostgresTlsCertificates(root))
-        const upstreamUrl = new URL(database.url)
+        const upstreamUrl = new URL(testUrl)
         const tlsProxy = yield* Effect.acquireRelease(
           Effect.promise(() =>
             startPostgresTlsListener({
@@ -165,7 +145,7 @@ describePostgres('read-only native prefix command lifecycle', () => {
           ),
           (server) => Effect.promise(() => server.close()),
         )
-        const portForwardUrl = new URL(database.url)
+        const portForwardUrl = new URL(testUrl)
         portForwardUrl.hostname = '127.0.0.1'
         portForwardUrl.port = String(tlsProxy.port)
 

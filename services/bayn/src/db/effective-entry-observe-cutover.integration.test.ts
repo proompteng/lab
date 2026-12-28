@@ -62,35 +62,73 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { migrationLoader } from './migrations'
-import { prepareMigrationLadder, type PostgresMigrationLadder } from '../testing/postgres-template.test-support'
+import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
+import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
-const makePostgresLayer = (databaseUrl: string) =>
+
+const makePostgres = (databaseUrl: string) =>
   PgClient.layer({ url: Redacted.make(databaseUrl), maxConnections: 1 }).pipe(Layer.provideMerge(NodeServices.layer))
-const makeGuardRuntime = (databaseUrl: string) => ManagedRuntime.make(makePostgresLayer(databaseUrl))
-let guardRuntime: ReturnType<typeof makeGuardRuntime> | undefined
-let migrationLadder: PostgresMigrationLadder | undefined
-const getGuardRuntime = () => {
-  if (guardRuntime === undefined) throw new Error('Guard runtime not initialized')
-  return guardRuntime
+
+// Migration 183 starts the OBSERVE cases. Clone protocol cases before 238 so its
+// database-specific CONNECT grant is applied to every actual test database.
+const firstCutover = 183
+const databaseGrant = 238
+const preparePrefix = (before: number) =>
+  prepareClonedPostgres(url, (databaseUrl) =>
+    Effect.runPromise(
+      resetAndMigratePostgresSchemaWhere((id) => id < before).pipe(Effect.provide(makePostgres(databaseUrl))),
+    ),
+  )
+let observeTemplate: PostgresTestTemplate
+let protocolTemplate: PostgresTestTemplate
+if (baynTestPostgresUrl !== undefined) {
+  beforeAll(async () => {
+    observeTemplate = await preparePrefix(firstCutover)
+    protocolTemplate = await preparePrefix(databaseGrant)
+  }, 30_000)
+  afterAll(async () => {
+    try {
+      await protocolTemplate?.dispose()
+    } finally {
+      await observeTemplate?.dispose()
+    }
+  })
 }
-const withMigratedDatabase = async <A, E>(
-  maxMigrationId: number,
-  body: Effect.Effect<A, E, Layer.Success<ReturnType<typeof makePostgresLayer>>>,
+
+const withPriorSchema = async <A, E>(
+  cutover: number,
+  body: Effect.Effect<A, E, Layer.Success<ReturnType<typeof makePostgres>>>,
 ): Promise<A> => {
-  if (migrationLadder === undefined) throw new Error('Migration ladder not initialized')
-  const database = await migrationLadder.cloneThrough(maxMigrationId)
+  if (cutover < firstCutover) throw new Error('Cutover precedes the shared migration prefix')
+  const database = await (cutover >= databaseGrant ? protocolTemplate : observeTemplate).clone()
   try {
-    return await Effect.runPromise(body.pipe(Effect.provide(makePostgresLayer(database.url))))
+    return await Effect.runPromise(
+      migratePostgresSchemaWhere((id) => id < cutover).pipe(
+        Effect.andThen(body),
+        Effect.provide(makePostgres(database.url)),
+      ),
+    )
   } finally {
     await database.dispose()
   }
 }
+
 const retainedV44Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 const retainedV2 = Result.getOrThrow(intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(retainedV44Protocol)))
 const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(makePureEtfPolicy(retainedV44Protocol)))
-const observeCutoverScenarios = [
+for (const {
+  behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+  schemaVersion,
+  migrationId,
+  effectiveEntryObserveCutover,
+  parameterHash,
+  protocolHash,
+  rejectionMessage,
+  requiresFreshPositionSnapshot = false,
+  freshnessSeconds = 60,
+} of [
   {
     schemaVersion: 'bayn.jev.protocol.v38',
     migrationId: 183,
@@ -178,23 +216,12 @@ const observeCutoverScenarios = [
     rejectionMessage:
       'intraday-alpha v3 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
   },
-]
-for (const {
-  behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-  schemaVersion,
-  migrationId,
-  effectiveEntryObserveCutover,
-  parameterHash,
-  protocolHash,
-  rejectionMessage,
-  requiresFreshPositionSnapshot = false,
-  freshnessSeconds = 60,
-} of observeCutoverScenarios) {
+]) {
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
 
   const guardFixture = Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    // Session-scoped temp tables with ON COMMIT DELETE ROWS isolate each transaction without per-test DDL churn.
+    // Reuse only the temporary table definitions on this connection. Each transaction starts with empty rows.
     yield* sql.unsafe(`DO $fixture$ BEGIN
     IF to_regclass('pg_temp.intents') IS NULL THEN
       CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DELETE ROWS;
@@ -392,8 +419,16 @@ for (const {
   DELETE FROM reconciliations`
 
   integration(`${schemaVersion} native OBSERVE cutover`, () => {
+    const runtime = ManagedRuntime.make(makePostgres(url))
+    beforeAll(() => {
+      const parsed = new URL(url)
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
+        throw new Error('Effective-entry cutover tests require an isolated local _test database')
+    })
+    afterAll(async () => runtime.dispose())
+
     test('restricts only current authority, preserves retained evidence and is idempotent', async () => {
-      await getGuardRuntime().runPromise(
+      await runtime.runPromise(
         withGuardFixture(
           `INSERT INTO authority_generations SELECT 'historical',account_id,strategy_name,'bayn.jev.protocol.v37',strategy_behavior_hash,strategy_parameter_hash,strategy_protocol_hash FROM authority_generations;
          INSERT INTO intents VALUES ('intent','TERMINAL','account');
@@ -437,7 +472,7 @@ for (const {
     test.each([...blockers, ...reconciliationBlockers.map(({ name, seed }) => ({ name: `PAPER: ${name}`, seed }))])(
       '$name rejects before changing authority or retained evidence',
       async ({ seed }) => {
-        await getGuardRuntime().runPromise(
+        await runtime.runPromise(
           withGuardFixture(
             seed,
             Effect.gen(function* () {
@@ -468,7 +503,7 @@ for (const {
         seed: `UPDATE authority_state SET maximum='OBSERVE',effective='OBSERVE'; ${seed}`,
       })),
     ])('$name remains unchanged without applying a PAPER-only guard', async ({ seed }) => {
-      await getGuardRuntime().runPromise(
+      await runtime.runPromise(
         withGuardFixture(
           seed,
           Effect.gen(function* () {
@@ -504,7 +539,7 @@ for (const {
         seed: "INSERT INTO intents VALUES ('intent','TERMINAL','another-account'); INSERT INTO mutation_events VALUES ('intent',clock_timestamp())",
       },
     ])('$name does not prevent a settled restriction', async ({ seed }) => {
-      await getGuardRuntime().runPromise(
+      await runtime.runPromise(
         withGuardFixture(
           seed,
           Effect.gen(function* () {
@@ -518,7 +553,7 @@ for (const {
     })
 
     test('admits an uninitialized database without inventing authority or reconciliation', async () => {
-      await getGuardRuntime().runPromise(
+      await runtime.runPromise(
         withGuardFixture(
           'DELETE FROM authority_state; DELETE FROM authority_generations; DELETE FROM reconciliations',
           Effect.gen(function* () {
@@ -533,9 +568,9 @@ for (const {
     })
 
     test('migrated authority recovers through native OBSERVE only after fresh reconciliation', async () => {
-      // Guard queries are prepared against temporary tables. Recovery uses a fresh cloned database with real tables.
-      await withMigratedDatabase(
-        migrationId - 1,
+      // Guard queries are prepared against temporary tables. Recovery uses a fresh connection to the real tables.
+      await withPriorSchema(
+        migrationId,
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
           yield* sql.withTransaction(effectiveEntryObserveCutover)
@@ -915,8 +950,8 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
   })
 
   test('preserves a cutover-blocked OBSERVE state and admits the successor', async () => {
-    await withMigratedDatabase(
-      239,
+    await withPriorSchema(
+      240,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const root = hash('cutover-live-root')
@@ -1007,8 +1042,8 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
   }, 30_000)
 
   test('transitions cleanly from clear OBSERVE and rejects non-cutover kills or wrong PAPER generations', async () => {
-    await withMigratedDatabase(
-      migrationId - 1,
+    await withPriorSchema(
+      migrationId,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const root = hash('cutover-observe-root')
@@ -1068,8 +1103,8 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
   }, 30_000)
 
   test('settles the exact clear predecessor PAPER generation to cutover-blocked OBSERVE and recovers after fresh reconciliation', async () => {
-    await withMigratedDatabase(
-      migrationId - 1,
+    await withPriorSchema(
+      migrationId,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const root = hash('cutover-prior-paper-root')
@@ -1127,27 +1162,6 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
       }),
     )
   }, 30_000)
-}
-
-if (baynTestPostgresUrl !== undefined) {
-  const migrationLadderTargets = [
-    ...observeCutoverScenarios.map((scenario) => scenario.migrationId - 1),
-    ...protocolCutovers.flatMap((scenario) => [239, scenario.migrationId - 1, scenario.migrationId - 1]),
-  ]
-  beforeAll(async () => {
-    const parsed = new URL(url)
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
-      throw new Error('Effective-entry cutover tests require an isolated local _test database')
-    guardRuntime = makeGuardRuntime(url)
-    migrationLadder = await prepareMigrationLadder(url, migrationLadderTargets)
-  }, 60_000)
-  afterAll(async () => {
-    try {
-      await guardRuntime?.dispose()
-    } finally {
-      await migrationLadder?.dispose()
-    }
-  })
 }
 
 for (const scenario of protocolCutovers) {

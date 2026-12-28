@@ -27,7 +27,6 @@ import { makeRuntimeProvenanceResult, makeStrategyProtocolHashResult } from '../
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
 import {
   prepareClonedPostgres,
-  prepareMigratedPostgres,
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
@@ -38,6 +37,7 @@ import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
 import { JevPositionStoreLive } from './jev-position-postgres'
 import { PostgresClientLive } from './postgres-client'
+import { postgresMigrations } from './postgres-migrations'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -421,13 +421,14 @@ export const describeNativeJevPostgres = (
     let database: PostgresTestDatabase
     let runtime: ReturnType<typeof makeRuntime>
     beforeAll(async () => {
-      const seedTemplate = async (url: string) => {
+      template = await prepareClonedPostgres(testUrl, async (url) => {
         const schema = makeRuntime(url)
         try {
           await schema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
-              if (historical !== undefined) yield* migrationsThrough(historical.throughMigration)
+              if (historical === undefined) yield* postgresMigrations
+              else yield* migrationsThrough(historical.throughMigration)
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
               const initial = new Date(
@@ -470,11 +471,7 @@ export const describeNativeJevPostgres = (
         } finally {
           await schema.dispose()
         }
-      }
-      template =
-        historical === undefined
-          ? await prepareMigratedPostgres(testUrl, seedTemplate)
-          : await prepareClonedPostgres(testUrl, seedTemplate)
+      })
     })
     beforeEach(async () => {
       database = await template.clone()
