@@ -16,11 +16,14 @@ import { cyclePassLogFacts } from '../../cycle/runner/pass-decisions'
 import { decideIdleReconciliationCadence } from '../../cycle/runner/reconciliation-cadence'
 import type { CycleDecisionBindingEvidence } from '../../cycle/store/model'
 import { OperationalError } from '../../errors'
+import { canonicalJsonEqualV1 } from '../../hash'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } from '../../execution/contracts'
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { AutonomousCyclePassObservation } from '../../runtime-state'
+import { verifiedObservationSnapshot } from '../../jev/observation'
+import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
 import {
   decisionSourceRows,
   reconstructBoundIntradaySnapshot,
@@ -219,8 +222,36 @@ export const verifyDecisionBindingEvidence = (
       )
     inputs.push({ binding: pricing, rows: document.executionMarketDataRows })
   }
-  return Effect.forEach(inputs, ({ binding: source, rows }) => {
-    const snapshot = rows === undefined ? undefined : reconstructBoundIntradaySnapshot(source, rows)
+  const retainedObservation =
+    'strategyDecision' in document && isProtectedEntryTarget(document.strategyDecision)
+      ? document.strategyDecision.evidence.observation
+      : undefined
+  const retainedDecisionSnapshot =
+    retainedObservation === undefined ? undefined : verifiedObservationSnapshot(retainedObservation)
+  return Effect.forEach(inputs, ({ binding: source, rows }, index) => {
+    const expectedSnapshotSchema =
+      source.schemaVersion === 'bayn.execution-market-data-binding.v4'
+        ? 'bayn.simulated-market-snapshot.v2'
+        : 'bayn.streaming-market-snapshot.v1'
+    const { schemaVersion: _bindingVersion, snapshotSchemaVersion, ...sourceMaterial } = source
+    const snapshot =
+      index === 0 &&
+      retainedObservation !== undefined &&
+      retainedDecisionSnapshot !== undefined &&
+      rows === retainedObservation.rows &&
+      snapshotSchemaVersion === expectedSnapshotSchema &&
+      retainedDecisionSnapshot.manifest.schemaVersion === expectedSnapshotSchema &&
+      retainedDecisionSnapshot.manifest.snapshotId === source.snapshotId &&
+      retainedDecisionSnapshot.manifest.contentHash === source.contentHash &&
+      retainedDecisionSnapshot.manifest.observedAt === source.observedAt &&
+      canonicalJsonEqualV1(
+        { ...sourceMaterial, schemaVersion: snapshotSchemaVersion },
+        retainedDecisionSnapshot.manifest,
+      )
+        ? retainedDecisionSnapshot
+        : rows === undefined
+          ? undefined
+          : reconstructBoundIntradaySnapshot(source, rows)
     if (snapshot === undefined)
       return Effect.fail(
         new CycleDecisionBuildError({

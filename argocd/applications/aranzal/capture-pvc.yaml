@@ -1,0 +1,15 @@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aranzal-capture
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+    - ReadWriteOncePod
+  storageClassName: rook-ceph-block
+  volumeMode: Filesystem
+  resources:
+    requests:
+      storage: 64Gi

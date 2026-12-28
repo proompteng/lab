@@ -68,9 +68,13 @@ def main() -> None:
         item for item in vm["domain"]["devices"]["interfaces"] if item["name"] == "default"
     )
     assert interface.get("macAddress"), "The retained guest needs its original network MAC"
-    assert (
-        resource("Service", "pelican-games")["spec"]["loadBalancerClass"] == "tailscale"
-    )
+    vm_ports = {(p["port"], p["protocol"]) for p in interface.get("ports", [])}
+    games_svc = resource("Service", "pelican-games")["spec"]
+    assert games_svc["loadBalancerClass"] == "tailscale"
+    svc_ports = {(p["port"], p["protocol"]) for p in games_svc.get("ports", [])}
+    for required_port in ((2022, "TCP"), (10999, "UDP"), (11000, "UDP"), (34197, "UDP")):
+        assert required_port in vm_ports, f"Missing VM port {required_port}"
+        assert required_port in svc_ports, f"Missing Service port {required_port}"
     print(
         f"PASS: {len(resources)} resources; cloud-init/shell, credential parity, persistence and isolation."
     )

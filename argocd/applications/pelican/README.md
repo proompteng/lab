@@ -6,9 +6,9 @@ Private Pelican Panel and a dedicated Wings guest, owned by the `pelican` Argo C
 
 - Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.0`, pinned OCI digest.
 - Wings: `https://pelican-wings.ide-newton.ts.net`, upstream `v1.0.0-rc.1`, checksum-verified binary.
-- Game/SFTP endpoint: `pelican-games.ide-newton.ts.net`; TCP 2022 and UDP 10999/11000.
+- Game/SFTP endpoint: `pelican-games.ide-newton.ts.net`; TCP 2022 and UDP 10999/11000/34197.
 - Panel: one non-root replica, SQLite and application data on a retained 10 GiB Ceph PVC. `Recreate` prevents concurrent SQLite migrations and RWO writers.
-- Wings: Ubuntu 24.04 KubeVirt guest on Turin, 4 vCPU, 6 GiB RAM and a retained 40 GiB Ceph disk. The Panel allows 4 GiB RAM and 24 GiB disk for games, reserving the remainder for the guest OS, Docker and images.
+- Wings: Ubuntu 24.04 KubeVirt guest on Turin, 8 vCPU, 12 GiB RAM and a retained 40 GiB Ceph disk. The Panel allows 8 GiB RAM, 800% CPU and 24 GiB disk for games, reserving the remainder for the guest OS, Docker and images.
 
 The namespace permits KubeVirt's privileged launcher. The Panel itself drops capabilities except `NET_BIND_SERVICE`, uses UID 82, disables privilege escalation, and receives no Kubernetes API token. Docker runs only inside the guest; Talos and the host container runtime stay unchanged. Panel ingress is restricted to the Tailscale proxy namespace. All endpoints stay private to the existing tailnet policy.
 
@@ -24,9 +24,10 @@ kubectl -n pelican get secret pelican-bootstrap -o jsonpath='{.data.ADMIN_PASSWO
 
 Change the administrator password and set a real email in the Panel after login. Mail delivery is intentionally unconfigured. The generated password remains a bootstrap record rather than resetting the live account on restart.
 
-The forest/caves allocations are used by the [Don't Starve Together installation](dst/README.md).
-Its one-time provisioning helper creates the game through Pelican's native services and
-preserves subsequent user changes. Online activation requires the owner's Klei server token.
+The forest/caves allocations are used by the [Don't Starve Together installation](dst/README.md),
+and UDP `34197` is used by the [Factorio Space Age installation](factorio/README.md).
+Each one-time provisioning helper creates its game through Pelican's native services and
+preserves subsequent user changes. Online DST activation requires the owner's Klei server token.
 Public internet exposure requires a separate explicit networking change.
 
 ## Validation and operations

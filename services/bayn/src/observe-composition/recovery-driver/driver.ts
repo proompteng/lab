@@ -2,8 +2,13 @@ import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
 
 import type { AutonomousCycleStartupInput } from '../../app'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
-import { CycleState, type AutonomousCycle } from '../../cycle/model'
-import { CycleDecisionBuildError, CycleRunnerError, type CycleRunContext } from '../../cycle/runner/model'
+import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
+import {
+  CycleDecisionBuildError,
+  CycleRunnerError,
+  type CycleRunContext,
+  type CycleRunResult,
+} from '../../cycle/runner/model'
 import { DecisionReadinessReason } from '../../cycle/runner/readiness'
 import { AuthorityGenerationStore } from '../../db/execution-store/contract'
 import { recover as recoverMutation } from '../../execution/coordinator'
@@ -33,6 +38,7 @@ import {
   readUnfinishedMutationCycles,
   recoverExpiredEntryBeforeReconciliation,
   runRecoveryFirstCyclePass,
+  withPassCycleDecisionDocumentRead,
 } from '../execution-cycle'
 import {
   executionDecisionFinalizationHeadroomMs,
@@ -263,7 +269,10 @@ export const makeRecoveryFirstCycleDriverEffect = (
           )
           return {
             result: deferPostMutationReconciliation(result),
-            nextDelayMs: recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
+            nextDelayMs:
+              result.brokerRefreshRequired === false
+                ? Math.max(1, Math.min(input.reconciliationIntervalMs, result.delayMs))
+                : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
         return { result }
@@ -370,7 +379,13 @@ export const makeRecoveryFirstCycleDriverEffect = (
         }).pipe(Effect.result)
         if (Result.isFailure(confirmation)) return yield* observeCycleFailure(confirmation.failure)
         if (confirmation.success.delayMs > 0) {
-          const result = deferPostMutationReconciliation(pending)
+          const result: CycleRunResult = {
+            outcome: 'RECOVERED',
+            action: 'WAITING',
+            waitReason: 'MUTATION_RECOVERY_BACKOFF',
+            observedAt: pending.observedAt,
+            cycle: pending.cycle,
+          }
           const observation = yield* observeMutationPass(startup, {
             outcome: 'SUCCEEDED',
             observedAt: yield* currentUtcInstant,
@@ -417,10 +432,10 @@ export const makeRecoveryFirstCycleDriverEffect = (
       Effect.map((advanced): RecoveryFirstCycleAdvance => advanced),
       Effect.tap((advanced) => {
         const result = 'result' in advanced ? advanced.result : undefined
-        // Only an unbound source wait may reuse a flat, exact preflight after its next stream event.
-        // Every mutation, terminal/bound cycle, failure or other recovery path discards it.
-        if (
-          advanced.observation.result !== 'FAILURE' &&
+        // Only an unbound source wait or an unbound unused-entry expiry handoff may reuse a flat,
+        // exact preflight after its next wake. Every mutation, bound cycle, authority block, failure,
+        // or other recovery path discards it.
+        const retainUnboundSourceWait =
           result?.outcome === 'RECOVERED' &&
           result.action === 'WAITING' &&
           result.readiness !== undefined &&
@@ -431,11 +446,19 @@ export const makeRecoveryFirstCycleDriverEffect = (
             DecisionReadinessReason.ArchiveWatermark,
             DecisionReadinessReason.LookbackWarmup,
             DecisionReadinessReason.SignalWindowObserved,
+            DecisionReadinessReason.DecisionPending,
           ].includes(result.readiness.reason) &&
           result.cycle.state === CycleState.Active &&
           result.cycle.bindings.snapshotId === undefined &&
           result.cycle.bindings.decisionHash === undefined
-        )
+        const retainUnboundExpiredHandoff =
+          result?.outcome === 'RECOVERED' &&
+          result.action === 'BLOCKED' &&
+          result.cycle.state === CycleState.Blocked &&
+          result.cycle.terminalReason === CycleTerminalReason.UnusedEntryExpired &&
+          result.cycle.bindings.snapshotId === undefined &&
+          result.cycle.bindings.decisionHash === undefined
+        if (advanced.observation.result !== 'FAILURE' && (retainUnboundSourceWait || retainUnboundExpiredHandoff))
           return Effect.void
         return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
       }),
@@ -447,6 +470,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
             : 'Idle',
         ).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
       ),
+      withPassCycleDecisionDocumentRead,
       withObservedStage('bayn.execution.cycle-pass'),
     )
     const advance = runRestateAdvanceWithinTimeout(operationPermit, runCycleAdvance, cyclePassTimeoutMs, observeTimeout)

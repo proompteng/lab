@@ -22,7 +22,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,24 +32,15 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from bayn_research.jev.compound_stack_w2 import (
-    PASSIVE_FILLED_EXIT_REASONS,
-    TIMED_EXIT_REASONS,
     V54_CANDIDATE_SYMBOLS,
-    BreadthSnapshot,
-    CompoundReplayConfig,
     CompoundReplayResult,
-    CompoundTradeOutcome,
     _build_ladder_configs,
-    _compute_compound_headroom,
     _make_model_multiplier,
-    _OpenPos,
-    _PendingEnt,
-    _settle_open,
     filter_v54_proposals,
     precompute_causal_breadth,
     precompute_flow_exhaustion,
+    replay_compound_portfolio,
     resolve_session_close_minutes,
-    simulate_compound_outcome,
 )
 from bayn_research.jev.hft_ofi_microstructure import (
     EXPECTED_COMPOUND_MANIFEST_SHA256,
@@ -66,14 +57,7 @@ from bayn_research.jev.hft_ofi_microstructure import (
 from bayn_research.jev.jev_metalabel_calibration import (
     BPS_SCALE,
     CHOP_BULL_SPLIT_DATE,
-    IncompleteExit,
     JevProposalRecord,
-    MinuteBar,
-    ReplayResult,
-    SimulatedTrade,
-    _dec,
-    _floor_div_shares,
-    calculate_effective_regulatory_fees,
     compute_cscv_pbo,
     fit_walk_forward_models,
     load_iex_bars,
@@ -1443,506 +1427,6 @@ def audit_morning_rth_starvation_matrix(bundle_dir: Path, hft_dir: Path) -> dict
     return {"symbols": per_symbol}
 
 
-def _replay_short_liquidity_gated_portfolio(
-    proposals_by_date: Mapping[str, Sequence[JevProposalRecord]],
-    eval_dates: Sequence[str],
-    rth_bars: Mapping[tuple[str, str], Mapping[int, MinuteBar]],
-    multiplier_fn: Callable[[str, JevProposalRecord], float],
-    cfg: CompoundReplayConfig,
-    *,
-    flow_exhaustion_admitted: Mapping[tuple[str, str], bool] | None = None,
-    breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
-    entry_gate_fn: Callable[[str, JevProposalRecord], bool] | None = None,
-    short_liquidity_gate_fn: Callable[[str, JevProposalRecord, int, float], bool] | None = None,
-    exclude_symbol: str | None = None,
-    only_direction: int | None = None,
-    session_close_minutes_by_date: Mapping[str, int] | None = None,
-    outcome_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]]
-    | None = None,
-) -> CompoundReplayResult:
-    """Exact mirror of ``compound_stack_w2.replay_compound_portfolio`` adding v57 entry & short gates.
-
-    When ``entry_gate_fn`` is provided, it is invoked for both LONG and SHORT proposals prior to
-    sizing/enqueueing. When ``short_liquidity_gate_fn`` is provided, it is invoked for short
-    proposals immediately after computing the replay's exact ``planned_shares`` (using current
-    equity, live headroom, and the 25% prior-bar-volume participation cap), eliminating any
-    approximation drift.
-    """
-    daily_pnl: dict[str, float] = {}
-    all_trades: list[SimulatedTrade] = []
-    incomplete_exits: list[IncompleteExit] = []
-    skip_counts: Counter[str] = Counter()
-
-    peak_gross_usd = 0.0
-    peak_gross_weight = 0.0
-    peak_bp_used_usd = 0.0
-    peak_short_collat_usd = 0.0
-    timed_exit_count = 0
-    passive_filled_timed_exits = 0
-    stop_exit_count = 0
-    fixed_collar_breaches = 0
-    adaptive_collar_breaches = 0
-
-    def _track_utilization(open_pos: Sequence[_OpenPos], eq: float) -> None:
-        nonlocal peak_gross_usd, peak_gross_weight, peak_bp_used_usd, peak_short_collat_usd
-        gross = sum(p.notional_usd for p in open_pos)
-        long_not = sum(p.notional_usd for p in open_pos if p.direction == 1)
-        short_collat = sum(cfg.short_collateral_ratio * p.notional_usd for p in open_pos if p.direction == -1)
-        bp_used = long_not + short_collat
-        if gross > peak_gross_usd:
-            peak_gross_usd = gross
-        if eq > 0.0 and gross / eq > peak_gross_weight:
-            peak_gross_weight = gross / eq
-        if bp_used > peak_bp_used_usd:
-            peak_bp_used_usd = bp_used
-        if short_collat > peak_short_collat_usd:
-            peak_short_collat_usd = short_collat
-
-    for session_date in eval_dates:
-        eq = cfg.starting_equity_usd
-        cash = cfg.starting_equity_usd
-        day_peak = cfg.starting_equity_usd
-        halted = False
-        day_net = 0.0
-        open_positions: list[_OpenPos] = []
-        pending_entries: list[_PendingEnt] = []
-        last_stop_complete_min: dict[tuple[str, int], float] = {}
-
-        by_t: dict[float, list[JevProposalRecord]] = defaultdict(list)
-        for p in proposals_by_date.get(session_date, ()):
-            if exclude_symbol is not None and p.symbol == exclude_symbol:
-                continue
-            if only_direction is not None and p.direction != only_direction:
-                continue
-            by_t[p.decision_minute].append(p)
-
-        decision_times = sorted(by_t.keys())
-        t_idx = 0
-
-        def _execute_due_pending(
-            up_to_t: float,
-            _sd: str = session_date,
-            _last_stop: dict[tuple[str, int], float] = last_stop_complete_min,
-        ) -> None:
-            nonlocal open_positions, pending_entries, eq, cash, day_peak, halted, day_net
-            nonlocal timed_exit_count, passive_filled_timed_exits, stop_exit_count
-            nonlocal fixed_collar_breaches, adaptive_collar_breaches
-            while True:
-                due = [pe for pe in pending_entries if pe.entry_minute <= up_to_t]
-                if not due:
-                    break
-                next_exec_t = min(pe.entry_minute for pe in due)
-                open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
-                    float(next_exec_t),
-                    open_positions,
-                    eq,
-                    cash,
-                    day_peak,
-                    halted,
-                    day_net,
-                    _last_stop,
-                    cfg.hard_halt_drawdown_bps,
-                )
-                batch = [pe for pe in pending_entries if pe.entry_minute == next_exec_t]
-                pending_entries = [pe for pe in pending_entries if pe.entry_minute != next_exec_t]
-                for pe in batch:
-                    if halted:
-                        skip_counts["HALTED_BEFORE_EXEC"] += 1
-                        continue
-                    bars = rth_bars.get((pe.symbol, _sd))
-                    entry_bar = bars.get(pe.entry_minute) if bars is not None else None
-                    max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
-                    if entry_bar is not None and entry_bar.open > 0.0 and entry_bar.volume > 0.0:
-                        est_fill_in = entry_bar.open * (1.0 + pe.direction * cfg.slippage_bps_per_side / BPS_SCALE)
-                        plan_stop_dec_pre = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
-                        eff_stop_dec_pre = abs(_dec(est_fill_in) - _dec(pe.proposal.stop_price_usd))
-                        sizing_stop_dec_pre = max(plan_stop_dec_pre, eff_stop_dec_pre)
-                        exit_shares = min(
-                            pe.planned_shares,
-                            _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec_pre),
-                            _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), est_fill_in),
-                            max_part_shares,
-                        )
-                    else:
-                        exit_shares = pe.planned_shares
-
-                    if cfg.enable_passive_timed_exit and exit_shares < 1:
-                        skip_counts["EXEC_NO_CAPACITY"] += 1
-                        continue
-
-                    cache_key = (
-                        _sd,
-                        pe.symbol,
-                        pe.entry_minute,
-                        pe.proposal.proposal_id,
-                        pe.direction,
-                        exit_shares if cfg.enable_passive_timed_exit else 0,
-                    )
-                    if outcome_cache is not None and cache_key in outcome_cache:
-                        outcome, skip_reason = outcome_cache[cache_key]
-                    else:
-                        exec_proposal = (
-                            pe.proposal
-                            if pe.proposal.entry_minute == pe.entry_minute
-                            else replace(pe.proposal, entry_minute=pe.entry_minute)
-                        )
-                        outcome, skip_reason = simulate_compound_outcome(
-                            exec_proposal,
-                            bars,
-                            cfg,
-                            breadth_by_date_minute=breadth_by_date_minute,
-                            target_shares=max(1, exit_shares),
-                            session_close_minute=(
-                                session_close_minutes_by_date.get(_sd, 390)
-                                if session_close_minutes_by_date is not None
-                                else 390
-                            ),
-                        )
-                        if outcome_cache is not None:
-                            outcome_cache[cache_key] = (outcome, skip_reason)
-                    if outcome is None:
-                        skip_counts[skip_reason or "EXEC_SKIPPED"] += 1
-                        continue
-
-                    plan_stop_dec = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
-                    eff_stop_dec = abs(_dec(outcome.fill_price_usd) - _dec(pe.proposal.stop_price_usd))
-                    sizing_stop_dec = max(plan_stop_dec, eff_stop_dec)
-                    shares = min(
-                        pe.planned_shares,
-                        _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec),
-                        _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), outcome.fill_price_usd),
-                        max_part_shares,
-                    )
-                    if shares < 1:
-                        skip_counts["EXEC_NO_CAPACITY"] += 1
-                        continue
-
-                    notional_in = shares * outcome.fill_price_usd
-                    sizing_risk_usd = shares * float(sizing_stop_dec)
-                    if skip_reason == "INCOMPLETE_EXIT":
-                        skip_counts["INCOMPLETE_EXIT"] += 1
-                        if cfg.incomplete_exit_policy == "raise":
-                            raise ValueError(f"Incomplete exit for {pe.symbol} on {_sd} entry_m={pe.entry_minute}")
-                        cash += -notional_in if pe.direction == 1 else notional_in
-                        incomplete_exits.append(
-                            IncompleteExit(
-                                session_date=_sd,
-                                decision_minute=pe.decision_minute,
-                                entry_minute=outcome.entry_minute,
-                                symbol=pe.symbol,
-                                direction=pe.direction,
-                                shares=shares,
-                                fill_price_usd=outcome.fill_price_usd,
-                                notional_usd=notional_in,
-                            )
-                        )
-                        open_positions.append(
-                            _OpenPos(
-                                symbol=pe.symbol,
-                                direction=pe.direction,
-                                cluster=pe.cluster,
-                                notional_usd=notional_in,
-                                risk_usd=sizing_risk_usd,
-                                release_minute=math.inf,
-                                trade=None,
-                            )
-                        )
-                        _track_utilization(open_positions, eq)
-                        continue
-
-                    notional_out = shares * outcome.exit_price_usd
-                    gross_pnl = pe.direction * (outcome.exit_price_usd - outcome.fill_price_usd) * shares
-                    fees = calculate_effective_regulatory_fees(
-                        shares,
-                        notional_in,
-                        notional_out,
-                        pe.direction,
-                        _sd,
-                    )
-                    net_pnl = gross_pnl - fees
-                    cash += -notional_in if pe.direction == 1 else notional_in
-
-                    if outcome.exit_reason in TIMED_EXIT_REASONS:
-                        timed_exit_count += 1
-                    if outcome.exit_reason in PASSIVE_FILLED_EXIT_REASONS:
-                        passive_filled_timed_exits += 1
-                    if outcome.is_stop:
-                        stop_exit_count += 1
-                        if outcome.fixed_collar_breach:
-                            fixed_collar_breaches += 1
-                        if outcome.adaptive_collar_breach:
-                            adaptive_collar_breaches += 1
-
-                    trade = SimulatedTrade(
-                        session_date=_sd,
-                        decision_minute=pe.decision_minute,
-                        entry_minute=outcome.entry_minute,
-                        exit_minute=outcome.exit_minute,
-                        symbol=pe.symbol,
-                        direction=pe.direction,
-                        cluster=pe.cluster,
-                        setup=pe.proposal.setup,
-                        shares=shares,
-                        fill_price_usd=outcome.fill_price_usd,
-                        exit_price_usd=outcome.exit_price_usd,
-                        notional_usd=notional_in,
-                        risk_usd=sizing_risk_usd,
-                        gross_pnl_usd=gross_pnl,
-                        fees_usd=fees,
-                        net_pnl_usd=net_pnl,
-                        multiplier=pe.multiplier,
-                        exit_reason=outcome.exit_reason,
-                        is_stop=outcome.is_stop,
-                        interior_missing_bars=outcome.interior_missing_bars,
-                    )
-                    open_positions.append(
-                        _OpenPos(
-                            symbol=pe.symbol,
-                            direction=pe.direction,
-                            cluster=pe.cluster,
-                            notional_usd=notional_in,
-                            risk_usd=sizing_risk_usd,
-                            release_minute=float(outcome.exit_minute + 1),
-                            trade=trade,
-                        )
-                    )
-                    _track_utilization(open_positions, eq)
-                    all_trades.append(trade)
-
-        while t_idx < len(decision_times):
-            cur_t = decision_times[t_idx]
-            t_idx += 1
-            _execute_due_pending(cur_t)
-            open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
-                cur_t,
-                open_positions,
-                eq,
-                cash,
-                day_peak,
-                halted,
-                day_net,
-                last_stop_complete_min,
-                cfg.hard_halt_drawdown_bps,
-            )
-            if halted:
-                skip_counts["DAY_HALTED"] += 1
-                continue
-            if len(open_positions) + len(pending_entries) >= cfg.max_concurrent_positions:
-                skip_counts["MAX_CONCURRENT_POSITIONS"] += 1
-                continue
-
-            last_completed_m = math.floor(cur_t) - 1
-            ranked: list[tuple[tuple[float, float, float, str, str], float, JevProposalRecord]] = []
-            for p in by_t[cur_t]:
-                if p.stop_bps < cfg.min_plan_stop_bps:
-                    skip_counts["PLAN_STOP_FLOOR"] += 1
-                    continue
-                if any(pos.symbol == p.symbol for pos in open_positions) or any(
-                    pe.symbol == p.symbol for pe in pending_entries
-                ):
-                    skip_counts["SYMBOL_ALREADY_HELD"] += 1
-                    continue
-                cluster_dir_count = sum(
-                    1 for pos in open_positions if pos.cluster == p.cluster and pos.direction == p.direction
-                ) + sum(1 for pe in pending_entries if pe.cluster == p.cluster and pe.direction == p.direction)
-                if cluster_dir_count >= cfg.max_same_dir_per_cluster:
-                    skip_counts["CLUSTER_DIRECTION_CAP"] += 1
-                    continue
-                last_stop = last_stop_complete_min.get((p.symbol, p.direction))
-                if last_stop is not None and cur_t - last_stop < cfg.post_stop_cooldown_minutes:
-                    skip_counts["POST_STOP_COOLDOWN"] += 1
-                    continue
-                delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
-                sess_close_m = (
-                    session_close_minutes_by_date.get(session_date, 390)
-                    if session_close_minutes_by_date is not None
-                    else 390
-                )
-                if delayed_entry_m >= min(cfg.flatten_minute, sess_close_m - 5):
-                    skip_counts["PAST_FLATTEN_CUTOFF"] += 1
-                    continue
-                if (
-                    cfg.enable_flow_exhaustion_gate
-                    and flow_exhaustion_admitted is not None
-                    and not flow_exhaustion_admitted.get((session_date, p.proposal_id), False)
-                ):
-                    skip_counts["FLOW_EXHAUSTION_VETO"] += 1
-                    continue
-                if cfg.enable_breadth_gate and breadth_by_date_minute is not None:
-                    snap = breadth_by_date_minute.get((session_date, last_completed_m))
-                    if snap is None or not snap.sufficient:
-                        skip_counts["BREADTH_INSUFFICIENT"] += 1
-                        continue
-                    aligned = snap.aligned_bps(p.direction)
-                    if aligned is None or aligned < cfg.breadth_entry_min_bps:
-                        skip_counts["BREADTH_ADVERSE"] += 1
-                        continue
-                mult = multiplier_fn(session_date, p)
-                if not math.isfinite(mult) or mult <= 0.0:
-                    skip_counts["META_VETO"] += 1
-                    continue
-                if entry_gate_fn is not None and not entry_gate_fn(session_date, p):
-                    skip_counts["TRADE_ANCHORED_ENTRY_V2"] += 1
-                    continue
-                if p.composite_rank is not None:
-                    rr_term = min(2.0, p.modeled_rr if p.modeled_rr is not None else p.raw_rr)
-                    base_score = p.composite_rank * rr_term
-                else:
-                    base_score = p.p_min2 * min(2.0, p.raw_rr)
-                score = mult * base_score
-                ranked.append(((score, p.p_min2, -p.stop_bps, p.symbol, p.proposal_id), mult, p))
-
-            if not ranked:
-                continue
-            ranked.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2], item[0][3], item[0][4]))
-
-            for _, mult, p in ranked:
-                if len(open_positions) + len(pending_entries) >= cfg.max_concurrent_positions:
-                    break
-                if any(pos.symbol == p.symbol for pos in open_positions) or any(
-                    pe.symbol == p.symbol for pe in pending_entries
-                ):
-                    continue
-                cluster_dir_count = sum(
-                    1 for pos in open_positions if pos.cluster == p.cluster and pos.direction == p.direction
-                ) + sum(1 for pe in pending_entries if pe.cluster == p.cluster and pe.direction == p.direction)
-                if cluster_dir_count >= cfg.max_same_dir_per_cluster:
-                    continue
-
-                trade_risk_budget, notional_cap, _bp_used, _sc = _compute_compound_headroom(
-                    p.direction,
-                    open_positions,
-                    pending_entries,
-                    eq,
-                    cash,
-                    day_peak,
-                    cfg,
-                    risk_multiplier=mult,
-                )
-                if trade_risk_budget <= 0.0 or notional_cap <= 0.0:
-                    skip_counts["NO_HEADROOM"] += 1
-                    continue
-
-                plan_stop_dec = abs(_dec(p.entry_proxy_usd) - _dec(p.stop_price_usd))
-                if plan_stop_dec <= 0:
-                    continue
-                max_part_shares = math.floor(p.prior_bar_volume * cfg.max_participation_rate)
-                planned_shares = min(
-                    _floor_div_shares(trade_risk_budget, plan_stop_dec),
-                    _floor_div_shares(notional_cap, p.entry_proxy_usd),
-                    max_part_shares,
-                )
-                if planned_shares < 1:
-                    skip_counts["PLANNED_SHARES_ZERO"] += 1
-                    continue
-
-                # Exact sizing-boundary short liquidity gate (uses replay's actual planned_shares).
-                if (
-                    p.direction == -1
-                    and short_liquidity_gate_fn is not None
-                    and not short_liquidity_gate_fn(session_date, p, planned_shares, planned_shares * p.entry_proxy_usd)
-                ):
-                    skip_counts["SHORT_LIQUIDITY_GATE"] += 1
-                    continue
-
-                delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
-                pending_entries.append(
-                    _PendingEnt(
-                        proposal=p,
-                        decision_minute=cur_t,
-                        entry_minute=delayed_entry_m,
-                        symbol=p.symbol,
-                        direction=p.direction,
-                        cluster=p.cluster,
-                        planned_shares=planned_shares,
-                        notional_usd=planned_shares * p.entry_proxy_usd,
-                        risk_usd=planned_shares * float(plan_stop_dec),
-                        trade_risk_budget=trade_risk_budget,
-                        trade_notional_cap=notional_cap,
-                        prior_bar_volume=p.prior_bar_volume,
-                        multiplier=mult,
-                    )
-                )
-
-        _execute_due_pending(math.inf)
-        open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
-            math.inf,
-            open_positions,
-            eq,
-            cash,
-            day_peak,
-            halted,
-            day_net,
-            last_stop_complete_min,
-            cfg.hard_halt_drawdown_bps,
-        )
-        for pos in open_positions:
-            if pos.trade is not None:
-                incomplete_exits.append(
-                    IncompleteExit(
-                        session_date=session_date,
-                        decision_minute=pos.trade.decision_minute,
-                        entry_minute=pos.trade.entry_minute,
-                        symbol=pos.symbol,
-                        direction=pos.direction,
-                        shares=pos.trade.shares,
-                        fill_price_usd=pos.trade.fill_price_usd,
-                        notional_usd=pos.trade.notional_usd,
-                    )
-                )
-        daily_pnl[session_date] = day_net
-
-    vals = np.array([daily_pnl[d] for d in eval_dates], dtype=float)
-    equity_curve = np.insert(np.cumsum(vals), 0, 0.0)
-    max_dd = float(np.max(np.maximum.accumulate(equity_curve) - equity_curve)) if len(equity_curve) else 0.0
-    std = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
-    sharpe = float(np.mean(vals) / std * math.sqrt(252.0)) if std > 0.0 else 0.0
-    total_pnl = float(np.sum(vals))
-    mean_daily = float(np.mean(vals)) if len(vals) else 0.0
-    best_day = float(np.max(vals)) if len(vals) else 0.0
-    worst_day = float(np.min(vals)) if len(vals) else 0.0
-    ex_best_total = total_pnl - best_day
-    ex_best_mean = ex_best_total / (len(vals) - 1) if len(vals) > 1 else 0.0
-    win_rate = float(np.mean([t.net_pnl_usd > 0.0 for t in all_trades])) if all_trades else 0.0
-
-    bp_cap = cfg.starting_equity_usd * (cfg.buying_power_multiplier or 4.0)
-    peak_bp_util = (peak_bp_used_usd / bp_cap * 100.0) if bp_cap > 0.0 else 0.0
-
-    replay = ReplayResult(
-        complete=len(incomplete_exits) == 0,
-        total_pnl_usd=total_pnl,
-        mean_daily_pnl_usd=mean_daily,
-        sharpe=sharpe,
-        max_drawdown_usd=max_dd,
-        trade_count=len(all_trades),
-        win_rate=win_rate,
-        positive_days=int(np.sum(vals > 0.0)),
-        negative_days=int(np.sum(vals < 0.0)),
-        idle_days=int(np.sum(vals == 0.0)),
-        worst_day_pnl_usd=worst_day,
-        best_day_pnl_usd=best_day,
-        ex_best_day_total_usd=ex_best_total,
-        ex_best_day_mean_usd=ex_best_mean,
-        daily_pnl=daily_pnl,
-        trades=tuple(all_trades),
-        incomplete_exits=tuple(incomplete_exits),
-        skip_counts=dict(skip_counts),
-    )
-    return CompoundReplayResult(
-        replay=replay,
-        peak_gross_usd=peak_gross_usd,
-        peak_gross_weight=peak_gross_weight,
-        peak_bp_used_usd=peak_bp_used_usd,
-        peak_bp_utilization_pct=peak_bp_util,
-        peak_short_collateral_usd=peak_short_collat_usd,
-        timed_exit_count=timed_exit_count,
-        passive_filled_timed_exits=passive_filled_timed_exits,
-        stop_exit_count=stop_exit_count,
-        fixed_collar_breaches=fixed_collar_breaches,
-        adaptive_collar_breaches=adaptive_collar_breaches,
-    )
-
-
 def audit_v7_portfolio_short_bid_depth_recovery(
     bundle_dir: Path,
     hft_dir: Path,
@@ -2177,7 +1661,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
     for name, cov, is_v57 in ladder_specs:
         gfn = _make_short_gate_fn(cov, enforce_v57_gate=is_v57)
         efn = e57 if is_v57 else None
-        r34 = _replay_short_liquidity_gated_portfolio(
+        r34 = replay_compound_portfolio(
             v54_proposals,
             oos_dates,
             rth_bars,
@@ -2189,7 +1673,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             short_liquidity_gate_fn=gfn,
             session_close_minutes_by_date=close_mins,
         )
-        r23 = _replay_short_liquidity_gated_portfolio(
+        r23 = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2209,7 +1693,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
         cres_23d_map[name] = r23
 
     # Exact #17494 parity arm (no bid-depth gate at all)
-    r34_raw = _replay_short_liquidity_gated_portfolio(
+    r34_raw = replay_compound_portfolio(
         v54_proposals,
         oos_dates,
         rth_bars,
@@ -2220,7 +1704,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
         short_liquidity_gate_fn=None,
         session_close_minutes_by_date=close_mins,
     )
-    r23_raw = _replay_short_liquidity_gated_portfolio(
+    r23_raw = replay_compound_portfolio(
         v54_proposals,
         overlap_q_dates,
         rth_bars,
@@ -2235,7 +1719,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
     # Check V6 1.8x (live v55) under 90% IEX bid-depth gate vs v57
     g90 = _make_short_gate_fn(0.90, enforce_v57_gate=False)
     g57 = _make_short_gate_fn(0.0, enforce_v57_gate=True)
-    v6_23_90 = _replay_short_liquidity_gated_portfolio(
+    v6_23_90 = replay_compound_portfolio(
         v54_proposals,
         overlap_q_dates,
         rth_bars,
@@ -2246,7 +1730,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
         short_liquidity_gate_fn=g90,
         session_close_minutes_by_date=close_mins,
     )
-    v6_23_57 = _replay_short_liquidity_gated_portfolio(
+    v6_23_57 = replay_compound_portfolio(
         v54_proposals,
         overlap_q_dates,
         rth_bars,
@@ -2267,7 +1751,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
     for bp in (2.0, 3.0, 5.0, 10.0):
         k = f"{int(bp)}bp"
         c_bp = replace(v7_cfg, slippage_bps_per_side=bp)
-        r23_b = _replay_short_liquidity_gated_portfolio(
+        r23_b = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2278,7 +1762,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             short_liquidity_gate_fn=g90,
             session_close_minutes_by_date=close_mins,
         )
-        r23_c = _replay_short_liquidity_gated_portfolio(
+        r23_c = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2290,7 +1774,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             short_liquidity_gate_fn=g57,
             session_close_minutes_by_date=close_mins,
         )
-        r34_b = _replay_short_liquidity_gated_portfolio(
+        r34_b = replay_compound_portfolio(
             v54_proposals,
             oos_dates,
             rth_bars,
@@ -2301,7 +1785,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             short_liquidity_gate_fn=g90,
             session_close_minutes_by_date=close_mins,
         )
-        r34_c = _replay_short_liquidity_gated_portfolio(
+        r34_c = replay_compound_portfolio(
             v54_proposals,
             oos_dates,
             rth_bars,
@@ -2401,7 +1885,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
 
     side_splits_23d: dict[str, Any] = {}
     for side_label, only_dir in (("longOnly", 1), ("shortOnly", -1)):
-        rb = _replay_short_liquidity_gated_portfolio(
+        rb = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2413,7 +1897,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             only_direction=only_dir,
             session_close_minutes_by_date=close_mins,
         )
-        rc = _replay_short_liquidity_gated_portfolio(
+        rc = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2439,7 +1923,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
     loso_delta_23d: dict[str, float] = {}
     loso_all_complete = True
     for sym in active_syms:
-        r23_b = _replay_short_liquidity_gated_portfolio(
+        r23_b = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2451,7 +1935,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             exclude_symbol=sym,
             session_close_minutes_by_date=close_mins,
         )
-        r23_c = _replay_short_liquidity_gated_portfolio(
+        r23_c = replay_compound_portfolio(
             v54_proposals,
             overlap_q_dates,
             rth_bars,
@@ -2464,7 +1948,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             exclude_symbol=sym,
             session_close_minutes_by_date=close_mins,
         )
-        r34_c = _replay_short_liquidity_gated_portfolio(
+        r34_c = replay_compound_portfolio(
             v54_proposals,
             oos_dates,
             rth_bars,

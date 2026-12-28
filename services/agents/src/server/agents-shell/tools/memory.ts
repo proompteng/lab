@@ -26,7 +26,7 @@ import {
   writeAnnotations,
 } from '../constants'
 import { agentsShellErrorFromUnknown } from '../errors'
-import { type EffectTool, toolSecurityMeta } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 
 const filters = {
@@ -105,7 +105,6 @@ export const createMemoryTools = (): EffectTool[] => [
     }),
     annotations: readOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (input: { query: string; repository?: string }, { config }) =>
       Effect.tryPromise({
         try: async (signal) =>
@@ -113,7 +112,7 @@ export const createMemoryTools = (): EffectTool[] => [
             responseBody(
               await postAgentsJson<{ ok: boolean } & Record<string, unknown>>(
                 '/v1/memory-knowledge',
-                { action: 'reflect', ...input, repository: input.repository ?? 'proompteng/lab' },
+                { action: 'reflect', ...input, repository: input.repository ?? config.workspace.repository },
                 { signal },
               ),
             ),
@@ -137,7 +136,6 @@ export const createMemoryTools = (): EffectTool[] => [
     }),
     annotations: writeAnnotations,
     scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([WRITE_SCOPES[0]]),
     handler: (input: { repository?: string; name?: string; query?: string; refresh?: boolean }, { config }) =>
       Effect.tryPromise({
         try: async (signal) =>
@@ -145,7 +143,7 @@ export const createMemoryTools = (): EffectTool[] => [
             responseBody(
               await postAgentsJson<{ ok: boolean } & Record<string, unknown>>(
                 '/v1/memory-knowledge',
-                { action: 'page', ...input, repository: input.repository ?? 'proompteng/lab' },
+                { action: 'page', ...input, repository: input.repository ?? config.workspace.repository },
                 { signal },
               ),
             ),
@@ -173,7 +171,6 @@ export const createMemoryTools = (): EffectTool[] => [
     }),
     annotations: readOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (input: RepoContextInput, { config }) =>
       Effect.tryPromise({
         try: async (signal) => {
@@ -181,6 +178,7 @@ export const createMemoryTools = (): EffectTool[] => [
             await retrieveRepoContextFromAgentsService(
               {
                 ...input,
+                repository: input.repository ?? config.workspace.repository,
                 maxBytes: Math.min(config.defaultOutputBytes, 64_000),
               },
               process.env,
@@ -215,7 +213,6 @@ export const createMemoryTools = (): EffectTool[] => [
     }),
     annotations: readOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (input: { id: string; offset?: number }, { config }) =>
       Effect.tryPromise({
         try: async () => {
@@ -236,7 +233,6 @@ export const createMemoryTools = (): EffectTool[] => [
     inputSchema: Schema.Struct(filters),
     annotations: readOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (input: AgentsListMemoryNotesInput, { config }) =>
       Effect.tryPromise({
         try: async () =>
@@ -267,7 +263,7 @@ export const createMemoryTools = (): EffectTool[] => [
           Schema.check(Schema.isPattern(/^[\w.-]+\/[\w.-]+$/)),
           Schema.check(Schema.isMaxLength(200)),
         ).annotate({
-          description: 'Repository owner/name. Defaults to proompteng/lab.',
+          description: 'Repository owner/name. Defaults to the configured checkout.',
         }),
       ),
       commit: Schema.String.pipe(Schema.check(Schema.isPattern(/^[0-9a-f]{40}$/i))).annotate({
@@ -276,11 +272,10 @@ export const createMemoryTools = (): EffectTool[] => [
     }),
     annotations: { ...writeAnnotations, idempotentHint: true },
     scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([WRITE_SCOPES[0]]),
-    handler: (input: SaveInput) =>
+    handler: (input: SaveInput, { config }) =>
       Effect.tryPromise({
         try: async () => {
-          const { repository = 'proompteng/lab', commit, ...note } = input
+          const { repository = config.workspace.repository, commit, ...note } = input
           return mutationResult(
             await persistMemoryNoteToAgentsService({ ...note, metadata: { repository, commit: commit.toLowerCase() } }),
           )
@@ -302,7 +297,6 @@ export const createMemoryTools = (): EffectTool[] => [
     }),
     annotations: { ...writeAnnotations, idempotentHint: true },
     scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([WRITE_SCOPES[0]]),
     handler: (input: AgentsRetireMemoryNoteInput) =>
       Effect.tryPromise({
         try: async () => mutationResult(await retireMemoryNoteInAgentsService(input)),

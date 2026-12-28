@@ -265,6 +265,7 @@ describeJevBatchPostgres((postgres) => {
   })
 
   for (const table of [
+    'jev_batch_plans',
     'jev_evaluation_requests',
     'jev_evaluation_receipts',
     'jev_inference_handoffs',
@@ -279,8 +280,13 @@ describeJevBatchPostgres((postgres) => {
           const sql = yield* PgClient.PgClient
           expect(yield* batches.read(plan.batchId)).toEqual(stored)
           const isObservation = table === 'intraday_candidate_observations'
-          const key = isObservation ? 'content_hash' : 'request_id'
-          const identity = isObservation ? fixture.observation.contentHash : first.request.requestId
+          const isPlan = table === 'jev_batch_plans'
+          const key = isObservation ? 'content_hash' : isPlan ? 'batch_id' : 'request_id'
+          const identity = isObservation
+            ? fixture.observation.contentHash
+            : isPlan
+              ? plan.batchId
+              : first.request.requestId
           // The fixture owns a local _test database. Bypass its immutable trigger
           // only to verify the read boundary independently rejects corrupted bytes.
           yield* sql.withTransaction(

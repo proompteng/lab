@@ -117,7 +117,8 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
           : []),
         ...(session.xenonAttribution !== undefined
           ? (() => {
-              const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution
+              const { byPhase, concentration, fees, jevFilter, p2SingleLegShadow, realizedPairShadow, cancellations } =
+                session.xenonAttribution
               const phaseRow = (label: string, p: typeof byPhase.morningOverlay) =>
                 `| ${label} | ${money(p.grossRealizedMicros)} | ${p.fills} | ${p.filledEntries} / ${p.canceledZeroFillEntries} / ${p.expiredZeroFillEntries} | ${p.uniqueSignals} (${p.entries}) | ${money(p.tradedNotionalMicros)} |`
               const unhedged = byPhase.openingBasket.unhedgedOpeningLegs
@@ -135,6 +136,54 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 jevFilter === null
                   ? 'no Jev evaluations recorded'
                   : `${jevFilter.uniqueEvaluations} unique (${jevFilter.rawEvaluations} raw), ${jevFilter.usableAnswers} usable / ${jevFilter.unusableAnswers} unusable; active ${jevFilter.activePolicy}: ${jevFilter.activeAdmitted} admitted / ${jevFilter.activeRejected} rejected; counterfactual CONVICTION: ${jevFilter.counterfactualConvictionAdmitted} admitted / ${jevFilter.counterfactualConvictionRejected} rejected; basket-hedge dropped: ${jevFilter.basketDropped}`
+              const pairLines =
+                realizedPairShadow === undefined
+                  ? []
+                  : (() => {
+                      const armRow = (label: string, arm: typeof realizedPairShadow.p2Only) =>
+                        `| ${label} | ${arm.droppedEntries} (${arm.droppedFilledEntries}/${arm.droppedUnfilledEntries}) | ${money(arm.avoidedLossGrossMicros)} | ${money(arm.foregoneGainGrossMicros)} | ${money(arm.counterfactualGrossRealizedMicros)} (${money(arm.counterfactualGrossDeltaMicros)}) | ${money(arm.counterfactualModeledSessionFeesMicros)} (${money(arm.modeledSessionFeesSavedMicros)}) | ${money(arm.counterfactualNetAfterModeledSessionFeesMicros)} | ${money(arm.counterfactualNetHoldingPostedFeesMicros)} | ${money(arm.counterfactualGrossExcludingDominantWinnerMicros)} |`
+                      const diagParts = [
+                        ...(realizedPairShadow.missingDecidedAtEntries > 0
+                          ? [`missingDecidedAt=${realizedPairShadow.missingDecidedAtEntries}`]
+                          : []),
+                        ...(realizedPairShadow.unevaluatedP2Entries > 0
+                          ? [`unevaluatedP2=${realizedPairShadow.unevaluatedP2Entries}`]
+                          : []),
+                        ...(realizedPairShadow.nonCausalDecisionEntries > 0
+                          ? [`nonCausalDecision=${realizedPairShadow.nonCausalDecisionEntries}`]
+                          : []),
+                        ...(realizedPairShadow.priorSessionCarryPositions > 0
+                          ? [`priorCarry=${realizedPairShadow.priorSessionCarryPositions}`]
+                          : []),
+                        ...(realizedPairShadow.residualOpenPositions > 0
+                          ? [`residualOpen=${realizedPairShadow.residualOpenPositions}`]
+                          : []),
+                        ...(realizedPairShadow.unattributedFills > 0
+                          ? [`unattributedFills=${realizedPairShadow.unattributedFills}`]
+                          : []),
+                        ...(realizedPairShadow.roundTripDerivationFailed ? ['roundTripDerivationFailed=true'] : []),
+                        ...(realizedPairShadow.preventedReentryUnblockedEntries > 0
+                          ? [`preventedReentryUnblocked=${realizedPairShadow.preventedReentryUnblockedEntries}`]
+                          : []),
+                        ...(realizedPairShadow.p2ReentryWindowInteractionEntries > 0
+                          ? [`p2ReentryWindowInteraction=${realizedPairShadow.p2ReentryWindowInteractionEntries}`]
+                          : []),
+                      ]
+                      const domWin =
+                        realizedPairShadow.dominantWinner.entryId === null
+                          ? 'none'
+                          : `${realizedPairShadow.dominantWinner.symbol} $${money(realizedPairShadow.dominantWinner.grossRealizedMicros)}`
+                      return [
+                        '',
+                        '| Arm | Dropped (filled/unfilled) | Avoided loss $ | Foregone gain $ | CF Gross $ (delta $) | CF Mod. Fee $ (saved $) | CF Net (Mod.) $ | CF Net (Hold Posted) $ | Ex-Dom-Winner Gross $ |',
+                        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+                        armRow('P2 single-leg', realizedPairShadow.p2Only),
+                        armRow('Reentry gate', realizedPairShadow.reentryOnly),
+                        armRow('Joint', realizedPairShadow.joint),
+                        '',
+                        `- **Realized P2 + reentry pair shadow (${realizedPairShadow.basis}):** overlap ${realizedPairShadow.overlap.entries} entries (${realizedPairShadow.overlap.filledEntries} filled, gross $${money(realizedPairShadow.overlap.actualGrossRealizedMicros)}); incremental net delta (modeled session fees): joint−P2 $${money(realizedPairShadow.incrementalModeledSessionNetDeltaMicros.jointOverP2)}, joint−reentry $${money(realizedPairShadow.incrementalModeledSessionNetDeltaMicros.jointOverReentry)}; dominant winner: ${domWin}${diagParts.length === 0 ? '' : `; diagnostics: ${diagParts.join(', ')}`}.`,
+                      ]
+                    })()
               return [
                 '',
                 '### Xenon Matched-Decision Attribution',
@@ -149,7 +198,34 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 `- **Concentration:** ${concText}.`,
                 `- **Fees & later settlement:** ${feeText}.`,
                 `- **Jev filter (matched decisions):** ${jevText}.`,
+                ...(p2SingleLegShadow === undefined
+                  ? []
+                  : [
+                      `- **P2 single-leg shadow (${p2SingleLegShadow.basis}):** ${p2SingleLegShadow.retainedEntries} retained / ${p2SingleLegShadow.droppedEntries} dropped (${p2SingleLegShadow.revisitedFilledWindowDroppedEntries} revisiting filled window, ${p2SingleLegShadow.droppedFilledEntries} filled${p2SingleLegShadow.droppedSymbols.length === 0 ? '' : `: ${p2SingleLegShadow.droppedSymbols.join(', ')}`}); actual gross $${money(p2SingleLegShadow.actualGrossRealizedMicros)}, dropped fills gross $${money(p2SingleLegShadow.droppedActualGrossRealizedMicros)}, matched counterfactual gross $${money(p2SingleLegShadow.matchedCounterfactualGrossRealizedMicros)} (delta $${money(p2SingleLegShadow.matchedCounterfactualGrossDeltaMicros)}, direct fees saved $${money(p2SingleLegShadow.matchedCounterfactualDirectFeesSavedMicros)})${p2SingleLegShadow.unevaluatedV59Entries > 0 || p2SingleLegShadow.unattributedDroppedFilledEntries > 0 ? `; unevaluated v59 entries: ${p2SingleLegShadow.unevaluatedV59Entries}, unattributed dropped fills: ${p2SingleLegShadow.unattributedDroppedFilledEntries}` : ''}.`,
+                    ]),
+                ...pairLines,
                 `- **Entry order cancellations:** ${cancelText}.`,
+              ]
+            })()
+          : []),
+        ...(session.evidenceDriftShadow !== undefined
+          ? (() => {
+              const drift = session.evidenceDriftShadow
+              const kinds = Object.entries(drift.rejectedByKind)
+                .map(([k, v]) => `${k}=${v}`)
+                .join(', ')
+              const warnings = [
+                ...(drift.unevaluatedEligibleEntries > 0
+                  ? [`unevaluated eligible: ${drift.unevaluatedEligibleEntries}`]
+                  : []),
+                ...(drift.unattributedRejectedFilledEntries > 0
+                  ? [`unattributed rejected filled: ${drift.unattributedRejectedFilledEntries}`]
+                  : []),
+                ...(drift.missingAnchorEntries > 0 ? [`missing anchors: ${drift.missingAnchorEntries}`] : []),
+              ]
+              const rate = drift.matchRate === null ? '—' : pct(drift.matchRate)
+              return [
+                `- **Evidence drift shadow (${drift.basis}, ${drift.candidateId ?? 'MIXED'}):** match ${drift.evaluatedEntries}/${drift.eligibleEntries} (${rate}); ${drift.admittedEntries} admitted (${drift.admittedUnfilledEntries} unfilled) / ${drift.rejectedEntries} rejected (${drift.rejectedFilledEntries} filled, ${drift.rejectedUnfilledEntries} unfilled${kinds === '' ? '' : `; ${kinds}`}${drift.rejectedSymbols.length === 0 ? '' : `; symbols: ${drift.rejectedSymbols.join(', ')}`}); actual gross $${money(drift.actualGrossRealizedMicros)}, rejected fills gross $${money(drift.rejectedActualGrossRealizedMicros)}, matched counterfactual gross $${money(drift.matchedCounterfactualGrossRealizedMicros)} (delta $${money(drift.matchedCounterfactualGrossDeltaMicros)}, direct fees saved $${money(drift.matchedCounterfactualDirectFeesSavedMicros)}, unallocated posted fees $${money(drift.unallocatedSessionPostedFeesMicros)})${warnings.length === 0 ? '' : `; ${warnings.join(', ')}`}.`,
               ]
             })()
           : []),

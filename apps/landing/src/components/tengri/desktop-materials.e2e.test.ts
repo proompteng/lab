@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, type Page, test } from '@playwright/test'
 import { composerInput, desktopDock, desktopWindow, exactButton, mockTengri } from './tengri-desktop.fixture'
 
 test('keeps chat legible with and without translucent window controls', async ({ page }) => {
@@ -49,8 +49,75 @@ test('keeps chat legible with and without translucent window controls', async ({
   await expect(popup).toHaveCSS('background-color', opaque)
 })
 
+// A clipped screenshot changes compositor filter bounds. Sample horizontal
+// runs in the full device frame, including the edges of the translucent layer.
+async function rowContrasts(page: Page, points: [number, number][], width = 72) {
+  const frame = await page.screenshot({ animations: 'disabled', scale: 'device' })
+  return page.evaluate(
+    async ({ png, points, width }) => {
+      const img = new Image()
+      img.src = 'data:image/png;base64,' + png
+      await img.decode()
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = 1
+      const context = canvas.getContext('2d')!
+      return points.map(([x, y]) => {
+        context.drawImage(
+          img,
+          Math.round(x * devicePixelRatio),
+          Math.round(y * devicePixelRatio),
+          width,
+          1,
+          0,
+          0,
+          width,
+          1,
+        )
+        const red = context.getImageData(0, 0, width, 1).data.filter((_, i) => i % 4 === 0)
+        return Math.max(...red) - Math.min(...red)
+      })
+    },
+    { png: frame.toString('base64'), points, width },
+  )
+}
+
 test.describe('translucent window edges', () => {
   test.use({ deviceScaleFactor: 2 })
+
+  test('keeps the Dock blur inside all four rounded corners', async ({ page }) => {
+    await mockTengri(page)
+    await page.setViewportSize({ width: 1120, height: 730 })
+    await page.goto('/')
+    const plate = desktopDock(page).locator('.tengri-dock-glass')
+    await expect(plate).toBeVisible()
+    await page.addStyleTag({
+      content: `
+        [data-tengri-dock-container] { background: repeating-linear-gradient(90deg, white 0 4px, black 4px 8px) }
+        [data-tengri-dock] button { visibility: hidden }
+      `,
+    })
+    // Some compositors only clip the blur to its ancestor's rectangular bounds.
+    expect(await plate.evaluate((el) => getComputedStyle(el, '::before').clipPath)).toContain('round')
+    const box = await plate.boundingBox()
+    if (!box) throw new Error('Missing Dock plate')
+    const { x, y, width, height } = box
+    const samples = await rowContrasts(
+      page,
+      [
+        [x + 2, y + 2],
+        [x + width - 10, y + 2],
+        [x + 2, y + height - 3],
+        [x + width - 10, y + height - 3],
+        [x + 100, y + height / 2],
+        [x + 100, y + height - 6],
+        [x + width - 12, y + height / 2],
+      ],
+      16,
+    )
+    expect(Math.min(...samples.slice(0, 4))).toBeGreaterThan(160)
+    expect(Math.max(...samples.slice(4))).toBeLessThan(20)
+  })
 
   test('diffuses details behind the rail and a short phone title bar at double density', async ({ page }) => {
     await mockTengri(page)
@@ -65,26 +132,7 @@ test.describe('translucent window edges', () => {
       }
     `,
     })
-    // A clipped screenshot changes the compositor's filter bounds. Read the
-    // same row of pixels from two whole frames, with and without the filter.
-    const contrast = async (x: number, y: number) => {
-      const data = await page.screenshot({ animations: 'disabled', scale: 'device' })
-      return page.evaluate(
-        async ({ png, x, y }) => {
-          const img = new Image()
-          img.src = 'data:image/png;base64,' + png
-          await img.decode()
-          const canvas = document.createElement('canvas')
-          canvas.width = 72
-          canvas.height = 1
-          const context = canvas.getContext('2d')!
-          context.drawImage(img, Math.round(x * devicePixelRatio), Math.round(y * devicePixelRatio), 72, 1, 0, 0, 72, 1)
-          const red = context.getImageData(0, 0, 72, 1).data.filter((_, i) => i % 4 === 0)
-          return Math.max(...red) - Math.min(...red)
-        },
-        { png: data.toString('base64'), x, y },
-      )
-    }
+    const contrast = async (x: number, y: number) => (await rowContrasts(page, [[x, y]]))[0]!
     const expectBlur = async (x: number, y: number) => {
       const filtered = await contrast(x, y)
       const style = await page.addStyleTag({ content: ':root{--tengri-rail-filter:none}' })

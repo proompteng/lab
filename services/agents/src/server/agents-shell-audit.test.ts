@@ -1,3 +1,4 @@
+import { testShellConfig } from './agents-shell/test-config'
 import { encodeOutputCursor, jobMetadata } from './agents-shell/jobs'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -9,12 +10,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { auditStdout, flushAuditLog, writeAuditLog } from './agents-shell/audit'
-import {
-  AgentsShellRunner,
-  createAgentsShellServer,
-  defaultAgentsShellConfigFromEnv,
-  type AuthContext,
-} from './agents-shell-mcp'
+import { AgentsShellRunner, createAgentsShellServer, type AuthContext } from './agents-shell-mcp'
 
 const roots: string[] = []
 const connections: Array<{
@@ -26,13 +22,13 @@ const authFixture = (subject = 'owner-a'): AuthContext => ({
   subject,
   email: null,
   username: null,
-  scopes: new Set(['agents-shell.read']),
+  scopes: new Set(['agents-shell.admin']),
   payload: {},
 })
 const configFixture = () => {
   const root = mkdtempSync(join(tmpdir(), 'agents-shell-audit-'))
   roots.push(root)
-  return defaultAgentsShellConfigFromEnv({
+  return testShellConfig({
     AGENTS_SHELL_WORKSPACE_ROOT: root,
     AGENTS_SHELL_AUDIT_LOG_PATH: '',
     AGENTS_SHELL_DEFAULT_TIMEOUT_SECONDS: '5',

@@ -1,7 +1,7 @@
 import { Data, Result, Schema } from 'effect'
 import type { JevObservationCheck, JevObservationField } from './observation-diagnostics'
 
-import { canonicalJsonWithHashV1Result } from '../hash'
+import { canonicalJsonEqualV1, canonicalJsonWithHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalSlot } from '../internal-brand'
 import {
@@ -138,6 +138,46 @@ export interface PreparedJevRequest {
 
 const decodeJevRequest = Schema.decodeUnknownResult(JevRequestSchema, strictParseOptions)
 const preparedJevRequestByRequestSlot = createInternalSlot<PreparedJevRequest>('bayn.jev.preparedJevRequestByRequest')
+const verifiedJevResponseSlot = createInternalSlot<{
+  readonly requestHash: string
+  readonly responseHash: string
+  readonly response: JevResponse
+}>('bayn.jev.verifiedJevResponse')
+
+/** Returns true only for an authentic frozen `JevRequest` produced by `prepareJevRequest` with matching hash. */
+export const isPreparedJevRequestObject = (value: unknown, expectedHash: string): value is JevRequest => {
+  if (!isFrozenEvidence(value)) return false
+  const existing = preparedJevRequestByRequestSlot.get(value)
+  return existing !== undefined && existing.request === value && existing.requestHash === expectedHash
+}
+
+/** Authenticates a decoded, canonically hashed `JevResponse` bound to its exact request/response hashes. */
+export const authenticateJevResponse = (
+  requestHash: string,
+  responseHash: string,
+  response: JevResponse,
+): JevResponse => {
+  if (isVerifiedJevResponse(requestHash, responseHash, response)) return response
+  const target = Object.isExtensible(response) ? response : structuredClone(response)
+  verifiedJevResponseSlot.attach(target, { requestHash, responseHash, response: target })
+  return freezeEvidence(target)
+}
+
+/** Returns true only for an authentic frozen `JevResponse` bound to exact request/response hashes and identity. */
+export const isVerifiedJevResponse = (
+  requestHash: string,
+  responseHash: string,
+  value: unknown,
+): value is JevResponse => {
+  if (!isFrozenEvidence(value)) return false
+  const existing = verifiedJevResponseSlot.get(value)
+  return (
+    existing !== undefined &&
+    existing.response === value &&
+    existing.requestHash === requestHash &&
+    existing.responseHash === responseHash
+  )
+}
 
 export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequest, JevContractError> => {
   if (isFrozenEvidence(input)) {
@@ -173,17 +213,7 @@ export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequ
   )
 }
 
-const jsonValuesEqual = (left: unknown, right: unknown): boolean => {
-  if (Object.is(left, right)) return true
-  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false
-  const leftCanonical = canonicalJsonWithHashV1Result(left)
-  const rightCanonical = canonicalJsonWithHashV1Result(right)
-  return (
-    Result.isSuccess(leftCanonical) &&
-    Result.isSuccess(rightCanonical) &&
-    leftCanonical.success.hash === rightCanonical.success.hash
-  )
-}
+const jsonValuesEqual = (left: unknown, right: unknown): boolean => canonicalJsonEqualV1(left, right)
 
 export const sameKeys = (left: object, right: object): boolean => {
   const leftKeys = Object.keys(left).sort()

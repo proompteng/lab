@@ -120,7 +120,10 @@ export const observeChartEntry = (
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
-      { admissionDeadlineAt: context.admissionExpiresAt },
+      {
+        admissionDeadlineAt: context.admissionExpiresAt,
+        sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
+      },
       loadEligibility,
     ).pipe(
       Effect.catchTag('JevAwaitingEvidence', (cause) =>
