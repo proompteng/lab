@@ -134,6 +134,49 @@ def test_meta_ticker_masking_and_effective_dated_fees() -> None:
     assert fee_2023 == pytest.approx(10_000.0 * (0.08 / 10_000.0) + 100 * 0.000145, rel=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("date", "next_session", "last_minute"),
+    [("2026-11-27", "2026-11-30", 209), ("2025-12-24", "2025-12-26", 209), ("2026-12-23", "2026-12-24", 389)],
+)
+def test_load_iex_bars_respects_exchange_close_before_history_and_vwap(
+    tmp_path: Path, date: str, next_session: str, last_minute: int
+) -> None:
+    path = tmp_path / "bars.tsv.gz"
+    header = ["market_session", "symbol", "ts_utc", "open", "high", "low", "close", "volume", "vwap"]
+
+    def row(day: str, minute: int, price: float) -> list[object]:
+        opening = datetime.fromisoformat(day).replace(hour=9, minute=30, tzinfo=NY_TZ)
+        stamp = (opening + timedelta(minutes=minute)).astimezone(UTC).isoformat()
+        return ["regular", "QQQ", stamp, price, price, price, price, 1, price]
+
+    _write_gz_tsv(
+        path,
+        header,
+        [
+            row(date, 0, 100),
+            row(date, last_minute, 102),
+            row(date, last_minute + 1, 999),
+            row(next_session, 0, 103),
+        ],
+    )
+    bars, _, previous, vwap = load_iex_bars(path)
+    assert set(bars["QQQ", date]) == {0, last_minute}
+    assert previous["QQQ", next_session] == 102
+    assert (date, last_minute) in vwap
+    assert (date, last_minute + 1) not in vwap
+
+
+def test_load_iex_bars_rejects_holiday_mislabeled_regular(tmp_path: Path) -> None:
+    path = tmp_path / "bars.tsv.gz"
+    _write_gz_tsv(
+        path,
+        ["market_session", "symbol", "ts_utc", "open", "high", "low", "close", "volume"],
+        [["regular", "QQQ", "2025-12-25T14:30:00Z", 100, 100, 100, 100, 1]],
+    )
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        load_iex_bars(path)
+
+
 def test_load_iex_bars_dedups_v3_and_requires_open_930(tmp_path: Path) -> None:
     bars_path = tmp_path / "bars.tsv.gz"
     header = [

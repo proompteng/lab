@@ -826,6 +826,12 @@ def test_build_xenon_sessions_from_rth_bars_validates_calendar_closes() -> None:
     sessions = build_xenon_sessions_from_rth_bars(rth_half, {d_half: 210})
     assert [(s.date, s.total_minutes) for s in sessions] == [(d_half, 210)]
 
+    # A shorter supplied session must not let later prices enter next-day history.
+    shortened = build_xenon_sessions_from_rth_bars(
+        {("NVDA", d_full): {0: bar, 209: bar, 210: replace(bar, close=999)}}, {d_full: 210}
+    )
+    assert set(shortened[0].bars_by_sym["NVDA"]) == {0, 209}
+
     for bad_map in ({}, {d_full: 390}, {d_half: 390}):
         with pytest.raises(ValueError):
             build_xenon_sessions_from_rth_bars(rth_half, bad_map)

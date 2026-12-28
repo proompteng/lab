@@ -1,11 +1,13 @@
 import { expect, test } from 'bun:test'
-import { Effect, Result, Schema } from 'effect'
+import { Effect, Fiber, Result, Schema } from 'effect'
+import { SerializationError, SqlError } from 'effect/sql/SqlError'
 import { TestClock } from 'effect/testing'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { MarketCalendarObservationSchema } from '@/src/broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { DecisionConstruction } from '@/src/decision-construction'
+import { provideTestLayer } from '@/src/effect-test-support'
 import { retryableOperationalError } from '@/src/errors'
 import { OrderSide, OrderStatus, TerminalOutcome, type Position } from '@/src/execution/contracts'
 import {
@@ -64,6 +66,56 @@ test('sandbox audit uses only retained sandbox bindings inside a read-only trans
   expect(queries[0]).toBe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
   expect(queries.some((query) => query.includes('live_capital_grants'))).toBe(false)
   expect(result.sessions).toEqual([])
+})
+
+test.each([
+  ['ProcessRecoveryConflictInterrupt', 1, 2],
+  ['ProcessRecoveryConflictInterrupt', 3, 3],
+  ['ExecUpdate', 1, 1],
+] as const)('standby snapshot recovery for %s with %i failures', async (routine, failures, attempts) => {
+  const error = new SqlError({ reason: new SerializationError({ cause: { code: '40001', routine } }) })
+  let transactions = 0
+  let bindings = 0
+  let cuts = 0
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) =>
+        Effect.gen(function* () {
+          const query = parts.join('?').trimStart()
+          if (query.startsWith('SET ')) return []
+          if (query.includes('FROM authority_generations')) {
+            bindings++
+            return [{ key: 'paper-fixture' }]
+          }
+          if (!query.startsWith('WITH bounds')) return yield* Effect.die('Unexpected audit query')
+          if (++cuts <= failures) return yield* error
+          return []
+        }),
+      {
+        withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          Effect.andThen(
+            Effect.sync(() => transactions++),
+            effect,
+          ),
+      },
+    ),
+  )
+  const result = await Effect.runPromise(
+    provideTestLayer(
+      Effect.gen(function* () {
+        const fiber = yield* readProfitability(sql, 'paper', ['2025-12-19'], BrokerEnvironment.Sandbox).pipe(
+          Effect.result,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust('1 second')
+        return yield* Fiber.join(fiber)
+      }),
+      TestClock.layer(),
+    ),
+  )
+  expect({ transactions, bindings, cuts }).toEqual({ transactions: attempts + 1, bindings: 1, cuts: attempts })
+  if (attempts > failures) expect(Result.getOrThrow(result).sessions).toEqual([])
+  else expect(result).toEqual(Result.fail(error))
 })
 
 test('rejects a late commit that adds a decision before the original session cut', async () => {

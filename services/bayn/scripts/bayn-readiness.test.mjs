@@ -34,7 +34,13 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
     }),
   ])
   metrics.push(
-    series('torghut_ws_readyz_status', 1),
+    series('torghut_ws_readyz_status', 1, { instance: 'ws' }),
+    series('torghut_ws_market_data_channel', now - 15_000, {
+      instance: 'ws',
+      feed: 'iex',
+      channel: 'quotes',
+      field: 'latest_kafka_success_at_ms',
+    }),
     series('flink_jobmanager_job_uptime', 10),
     series('bayn:execution_worker_observed_ready_replicas', 2),
     ...['bayn-execution-controller-1', 'bayn-execution-controller-2', 'draining'].flatMap((pod) => [
@@ -584,6 +590,42 @@ test('strict readyz=1 and finite Flink uptime reject NaN, non-1 values, and miss
     s.metrics.find((row) => row.metric.__name__ === 'flink_jobmanager_job_uptime').value[1] = badUptime
     await expect(readiness(s)).rejects.toThrow(/flink_jobmanager_job_uptime/)
   }
+})
+
+test('the scheduled check needs a fresh primary IEX quote from the ready instance even after a reconnect', async () => {
+  const fixture = () => {
+    const s = sample()
+    const quote = s.metrics.find((row) => row.metric.__name__ === 'torghut_ws_market_data_channel')
+    return { s, quote }
+  }
+  for (const age of [180_001, -1, Infinity, NaN]) {
+    const { s, quote } = fixture()
+    quote.value[1] = String(s.now - age)
+    await expect(readiness(s)).rejects.toThrow(/IEX quote/)
+  }
+  const { s, quote } = fixture()
+  quote.value[1] = String(s.now - 180_000)
+  expect(await readiness(s)).toMatchObject({ status: 'READY' })
+  s.metrics.push(structuredClone(quote))
+  await expect(readiness(s)).rejects.toThrow(/IEX quote/)
+  s.metrics.pop()
+  quote.metric.instance = 'old'
+  await expect(readiness(s)).rejects.toThrow(/IEX quote/)
+  s.metrics.splice(s.metrics.indexOf(quote), 1)
+  await expect(readiness(s)).rejects.toThrow(/IEX quote/)
+  expect(await readiness({ ...s, scheduled: false })).toMatchObject({ status: 'READY' })
+  const delays = []
+  const result = await readinessWithRetry({
+    ...s,
+    sleep: async (ms) => {
+      delays.push(ms)
+      quote.metric.instance = 'ws'
+      quote.value[1] = String(s.now)
+      s.metrics.push(quote)
+    },
+  })
+  expect(result).toMatchObject({ status: 'READY' })
+  expect(delays).toEqual([15_000])
 })
 
 test('readinessWithRetry retries bounded transient flaps without relaxing strict checks or deadlines', async () => {

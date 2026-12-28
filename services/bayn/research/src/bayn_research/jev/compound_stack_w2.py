@@ -26,15 +26,14 @@ import shlex
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import Decimal
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-import exchange_calendars as xcals
 import numpy as np
 
+from bayn_research.jev.exchange_sessions import resolve_session_close_minute
 from bayn_research.jev.jev_metalabel_calibration import (
     BPS_SCALE,
     CHOP_BULL_SPLIT_DATE,
@@ -528,33 +527,9 @@ def _to_micros(value: float) -> int:
     return int((Decimal(str(value)) * Decimal(1_000_000)).to_integral_value())
 
 
-@lru_cache(maxsize=4)
-def _get_exchange_calendar(calendar_name: str = "XNYS") -> Any:
-    return xcals.get_calendar(calendar_name)
-
-
-@lru_cache(maxsize=1024)
-def _resolve_session_close_minute(session_date: str, calendar_name: str = "XNYS") -> int:
-    if not isinstance(session_date, str) or len(session_date) != 10:
-        raise ValueError(f"Invalid ISO session_date {session_date!r}; expected YYYY-MM-DD")
-    try:
-        parsed = date.fromisoformat(session_date)
-    except ValueError as exc:
-        raise ValueError(f"Invalid ISO session_date {session_date!r}; expected YYYY-MM-DD") from exc
-    if parsed.isoformat() != session_date:
-        raise ValueError(f"Non-canonical ISO session_date {session_date!r}; expected {parsed.isoformat()!r}")
-    cal = _get_exchange_calendar(calendar_name)
-    if not cal.is_session(session_date):
-        raise ValueError(f"{session_date!r} is not a scheduled {calendar_name} trading session")
-    mins = int((cal.session_close(session_date) - cal.session_open(session_date)).total_seconds() // 60)
-    if mins <= 0:
-        raise ValueError(f"Non-positive session length {mins} for {session_date}")
-    return mins
-
-
 def resolve_session_close_minutes(dates: Sequence[str], calendar_name: str = "XNYS") -> dict[str, int]:
     """Derive authoritative regular-session length (minutes from open) from the exchange calendar."""
-    return {d: _resolve_session_close_minute(d, calendar_name) for d in dates}
+    return {d: resolve_session_close_minute(d, calendar_name) for d in dates}
 
 
 def validate_session_close_minutes(
@@ -1007,7 +982,7 @@ def simulate_compound_outcome(
 ) -> tuple[CompoundTradeOutcome | None, str | None]:
     """Strictly causal next-bar-open fill and exit simulator for all W2 ladder rungs."""
     _validate_proposal_timing(proposal)
-    scheduled_close = _resolve_session_close_minute(proposal.session_date)
+    scheduled_close = resolve_session_close_minute(proposal.session_date)
     if session_close_minute is None:
         resolved_close = scheduled_close
     else:

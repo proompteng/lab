@@ -36,7 +36,7 @@ scenario() (
   trap '
     if (( $? != 0 )); then
       ps -C java,node,bun -o comm,ni,pcpu,rss,etime || true
-      tail -80 "$dir/feed.log" >&2
+      tail -80 "$dir/feed.log" >&2 || true
     fi
     kill "$producer" 2>/dev/null || true
     wait "$producer" || true

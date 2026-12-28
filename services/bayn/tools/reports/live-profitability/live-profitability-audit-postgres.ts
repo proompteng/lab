@@ -3,7 +3,8 @@ import { availableParallelism } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { PgClient } from '@effect/sql-pg'
-import { Data, Effect, Fiber, Queue, Result, Schema } from 'effect'
+import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
+import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { equityClockSession } from '@/src/equity-hours'
@@ -170,16 +171,27 @@ type Calendar = NonNullable<typeof Calendar.Type>
 class AuditScopeError extends Data.TaggedError('AuditScopeError')<{ readonly message: string }> {}
 const readBrokerKeys = read(Schema.Struct({ key: Id }))
 
+const recoveryConflict = Schema.is(
+  Schema.Struct({ code: Schema.Literal('40001'), routine: Schema.Literal('ProcessRecoveryConflictInterrupt') }),
+)
+const standbyCancelledRead = (error: unknown): boolean =>
+  isSqlError(error) && error.reason._tag === 'SerializationError' && recoveryConflict(error.reason.cause)
+
 const auditSnapshot =
   (sql: PgClient.PgClient) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    forwardPerformanceSnapshot(sql).withTransaction(
-      Effect.gen(function* () {
-        yield* sql`SET LOCAL statement_timeout = '25s'`
-        yield* sql`SET LOCAL lock_timeout = '2s'`
-        return yield* effect
-      }),
-    )
+    forwardPerformanceSnapshot(sql)
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SET LOCAL statement_timeout = '25s'`
+          yield* sql`SET LOCAL lock_timeout = '2s'`
+          return yield* effect
+        }),
+      )
+      .pipe(
+        // A standby can terminate the session between statements. Retry only this read-only snapshot.
+        Effect.retry({ while: standbyCancelledRead, times: 2, schedule: Schedule.exponential('100 millis') }),
+      )
 
 const readCut = (sql: PgClient.PgClient, date: string) =>
   sql`

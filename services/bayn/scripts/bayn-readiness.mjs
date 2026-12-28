@@ -12,6 +12,7 @@ const metrics = [
   'bayn_execution_session_condition{namespace="bayn",job="bayn",condition="preopen"}',
   'bayn_authority_effective{namespace="bayn",job="bayn",authority="execution"}',
   'torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}',
+  'torghut_ws_market_data_channel{namespace="bayn",service="torghut-ws",feed="iex",channel="quotes",field="latest_kafka_success_at_ms"}',
   'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
   'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
   'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
@@ -155,6 +156,21 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
   )
   const wsReady = series('torghut_ws_readyz_status')
   assert(wsReady.length && wsReady.every((row) => Number(row.value[1]) === 1), 'torghut_ws_readyz_status')
+  if (scheduled) {
+    // A re-ack can reopen the WS warmup window before any new primary quote reaches Kafka.
+    const quotes = series('torghut_ws_market_data_channel')
+    const delivered = Number(quotes[0]?.value[1])
+    assert(
+      wsReady.length === 1 &&
+        quotes.length === 1 &&
+        quotes[0].metric.instance &&
+        quotes[0].metric.instance === wsReady[0].metric.instance &&
+        Number.isSafeInteger(delivered) &&
+        delivered <= now &&
+        now - delivered <= 180_000,
+      'missing or stale IEX quote',
+    )
+  }
   const flinkUptime = series('flink_jobmanager_job_uptime')
   assert(
     flinkUptime.length && flinkUptime.every((row) => Number.isFinite(Number(row.value[1])) && Number(row.value[1]) > 0),
@@ -197,6 +213,7 @@ const isRetryableReadinessError = (error, scheduled) => {
   const message = error?.message ?? ''
   return (
     message === 'torghut_ws_readyz_status' ||
+    message === 'missing or stale IEX quote' ||
     message === 'stale BAYN projection' ||
     (scheduled && (message === 'missing or unsuccessful scheduled Jev Job' || message === 'missing Jev rehearsal')) ||
     /failed with HTTP 5\d\d|incomplete evidence from|fetch failed/i.test(message) ||
