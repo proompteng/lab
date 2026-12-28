@@ -3761,7 +3761,7 @@ data:
               description: |
                 No successful scheduled BAYN premarket workflow was visible in the last hour.
                 This check also clears at the open. Verify the workflow completion time
-                separately from the bayn-jev-rehearsal Job. This alert does not change trading authority.
+                and the BaynJevRehearsal/daily/status receipt. This alert does not change trading authority.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynExecutionWindowUnready
             expr: |
