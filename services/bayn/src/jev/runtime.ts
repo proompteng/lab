@@ -137,8 +137,9 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
+import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
+import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
@@ -325,11 +326,17 @@ export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
   readonly sessionContext?: JevEntrySessionContext
 }
 
+export type JevEntryEligibilityLoader<E, R> =
+  | Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>
+  | ((
+      symbols: readonly string[],
+    ) => Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>)
+
 export const loadNativeEntryObservation = <E, R>(
   input: Omit<Parameters<typeof makeOwnedJevObservation>[0], 'snapshot'>,
   rangeEndAt: string,
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
-  loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
+  loadEligibility?: JevEntryEligibilityLoader<E, R>,
   sessionContext?: JevEntrySessionContext,
 ) =>
   Effect.gen(function* () {
@@ -421,9 +428,93 @@ export const loadNativeEntryObservation = <E, R>(
     }
     // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
     // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
-    const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
-    const snapshot =
-      preloadedSnapshot === undefined || loadEligibility !== undefined ? yield* loadSnapshot : preloadedSnapshot
+    // For Xenon entries with a symbol-scoped loader, inspect the local snapshot first and only read
+    // broker short eligibility for unheld SHORT candidates planned in this window.
+    let equityShortEligibility: Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility']
+    let snapshot: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']
+    if (typeof loadEligibility === 'function') {
+      const initialSnapshot = preloadedSnapshot ?? (yield* loadSnapshot)
+      if (initialSnapshot.manifest.rangeEndAt !== rangeEndAt)
+        return yield* new JevContractError({ message: 'Jev signal snapshot differs from its admitted window' })
+      if (
+        sessionContext !== undefined &&
+        (initialSnapshot.manifest.sessionDate !== sessionContext.sessionDate ||
+          (initialSnapshot.manifest.calendar !== sessionContext.calendar &&
+            !canonicalJsonEqualV1(initialSnapshot.manifest.calendar, sessionContext.calendar)))
+      )
+        return yield* new JevContractError({ message: 'Jev signal snapshot differs from its session context' })
+      const initialStaleSymbols = jevStalePricingSymbols(initialSnapshot)
+      if (initialStaleSymbols.length > 0)
+        return yield* new JevAwaitingEvidence({
+          message: `Jev is waiting for fresh signal pricing for ${initialStaleSymbols.join(', ')}`,
+          readiness: DecisionReadinessReason.SnapshotStale,
+        })
+      const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
+      const planned = canScopeXenon
+        ? xenonEntryOrdersWithFeatures(
+            {
+              protocol: input.protocol,
+              snapshot: initialSnapshot,
+              portfolio: input.portfolio,
+              ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
+              ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
+            },
+            {
+              graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
+              eligibleF1Hedge: () => true,
+            },
+          )
+        : undefined
+      if (planned !== undefined && Result.isSuccess(planned)) {
+        const heldSymbols =
+          input.portfolio.concurrentDisjointPositions === true
+            ? new Set(
+                input.portfolio.brokerState.positions
+                  .filter((position) => BigInt(position.quantityAtoms) !== 0n)
+                  .map((position) => position.symbol),
+              )
+            : undefined
+        const concurrentCapacityReached =
+          heldSymbols !== undefined && heldSymbols.size >= input.protocol.maximumPositions
+        const checkPostStopCooldown = hasPostStopCooldownProtocol(input.protocol)
+        const stoppedLongSymbols =
+          checkPostStopCooldown && input.portfolio.purpose === JevPurpose.Entry
+            ? new Set(
+                (input.portfolio.sessionStoppedSides ?? [])
+                  .filter((entry) => entry.side === 'LONG')
+                  .map((entry) => entry.symbol),
+              )
+            : undefined
+        const shortSymbols = concurrentCapacityReached
+          ? []
+          : [
+              ...new Set(
+                planned.success
+                  .filter(
+                    (ctx) =>
+                      heldSymbols?.has(ctx.order.symbol) !== true &&
+                      (ctx.order.side === 'SHORT' || stoppedLongSymbols?.has(ctx.order.symbol) === true),
+                  )
+                  .map((ctx) => ctx.order.symbol),
+              ),
+            ].sort()
+        if (shortSymbols.length === 0) {
+          equityShortEligibility = undefined
+          snapshot = initialSnapshot
+        } else {
+          equityShortEligibility = yield* loadEligibility(shortSymbols)
+          snapshot = yield* loadSnapshot
+        }
+      } else {
+        const fallbackSymbols = [...(initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols)]
+        equityShortEligibility = yield* loadEligibility(fallbackSymbols)
+        snapshot = yield* loadSnapshot
+      }
+    } else {
+      equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
+      snapshot =
+        preloadedSnapshot === undefined || loadEligibility !== undefined ? yield* loadSnapshot : preloadedSnapshot
+    }
     if (snapshot.manifest.rangeEndAt !== rangeEndAt)
       return yield* new JevContractError({ message: 'Jev signal snapshot differs from its admitted window' })
     if (
@@ -479,7 +570,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   planVersion: JevBatchPlanVersion,
   options: JevObservationEvaluationOptions = {},
-  loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
+  loadEligibility?: JevEntryEligibilityLoader<E, R>,
 ) =>
   Effect.gen(function* () {
     const { snapshot, observation, batchPlan, saved, preparation } = yield* Effect.gen(function* () {

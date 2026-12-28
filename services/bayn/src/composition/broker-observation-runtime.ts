@@ -132,7 +132,45 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
   const cause = diagnosticData(failure, 'cause')
   if (!isNativeError(cause) || Object.getPrototypeOf(cause) !== ReconciliationError.prototype) return {}
   const detail = diagnosticData(cause, 'failure')
-  if (diagnosticData(detail, '_tag') !== 'Snapshot') return {}
+  const tag = diagnosticData(detail, '_tag')
+  if (tag === 'Pagination') {
+    const reason = diagnosticData(detail, 'reason')
+    if (
+      typeof reason === 'string' &&
+      [
+        'OrderPageTooLarge',
+        'OrderSubmittedAtMissing',
+        'OrderHistoryNotDescending',
+        'OrderTimestampCursorDidNotAdvance',
+        'DuplicateOrder',
+        'OrderCursorDidNotAdvance',
+        'FillPageTooLarge',
+        'DuplicateFill',
+        'FillCursorDidNotAdvance',
+        'InvalidFeeHistory',
+      ].includes(reason)
+    ) {
+      return { 'broker.snapshot_failure_reason': reason }
+    }
+    return {}
+  }
+  if (tag === 'Validation') {
+    const reason = diagnosticData(detail, 'reason')
+    if (
+      typeof reason === 'string' &&
+      [
+        'DuplicateIntentClientOrderId',
+        'DuplicateBrokerClientOrderId',
+        'UnexpectedOrderEvent',
+        'FillOrderMissing',
+        'UnexpectedAccountEvent',
+      ].includes(reason)
+    ) {
+      return { 'broker.snapshot_failure_reason': reason }
+    }
+    return {}
+  }
+  if (tag !== 'Snapshot') return {}
   const reason = diagnosticData(detail, 'reason')
   if (
     typeof reason !== 'string' ||
