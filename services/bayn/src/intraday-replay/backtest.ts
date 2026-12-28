@@ -337,9 +337,19 @@ export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) 
   return comparison
 }
 
+const decodeBacktestInput = Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)
+
 const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt, registeredProtocol?: JevProtocol) =>
+  decodeBacktestInput(input).pipe(
+    Result.flatMap((supplied) => prepareDecodedReplayInput(supplied, sourceReceipt, registeredProtocol)),
+  )
+
+const prepareDecodedReplayInput = (
+  supplied: typeof BacktestInputSchema.Type,
+  sourceReceipt: BacktestSourceReceipt,
+  registeredProtocol?: JevProtocol,
+) =>
   Result.gen(function* () {
-    const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
     const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
     if (supplied.inference.models.jev !== baselineProtocol.model)
       return yield* Result.fail(
@@ -683,9 +693,11 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
     }
   })
 
-export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+const finalizePreparedBacktest = (
+  preparedWithProvenance: Result.Result.Success<ReturnType<typeof prepareDecodedReplayInput>>,
+) =>
   Result.gen(function* () {
-    const { provenance, ...prepared } = yield* prepareReplayInput(input, sourceReceipt)
+    const { provenance, ...prepared } = preparedWithProvenance
     const {
       protocol,
       strategyBinding,
@@ -745,6 +757,13 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
             : makeJevStrategyRuntime(protocol, provenance),
     }
   })
+
+export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+  prepareReplayInput(input, sourceReceipt).pipe(Result.flatMap(finalizePreparedBacktest))
+
+/** Internal fast path for callers that just decoded `BacktestInputSchema` with `strictParseOptions`. */
+export const prepareDecodedBacktest = (input: typeof BacktestInputSchema.Type, sourceReceipt: BacktestSourceReceipt) =>
+  prepareDecodedReplayInput(input, sourceReceipt).pipe(Result.flatMap(finalizePreparedBacktest))
 export type PreparedBacktest = Result.Result.Success<ReturnType<typeof prepareBacktest>>
 
 type BacktestBrokerInput = Pick<PreparedBacktest, 'input' | 'runId' | 'protocol' | 'assets'>

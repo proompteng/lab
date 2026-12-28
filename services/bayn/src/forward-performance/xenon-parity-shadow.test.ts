@@ -10,6 +10,7 @@ import {
   simulateXenonV59P2SingleLegShadow,
   simulateXenonV59P2SingleLegWinnerHoldShadow,
   simulateXenonV59WinnerHoldShadow,
+  summarizeXenonCoverageGaps,
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
@@ -3597,5 +3598,308 @@ describe('v59 strong-rolling and mature-giveback causal shadow arms', () => {
       expect(leg.exitPriceMicros).toBe('100850000')
       expect(leg.exitBenchmarkMicros).toBe('100900000')
     }
+  })
+})
+
+describe('decoupled execution feed, scoped decision checks, and gap attribution', () => {
+  test('uses execution bars for fills and stops while keeping signal bars separate and failing closed on missing execution bars', () => {
+    const history = makeFlatHistory()
+    const completeBars = makeSyntheticBars(390)
+    const baseline = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: completeBars,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    const leg = baseline.theoreticalLegs[0]!
+    const stopMinute = leg.entryMinute + 5
+    const silentSignalBars: Record<string, (XenonMinuteBar | null)[]> = {
+      ...completeBars,
+      [leg.symbol]: completeBars[leg.symbol]!.map((b, m) => (m === stopMinute ? null : b)),
+    }
+
+    // 1. Silent IEX active bar + complete SIP execution bar -> MEASURED.
+    const decoupledOk = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: silentSignalBars,
+        executionMinuteBarsBySymbol: completeBars,
+        signalFeed: 'iex',
+        executionFeed: 'sip',
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(decoupledOk.status).toBe('MEASURED')
+    expect(decoupledOk.coverageGaps).toEqual([])
+    expect(decoupledOk.gapAttribution.primaryBottleneck).toBe('NONE')
+    expect(decoupledOk.marketDataCoverage.signal).toMatchObject({ feed: 'iex', missingBars: 1 })
+    expect(decoupledOk.marketDataCoverage.execution).toMatchObject({ feed: 'sip', missingBars: 0 })
+
+    // 2. Stop hit on SIP execution bar during silent IEX minute executes causally.
+    const entryPx = Number(leg.entryPriceMicros) / 1_000_000
+    const stopPx = leg.side === 'LONG' ? entryPx * 0.95 : entryPx * 1.05
+    const stoppedExecBars: Record<string, (XenonMinuteBar | null)[]> = {
+      ...completeBars,
+      [leg.symbol]: completeBars[leg.symbol]!.map((b, m) =>
+        m === stopMinute ? { open: stopPx, high: stopPx * 1.001, low: stopPx * 0.999, close: stopPx, volume: 1000 } : b,
+      ),
+    }
+    const stopped = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: silentSignalBars,
+        executionMinuteBarsBySymbol: stoppedExecBars,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(stopped.status).toBe('MEASURED')
+    const stoppedLeg = stopped.theoreticalLegs.find(
+      (l) => l.symbol === leg.symbol && l.signalMinute === leg.signalMinute,
+    )
+    expect(stoppedLeg?.exitReason).toBe('STOP')
+    expect(stoppedLeg?.exitMinute).toBe(stopMinute)
+
+    // 3. Missing SIP execution bar during active hold still fails closed.
+    const gappedExecBars: Record<string, (XenonMinuteBar | null)[]> = {
+      ...completeBars,
+      [leg.symbol]: completeBars[leg.symbol]!.map((b, m) => (m === stopMinute ? null : b)),
+    }
+    const gappedExec = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: completeBars,
+        executionMinuteBarsBySymbol: gappedExecBars,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(gappedExec.status).toBe('INCOMPLETE')
+    expect(gappedExec.coverageGaps).toContain(`MISSING_ACTIVE_BAR:${leg.symbol}:m${stopMinute}`)
+    expect(gappedExec.gapAttribution.primaryBottleneck).toBe('ACTIVE_EXECUTION_BARS')
+    expect(gappedExec.marketDataCoverage.execution.worstSymbols[0]).toEqual({ symbol: leg.symbol, missingBars: 1 })
+  })
+
+  test('scopes opening and rolling decision bar gaps strictly to necessary inputs', () => {
+    const history = makeFlatHistory()
+
+    // 1. On an F1 day (strong macro trend so m=1 fires F1), missing m=2..28 opening bar does NOT emit MISSING_OPENING_BAR.
+    const f1History = {
+      ...history,
+      histCloses: Array.from({ length: 20 }, (_, d) =>
+        Array.from({ length: v52CandidateSymbols.length }, (_, i) => (100 + i * 2) * (1 + d * 0.005)),
+      ),
+    }
+    const f1Bars: Record<string, XenonMinuteBar[]> = Object.fromEntries(
+      v52CandidateSymbols.map((sym, i) => {
+        const prevClose = (100 + i * 2) * (1 + 19 * 0.005)
+        return [
+          sym,
+          Array.from({ length: 390 }, (_, m) => {
+            const open = prevClose * (1 + m * 0.0005)
+            const close = prevClose * (1 + (m + 1) * 0.0005)
+            return {
+              open,
+              high: Math.max(open, close) * 1.0002,
+              low: Math.min(open, close) * 0.9998,
+              close,
+              volume: 10_000,
+            }
+          }),
+        ]
+      }),
+    )
+    const f1WithOpeningHole: Record<string, (XenonMinuteBar | null)[]> = {
+      ...f1Bars,
+      COHR: f1Bars['COHR']!.map((b, m) => (m === 10 ? null : b)),
+    }
+    const f1Receipt = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: f1History,
+        minuteBarsBySymbol: f1WithOpeningHole,
+        executionMinuteBarsBySymbol: f1Bars,
+        rollingEntries: true,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(f1Receipt.theoreticalLegs.some((leg) => leg.tag.startsWith('F1_'))).toBe(true)
+    expect(f1Receipt.status).toBe('MEASURED')
+    expect(f1Receipt.coverageGaps.some((g) => g.startsWith('MISSING_OPENING_BAR:'))).toBe(false)
+
+    // 2. On a non-F1 rolling day, missing m=2..28 opening bar DOES still emit MISSING_OPENING_BAR.
+    const flatBars = makeNoSignalBars(390)
+    const flatOpeningHole: Record<string, (XenonMinuteBar | null)[]> = {
+      ...flatBars,
+      COHR: flatBars['COHR']!.map((b, m) => (m === 10 ? null : b)),
+    }
+    const flatOpeningReceipt = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: flatOpeningHole,
+        rollingEntries: true,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(flatOpeningReceipt.status).toBe('INCOMPLETE')
+    expect(flatOpeningReceipt.coverageGaps).toContain('MISSING_OPENING_BAR:COHR:m10')
+    expect(flatOpeningReceipt.gapAttribution.primaryBottleneck).toBe('OPENING_BARS')
+
+    // 3. Flat rolling P2 minute: missing unused MEGACAP_TECH / lower-ranked semi (COHR, META)
+    //    produces NO gap when QQQ (top ETF) and top-2 semis (NVDA, INTC) are valid.
+    //    Keep only 3 eligible non-ETF names (NVDA, INTC, COHR) so F3_W1A (needs >=4) stays idle and
+    //    rolling P2_MID fires cleanly at m=45.
+    const rollingTestSymbols = defaultXenonParitySymbols.map((s) =>
+      s.symbol === 'QQQ' || s.symbol === 'NVDA' || s.symbol === 'INTC' || s.symbol === 'COHR' ? s : { ...s, tobUsd: 1 },
+    )
+    const flatPrevHistory = {
+      ...history,
+      histCloses: Array.from({ length: 20 }, () => Array.from({ length: v52CandidateSymbols.length }, () => 100)),
+    }
+    const rollingBars: Record<string, (XenonMinuteBar | null)[]> = Object.fromEntries(
+      v52CandidateSymbols.map((sym) => [
+        sym,
+        Array.from({ length: 390 }, (_, m) => {
+          const px = sym === 'QQQ' && m >= 45 ? 100.2 : 100
+          return { open: px, high: px, low: px, close: px, volume: 10_000 }
+        }),
+      ]),
+    )
+    const unusedGapped: Record<string, (XenonMinuteBar | null)[]> = {
+      ...rollingBars,
+      // Unused lower-ranked semi (COHR) and MEGACAP_TECH (META) at flat P2 minutes (m=45, m=195) and lookback (m=150).
+      COHR: rollingBars['COHR']!.map((b, m) => (m === 45 || m === 150 || m === 195 ? null : b)),
+      META: rollingBars['META']!.map((b, m) => (m === 45 || m === 195 ? null : b)),
+      // While occupied (entered at m=46, held through m=194), even QQQ missing at m=105 is not a decision gap
+      // (m=150 is also occupied, so m=105 is never read as a lookback either).
+      QQQ: rollingBars['QQQ']!.map((b, m) => (m === 105 ? null : b)),
+    }
+    const scopedOk = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        symbols: rollingTestSymbols,
+        priorHistory: flatPrevHistory,
+        minuteBarsBySymbol: unusedGapped,
+        executionMinuteBarsBySymbol: rollingBars,
+        rollingEntries: true,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(scopedOk.theoreticalLegs.some((leg) => leg.tag.startsWith('P2_MID_') && leg.signalMinute === 45)).toBe(true)
+    expect(scopedOk.status).toBe('MEASURED')
+    expect(scopedOk.coverageGaps).toEqual([])
+
+    // 4. Missing top-2 semi (INTC) when |rqBps| >= 10bp DOES emit MISSING_DECISION_BAR.
+    const missingTopSemi: Record<string, (XenonMinuteBar | null)[]> = {
+      ...rollingBars,
+      INTC: rollingBars['INTC']!.map((b, m) => (m === 45 ? null : b)),
+    }
+    const semiGapReceipt = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        symbols: rollingTestSymbols,
+        priorHistory: flatPrevHistory,
+        minuteBarsBySymbol: missingTopSemi,
+        executionMinuteBarsBySymbol: rollingBars,
+        rollingEntries: true,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(semiGapReceipt.status).toBe('INCOMPLETE')
+    expect(semiGapReceipt.coverageGaps).toContain('MISSING_DECISION_BAR:INTC:m45')
+
+    // 5. Missing top ETF (QQQ) at m=45 or lookbackMinute=0 fails closed.
+    const missingTopEtf: Record<string, (XenonMinuteBar | null)[]> = {
+      ...rollingBars,
+      QQQ: rollingBars['QQQ']!.map((b, m) => (m === 45 ? null : b)),
+    }
+    const etfGapReceipt = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        symbols: rollingTestSymbols,
+        priorHistory: flatPrevHistory,
+        minuteBarsBySymbol: missingTopEtf,
+        executionMinuteBarsBySymbol: rollingBars,
+        rollingEntries: true,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(etfGapReceipt.status).toBe('INCOMPLETE')
+    expect(etfGapReceipt.coverageGaps).toContain('MISSING_DECISION_BAR:QQQ:m45')
+  })
+
+  test('summarizeXenonCoverageGaps classifies reasons, excludes non-symbol IDs, and picks primaryBottleneck', () => {
+    const empty = summarizeXenonCoverageGaps([])
+    expect(empty).toEqual({
+      totalGaps: 0,
+      primaryBottleneck: 'NONE',
+      byCategory: {},
+      byReason: {},
+      bySymbol: {},
+      topSymbols: [],
+    })
+
+    const attr = summarizeXenonCoverageGaps([
+      'MISSING_ACTIVE_BAR:SMH:m60',
+      'MISSING_ACTIVE_BAR:SMH:m61',
+      'MISSING_ACTIVE_BAR:SMH:m60', // duplicate
+      'MISSING_EXIT_BAR:QQQ:m120',
+      'LATE_JEV_APPROVAL:eval-abc-123',
+      'UNTIMED_LIVE_LEG:leg-xyz-999',
+      'GATED_MISSING_JEV_EVALUATION:NVDA:LONG:P2_MID_SEMI:m45',
+      'CONFLICTING_JEV_EVALUATIONS:NVDA:LONG:P2_MID_SEMI:m45',
+    ])
+    expect(attr.totalGaps).toBe(7)
+    expect(attr.primaryBottleneck).toBe('ACTIVE_EXECUTION_BARS')
+    expect(attr.byCategory).toEqual({
+      JEV_COVERAGE: 1,
+      JEV_TIMING: 2,
+      LIVE_EVIDENCE: 1,
+      MARKET_DATA_ACTIVE: 2,
+      MARKET_DATA_EXECUTION: 1,
+    })
+    expect(attr.bySymbol).toEqual({
+      NVDA: 2,
+      QQQ: 1,
+      SMH: 2,
+    })
+    expect(attr.bySymbol['eval-abc-123']).toBeUndefined()
+    expect(attr.bySymbol['leg-xyz-999']).toBeUndefined()
+    expect(attr.topSymbols).toEqual([
+      { symbol: 'NVDA', count: 2 },
+      { symbol: 'SMH', count: 2 },
+      { symbol: 'QQQ', count: 1 },
+    ])
   })
 })

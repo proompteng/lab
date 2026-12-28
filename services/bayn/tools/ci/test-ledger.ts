@@ -30,6 +30,13 @@ export const ledgerGroups = {
 
 export type LedgerGroupName = keyof typeof ledgerGroups
 
+export const compositeLedgerGroups = {
+  'latency-non-trading-and-inference': ['inference', 'latency-non-trading'],
+} as const satisfies Record<string, readonly LedgerGroupName[]>
+
+export type CompositeLedgerGroupName = keyof typeof compositeLedgerGroups
+export type SelectedLedgerGroupName = LedgerGroupName | CompositeLedgerGroupName
+
 export const inferenceExecutionWaves = {
   serialPublic: inferencePublicFiles,
   concurrentTracks: [[inferenceClonedFile], inferenceIsolatedFiles] as const,
@@ -48,23 +55,31 @@ export const executeInferenceGroup = async (
   return clonedResult || isolatedResult
 }
 
+export const executeCompositeLatencyInferenceGroup = async (options: {
+  readonly runInference: () => Promise<number>
+  readonly runLatencyNonTrading: () => Promise<number>
+}): Promise<number> => {
+  const inferenceResult = await options.runInference()
+  if (inferenceResult !== 0) return inferenceResult
+  return options.runLatencyNonTrading()
+}
+
 const main = async () => {
   const [group = 'all', ...extra] = process.argv.slice(2)
   const primaryPostgres = process.env['BAYN_TEST_POSTGRES_URL']?.trim()
   const primaryTigerBeetle = process.env['BAYN_TEST_TIGERBEETLE_ADDRESS']?.trim()
   const secondPostgres = process.env['BAYN_TEST_SECOND_POSTGRES_URL']?.trim()
   const secondTigerBeetle = process.env['BAYN_TEST_SECOND_TIGERBEETLE_ADDRESS']?.trim()
+  const validGroups = [...Object.keys(ledgerGroups), ...Object.keys(compositeLedgerGroups)]
   if (
     extra.length > 0 ||
     primaryPostgres === undefined ||
     primaryPostgres === '' ||
     primaryTigerBeetle === undefined ||
     primaryTigerBeetle === '' ||
-    (group !== 'all' && !Object.hasOwn(ledgerGroups, group))
+    (group !== 'all' && !Object.hasOwn(ledgerGroups, group) && !Object.hasOwn(compositeLedgerGroups, group))
   )
-    throw Error(
-      `Use isolated PostgreSQL and TigerBeetle: bun tools/ci/test-ledger.ts [all|${Object.keys(ledgerGroups).join('|')}]`,
-    )
+    throw Error(`Use isolated PostgreSQL and TigerBeetle: bun tools/ci/test-ledger.ts [all|${validGroups.join('|')}]`)
 
   const directory = fileURLToPath(new URL('../..', import.meta.url))
   const run = (args: readonly string[], env = process.env) =>
@@ -84,26 +99,40 @@ const main = async () => {
     return 0
   }
   const postgresPort = (url: string) => new URL(url).port || '5432'
+  const requireSecondPair = () => {
+    if (
+      secondPostgres === undefined ||
+      secondPostgres === '' ||
+      secondTigerBeetle === undefined ||
+      secondTigerBeetle === '' ||
+      postgresPort(secondPostgres) === postgresPort(primaryPostgres) ||
+      new URL(`tcp://${secondTigerBeetle}`).port === new URL(`tcp://${primaryTigerBeetle}`).port
+    )
+      throw new Error('Isolated second execution requires two distinct PostgreSQL and TigerBeetle servers')
+    return {
+      ...process.env,
+      BAYN_TEST_POSTGRES_URL: secondPostgres,
+      BAYN_TEST_TIGERBEETLE_ADDRESS: secondTigerBeetle,
+    }
+  }
+
+  if (group === 'latency-non-trading-and-inference') {
+    const secondEnv = requireSecondPair()
+    const result = await executeCompositeLatencyInferenceGroup({
+      runInference: () => executeInferenceGroup((trackFiles) => runFiles(trackFiles)),
+      runLatencyNonTrading: () => runFiles(ledgerGroups['latency-non-trading'], secondEnv),
+    })
+    if (result !== 0) process.exit(result)
+    return
+  }
 
   for (const [name, files] of Object.entries(ledgerGroups)) {
     if (group !== 'all' && group !== name) continue
     if (name === 'runtime' && (secondPostgres !== undefined || secondTigerBeetle !== undefined)) {
-      if (
-        secondPostgres === undefined ||
-        secondPostgres === '' ||
-        secondTigerBeetle === undefined ||
-        secondTigerBeetle === '' ||
-        postgresPort(secondPostgres) === postgresPort(primaryPostgres) ||
-        new URL(`tcp://${secondTigerBeetle}`).port === new URL(`tcp://${primaryTigerBeetle}`).port
-      )
-        throw new Error('Parallel replay requires two isolated PostgreSQL and TigerBeetle servers')
+      const secondEnv = requireSecondPair()
       const [first, second] = await Promise.all([
         runFiles([durableBroker, runtimeFirst]),
-        runFiles([runtimeSecond], {
-          ...process.env,
-          BAYN_TEST_POSTGRES_URL: secondPostgres,
-          BAYN_TEST_TIGERBEETLE_ADDRESS: secondTigerBeetle,
-        }),
+        runFiles([runtimeSecond], secondEnv),
       ])
       if (first !== 0 || second !== 0) process.exit(first || second)
       continue

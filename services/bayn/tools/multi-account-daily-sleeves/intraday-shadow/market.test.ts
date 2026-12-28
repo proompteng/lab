@@ -33,6 +33,7 @@ import {
   v53ShadowOneMinBars,
   xenonParityOneMinBars,
   xenonParityPriorHistory,
+  xenonParitySipOneMinBars,
   type ShadowSession,
 } from './market'
 import { TestClock } from 'effect/testing'
@@ -1254,6 +1255,135 @@ test('xenonParityPriorHistory builds exact 10-session history snapshot from raw 
     })
   })
   expect(Exit.isFailure(missingCloseMinute.exit)).toBe(true)
+
+  const makeQuietOpenBars = (chunkDates: readonly string[], openMinuteBySymIndex: (i: number) => number) =>
+    Object.fromEntries(
+      v52CandidateSymbols.map((symbol, i) => [
+        symbol,
+        chunkDates.flatMap((date) => {
+          const dayIdx = priorDates.indexOf(date)
+          const openMs = nyTime(date, '09:30')
+          const baseOpen = 100 + i + dayIdx
+          const firstMin = date === priorDates.at(-1) ? openMinuteBySymIndex(i) : 0
+          const rows = []
+          for (let k = 0; k < 200; k += 1) {
+            const minute = k === 199 ? 389 : firstMin + k
+            rows.push({
+              t: utcInstantFromEpochMillis(openMs + minute * 60_000),
+              o: baseOpen,
+              h: baseOpen + 1,
+              l: baseOpen - 0.5,
+              c: minute === 389 ? baseOpen + 0.5 : baseOpen,
+              vw: baseOpen + 0.25,
+              v: 100,
+            })
+          }
+          return rows
+        }),
+      ]),
+    )
+
+  // Minority of symbols with quiet open <= 5m succeeds when >= 9 open at minute 0 and all close exact.
+  const quietOk = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    const isFirstChunk = (url.searchParams.get('start') ?? '').startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
+    return Response.json({
+      bars: makeQuietOpenBars(chunkDates, (i) => (i < 2 ? 5 : 0)),
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(quietOk.exit)).toBe(true)
+
+  // Open gap of 6 minutes fails closed.
+  const quietTooLate = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    const isFirstChunk = (url.searchParams.get('start') ?? '').startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
+    return Response.json({
+      bars: makeQuietOpenBars(chunkDates, (i) => (i === 0 ? 6 : 0)),
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isFailure(quietTooLate.exit)).toBe(true)
+
+  // Fewer than ceil(17/2)=9 symbols opening at minute 0 fails closed.
+  const quietTooManyDelayed = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    const isFirstChunk = (url.searchParams.get('start') ?? '').startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
+    return Response.json({
+      bars: makeQuietOpenBars(chunkDates, (i) => (i < 9 ? 1 : 0)),
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isFailure(quietTooManyDelayed.exit)).toBe(true)
+})
+
+test('xenonParitySipOneMinBars enforces SIP embargo, fetches raw SIP 1m bars for 390m/210m sessions, and retries transient 503', async () => {
+  const runAt = async (nowIso: string, day: ShadowSession, handler: MockHandler) =>
+    runWithMock(
+      TestClock.setTime(Date.parse(nowIso)).pipe(
+        Effect.andThen(xenonParitySipOneMinBars(day)),
+        // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+        Effect.provide(TestClock.layer()),
+      ),
+      handler,
+    )
+
+  // Regular close is 2026-03-09 16:00 EDT = 20:00Z; embargo ends at 20:16:00.000Z.
+  const embargoed = await runAt('2026-03-09T20:15:59.000Z', regularDay, () => {
+    throw new Error('must not request embargoed SIP bars')
+  })
+  expect(Exit.isSuccess(embargoed.exit)).toBe(true)
+  if (Exit.isSuccess(embargoed.exit)) expect(embargoed.exit.value).toBeNull()
+  expect(embargoed.requests).toHaveLength(0)
+
+  // Retry test uses the real clock because Effect.retry schedules against Clock.
+  let attempt = 0
+  const lastMinute = regularDay.minutes - 1
+  const t = utcInstantFromEpochMillis(regularDay.openMs + lastMinute * 60_000)
+  const fetched = await runWithMock(xenonParitySipOneMinBars(regularDay), () => {
+    attempt += 1
+    if (attempt === 1) return new Response(null, { status: 503 })
+    return Response.json({
+      bars: { SMH: [wireBar(t, 240)] },
+      feed: 'sip',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(fetched.requests).toHaveLength(2)
+  expect(fetched.requests[1]!.url.pathname).toBe('/v2/stocks/bars')
+  expect(fetched.requests[1]!.url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
+  expect(fetched.requests[1]!.url.searchParams.get('feed')).toBe('sip')
+  expect(fetched.requests[1]!.url.searchParams.get('adjustment')).toBe('raw')
+  expect(fetched.requests[1]!.url.searchParams.get('timeframe')).toBe('1Min')
+  expect(fetched.requests[1]!.url.searchParams.get('end')).toBe(t)
+  expect(Exit.isSuccess(fetched.exit)).toBe(true)
+  if (Exit.isSuccess(fetched.exit) && fetched.exit.value !== null) {
+    expect(fetched.exit.value['SMH']).toHaveLength(regularDay.minutes)
+    expect(fetched.exit.value['SMH']?.[lastMinute]).toEqual(toIntradayBar(wireBar(t, 240)))
+  }
+
+  // Half-day close is 2026-11-27 13:00 EST = 18:00Z; embargo ends at 18:16:00.000Z.
+  const half = await runAt('2026-11-27T18:20:00.000Z', halfDay, () =>
+    Response.json({ bars: {}, feed: 'sip', adjustment: 'raw', timeframe: '1Min', next_page_token: null }),
+  )
+  expect(Exit.isSuccess(half.exit)).toBe(true)
+  if (Exit.isSuccess(half.exit) && half.exit.value !== null) {
+    expect(half.exit.value['QQQ']).toHaveLength(halfDay.minutes)
+  }
 })
 
 test('opening history uses raw IEX and the previous regular close across a shortened day and weekend', async () => {

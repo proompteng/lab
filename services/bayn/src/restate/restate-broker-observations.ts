@@ -21,7 +21,12 @@ const previousKey = 'polling'
 const budgetKey = 'next-poll-not-before-ms'
 const activityEvidenceKey = 'activity-evidence'
 const orderPageHintsKey = 'order-page-hints'
+const pendingProtectionKey = 'pending-protection-release'
 export const maximumOrderPageHints = 8
+const PendingProtectionReleaseSchema = Schema.Struct({
+  cycleId: Sha256Schema,
+  remainingReconcileAttempts: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2 })),
+})
 const validHints = Schema.is(
   Schema.Array(UtcSourceTimestampSchema).check(Schema.isMinLength(1), Schema.isMaxLength(maximumOrderPageHints)),
 )
@@ -320,6 +325,65 @@ export const makeBaynBrokerObservations = (
       idempotencyKey: `broker-observations:${method}:${state.sourceRevision}:${state.epoch}:${state.sequence}`,
     })
   }
+  const runProtectionProbe = async (
+    ctx: restate.ObjectContext,
+    currentState: State,
+    cycleId: string,
+    claimId: string,
+  ): Promise<{
+    readonly state: State
+    readonly probe: ProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  }> => {
+    const request = ctx.request()
+    let probe: ProtectionReleaseProbeResult | null = null
+    let threw = false
+    try {
+      probe = await ctx.run(
+        'read and record exact protective release',
+        async () => (await runtime.probeProtection(request.attemptCompletedSignal, cycleId, claimId)) ?? null,
+        { maxRetryAttempts: 2, initialRetryInterval: 75 },
+      )
+    } catch (cause: unknown) {
+      threw = true
+      // Restate wraps exhausted finite-retry `ctx.run` errors in a 500 TerminalError;
+      // fall through to the next complete broker capture except on explicit 4xx errors.
+      if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
+      const errorMessage = cause instanceof Error ? cause.message : String(cause)
+      ctx.console.warn('Protective release read failed before the next complete broker capture', {
+        cycleId,
+        captureId: claimId,
+        errorMessage,
+      })
+    }
+    let state = currentState
+    const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
+    if (
+      nextPollNotBeforeMs !== undefined &&
+      Number.isSafeInteger(nextPollNotBeforeMs) &&
+      nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
+    ) {
+      state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
+      ctx.set(key, state)
+    }
+    const proof = probe?.proof
+    if (proof !== undefined)
+      ctx.genericSend({
+        service: executionServiceName('controller', config.servicePrefix),
+        method: 'wake',
+        key: ctx.key,
+        parameter: {
+          schemaVersion: 'bayn.execution-wakeup.v1',
+          _tag: 'ProtectionRelease',
+          sourceRevision: state.sourceRevision,
+          eventId: proof.proofId,
+          ...proof,
+        } satisfies ExecutionWakeup,
+        inputSerde: brokerObservationJsonSerde,
+        idempotencyKey: `broker-protection-proof:${proof.proofId}`,
+      })
+    return { state, probe, threw }
+  }
   const sample = async (
     ctx: restate.ObjectContext,
     initialSnapshot: BrokerObservationOwnerSnapshot,
@@ -424,6 +488,7 @@ export const makeBaynBrokerObservations = (
       ctx.clear(activityEvidenceKey)
     }
     if (poll._tag === 'Published') {
+      ctx.clear(pendingProtectionKey)
       ctx.genericSend({
         service: executionServiceName('controller', config.servicePrefix),
         method: 'wake',
@@ -511,13 +576,39 @@ export const makeBaynBrokerObservations = (
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
           const receipt = decode(ReceiptSchema, candidate)
-          const current = await read(ctx)
+          let current = await read(ctx)
           if (current === null || current.sourceRevision !== config.sourceRevision) return
+          const signal = ctx.request().attemptCompletedSignal
+          if (!('activityEvidence' in receipt) && !('activityEvent' in receipt)) {
+            const storedPending = await ctx.get<unknown>(pendingProtectionKey)
+            const pending =
+              storedPending === null
+                ? null
+                : Schema.decodeUnknownOption(PendingProtectionReleaseSchema, strictParseOptions)(storedPending)
+            if (pending !== null && pending._tag === 'Some') {
+              const probed = await runProtectionProbe(
+                ctx,
+                current,
+                pending.value.cycleId,
+                `${ctx.request().id}:reconcile`,
+              )
+              current = probed.state
+              if (probed.threw || probed.probe !== null || pending.value.remainingReconcileAttempts <= 1) {
+                ctx.clear(pendingProtectionKey)
+              } else {
+                ctx.set(pendingProtectionKey, {
+                  cycleId: pending.value.cycleId,
+                  remainingReconcileAttempts: pending.value.remainingReconcileAttempts - 1,
+                })
+              }
+            } else if (storedPending !== null) {
+              ctx.clear(pendingProtectionKey)
+            }
+          }
           // Reconcile and capture are exclusive. All queued receipts precede the next claim.
           // PostgreSQL invalidates its generation if a new source event lands during capture.
           if (current.pendingNotificationId !== undefined) return
           const ownerBefore = reconstituteOwnerSnapshot(current)
-          const signal = ctx.request().attemptCompletedSignal
           if (!current.captureScheduled && current.lastSnapshotHash !== undefined) {
             const snapshotHash = current.lastSnapshotHash
             if ('activityEvidence' in receipt) {
@@ -622,50 +713,15 @@ export const makeBaynBrokerObservations = (
           ctx.clear(activityEvidenceKey)
           const cycleId = binding.cycleId
           if (cycleId !== undefined) {
-            let probe: ProtectionReleaseProbeResult | null = null
-            try {
-              probe = await ctx.run(
-                'read and record exact protective release',
-                async () =>
-                  (await runtime.probeProtection(request.attemptCompletedSignal, cycleId, request.id)) ?? null,
-                { maxRetryAttempts: 2, initialRetryInterval: 75 },
-              )
-            } catch (cause: unknown) {
-              // Restate wraps exhausted finite-retry `ctx.run` errors in a 500 TerminalError;
-              // fall through to the next complete broker capture except on explicit 4xx errors.
-              if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
-              const errorMessage = cause instanceof Error ? cause.message : String(cause)
-              ctx.console.warn('Protective release read failed before the next complete broker capture', {
-                cycleId,
-                captureId: request.id,
-                errorMessage,
-              })
+            const probed = await runProtectionProbe(ctx, state, cycleId, request.id)
+            state = probed.state
+            if (!probed.threw && probed.probe === null) {
+              ctx.set(pendingProtectionKey, { cycleId, remainingReconcileAttempts: 2 })
+            } else {
+              ctx.clear(pendingProtectionKey)
             }
-            const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
-            if (
-              nextPollNotBeforeMs !== undefined &&
-              Number.isSafeInteger(nextPollNotBeforeMs) &&
-              nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
-            ) {
-              state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
-              ctx.set(key, state)
-            }
-            const proof = probe?.proof
-            if (proof !== undefined)
-              ctx.genericSend({
-                service: executionServiceName('controller', config.servicePrefix),
-                method: 'wake',
-                key: ctx.key,
-                parameter: {
-                  schemaVersion: 'bayn.execution-wakeup.v1',
-                  _tag: 'ProtectionRelease',
-                  sourceRevision: state.sourceRevision,
-                  eventId: proof.proofId,
-                  ...proof,
-                } satisfies ExecutionWakeup,
-                inputSerde: brokerObservationJsonSerde,
-                idempotencyKey: `broker-protection-proof:${proof.proofId}`,
-              })
+          } else {
+            ctx.clear(pendingProtectionKey)
           }
           await schedule(ctx, 'capture', state, Math.max(receivedAt + coalescingDelayMs, state.nextCaptureNotBeforeMs))
         },
@@ -696,6 +752,7 @@ export const makeBaynBrokerObservations = (
             )
             ctx.clear(budgetKey)
             ctx.clear(activityEvidenceKey)
+            ctx.clear(pendingProtectionKey)
             ctx.clear('dirty-requeue')
           }
           const ownerStarted = getNextSnapshot(

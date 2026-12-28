@@ -74,6 +74,13 @@ const selectWitness = (
     return first
   })
 
+/** Select the earliest valid witness for an observation already authenticated against `cut.asOf`. */
+export const earliestVerifiedAlphaObservationWitness = (
+  cut: Pick<SystemSourceCut, 'registrationHash' | 'asOf'>,
+  source: ObservationSource,
+  observations: readonly DurableObservation[],
+): Result.Result<AlphaObservationWitness | null, SystemAssessmentError> => selectWitness(cut, source, observations)
+
 /** A payload timestamp is not availability. Only the later committed controller witness supplies it. */
 export const earliestAlphaObservationWitness = (
   cut: SystemSourceCut,

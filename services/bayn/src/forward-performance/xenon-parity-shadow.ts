@@ -129,6 +129,12 @@ export interface XenonParityInput {
   readonly prevDayClose?: readonly (number | null)[] | null
   readonly prevDayRangeBps?: readonly (number | null)[] | null
   readonly minuteBarsBySymbol: Readonly<Record<string, readonly (XenonMinuteBar | null)[]>>
+  /** Optional execution/mark bars (e.g. post-embargo Consolidated SIP 1m) decoupled from signal bars. */
+  readonly executionMinuteBarsBySymbol?: Readonly<Record<string, readonly (XenonMinuteBar | null)[]>>
+  /** Provenance label for signal bars (defaults to `'iex'`). */
+  readonly signalFeed?: 'iex' | 'sip'
+  /** Provenance label for execution/mark bars (defaults to `'sip'` when `executionMinuteBarsBySymbol` is supplied, else `signalFeed`). */
+  readonly executionFeed?: 'iex' | 'sip'
   /** Adverse slippage applied per side in basis points (e.g. 0 = frictionless, 2 = friction-parity). */
   readonly slippageBps: number
   /** Optional fee rate applied per side in basis points (defaults to 0 for commission-free equities). */
@@ -206,6 +212,52 @@ export interface XenonV59ReentryParity {
   readonly trajectoryLegs: readonly XenonTheoreticalLeg[]
 }
 
+export type XenonGapCategory =
+  | 'MARKET_DATA_ACTIVE'
+  | 'MARKET_DATA_EXECUTION'
+  | 'MARKET_DATA_DECISION'
+  | 'MARKET_DATA_OPENING'
+  | 'PRIOR_HISTORY'
+  | 'JEV_TIMING'
+  | 'JEV_COVERAGE'
+  | 'LIVE_EVIDENCE'
+  | 'OTHER'
+
+export type XenonGapBottleneck =
+  | 'NONE'
+  | 'ACTIVE_EXECUTION_BARS'
+  | 'SIGNAL_DECISION_BARS'
+  | 'OPENING_BARS'
+  | 'PRIOR_HISTORY'
+  | 'JEV_EVALUATION_TIMING'
+  | 'JEV_EVALUATION_COVERAGE'
+  | 'LIVE_EVIDENCE'
+  | 'MIXED_OR_OTHER'
+
+export interface XenonCoverageGapAttribution {
+  readonly totalGaps: number
+  readonly primaryBottleneck: XenonGapBottleneck
+  readonly byCategory: Readonly<Record<string, number>>
+  readonly byReason: Readonly<Record<string, number>>
+  readonly bySymbol: Readonly<Record<string, number>>
+  readonly topSymbols: readonly { readonly symbol: string; readonly count: number }[]
+}
+
+export interface XenonFeedBarCoverage {
+  readonly feed: 'iex' | 'sip'
+  readonly expectedBars: number
+  readonly observedBars: number
+  readonly missingBars: number
+  readonly completeSymbols: number
+  readonly totalSymbols: number
+  readonly worstSymbols: readonly { readonly symbol: string; readonly missingBars: number }[]
+}
+
+export interface XenonMarketDataCoverage {
+  readonly signal: XenonFeedBarCoverage
+  readonly execution: XenonFeedBarCoverage
+}
+
 export interface XenonV59ApprovalParity {
   readonly sessionClassification:
     | 'MEASURED_ACTIVE'
@@ -242,6 +294,7 @@ export interface XenonV59ApprovalParity {
   readonly convictionVsDeterministicIncrementalNetPnlMicros: string
   readonly convictionVsActiveIncrementalNetPnlMicros: string
   readonly v59GatedCoverageGaps: readonly string[]
+  readonly v59GatedGapAttribution: XenonCoverageGapAttribution
   readonly v59GatedTrajectoryLegCount: number
   readonly v59GatedTrajectoryGrossPnlMicros: string
   readonly v59GatedTrajectoryFeesMicros: string
@@ -269,6 +322,8 @@ export interface XenonParityShadowReceipt {
   readonly missedLegCount: number
   readonly extraLiveLegCount: number
   readonly coverageGaps: readonly string[]
+  readonly gapAttribution: XenonCoverageGapAttribution
+  readonly marketDataCoverage: XenonMarketDataCoverage
   readonly theoreticalGrossPnlMicros: string
   readonly theoreticalFeesMicros: string
   readonly theoreticalNetPnlMicros: string
@@ -406,6 +461,171 @@ const computeSideFeeMicros = (notionalMicros: bigint, feeBpsPerSide: number): bi
 }
 
 const legKey = (symbol: string, side: 'LONG' | 'SHORT', tag: string) => `${symbol}|${side}|${tag}`
+
+const symbolBearingGapReasons = new Set<string>([
+  'MISSING_ACTIVE_BAR',
+  'MISSING_ENTRY_BAR',
+  'MISSING_EXIT_BAR',
+  'MISSING_FLATTEN_BAR',
+  'MISSING_WINNER_HOLD_DECISION_BAR',
+  'MISSING_MATURE_GIVEBACK_DECISION_BAR',
+  'EXIT_CLOSE_FALLBACK',
+  'FORCE_CLOSE_EOD',
+  'UNCLOSED_POSITION',
+  'MISSING_DECISION_BAR',
+  'MISSING_OPENING_BAR',
+  'CONFLICTING_JEV_EVALUATIONS',
+  'GATED_MISSING_JEV_EVALUATION',
+])
+
+const classifyGapReason = (reason: string): XenonGapCategory => {
+  if (reason === 'MISSING_ACTIVE_BAR') return 'MARKET_DATA_ACTIVE'
+  if (
+    reason === 'MISSING_ENTRY_BAR' ||
+    reason === 'MISSING_EXIT_BAR' ||
+    reason === 'MISSING_FLATTEN_BAR' ||
+    reason === 'MISSING_WINNER_HOLD_DECISION_BAR' ||
+    reason === 'MISSING_MATURE_GIVEBACK_DECISION_BAR' ||
+    reason === 'EXIT_CLOSE_FALLBACK' ||
+    reason === 'FORCE_CLOSE_EOD' ||
+    reason === 'UNCLOSED_POSITION'
+  ) {
+    return 'MARKET_DATA_EXECUTION'
+  }
+  if (reason === 'MISSING_DECISION_BAR') return 'MARKET_DATA_DECISION'
+  if (reason === 'MISSING_OPENING_BAR') return 'MARKET_DATA_OPENING'
+  if (reason === 'INCOMPLETE_PRIOR_HISTORY') return 'PRIOR_HISTORY'
+  if (
+    reason === 'UNTIMED_JEV_EVALUATION' ||
+    reason === 'INVALID_JEV_DECISION_TIME' ||
+    reason === 'LATE_JEV_APPROVAL' ||
+    reason === 'LATE_JEV_DECISION' ||
+    reason === 'CONFLICTING_JEV_EVALUATIONS'
+  ) {
+    return 'JEV_TIMING'
+  }
+  if (
+    reason === 'GATED_MISSING_JEV_EVALUATION' ||
+    reason === 'GATED_JEV_UNAVAILABLE' ||
+    reason === 'GATED_INCOHERENT_F1_BASKET' ||
+    reason.startsWith('GATED_REENTRY_')
+  ) {
+    return 'JEV_COVERAGE'
+  }
+  if (
+    reason === 'LIVE_UNVERIFIED_DECISIONS' ||
+    reason === 'LIVE_NO_ADMISSIBLE_CUT' ||
+    reason === 'NO_LIVE_CONTROLLER_PASSES' ||
+    reason === 'UNTIMED_LIVE_LEG'
+  ) {
+    return 'LIVE_EVIDENCE'
+  }
+  return 'OTHER'
+}
+
+const sortCountMap = (counts: ReadonlyMap<string, number>): Readonly<Record<string, number>> =>
+  Object.fromEntries([...counts.entries()].toSorted(([a], [b]) => compareCodePoint(a, b)))
+
+/**
+ * Classifies deduplicated Xenon parity coverage gaps into actionable categories,
+ * reasons, symbols (excluding non-symbol evaluation/leg IDs), and the primary bottleneck.
+ */
+export const summarizeXenonCoverageGaps = (gaps: readonly string[]): XenonCoverageGapAttribution => {
+  const uniqueGaps = [...new Set(gaps)].sort(compareCodePoint)
+  const byCategoryMap = new Map<XenonGapCategory, number>()
+  const byReasonMap = new Map<string, number>()
+  const bySymbolMap = new Map<string, number>()
+
+  for (const gap of uniqueGaps) {
+    const parts = gap.split(':')
+    const reason = parts[0] ?? gap
+    const category = classifyGapReason(reason)
+    byCategoryMap.set(category, (byCategoryMap.get(category) ?? 0) + 1)
+    byReasonMap.set(reason, (byReasonMap.get(reason) ?? 0) + 1)
+    const hasSymbol = symbolBearingGapReasons.has(reason) || reason.startsWith('GATED_REENTRY_')
+    const symbol = hasSymbol ? parts[1] : undefined
+    if (symbol !== undefined && symbol.length > 0) {
+      bySymbolMap.set(symbol, (bySymbolMap.get(symbol) ?? 0) + 1)
+    }
+  }
+
+  let primaryBottleneck: XenonGapBottleneck = 'NONE'
+  if (uniqueGaps.length > 0) {
+    const activeExec =
+      (byCategoryMap.get('MARKET_DATA_ACTIVE') ?? 0) + (byCategoryMap.get('MARKET_DATA_EXECUTION') ?? 0)
+    const candidates: readonly (readonly [XenonGapBottleneck, number])[] = [
+      ['ACTIVE_EXECUTION_BARS', activeExec],
+      ['SIGNAL_DECISION_BARS', byCategoryMap.get('MARKET_DATA_DECISION') ?? 0],
+      ['OPENING_BARS', byCategoryMap.get('MARKET_DATA_OPENING') ?? 0],
+      ['PRIOR_HISTORY', byCategoryMap.get('PRIOR_HISTORY') ?? 0],
+      ['JEV_EVALUATION_TIMING', byCategoryMap.get('JEV_TIMING') ?? 0],
+      ['JEV_EVALUATION_COVERAGE', byCategoryMap.get('JEV_COVERAGE') ?? 0],
+      ['LIVE_EVIDENCE', byCategoryMap.get('LIVE_EVIDENCE') ?? 0],
+      ['MIXED_OR_OTHER', byCategoryMap.get('OTHER') ?? 0],
+    ]
+    let maxCount = -1
+    for (const [bottleneck, count] of candidates) {
+      if (count > maxCount) {
+        maxCount = count
+        primaryBottleneck = bottleneck
+      }
+    }
+  }
+
+  const topSymbols = [...bySymbolMap.entries()]
+    .toSorted((a, b) => (b[1] !== a[1] ? b[1] - a[1] : compareCodePoint(a[0], b[0])))
+    .slice(0, 5)
+    .map(([symbol, count]) => ({ symbol, count }))
+
+  return {
+    totalGaps: uniqueGaps.length,
+    primaryBottleneck,
+    byCategory: sortCountMap(byCategoryMap),
+    byReason: sortCountMap(byReasonMap),
+    bySymbol: sortCountMap(bySymbolMap),
+    topSymbols,
+  }
+}
+
+export const summarizeFeedBarCoverage = (
+  barsBySymbol: Readonly<Record<string, readonly (XenonMinuteBar | null)[]>>,
+  symbols: readonly XenonSymbolMeta[],
+  totalMinutes: number,
+  feed: 'iex' | 'sip',
+): XenonFeedBarCoverage => {
+  const expectedBars = symbols.length * totalMinutes
+  let observedBars = 0
+  let completeSymbols = 0
+  const missingBySymbol: { readonly symbol: string; readonly missingBars: number }[] = []
+
+  for (const meta of symbols) {
+    const row = barsBySymbol[meta.symbol]
+    let symObserved = 0
+    for (let m = 0; m < totalMinutes; m += 1) {
+      if (finitePositive(row?.[m]?.close)) symObserved += 1
+    }
+    observedBars += symObserved
+    const symMissing = totalMinutes - symObserved
+    if (symMissing === 0) completeSymbols += 1
+    else missingBySymbol.push({ symbol: meta.symbol, missingBars: symMissing })
+  }
+
+  const worstSymbols = missingBySymbol
+    .toSorted((a, b) =>
+      b.missingBars !== a.missingBars ? b.missingBars - a.missingBars : compareCodePoint(a.symbol, b.symbol),
+    )
+    .slice(0, 5)
+
+  return {
+    feed,
+    expectedBars,
+    observedBars,
+    missingBars: expectedBars - observedBars,
+    completeSymbols,
+    totalSymbols: symbols.length,
+    worstSymbols,
+  }
+}
 
 type PendingExitReason = 'MAX_HOLD' | 'MATURE_GIVEBACK' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
 
@@ -873,11 +1093,20 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
     coverageGaps.push('INCOMPLETE_PRIOR_HISTORY')
   }
-  const lastKnownClose = new Map<string, number>()
+  const candidateSymbolSet = new Set<string>(policy.candidateSymbols)
+  const activeSymbols = symbols.filter((meta) => meta.candidateSymbol !== false && candidateSymbolSet.has(meta.symbol))
+  const execBarsBySymbol = input.executionMinuteBarsBySymbol ?? input.minuteBarsBySymbol
+  const lastKnownSignalClose = new Map<string, number>()
+  const lastKnownExecClose = new Map<string, number>()
   const closes0to29: (number | null)[][] = symbols.map(() => Array.from({ length: 30 }, () => null))
 
-  const barAt = (symbol: string, minute: number): XenonMinuteBar | null => {
+  const signalBarAt = (symbol: string, minute: number): XenonMinuteBar | null => {
     const row = input.minuteBarsBySymbol[symbol]
+    const bar = row !== undefined ? row[minute] : undefined
+    return bar !== undefined && bar !== null ? bar : null
+  }
+  const execBarAt = (symbol: string, minute: number): XenonMinuteBar | null => {
+    const row = execBarsBySymbol[symbol]
     const bar = row !== undefined ? row[minute] : undefined
     return bar !== undefined && bar !== null ? bar : null
   }
@@ -886,17 +1115,18 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     for (let i = 0; i < symbols.length; i += 1) {
       const sym = symbols[i]
       if (sym === undefined) continue
-      const bar = barAt(sym.symbol, m)
-      if (bar !== null && finitePositive(bar.close)) {
-        lastKnownClose.set(sym.symbol, bar.close)
+      const sigBar = signalBarAt(sym.symbol, m)
+      if (sigBar !== null && finitePositive(sigBar.close)) {
+        lastKnownSignalClose.set(sym.symbol, sigBar.close)
+      }
+      const execBar = execBarAt(sym.symbol, m)
+      if (execBar !== null && finitePositive(execBar.close)) {
+        lastKnownExecClose.set(sym.symbol, execBar.close)
       }
       if (m < 30) {
         const series = closes0to29[i]
         if (series !== undefined) {
-          if (rollingEntries && m > 1 && m < 29 && !finitePositive(bar?.close)) {
-            coverageGaps.push(`MISSING_OPENING_BAR:${sym.symbol}:m${m}`)
-          }
-          series[m] = lastKnownClose.get(sym.symbol) ?? null
+          series[m] = lastKnownSignalClose.get(sym.symbol) ?? null
         }
       }
     }
@@ -910,7 +1140,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           continue
         }
         if (openPositions.has(pending.order.symbol) || m >= flattenMinute) continue
-        const bar = barAt(pending.order.symbol, m)
+        const bar = execBarAt(pending.order.symbol, m)
         if (bar === null || !finitePositive(bar.open)) {
           coverageGaps.push(`MISSING_ENTRY_BAR:${pending.order.symbol}:m${m}`)
           continue
@@ -943,14 +1173,14 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     // 1. Check stop, max-hold, and EOD flatten exits on active positions causally at minute m.
     for (const [symbol, pos] of activePositions) {
       if (m < pos.entryMinute) continue
-      const bar = barAt(symbol, m)
+      const bar = execBarAt(symbol, m)
       if (bar === null) {
         coverageGaps.push(`MISSING_ACTIVE_BAR:${symbol}:m${m}`)
         if (pos.pendingExitReason !== null && m < flattenMinute) {
           coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
         }
         if (m >= flattenMinute) {
-          const fallbackClose = lastKnownClose.get(symbol)
+          const fallbackClose = lastKnownExecClose.get(symbol)
           if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
             coverageGaps.push(`MISSING_FLATTEN_BAR:${symbol}:m${m}`)
             const fallbackMicros = toMicros(fallbackClose)
@@ -1124,29 +1354,106 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     if (!isDecisionMinute) continue
 
     const lookbackMinute = m - rollingXenonSchedule.lookbackMinutes
-    const needsDecisionBars = m === 0 || m === 1 || m === 29 || isP2EntryMinute
-    if (needsDecisionBars) {
-      for (const meta of symbols) {
-        if (!finitePositive(barAt(meta.symbol, m)?.close)) {
+    if (m === 0 || m === 1) {
+      for (const meta of activeSymbols) {
+        if (!finitePositive(signalBarAt(meta.symbol, m)?.close)) {
           coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${m}`)
         }
-        if (isP2EntryMinute && lookbackMinute >= 0 && !finitePositive(barAt(meta.symbol, lookbackMinute)?.close)) {
-          coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${lookbackMinute}`)
+      }
+    } else if (m === 29) {
+      const state = planner.exportSessionState()
+      if (!state.f1Fired && !state.w1bDone && flattenMinute - m >= 45) {
+        for (const meta of activeSymbols) {
+          if (!finitePositive(signalBarAt(meta.symbol, m)?.close)) {
+            coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${m}`)
+          }
+          if (rollingEntries) {
+            for (let om = 2; om < 29; om += 1) {
+              if (!finitePositive(signalBarAt(meta.symbol, om)?.close)) {
+                coverageGaps.push(`MISSING_OPENING_BAR:${meta.symbol}:m${om}`)
+              }
+            }
+          }
+        }
+      }
+    } else if (isP2EntryMinute) {
+      const state = planner.exportSessionState()
+      if (
+        policy.enableP2Mid &&
+        (rollingEntries || !state.p2Done) &&
+        m < p2LatestEntryExclusive &&
+        openPositions.size === 0
+      ) {
+        const { atr10Bps, dvol10Usd } = planner.exportSignalMetrics()
+        const broadIndex = activeSymbols
+          .map((meta, activeIdx) => ({ meta, activeIdx, dvol: dvol10Usd[activeIdx] ?? 0 }))
+          .filter((entry) => entry.meta.cluster === 'BROAD_INDEX')
+          .toSorted((a, b) =>
+            b.dvol !== a.dvol
+              ? b.dvol - a.dvol
+              : b.meta.symbol > a.meta.symbol
+                ? 1
+                : b.meta.symbol < a.meta.symbol
+                  ? -1
+                  : 0,
+          )
+        const topEtf = broadIndex.length > 0 && broadIndex.every((e) => e.dvol > 0) ? broadIndex[0] : undefined
+        const topNow = topEtf !== undefined ? signalBarAt(topEtf.meta.symbol, m) : null
+        const topPrev =
+          topEtf !== undefined && lookbackMinute >= 0 ? signalBarAt(topEtf.meta.symbol, lookbackMinute) : null
+        if (topEtf !== undefined && finitePositive(topNow?.close) && finitePositive(topPrev?.close)) {
+          const rqBps = (topNow.close / topPrev.close - 1.0) * 1e4
+          if (Math.abs(rqBps) >= policy.p2MidMinReturnBps) {
+            const rankedSemis = activeSymbols
+              .map((meta, activeIdx) => ({
+                meta,
+                activeIdx,
+                score:
+                  meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(atr10Bps[activeIdx] ?? 240.0, 50.0)),
+              }))
+              .filter(
+                ({ meta }) =>
+                  meta.cluster === 'SEMICONDUCTORS' &&
+                  meta.baseHalfSpreadBps <= policy.maxSemiHalfSpreadBps &&
+                  meta.tobUsd >= policy.minTobUsd,
+              )
+              .toSorted((a, b) => (b.score !== a.score ? b.score - a.score : a.activeIdx - b.activeIdx))
+            let validSemiCount = 0
+            for (const semi of rankedSemis) {
+              if (validSemiCount >= 2) break
+              if (!finitePositive(signalBarAt(semi.meta.symbol, m)?.close)) {
+                coverageGaps.push(`MISSING_DECISION_BAR:${semi.meta.symbol}:m${m}`)
+              } else {
+                validSemiCount += 1
+              }
+            }
+          }
+        } else {
+          // Top ETF missing (or no positive dvol baseline): planner falls back to cross-sectional median,
+          // so fail closed on every candidate bar at m and lookbackMinute.
+          for (const meta of activeSymbols) {
+            if (!finitePositive(signalBarAt(meta.symbol, m)?.close)) {
+              coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${m}`)
+            }
+            if (lookbackMinute >= 0 && !finitePositive(signalBarAt(meta.symbol, lookbackMinute)?.close)) {
+              coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${lookbackMinute}`)
+            }
+          }
         }
       }
     }
 
-    const o0 = symbols.map((meta) => barAt(meta.symbol, 0)?.open ?? null)
-    const c0 = symbols.map((meta) => barAt(meta.symbol, 0)?.close ?? null)
-    const val0 = symbols.map((meta) => barAt(meta.symbol, 0) !== null)
-    const cm = symbols.map((meta) => barAt(meta.symbol, m)?.close ?? null)
-    const vm = symbols.map((meta) => barAt(meta.symbol, m)?.volume ?? 0)
-    const valM = symbols.map((meta) => barAt(meta.symbol, m) !== null)
+    const o0 = symbols.map((meta) => signalBarAt(meta.symbol, 0)?.open ?? null)
+    const c0 = symbols.map((meta) => signalBarAt(meta.symbol, 0)?.close ?? null)
+    const val0 = symbols.map((meta) => signalBarAt(meta.symbol, 0) !== null)
+    const cm = symbols.map((meta) => signalBarAt(meta.symbol, m)?.close ?? null)
+    const vm = symbols.map((meta) => signalBarAt(meta.symbol, m)?.volume ?? 0)
+    const valM = symbols.map((meta) => signalBarAt(meta.symbol, m) !== null)
     const c150 = isP2EntryMinute
-      ? symbols.map((meta) => (lookbackMinute >= 0 ? (barAt(meta.symbol, lookbackMinute)?.close ?? null) : null))
+      ? symbols.map((meta) => (lookbackMinute >= 0 ? (signalBarAt(meta.symbol, lookbackMinute)?.close ?? null) : null))
       : undefined
     const val150 = isP2EntryMinute
-      ? symbols.map((meta) => lookbackMinute >= 0 && barAt(meta.symbol, lookbackMinute) !== null)
+      ? symbols.map((meta) => lookbackMinute >= 0 && signalBarAt(meta.symbol, lookbackMinute) !== null)
       : undefined
 
     if (openPositions.size > 0 || pendingEntries.length > 0) {
@@ -1155,7 +1462,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
 
     const orders = planner.onBar(m, {
       totalMinutes: input.totalMinutes,
-      positions: toOpenPositions(openPositions, input.minuteBarsBySymbol, m),
+      positions: toOpenPositions(openPositions, execBarsBySymbol, m),
       o0,
       c0,
       val0,
@@ -1239,7 +1546,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
         if (active === undefined || active.pendingExitReason !== null) continue
-        const currBar = barAt(order.symbol, m)
+        const currBar = execBarAt(order.symbol, m)
         if (winnerHoldExtension && order.tag === 'P2_EXIT') {
           if (active.winnerExtended) continue
           if (isXenonDirectionalWinnerHoldTag(active.order.tag)) {
@@ -1293,7 +1600,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
 
       if (openPositions.has(order.symbol) || pendingEntries.some((p) => p.order.symbol === order.symbol)) continue
       const isP2Order = order.tag.startsWith('P2_')
-      const currBar = barAt(order.symbol, m)
+      const currBar = signalBarAt(order.symbol, m)
       const signalPriceMicros = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : null
 
       const decision = openingAdmission ?? attemptEntry?.(order, m)
@@ -1323,7 +1630,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
 
   // Close any remaining open positions at final available bar.
   for (const [symbol, pos] of orderedPositions()) {
-    const fallbackClose = lastKnownClose.get(symbol)
+    const fallbackClose = lastKnownExecClose.get(symbol)
     if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
       coverageGaps.push(`FORCE_CLOSE_EOD:${symbol}`)
       const fallbackMicros = toMicros(fallbackClose)
@@ -1891,6 +2198,7 @@ export const simulateXenonParityShadow = (
       ).toString(),
       convictionVsActiveIncrementalNetPnlMicros: (convictionTheoreticalNet - approvedTheoreticalNet).toString(),
       v59GatedCoverageGaps: dedupedGatedGaps,
+      v59GatedGapAttribution: summarizeXenonCoverageGaps(dedupedGatedGaps),
       v59GatedTrajectoryLegCount: gatedLegs.length,
       v59GatedTrajectoryGrossPnlMicros: gatedGross.toString(),
       v59GatedTrajectoryFeesMicros: gatedFees.toString(),
@@ -1901,6 +2209,19 @@ export const simulateXenonParityShadow = (
       v59ReentryParity,
     }
   }
+
+  const signalFeed = input.signalFeed ?? 'iex'
+  const executionFeed = input.executionFeed ?? (input.executionMinuteBarsBySymbol !== undefined ? 'sip' : signalFeed)
+  const marketDataCoverage: XenonMarketDataCoverage = {
+    signal: summarizeFeedBarCoverage(input.minuteBarsBySymbol, symbols, input.totalMinutes, signalFeed),
+    execution: summarizeFeedBarCoverage(
+      input.executionMinuteBarsBySymbol ?? input.minuteBarsBySymbol,
+      symbols,
+      input.totalMinutes,
+      executionFeed,
+    ),
+  }
+  const gapAttribution = summarizeXenonCoverageGaps(dedupedCoverageGaps)
 
   const material = {
     schemaVersion: 'bayn.xenon-parity-shadow.v1' as const,
@@ -1919,6 +2240,8 @@ export const simulateXenonParityShadow = (
     missedLegCount,
     extraLiveLegCount,
     coverageGaps: dedupedCoverageGaps,
+    gapAttribution,
+    marketDataCoverage,
     theoreticalGrossPnlMicros: theoreticalGross.toString(),
     theoreticalFeesMicros: theoreticalFees.toString(),
     theoreticalNetPnlMicros: theoreticalNet.toString(),

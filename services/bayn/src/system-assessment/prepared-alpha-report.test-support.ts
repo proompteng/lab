@@ -36,8 +36,7 @@ import {
 import { PreparedAlphaSystemSourceCutSchema, type SystemSourceCut } from './source-cut'
 import { ResearchStrategyEngine } from './strategy-binding'
 
-/** Synthetic source and self-declared report only; successful binding cannot attest an image or economic result. */
-export const preparedAlphaReportFixture = (
+const buildPreparedAlphaReportFixture = (
   options: {
     readonly policy?: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
     readonly changeRecord?: (record: RecordedAlphaBaselinePreparation) => RecordedAlphaBaselinePreparation
@@ -314,5 +313,76 @@ export const preparedAlphaReportFixture = (
     capture,
     calendar,
     receiptFor,
+    descriptor: artifact.descriptor,
+    baseArtifacts: new Map(artifact.artifacts),
+    baseSources: new Set(artifact.sources),
+  }
+}
+
+type PreparedAlphaReportFixtureEntry = ReturnType<typeof buildPreparedAlphaReportFixture>
+const basePreparedFixtureCache = new Map<string, PreparedAlphaReportFixtureEntry>()
+
+/** Synthetic source and self-declared report only; successful binding cannot attest an image or economic result. */
+export const preparedAlphaReportFixture = (
+  options: {
+    readonly policy?: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
+    readonly changeRecord?: (record: RecordedAlphaBaselinePreparation) => RecordedAlphaBaselinePreparation
+    readonly availableAt?: string
+  } = {},
+) => {
+  const policy = options.policy ?? JevResearchPolicy.Candidate
+  const cacheKey = options.changeRecord === undefined ? `${policy}:${options.availableAt ?? 'default'}` : undefined
+  let cached = cacheKey === undefined ? undefined : basePreparedFixtureCache.get(cacheKey)
+  if (cached === undefined) {
+    cached = buildPreparedAlphaReportFixture(options)
+    if (cacheKey !== undefined) basePreparedFixtureCache.set(cacheKey, cached)
+  }
+  const artifacts = new Map(cached.baseArtifacts)
+  const sources = new Set(cached.baseSources)
+  const retain = (value: unknown) => {
+    const text = JSON.stringify(value)
+    const digest = sha256(text)
+    artifacts.set(digest, new TextEncoder().encode(text))
+    return digest
+  }
+  const bind = (
+    value: unknown,
+    overrides: {
+      readonly input?: unknown
+      readonly cut?: SystemSourceCut
+      readonly registration?: SystemRegistration
+    } = {},
+  ) => {
+    const reportFileHash = retain({
+      ...Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(value),
+      reportHash: testHash(value),
+    })
+    const inputFileHash = overrides.input === undefined ? cached.descriptor.inputFileHash : retain(overrides.input)
+    sources.add(reportFileHash)
+    sources.add(inputFileHash)
+    return bindLatencyStressSources(
+      [{ ...cached.descriptor, reportFileHash, inputFileHash }],
+      overrides.registration ?? cached.registration,
+      overrides.cut ?? cached.cut,
+      artifacts,
+      sources,
+    )
+  }
+  return {
+    input: cached.input,
+    prepared: cached.prepared,
+    report: cached.report,
+    bind,
+    observation: cached.observation,
+    at: cached.at,
+    record: cached.record,
+    baseline: cached.baseline,
+    cut: cached.cut,
+    registration: cached.registration,
+    candidate: cached.candidate,
+    definition: cached.definition,
+    capture: cached.capture,
+    calendar: cached.calendar,
+    receiptFor: cached.receiptFor,
   }
 }
