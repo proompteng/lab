@@ -14,6 +14,8 @@ import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
+import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
+import { currentEquityMarketProfile as market } from '../jev/markets'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import {
   AuthorityGenerationStore,
@@ -2580,6 +2582,48 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       let unavailable = false
       const dueMs = Date.parse(f.maximumHoldDueAt)
       let currentAt = utcInstantFromEpochMillis(exitWindowMs - 5_000)
+      const siblingHold = (cycleId: string, side: OrderSide) => {
+        if (baseNative.portfolio.purpose !== JevPurpose.Manage) throw Error('missing fixture portfolio')
+        const symbol = side === OrderSide.Buy ? 'NVDA' : 'QQQ'
+        const quote = {
+          provider: 'alpaca',
+          feed: market.feed,
+          delay_class: market.delayClass,
+          universe_id: market.universeId,
+          universe_symbol_hash: market.universeSymbolHash,
+          schema_version: 1,
+          symbol,
+          source_partition: 0,
+          source_topic: market.sourceTopics.quotes,
+          source_offset: '23',
+          market_session: 'regular',
+          event_at: currentAt,
+          ingested_at: currentAt,
+          bid_price: 100.0999999,
+          ask_price: 100.1000001,
+          bid_size: 100,
+          ask_size: 300,
+        }
+        return {
+          schemaVersion: 'bayn.jev-position-hold.v1' as const,
+          entryDecisionHash: baseNative.portfolio.entryDecisionHash,
+          validUntil: f.maximumHoldDueAt,
+          evidence: {
+            cycleId,
+            protocol: Result.getOrThrow(decodeJevProtocol(protocol)),
+            authorityGenerationHash: generationHash,
+            symbol,
+            sessionDate: f.baseCycle.identity.executionSessionDate,
+            observedAt: currentAt,
+            portfolio: {
+              ...baseNative.portfolio,
+              entryFills: [{ ...baseNative.portfolio.entryFills[0]!, symbol, side, intentId: cycleId }],
+              entryIntentIds: [cycleId],
+            },
+            source: { manifest: {}, rows: { bars: [], quotes: [quote], trades: [] } },
+          },
+        }
+      }
       const scans: string[] = []
       const scanSpy = spyOn(boundExecution, 'executeBoundExecutionCycle').mockImplementation(
         (_input, _preparation, _policy, cycle) =>
@@ -2607,6 +2651,14 @@ describe('Jev timed-exit outage recovery and signaling', () => {
               _tag: 'Wait' as const,
               waitReason: stale ? ('JEV_POSITION_AWAITING_RECONCILIATION' as const) : ('JEV_POSITION_HELD' as const),
               observedAt: currentAt,
+              ...(!stale && (offset === 1_000 || offset === 2_000)
+                ? {
+                    positionHold: siblingHold(
+                      cycle.identity.cycleId,
+                      offset === 1_000 ? OrderSide.Buy : OrderSide.Sell,
+                    ),
+                  }
+                : {}),
               maximumHoldDueAt: utcInstantFromEpochMillis(dueMs + offset),
               maximumHoldExitAt: utcInstantFromEpochMillis(exitWindowMs + offset),
               maximumHoldEvaluatedAt: currentAt,
@@ -2633,6 +2685,32 @@ describe('Jev timed-exit outage recovery and signaling', () => {
             const first = yield* driver.advance
             expect(first.nextWakeAt).toBe(f.maximumHoldExitAt)
             expect(first.result).toMatchObject({ cycle: { identity: { cycleId: ids[0] } } })
+            const timing = { observedAt: currentAt, eventAt: currentAt, ingestedAt: currentAt }
+            const marks = [
+              {
+                ...timing,
+                entryId: ids[1],
+                symbol: 'NVDA',
+                side: 'BUY',
+                priceMicros: '100099999',
+                displayedShares: 100,
+              },
+              {
+                ...timing,
+                entryId: ids[2],
+                symbol: 'QQQ',
+                side: 'SELL',
+                priceMicros: '100100001',
+                displayedShares: 300,
+              },
+            ] as const
+            expect(first.observation.result === 'SUCCESS' && first.observation.positionMarks).toEqual(marks)
+            expect(
+              yield* Schema.decodeUnknownEffect(
+                RetainedAutonomousCyclePassObservationSchema,
+                strictParseOptions,
+              )(first.observation),
+            ).toEqual(first.observation)
             currentAt = utcInstantFromEpochMillis(exitWindowMs - 4_000)
             yield* TestClock.setTime(Date.parse(currentAt))
             yield* driver.advance
@@ -2679,6 +2757,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
               yield* TestClock.setTime(Date.parse(currentAt))
               const pending = yield* driver.advance
               expect(pending.observation).toMatchObject({ result: 'SUCCESS', waitReason: 'BROKER_OBSERVATION_PENDING' })
+              expect(pending.observation).not.toHaveProperty('positionMarks')
               expect(pending.nextDelayMs).toBe(1_000)
             }
           }).pipe(
