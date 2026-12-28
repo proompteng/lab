@@ -797,6 +797,10 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   const useCausalNextOpenMaxHold = causalNextOpenMaxHold || winnerHoldExtension
   const policy = defaultXenonIntradayCorePolicy
   const flattenMinute = input.totalMinutes - policy.hardFlatBeforeCloseMinutes
+  // A hold starts at the modeled entry open. Bar t closes at t+1, the same
+  // boundary the causal arms use for the next-open exit.
+  const lastHoldBar = (entryOpenMinute: number, holdMinutes: number) =>
+    Math.min(flattenMinute, entryOpenMinute + holdMinutes - 1)
   const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
   const p2LatestEntryExclusive = flattenMinute - rollingXenonSchedule.minimumMinutesBeforeFlatten
   let completedP2Baskets = 0
@@ -905,7 +909,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           entryPriceMicros,
           signalPriceMicros: pending.signalPriceMicros,
           stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
-          exitDeadlineMinute: Math.min(flattenMinute, pending.signalMinute + pending.order.maxHoldMinutes),
+          exitDeadlineMinute: lastHoldBar(m, pending.order.maxHoldMinutes),
           winnerExtended: false,
           pendingExitReason: null,
           pendingExitBenchmarkMicros: null,
@@ -1296,7 +1300,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         entryPriceMicros,
         signalPriceMicros,
         stopPriceMicros: order.bracketMicros.stopPriceMicros,
-        exitDeadlineMinute: Math.min(flattenMinute, m + order.maxHoldMinutes),
+        exitDeadlineMinute: lastHoldBar(m + 1, order.maxHoldMinutes),
         winnerExtended: false,
         pendingExitReason: null,
         pendingExitBenchmarkMicros: null,
