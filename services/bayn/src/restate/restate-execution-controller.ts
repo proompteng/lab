@@ -94,7 +94,7 @@ export const executionControllerCommandRetryPolicy = {
 } as const satisfies restate.RetryPolicy
 export const executionControllerInitialTickDelayMs = 0
 export const executionControllerRecoveryTickDelayMs = 30_000
-export const executionControllerDeploymentCompletionPollIntervalMs = 1_000
+export const executionControllerDeploymentCompletionPollIntervalMs = 5_000
 export const executionControllerBrokerReadinessMaximumCycles = 3
 
 export type DeploymentTransitionKind = 'Activate' | 'Rotate'

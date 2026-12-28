@@ -1996,8 +1996,8 @@ spec:
             path: ${{ vars.outPath }}
         - uses: copy
           config:
-            inPath: ${{ vars.srcPath }}/argocd/applications/bayn
-            outPath: ${{ vars.outPath }}/argocd/applications/bayn
+            inPath: ${{ vars.srcPath }}
+            outPath: ${{ vars.outPath }}
         - uses: yaml-parse
           as: baynDeployment
           config:

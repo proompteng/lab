@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: bayn-telemetry
   annotations:
-    argocd.argoproj.io/sync-wave: "-5"
+    argocd.argoproj.io/sync-wave: "-3"
   labels:
     app.kubernetes.io/name: bayn-telemetry
     app.kubernetes.io/part-of: bayn
@@ -105,7 +105,7 @@ kind: Service
 metadata:
   name: bayn-telemetry
   annotations:
-    argocd.argoproj.io/sync-wave: "-6"
+    argocd.argoproj.io/sync-wave: "-4"
 spec:
   selector:
     app.kubernetes.io/name: bayn-telemetry
@@ -132,7 +132,7 @@ kind: NetworkPolicy
 metadata:
   name: bayn-telemetry
   annotations:
-    argocd.argoproj.io/sync-wave: "-6"
+    argocd.argoproj.io/sync-wave: "-4"
 spec:
   podSelector:
     matchLabels:
@@ -196,7 +196,7 @@ kind: NetworkPolicy
 metadata:
   name: bayn-telemetry-clients
   annotations:
-    argocd.argoproj.io/sync-wave: "-6"
+    argocd.argoproj.io/sync-wave: "-4"
 spec:
   podSelector:
     matchExpressions:

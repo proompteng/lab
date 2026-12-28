@@ -1468,8 +1468,8 @@ describe('native Restate execution controller', () => {
       abortTimeout: 30_000,
     })
     expect(executionControllerDeploymentRotationBoundMs(30_000)).toBe(480_000)
-    expect(executionControllerDeploymentCompletionPollIntervalMs).toBe(1_000)
-    expect(executionControllerDeploymentCompletionMaximumAttempts(30_000)).toBe(421)
+    expect(executionControllerDeploymentCompletionPollIntervalMs).toBe(5_000)
+    expect(executionControllerDeploymentCompletionMaximumAttempts(30_000)).toBe(85)
     expect(executionControllerDeploymentHandlerTimeouts(30_000)).toEqual({
       inactivityTimeout: 480_000,
       abortTimeout: 30_000,

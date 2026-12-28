@@ -7,7 +7,7 @@ metadata:
   name: bayn-glitchtip-dsns
   namespace: bayn
   annotations:
-    argocd.argoproj.io/sync-wave: "-6"
+    argocd.argoproj.io/sync-wave: "-2"
 data:
   bayn: http://591bd90be7b84b22856ec7c1bd456ec2@glitchtip-web.glitchtip.svc.cluster.local/1
   bayn-execution: http://8731b10507a04c029414026eff307d5f@glitchtip-web.glitchtip.svc.cluster.local/3
