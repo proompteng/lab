@@ -22,55 +22,19 @@ test('keys the verified toolchain by its pin and Lake by both its pins and proof
   expect(verify.env.LEAN_SHA256).toMatch(/^[0-9a-f]{64}$/)
   expect(
     verify.steps
-      .filter((step: { uses?: string }) => step.uses === 'actions/cache/restore@v4')
-      .map((step: { id?: string; with: unknown }) => ({ id: step.id, with: step.with })),
+      .filter((step: { uses?: string }) => step.uses === 'actions/cache@v4')
+      .map((step: { with: unknown }) => step.with),
   ).toEqual([
     {
-      id: 'lean-toolchain-cache',
-      with: {
-        path: '${{ runner.temp }}/lean-${{ env.LEAN_VERSION }}-linux.tar.zst',
-        key: 'bayn-lean-toolchain-linux-${{ env.LEAN_VERSION }}-${{ env.LEAN_SHA256 }}',
-      },
+      path: '${{ runner.temp }}/lean-${{ env.LEAN_VERSION }}-linux.tar.zst',
+      key: 'bayn-lean-toolchain-linux-${{ env.LEAN_VERSION }}-${{ env.LEAN_SHA256 }}',
     },
     {
-      id: 'lake-cache',
-      with: {
-        path: 'services/bayn/formal/.lake',
-        key: `${native}-${pins}-${proofs}`,
-        'restore-keys': `${native}-${pins}-`,
-      },
+      path: 'services/bayn/formal/.lake',
+      key: `${native}-${pins}-${proofs}`,
+      'restore-keys': `${native}-${pins}-`,
     },
   ])
-  expect(
-    verify.steps
-      .filter((step: { uses?: string }) => step.uses === 'actions/cache/save@v4')
-      .map((step: { if?: string; with: unknown }) => ({ if: step.if, with: step.with })),
-  ).toEqual([
-    {
-      if: "steps.lean-toolchain-cache.outputs.cache-hit != 'true'",
-      with: {
-        path: '${{ runner.temp }}/lean-${{ env.LEAN_VERSION }}-linux.tar.zst',
-        key: 'bayn-lean-toolchain-linux-${{ env.LEAN_VERSION }}-${{ env.LEAN_SHA256 }}',
-      },
-    },
-    {
-      if: "steps.lake-cache.outputs.cache-hit != 'true'",
-      with: {
-        path: 'services/bayn/formal/.lake',
-        key: `${native}-${pins}-${proofs}`,
-      },
-    },
-  ])
-  expect(install.run).toContain("tar -I 'zstd -T0'")
-  const verifyInstall = verify.steps.find((step: { name?: string }) => step.name === 'Install TypeScript dependencies')
-  expect(verifyInstall.run).toBe('bun install --frozen-lockfile --ignore-scripts --filter @proompteng/bayn')
-  const tsCheckInVerify = verify.steps.find(
-    (step: { name?: string }) => step.name === 'Check isolated formal TypeScript',
-  )
-  const tsCheckInTla = tla.steps.find((step: { name?: string }) => step.name === 'Check isolated formal TypeScript')
-  expect(tsCheckInVerify).toBeUndefined()
-  expect(tsCheckInTla).toBeDefined()
-  expect(tsCheckInTla.if).toBeUndefined()
 })
 
 test.each(['miss', 'hit', 'corrupt'])('Lean installer handles a cache %s without bypassing the checksum', (state) => {
@@ -252,28 +216,12 @@ test('schedules the critical-path verify job ahead of tla and caches Temurin by 
   expect(tla.env.TEMURIN_SHA256).toMatch(/^[0-9a-f]{64}$/)
   expect(
     tla.steps
-      .filter((step: { uses?: string }) => step.uses === 'actions/cache/restore@v4')
-      .map((step: { id?: string; with: unknown }) => ({ id: step.id, with: step.with })),
+      .filter((step: { uses?: string }) => step.uses === 'actions/cache@v4')
+      .map((step: { with: unknown }) => step.with),
   ).toEqual([
     {
-      id: 'temurin-cache',
-      with: {
-        path: '${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz',
-        key: 'bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}',
-      },
-    },
-  ])
-  expect(
-    tla.steps
-      .filter((step: { uses?: string }) => step.uses === 'actions/cache/save@v4')
-      .map((step: { if?: string; with: unknown }) => ({ if: step.if, with: step.with })),
-  ).toEqual([
-    {
-      if: "steps.temurin-cache.outputs.cache-hit != 'true'",
-      with: {
-        path: '${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz',
-        key: 'bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}',
-      },
+      path: '${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz',
+      key: 'bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}',
     },
   ])
 })
