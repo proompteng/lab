@@ -174,7 +174,12 @@ test('bayn-intraday-shadow network policy allows only Restate ingress and least-
       to: [
         {
           namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'torghut' } },
-          podSelector: { matchLabels: { 'clickhouse.altinity.com/chi': 'torghut-clickhouse' } },
+          podSelector: {
+            matchLabels: {
+              'clickhouse.altinity.com/chi': 'torghut-clickhouse',
+              'clickhouse.altinity.com/cluster': 'default',
+            },
+          },
         },
       ],
       ports: [{ port: 8123, protocol: 'TCP' }],
@@ -188,5 +193,27 @@ test('bayn-intraday-shadow network policy allows only Restate ingress and least-
       },
     ],
     ports: [{ port: 8080, protocol: 'TCP' }],
+  })
+})
+
+test('archive ingress admits only the Bayn daily worker on the ClickHouse HTTP port', () => {
+  const file = 'bayn-intraday-shadow-networkpolicy.yaml'
+  expect(read('../torghut/clickhouse/kustomization.yaml').resources).toContain(file)
+  const service = read('../torghut/clickhouse/clickhouse-service.yaml')
+  const ingress = read('../torghut/clickhouse/' + file)
+  expect(ingress.spec).toEqual({
+    podSelector: { matchLabels: service.spec.selector },
+    policyTypes: ['Ingress'],
+    ingress: [
+      {
+        from: [
+          {
+            namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'bayn' } },
+            podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } },
+          },
+        ],
+        ports: [{ port: 8123, protocol: 'TCP' }],
+      },
+    ],
   })
 })

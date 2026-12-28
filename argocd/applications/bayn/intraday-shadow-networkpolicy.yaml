@@ -53,6 +53,7 @@ spec:
           podSelector:
             matchLabels:
               clickhouse.altinity.com/chi: torghut-clickhouse
+              clickhouse.altinity.com/cluster: default
       ports:
         - port: 8123
           protocol: TCP
