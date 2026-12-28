@@ -127,6 +127,7 @@ test('retains fresh shallow marks for risk and certifies only full exit-side dep
         eventAt: long ? at('01') : at('06'),
         ingestedAt: long ? at('03') : at('06'),
         priceMicros: long ? '100001000' : '100030000',
+        oppositePriceMicros: long ? '100030000' : '100001000',
         displayedShares: 4,
         stillDisplayed: true,
       },

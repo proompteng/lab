@@ -2697,6 +2697,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
                 symbol: 'NVDA',
                 side: 'BUY',
                 priceMicros: '100099999',
+                oppositePriceMicros: '100100001',
                 displayedShares: 100,
               },
               {
@@ -2705,6 +2706,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
                 symbol: 'QQQ',
                 side: 'SELL',
                 priceMicros: '100100001',
+                oppositePriceMicros: '100099999',
                 displayedShares: 300,
               },
             ] as const

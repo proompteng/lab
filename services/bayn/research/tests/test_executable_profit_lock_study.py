@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from bayn_research.jev import executable_profit_lock_study as epl
+
+BASE_NS = 1_798_471_800_000_000_000  # 2026-12-28T15:30:00Z
+
+
+def _pt(sec: int, price_micros: int, opp_micros: int | None = None, shares: int = 300) -> epl.QuoteTracePoint:
+    tick = BASE_NS + sec * 1_000_000_000
+    return epl.QuoteTracePoint(
+        tick_ns=tick,
+        event_ns=tick - 100_000_000,
+        ingest_ns=tick - 50_000_000,
+        price_micros=price_micros,
+        opposite_price_micros=opp_micros,
+        displayed_shares=shares,
+    )
+
+
+def test_is_tight_two_sided_quote_micros_exact_boundary() -> None:
+    assert epl.is_tight_two_sided_quote_micros(99_925_000, 100_075_000, 15) is True
+    assert epl.is_tight_two_sided_quote_micros(99_924_999, 100_075_000, 15) is False
+    assert epl.is_tight_two_sided_quote_micros(137_000_000, 138_210_000, 15) is False
+    assert epl.is_tight_two_sided_quote_micros(100_000_000, 99_990_000, 15) is False
+    assert epl.is_tight_two_sided_quote_micros(0, 100_000_000, 15) is False
+
+
+def test_wide_stub_rejected_for_peak_and_stop_trigger() -> None:
+    quotes = [
+        _pt(4_500, 141_400_000, 141_420_000),
+        _pt(4_506, 141_400_000, 141_420_000),
+        _pt(4_512, 141_400_000, 141_420_000),
+        _pt(4_518, 141_400_000, 141_420_000),
+        _pt(4_600, 137_000_000, 138_210_000),  # 87.9bp stub
+        _pt(4_606, 145_000_000, 146_000_000),  # wide fake spike
+        _pt(4_612, 141_300_000, 141_320_000),
+    ]
+    res = epl.evaluate_executable_profit_lock(
+        side="LONG",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=quotes,
+    )
+    assert res is not None
+    assert res.rejected_wide_spread_samples == 2
+    assert res.tight_samples == 5
+    assert res.armed_stop_micros == 140_700_000
+    assert res.triggered_tick_ns is None
+
+
+def test_sustained_peak_rejects_single_tick_spike_and_gaps() -> None:
+    spike = [
+        _pt(4_500, 140_200_000, 140_220_000),
+        _pt(4_506, 141_500_000, 141_520_000),
+        _pt(4_512, 140_200_000, 140_220_000),
+        _pt(4_518, 140_200_000, 140_220_000),
+    ]
+    r_spike = epl.evaluate_executable_profit_lock(
+        side="LONG",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=spike,
+    )
+    assert r_spike is not None
+    assert r_spike.armed_tick_ns is None
+    assert r_spike.sustained_peak_gross_micros == 40_000_000
+
+    gap = [
+        _pt(4_500, 141_000_000, 141_020_000),
+        _pt(4_516, 141_000_000, 141_020_000),
+    ]
+    r_gap = epl.evaluate_executable_profit_lock(
+        side="LONG",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=gap,
+    )
+    assert r_gap is not None
+    assert r_gap.sustained_peak_gross_micros is None
+
+
+def test_long_and_short_gap_fill_causality_and_determinism() -> None:
+    core = [
+        _pt(4_500, 140_840_000, 140_860_000),
+        _pt(4_506, 140_840_000, 140_860_000),
+        _pt(4_512, 140_840_000, 140_860_000),
+        _pt(4_518, 140_840_000, 140_860_000),
+        _pt(4_600, 141_400_000, 141_420_000),
+        _pt(4_606, 141_400_000, 141_420_000),
+        _pt(4_612, 141_400_000, 141_420_000),
+        _pt(4_618, 141_400_000, 141_420_000),
+        _pt(4_700, 140_650_000, 140_670_000, shares=150),
+    ]
+    before = epl.evaluate_executable_profit_lock(
+        side="LONG",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=core,
+    )
+    after = epl.evaluate_executable_profit_lock(
+        side="LONG",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=[*core, _pt(4_750, 145_000_000, 145_020_000)],
+    )
+    assert before is not None
+    assert after is not None
+    assert before.samples == 9
+    assert after.samples == 10
+    assert (
+        before.tight_samples,
+        before.rejected_wide_spread_samples,
+        before.missing_spread_samples,
+        before.sustained_peak_gross_micros,
+        before.armed_tick_ns,
+        before.armed_stop_micros,
+        before.final_stop_micros,
+        before.ratchet_update_count,
+        before.triggered_tick_ns,
+        before.triggered_stop_micros,
+        before.triggered_fill_micros,
+        before.triggered_full_size_confirmed,
+        before.triggered_gross_micros,
+    ) == (
+        after.tight_samples,
+        after.rejected_wide_spread_samples,
+        after.missing_spread_samples,
+        after.sustained_peak_gross_micros,
+        after.armed_tick_ns,
+        after.armed_stop_micros,
+        after.final_stop_micros,
+        after.ratchet_update_count,
+        after.triggered_tick_ns,
+        after.triggered_stop_micros,
+        after.triggered_fill_micros,
+        after.triggered_full_size_confirmed,
+        after.triggered_gross_micros,
+    )
+    assert before.armed_stop_micros == 140_420_000
+    assert before.final_stop_micros == 140_700_000
+    assert before.triggered_fill_micros == 140_650_000
+    assert before.triggered_full_size_confirmed is False
+    assert before.triggered_gross_micros == 130_000_000
+
+    short_res = epl.evaluate_executable_profit_lock(
+        side="SHORT",
+        entry_notional_micros=200 * 140_000_000,
+        quantity_atoms=200 * epl.QUANTITY_SCALE,
+        entry_completed_ns=BASE_NS,
+        first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+        quotes=[
+            _pt(4_500, 138_600_000, 138_580_000),
+            _pt(4_506, 138_600_000, 138_580_000),
+            _pt(4_512, 138_600_000, 138_580_000),
+            _pt(4_518, 138_600_000, 138_580_000),
+            _pt(4_600, 139_350_000, 139_330_000),
+        ],
+    )
+    assert short_res is not None
+    assert short_res.armed_stop_micros == 139_300_000
+    assert short_res.triggered_fill_micros == 139_350_000
+    assert short_res.triggered_gross_micros == 130_000_000
+    assert short_res.triggered_full_size_confirmed is True
+
+
+def test_fail_closed_and_markdown_rendering() -> None:
+    valid = _pt(4_500, 140_500_000, 140_520_000)
+    assert (
+        epl.evaluate_executable_profit_lock(
+            side="LONG",
+            entry_notional_micros=200 * 140_000_000,
+            quantity_atoms=200 * epl.QUANTITY_SCALE,
+            entry_completed_ns=BASE_NS,
+            first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+            quotes=[valid, valid],
+        )
+        is None
+    )
+    assert (
+        epl.evaluate_executable_profit_lock(
+            side="LONG",
+            entry_notional_micros=200 * 140_000_000,
+            quantity_atoms=200 * epl.QUANTITY_SCALE,
+            entry_completed_ns=BASE_NS,
+            first_exit_ns=BASE_NS + 9_000 * 1_000_000_000,
+            quotes=[_pt(4_500, 140_550_000, 140_500_000)],
+        )
+        is None
+    )
+    stub_arm = {
+        "candidateDailyUsd": 1.0,
+        "deltaDailyUsd": 0.5,
+        "deltaSharpe": 0.1,
+        "triggers": 2,
+    }
+    stub_panel = {"completeDays": 10, "trades": 20, "arms": {"BASE": stub_arm}}
+    metrics = {
+        "verdict": "SHADOW_CANDIDATE_NOT_5X_LIVE",
+        "equityUsd": epl.EQUITY_USD,
+        "panels": {
+            "DEV_SIP_5M_2016_2023": stub_panel,
+            "DEV_SIP_1M_2024_2025": stub_panel,
+            "CHRON_TEST_SIP_1M_2026": stub_panel,
+            "CHRON_TEST_HFT_5S_2026": stub_panel,
+        },
+    }
+    md = epl._render_markdown(metrics)
+    assert "SHADOW_CANDIDATE_NOT_5X_LIVE" in md
+    assert json.dumps(metrics, sort_keys=True)
+    with pytest.raises(ValueError, match="strictly positive"):
+        epl._ceil_div_signed(1, 0)
