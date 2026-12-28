@@ -20,6 +20,7 @@ import {
   OrderStatus,
   OrderType,
   RiskOutcome,
+  TerminalOutcome,
   TimeInForce,
   isBracketProtection,
   isEquityShortProtection,
@@ -139,6 +140,7 @@ const canReconcileExit = (
 }
 
 const hasExactReplacementProtection = (input: {
+  readonly closeDue: boolean
   readonly state: ReconciliationPassResult['brokerState']
   readonly exits: readonly Order[]
   readonly disposals: readonly Order[]
@@ -160,7 +162,6 @@ const hasExactReplacementProtection = (input: {
   const owner = protective.find((record) => record.intent.intentId === ownerIntentId)
   if (
     owner === undefined ||
-    owner.intent.state !== IntentState.Acknowledged ||
     owner.intent.protection === undefined ||
     isBracketProtection(owner.intent.protection) ||
     owner.intent.accountId !== state.account.accountId ||
@@ -221,9 +222,32 @@ const hasExactReplacementProtection = (input: {
     ) {
       return false
     }
-    return true
+    if (owner.intent.state === IntentState.Acknowledged) return true
+    // A terminal OCO parent does not settle its broker-generated stop. Only a
+    // mandatory close can retire that independently verified surviving child.
+    if (
+      !input.closeDue ||
+      owner.intent.state !== IntentState.Terminal ||
+      owner.intent.terminalOutcome !== TerminalOutcome.Canceled ||
+      activeLimit !== undefined ||
+      activeStop === undefined
+    )
+      return false
+    const parent = owned.find((order) => order.brokerOrderId === activeStop.parentBrokerOrderId)
+    return (
+      parent !== undefined &&
+      parent.intentId === ownerIntentId &&
+      parent.clientOrderId === owner.intent.clientOrderId &&
+      parent.accountId === owner.intent.accountId &&
+      parent.parentBrokerOrderId === undefined &&
+      parent.orderType === OrderType.Limit &&
+      parent.status === OrderStatus.Canceled &&
+      parent.quantityAtoms === owner.intent.quantityAtoms &&
+      ownerQuantityAtoms - BigInt(parent.filledQuantityAtoms) - BigInt(activeStop.filledQuantityAtoms) === inventory &&
+      freshExitEvidence(state, [parent], now, maxAgeMs)
+    )
   }
-  if (isStopProtection(owner.intent.protection)) {
+  if (owner.intent.state === IntentState.Acknowledged && isStopProtection(owner.intent.protection)) {
     const [activeStop] = active
     return (
       active.length === 1 &&
@@ -580,6 +604,7 @@ export const advancePositionProtection = (request: {
       const replacementProtected =
         consumed.length > 0 &&
         hasExactReplacementProtection({
+          closeDue: request.closeDue,
           state,
           exits,
           disposals: consumed,

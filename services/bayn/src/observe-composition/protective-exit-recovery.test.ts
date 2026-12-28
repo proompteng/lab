@@ -1434,6 +1434,40 @@ describe('protective exit and flat-at-close recovery', () => {
     }
   })
 
+  test.each([false, true])(
+    'at close only a linked stop can outlive a canceled replacement parent (short=%s)',
+    async (short) => {
+      const at = '2026-09-04T19:56:00.000Z'
+      const { fx, entry, old, next, rec, pair } = await brokerMatrix(short, at)
+      const canceled = rec({ ...next.intent, state: IntentState.Terminal }, TerminalOutcome.Canceled)
+      const prior = pair(old, 'first', BrokerOrderStatus.Canceled, BrokerOrderStatus.Canceled, 40, 0)
+      const current = pair(canceled, 'rest', BrokerOrderStatus.Canceled, BrokerOrderStatus.New, 10, 0, 50)
+      const [parent, stop] = current.orders
+      for (const scenario of ['close', 'hold', 'unlinked', 'stale', 'lag', 'lookup-only']) {
+        const cancels: string[] = []
+        const observed = scenario === 'stale' ? { ...parent, observedAt: fx.baseAt } : parent
+        const child = scenario === 'unlinked' ? { ...stop, parentBrokerOrderId: 'other' } : stop
+        const orders = [fx.makeEntryOrder(at, OrderStatus.Filled, shares(100)), ...prior.orders, observed, child]
+        const positions = [fx.makePosition(at, shares(scenario === 'lag' ? 60 : 50))]
+        const result = await run(fx, {
+          at,
+          reconciliation: fx.makeRecon(at, positions, orders, [prior.group, current.group]),
+          closeDue: scenario !== 'hold',
+          recoveryOnly: scenario === 'lookup-only',
+          protective: [entry, old, canceled],
+          cancels,
+        })
+        if (scenario === 'close') expectCancellation(result, cancels, stop, at)
+        else {
+          expect(cancels, scenario).toEqual([])
+          expect(result, scenario).toEqual(
+            wait(at, scenario === 'lookup-only' ? 'PROTECTION_CANCEL_PENDING' : 'PROTECTION_AWAITING_RECONCILIATION'),
+          )
+        }
+      }
+    },
+  )
+
   test('90-case protected-state close cancellation matrix passes across long and short', async () => {
     for (const short of [false, true]) {
       const t = '2026-09-04T19:56:00.000Z'
