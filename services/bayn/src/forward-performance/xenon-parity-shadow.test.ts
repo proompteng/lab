@@ -2960,6 +2960,19 @@ describe('paired v59 attribution validity regressions', () => {
     expect(BigInt(positiveSummary.gatedConcentration.deltaExcludingTopSymbolMicros!)).toBeGreaterThan(0n)
     expect(positiveSummary.verdict).toBe('POSITIVE_INCREMENTAL_EDGE')
 
+    const missingDay = Result.getOrThrow(
+      summarizeXenonV59PairedEvidence(positiveReceipts.slice(0, 4), { unavailableSessionDates: [dates[4]!] }),
+    )
+    expect(missingDay).toMatchObject({
+      totalSessions: 5,
+      pairedMeasuredSessions: 4,
+      partialOrIncompleteSessions: 1,
+      verdict: 'INSUFFICIENT_PAIRED_EVIDENCE',
+    })
+    expect(
+      Result.isFailure(summarizeXenonV59PairedEvidence(positiveReceipts, { unavailableSessionDates: [dates[4]!] })),
+    ).toBe(true)
+
     // Only the first day has static gains. Better delayed entries give the other days gated gains.
     const improved = makeDelayedLossBars(-0.001, 0)
     const staticOneDay = Result.getOrThrow(

@@ -2682,7 +2682,7 @@ const pairedBookNet = (legs: readonly XenonTheoreticalLeg[], date: string | null
 
 export const summarizeXenonV59PairedEvidence = (
   receipts: readonly XenonParityShadowReceipt[],
-  options?: { readonly minPairedSessions?: number },
+  options?: { readonly minPairedSessions?: number; readonly unavailableSessionDates?: readonly string[] },
 ): Result.Result<XenonV59PairedEvidenceSummary, XenonParityError> => {
   const minPairedSessions = options?.minPairedSessions ?? DEFAULT_MIN_PAIRED_SESSIONS
   if (!Number.isInteger(minPairedSessions) || minPairedSessions < 1) {
@@ -2694,13 +2694,15 @@ export const summarizeXenonV59PairedEvidence = (
     )
     .toSorted((a, b) => compareCodePoint(a.sessionDate, b.sessionDate))
 
-  if (new Set(v59Receipts.map((row) => row.sessionDate)).size !== v59Receipts.length) {
+  const unavailable = options?.unavailableSessionDates ?? []
+  const dates = [...v59Receipts.map((row) => row.sessionDate), ...unavailable]
+  if (new Set(dates).size !== dates.length) {
     return Result.fail({ _tag: 'XenonParityError', message: 'Repeated v59 session date' })
   }
   let pairedMeasuredSessions = 0
   let cleanNoSignalSessions = 0
   let v59BlockedNoTradeSessions = 0
-  let partialOrIncompleteSessions = 0
+  let partialOrIncompleteSessions = unavailable.length
   let positiveIncrementalSessions = 0
   let negativeIncrementalSessions = 0
   let flatIncrementalSessions = 0
@@ -2729,7 +2731,7 @@ export const summarizeXenonV59PairedEvidence = (
     if (
       approval === null ||
       receipt.status === 'INCOMPLETE' ||
-      approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
+      (approval.pairedEvidenceStatus !== 'MEASURED' && approval.pairedEvidenceStatus !== 'NO_EVALUATED_CANDIDATES') ||
       approval.preFilterBlockedCount > 0 ||
       approval.v59GatedCoverageGaps.length > 0
     ) {
@@ -2847,7 +2849,7 @@ export const summarizeXenonV59PairedEvidence = (
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
     minPairedSessions,
-    totalSessions: v59Receipts.length,
+    totalSessions: dates.length,
     pairedMeasuredSessions,
     cleanNoSignalSessions,
     v59BlockedNoTradeSessions,
