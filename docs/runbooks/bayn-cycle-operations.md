@@ -243,8 +243,9 @@ no-trade records remain readable for investigation; reading one grants no permis
    `routing.requestDispatchedAt` is non-null, `waiting_response` marks Undici `onRequestStart` before wire writes,
    and `last_response_wait_ms` absorbs event-loop stalls); `bayn.alpaca.mutation.body` and
    `broker.mutation.response_observed_at` / `after_response_ms` measure application body completion and monotonic
-   post-response classification plus projection invalidation; durable `routing.{startedAt, requestDispatchedAt,
-   completedAt}` and `SUBMIT_ACCEPTED.occurred_at` remain wall-clock boundaries that exclude final-authorization
+   post-response classification plus projection invalidation. The durable routing timestamps
+   `startedAt`, `requestDispatchedAt` and `completedAt`, along with `SUBMIT_ACCEPTED.occurred_at`,
+   remain wall-clock boundaries that exclude final-authorization
    and receipt commit. Reconcile an interrupted or unknown response through durable recovery before considering
    another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
