@@ -1,4 +1,4 @@
-import { TerminalOutcome } from '@/src/execution/contracts'
+import { OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from '@/src/jev/portfolio-risk-allocator'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import { before, type AuditSession } from '@/tools/reports/live-profitability/evidence'
@@ -45,8 +45,9 @@ export const measureRollingClusterShadow = ({
     strategyProtocol,
     rollingIntents: rolling.length,
   } as const
-  const unavailable = (reason: string) =>
-    ({ ...identity, status: 'UNAVAILABLE', reason, pairedDeltaMicros: null, matchedNetRealizedMicros: null }) as const
+  const unpriced = (reason: string) =>
+    ({ status: 'UNAVAILABLE', reason, pairedDeltaMicros: null, matchedNetRealizedMicros: null }) as const
+  const unavailable = (reason: string) => ({ ...identity, ...unpriced(reason) })
   if (
     program === undefined ||
     clocks?.strategyProtocol !== strategyProtocol ||
@@ -119,6 +120,7 @@ export const measureRollingClusterShadow = ({
     return unavailable('UNATTRIBUTED_FILLS')
 
   let pairedDelta = 0n
+  let firstOnlyDelta = 0n
   const last = new Map<PortfolioRiskCluster, string>()
   const intents = []
   for (const { entry, createdAt, cluster } of selected.sort((a, b) =>
@@ -144,12 +146,27 @@ export const measureRollingClusterShadow = ({
         episode.entered.some((f) => before(f.at, createdAt) || !entry.orderIds.includes(f.orderId)) ||
         episode.exited.some((f) => {
           const order = orders.get(f.orderId)
-          return (
+          if (
             order === undefined ||
             order.symbol !== entry.symbol ||
             order.side === entry.side ||
-            (order.entryId !== null && order.entryId !== entry.id) ||
-            (order.parentId !== null && !entry.orderIds.includes(order.parentId))
+            (order.entryId !== null && order.entryId !== entry.id)
+          )
+            return true
+          if (order.parentId === null || entry.orderIds.includes(order.parentId)) return false
+          // A standalone OCO stop names the protective profit limit as its parent.
+          const parent = orders.get(order.parentId)
+          return (
+            !order.protective ||
+            order.type !== OrderType.StopLimit ||
+            order.entryId !== entry.id ||
+            parent === undefined ||
+            !parent.protective ||
+            parent.type !== OrderType.Limit ||
+            parent.parentId !== null ||
+            parent.entryId !== entry.id ||
+            parent.symbol !== order.symbol ||
+            parent.side !== order.side
           )
         }) ||
         episode.exited.reduce((n, f) => n + BigInt(f.quantityAtoms), 0n) !== BigInt(entry.filledQuantityAtoms) ||
@@ -160,7 +177,9 @@ export const measureRollingClusterShadow = ({
     const gross = fills.reduce((n, f) => n + BigInt(f.realizedMicros!), 0n)
     const directFees = fills.reduce((n, f) => n + BigInt(f.feeMicros), 0n)
     const skipped = previous !== undefined
-    if (skipped) pairedDelta += directFees - gross
+    const avoided = directFees - gross
+    if (skipped) pairedDelta += avoided
+    if (intents.length > 0) firstOnlyDelta += avoided
     intents.push({
       createdAt,
       symbol: entry.symbol,
@@ -173,15 +192,24 @@ export const measureRollingClusterShadow = ({
       directFeesMicros: directFees.toString(),
     })
   }
+  const measured = (delta: bigint) => ({
+    status: 'MEASURED' as const,
+    matchedNetRealizedMicros: (BigInt(netRealizedMicros) + delta).toString(),
+    pairedDeltaMicros: delta.toString(),
+  })
+  // Only the session-wide control needs a unique first intent across clusters.
+  const [first, second] = intents
   return {
     ...identity,
-    status: 'MEASURED' as const,
+    ...measured(pairedDelta),
+    firstIntentOnly:
+      first !== undefined && second !== undefined && !before(first.createdAt, second.createdAt)
+        ? unpriced('AMBIGUOUS_INTENT_ORDER')
+        : measured(firstOnlyDelta),
     intents,
     skippedIntents: intents.filter((i) => i.skipped).length,
     skippedFilled: intents.filter((i) => i.skipped && i.filledQuantityAtoms !== '0').length,
     actualNetRealizedMicros: netRealizedMicros,
     unallocatedPostedFeesMicros,
-    matchedNetRealizedMicros: (BigInt(netRealizedMicros) + pairedDelta).toString(),
-    pairedDeltaMicros: pairedDelta.toString(),
   }
 }

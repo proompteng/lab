@@ -3,16 +3,18 @@ import { Result } from 'effect'
 import { canonicalHashV1Result } from '@/src/hash'
 import type { openingHistory } from './intraday-shadow/market'
 
-export type OpeningHistory = NonNullable<Effect.Success<ReturnType<typeof openingHistory>>>
+export type OpeningHistory = Effect.Success<ReturnType<typeof openingHistory>>
+type OpeningBars = Extract<OpeningHistory, { readonly prior: readonly unknown[] }>
 export type OpeningCapture = {
   readonly sessionDate: string
   readonly sourceRevision: string
 } & (
-  | { readonly status: 'READY'; readonly history: OpeningHistory; readonly historyHash: string }
-  | { readonly status: 'READ_FAILED' | 'CLOSED' | 'LATE' }
+  | { readonly status: 'READY'; readonly history: OpeningBars; readonly historyHash: string }
+  | Extract<OpeningHistory, { readonly status: 'CLOSED' }>
+  | { readonly status: 'READ_FAILED' | 'LATE' }
 )
 
-export const historyDigest = (history: OpeningHistory) => Result.getOrThrow(canonicalHashV1Result(history))
+export const historyDigest = (history: OpeningBars) => Result.getOrThrow(canonicalHashV1Result(history))
 
 export const summarizeCapture = (capture: OpeningCapture) => {
   if (capture.status !== 'READY') return capture

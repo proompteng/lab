@@ -5,7 +5,12 @@ import { TestClock } from 'effect/testing'
 import { prepareOpeningHedge, replayOpeningHedge } from '../../tools/jev/opening-hedge'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { prepareObservePlanner } from '../observe-composition/decision-builder'
-import { recordedPlanMatches } from '../shadow-decision-contract/streaming-pricing-verification'
+import { matchedCommittedTargetFixture } from '../intraday-replay/matched-entry.test-support'
+import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
+import {
+  recordedPlanMatches,
+  streamingPricingEvidenceIssues,
+} from '../shadow-decision-contract/streaming-pricing-verification'
 import { decodeTargetPlanResult, planTargets, TargetPlanReason, TargetPlanStatus } from '../target-planner'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
@@ -54,7 +59,12 @@ import {
   v59EquityPolicyHash,
 } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
-import { compareJevEntryWithEvidenceShadow, compileJevEntry, loadNativeEntryObservation } from './runtime'
+import {
+  compareJevEntryWithEvidenceShadow,
+  compileJevEntry,
+  jevPricingQuery,
+  loadNativeEntryObservation,
+} from './runtime'
 import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
@@ -568,6 +578,93 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.getOrThrow(reproduceJevTradingSignalBatch(payload, stored)).batchId).toBe(plan.batchId)
     delete payload.trailing5sTradeBuckets
     expect(Result.isFailure(reproduceJevTradingSignalBatch(payload, stored))).toBe(true)
+  })
+
+  test('verifies execution tape independently of the earlier Jev signal after price compaction', async () => {
+    const fixture = makeV59Fixture({ minute: 180, shortAllowed: false, previousBucket: true })
+    const batch = await runV59BatchWithStubClient(fixture, (_symbol, request) =>
+      Effect.succeed(makeV59Response(request)),
+    )
+    const target = Result.getOrThrow(
+      decideJevEntry({
+        observation: fixture.observation.payload,
+        batchPlan: batch.plan,
+        batchResult: batch.batchResult,
+        decidedAt: batch.decidedAt,
+      }),
+    )
+    const symbol = target.selectedSymbols[0]!
+    expect(target.selectedSymbols).toHaveLength(1)
+    const query = Result.getOrThrow(
+      jevPricingQuery(
+        fixture.draft,
+        fixture.protocol,
+        fixture.query.calendar,
+        target.decidedAt,
+        target.selectedSymbols,
+      ),
+    )
+    const quote = fixture.snapshot.latestQuotes[symbol]!
+    const trade = fixture.snapshot.trades.find((t) => t.symbol === symbol)!
+    const print = (offset: number, relativeMs: number, price: number) => {
+      const eventAt = new Date(Date.parse(query.rangeEndAt) + relativeMs).toISOString()
+      return { ...trade, sourceOffset: String(offset), eventAt, ingestedAt: eventAt, price }
+    }
+    const cut = (low?: number) =>
+      streamingFixtureFromRaw(
+        {
+          bars: [],
+          quotes: [{ ...quote, bidPrice: 99.3, askPrice: 101.1 }],
+          trades: [...(low === undefined ? [] : [print(1, -3000, low), print(2, -2000, 100.2)]), print(3, 100, 100.1)],
+        },
+        query,
+      ).snapshot
+    const valid = cut(100.1)
+    const volatile = cut(98)
+    expect(valid.trades).toHaveLength(1)
+    expect(volatile.trades).toEqual(valid.trades)
+    expect(volatile.manifest.contentHash).toBe(valid.manifest.contentHash)
+    expect(compileJevEntry(target, fixture.snapshot, volatile)).toMatchObject({
+      _tag: 'Failure',
+      failure: { message: expect.stringContaining('RANGE') },
+    })
+    const document = await Effect.runPromise(matchedCommittedTargetFixture(fixture, target, '100000000000', valid))
+    expect(document.orderedIntentIds).toHaveLength(1)
+    const stored = JSON.parse(JSON.stringify(document))
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(stored))).toBe(true)
+    expect(streamingPricingEvidenceIssues(stored)).toEqual([])
+    const buckets = stored.executionMarketDataRows.trailing5sTradeBuckets
+    expect(buckets).toEqual({
+      [symbol]: {
+        highPriceMicros: '100200000',
+        lowPriceMicros: '100100000',
+        closePriceMicros: '100200000',
+        tradeCount: 2,
+      },
+    })
+    const missing = await Effect.runPromise(matchedCommittedTargetFixture(fixture, target, '100000000000', cut()))
+    expect(missing.executionMarketDataRows?.trailing5sTradeBuckets).toEqual({ [symbol]: null })
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(missing))))).toBe(true)
+
+    const rows = stored.executionMarketDataRows
+    for (const invalid of [
+      {},
+      { ...buckets, EXTRA: null },
+      { [symbol]: { ...buckets[symbol], closePriceMicros: '100300000' } },
+      { [symbol]: { ...buckets[symbol], lowPriceMicros: '98000000' } },
+    ]) {
+      rows.trailing5sTradeBuckets = invalid
+      expect(streamingPricingEvidenceIssues(stored)).toHaveLength(1)
+    }
+    delete rows.trailing5sTradeBuckets
+    expect(Result.isFailure(decodeExecutionDecisionDocument(stored))).toBe(true)
+    rows.trailing5sTradeBuckets = buckets
+    const bars = stored.strategyDecision.evidence.observation.rows.bars
+    const prior = bars.findLast((bar: { symbol: string }) => bar.symbol === symbol)
+    prior.volume = 100
+    expect(streamingPricingEvidenceIssues(stored)).toEqual([])
+    prior.volume = 99
+    expect(streamingPricingEvidenceIssues(stored)).toHaveLength(1)
   })
 
   test('preserves v58 hashes byte-for-byte and binds v59 identity to System One + BUNDLE_L1_L2T10_L3_G2', () => {

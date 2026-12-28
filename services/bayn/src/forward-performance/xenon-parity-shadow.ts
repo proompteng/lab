@@ -2815,7 +2815,13 @@ const pairedBooks = (receipt: XenonParityShadowReceipt, approval: XenonV59Approv
 
 export const summarizeXenonV59PairedEvidence = (
   receipts: readonly XenonParityShadowReceipt[],
-  options?: { readonly minPairedSessions?: number; readonly unavailableSessionDates?: readonly string[] },
+  options?: {
+    readonly minPairedSessions?: number
+    readonly unavailableSessionDates?: readonly string[]
+    // No verified calendar link to the next observation. Reset the evidence
+    // minimum after this date without dropping measured P&L or inventing a date.
+    readonly unverifiedAfter?: string
+  },
 ): Result.Result<XenonV59PairedEvidenceSummary, XenonParityError> => {
   const minPairedSessions = options?.minPairedSessions ?? DEFAULT_MIN_PAIRED_SESSIONS
   if (!Number.isInteger(minPairedSessions) || minPairedSessions < 1) {
@@ -2832,7 +2838,10 @@ export const summarizeXenonV59PairedEvidence = (
   if (new Set(dates).size !== dates.length) {
     return Result.fail({ _tag: 'XenonParityError', message: 'Repeated v59 session date' })
   }
-  const lastUnavailable = unavailable.reduce((latest, date) => (date > latest ? date : latest), '')
+  const lastUnavailable = unavailable.reduce(
+    (latest, date) => (date > latest ? date : latest),
+    options?.unverifiedAfter ?? '',
+  )
   let pairedMeasuredSessions = 0
   const measuredSinceGap: XenonParityShadowReceipt[] = []
   let cleanNoSignalSessions = 0

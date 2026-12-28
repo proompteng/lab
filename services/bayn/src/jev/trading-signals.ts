@@ -271,7 +271,7 @@ export const jevEntryQuoteExclusion = (
     return null
   })
 
-const prior1mBarVolumeWholeShares = (volume: number | undefined): string =>
+export const prior1mBarVolumeWholeShares = (volume: number | undefined): string =>
   volume !== undefined && Number.isFinite(volume) && volume > 0 ? BigInt(Math.floor(volume)).toString() : '0'
 
 export const trailing5sTradeBucketForSymbol = (
