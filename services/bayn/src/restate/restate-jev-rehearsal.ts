@@ -50,6 +50,8 @@ const validSlot = (scheduledFor: string) => {
 const withinGate = (scheduledFor: string, now: number) =>
   now >= Date.parse(scheduledFor) && now < Date.parse(scheduledFor) + gateMs
 
+const timerKey = (scheduledFor: string) => 'jev-rehearsal-' + scheduledFor
+
 const arm = (ctx: restate.ObjectContext, now: number) => {
   const at = nextJevRehearsal(now)
   const scheduledFor = iso(at)
@@ -61,7 +63,7 @@ const arm = (ctx: restate.ObjectContext, now: number) => {
     parameter: { scheduledFor },
     inputSerde: json,
     delay: at - now,
-    idempotencyKey: 'jev-rehearsal-' + scheduledFor,
+    idempotencyKey: timerKey(scheduledFor),
   })
   return scheduledFor
 }
@@ -163,12 +165,13 @@ export const makeJevRehearsalHandlers = (runtime: JevRehearsalRuntime) => {
         return
       }
       let time = await ctx.run('dispatch-clock', now)
-      const earlyMs = Date.parse(scheduledFor) - time
-      if (earlyMs > 1_000) return
-      if (earlyMs > 0) {
-        await ctx.sleep(earlyMs)
+      const at = Date.parse(scheduledFor)
+      // A replacement pod can lag the clock that armed this timer. Keep the original
+      // invocation alive until the slot so its sole wake cannot be lost.
+      while (time < at) {
+        if (ctx.request().idempotencyKey !== timerKey(scheduledFor)) return
+        await ctx.sleep(at - time)
         time = await ctx.run('recheck-clock', now)
-        if (time < Date.parse(scheduledFor)) return
       }
       arm(ctx, time)
       const record = (value: ReturnType<typeof receipt>) => {
