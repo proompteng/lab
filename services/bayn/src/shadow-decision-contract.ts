@@ -188,6 +188,18 @@ const executionMaterialIssues = (
   }
   const isClosePlan = isFlatExecutionTarget(strategyDecision) || usesExtendedCloseLease
   if (
+    document.executionMarketDataRows?.trailing5sTradeBuckets !== undefined &&
+    (!usesEntryPricingMarketData ||
+      isClosePlan ||
+      document.bindings.strategyName !== 'jev' ||
+      !isProtectedEntryTarget(strategyDecision))
+  ) {
+    issues.push({
+      path: ['executionMarketDataRows'],
+      issue: 'execution trade ranges require a dedicated Jev entry price cut',
+    })
+  }
+  if (
     document.entryLimitSlippageBps !== undefined &&
     (isClosePlan ||
       !intradayStrategy ||
