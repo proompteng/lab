@@ -137,6 +137,9 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
     typeof reason !== 'string' ||
     ![
       'HistoryChanged',
+      'OpenOrderHistoryRejected',
+      'OpenProtectionChildTimeMismatch',
+      'OpenProtectionChildConflict',
       'FillActivitiesPending',
       'FillOrderMissing',
       'AccountBaselineMissing',
@@ -909,6 +912,7 @@ export const acquireBrokerObservationRuntime = (
                     if (resetPool) yield* runPoolReset
                     if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
                     const diagnostics = brokerPollFailureAnnotations(failure)
+                    yield* Effect.annotateCurrentSpan(diagnostics).pipe(Effect.ignoreCause)
                     yield* Effect.logWarning('Broker observation poll failed').pipe(
                       Effect.annotateLogs({
                         'broker.operation': failure.operation,
