@@ -1385,6 +1385,8 @@ export const runAgyCliAdapter = async (
       }
     }
 
+    let pendingRecoveryStart: Record<string, unknown> | undefined
+
     const runTurn = async (
       turnNumber: number,
       nextPrompt: string,
@@ -1442,10 +1444,14 @@ export const runAgyCliAdapter = async (
       }
 
       const turnId = `turn-${turnNumber}`
+      // Consume the event for this attempt even if the process exits before reporting a turn.
+      const recoveryStart = pendingRecoveryStart
+      pendingRecoveryStart = undefined
       const startReported = () => {
         if (started) return
         started = true
         if (turnNumber === 1) reportStartupPhase('first_turn_started', turnStarted)
+        if (recoveryStart) writeQuotaEvent(recoveryStart)
         telemetry?.observe({ method: 'turn/started', params: { threadId: conversationId ?? 'agy-session', turnId } })
         steering?.settle(directives, 'applied')
       }
@@ -2150,7 +2156,7 @@ ${steeringPrompt(directives)}`
         }
         quotaRecoveriesUsed = attempt
         if (result.completedStepCount > 0 || result.hasUsage) priorCompletedProgress = true
-        writeQuotaEvent({
+        pendingRecoveryStart = {
           type: 'quota_reset_continuation_started',
           adapter: 'agy-cli',
           threadId: decision.conversationId,
@@ -2159,7 +2165,7 @@ ${steeringPrompt(directives)}`
           attempt,
           waitedMs: Math.max(0, waitFinishedAtMs - waitStartedAtMs),
           steeringDirectives: directives.length,
-        })
+        }
         resume = decision.conversationId
         nextOperationId = `quota-continuation-${attempt}`
         nextPrompt = buildQuotaResetContinuationPrompt(directives)
@@ -2252,7 +2258,7 @@ ${steeringPrompt(directives)}`
         if (options.abortSignal?.aborted) abortNotFoundWait()
         notFoundRecoveriesUsed = attempt
         priorCompletedProgress = true
-        writeQuotaEvent({
+        pendingRecoveryStart = {
           type: 'transient_error_recovery_started',
           adapter: 'agy-cli',
           errorKind: 'not_found_404',
@@ -2262,7 +2268,7 @@ ${steeringPrompt(directives)}`
           attempt,
           waitedMs: Math.max(0, waitFinishedAtMs - waitStartedAtMs),
           steeringDirectives: directives.length,
-        })
+        }
         resume = decision.conversationId
         nextOperationId = `not-found-continuation-${attempt}`
         nextPrompt = buildNotFoundRecoveryContinuationPrompt(directives)
