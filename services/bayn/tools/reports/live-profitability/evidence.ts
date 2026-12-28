@@ -74,6 +74,8 @@ export enum EntrySkipReason {
   ShortIneligible = 'SHORT_INELIGIBLE',
   PostStopCooldown = 'POST_STOP_COOLDOWN',
   ClusterCap = 'CLUSTER_CAP',
+  SourceNotReady = 'SOURCE_NOT_READY',
+  SourceStale = 'SOURCE_STALE',
   QuoteDrift = 'QUOTE_DRIFT',
   SpreadGate = 'SPREAD_GATE',
   DisplayedSize = 'DISPLAYED_SIZE',
