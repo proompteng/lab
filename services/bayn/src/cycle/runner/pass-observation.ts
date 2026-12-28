@@ -17,6 +17,7 @@ import {
 import { MarketCalendarObservationSchema } from '../../broker/alpaca/model'
 import { CycleExecutionPolicySchema } from '../model'
 import { CycleWaitReasonSchema, DecisionReadinessReason, DecisionReadinessSchema } from './readiness'
+import { JevExitReason } from '../../jev/exit'
 import { JevPositionHoldSchema } from '../../jev/hold'
 import { JevEntryTargetSchema } from '../../jev/decision'
 import { EntryAblationTargetSchema } from '../../jev/entry-ablation'
@@ -101,6 +102,30 @@ export const JevPositionMarksSchema = Schema.Array(JevPositionMarkSchema).check(
   }),
 )
 
+// The broker accepted a cancellation. This is neither proof of a terminal order nor a fill.
+export const JevProtectionExitOriginSchema = Schema.Struct({
+  strategyProtocolHash: Sha256Schema,
+  entryDecisionHash: Sha256Schema,
+  entryId: Sha256Schema,
+  parentId: StrictNonEmptyStringSchema,
+  brokerOrderId: StrictNonEmptyStringSchema,
+  symbol: SymbolSchema,
+  reason: Schema.Enum(JevExitReason),
+  observedAt: UtcInstantSchema,
+  requestedAt: UtcInstantSchema,
+  acceptedAt: UtcInstantSchema,
+}).check(
+  Schema.makeFilter(
+    (origin) =>
+      origin.reason !== JevExitReason.ProtectionReleased &&
+      origin.parentId !== origin.brokerOrderId &&
+      origin.observedAt <= origin.requestedAt &&
+      origin.requestedAt <= origin.acceptedAt,
+    { expected: 'an original exit trigger followed by the accepted protective cancellation' },
+  ),
+)
+export type JevProtectionExitOrigin = typeof JevProtectionExitOriginSchema.Type
+
 export const cyclePassObservationSchemaForHold = <Hold extends { readonly evidence: { readonly observedAt: string } }>(
   positionHold: Schema.Codec<Hold>,
 ) =>
@@ -130,6 +155,7 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
       positionHold: Schema.optionalKey(positionHold),
       positionMarks: Schema.optionalKey(JevPositionMarksSchema),
       protectionReleaseCycleId: Schema.optionalKey(Sha256Schema),
+      protectionExitOrigin: Schema.optionalKey(JevProtectionExitOriginSchema),
       entryAbstention: Schema.optionalKey(
         Schema.Union([
           JevEntryTargetSchema,
@@ -170,6 +196,12 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
           if (
             observation.protectionReleaseCycleId !== undefined &&
             (observation.recoveryAction !== 'WAITING' || observation.waitReason !== 'POST_MUTATION_RECONCILIATION')
+          )
+            return false
+          if (
+            observation.protectionExitOrigin !== undefined &&
+            (observation.protectionReleaseCycleId === undefined ||
+              observation.protectionExitOrigin.acceptedAt > observation.observedAt)
           )
             return false
           if (observation.outcome === 'ADMISSION_WAITING')
