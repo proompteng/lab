@@ -74,15 +74,15 @@ resolve_chunk_cached() {
   test -f "${resolved}"
   chunk_resolved_cache["${logical_path}"]="${resolved}"
 
-  # Extract static relative .js import/export specifiers in one pass per file.
+  # Extract static and dynamic relative .js import/export specifiers in one pass per file.
   local imports
   imports="$(awk '
     {
       line = $0
-      while (match(line, /(from|import)[[:space:]]*['\''"]\.\.?\/[^'\''"]+\.js['\''"]/)) {
+      while (match(line, /(from[[:space:]]*|import[[:space:]]*\(?[[:space:]]*)['\''"]\.\.?\/[^'\''"]+\.js['\''"]/)) {
         token = substr(line, RSTART, RLENGTH)
         line = substr(line, RSTART + RLENGTH)
-        sub(/^(from|import)[[:space:]]*['\''"]/, "", token)
+        sub(/^(from[[:space:]]*|import[[:space:]]*\(?[[:space:]]*)['\''"]/, "", token)
         sub(/['\''"]$/, "", token)
         print token
       }

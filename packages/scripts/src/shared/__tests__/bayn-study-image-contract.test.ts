@@ -216,18 +216,24 @@ test('the equity-screen wrapper invokes image Node and preserves pinned input ar
 const makeSplitTradingArchive = (options: {
   chunkBody?: string
   includeChunk?: boolean
+  includeLazyChunk?: boolean
   importSpecifier?: string
+  lazyImportSpecifier?: string
 }) => {
   const path = scratch()
   const fs = join(path, 'rootfs')
   const tarRoot = join(path, 'archive')
   mkdirSync(tarRoot)
   put(fs, 'bin/node', '#!/bin/sh\nexit 0\n', true)
+  const lazySpecifier = options.lazyImportSpecifier ?? './chunk-Undici-yhthtdnp.js'
   const chunkContent =
     options.chunkBody ??
-    'this.#connectController?.abort()\nthis.#connectWithSignal(retries, controller.signal)\nAbortSignal.any([withDefaults.signal, signal])\n'
+    `const loadUndici = () => import("${lazySpecifier}");\nthis.#connectController?.abort()\nthis.#connectWithSignal(retries, controller.signal)\nAbortSignal.any([withDefaults.signal, signal])\n`
   if (options.includeChunk !== false) {
     put(fs, 'app/services/bayn/dist/chunk-redis-abc123.js', chunkContent)
+  }
+  if (options.includeLazyChunk !== false) {
+    put(fs, 'app/services/bayn/dist/chunk-Undici-yhthtdnp.js', 'export const undici = true;\n')
   }
   const importSpecifier = options.importSpecifier ?? './chunk-redis-abc123.js'
   const commands = [
@@ -268,16 +274,24 @@ const makeSplitTradingArchive = (options: {
   })
 }
 
-test('trading verifier accepts flat split chunks containing Redis cancellation', () => {
+test('trading verifier accepts flat split chunks including dynamic lazy imports and Redis cancellation', () => {
   const result = makeSplitTradingArchive({})
   expect(result.code, result.stderr).toBe(0)
   expect(result.stdout).toContain('verified in archive')
 })
 
-test('trading verifier rejects missing, non-flat, escaping, or non-cancelling split chunks', () => {
+test('trading verifier rejects missing, lazy-missing, non-flat, escaping, or non-cancelling split chunks', () => {
   const missingChunk = makeSplitTradingArchive({ includeChunk: false })
   expect(missingChunk.code).not.toBe(0)
   expect(missingChunk.stderr).toContain('chunk-redis-abc123.js')
+
+  const missingLazyChunk = makeSplitTradingArchive({ includeLazyChunk: false })
+  expect(missingLazyChunk.code).not.toBe(0)
+  expect(missingLazyChunk.stderr).toContain('chunk-Undici-yhthtdnp.js')
+
+  const nestedLazyChunk = makeSplitTradingArchive({ lazyImportSpecifier: './chunks/Undici-yhthtdnp.js' })
+  expect(nestedLazyChunk.code).not.toBe(0)
+  expect(nestedLazyChunk.stderr).toContain('non-flat chunk path')
 
   const nestedChunk = makeSplitTradingArchive({ importSpecifier: './chunks/redis-abc123.js' })
   expect(nestedChunk.code).not.toBe(0)

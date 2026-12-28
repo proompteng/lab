@@ -148,8 +148,17 @@ if [[ "$*" == *" build "* ]]; then
   if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-bad-worker-url" ]]; then
     printf '// %s %s %s\\nnew Worker(new URL("./missing-worker.js", import.meta.url));\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunk-shared-abc123.js
   fi
+  if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-bad-ternary-worker-url" ]]; then
+    printf '// %s %s %s\\nnew Worker(new URL(import.meta.url.endsWith(".ts") ? "../missing-worker.ts" : "./missing-worker.js", import.meta.url));\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunk-shared-abc123.js
+  fi
   if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-good-worker-url" ]]; then
-    printf '// %s %s %s\\nnew Worker(new URL("./decision-construction-worker.js", import.meta.url));\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunk-shared-abc123.js
+    printf '// %s %s %s\\nnew Worker(new URL(import.meta.url.endsWith(".ts") ? "./decision-construction-worker.ts" : "./decision-construction-worker.js", import.meta.url));\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunk-shared-abc123.js
+  fi
+  if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-missing-dynamic" ]]; then
+    printf '// %s %s %s\\nconst load = () => import("./chunk-Undici-yhthtdnp.js");\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunk-shared-abc123.js
+  fi
+  if [[ "\${BAYN_FAIL_STEP:-}" == "worker-smoke-crash" ]]; then
+    printf '// %s %s %s\\nthrow new Error("synthetic worker startup crash");\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunk-shared-abc123.js
   fi
   for name in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker forward-performance-command forward-performance-verification-worker control-opening-command valkey-command restate-research-server restate-daily-sleeves-server research-command system-assessment-command jev-evaluation-command bayn-daily-scorecard; do
     if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-missing-file" && "$name" == "index" ]]; then
@@ -265,6 +274,14 @@ test.each([false, true])(
       true,
     )
     expect(result.calls.some((call) => call.includes('verify-bundle-closure.mjs'))).toBe(true)
+    expect(
+      result.calls.some((call) =>
+        call.includes('--smoke-worker services/bayn/dist/forward-performance-verification-worker.js'),
+      ),
+    ).toBe(true)
+    expect(
+      result.calls.some((call) => call.includes('--smoke-worker services/bayn/dist/decision-construction-worker.js')),
+    ).toBe(!research)
     expect(result.calls.some((call) => call.includes('src/verify-build-contract.ts'))).toBe(true)
     expect(
       result.calls.some((call) => call.includes('src/verify-build-contract.ts') && !call.includes('--splitting')),
@@ -388,10 +405,14 @@ test('bayn.nix buildCommands contains no unescaped Nix string delimiters or unin
   }
 })
 
-test('bayn.nix split chunk closure verifier enforces flat chunks, hashes, and worker URLs', () => {
+test('bayn.nix split chunk closure verifier enforces flat chunks, dynamic imports, hashes, worker URLs, and smoke boot', () => {
   const missingChunk = makeFixture(false).execute('chunk-missing-file')
   expect(missingChunk.code).not.toBe(0)
   expect(missingChunk.stderr + missingChunk.stdout).toContain('Missing imported bundle chunk')
+
+  const missingDynamic = makeFixture(false).execute('chunk-missing-dynamic')
+  expect(missingDynamic.code).not.toBe(0)
+  expect(missingDynamic.stderr + missingDynamic.stdout).toContain('chunk-Undici-yhthtdnp.js')
 
   const nestedEscape = makeFixture(false).execute('chunk-nested-escape')
   expect(nestedEscape.code).not.toBe(0)
@@ -404,6 +425,14 @@ test('bayn.nix split chunk closure verifier enforces flat chunks, hashes, and wo
   const badWorker = makeFixture(false).execute('chunk-bad-worker-url')
   expect(badWorker.code).not.toBe(0)
   expect(badWorker.stderr + badWorker.stdout).toContain('Missing worker module')
+
+  const badTernaryWorker = makeFixture(false).execute('chunk-bad-ternary-worker-url')
+  expect(badTernaryWorker.code).not.toBe(0)
+  expect(badTernaryWorker.stderr + badTernaryWorker.stdout).toContain('missing-worker.js')
+
+  const smokeCrash = makeFixture(false).execute('worker-smoke-crash')
+  expect(smokeCrash.code).not.toBe(0)
+  expect(smokeCrash.stderr + smokeCrash.stdout).toContain('synthetic worker startup crash')
 
   const goodWorker = makeFixture(false).execute('chunk-good-worker-url')
   expect(goodWorker.code, goodWorker.stderr + goodWorker.stdout).toBe(0)

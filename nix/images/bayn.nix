@@ -239,6 +239,7 @@ let
           [ -f "$chunk_file" ] || continue
           node --check "$chunk_file"
         done
+        node services/bayn/scripts/verify-bundle-closure.mjs --smoke-worker services/bayn/dist/forward-performance-verification-worker.js
         node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/forward-performance-command.js ${lib.escapeShellArg repoRevision}
         grep -Fq -- ${lib.escapeShellArg strategyName} services/bayn/dist/verify-build-contract.js
         grep -Fq -- ${lib.escapeShellArg strategyProtocolHash} services/bayn/dist/verify-build-contract.js
@@ -279,6 +280,8 @@ let
         '' else ''
         node --check services/bayn/dist/market-projection-worker.js
         node --check services/bayn/dist/decision-construction-worker.js
+        node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/market-projection-worker.js
+        node services/bayn/scripts/verify-bundle-closure.mjs --smoke-worker services/bayn/dist/decision-construction-worker.js
         node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/index.js ${lib.escapeShellArg repoRevision} ${lib.escapeShellArg strategyBehaviorHash} ${lib.escapeShellArg strategyParameterHash}
         node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/restate-execution-server.js ${lib.escapeShellArg repoRevision}
         node services/bayn/scripts/verify-bundle-closure.mjs services/bayn/dist/restate-execution-activate.js ${lib.escapeShellArg repoRevision}
