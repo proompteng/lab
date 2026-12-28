@@ -19,46 +19,7 @@ import {
   topicPartitionKey,
   type ObservedMarketValue,
 } from './projection'
-import { compareCanonicalUnsignedInt, isCanonicalUnsignedIntString, isStrictNonEmptyString } from '../../schemas'
 import { MarketSourcesSchema, marketSourceForTopic, type MarketSources } from './raw-events'
-
-const isNonNegativeSafeInteger = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-
-const ownKeyCount = (obj: object): number => Object.keys(obj).length
-
-/**
- * Exact fail-closed check for non-original `HistoricalMarketArrival` records matching
- * `strictParseOptions` (`onExcessProperty: 'error'`). Callers fall back to Schema decoding on false.
- */
-export const isFastHistoricalMarketArrival = (
-  input: unknown,
-): input is Extract<HistoricalMarketArrival, { readonly schemaVersion?: undefined }> => {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) return false
-  const proto = Object.getPrototypeOf(input)
-  if (proto !== Object.prototype && proto !== null) return false
-  if ('schemaVersion' in input || 'receipt' in input) return false
-  const obj = input as Record<string, unknown>
-  if (ownKeyCount(obj) !== 2) return false
-  if (!isNonNegativeSafeInteger(obj['availableAtMs'])) return false
-  const record = obj['record']
-  if (typeof record !== 'object' || record === null || Array.isArray(record)) return false
-  const recProto = Object.getPrototypeOf(record)
-  if (recProto !== Object.prototype && recProto !== null) return false
-  const rec = record as Record<string, unknown>
-  const recKeys = ownKeyCount(rec)
-  const hasTs = Object.prototype.hasOwnProperty.call(rec, 'timestampMs')
-  if (recKeys !== (hasTs ? 5 : 4)) return false
-  if (hasTs && !isNonNegativeSafeInteger(rec['timestampMs'])) return false
-  const topic = rec['topic']
-  return (
-    typeof topic === 'string' &&
-    isStrictNonEmptyString(topic) &&
-    isNonNegativeSafeInteger(rec['partition']) &&
-    isCanonicalUnsignedIntString(rec['offset']) &&
-    typeof rec['value'] === 'string'
-  )
-}
 
 const ArrivalFields = {
   availableAtMs: NonNegativeIntegerSchema,
@@ -194,13 +155,7 @@ export const compareArrivalPositions = (a: HistoricalArrivalPosition, b: Histori
   if (a.receipt !== undefined && b.receipt !== undefined) return a.receipt.sequence - b.receipt.sequence
   if (a.topic !== b.topic) return a.topic < b.topic ? -1 : 1
   if (a.partition !== b.partition) return a.partition - b.partition
-  return isCanonicalUnsignedIntString(a.offset) && isCanonicalUnsignedIntString(b.offset)
-    ? compareCanonicalUnsignedInt(a.offset, b.offset)
-    : BigInt(a.offset) < BigInt(b.offset)
-      ? -1
-      : BigInt(a.offset) > BigInt(b.offset)
-        ? 1
-        : 0
+  return BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : 0
 }
 
 /** Incremental state accepts already ordered arrivals without retaining the source file. */
@@ -277,173 +232,138 @@ export const createHistoricalMarketCursor = (
     } satisfies HistoricalMarketCursor
   })
 
-const advanceValidatedCursorWithQuote = (
-  cursor: HistoricalMarketCursor,
-  event: HistoricalMarketArrival,
-): Result.Result<
-  {
-    readonly cursor: HistoricalMarketCursor
-    readonly acceptedQuote: ObservedMarketValue<IntradayQuote> | null
-  },
-  HistoricalMarketArrivalFailure
-> => {
-  const { record } = event
-  const last = cursor.lastArrival
-  const receipt = 'receipt' in event ? event.receipt : undefined
-  const original =
-    'schemaVersion' in event && event.schemaVersion === 'bayn.original-market-arrival.v2' ? event : undefined
-  const model = cursor.source?.deliveryModel
-  const originalModel = model?.schemaVersion === 'bayn.original-capture-arrivals.v1' ? model : undefined
-  if (
-    (receipt !== undefined && originalModel === undefined) ||
-    (originalModel !== undefined &&
-      (original === undefined ||
-        receipt?.captureId !== originalModel.captureId ||
-        receipt.consumerEpoch !== originalModel.consumerEpoch)) ||
-    (last !== null &&
-      ((receipt === undefined) !== (last.receipt === undefined) ||
-        (receipt !== undefined &&
-          last.receipt !== undefined &&
-          (receipt.captureId !== last.receipt.captureId ||
-            receipt.consumerEpoch !== last.receipt.consumerEpoch ||
-            receipt.sequence <= last.receipt.sequence))))
-  )
-    return Result.fail(
-      new HistoricalMarketArrivalFailure({
-        message: 'Original receipt order cannot mix captures, consumer epochs, or legacy delivery models',
-        topic: record.topic,
-        partition: record.partition,
-        offset: record.offset,
-      }),
-    )
-  const partitionKey = topicPartitionKey(record.topic, record.partition)
-  const offset = cursor.suppliedOffsets.get(partitionKey)
-  const position = arrivalPosition(event)
-  const order = last === null ? 1 : compareArrivalPositions(position, last)
-  if (
-    order < 0 ||
-    (offset !== undefined &&
-      (isCanonicalUnsignedIntString(record.offset) && isCanonicalUnsignedIntString(offset)
-        ? compareCanonicalUnsignedInt(record.offset, offset) < 0
-        : BigInt(record.offset) < BigInt(offset)))
-  )
-    return Result.fail(
-      new HistoricalMarketArrivalFailure({
-        message: 'Historical arrivals must preserve availability order and Kafka partition offsets',
-        topic: record.topic,
-        partition: record.partition,
-        offset: record.offset,
-      }),
-    )
-  let projection = cursor.projection
-  let acceptedQuote: ObservedMarketValue<IntradayQuote> | null = null
-  const universe = marketSourceForTopic(cursor.marketSources, record.topic)
-  if (universe === undefined)
-    return Result.fail(
-      new HistoricalMarketArrivalFailure({
-        message: 'Arrival topic is absent from the frozen market sources',
-        topic: record.topic,
-        partition: record.partition,
-        offset: record.offset,
-      }),
-    )
-  if (original !== undefined) {
-    const raw = original.rawValueBase64 === null ? null : Buffer.from(original.rawValueBase64, 'base64')
-    const priorConsumerSequence =
-      last?.receipt !== undefined && 'consumerSequence' in last.receipt ? last.receipt.consumerSequence : 0
+export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketCursor, input: unknown) =>
+  Result.gen(function* () {
+    const event = yield* decodeHistoricalMarketArrival(input)
+    const { record } = event
+    const last = cursor.lastArrival
+    const receipt = 'receipt' in event ? event.receipt : undefined
+    const original =
+      'schemaVersion' in event && event.schemaVersion === 'bayn.original-market-arrival.v2' ? event : undefined
+    const model = cursor.source?.deliveryModel
+    const originalModel = model?.schemaVersion === 'bayn.original-capture-arrivals.v1' ? model : undefined
     if (
-      original.receipt.consumerSequence !== priorConsumerSequence + 1 ||
-      (originalModel !== undefined && original.receipt.consumerSequence > originalModel.finalConsumerSequence) ||
-      original.record.timestampMs !== undefined ||
-      (raw === null
-        ? !original.receipt.tombstone ||
-          original.receipt.rawValueSha256 !== null ||
-          original.receipt.rawByteLength !== null ||
-          record.value !== ''
-        : original.receipt.tombstone ||
-          raw.toString('base64') !== original.rawValueBase64 ||
-          sha256(raw) !== original.receipt.rawValueSha256 ||
-          raw.byteLength !== original.receipt.rawByteLength ||
-          raw.toString('utf8') !== record.value)
+      (receipt !== undefined && originalModel === undefined) ||
+      (originalModel !== undefined &&
+        (original === undefined ||
+          receipt?.captureId !== originalModel.captureId ||
+          receipt.consumerEpoch !== originalModel.consumerEpoch)) ||
+      (last !== null &&
+        ((receipt === undefined) !== (last.receipt === undefined) ||
+          (receipt !== undefined &&
+            last.receipt !== undefined &&
+            (receipt.captureId !== last.receipt.captureId ||
+              receipt.consumerEpoch !== last.receipt.consumerEpoch ||
+              receipt.sequence <= last.receipt.sequence))))
     )
-      return Result.fail(
+      return yield* Result.fail(
         new HistoricalMarketArrivalFailure({
-          message: 'Original arrival lost its exact bytes, timestamp or delivered sequence',
+          message: 'Original receipt order cannot mix captures, consumer epochs, or legacy delivery models',
           topic: record.topic,
           partition: record.partition,
           offset: record.offset,
         }),
       )
-    if (!original.receipt.tombstone && original.receipt.reason !== 'assignment-invalidated') {
-      const timestampMs = restoreKafkaTransportTimestamp(original.originalTransport)
+    const partitionKey = topicPartitionKey(record.topic, record.partition)
+    const offset = cursor.suppliedOffsets.get(partitionKey)
+    const position = arrivalPosition(event)
+    const order = last === null ? 1 : compareArrivalPositions(position, last)
+    if (order < 0 || (offset !== undefined && BigInt(record.offset) < BigInt(offset)))
+      return yield* Result.fail(
+        new HistoricalMarketArrivalFailure({
+          message: 'Historical arrivals must preserve availability order and Kafka partition offsets',
+          topic: record.topic,
+          partition: record.partition,
+          offset: record.offset,
+        }),
+      )
+    let projection = cursor.projection
+    let acceptedQuote: ObservedMarketValue<IntradayQuote> | null = null
+    const universe = marketSourceForTopic(cursor.marketSources, record.topic)
+    if (universe === undefined)
+      return yield* Result.fail(
+        new HistoricalMarketArrivalFailure({
+          message: 'Arrival topic is absent from the frozen market sources',
+          topic: record.topic,
+          partition: record.partition,
+          offset: record.offset,
+        }),
+      )
+    if (original !== undefined) {
+      const raw = original.rawValueBase64 === null ? null : Buffer.from(original.rawValueBase64, 'base64')
+      const priorConsumerSequence =
+        last?.receipt !== undefined && 'consumerSequence' in last.receipt ? last.receipt.consumerSequence : 0
+      if (
+        original.receipt.consumerSequence !== priorConsumerSequence + 1 ||
+        (originalModel !== undefined && original.receipt.consumerSequence > originalModel.finalConsumerSequence) ||
+        original.record.timestampMs !== undefined ||
+        (raw === null
+          ? !original.receipt.tombstone ||
+            original.receipt.rawValueSha256 !== null ||
+            original.receipt.rawByteLength !== null ||
+            record.value !== ''
+          : original.receipt.tombstone ||
+            raw.toString('base64') !== original.rawValueBase64 ||
+            sha256(raw) !== original.receipt.rawValueSha256 ||
+            raw.byteLength !== original.receipt.rawByteLength ||
+            raw.toString('utf8') !== record.value)
+      )
+        return yield* Result.fail(
+          new HistoricalMarketArrivalFailure({
+            message: 'Original arrival lost its exact bytes, timestamp or delivered sequence',
+            topic: record.topic,
+            partition: record.partition,
+            offset: record.offset,
+          }),
+        )
+      if (!original.receipt.tombstone && original.receipt.reason !== 'assignment-invalidated') {
+        const timestampMs = restoreKafkaTransportTimestamp(original.originalTransport)
+        const incorporated = incorporateSimulatedMarketRecordWithQuote(
+          cursor.projection,
+          { ...record, ...(timestampMs === undefined ? {} : { timestampMs }) },
+          universe,
+          event.availableAtMs,
+        )
+        projection = incorporated.projection
+        acceptedQuote = incorporated.acceptedQuote
+      }
+      const disposition = original.receipt.tombstone
+        ? CaptureDisposition.Rejected
+        : original.receipt.reason === 'assignment-invalidated'
+          ? CaptureDisposition.Ignored
+          : kafkaCaptureDisposition(cursor.projection, projection)
+      if (projection.sequence !== original.receipt.projectionSequence || disposition !== original.receipt.disposition)
+        return yield* Result.fail(
+          new HistoricalMarketArrivalFailure({
+            message: 'Original arrival does not reproduce its captured reducer disposition or sequence',
+            topic: record.topic,
+            partition: record.partition,
+            offset: record.offset,
+          }),
+        )
+    } else {
       const incorporated = incorporateSimulatedMarketRecordWithQuote(
         cursor.projection,
-        { ...record, ...(timestampMs === undefined ? {} : { timestampMs }) },
+        record,
         universe,
         event.availableAtMs,
+        cursor.regeneratedFeaturesRecordedAtMs ?? event.availableAtMs,
+        cursor.regeneratedTechnicalFeaturesRecordedAtMs ?? event.availableAtMs,
       )
       projection = incorporated.projection
       acceptedQuote = incorporated.acceptedQuote
     }
-    const disposition = original.receipt.tombstone
-      ? CaptureDisposition.Rejected
-      : original.receipt.reason === 'assignment-invalidated'
-        ? CaptureDisposition.Ignored
-        : kafkaCaptureDisposition(cursor.projection, projection)
-    if (projection.sequence !== original.receipt.projectionSequence || disposition !== original.receipt.disposition)
-      return Result.fail(
-        new HistoricalMarketArrivalFailure({
-          message: 'Original arrival does not reproduce its captured reducer disposition or sequence',
-          topic: record.topic,
-          partition: record.partition,
-          offset: record.offset,
-        }),
-      )
-  } else {
-    const incorporated = incorporateSimulatedMarketRecordWithQuote(
-      cursor.projection,
-      record,
-      universe,
-      event.availableAtMs,
-      cursor.regeneratedFeaturesRecordedAtMs ?? event.availableAtMs,
-      cursor.regeneratedTechnicalFeaturesRecordedAtMs ?? event.availableAtMs,
-    )
-    projection = incorporated.projection
-    acceptedQuote = incorporated.acceptedQuote
-  }
-  return Result.succeed({
-    cursor: {
-      ...cursor,
-      projection,
-      processedRecords: cursor.processedRecords + 1,
-      suppliedOffsets: new Map(cursor.suppliedOffsets).set(partitionKey, record.offset),
-      lastArrival: position,
-    } satisfies HistoricalMarketCursor,
-    acceptedQuote,
+    return {
+      cursor: {
+        ...cursor,
+        projection,
+        processedRecords: cursor.processedRecords + 1,
+        suppliedOffsets: new Map(cursor.suppliedOffsets).set(partitionKey, record.offset),
+        lastArrival: position,
+      } satisfies HistoricalMarketCursor,
+      acceptedQuote,
+    }
   })
-}
 
-export const advanceHistoricalMarketCursorWithQuote = (
-  cursor: HistoricalMarketCursor,
-  input: unknown,
-): Result.Result<
-  {
-    readonly cursor: HistoricalMarketCursor
-    readonly acceptedQuote: ObservedMarketValue<IntradayQuote> | null
-  },
-  HistoricalMarketArrivalFailure | Schema.SchemaError
-> => {
-  if (isFastHistoricalMarketArrival(input)) return advanceValidatedCursorWithQuote(cursor, input)
-  const decoded = decodeHistoricalMarketArrival(input)
-  if (Result.isFailure(decoded)) return Result.fail(decoded.failure)
-  return advanceValidatedCursorWithQuote(cursor, decoded.success)
-}
-
-/** Internal fast path for arrivals already schema-verified against an immutable unlinked snapshot. */
-export const advanceVerifiedHistoricalMarketCursorWithQuote = advanceValidatedCursorWithQuote
-
-export const advanceHistoricalMarketCursor = (
-  cursor: HistoricalMarketCursor,
-  input: unknown,
-): Result.Result<HistoricalMarketCursor, HistoricalMarketArrivalFailure | Schema.SchemaError> =>
+export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, input: unknown) =>
   Result.map(advanceHistoricalMarketCursorWithQuote(cursor, input), ({ cursor: nextCursor }) => nextCursor)

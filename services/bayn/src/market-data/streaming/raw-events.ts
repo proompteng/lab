@@ -11,9 +11,8 @@ import { intradayEquityClockSession, isCanonicalIntradaySecond } from '../intrad
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/model'
 import { nativePayloadCanonicalJson } from '../native-json'
 import { instrumentMarket, MarketKind } from '../../instruments'
-import { isStrictNonEmptyString, Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema } from '../../schemas'
+import { Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema } from '../../schemas'
 import { parseUtcMillis } from '../../time'
-import { freezeEvidence } from '../../immutable-evidence'
 
 export enum RawMarketEventKind {
   Bar = 'bar',
@@ -92,34 +91,8 @@ export const isLiveMarketRoster = Schema.is(
 export type StreamingUniverse = MarketSource
 export type MarketSources = typeof MarketSourcesSchema.Type
 
-const frozenSymbolSets = new WeakMap<readonly string[], ReadonlySet<string>>()
-
-const hasUniverseSymbol = (symbols: readonly string[], symbol: string): boolean => {
-  if (!Object.isFrozen(symbols)) return symbols.includes(symbol)
-  let set = frozenSymbolSets.get(symbols)
-  if (set === undefined) {
-    set = new Set(symbols)
-    frozenSymbolSets.set(symbols, set)
-  }
-  return set.has(symbol)
-}
-
-export const marketSourceForTopic = (universe: MarketSources, topic: string): MarketSource | undefined => {
-  for (let i = 0; i < universe.length; i++) {
-    const source = universe[i]!
-    const t = source.topics
-    if (
-      t.bars === topic ||
-      t.quotes === topic ||
-      t.trades === topic ||
-      t.features === topic ||
-      t.technicalFeatures === topic ||
-      t.webullBars === topic
-    )
-      return source
-  }
-  return undefined
-}
+export const marketSourceForTopic = (universe: MarketSources, topic: string): MarketSource | undefined =>
+  universe.find((source) => Object.values(source.topics).includes(topic))
 
 const EnvelopeSchema = Schema.Struct({
   provider: Schema.Literal('alpaca'),
@@ -178,205 +151,11 @@ export const canonicalRawTimestamp = (value: string): Result.Result<string, Mark
   return Result.succeed(`${seconds}.${(match?.[2] ?? '').padEnd(9, '0')}Z`)
 }
 
-const maxInt32 = 2_147_483_647
-const maxInt64Text = '9223372036854775807'
-const isCanonicalInt64Offset = (value: string): boolean => {
-  const len = value.length
-  if (len === 0 || len > 19) return false
-  const first = value.charCodeAt(0)
-  if (first === 48) return len === 1
-  if (first < 49 || first > 57) return false
-  for (let i = 1; i < len; i++) {
-    const code = value.charCodeAt(i)
-    if (code < 48 || code > 57) return false
-  }
-  return len < 19 || value <= maxInt64Text
-}
-const isPlainObject = (value: unknown): value is Record<string, unknown> => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
-const isNonNegSafeInt = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-
-const tryFastEquityDecode = (record: KafkaMarketRecord, universe: StreamingUniverse): RawMarketEvent | undefined => {
-  if (
-    !Number.isSafeInteger(record.partition) ||
-    record.partition < 0 ||
-    record.partition > maxInt32 ||
-    !isCanonicalInt64Offset(record.offset) ||
-    !isStrictNonEmptyString(record.topic) ||
-    !isStrictNonEmptyString(universe.universeId)
-  )
-    return undefined
-  let json: unknown
-  try {
-    json = JSON.parse(record.value)
-  } catch {
-    return undefined
-  }
-  if (!isPlainObject(json)) return undefined
-  if (json['provider'] !== 'alpaca' || json['feed'] !== 'iex' || json['delayClass'] !== 'real_time_exchange_only')
-    return undefined
-  if (json['version'] !== 2) return undefined
-  if (Object.prototype.hasOwnProperty.call(json, 'source') && typeof json['source'] !== 'string') return undefined
-  if (
-    Object.prototype.hasOwnProperty.call(json, 'seq') &&
-    !(typeof json['seq'] === 'number' && Number.isSafeInteger(json['seq']) && json['seq'] > 0)
-  )
-    return undefined
-  const rawMarketSession = json['marketSession']
-  if (rawMarketSession !== 'pre' && rawMarketSession !== 'regular' && rawMarketSession !== 'post') return undefined
-  const marketSession: 'pre' | 'regular' | 'post' = rawMarketSession
-  const channel = json['channel']
-  if (channel !== 'bars' && channel !== 'updatedBars' && channel !== 'quotes' && channel !== 'trades') return undefined
-  const symbol = json['symbol']
-  if (typeof symbol !== 'string' || symbol.includes('/') || !hasUniverseSymbol(universe.symbols, symbol))
-    return undefined
-  if (marketSourceKind(universe) !== MarketKind.Equity) return undefined
-  const expectedTopic =
-    channel === 'bars' || channel === 'updatedBars'
-      ? universe.topics.bars
-      : channel === 'quotes'
-        ? universe.topics.quotes
-        : universe.topics.trades
-  if (record.topic !== expectedTopic) return undefined
-  const eventTs = json['eventTs']
-  const ingestTs = json['ingestTs']
-  if (typeof eventTs !== 'string' || typeof ingestTs !== 'string') return undefined
-  const isFinal = json['isFinal']
-  if (isFinal !== undefined && typeof isFinal !== 'boolean') return undefined
-  const payload = json['payload']
-  if (!isPlainObject(payload)) return undefined
-  const payloadTs = payload['t']
-  if (typeof payloadTs !== 'string') return undefined
-  const eventAtRes = canonicalRawTimestamp(eventTs)
-  if (Result.isFailure(eventAtRes)) return undefined
-  const eventAt = eventAtRes.success
-  if (payloadTs !== eventTs) {
-    const pAtRes = canonicalRawTimestamp(payloadTs)
-    if (Result.isFailure(pAtRes) || pAtRes.success !== eventAt) return undefined
-  }
-  let ingestedAt = eventAt
-  if (ingestTs !== eventTs) {
-    const inAtRes = canonicalRawTimestamp(ingestTs)
-    if (Result.isFailure(inAtRes)) return undefined
-    ingestedAt = inAtRes.success
-  }
-  if (record.timestampMs !== undefined) {
-    if (!Number.isSafeInteger(record.timestampMs)) return undefined
-    const ingestedAtMs = parseUtcMillis(ingestedAt)
-    if (ingestedAtMs === undefined || Math.abs(record.timestampMs - ingestedAtMs) > kafkaProducerClockSkewAllowanceMs)
-      return undefined
-  }
-  if (marketSession !== intradayEquityClockSession(eventAt)) return { kind: RawMarketEventKind.Ignored }
-  const identity = {
-    provider: 'alpaca' as const,
-    universeId: universe.universeId,
-    universeSymbolHash: universe.universeSymbolHash,
-    feed: 'iex' as const,
-    marketSession,
-    delayClass: 'real_time_exchange_only' as const,
-    symbol,
-    eventAt,
-    ingestedAt,
-    sourceTopic: record.topic,
-    sourcePartition: record.partition,
-    sourceOffset: record.offset,
-    schemaVersion: 1 as const,
-  }
-  if (channel === 'quotes') {
-    const bidPrice = payload['bp']
-    const bidSize = payload['bs']
-    const askPrice = payload['ap']
-    const askSize = payload['as']
-    if (!isFiniteNumber(bidPrice) || !isFiniteNumber(bidSize) || !isFiniteNumber(askPrice) || !isFiniteNumber(askSize))
-      return undefined
-    if (
-      bidPrice < 0 ||
-      askPrice < 0 ||
-      bidSize < 0 ||
-      askSize < 0 ||
-      (bidPrice === 0 && bidSize !== 0) ||
-      (askPrice === 0 && askSize !== 0) ||
-      (bidPrice > 0 && askPrice > 0 && bidPrice > askPrice)
-    )
-      return undefined
-    return {
-      kind: RawMarketEventKind.Quote,
-      value: freezeEvidence({ ...identity, bidPrice, bidSize, askPrice, askSize }),
-    }
-  }
-  if (channel === 'trades') {
-    const price = payload['p']
-    const size = payload['s']
-    if (!isFiniteNumber(price) || !isFiniteNumber(size) || price <= 0 || size <= 0) return undefined
-    return {
-      kind: RawMarketEventKind.Trade,
-      value: freezeEvidence({ ...identity, price, size }),
-    }
-  }
-  const open = payload['o']
-  const high = payload['h']
-  const low = payload['l']
-  const close = payload['c']
-  const volume = payload['v']
-  const vwapRaw = payload['vw']
-  const nRaw = payload['n']
-  if (
-    !isFiniteNumber(open) ||
-    !isFiniteNumber(high) ||
-    !isFiniteNumber(low) ||
-    !isFiniteNumber(close) ||
-    !isFiniteNumber(volume)
-  )
-    return undefined
-  if (
-    open <= 0 ||
-    high <= 0 ||
-    low <= 0 ||
-    close <= 0 ||
-    volume < 0 ||
-    high < Math.max(open, close, low) ||
-    low > Math.min(open, close, high)
-  )
-    return undefined
-  let vwap: number | null = null
-  if (vwapRaw !== undefined && vwapRaw !== null) {
-    if (!isFiniteNumber(vwapRaw) || vwapRaw <= 0 || vwapRaw < low || vwapRaw > high) return undefined
-    vwap = vwapRaw
-  }
-  let tradeCount: string | null = null
-  if (nRaw !== undefined && nRaw !== null) {
-    if (!isNonNegSafeInt(nRaw)) return undefined
-    tradeCount = String(nRaw)
-  }
-  return {
-    kind: RawMarketEventKind.Bar,
-    value: freezeEvidence({
-      ...identity,
-      channel,
-      final: isFinal === false ? false : true,
-      open,
-      high,
-      low,
-      close,
-      volume,
-      vwap,
-      tradeCount,
-    }),
-  }
-}
-
 export const decodeRawMarketRecord = (
   record: KafkaMarketRecord,
   universe: StreamingUniverse,
-): Result.Result<RawMarketEvent, MarketFeatureFailure> => {
-  const fast = tryFastEquityDecode(record, universe)
-  if (fast !== undefined) return Result.succeed(fast)
-  return Result.gen(function* () {
+): Result.Result<RawMarketEvent, MarketFeatureFailure> =>
+  Result.gen(function* () {
     const json: unknown = yield* Result.try({
       try: () => JSON.parse(record.value),
       catch: (cause) => fail('raw market message is not JSON', cause),
@@ -531,4 +310,3 @@ export const decodeRawMarketRecord = (
       }
     }
   })
-}

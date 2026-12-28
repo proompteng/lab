@@ -29,7 +29,6 @@ import {
   MarketFeatureDefinition,
   marketFeatureClockSkewAllowanceMs,
 } from '../features/contract'
-import { compareCanonicalUnsignedInt, isCanonicalUnsignedIntString } from '../../schemas'
 import {
   decodeRawMarketRecord,
   marketSourceKind,
@@ -137,7 +136,6 @@ export const discardedRejectionsOverlap = (
 
 const compareOffsets = (a: string, b: string) => {
   if (a === b) return 0
-  if (isCanonicalUnsignedIntString(a) && isCanonicalUnsignedIntString(b)) return compareCanonicalUnsignedInt(a, b)
   const left = BigInt(a)
   const right = BigInt(b)
   return left < right ? -1 : left > right ? 1 : 0
@@ -161,7 +159,8 @@ export const compareCurrentMarketRecord = (
 const appendBoundedHistory = <A>(previous: readonly A[] | undefined, entry: A, limit: number): readonly A[] => {
   if (previous === undefined || previous.length === 0) return [entry]
   if (previous.length === limit) {
-    const next = previous.slice(1)
+    const next = previous.slice()
+    next.splice(0, 1)
     next.push(entry)
     return next
   }
@@ -286,8 +285,6 @@ const findRetainedCoordinate = (
   )
 }
 
-const maxInt64OffsetText = '9223372036854775807'
-
 const incorporateDecodedRecord = (
   previous: StreamingProjection,
   record: KafkaMarketRecord,
@@ -306,7 +303,7 @@ const incorporateDecodedRecord = (
     !Number.isSafeInteger(record.partition) ||
     record.partition < 0 ||
     record.partition > 2_147_483_647 ||
-    !isCanonicalUnsignedIntString(record.offset) ||
+    !/^(0|[1-9][0-9]*)$/.test(record.offset) ||
     !Number.isSafeInteger(availableAtMs) ||
     availableAtMs < 0 ||
     !Number.isSafeInteger(featureRecordedAtMs) ||
@@ -314,12 +311,13 @@ const incorporateDecodedRecord = (
   ) {
     return reject(previous, record, availableAtMs, 'invalid-transport-coordinate')
   }
-  if (record.offset.length > 19 || (record.offset.length === 19 && record.offset > maxInt64OffsetText)) {
+  const parsedOffset = BigInt(record.offset)
+  if (parsedOffset > 9_223_372_036_854_775_807n) {
     return reject(previous, record, availableAtMs, 'invalid-transport-coordinate')
   }
   const key = topicPartitionKey(record.topic, record.partition)
   const priorOffset = previous.offsets.get(key)
-  if (priorOffset !== undefined && (record.offset === priorOffset || compareOffsets(record.offset, priorOffset) <= 0)) {
+  if (priorOffset !== undefined && (record.offset === priorOffset || parsedOffset <= BigInt(priorOffset))) {
     const retained = findRetainedCoordinate(previous, record, universe)
     return retained !== undefined && retained.recordHash !== sha256(record.value)
       ? reject(previous, record, availableAtMs, 'conflicting-immutable-record')
@@ -370,7 +368,7 @@ const incorporateDecodedRecord = (
     const existing = state.features.get(material.symbol) ?? []
     if (existing.some((entry) => entry.value.featureId === feature.featureId)) return state
     const incoming: ObservedFeature = {
-      value: freezeEvidence(feature),
+      value: feature,
       availableAtMs,
       sequence,
       recordHash: sha256(record.value),

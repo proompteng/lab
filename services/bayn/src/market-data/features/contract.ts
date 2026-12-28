@@ -106,163 +106,11 @@ const hashDecodedMaterial = (material: RollingMarketFeature['material']) =>
 
 const expectedDefinitionHash = marketFeatureHash(rollingFeatureDefinitionMaterial)
 
-const rollingCacheLimit = 2048
-const minuteSessionCache = new Map<number, ReturnType<typeof equityClockSession>>()
-const minuteSegmentCache = new Map<number, number>()
-const minuteNyDateCache = new Map<number, string>()
-
-const cacheRemember = <K, V>(cache: Map<K, V>, key: K, value: V): V => {
-  if (cache.size === rollingCacheLimit) {
-    const oldest = cache.keys().next()
-    if (oldest.done !== true) cache.delete(oldest.value)
-  }
-  cache.set(key, value)
-  return value
-}
-
-const cachedMinuteSession = (minuteMs: number): ReturnType<typeof equityClockSession> => {
-  const hit = minuteSessionCache.get(minuteMs)
-  if (hit !== undefined) return hit
-  return cacheRemember(minuteSessionCache, minuteMs, equityClockSession(new Date(minuteMs).toISOString()))
-}
-
-const cachedFeatureSegmentStartMs = (minuteMs: number): number => {
-  const hit = minuteSegmentCache.get(minuteMs)
-  if (hit !== undefined) return hit
-  return cacheRemember(minuteSegmentCache, minuteMs, equityFeatureSegmentStartMs(minuteMs))
-}
-
-const cachedNyDate = (minuteMs: number): string => {
-  const hit = minuteNyDateCache.get(minuteMs)
-  if (hit !== undefined) return hit
-  return cacheRemember(minuteNyDateCache, minuteMs, newYorkDateFromEpochMillis(minuteMs))
-}
-
-const hashPattern = /^[0-9a-f]{64}$/
-const intPattern = /^(?:0|[1-9][0-9]*)$/
-const posIntPattern = /^[1-9][0-9]*$/
-const identityPattern = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/
-const symbolPattern = /^[A-Z][A-Z0-9.]{0,9}$/
-const datePattern = /^\d{4}-\d{2}-\d{2}$/
-const maxTimestampMs = 253402300799999
-const isPlainObj = (v: unknown): v is Record<string, unknown> => {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false
-  const proto = Object.getPrototypeOf(v)
-  return proto === Object.prototype || proto === null
-}
-const isSafeTimestamp = (v: unknown): v is number =>
-  typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= maxTimestampMs
-
-const tryFastDecodeRollingFeature = (value: unknown): RollingMarketFeature | undefined => {
-  if (!isPlainObj(value) || Object.keys(value).length !== 4) return undefined
-  const featureId = value['featureId']
-  const computedAtMs = value['computedAtMs']
-  const producerRevision = value['producerRevision']
-  const material = value['material']
-  if (
-    typeof featureId !== 'string' ||
-    !hashPattern.test(featureId) ||
-    !isSafeTimestamp(computedAtMs) ||
-    typeof producerRevision !== 'string' ||
-    producerRevision.length === 0 ||
-    !isPlainObj(material) ||
-    Object.keys(material).length !== 15
-  )
-    return undefined
-  if (
-    material['schemaVersion'] !== MarketFeatureContract.V1 ||
-    material['definitionId'] !== MarketFeatureDefinition.ObservedPriceWindow ||
-    material['provider'] !== 'alpaca' ||
-    material['feed'] !== 'iex' ||
-    material['delayClass'] !== 'real_time_exchange_only' ||
-    material['sessionPolicy'] !== MarketFeatureSessionPolicy.IexClockSegments
-  )
-    return undefined
-  const definitionHash = material['definitionHash']
-  const universeId = material['universeId']
-  const universeSymbolHash = material['universeSymbolHash']
-  const symbol = material['symbol']
-  const sessionDate = material['sessionDate']
-  const windowStartMs = material['windowStartMs']
-  const windowEndMs = material['windowEndMs']
-  const inputs = material['inputs']
-  const values = material['values']
-  if (
-    typeof definitionHash !== 'string' ||
-    !hashPattern.test(definitionHash) ||
-    typeof universeId !== 'string' ||
-    !identityPattern.test(universeId) ||
-    typeof universeSymbolHash !== 'string' ||
-    !hashPattern.test(universeSymbolHash) ||
-    typeof symbol !== 'string' ||
-    !symbolPattern.test(symbol) ||
-    typeof sessionDate !== 'string' ||
-    !datePattern.test(sessionDate) ||
-    !isSafeTimestamp(windowStartMs) ||
-    !isSafeTimestamp(windowEndMs) ||
-    !Array.isArray(inputs) ||
-    inputs.length < 1 ||
-    inputs.length > 30 ||
-    !isPlainObj(values) ||
-    Object.keys(values).length !== 5
-  )
-    return undefined
-  const referencePriceMicros = values['referencePriceMicros']
-  const rangeHighPriceMicros = values['rangeHighPriceMicros']
-  const rangeLowPriceMicros = values['rangeLowPriceMicros']
-  const lastClosePriceMicros = values['lastClosePriceMicros']
-  const totalVolumeMicros = values['totalVolumeMicros']
-  if (
-    typeof referencePriceMicros !== 'string' ||
-    !posIntPattern.test(referencePriceMicros) ||
-    typeof rangeHighPriceMicros !== 'string' ||
-    !posIntPattern.test(rangeHighPriceMicros) ||
-    typeof rangeLowPriceMicros !== 'string' ||
-    !posIntPattern.test(rangeLowPriceMicros) ||
-    typeof lastClosePriceMicros !== 'string' ||
-    !posIntPattern.test(lastClosePriceMicros) ||
-    typeof totalVolumeMicros !== 'string' ||
-    !intPattern.test(totalVolumeMicros)
-  )
-    return undefined
-  for (let i = 0; i < inputs.length; i++) {
-    const inp = inputs[i]
-    if (!isPlainObj(inp) || Object.keys(inp).length !== 6) return undefined
-    const eventTimeNanos = inp['eventTimeNanos']
-    const ingestionTimeNanos = inp['ingestionTimeNanos']
-    const sourceTopic = inp['sourceTopic']
-    const sourcePartition = inp['sourcePartition']
-    const sourceOffset = inp['sourceOffset']
-    const contentHash = inp['contentHash']
-    if (
-      typeof eventTimeNanos !== 'string' ||
-      !intPattern.test(eventTimeNanos) ||
-      typeof ingestionTimeNanos !== 'string' ||
-      !intPattern.test(ingestionTimeNanos) ||
-      typeof sourceTopic !== 'string' ||
-      !identityPattern.test(sourceTopic) ||
-      typeof sourcePartition !== 'number' ||
-      !Number.isSafeInteger(sourcePartition) ||
-      sourcePartition < 0 ||
-      typeof sourceOffset !== 'string' ||
-      !intPattern.test(sourceOffset) ||
-      typeof contentHash !== 'string' ||
-      !hashPattern.test(contentHash)
-    )
-      return undefined
-  }
-  return value as RollingMarketFeature
-}
-
 export const decodeRollingMarketFeature = (value: unknown): Result.Result<RollingMarketFeature, MarketFeatureFailure> =>
   Result.gen(function* () {
-    const fast = tryFastDecodeRollingFeature(value)
-    const feature =
-      fast !== undefined
-        ? fast
-        : yield* Schema.decodeUnknownResult(RollingMarketFeatureSchema)(value, strictParseOptions).pipe(
-            Result.mapError((cause) => failure('schema', 'invalid rolling feature message', cause)),
-          )
+    const feature = yield* Schema.decodeUnknownResult(RollingMarketFeatureSchema)(value, strictParseOptions).pipe(
+      Result.mapError((cause) => failure('schema', 'invalid rolling feature message', cause)),
+    )
     const { material } = feature
     const expectedDefinition = yield* expectedDefinitionHash
     if (material.definitionHash !== expectedDefinition)
@@ -274,13 +122,12 @@ export const decodeRollingMarketFeature = (value: unknown): Result.Result<Rollin
       material.windowEndMs % 60_000 !== 0 ||
       material.windowEndMs <= material.windowStartMs ||
       material.windowEndMs - material.windowStartMs > 30 * 60_000 ||
-      cachedMinuteSession(material.windowStartMs) === null ||
-      cachedMinuteSession(material.windowEndMs - 60_000) === null ||
-      cachedFeatureSegmentStartMs(material.windowStartMs) !==
-        cachedFeatureSegmentStartMs(material.windowEndMs - 60_000) ||
+      equityClockSession(new Date(material.windowStartMs).toISOString()) === null ||
+      equityClockSession(new Date(material.windowEndMs - 1).toISOString()) === null ||
+      equityFeatureSegmentStartMs(material.windowStartMs) !== equityFeatureSegmentStartMs(material.windowEndMs - 1) ||
       feature.computedAtMs + marketFeatureClockSkewAllowanceMs < material.windowEndMs ||
-      cachedNyDate(material.windowStartMs) !== material.sessionDate ||
-      cachedNyDate(material.windowEndMs - 60_000) !== material.sessionDate
+      newYorkDateFromEpochMillis(material.windowStartMs) !== material.sessionDate ||
+      newYorkDateFromEpochMillis(material.windowEndMs - 1) !== material.sessionDate
     )
       return yield* Result.fail(failure('window', 'feature does not describe a bounded completed same-session window'))
     const coordinates = new Set<string>()

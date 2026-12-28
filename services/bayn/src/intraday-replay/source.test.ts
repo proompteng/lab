@@ -1199,9 +1199,10 @@ test('original source emits null on unchanged redelivery and preserves causal fr
   )
 })
 
-test('fast arrival preflight rejects excess properties and invalid offset/partition fields', async () => {
+test('arrival preflight rejects excess properties and invalid offset/partition fields', async () => {
   const data = fixture()
-  const baseEvent = data.events[0]!
+  const baseEvent = data.events[0]
+  if (!baseEvent) throw new Error('missing fixture arrival')
   const cases = [
     { ...baseEvent, extra: 1 },
     { ...baseEvent, record: { ...baseEvent.record, extra: 1 } },
@@ -1220,6 +1221,37 @@ test('fast arrival preflight rejects excess properties and invalid offset/partit
         const outcome = yield* Effect.exit(openBacktestSource(path, manifest, data.input.source.runId, data.capture))
         expect(outcome._tag).toBe('Failure')
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('equal-time quotes crossing stream chunks retain exact offsets and wait for their replay clock', async () => {
+  const data = fixture()
+  const quote = data.events.find((e) => e.record.topic === data.manifest.marketSources[0].topics.quotes)
+  if (!quote) throw new Error('Fixture requires a quote')
+  const events = Array.from({ length: 256 }, (_, i) => ({
+    availableAtMs: quote.availableAtMs + Math.floor(i / 128),
+    record: { ...quote.record, offset: String(9_007_199_254_740_990n + BigInt(i)) },
+  }))
+  const retained = retainReplayArrivals(events, data.manifest.marketSources, data.manifest.deliveryModel)
+  const observed: string[] = []
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* fs.makeTempFileScoped()
+      yield* fs.writeFile(path, retained.gzipped)
+      const source = yield* openBacktestSource(path, retained.manifest, data.input.source.runId, retained.capture)
+      yield* source.observeBroker((_, accepted) =>
+        Effect.sync(() => {
+          if (accepted) observed.push(accepted.value.sourceOffset)
+        }),
+      )
+      yield* source.advanceTo(quote.availableAtMs, (work) => work)
+      expect(observed).toEqual(events.slice(0, 128).map((event) => event.record.offset))
+      expect(yield* source.nextAvailableAtMs).toBe(quote.availableAtMs + 1)
+      yield* source.advanceTo(quote.availableAtMs + 1, (work) => work)
+      yield* source.finish
+      expect(observed).toEqual(events.map((event) => event.record.offset))
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })

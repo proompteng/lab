@@ -220,48 +220,32 @@ const validateCalendar = (
   ) {
     return Result.fail(failure('request', 'intraday snapshot must bind a canonical calendar observation range'))
   }
+  const expectedHash = canonicalHashV1Result(calendarMaterial(calendar))
+  if (Result.isFailure(expectedHash)) {
+    return Result.fail(
+      failure('request', 'intraday calendar observation is not canonically hashable', undefined, expectedHash.failure),
+    )
+  }
   if (
-    Object.isFrozen(calendar) &&
-    verifiedCalendarHashes.get(calendar) === calendar.normalizedResponseHash &&
-    Array.isArray(calendar.sessions) &&
-    Array.isArray(calendar.providerSessions)
+    expectedHash.success !== calendar.normalizedResponseHash ||
+    !Array.isArray(calendar.sessions) ||
+    !Array.isArray(calendar.providerSessions)
   ) {
-    // Already deeply frozen and hash-verified; skip rehashing calendarMaterial on repeated polls.
-  } else {
-    const expectedHash = canonicalHashV1Result(calendarMaterial(calendar))
-    if (Result.isFailure(expectedHash)) {
-      return Result.fail(
-        failure(
-          'request',
-          'intraday calendar observation is not canonically hashable',
-          undefined,
-          expectedHash.failure,
-        ),
-      )
-    }
-    if (
-      expectedHash.success !== calendar.normalizedResponseHash ||
-      !Array.isArray(calendar.sessions) ||
-      !Array.isArray(calendar.providerSessions)
-    ) {
+    return Result.fail(failure('request', 'intraday calendar observation hash does not match its normalized content'))
+  }
+  if (verifiedCalendarHashes.get(calendar) !== expectedHash.success) {
+    calendar = Object.freeze({
+      ...calendar,
+      requestedRange: Object.freeze({ ...calendar.requestedRange }),
+      sessions: Object.freeze(Array.from(calendar.sessions, (session) => Object.freeze({ ...session }))),
+      providerSessions: Object.freeze(
+        Array.from(calendar.providerSessions, (session) => Object.freeze({ ...session })),
+      ),
+    })
+    if (calendar.normalizedResponseHash !== expectedHash.success || !marketHoursAreCanonical(calendar)) {
       return Result.fail(failure('request', 'intraday calendar observation hash does not match its normalized content'))
     }
-    if (verifiedCalendarHashes.get(calendar) !== expectedHash.success) {
-      calendar = Object.freeze({
-        ...calendar,
-        requestedRange: Object.freeze({ ...calendar.requestedRange }),
-        sessions: Object.freeze(Array.from(calendar.sessions, (session) => Object.freeze({ ...session }))),
-        providerSessions: Object.freeze(
-          Array.from(calendar.providerSessions, (session) => Object.freeze({ ...session })),
-        ),
-      })
-      if (calendar.normalizedResponseHash !== expectedHash.success || !marketHoursAreCanonical(calendar)) {
-        return Result.fail(
-          failure('request', 'intraday calendar observation hash does not match its normalized content'),
-        )
-      }
-      verifiedCalendarHashes.set(calendar, expectedHash.success)
-    }
+    verifiedCalendarHashes.set(calendar, expectedHash.success)
   }
   let previousDate: string | undefined
   for (const session of calendar.sessions) {

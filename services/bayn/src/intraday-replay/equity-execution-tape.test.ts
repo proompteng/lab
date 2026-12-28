@@ -118,7 +118,7 @@ test('verifyPinnedEquityExecutionTape reads the verified header range and reject
   expect(Result.isFailure(emptyResult) && emptyResult.failure.message).toContain('missing symbol quotes')
 })
 
-test('fast tape event parser rejects excess properties while matching quote/trade decoding', async () => {
+test('tape preflight rejects excess properties on both quotes and trades', async () => {
   const excessQuote = equityExecutionTapeFixture(range, [{ ...quote, extra: true }])
   const excessQuoteResult = await Effect.runPromise(
     Effect.result(readEquityExecutionTape(Stream.make(excessQuote.bytes), excessQuote.reference, scope)),
