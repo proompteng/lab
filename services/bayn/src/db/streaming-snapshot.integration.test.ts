@@ -18,7 +18,7 @@ import { loadIntradaySnapshot } from '../observe-composition/intraday-market-dat
 import originalSimulationTable from '../../migrations/0068_simulated_snapshot_references'
 import mixedMarketReplayMigration from '../../migrations/0120_mixed_market_replay'
 import { canonicalHashV1Result } from '../hash'
-import { resetPublicSchema } from '../testing/postgres-schema.test-support'
+import { resetAndMigratePostgresSchemaWhere, resetPublicSchema } from '../testing/postgres-schema.test-support'
 import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 import { postgresMigrations } from './postgres-migrations'
 
@@ -42,8 +42,9 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
   const runtime = ManagedRuntime.make(postgres(testUrl))
   let template: PostgresTestTemplate
   beforeAll(async () => {
+    // Recreate public as the test owner. Migration 238 grants CONNECT on the current database, so run it on each clone.
     template = await prepareClonedPostgres(testUrl, (url) =>
-      Effect.runPromise(postgresMigrations.pipe(Effect.provide(postgres(url)))),
+      Effect.runPromise(resetAndMigratePostgresSchemaWhere((id) => id < 238).pipe(Effect.provide(postgres(url)))),
     )
   })
   afterAll(async () => {
@@ -57,7 +58,9 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
   const runMigrated = async <A, E>(effect: Effect.Effect<A, E, Layer.Success<ReturnType<typeof postgres>>>) => {
     const database = await template.clone()
     try {
-      return await Effect.runPromise(effect.pipe(Effect.provide(postgres(database.url))))
+      return await Effect.runPromise(
+        postgresMigrations.pipe(Effect.andThen(effect), Effect.provide(postgres(database.url))),
+      )
     } finally {
       await database.dispose()
     }
