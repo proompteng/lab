@@ -405,7 +405,7 @@ describe('broker trade-update projection', () => {
       canceled_at: '2026-11-11T17:37:18.784802Z',
       updated_at: '2026-11-11T17:37:18.784802Z',
     })
-    const decodedCanceled = decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), accountId)
+    const decodedCanceled = Result.getOrThrow(decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), accountId))
     expect(decodedCanceled).toMatchObject({
       brokerEvent: 'canceled',
       order: {
@@ -422,15 +422,24 @@ describe('broker trade-update projection', () => {
         stopPriceMicros: '120000000',
       },
     })
-    expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), 'other-account')).toBeUndefined()
+    expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), 'other-account')).toEqual(
+      Result.fail('cancel-session'),
+    )
 
     const pendingCancel = childNotification('pending_cancel', {
       status: 'pending_cancel',
       updated_at: '2026-11-11T17:37:18.784802Z',
     })
-    expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(pendingCancel), accountId)?.brokerEvent).toBe(
-      'pending_cancel',
-    )
+    expect(
+      Result.getOrThrow(decodeFillFreeCancelTradeUpdate(JSON.stringify(pendingCancel), accountId)).brokerEvent,
+    ).toBe('pending_cancel')
+
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('canceled', {}, { execution_id: executionId })),
+        accountId,
+      ),
+    ).toEqual(Result.fail('cancel-execution-id'))
 
     // Reject fills, partial fills, order_cancel_rejected, SessionReady, mismatched status, execution fields, malformed JSON.
     expect(
@@ -444,29 +453,29 @@ describe('broker trade-update projection', () => {
         ),
         accountId,
       ),
-    ).toBeUndefined()
+    ).toEqual(Result.fail('cancel-event'))
     expect(
       decodeFillFreeCancelTradeUpdate(
         JSON.stringify(childNotification('order_cancel_rejected', { status: 'new' })),
         accountId,
       ),
-    ).toBeUndefined()
+    ).toEqual(Result.fail('cancel-event'))
     expect(
       decodeFillFreeCancelTradeUpdate(JSON.stringify(childNotification('canceled', { status: 'new' })), accountId),
-    ).toBeUndefined()
+    ).toEqual(Result.fail('cancel-terms'))
     expect(
       decodeFillFreeCancelTradeUpdate(
         JSON.stringify(childNotification('canceled', {}, { qty: '1', price: '120' })),
         accountId,
       ),
-    ).toBeUndefined()
+    ).toEqual(Result.fail('cancel-fill-fields'))
     expect(
       decodeFillFreeCancelTradeUpdate(
         JSON.stringify(childNotification('canceled', { replaced_by: parentOrderId })),
         accountId,
       ),
-    ).toBeUndefined()
-    expect(decodeFillFreeCancelTradeUpdate('{}', accountId)).toBeUndefined()
-    expect(decodeFillFreeCancelTradeUpdate('not-json', accountId)).toBeUndefined()
+    ).toEqual(Result.fail('cancel-terms'))
+    expect(decodeFillFreeCancelTradeUpdate('{}', accountId)).toEqual(Result.fail('cancel-notification'))
+    expect(decodeFillFreeCancelTradeUpdate('not-json', accountId)).toEqual(Result.fail('cancel-notification'))
   })
 })
