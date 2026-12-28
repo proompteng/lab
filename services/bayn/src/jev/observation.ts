@@ -353,6 +353,10 @@ export const isVerifiedRestoredJevObservation = (value: unknown): value is typeo
 export const verifiedObservationSnapshot = (observation: unknown): StrategyMarketSnapshot | undefined =>
   isFrozenEvidence(observation) ? verifiedRestoredObservationSlot.get(observation)?.snapshot : undefined
 
+export const reproduceDecodedJevCandidateObservation = (
+  observation: typeof JevObservationSchema.Type,
+): Result.Result<VerifiedJevObservation, JevContractError> => reproduceObservation(observation)
+
 export const reproduceJevCandidateObservation = (
   input: unknown,
 ): Result.Result<VerifiedJevObservation, JevContractError> => {
