@@ -2,7 +2,11 @@ import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
 
 import { makeFeePageReader, readBrokerSnapshotOnce } from '../../reconciliation/broker-history'
-import { ordersPageSize } from '../../reconciliation/broker-reconciler-model'
+import {
+  ordersPageSize,
+  snapshotFailure,
+  type SnapshotFailureReason,
+} from '../../reconciliation/broker-reconciler-model'
 import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
@@ -113,8 +117,10 @@ const sameProtectionLeg = (history: Order, direct: Order): boolean =>
   sameProtectionLegTimestamp(history.failedAt, direct.failedAt) &&
   sameProtectionLegTimestamp(history.replacedAt, direct.replacedAt)
 
-const unavailableOpenOrders = (message: string) =>
-  Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
+const unavailableOpenOrders = (message: string, reason: SnapshotFailureReason = 'OpenOrderHistoryRejected') =>
+  Result.fail(
+    observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected),
+  )
 
 interface ResolvedReplacedStopLineage {
   readonly chainParents: ReadonlyMap<string, string>
@@ -463,7 +469,13 @@ export const completeOpenOrders = (
             const matches = flatOpenLeg
               ? sameProtectionLeg(known, order)
               : isDeepStrictEqual(orderContent(known), orderContent(order))
-            if (!matches) return unavailableOpenOrders('Open protection child differs from the complete broker history')
+            if (!matches)
+              return unavailableOpenOrders(
+                'Open protection child differs from the complete broker history',
+                isDeepStrictEqual(protectionLegMaterial(known), protectionLegMaterial(order))
+                  ? 'OpenProtectionChildTimeMismatch'
+                  : 'OpenProtectionChildConflict',
+              )
           }
           const previous = indexed.get(order.brokerOrderId)
           if (

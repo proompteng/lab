@@ -1023,7 +1023,6 @@ export const make = (connection: BrokerConnection) =>
             ),
           )
           yield* Effect.annotateCurrentSpan({
-            'broker.operation': operation,
             ...(nestedOrders ? { 'broker.order_page.gzip': compressed } : {}),
             'broker.request_id': evidence.requestId,
             'broker.status': evidence.status,
@@ -1090,6 +1089,8 @@ export const make = (connection: BrokerConnection) =>
                 failureKind,
               })
               yield* Effect.annotateCurrentSpan({
+                'broker.operation': operation,
+                'broker.read.failure_kind': failureKind,
                 'broker.read.window': readWindow,
                 'broker.read.retry_policy': effectiveRetryPolicy,
                 'broker.read.attempts': attemptCount,
