@@ -1775,4 +1775,74 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       },
     ])
   })
+
+  test('compileJevEntry falls back on stale prior-session trade only when the execution quote is tight, fresh, and provenance-valid', async () => {
+    const fixture = makeV59Fixture({ barVolume: 5_000 })
+    const batch = await runV59BatchWithStubClient(fixture, (_, request) => Effect.succeed(makeV59Response(request)))
+    const target = Result.getOrThrow(
+      decideJevEntry({
+        observation: fixture.observation.payload,
+        batchPlan: batch.plan,
+        batchResult: batch.batchResult,
+        decidedAt: batch.decidedAt,
+      }),
+    )
+    const shortSymbol = target.selectedSymbols.find((sym) => (target.targetWeights[sym] ?? 0) < 0)
+    expect(shortSymbol).toBeDefined()
+
+    const observedMs = Date.parse(fixture.snapshot.manifest.observedAt)
+    const stale45s = new Date(observedMs - 45_000).toISOString()
+    const staleQuote11s = new Date(observedMs - 11_000).toISOString()
+    const futureQuote1s = new Date(observedMs + 1_000).toISOString()
+    const baseQuote = fixture.snapshot.latestQuotes[shortSymbol!]!
+    const invertedQuoteIngest = new Date(Date.parse(baseQuote.eventAt) - 1_000).toISOString()
+    const withPricing = (
+      quoteOverride: Partial<typeof baseQuote>,
+      tradeOverride?: { readonly eventAt: string; readonly ingestedAt: string },
+    ) => ({
+      ...fixture.snapshot,
+      trades: fixture.snapshot.trades.map((trade) =>
+        trade.symbol === shortSymbol
+          ? {
+              ...trade,
+              eventAt: tradeOverride?.eventAt ?? stale45s,
+              ingestedAt: tradeOverride?.ingestedAt ?? stale45s,
+            }
+          : trade,
+      ),
+      latestQuotes: {
+        ...fixture.snapshot.latestQuotes,
+        [shortSymbol!]: {
+          ...baseQuote,
+          ...quoteOverride,
+        },
+      },
+    })
+
+    // Valid tight fresh quote recovers despite 45s-old prior-session trade.
+    const admitted = compileJevEntry(target, fixture.snapshot, withPricing({}))
+    expect(Result.isSuccess(admitted)).toBe(true)
+
+    // Stale quote, future quote, or inverted quote provenance MUST fail closed on a purpose-undefined snapshot.
+    for (const badQuote of [
+      { eventAt: staleQuote11s, ingestedAt: staleQuote11s },
+      { eventAt: futureQuote1s, ingestedAt: futureQuote1s },
+      { ingestedAt: invertedQuoteIngest },
+    ]) {
+      const rejected = compileJevEntry(target, fixture.snapshot, withPricing(badQuote))
+      expect(Result.isFailure(rejected)).toBe(true)
+      if (Result.isFailure(rejected)) {
+        expect('message' in rejected.failure ? rejected.failure.message : '').toContain('STALE_TRADE')
+      }
+    }
+
+    // Future trade or inverted trade provenance MUST fail closed even with a tight fresh quote.
+    for (const badTrade of [
+      { eventAt: futureQuote1s, ingestedAt: futureQuote1s },
+      { eventAt: stale45s, ingestedAt: new Date(observedMs - 46_000).toISOString() },
+    ]) {
+      const rejected = compileJevEntry(target, fixture.snapshot, withPricing({}, badTrade))
+      expect(Result.isFailure(rejected)).toBe(true)
+    }
+  })
 })

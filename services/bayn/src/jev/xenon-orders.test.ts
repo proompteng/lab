@@ -12,6 +12,9 @@ import {
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
 import { compileJevEntry } from './runtime'
 import { nativeJevDecisionEvidence } from './native.test-support'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { regularEquitySessions } from '../market-hours'
 import { ShortLiquidityGateMode } from './short-liquidity-gate'
 import { TradeAnchoredEntrySide } from './trade-anchored-entry'
 import { xenonEntryFixture } from './xenon-entry.test-support'
@@ -523,4 +526,189 @@ test('v59 L3 anti-chase grace guard enforces <= 25bp adverse drift fail-closed',
     }),
   )
   expect(chasedGrace).toBeNull()
+})
+
+test('v59 stale prior-session IEX trade falls back to tight fresh quote while staying fail-closed on bad quotes and trades', () => {
+  const { fundingObservation, signalObservation, snapshot } = fixtureFunding(true, 1, 1)
+  const orders = Result.getOrThrow(xenonEntryOrders(signalObservation))
+  const longOrder = orders.find((o) => o.side === 'LONG')!
+  const shortOrder = orders.find((o) => o.side === 'SHORT')!
+  const observedAtMs = Date.parse(snapshot.manifest.observedAt)
+  const stale45s = new Date(observedAtMs - 45_000).toISOString()
+  const staleQuote11s = new Date(observedAtMs - 11_000).toISOString()
+  const fresh10s = new Date(observedAtMs - 10_000).toISOString()
+  const future1s = new Date(observedAtMs + 1_000).toISOString()
+  const invertedBeforeStale = new Date(observedAtMs - 46_000).toISOString()
+  const invertedBeforeLongQuote = new Date(
+    Date.parse(snapshot.latestQuotes[longOrder.symbol]!.eventAt) - 1_000,
+  ).toISOString()
+  const invertedBeforeShortQuote = new Date(
+    Date.parse(snapshot.latestQuotes[shortOrder.symbol]!.eventAt) - 1_000,
+  ).toISOString()
+
+  const liquidBars = snapshot.bars.map((bar) =>
+    bar.symbol === shortOrder.symbol || bar.symbol === longOrder.symbol ? { ...bar, volume: 5_000 } : bar,
+  )
+  const withStaleTrade = (
+    overrides?: Partial<{
+      readonly tradeEventAt: string
+      readonly tradeIngestedAt: string
+      readonly tradePrice: number
+      readonly quoteEventAt: string
+      readonly quoteIngestedAt: string
+      readonly bidPrice: number
+      readonly askPrice: number
+      readonly bidSize: number
+      readonly askSize: number
+    }>,
+  ) => ({
+    ...fundingObservation,
+    snapshot: {
+      ...snapshot,
+      bars: liquidBars,
+      trades: snapshot.trades.map((trade) =>
+        trade.symbol === shortOrder.symbol || trade.symbol === longOrder.symbol
+          ? {
+              ...trade,
+              eventAt: overrides?.tradeEventAt ?? stale45s,
+              ingestedAt: overrides?.tradeIngestedAt ?? overrides?.tradeEventAt ?? stale45s,
+              price: overrides?.tradePrice ?? trade.price,
+            }
+          : trade,
+      ),
+      latestQuotes: {
+        ...snapshot.latestQuotes,
+        [longOrder.symbol]: {
+          ...snapshot.latestQuotes[longOrder.symbol]!,
+          ...(overrides?.quoteEventAt === undefined ? {} : { eventAt: overrides.quoteEventAt }),
+          ...(overrides?.quoteIngestedAt === undefined ? {} : { ingestedAt: overrides.quoteIngestedAt }),
+          ...(overrides?.bidPrice === undefined ? {} : { bidPrice: overrides.bidPrice }),
+          ...(overrides?.askPrice === undefined ? {} : { askPrice: overrides.askPrice }),
+          ...(overrides?.bidSize === undefined ? {} : { bidSize: overrides.bidSize }),
+          ...(overrides?.askSize === undefined ? {} : { askSize: overrides.askSize }),
+        },
+        [shortOrder.symbol]: {
+          ...snapshot.latestQuotes[shortOrder.symbol]!,
+          ...(overrides?.quoteEventAt === undefined ? {} : { eventAt: overrides.quoteEventAt }),
+          ...(overrides?.quoteIngestedAt === undefined ? {} : { ingestedAt: overrides.quoteIngestedAt }),
+          ...(overrides?.bidPrice === undefined ? {} : { bidPrice: overrides.bidPrice }),
+          ...(overrides?.askPrice === undefined ? {} : { askPrice: overrides.askPrice }),
+          ...(overrides?.bidSize === undefined ? {} : { bidSize: overrides.bidSize }),
+          ...(overrides?.askSize === undefined ? {} : { askSize: overrides.askSize }),
+        },
+      },
+    },
+  })
+
+  const run = (obs: ReturnType<typeof withStaleTrade>, order: XenonPlannedEnterOrder) =>
+    Result.getOrThrow(
+      fundXenonEntry(obs, order, plentyOfShares, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      }),
+    )
+
+  // Stale prior-session trade (45s old, valid provenance) + tight fresh quote recovers BOTH LONG and SHORT
+  const longRecovered = run(withStaleTrade(), longOrder)
+  expect(longRecovered).not.toBeNull()
+  expect(longRecovered!.tradeAnchoredEntryDecision).toBeUndefined()
+
+  const shortRecovered = run(withStaleTrade(), shortOrder)
+  expect(shortRecovered).not.toBeNull()
+  expect(shortRecovered!.tradeAnchoredEntryDecision).toBeUndefined()
+  expect(shortRecovered!.shortLiquidityGateDecision?.admitted).toBe(true)
+  expect(shortRecovered!.shortLiquidityGateDecision?.usedTightQuoteFallback).toBe(true)
+
+  // Stale trade + wide quote (20bp > 5bp) rejects both LONG and SHORT
+  const wide = withStaleTrade({ bidPrice: 100.1, askPrice: 100.3 })
+  expect(run(wide, longOrder)).toBeNull()
+  expect(run(wide, shortOrder)).toBeNull()
+
+  // Stale trade + stale/future/inverted quote rejects both LONG and SHORT
+  for (const badQuote of [
+    withStaleTrade({ quoteEventAt: staleQuote11s, quoteIngestedAt: staleQuote11s }),
+    withStaleTrade({ quoteEventAt: future1s, quoteIngestedAt: future1s }),
+  ]) {
+    expect(run(badQuote, longOrder)).toBeNull()
+    expect(run(badQuote, shortOrder)).toBeNull()
+  }
+  expect(run(withStaleTrade({ quoteIngestedAt: invertedBeforeLongQuote }), longOrder)).toBeNull()
+  expect(run(withStaleTrade({ quoteIngestedAt: invertedBeforeShortQuote }), shortOrder)).toBeNull()
+
+  // Future trade, inverted trade provenance, or fresh drifted trade NEVER falls back to tight fresh quote
+  for (const badTrade of [
+    withStaleTrade({ tradeEventAt: future1s, tradeIngestedAt: future1s }),
+    withStaleTrade({ tradeEventAt: stale45s, tradeIngestedAt: invertedBeforeStale }),
+    withStaleTrade({ tradeEventAt: fresh10s, tradeIngestedAt: fresh10s, tradePrice: 100.5 }), // 30bp drift
+  ]) {
+    expect(run(badTrade, longOrder)).toBeNull()
+    expect(run(badTrade, shortOrder)).toBeNull()
+  }
+
+  // Real streaming projection boundary: selectStreamingInputs retains the 45s-old trade in snapshot.trades
+  // (after 09:31 ET snapshot.trades is never empty), and fundXenonEntry still recovers via tight fresh quote.
+  const { calendar, sessionDate } = streamingFixtureRequest()
+  const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
+  const streamObservedAt = new Date(Date.parse(open) + 2 * 60_000 + 1_000).toISOString()
+  const streamStaleTradeAt = new Date(Date.parse(streamObservedAt) - 45_000).toISOString()
+  const { protocol } = fundingObservation
+  const query = snapshot.manifest
+  const streamQuery = {
+    sessionDate: query.sessionDate,
+    calendar: query.calendar,
+    rangeStartAt: query.rangeStartAt,
+    rangeEndAt: query.rangeEndAt,
+    observedAt: streamObservedAt,
+    universeId: query.universeId,
+    universeSymbolHash: query.universeSymbolHash,
+    universe: query.universe,
+    symbols: query.symbols,
+    ...(query.candidateSymbols === undefined ? {} : { candidateSymbols: query.candidateSymbols }),
+    ...(query.candidateEvidencePolicy === undefined ? {} : { candidateEvidencePolicy: query.candidateEvidencePolicy }),
+    feed: query.feed,
+    delayClass: query.delayClass,
+    sourceTopics: query.sourceTopics,
+    maximumQuoteAgeMs: query.maximumQuoteAgeMs,
+    minimumWatermarkLagMs: query.minimumWatermarkLagMs,
+    archiveWatermarks: Object.values(query.sourceTopics)
+      .toSorted()
+      .map((sourceTopic) => ({
+        sourceTopic,
+        sourcePartition: 0,
+        inclusiveLastOffset: '1000',
+      })),
+  }
+  const perSymbol = <T>(get: (symbol: string) => T) =>
+    Object.fromEntries(query.candidateSymbols!.map((symbol) => [symbol, get(symbol)]))
+  const raw = makeIntradayMomentumTestSnapshot(
+    protocol,
+    streamQuery,
+    perSymbol(() => 0.002),
+    100,
+    perSymbol(() => 1),
+  )
+  const { snapshot: streamed } = streamingFixtureFromRaw(
+    {
+      ...raw,
+      bars: raw.bars.map((bar) => ({
+        ...bar,
+        close: Date.parse(bar.eventAt) === Date.parse(open) + 150 * 60_000 ? 100 : 100.2,
+        volume: 5_000,
+      })),
+      trades: raw.trades.map((trade) => ({
+        ...trade,
+        eventAt: streamStaleTradeAt,
+        ingestedAt: streamStaleTradeAt,
+        price: 100.9,
+      })),
+    },
+    streamQuery,
+  )
+  expect(streamed.trades.some((t) => t.symbol === shortOrder.symbol && t.eventAt === streamStaleTradeAt)).toBe(true)
+  const streamedRecovered = Result.getOrThrow(
+    fundXenonEntry({ ...fundingObservation, snapshot: streamed }, shortOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }),
+  )
+  expect(streamedRecovered).not.toBeNull()
+  expect(streamedRecovered!.shortLiquidityGateDecision?.usedTightQuoteFallback).toBe(true)
 })

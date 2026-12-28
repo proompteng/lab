@@ -337,9 +337,29 @@ export const fundXenonEntry = (
         quote.bidSize > 0 &&
         quote.askSize > 0 &&
         (ask - bid) * 20_000n <= BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) * (ask + bid)
+      const tightFreshEntryQuoteConfirmed =
+        quoteFresh &&
+        bid > 0n &&
+        ask >= bid &&
+        quote.bidSize > 0 &&
+        quote.askSize > 0 &&
+        (ask - bid) * 20_000n <= BigInt(tradeAnchoredPolicy.baselineFlatSpreadCapBps) * (ask + bid)
+      const latestTradeIsMerelyStale =
+        latestTrade !== undefined &&
+        tradeMicros !== undefined &&
+        tradeMicros > 0n &&
+        intradayAgeNanos(observedAt, latestTrade.eventAt) >
+          millisecondsAsNanos(tradeAnchoredPolicy.maximumTradeAgeMs) &&
+        (latestTrade.ingestedAt === undefined ||
+          (compareIntradayInstants(latestTrade.ingestedAt, observedAt) <= 0 &&
+            compareIntradayInstants(latestTrade.ingestedAt, latestTrade.eventAt) >= 0))
 
       let antiChaseReferenceMicros: bigint
-      if (latestTrade !== undefined && tradeMicros !== undefined) {
+      if (
+        latestTrade !== undefined &&
+        tradeMicros !== undefined &&
+        !(latestTradeIsMerelyStale && tightFreshEntryQuoteConfirmed)
+      ) {
         const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
         const decision = yield* Result.try({
           try: () =>
@@ -378,7 +398,7 @@ export const fundXenonEntry = (
         antiChaseReferenceMicros = BigInt(decision.anchorPriceMicros)
         tradeAnchoredEntryDecision = decision
       } else {
-        if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
+        if (!tightFreshEntryQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
         const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
         const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
         if (short) {

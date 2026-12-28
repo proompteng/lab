@@ -1052,7 +1052,19 @@ export const compileJevEntry = (
         }
         const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+        const quoteObservedAt = pricingSnapshot.manifest.observedAt
+        const quoteMaximumAgeMs = jevEntryQuoteMaximumAgeMs(
+          decision,
+          quote.eventAt,
+          pricingSnapshot.manifest.maximumQuoteAgeMs,
+        )
+        const quoteFresh =
+          jevProtectiveQuoteIsFresh(quote, quoteObservedAt, quoteMaximumAgeMs) &&
+          (quote.ingestedAt === undefined ||
+            (compareIntradayInstants(quote.ingestedAt, quoteObservedAt) <= 0 &&
+              compareIntradayInstants(quote.ingestedAt, quote.eventAt) >= 0))
         const tightFreshQuoteConfirmed =
+          quoteFresh &&
           bid > 0n &&
           ask >= bid &&
           quote.bidSize > 0 &&
