@@ -29,6 +29,11 @@ import {
 } from './execution/intents/domain'
 import type { ExecutionSessionBinding } from './execution-session'
 import { withObservedStage } from './telemetry'
+import { PersistedIntradaySnapshotRowsSchema } from './shadow-decision-contract/market-data-binding'
+import {
+  PersistedExecutionMarketDataRowsSchema,
+  type PersistedExecutionMarketDataRows,
+} from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
 import { IntradaySnapshotPurpose } from './market-data/intraday/model'
 import {
@@ -95,7 +100,7 @@ export interface ObserveShadowDecisionInput {
   readonly snapshot: ShadowSnapshotBinding
   readonly compiledDecision: RuntimeStrategyDecision
   readonly decisionMarketDataRows?: PersistedIntradaySnapshotRows
-  readonly executionMarketDataRows?: PersistedIntradaySnapshotRows
+  readonly executionMarketDataRows?: PersistedExecutionMarketDataRows
   readonly decisionMarketData?: ExecutionMarketDataBinding
   readonly executionMarketData?: ExecutionMarketDataBinding
   readonly plannerInput: TargetPlannerInput
@@ -144,20 +149,8 @@ const ObserveShadowDecisionInputSchema = Schema.Struct({
   cycle: AutonomousCycleSchema,
   snapshot: ShadowSnapshotBindingSchema,
   compiledDecision: Schema.Unknown,
-  decisionMarketDataRows: Schema.optionalKey(
-    Schema.Struct({
-      bars: Schema.Array(Schema.Unknown),
-      quotes: Schema.Array(Schema.Unknown),
-      trades: Schema.Array(Schema.Unknown),
-    }),
-  ),
-  executionMarketDataRows: Schema.optionalKey(
-    Schema.Struct({
-      bars: Schema.Array(Schema.Unknown),
-      quotes: Schema.Array(Schema.Unknown),
-      trades: Schema.Array(Schema.Unknown),
-    }),
-  ),
+  decisionMarketDataRows: Schema.optionalKey(PersistedIntradaySnapshotRowsSchema),
+  executionMarketDataRows: Schema.optionalKey(PersistedExecutionMarketDataRowsSchema),
   decisionMarketData: Schema.optionalKey(Schema.Unknown),
   executionMarketData: Schema.optionalKey(Schema.Unknown),
   plannerInput: TargetPlannerInputSchema,

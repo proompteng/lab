@@ -3,12 +3,14 @@ import { Schema } from 'effect'
 import { AuthorityStateSchema } from '../execution/contracts'
 import { legacyExecutionAuthorityToken } from '../execution/legacy-wire'
 import { ExecutionSessionBindingSchema } from '../execution-session'
+import { Trailing5sTradeBucketSchema } from '../jev/trade-anchored-entry'
 import { PolicySchema } from '../risk'
 import {
   NonNegativeIntegerSchema,
   Sha256Schema,
   SignedMicrosSchema,
   StrictNonEmptyStringSchema,
+  SymbolSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
 } from '../schemas'
@@ -52,6 +54,14 @@ export const RecordedPlannerInputSchema = Schema.Struct({
   refreshedReconciliation: Schema.optionalKey(TargetPlannerInputSchema.fields.brokerState.fields.reconciliation),
 })
 
+// A compacted price cut retains only the last print. Null records an evaluated wide
+// quote with no completed bucket. Earlier decisions have no execution-range evidence.
+export const PersistedExecutionMarketDataRowsSchema = Schema.Struct({
+  ...PersistedIntradaySnapshotRowsSchema.fields,
+  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Schema.NullOr(Trailing5sTradeBucketSchema))),
+})
+export type PersistedExecutionMarketDataRows = typeof PersistedExecutionMarketDataRowsSchema.Type
+
 export const ExecutionDecisionMaterialSchema = Schema.Struct({
   schemaVersion: Schema.Literal(executionCycleDecisionSchemaVersion),
   mode: Schema.Literal(legacyExecutionAuthorityToken),
@@ -65,7 +75,7 @@ export const ExecutionDecisionMaterialSchema = Schema.Struct({
   strategyDecision: Schema.optionalKey(RuntimeStrategyDecisionSchema),
   /** Exact archive rows reverified before a durable intraday entry is accepted. */
   decisionMarketDataRows: Schema.optionalKey(PersistedIntradaySnapshotRowsSchema),
-  executionMarketDataRows: Schema.optionalKey(PersistedIntradaySnapshotRowsSchema),
+  executionMarketDataRows: Schema.optionalKey(PersistedExecutionMarketDataRowsSchema),
   /** Persist the exact risk policy so durable decoding can reproduce every gate and derived metric. */
   riskPolicy: Schema.optionalKey(PolicySchema),
   entryLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
