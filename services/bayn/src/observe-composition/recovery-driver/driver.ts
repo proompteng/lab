@@ -79,6 +79,7 @@ import {
   type MutationReconciliationCadenceState,
   type RecoveryFirstDecisionBuilder,
 } from './reconciliation-cache'
+import { retainPositionMarks } from './position-marks'
 import { makeTimedExitTracker } from './timed-exit-tracker'
 
 /** Projection health is checked after the pass; a later failure owns its continuation timing. */
@@ -291,7 +292,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
         Effect.flatMap(({ result, nextDelayMs }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
             Effect.map((observation) => ({
-              observation,
+              observation: retainPositionMarks(observation, timedWaits),
               result,
               ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
             })),
