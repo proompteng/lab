@@ -186,6 +186,57 @@
   font-size: 13px;
   color: #dbdbe2;
 }
+.review {
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+}
+.review label,
+.review h3 {
+  font-weight: 540;
+}
+.review h3 {
+  margin-top: 22px;
+}
+.review p {
+  line-height: 1.55;
+  color: #ababaf;
+}
+.review p[role='alert'] {
+  color: #ffb1ac;
+}
+.review textarea {
+  background: #19191c;
+  border-radius: 12px;
+  padding: 12px;
+  resize: vertical;
+  min-height: 110px;
+  border: 1px solid #333337;
+  outline: none;
+  cursor: text;
+}
+.review textarea:focus-visible {
+  border-color: #82b8fc;
+}
+.review > div {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+}
+.review button {
+  border-radius: 18px;
+  padding: 6px 14px;
+  font-weight: 500;
+  cursor: default;
+}
+.review button[type='submit'] {
+  background: #eeeef0;
+  color: #181819;
+}
+.review button:disabled {
+  opacity: 0.5;
+}
 .toggle {
   width: 34px;
   height: 20px;

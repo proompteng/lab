@@ -63,6 +63,7 @@ import { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { PreviewPane } from './preview-pane'
 import { latestChanges } from './workspace-change-model'
 import { WorkspaceTools } from './workspace-tools'
+import { ReviewLinkContext } from './review/navigation'
 import { AgentSessionList } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
 import { codexQuestionRequest } from './codex-question-model'
@@ -1523,6 +1524,7 @@ function AgentChatView({
 
   function closePreview() {
     discovery.dismiss()
+    preview.reviews.clear()
     preview.setTab(preview.target ? 'app' : 'start')
     preview.setMode('closed')
     requestAnimationFrame(() => previewToggle.current?.focus())
@@ -2157,6 +2159,19 @@ function AgentChatView({
             New chat
           </button>
         </div>
+        {!side && (
+          <button
+            type="button"
+            className="mx-2 mb-1 inline-flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2.5 text-label-14 text-zinc-300 hover:bg-white/5 hover:text-zinc-100 focus-visible:outline-2 focus-visible:outline-blue-400"
+            onClick={() => {
+              setDrawerOpen(false)
+              preview.openReview()
+            }}
+          >
+            <GitPullRequest className="size-4 text-violet-300" aria-hidden />
+            Code review
+          </button>
+        )}
         <WorkspacePinnedResources
           onOpen={() => {
             if (!sidebarWide) setSidebarOpen(false)
@@ -2662,6 +2677,13 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            user={user}
+            onDraftReview={(text) => {
+              showChat()
+              setDrawerOpen(false)
+              preview.setMode(preview.compact ? 'chat' : 'split')
+              appendSuggestion(text)
+            }}
             onSettings={settings.open}
             changes={fileChanges}
             onOpenCode={onOpenCode}
@@ -2743,7 +2765,7 @@ function AgentChatView({
   return (
     <>
       {settings.panel}
-      {chat}
+      {side ? chat : <ReviewLinkContext.Provider value={preview.openReview}>{chat}</ReviewLinkContext.Provider>}
     </>
   )
 }

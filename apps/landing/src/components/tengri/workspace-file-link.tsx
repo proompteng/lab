@@ -17,6 +17,8 @@ import { ArrowUp, FileText, Folder, Pin, PinOff, RotateCw, X } from 'lucide-reac
 import type { TengriFileEntry, TengriFileList } from '@/lib/tengri/types'
 import { remarkWorkspaceImageBudget } from './markdown-image-budget'
 import { type CodexImageItem, isWorkspaceImagePath, parseCodexGeneratedImagePath } from '@/lib/tengri/codex-images'
+import { parseReviewLink } from '@/lib/tengri/review-target'
+import { ReviewLinkContext } from './review/navigation'
 import { runTengriAction } from './client'
 import { FINDER_WORKSPACE_PATH, finderCanPreviewText } from './finder-model'
 import {
@@ -581,6 +583,24 @@ export function WorkspaceFileLink({
 }) {
   const openFile = useContext(WorkspaceFileLinkContext)
   const agentId = useContext(WorkspaceAgentContext)
+  const openReview = useContext(ReviewLinkContext)
+  const review = href && openReview ? parseReviewLink(href) : null
+  if (review && openReview)
+    return (
+      <a
+        href={href}
+        title="Open pull request in Tengri"
+        target="_blank"
+        rel="noreferrer noopener"
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.button !== 0) return
+          event.preventDefault()
+          openReview(review)
+        }}
+      >
+        {children}
+      </a>
+    )
   const image = href ? parseCodexGeneratedImagePath(href) : null
   if (image && agentId) {
     return (
