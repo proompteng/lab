@@ -204,4 +204,27 @@ describe('xenon-allocation', () => {
       ),
     ).toBe(true)
   })
+
+  test('regression: projection brackets unclamped candidate under extreme mu/gamma ratio', () => {
+    const hist = makeCorrelatedHistory()
+    const equityMicros = 93_005_280_000n
+    const orders = [makeOrder('NVDA', 'LONG', 'P2_MID_SEMI', 36_000), makeOrder('QQQ', 'LONG', 'P2_MID_ETF', 45_000)]
+    const receipt = Result.getOrThrow(
+      allocateXenonMarginalBasket({
+        orders,
+        equityMicros,
+        availableCashMicros: 50_000_000_000n,
+        remainingOpenRiskMicros: 10_000_000_000n,
+        history: hist,
+        policy: {
+          ...defaultXenonMarginalAllocationPolicy,
+          muPriorVolMultiple: 100,
+          riskAversionScale: 0.01,
+        },
+      }),
+    )
+    const budgetMicros = (50_000_000_000n * 9_200n) / 10_000n
+    expect(BigInt(receipt.totalAllocatedNotionalMicros)).toBeLessThanOrEqual(budgetMicros)
+    expect(receipt.allocatedOrders.length).toBeGreaterThanOrEqual(1)
+  })
 })

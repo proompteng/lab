@@ -232,7 +232,9 @@ def _project_weighted_box_simplex(
     pos_mask = weights > 0.0
     if not np.any(pos_mask):
         return np.zeros_like(v)
-    hi = float(np.max(w[pos_mask] / weights[pos_mask]))
+    hi = max(0.0, float(np.max(v[pos_mask] / weights[pos_mask])))
+    while float(weights @ np.clip(v - hi * weights, 0.0, upper)) > budget and hi < 1e18:
+        hi = hi * 2.0 if hi > 0.0 else 1.0
     for _ in range(60):
         mid = 0.5 * (lo + hi)
         cand = np.clip(v - mid * weights, 0.0, upper)
@@ -385,6 +387,30 @@ def _vol_parity_split(
 # ---------------------------------------------------------------------------
 
 
+def _enforce_collateral_and_risk(
+    out: list[float],
+    budget_weights: np.ndarray,
+    stop_fracs: np.ndarray,
+    reserve_budget: float,
+    risk_cap: float,
+    binding: str,
+) -> tuple[list[float], str]:
+    """Scale down uniformly so cash+1.5x short collateral and stop-risk never exceed limits."""
+    res = list(out)
+    used_cash = float(sum(float(budget_weights[i]) * res[i] for i in range(len(res))))
+    if used_cash > reserve_budget and used_cash > 0.0:
+        scale = max(0.0, reserve_budget / used_cash)
+        res = [x * scale for x in res]
+        binding = "CASH_BUDGET"
+    used_risk = float(sum(float(stop_fracs[i]) * res[i] for i in range(len(res))))
+    if used_risk > risk_cap and used_risk > 0.0:
+        scale = max(0.0, risk_cap / used_risk)
+        res = [x * scale for x in res]
+        binding = "RISK_BUDGET"
+    res = [x if x >= MIN_ORDER_NOTIONAL_USD else 0.0 for x in res]
+    return res, binding
+
+
 def compute_wave_allocation(
     *,
     arm: ArmName,
@@ -488,7 +514,8 @@ def compute_wave_allocation(
         else:
             for i in range(k):
                 out[i] = min(base_notionals[i], eff_caps[i])
-        return out, tob_clips, "INV_VOL"
+        out, bnd = _enforce_collateral_and_risk(out, budget_weights, stop_fracs, reserve_budget, risk_cap, "INV_VOL")
+        return out, tob_clips, bnd
 
     if arm in ("M2_CORR_MDP_ALLOC", "M2R_CORR_MDP_RISK_MATCHED"):
         out = [0.0] * k
@@ -519,11 +546,11 @@ def compute_wave_allocation(
         elif is_f1:
             hedge_i = [i for i, t in enumerate(tags) if t == "F1_MEGA_HEDGE"]
             dir_i = [i for i, t in enumerate(tags) if t != "F1_MEGA_HEDGE"]
-            hedge_usd = 0.0
+            hedge_cash = 0.0
             for i in hedge_i:
-                val = min(base_notionals[i], eff_caps[i])
+                val = min(base_notionals[i], eff_caps[i], reserve_budget / float(budget_weights[i]))
                 out[i] = val
-                hedge_usd += val
+                hedge_cash += val * float(budget_weights[i])
             if dir_i:
                 sub_mu = np.maximum(QP_MU_PRIOR_MULT * atr_vec[dir_i] - cost_vec[dir_i], 1.0 / 10_000.0)
                 sub_cov = signed_cov[np.ix_(dir_i, dir_i)]
@@ -531,9 +558,9 @@ def compute_wave_allocation(
                 sub_bw = budget_weights[dir_i]
                 sub_sf = stop_fracs[dir_i]
                 rem_risk = max(0.0, risk_cap - sum(out[i] * stop_fracs[i] for i in hedge_i))
-                dtot = sum(base_notionals[i] for i in dir_i)
-                # F1 hedged basket: match available equity + hedge proceeds within cap.
-                max_dir_b = min(dtot, max(0.0, (1.0 - CASH_RESERVE_FRACTION) * equity_usd + hedge_usd))
+                rem_cash = max(0.0, reserve_budget - hedge_cash)
+                dtot = sum(base_notionals[i] * float(budget_weights[i]) for i in dir_i)
+                max_dir_b = min(dtot, rem_cash)
                 alloc, binding = solve_alloc_edge_qp(
                     sub_mu,
                     sub_cov,
@@ -550,6 +577,7 @@ def compute_wave_allocation(
             for i in range(k):
                 out[i] = min(base_notionals[i], eff_caps[i], reserve_budget / float(budget_weights[i]))
             binding = "PER_LEG_CAP"
+        out, binding = _enforce_collateral_and_risk(out, budget_weights, stop_fracs, reserve_budget, risk_cap, binding)
         return out, tob_clips, binding
 
     # M3_ALLOC_EDGE_CASH_QP & M4_ALLOC_EDGE_STACKED_CONC: Cash competes as Option 0
@@ -587,7 +615,10 @@ def compute_wave_allocation(
             split = _vol_parity_split(idxs, atr_vec, 0.5 * tot, eff_caps, power=power)
             for i, v in split.items():
                 out[i] = v if v >= MIN_ORDER_NOTIONAL_USD else 0.0
-        return out, tob_clips, "VOL_PARITY_PAIR"
+        out, bnd = _enforce_collateral_and_risk(
+            out, budget_weights, stop_fracs, reserve_budget, risk_cap, "VOL_PARITY_PAIR"
+        )
+        return out, tob_clips, bnd
 
     if is_f1:
         mac_abs = abs(macro_bps) if macro_bps is not None and math.isfinite(macro_bps) else 0.0
@@ -596,21 +627,25 @@ def compute_wave_allocation(
         hedge_i = [i for i, t in enumerate(tags) if t == "F1_MEGA_HEDGE"]
         dir_i = [i for i, t in enumerate(tags) if t != "F1_MEGA_HEDGE"]
         out = [0.0] * k
-        hedge_usd = 0.0
+        hedge_cash = 0.0
         for i in hedge_i:
-            val = min(base_notionals[i], eff_caps[i])
+            val = min(base_notionals[i], eff_caps[i], reserve_budget / float(budget_weights[i]))
             out[i] = val
-            hedge_usd += val
+            hedge_cash += val * float(budget_weights[i])
         if not dir_i:
-            return out, tob_clips, "PER_LEG_CAP"
+            out, bnd = _enforce_collateral_and_risk(
+                out, budget_weights, stop_fracs, reserve_budget, risk_cap, "PER_LEG_CAP"
+            )
+            return out, tob_clips, bnd
         sub_mu = np.maximum(QP_MU_PRIOR_MULT * atr_vec[dir_i] - cost_vec[dir_i], 0.0)
         sub_cov = signed_cov[np.ix_(dir_i, dir_i)]
         sub_caps = [eff_caps[i] for i in dir_i]
         sub_bw = budget_weights[dir_i]
         sub_sf = stop_fracs[dir_i]
         rem_risk = max(0.0, risk_cap - sum(out[i] * stop_fracs[i] for i in hedge_i))
-        dtot = sum(base_notionals[i] for i in dir_i)
-        max_dir_b = min(dtot, max(0.0, (1.0 - CASH_RESERVE_FRACTION) * equity_usd + hedge_usd))
+        rem_cash = max(0.0, reserve_budget - hedge_cash)
+        dtot = sum(base_notionals[i] * float(budget_weights[i]) for i in dir_i)
+        max_dir_b = min(dtot, rem_cash)
         alloc, binding = solve_alloc_edge_qp(
             sub_mu,
             sub_cov,
@@ -623,9 +658,14 @@ def compute_wave_allocation(
         )
         for j, i in enumerate(dir_i):
             out[i] = float(alloc[j])
-        return out, tob_clips, binding
+        out, bnd = _enforce_collateral_and_risk(out, budget_weights, stop_fracs, reserve_budget, risk_cap, binding)
+        return out, tob_clips, bnd
 
-    return [min(base_notionals[i], eff_caps[i]) for i in range(k)], tob_clips, "PER_LEG_CAP"
+    out_fb = [min(base_notionals[i], eff_caps[i]) for i in range(k)]
+    out_fb, bnd_fb = _enforce_collateral_and_risk(
+        out_fb, budget_weights, stop_fracs, reserve_budget, risk_cap, "PER_LEG_CAP"
+    )
+    return out_fb, tob_clips, bnd_fb
 
 
 # ---------------------------------------------------------------------------
@@ -822,20 +862,26 @@ def replay_alloc_arm(
                     sh = int(pos["shares"])
                     ep = float(pos["entry_px"])
                     if use_hft and is_scored and q_panels is not None:
-                        ex_ms = (
-                            (stop_trigger_ms + rxe.HFT_LATENCY_MS)
-                            if stop_trigger_ms is not None
-                            else (open_ms + (m + 1) * 60_000 + rxe.HFT_LATENCY_MS)
-                        )
+                        if stop_trigger_ms is not None:
+                            ex_ms = stop_trigger_ms + rxe.HFT_LATENCY_MS
+                        elif exit_reason in ("STOP", "MAX_HOLD", "FLATTEN"):
+                            ex_ms = decision_ms + rxe.HFT_LATENCY_MS
+                        else:
+                            ex_ms = open_ms + m * 60_000 + rxe.HFT_LATENCY_MS
                         eq = rxe._select_hft_quote(q_panels.get((sym, sess.date)), ex_ms, max_stale_ms=30_000)
-                        if eq is None:
+                        exit_depth = (eq.last_bid_size if sd == 1 else eq.last_ask_size) if eq is not None else 0
+                        if eq is not None and exit_depth >= sh:
+                            q_ex = (eq.last_bid_micros if sd == 1 else eq.last_ask_micros) / 1_000_000.0
+                            if q_ex <= 0.0:
+                                session_incomplete = True
+                                pos["release_ms"] = math.inf
+                                continue
+                            exit_px = q_ex
+                            if ex_ms > decision_ms:
+                                pos["release_ms"] = ex_ms
+                        else:
                             session_incomplete = True
-                            del open_pos[sym]
-                            continue
-                        exit_px = (eq.last_bid_micros if sd == 1 else eq.last_ask_micros) / 1_000_000.0
-                        if exit_px <= 0.0:
-                            session_incomplete = True
-                            del open_pos[sym]
+                            pos["release_ms"] = math.inf
                             continue
                     gross = sd * sh * (exit_px - ep)
                     fees = rxe.calculate_historical_regulatory_fees(sh, sh * ep, sh * exit_px, sd, sess.date)
@@ -861,7 +907,8 @@ def replay_alloc_arm(
                                 exit_reason=exit_reason,
                             )
                         )
-                    del open_pos[sym]
+                    if "release_ms" not in pos:
+                        del open_pos[sym]
 
             if m == phase_close and open_pos:
                 for p in open_pos.values():
@@ -875,6 +922,7 @@ def replay_alloc_arm(
 
             cm, vm, val_m = rxe._bar_closes_volumes(sess, sym_names, m)
             rq_val: float | None = None
+            bench_atr_bps: float = float(atr_today[Q_IDX]) if len(atr_today) > Q_IDX else 240.0
             if is_open:
                 pos_list = [
                     XenonOpenPosition(s, p["side"], p["shares"], cm[SYM_TO_IDX[s]] or p["entry_px"])
@@ -920,8 +968,38 @@ def replay_alloc_arm(
                     )
             else:
                 c_lb, _, val_lb = rxe._bar_closes_volumes(sess, sym_names, m - 30)
-                if c_lb[Q_IDX] is not None and cm[Q_IDX] is not None and c_lb[Q_IDX] > 0:
-                    rq_val = (cm[Q_IDX] / c_lb[Q_IDX] - 1.0) * 10_000.0
+                dv_now = planner._dvol10(len(sym_names))
+                etfs_now = planner._rank_etfs(
+                    [float(x) if x is not None else float("nan") for x in cm],
+                    [float(x) if x is not None else float("nan") for x in vm],
+                    val_m,
+                    dv_now,
+                )
+                top_etf = etfs_now[0] if etfs_now else None
+                if (
+                    top_etf is not None
+                    and val_lb[top_etf[0]]
+                    and c_lb[top_etf[0]] is not None
+                    and c_lb[top_etf[0]] > 0.0
+                    and cm[top_etf[0]] is not None
+                ):
+                    rq_val = (cm[top_etf[0]] / c_lb[top_etf[0]] - 1.0) * 10_000.0
+                    bench_atr_bps = float(atr_today[top_etf[0]]) if top_etf[0] < len(atr_today) else bench_atr_bps
+                else:
+                    rets = [
+                        (cm[i] / c_lb[i] - 1.0) * 10_000.0
+                        for i in range(len(sym_names))
+                        if val_m[i] and val_lb[i] and c_lb[i] is not None and c_lb[i] > 0.0 and cm[i] is not None
+                    ]
+                    if rets:
+                        rq_val = float(np.median(rets))
+                        valid_atrs = [
+                            float(atr_today[i])
+                            for i in range(len(sym_names))
+                            if i < len(atr_today) and math.isfinite(float(atr_today[i])) and float(atr_today[i]) > 0.0
+                        ]
+                        if valid_atrs:
+                            bench_atr_bps = float(np.median(valid_atrs))
                 planner._p2_done = False
                 object.__setattr__(planner, "policy", replace(pol, p2_mid_entry_minute=m))
                 orders = planner.on_bar(
@@ -992,7 +1070,7 @@ def replay_alloc_arm(
                 hist_closes=hist_closes,
                 hist_ranges=hist_ranges,
                 rq_bps=rq_val,
-                benchmark_atr10_bps=float(atr_today[Q_IDX]) if len(atr_today) > Q_IDX else 240.0,
+                benchmark_atr10_bps=bench_atr_bps,
                 macro_bps=mac_today,
                 signal_minute=m,
                 p2_baskets_done=p2_baskets_done,
@@ -1054,8 +1132,9 @@ def replay_alloc_arm(
                     entry_exec_ms = 0
                 if sh <= 0:
                     continue
-                stop_bps = _stop_bps_for_tag(pol, o.tag)
-                stop_px = round(ep * (1.0 - sd * stop_bps / 10_000.0), 4)
+                stop_px = o.stop_price
+                if (sd == 1 and ep <= stop_px) or (sd == -1 and ep >= stop_px):
+                    continue
                 open_pos[o.symbol] = {
                     "side": o.side,
                     "shares": sh,
@@ -1459,9 +1538,9 @@ def _summarize_panel(
         headline = cost_grid[f"{HEADLINE_COST_BPS:g}"]
         by_arm[arm] = {
             "headline3bp": headline,
-            "costStressBps": {f"{c:g}": cost_grid[f"{c:g}"]["meanDailyUsd"] for c in COST_TIERS_BPS},
-            "costStressSharpe": {f"{c:g}": cost_grid[f"{c:g}"]["sharpe"] for c in COST_TIERS_BPS},
-            "costStressMaxDd": {f"{c:g}": cost_grid[f"{c:g}"]["maxDrawdownUsd"] for c in COST_TIERS_BPS},
+            "costStressBps": {f"{c:g}": cost_grid[f"{c:g}"].get("meanDailyUsd") for c in COST_TIERS_BPS},
+            "costStressSharpe": {f"{c:g}": cost_grid[f"{c:g}"].get("sharpe") for c in COST_TIERS_BPS},
+            "costStressMaxDd": {f"{c:g}": cost_grid[f"{c:g}"].get("maxDrawdownUsd") for c in COST_TIERS_BPS},
             "hftEntryAttempts": res.hft_entry_attempts,
             "hftEntryHits": res.hft_entry_hits,
         }
@@ -1730,6 +1809,9 @@ def run_study(
         for arm in ARM_NAMES:
             ad = p["arms"][arm]
             hl = ad["headline3bp"]
+            if hl.get("n", 0) == 0:
+                lines.append(f"{arm:<28} {'n/a':>8} {'n/a':>8} {'n/a':>8} {'n/a':>8} {'n/a':>6} {'n/a':>8}")
+                continue
             cs = ad["costStressBps"]
             ph = f"{hl.get('pHolmVsM0', 1.0):.4f}" if arm != "M0_CURRENT_WATERFALL" else "  -   "
             lines.append(

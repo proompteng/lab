@@ -159,3 +159,70 @@ def test_wave_allocation_cash_hurdle_and_tob_clip_accounting() -> None:
     assert alloc_m2[0] <= 28_000.0 + 1e-6
     assert alloc_m2[1] <= 17_855.0 + 1e-6
     assert sum(alloc_m2) <= 0.92 * 93_005.28 + 1e-6
+
+
+def test_projection_brackets_unclamped_candidate() -> None:
+    proj = _project_weighted_box_simplex(
+        np.array([100.0, 100.0]),
+        np.array([1.0, 1.0]),
+        np.array([1.0, 1.0]),
+        1.0,
+    )
+    assert np.allclose(proj, np.array([0.5, 0.5]), atol=1e-6)
+
+
+def test_non_qp_f3_and_f1_enforce_collateral_and_risk_limits() -> None:
+    closes, ranges = _make_hist()
+    equity = 93_005.28
+    reserve = 0.92 * equity
+    risk_cap = 0.0375 * equity
+    f3_enters = [
+        _make_order("NVDA", "LONG", 21_000.0, "F3_W1A_LONG"),
+        _make_order("AVGO", "LONG", 21_000.0, "F3_W1A_LONG"),
+        _make_order("INTC", "SHORT", 21_000.0, "F3_W1A_SHORT"),
+        _make_order("SMH", "SHORT", 21_000.0, "F3_W1A_SHORT"),
+    ]
+    for arm in ("M1_INV_VOL_PARITY", "M2_CORR_MDP_ALLOC", "M3_ALLOC_EDGE_CASH_QP"):
+        alloc, _clips, _bnd = compute_wave_allocation(
+            arm=arm,
+            enters=f3_enters,
+            equity_usd=equity,
+            avail_cash_usd=equity,
+            remaining_risk_usd=risk_cap,
+            hist_closes=closes,
+            hist_ranges=ranges,
+            rq_bps=0.0,
+            benchmark_atr10_bps=120.0,
+            macro_bps=0.0,
+            signal_minute=1,
+            p2_baskets_done=0,
+        )
+        cash_used = sum(a * (1.5 if o.side == "SHORT" else 1.0) for a, o in zip(alloc, f3_enters, strict=True))
+        risk_used = sum(a * 0.03 for a in alloc)
+        assert cash_used <= reserve + 1e-6
+        assert risk_used <= risk_cap + 1e-6
+
+
+def test_summarize_panel_handles_empty_complete_sessions() -> None:
+    from bayn_research.jev.alloc_edge_study import ARM_NAMES, AllocArmResult, _summarize_panel
+
+    empty_results = {
+        arm: AllocArmResult(
+            arm=arm,
+            dates=("2026-11-16",),
+            daily_gross={"2026-11-16": 0.0},
+            daily_fees={"2026-11-16": 0.0},
+            daily_turnover={"2026-11-16": 0.0},
+            daily_peak_util={"2026-11-16": 0.0},
+            daily_peak_gross_util={"2026-11-16": 0.0},
+            daily_peak_p2_util={"2026-11-16": 0.0},
+            trades=(),
+            tob_clips=0,
+            cash_hurdle_skips=0,
+            incomplete_sessions=("2026-11-16",),
+        )
+        for arm in ARM_NAMES
+    }
+    summary = _summarize_panel("EMPTY_PANEL", empty_results)
+    assert summary["commonCompleteSessions"] == 0
+    assert summary["arms"]["M0_CURRENT_WATERFALL"]["costStressBps"]["3"] is None

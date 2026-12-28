@@ -242,18 +242,24 @@ const projectWeightedBoxSimplex = (
   for (let i = 0; i < k; i += 1) {
     const w = weights[i] ?? 0
     if (w > 0) {
-      const cand = (clamped[i] ?? 0) / w
+      const cand = (v[i] ?? 0) / w
       if (cand > hi) hi = cand
     }
   }
-  for (let iter = 0; iter < 60; iter += 1) {
-    const mid = 0.5 * (lo + hi)
+  const weightedSum = (lam: number): number => {
     let sum = 0
     for (let i = 0; i < k; i += 1) {
-      const x = Math.max(0, Math.min(upper[i] ?? 0, (v[i] ?? 0) - mid * (weights[i] ?? 0)))
+      const x = Math.max(0, Math.min(upper[i] ?? 0, (v[i] ?? 0) - lam * (weights[i] ?? 0)))
       sum += (weights[i] ?? 0) * x
     }
-    if (sum > budget) lo = mid
+    return sum
+  }
+  while (weightedSum(hi) > budget && hi < 1e18) {
+    hi = hi > 0 ? hi * 2 : 1
+  }
+  for (let iter = 0; iter < 60; iter += 1) {
+    const mid = 0.5 * (lo + hi)
+    if (weightedSum(mid) > budget) lo = mid
     else hi = mid
   }
   return v.map((val, i) => Math.max(0, Math.min(upper[i] ?? 0, val - hi * (weights[i] ?? 0))))
