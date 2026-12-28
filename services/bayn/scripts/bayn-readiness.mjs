@@ -287,8 +287,16 @@ async function shadowRead(query, service, session) {
   return response.json()
 }
 
-export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
-  const session = ny.format(now)
+// An evening workflow can start after midnight. Target the last weekday 20:35 New York slot,
+// while keeping the actual check time for audit timestamps.
+function eveningSession(now) {
+  const date = new Date(ny.format(now - (20 * 60 + 35) * 60_000))
+  while (date.getUTCDay() === 0 || date.getUTCDay() === 6) date.setUTCDate(date.getUTCDate() - 1)
+  return date.toISOString().slice(0, 10)
+}
+
+export async function shadowEvidence({ now = Date.now(), query = fetch, schedule } = {}) {
+  const session = schedule === '35 20 * * 1-5' ? eveningSession(now) : ny.format(now)
   // Both winter and summer sessions are still pre-open at 13:15 UTC.
   const open = await readSessionOpenAt(query, Math.min(now, Date.parse(session + 'T13:15:00Z'))).catch(() => null)
   const verified = open !== null && ny.format(open) >= session
@@ -354,7 +362,10 @@ export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
 }
 
 if (import.meta.main && process.argv[2] === '--shadows') {
-  const evidence = await shadowEvidence().catch(() => ({ status: 'WARNING', reason: 'cannot verify session' }))
+  const evidence = await shadowEvidence({ schedule: process.env.BAYN_SHADOW_SCHEDULE }).catch(() => ({
+    status: 'WARNING',
+    reason: 'cannot verify session',
+  }))
   console.log(JSON.stringify(evidence))
   if (evidence.status === 'WARNING')
     console.error('::warning::BAYN shadow evidence is incomplete. Check the workflow summary.')
