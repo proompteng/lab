@@ -200,12 +200,22 @@ export const evaluateSystemAssessment = (
           new SystemAssessmentError({ message: 'Policy evidence does not cover the complete registered calendar' }),
         )
       const sessions = []
+      let previousClosingEquityMicros: string | null = null
       for (const [index, session] of policy.sessions.entries()) {
         if (session.sessionDate !== registration.calendar.sessions[index]?.sessionDate)
           return yield* Result.fail(
             new SystemAssessmentError({ message: 'Omitted, substituted or reordered registered session' }),
           )
-        const result = yield* assessSession(session, registration, definition, data.asOf, verifiedSources, version)
+        const result = yield* assessSession(
+          session,
+          registration,
+          definition,
+          data.asOf,
+          verifiedSources,
+          version,
+          previousClosingEquityMicros,
+        )
+        previousClosingEquityMicros = session.financial?.cashInventory.closingEquityMicros ?? null
         missing.push(...result.missing.map((reason) => `${policy.policy}:${session.sessionDate}:${reason}`))
         violations.push(...result.violations.map((reason) => `${policy.policy}:${session.sessionDate}:${reason}`))
         sessions.push(result)
@@ -227,6 +237,15 @@ export const evaluateSystemAssessment = (
               violations.push(`DECISION_POLICY_OR_SESSION_MISMATCH:${id}`)
           }
           const fills = data.realism.fills.filter((f) => session.financial?.fillIds.includes(f.fillId))
+          for (const fill of fills) {
+            if (
+              fill.positionOwnerGenerationHash !== definition.authorityGenerationHash ||
+              calendar === undefined ||
+              Date.parse(fill.filledAt) < Date.parse(calendar.openAt) ||
+              Date.parse(fill.filledAt) > Date.parse(calendar.closeAt)
+            )
+              violations.push(`FILL_POLICY_OR_SESSION_MISMATCH:${fill.fillId}`)
+          }
           if (fills.length === session.financial.fillIds.length) {
             const notional = fills.reduce(
               (sum, f) =>

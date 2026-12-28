@@ -95,6 +95,7 @@ export const assessSession = (
     : registration.schemaVersion === 'bayn.system-registration.v3'
       ? JevAcceptanceVersion.RetainedV5
       : JevAcceptanceVersion.RetainedV3,
+  previousClosingEquityMicros?: string | null,
 ) =>
   Result.gen(function* () {
     const legacy = usesLegacyAcceptance(version)
@@ -140,11 +141,15 @@ export const assessSession = (
         violations.push('INFERENCE_TARIFF_REGISTRATION_MISMATCH')
       if (
         inference.accountBindingHash !== definition.accountBindingHash ||
-        inference.sessionDate !== session.sessionDate
+        inference.sessionDate !== session.sessionDate ||
+        Date.parse(inference.asOf) < Date.parse(calendar.closeAt) ||
+        Date.parse(inference.asOf) > Date.parse(asOf)
       )
         violations.push('INFERENCE_SCOPE_MISMATCH')
     }
     if (Date.parse(session.operatingCosts.asOf) > Date.parse(asOf)) violations.push('FUTURE_COST_EVIDENCE')
+    if (Date.parse(session.operatingCosts.asOf) < Date.parse(calendar.closeAt))
+      violations.push('PREMATURE_COST_EVIDENCE')
     for (const source of yield* validateFrozenCostAllocations(registration.costAllocationPlans, session.operatingCosts))
       requireSource(source)
     const costs =
@@ -164,6 +169,8 @@ export const assessSession = (
         })
       )
         violations.push('CASH_FLOW_SCOPE_MISMATCH')
+      if (isNativeSystemRegistration(registration) && session.cashFlows.movements.length > 0)
+        violations.push('UNSUPPORTED_NATIVE_CASH_FLOW')
       const totals = cashFlowTotals(session.cashFlows, calendar.closeAt)
       if (
         financial !== null &&
@@ -183,6 +190,14 @@ export const assessSession = (
         BigInt(financial.cashInventory.openingEquityMicros) !== BigInt(registration.allocationMicros)
       )
         violations.push('OPENING_ALLOCATION_MISMATCH')
+      if (
+        isNativeSystemRegistration(registration) &&
+        session.sessionDate !== registration.calendar.sessions[0]?.sessionDate &&
+        previousClosingEquityMicros !== undefined &&
+        previousClosingEquityMicros !== null &&
+        BigInt(financial.cashInventory.openingEquityMicros) !== BigInt(previousClosingEquityMicros)
+      )
+        violations.push('INTERSESSION_EQUITY_MISMATCH')
       trading = netTradingPnl(financial)
       if (trading.toString() !== cashInventoryTradingPnl(financial.cashInventory))
         violations.push('CASH_INVENTORY_MISMATCH')

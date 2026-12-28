@@ -268,6 +268,16 @@ export const captureForwardFinancialEvidence = (
             (s) => transaction.occurredAt >= s.openAt && transaction.occurredAt <= s.closeAt,
           ),
       ) ||
+      (history?.some(
+        (transaction) =>
+          transaction.occurredAt >= first.openAt &&
+          transaction.occurredAt <= financialEnd &&
+          (!selectedTransactionIds.has(transaction.transactionId) ||
+            !registration.calendar.sessions.some(
+              (s) => transaction.occurredAt >= s.openAt && transaction.occurredAt <= s.closeAt,
+            )),
+      ) ??
+        false) ||
       (forward.brokerFees?.some(
         (fee) => fee.date >= first.sessionDate && fee.date <= last.sessionDate && !dates.has(fee.date),
       ) ??

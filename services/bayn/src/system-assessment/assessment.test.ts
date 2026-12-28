@@ -14,6 +14,7 @@ import {
 } from './fixtures.test-support'
 import { assessSession, exactUsd } from './session'
 import { validateSystemRegistration, verifyStoredSystemRegistration } from './policy'
+import { CashAdjustmentKind } from './cash-flows'
 import { OperatingCostCoverage } from '../operating-costs'
 import { ObligationClass, ReliabilityStatus } from './reliability'
 import { evaluateEconomicQualification } from './economic-qualification'
@@ -506,4 +507,201 @@ test('registered-window v3 history keeps its original receipt identity', () => {
   expect(result.assessmentHash).toBe('45791184ec318686a8e9293ebcd9a676a5155816e442acadd3242c1752d8e007')
   expect(result.inputHash).toBe('e0f0280bc287fb1ac58b0e3066abe6d823b72194a15a74bbd02eaa7ee06ca80a')
   expect(Result.isFailure(validateSystemRegistration(input.registration))).toBe(true)
+})
+
+describe('native capital continuity, post-close cost cuts, and fill scope', () => {
+  test.each([
+    [JevResearchPolicy.Candidate, 398_985_000_000n],
+    [JevResearchPolicy.Incumbent, -50_000_000_000n],
+  ] as const)(
+    'multi-session native qualification passes with continuous equity and rejects overnight jump on %s',
+    (policy, delta) => {
+      const { input, verifiedSources } = knownPayoffAssessmentFixture('NATIVE', 2)
+      const baseline = Result.getOrThrow(evaluateSystemAssessment(input, verifiedSources))
+      expect(baseline.verdict).toBe(QualificationVerdict.Qualified)
+      expect(baseline.edge.status).toBe(EdgeStatus.Established)
+
+      const secondSessionDate = input.registration.calendar.sessions[1]?.sessionDate
+      if (secondSessionDate === undefined) throw new Error('Missing second session')
+      const sourceHash = testHash([policy, 'overnight equity jump', delta.toString()])
+      verifiedSources.add(sourceHash)
+      const changed = {
+        ...input,
+        policies: input.policies.map((book) =>
+          book.policy !== policy
+            ? book
+            : {
+                ...book,
+                sessions: book.sessions.map((session, index) => {
+                  if (index !== 1 || session.financial === null || session.operatingCosts.trading === null)
+                    return session
+                  const bridge = session.financial.cashInventory
+                  return {
+                    ...session,
+                    financial: {
+                      ...session.financial,
+                      sourceHash,
+                      cashInventory: {
+                        ...bridge,
+                        openingEquityMicros: (BigInt(bridge.openingEquityMicros) + delta).toString(),
+                        closingEquityMicros: (BigInt(bridge.closingEquityMicros) + delta).toString(),
+                      },
+                    },
+                    operatingCosts: {
+                      ...session.operatingCosts,
+                      trading: { ...session.operatingCosts.trading, sourceHash },
+                    },
+                  }
+                }),
+              },
+        ),
+      }
+      const result = Result.getOrThrow(evaluateSystemAssessment(changed, verifiedSources))
+      expect(result.verdict).toBe(QualificationVerdict.Rejected)
+      expect(result.violations).toContain(`${policy}:${secondSessionDate}:INTERSESSION_EQUITY_MISMATCH`)
+      expect(result.edge.status).toBe(EdgeStatus.Undetermined)
+    },
+  )
+
+  test('native qualification rejects intraday external cash-flow round-trips even with zero net flow', () => {
+    const { input, verifiedSources } = knownPayoffAssessmentFixture('NATIVE')
+    const calendar = input.registration.calendar.sessions[0]
+    if (calendar === undefined) throw new Error('Missing session calendar')
+    const deposit = {
+      movementId: testHash('native deposit'),
+      sourceHash: testHash('native deposit source'),
+      kind: CashAdjustmentKind.External,
+      at: new Date(Date.parse(calendar.openAt) + 1000).toISOString(),
+      amountMicros: '400000000000',
+    }
+    const withdraw = {
+      movementId: testHash('native withdraw'),
+      sourceHash: testHash('native withdraw source'),
+      kind: CashAdjustmentKind.External,
+      at: new Date(Date.parse(calendar.closeAt) - 1000).toISOString(),
+      amountMicros: '-400000000000',
+    }
+    verifiedSources.add(deposit.sourceHash)
+    verifiedSources.add(withdraw.sourceHash)
+    const changed = {
+      ...input,
+      policies: input.policies.map((book) =>
+        book.policy !== JevResearchPolicy.Candidate
+          ? book
+          : {
+              ...book,
+              sessions: book.sessions.map((session, index) => {
+                if (index !== 0 || session.cashFlows === null) return session
+                const cashFlows = { ...session.cashFlows, movements: [deposit, withdraw] }
+                verifiedSources.add(testHash(cashFlows))
+                return { ...session, cashFlows }
+              }),
+            },
+      ),
+    }
+    const result = Result.getOrThrow(evaluateSystemAssessment(changed, verifiedSources))
+    expect(result.verdict).toBe(QualificationVerdict.Rejected)
+    expect(result.violations).toContain(
+      `${JevResearchPolicy.Candidate}:${calendar.sessionDate}:UNSUPPORTED_NATIVE_CASH_FLOW`,
+    )
+  })
+
+  test('pre-close and future inference or operating cost cuts are rejected', () => {
+    const { input, verifiedSources } = knownPayoffAssessmentFixture('NATIVE')
+    const calendar = input.registration.calendar.sessions[0]
+    if (calendar === undefined) throw new Error('Missing session calendar')
+    const preClose = new Date(Date.parse(calendar.openAt) + 1000).toISOString()
+    const afterAsOf = new Date(Date.parse(input.asOf) + 1000).toISOString()
+    const withCostAsOfResult = (inferenceAsOf: string, operatingAsOf: string) =>
+      evaluateSystemAssessment(
+        {
+          ...input,
+          policies: input.policies.map((book) =>
+            book.policy !== JevResearchPolicy.Candidate
+              ? book
+              : {
+                  ...book,
+                  sessions: book.sessions.map((session, index) => {
+                    if (index !== 0) return session
+                    const inferenceEvidence = {
+                      ...(session.inferenceEvidence as Record<string, unknown>),
+                      asOf: inferenceAsOf,
+                    }
+                    verifiedSources.add(testHash(inferenceEvidence))
+                    return {
+                      ...session,
+                      inferenceEvidence,
+                      operatingCosts: { ...session.operatingCosts, asOf: operatingAsOf },
+                    }
+                  }),
+                },
+          ),
+        },
+        verifiedSources,
+      )
+
+    const preCloseResult = Result.getOrThrow(withCostAsOfResult(preClose, preClose))
+    expect(preCloseResult.verdict).toBe(QualificationVerdict.Rejected)
+    expect(preCloseResult.violations).toContain(
+      `${JevResearchPolicy.Candidate}:${calendar.sessionDate}:INFERENCE_SCOPE_MISMATCH`,
+    )
+    expect(preCloseResult.violations).toContain(
+      `${JevResearchPolicy.Candidate}:${calendar.sessionDate}:PREMATURE_COST_EVIDENCE`,
+    )
+
+    expect(Result.isFailure(withCostAsOfResult(afterAsOf, input.asOf))).toBe(true)
+
+    const futureInferenceResult = Result.getOrThrow(withCostAsOfResult(afterAsOf, afterAsOf))
+    expect(futureInferenceResult.verdict).toBe(QualificationVerdict.Rejected)
+    expect(futureInferenceResult.violations).toContain(
+      `${JevResearchPolicy.Candidate}:${calendar.sessionDate}:INFERENCE_SCOPE_MISMATCH`,
+    )
+    expect(futureInferenceResult.violations).toContain(
+      `${JevResearchPolicy.Candidate}:${calendar.sessionDate}:FUTURE_COST_EVIDENCE`,
+    )
+  })
+
+  test('rejects fills attributed to a different policy generation or outside the session window', () => {
+    const { input, verifiedSources } = knownPayoffAssessmentFixture('NATIVE')
+    const candidateBook = input.policies.find((book) => book.policy === JevResearchPolicy.Candidate)
+    const firstFillId = candidateBook?.sessions[0]?.financial?.fillIds[0]
+    const calendar = input.registration.calendar.sessions[0]
+    if (firstFillId === undefined || calendar === undefined) throw new Error('Missing fill fixture')
+
+    const foreignGen = Result.getOrThrow(
+      evaluateSystemAssessment(
+        {
+          ...input,
+          realism: {
+            ...input.realism,
+            fills: input.realism.fills.map((fill) =>
+              fill.fillId === firstFillId ? { ...fill, positionOwnerGenerationHash: testHash('other-gen') } : fill,
+            ),
+          },
+        },
+        verifiedSources,
+      ),
+    )
+    expect(foreignGen.verdict).toBe(QualificationVerdict.Rejected)
+    expect(foreignGen.violations).toContain(`FILL_POLICY_OR_SESSION_MISMATCH:${firstFillId}`)
+
+    const outOfSession = Result.getOrThrow(
+      evaluateSystemAssessment(
+        {
+          ...input,
+          realism: {
+            ...input.realism,
+            fills: input.realism.fills.map((fill) =>
+              fill.fillId === firstFillId
+                ? { ...fill, filledAt: new Date(Date.parse(calendar.closeAt) + 1000).toISOString() }
+                : fill,
+            ),
+          },
+        },
+        verifiedSources,
+      ),
+    )
+    expect(outOfSession.verdict).toBe(QualificationVerdict.Rejected)
+    expect(outOfSession.violations).toContain(`FILL_POLICY_OR_SESSION_MISMATCH:${firstFillId}`)
+  })
 })

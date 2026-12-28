@@ -983,4 +983,61 @@ describe('registered financial capture', () => {
       expect(captured.sessions.every((session) => session.facts === null)).toBe(true)
     }
   })
+
+  test('an unattributed fill in accountTransactions inside the registered window withholds session facts', () => {
+    const policy = JevResearchPolicy.Candidate
+    const { registration, forward } = fixture(policy)
+    const first = registration.calendar.sessions[0]
+    const second = registration.calendar.sessions[1]
+    if (first === undefined || second === undefined) throw new Error('Missing sessions')
+    const betweenAt = new Date(Date.parse(first.closeAt) + 60_000).toISOString()
+    const duringAt = new Date(Date.parse(first.openAt) + 1_000).toISOString()
+    for (const [label, occurredAt] of [
+      ['inter-session', betweenAt],
+      ['other-generation-in-session', duringAt],
+    ] as const) {
+      const rogueFill = Result.getOrThrow(
+        prepareAccounting(
+          testHash(`rogue-${label}`),
+          {
+            schemaVersion: 'bayn.fill.v2',
+            accountId: forward.account.accountId,
+            intentId: testHash(`rogue-intent-${label}`),
+            fillId: `rogue-fill-${label}`,
+            brokerOrderId: `rogue-order-${label}`,
+            clientOrderId: `rogue-client-${label}`,
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            quantityAtoms: '1000000000',
+            priceAtoms: '100000000000',
+            feeMicros: '0',
+            occurredAt,
+          },
+          { quantityAtoms: '0', costMicros: '0' },
+          7001,
+        ),
+      ).transaction
+      const captured = Result.getOrThrow(
+        captureForwardFinancialEvidence(
+          registration,
+          policy,
+          {
+            ...forward,
+            accountTransactions: [rogueFill],
+            accountCashSettlements: cashSettlements([rogueFill]),
+            transactions: [],
+            openPositionCount: 1,
+            accountPositionCounts: {
+              postgres: 1,
+              ledger: 1,
+              exact: true,
+              reconciledAt: forward.reconciliation?.reconciledAt ?? '',
+            },
+          },
+          [],
+        ),
+      )
+      expect(captured.sessions.every((session) => session.facts === null)).toBe(true)
+    }
+  })
 })
