@@ -10,7 +10,8 @@ import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
 import { constructStreamingSnapshot } from './snapshot'
-import { selectStreamingInputs } from './inputs'
+import { compactStreamingProjection } from './query-cut'
+import { hasObservedEntryFeature, selectStreamingInputs } from './inputs'
 import { KafkaBootstrapTimestampPolicy } from './bootstrap'
 import type { KafkaProjectionCut } from './kafka'
 import { IntradaySnapshotPurpose, type IntradayQuote, type IntradaySnapshotQuery } from '../intraday/model'
@@ -1517,5 +1518,238 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       end + 2500,
     )
     expect(observed.map((entry) => entry.value.sourceOffset)).toEqual(['0', '1'])
+  })
+
+  test('scoped eviction preserves decision cuts across prior-session bars and unrelated evictions while failing closed on read inputs', () => {
+    const symbols = ['AAPL', 'MSFT']
+    const multiUniverse: StreamingUniverse = {
+      ...universe,
+      symbols,
+      universeSymbolHash: sha256(symbols.join(',')),
+    }
+    const baseBars = Array.from({ length: 30 }, (_, index) =>
+      rawRecord('bars', index, start + index * 60_000, {
+        o: 100 + index,
+        h: 102 + index,
+        l: 99 + index,
+        c: 101 + index,
+        v: 10.25,
+        vw: 100.5 + index,
+        n: 2,
+      }),
+    )
+    const decodedBars = baseBars.map((record) => {
+      const decoded = Result.getOrThrow(decodeRawMarketRecord(record, multiUniverse))
+      if (decoded.kind !== RawMarketEventKind.Bar) throw new Error('Expected bar')
+      return decoded.value
+    })
+    const multiMaterial = {
+      ...feature.material,
+      universeSymbolHash: multiUniverse.universeSymbolHash,
+      inputs: feature.material.inputs.map((input, index) => ({
+        ...input,
+        contentHash: Result.getOrThrow(featureBarContentHash(decodedBars[index]!)),
+      })),
+    }
+    const multiFeature = {
+      ...feature,
+      material: multiMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(multiMaterial)),
+    }
+    let state = emptyStreamingProjection('scoped-eviction')
+    for (const record of [
+      ...baseBars,
+      quote,
+      trade,
+      { topic: multiUniverse.topics.features, partition: 0, offset: '0', value: JSON.stringify(multiFeature) },
+    ]) {
+      state = incorporateMarketRecord(state, record, multiUniverse, end + 3000)
+    }
+    const multiQuery: IntradaySnapshotQuery = {
+      ...query,
+      universe: symbols,
+      universeSymbolHash: multiUniverse.universeSymbolHash,
+      symbols: ['AAPL'],
+      candidateSymbols: ['AAPL'],
+      observedAt: new Date(end + 3000).toISOString(),
+    }
+    const multiCutFor = (projection: typeof state): KafkaProjectionCut => {
+      const positions = Object.values(multiUniverse.topics)
+        .sort()
+        .map((topic) => ({
+          topic,
+          partition: 0,
+          offset: String(BigInt(projection.offsets.get(`${topic}:0`) ?? '-1') + 1n),
+        }))
+      return {
+        projection,
+        positions,
+        bootstrap: {
+          schemaVersion: 'bayn.kafka-bootstrap.v1',
+          epoch: projection.epoch,
+          observedAtMs: end + 1000,
+          lowerTimestampMs: start - 5000,
+          timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          partitions: positions.map((position) => ({
+            topic: position.topic,
+            partition: position.partition,
+            logStartOffset: '0',
+            startOffset: '0',
+            endOffset: position.offset,
+          })),
+        },
+      }
+    }
+    const { candidateSymbols: _candidateSymbols, ...basePurposeQuery } = multiQuery
+    const purposeQuery = (purpose: IntradaySnapshotPurpose): IntradaySnapshotQuery => ({
+      ...basePurposeQuery,
+      purpose,
+      rangeStartAt: new Date(end - 60_000).toISOString(),
+      rangeEndAt: new Date(end).toISOString(),
+    })
+
+    // 6 republications of a prior-session regular bar advance minimumObservationMs past observedAt
+    // but must leave in-window ENTRY feature check, selection, snapshot, compaction, and replay valid.
+    let priorBarState = state
+    const priorEventMs = Date.parse('2026-09-10T19:59:00.000Z')
+    for (let revision = 0; revision < 6; revision++) {
+      priorBarState = incorporateMarketRecord(
+        priorBarState,
+        {
+          topic: multiUniverse.topics.bars,
+          partition: 0,
+          offset: String(1000 + revision),
+          value: JSON.stringify({
+            provider: 'alpaca',
+            feed: 'iex',
+            delayClass: 'real_time_exchange_only',
+            marketSession: 'regular',
+            channel: 'bars',
+            symbol: 'AAPL',
+            eventTs: new Date(priorEventMs).toISOString(),
+            ingestTs: new Date(priorEventMs + 61_000 + revision * 1000).toISOString(),
+            version: 2,
+            isFinal: true,
+            payload: { o: 100, h: 101, l: 99, c: 100.5, v: 10, vw: 100, n: 1, t: new Date(priorEventMs).toISOString() },
+          }),
+        },
+        multiUniverse,
+        end + 4000 + revision,
+      )
+    }
+    expect(priorBarState.minimumObservationMs).toBeGreaterThan(end + 3000)
+    expect(hasObservedEntryFeature(priorBarState, multiQuery)).toBe(true)
+    expect(Result.isSuccess(selectStreamingInputs(priorBarState, multiQuery))).toBe(true)
+    const priorSnapshot = Result.getOrThrow(constructStreamingSnapshot(multiCutFor(priorBarState), multiQuery))
+    expect(Result.isSuccess(compactStreamingProjection(multiCutFor(priorBarState), multiQuery))).toBe(true)
+    expect(
+      Result.getOrThrow(
+        reproduceStreamingSnapshot(priorSnapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(priorSnapshot))),
+      ).manifest.snapshotId,
+    ).toBe(priorSnapshot.manifest.snapshotId)
+
+    // Unrequested MSFT trade and quote evictions leave AAPL ENTRY and bar-purpose cuts valid.
+    let msftEvictState = state
+    for (let index = 0; index < 514; index++) {
+      msftEvictState = incorporateMarketRecord(
+        msftEvictState,
+        rawRecord('trades', 2000 + index, end + 2001 + index, { p: 400, s: 10 }, 'MSFT'),
+        multiUniverse,
+        end + 4000 + index,
+      )
+      msftEvictState = incorporateMarketRecord(
+        msftEvictState,
+        rawRecord('quotes', 2000 + index, end + 2001 + index, { bp: 400, ap: 401, bs: 10, as: 10 }, 'MSFT'),
+        multiUniverse,
+        end + 4000 + index,
+      )
+    }
+    expect(hasObservedEntryFeature(msftEvictState, multiQuery)).toBe(true)
+    expect(Result.isSuccess(constructStreamingSnapshot(multiCutFor(msftEvictState), multiQuery))).toBe(true)
+    for (const purpose of [
+      IntradaySnapshotPurpose.ProtectionExcursion,
+      IntradaySnapshotPurpose.BreadthRegime,
+      IntradaySnapshotPurpose.PositionCheckpoint,
+    ]) {
+      expect(Result.isSuccess(constructStreamingSnapshot(multiCutFor(msftEvictState), purposeQuery(purpose)))).toBe(
+        true,
+      )
+    }
+
+    // Same-symbol trade evictions leave bar-only purposes valid while Entry and EntryPricing fail closed.
+    let aaplTradeEvictState = state
+    for (let index = 0; index < 514; index++) {
+      aaplTradeEvictState = incorporateMarketRecord(
+        aaplTradeEvictState,
+        rawRecord('trades', 3000 + index, end + 2001 + index, { p: 130, s: 10 }, 'AAPL'),
+        multiUniverse,
+        end + 4000 + index,
+      )
+    }
+    for (const purpose of [
+      IntradaySnapshotPurpose.ProtectionExcursion,
+      IntradaySnapshotPurpose.BreadthRegime,
+      IntradaySnapshotPurpose.PositionCheckpoint,
+    ]) {
+      expect(
+        Result.isSuccess(constructStreamingSnapshot(multiCutFor(aaplTradeEvictState), purposeQuery(purpose))),
+      ).toBe(true)
+    }
+    expect(hasObservedEntryFeature(aaplTradeEvictState, multiQuery)).toBe(false)
+    expect(Result.isFailure(constructStreamingSnapshot(multiCutFor(aaplTradeEvictState), multiQuery))).toBe(true)
+    expect(
+      Result.isFailure(
+        constructStreamingSnapshot(
+          multiCutFor(aaplTradeEvictState),
+          purposeQuery(IntradaySnapshotPurpose.EntryPricing),
+        ),
+      ),
+    ).toBe(true)
+
+    // Requested-symbol quote evictions fail closed across bar-based purposes because quotes are included in entries.
+    let aaplQuoteEvictState = state
+    for (let index = 0; index < 514; index++) {
+      aaplQuoteEvictState = incorporateMarketRecord(
+        aaplQuoteEvictState,
+        rawRecord('quotes', 4000 + index, end + 2001 + index, { bp: 130, ap: 131, bs: 10, as: 10 }, 'AAPL'),
+        multiUniverse,
+        end + 4000 + index,
+      )
+    }
+    for (const purpose of [
+      IntradaySnapshotPurpose.ProtectionExcursion,
+      IntradaySnapshotPurpose.BreadthRegime,
+      IntradaySnapshotPurpose.PositionCheckpoint,
+    ]) {
+      expect(
+        Result.isFailure(constructStreamingSnapshot(multiCutFor(aaplQuoteEvictState), purposeQuery(purpose))),
+      ).toBe(true)
+    }
+
+    // In-window bar revision eviction still fails closed.
+    let inWindowBarEvictState = state
+    for (let revision = 0; revision < 6; revision++) {
+      inWindowBarEvictState = incorporateMarketRecord(
+        inWindowBarEvictState,
+        rawRecord('bars', 5000 + revision, end - 60_000, {
+          o: 129,
+          h: 140,
+          l: 128,
+          c: 130 + revision,
+          v: 10,
+          vw: 130,
+          n: 1,
+        }),
+        multiUniverse,
+        end + 4000 + revision,
+      )
+    }
+    expect(hasObservedEntryFeature(inWindowBarEvictState, multiQuery)).toBe(false)
+    expect(Result.isFailure(constructStreamingSnapshot(multiCutFor(inWindowBarEvictState), multiQuery))).toBe(true)
+
+    // Manual minimumObservationMs override above trackedMinimumObservationMs fails closed.
+    const manualOverride = { ...state, minimumObservationMs: end + 4000 }
+    expect(hasObservedEntryFeature(manualOverride, multiQuery)).toBe(false)
+    expect(Result.isFailure(selectStreamingInputs(manualOverride, multiQuery))).toBe(true)
   })
 })
