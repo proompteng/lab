@@ -1475,9 +1475,13 @@ test('Xenon v58 non-entry minute skips all broker eligibility reads and preserve
   })
 })
 
-test.each([1, 29, 180])(
-  'Xenon v58 active entry minute %i fetches fresh broker eligibility (19 reads)',
-  async (activeMinute) => {
+test.each([
+  [1, 1],
+  [29, 0],
+  [180, 0],
+] as const)(
+  'Xenon v58 active entry minute %i scopes broker eligibility strictly to planned short symbols (%i assets)',
+  async (activeMinute, expectedShortAssets) => {
     const x = xenonEntryFixture(true, activeMinute)
     const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
     const nowMs = Date.parse(x.snapshot.manifest.observedAt)
@@ -1540,14 +1544,15 @@ test.each([1, 29, 180])(
 
     expect(Result.isFailure(outcome)).toBe(true)
     expect(admitted).toHaveLength(1)
-    const candidateSymbols = x.query.candidateSymbols ?? []
-    expect(candidateSymbols.length).toBeGreaterThan(0)
-    expect(calls).toHaveLength(2 + candidateSymbols.length)
-    expect(calls.filter((c) => c === 'account')).toHaveLength(1)
-    expect(calls.filter((c) => c === 'configuration')).toHaveLength(1)
-    expect(Object.keys(admitted[0]!.observation.equityShortEligibility ?? {}).sort()).toEqual(
-      [...candidateSymbols].sort(),
-    )
+    const expectedCalls = expectedShortAssets === 0 ? 0 : 2 + expectedShortAssets
+    expect(calls).toHaveLength(expectedCalls)
+    expect(calls.filter((c) => c === 'account')).toHaveLength(expectedShortAssets === 0 ? 0 : 1)
+    expect(calls.filter((c) => c === 'configuration')).toHaveLength(expectedShortAssets === 0 ? 0 : 1)
+    const eligibilityKeys = Object.keys(admitted[0]!.observation.equityShortEligibility ?? {}).sort()
+    expect(eligibilityKeys).toHaveLength(expectedShortAssets)
+    if (expectedShortAssets > 0) {
+      expect(eligibilityKeys).toEqual(calls.filter((c) => c !== 'account' && c !== 'configuration').sort())
+    }
   },
 )
 
@@ -1642,7 +1647,7 @@ test('Xenon v58 and v59 suppress REST short-eligibility reads past early-close c
   }
 })
 
-test('Xenon v59 entry with readXenonWindow loads snapshot exactly once after eligibility and fails closed before snapshot on predecessor waits', async () => {
+test('Xenon v59 entry with readXenonWindow checks local snapshot before short-only eligibility and fails closed before snapshot on predecessor waits', async () => {
   const x = xenonEntryFixture(true, 2)
   const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
   const nowMs = Date.parse(x.snapshot.manifest.observedAt)
@@ -1742,9 +1747,13 @@ test('Xenon v59 entry with readXenonWindow loads snapshot exactly once after eli
 
   const ready = await runScenario('ready')
   expect(ready.readXenonWindowCalls).toBe(1)
-  expect(ready.snapshotCalls).toBe(1)
-  expect(ready.events.indexOf('readXenonWindow')).toBeLessThan(ready.events.indexOf('account'))
+  // Initial local snapshot inspects planned legs, fetches eligibility only for SHORT candidates, then re-cuts snapshot.
+  expect(ready.snapshotCalls).toBe(2)
+  expect(ready.events.indexOf('readXenonWindow')).toBeLessThan(ready.events.indexOf('snapshot'))
+  expect(ready.events.indexOf('snapshot')).toBeLessThan(ready.events.indexOf('account'))
   expect(ready.events.at(-1)).toBe('snapshot')
+  const readyAssets = ready.events.filter((event) => event.startsWith('asset:'))
+  expect(readyAssets.length).toBeLessThan((x.query.candidateSymbols ?? []).length)
   expect(ready.admitted).toHaveLength(1)
   const admission = ready.admitted[0]!
   expect(Result.getOrThrow(reproduceJevCandidateObservation(structuredClone(admission.observation))).contentHash).toBe(

@@ -1926,4 +1926,49 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       failure: { _tag: 'JevContractError', observationCheck: 'SNAPSHOT' },
     })
   })
+
+  test('preserves v59 request identity and replay parity for stopped-out LONG and unshortable SHORT candidates', async () => {
+    const base = makeV59Fixture({ trending: false, barVolume: 5_000, shortAllowed: true })
+    const legs = Result.getOrThrow(xenonEntryOrdersWithFeatures(base.owned.verified, { graceMinutes: 2 }))
+    const longSymbol = legs.find((l) => l.order.side === 'LONG')?.order.symbol
+    const shortSymbol = legs.find((l) => l.order.side === 'SHORT')?.order.symbol
+    expect(longSymbol).toBeDefined()
+    expect(shortSymbol).toBeDefined()
+
+    const portfolioWithLongCooldown = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: base.portfolio.brokerState,
+        sessionStoppedSides: [{ symbol: longSymbol!, side: 'LONG', stoppedAt: base.observedAt }],
+      }),
+    )
+    const eligibility = { ...base.observation.payload.equityShortEligibility! }
+    delete eligibility[shortSymbol!]
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: base.draft.identity.cycleId,
+        authorityGenerationHash: 'c'.repeat(64),
+        portfolio: portfolioWithLongCooldown,
+        protocol: base.protocol,
+        snapshot: base.snapshot,
+        xenonHistory: base.observation.payload.xenonHistory!,
+        equityShortEligibility: eligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(makeOwnedJevObservation({ ...obs.payload, snapshot: base.snapshot }))
+    const expiresAt = new Date(Date.parse(base.observedAt) + base.protocol.inferenceValidityMs).toISOString()
+    const live = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const replayed = Result.getOrThrow(
+      reproduceJevTradingSignalBatch(JSON.parse(JSON.stringify(obs.payload)), JSON.parse(JSON.stringify(live.plan))),
+    )
+    expect(replayed.batchId).toBe(live.plan.batchId)
+    expect(live.plan.candidates.find((c) => c.symbol === longSymbol)?.status).toBe(JevCandidatePlanStatus.Requested)
+    expect(live.plan.candidates.find((c) => c.symbol === shortSymbol)?.status).toBe(JevCandidatePlanStatus.Requested)
+    const fixtureWithState = { ...base, observation: obs, owned, portfolio: portfolioWithLongCooldown }
+    const decidedLive = await decideOpening(fixtureWithState, shortSymbol!)
+    const decidedReplayed = await decideOpening(fixtureWithState, shortSymbol!)
+    expect(decidedReplayed.selectedSymbols).toEqual(decidedLive.selectedSymbols)
+    expect(decidedReplayed.entryPlanRejections).toEqual(decidedLive.entryPlanRejections)
+  })
 })
