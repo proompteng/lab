@@ -80,9 +80,9 @@ export {
   xenonV59WinnerHoldChallengerId,
 }
 
-// v3 starts a fresh track for causal fills, resized opening hedges and session-level fees.
+// v4 starts a fresh track because delayed entry marks change exit timing and later opportunities.
 export const xenonShadowPolicy = {
-  version: 'bayn.xenon.shadow.v3',
+  version: 'bayn.xenon.shadow.v4',
   regulatoryFees: intradayExecutionModel.fees,
   paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
   parityFeeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
@@ -466,6 +466,9 @@ export const toLiveSessionSummaryForComparison = (analyzed: AnalyzedAuditSession
             side: leg.side,
             reason: leg.reason,
             stage: leg.stage,
+            ...(leg.stage === 'PRE_SUBMIT' && analyzed.entries.some((entry) => entry.id === leg.id)
+              ? { countedAsEntry: true as const }
+              : {}),
           })),
         },
       }),

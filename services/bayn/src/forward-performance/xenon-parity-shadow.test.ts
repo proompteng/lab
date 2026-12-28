@@ -1186,6 +1186,46 @@ const rollingFixture = (totalMinutes: 210 | 390, drift: boolean) => {
 }
 
 for (const n of [210, 390] as const) {
+  test(`anchors MAX_HOLD to the entry mark across Jev minute boundaries on a ${n}-minute day`, () => {
+    const sessionOpenAt = n === 210 ? '2026-11-27T14:30:00Z' : '2026-12-21T14:30:00Z'
+    const input = { ...rollingFixture(n, true), sessionOpenAt, rollingEntries: true }
+    const leg = Result.getOrThrow(simulateXenonParityShadow(input)).theoreticalLegs[0]!
+    expect(leg).toMatchObject({ signalMinute: 45, entryMinute: 46, exitMinute: 194 })
+    const close = Date.parse(sessionOpenAt) + 46 * 60_000
+    for (const [decisionDelayMs, entryMinute] of [
+      [0, 46],
+      [1, 47],
+      [60_000, 47],
+      [60_001, 48],
+      [119_999, 48],
+    ] as const) {
+      const ev = makeEval('timed', leg, {
+        decisionDelayMs,
+        barCloseAt: new Date(close).toISOString(),
+        decidedAt: new Date(close + decisionDelayMs).toISOString(),
+      })
+      const timed = { ...input, jevEvaluations: [ev] }
+      const receipt = Result.getOrThrow(simulateXenonParityShadow(timed))
+      expect(receipt.theoreticalLegs).toEqual([leg])
+      const approval = receipt.v59ApprovalParity!
+      expect(approval.pairedEvidenceStatus).toBe('MEASURED')
+      // The benchmark marks the last completed bar. The causal suite uses the following open.
+      for (const legs of [approval.v59GatedTrajectoryLegs, approval.v59ReentryParity!.trajectoryLegs]) {
+        expect(legs[0]).toMatchObject({ entryMinute, exitMinute: entryMinute + 148, exitReason: 'MAX_HOLD' })
+      }
+      const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(timed, receipt))
+      expect(suite.coverageGaps).toEqual([])
+      for (const legs of [
+        suite.matchedControlLegs,
+        suite.p2SingleLegLegs,
+        suite.winnerHoldLegs,
+        suite.p2SingleLegWinnerHoldLegs,
+      ]) {
+        expect(legs[0]).toMatchObject({ entryMinute, exitMinute: entryMinute + 149, exitReason: 'MAX_HOLD' })
+      }
+    }
+  })
+
   test(`prices rolling signals independently of the fixed schedule over ${n} minutes`, () => {
     const input = rollingFixture(n, true)
     const { scheduled, comparison } = Result.getOrThrow(compareXenonSchedules(input))
@@ -1262,6 +1302,24 @@ test('keeps the two model paths comparable without crediting an unresolved paper
   expect(unresolved.comparison).toEqual(baseline.comparison)
 })
 
+test('a delayed entry keeps the shortened-day phase close and flatten boundaries', () => {
+  const base = rollingFixture(210, false)
+  const QQQ = base.minuteBarsBySymbol['QQQ']!.map((bar, minute) => {
+    const price = minute < 60 ? 100 : minute <= 62 ? 100.2 : 100.8
+    return { ...bar, open: price, close: price, high: price, low: price }
+  })
+  const input = {
+    ...base,
+    rollingEntries: true,
+    minuteBarsBySymbol: { ...base.minuteBarsBySymbol, QQQ },
+    jevEvaluations: [makeEval('delayed', { symbol: 'QQQ', side: 'LONG', tag: 'P2_MID_ETF', signalMinute: 60 })],
+  }
+  const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(input))
+  expect(suite.coverageGaps).toEqual([])
+  expect(suite.matchedControlLegs[0]).toMatchObject({ entryMinute: 62, exitMinute: 201, exitReason: 'P2_EXIT' })
+  expect(suite.winnerHoldLegs[0]).toMatchObject({ entryMinute: 62, exitMinute: 205, exitReason: 'EOD_FLATTEN' })
+})
+
 describe('simulateXenonV59WinnerHoldShadow', () => {
   const makeRollingWinnerFixture = (
     pathPrice: (m: number) => number,
@@ -1298,7 +1356,8 @@ describe('simulateXenonV59WinnerHoldShadow', () => {
     const approveAt45 = makeEval(
       'jev-p2-45',
       { symbol: 'QQQ', side, tag: 'P2_MID_ETF', signalMinute: 45 },
-      { activeAdmitted: true, convictionAdmitted: true, barCloseAt: barCloseAtFor(45) },
+      // Admit exactly at m46 so the m195 opening-gap and m194 stop fixtures target expiry.
+      { activeAdmitted: true, convictionAdmitted: true, barCloseAt: barCloseAtFor(45), decisionDelayMs: 0 },
     )
     const vetoAt195 = makeEval(
       'jev-p2-195',
@@ -1692,6 +1751,7 @@ describe('simulateXenonV59WinnerHoldShadow', () => {
             `jev-p2-${signalMinute}`,
             { symbol: 'QQQ', side: 'LONG', tag: 'P2_MID_ETF', signalMinute },
             {
+              decisionDelayMs: 0,
               activeAdmitted: true,
               convictionAdmitted: true,
               barCloseAt: new Date(sessionOpenMs + (signalMinute + 1) * 60_000).toISOString(),
@@ -1869,7 +1929,14 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
     const m45Det = det.theoreticalLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
     expect(m45Det.length).toBeGreaterThanOrEqual(2)
 
-    const input = { ...baseInput, jevEvaluations: allApproved }
+    // A delayed mark occupies m195. The next eligible window (m210) has no recorded approval.
+    const delayed = Result.getOrThrow(simulateXenonV59CausalShadowSuite({ ...baseInput, jevEvaluations: allApproved }))
+    expect(delayed.matchedControlLegs[0]).toMatchObject({ entryMinute: 47, exitMinute: 196 })
+    expect(delayed.coverageGaps).toContain('GATED_MISSING_JEV_EVALUATION:QQQ:LONG:P2_MID_ETF:m210')
+    expect(delayed.controlNetPnlMicros).toBeNull()
+    expect(delayed.p2SingleLegWinnerHoldNetDeltaMicros).toBeNull()
+
+    const input = { ...baseInput, jevEvaluations: allApproved.map((ev) => ({ ...ev, decisionDelayMs: 0 })) }
     const controlBefore = Result.getOrThrow(simulateXenonParityShadow(input))
     const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(input, controlBefore))
     const controlAfter = Result.getOrThrow(simulateXenonParityShadow(input))

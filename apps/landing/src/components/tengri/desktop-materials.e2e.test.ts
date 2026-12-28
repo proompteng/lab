@@ -161,5 +161,18 @@ test.describe('translucent window edges', () => {
     const bar = await win.locator(':scope > .tengri-titlebar').boundingBox()
     if (!bar) throw new Error('Missing title bar')
     await expectBlur(bar.x + 96, bar.y + bar.height - 7)
+
+    // The compact sidebar overlays the composer. Check the glass below the
+    // review shortcut, where a clipped blur leaves the underlying text legible.
+    await exactButton(win, 'Show conversations').click()
+    const shortcut = await exactButton(rail, 'Code review').boundingBox()
+    if (!shortcut) throw new Error('Missing review shortcut')
+    await page.addStyleTag({
+      content: `
+        .tengri-chat-sheet { background: repeating-linear-gradient(90deg, white 0 9px, black 9px 18px) }
+        .tengri-chat-sheet > * { visibility: hidden }
+      `,
+    })
+    await expectBlur(shortcut.x + 6, shortcut.y + shortcut.height - 4)
   })
 })

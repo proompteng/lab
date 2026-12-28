@@ -1,6 +1,18 @@
 'use client'
 
-import { Atom, Braces, ChevronRight, CodeXml, File, FileImage, FileText, GitBranch, Search, X } from 'lucide-react'
+import {
+  Atom,
+  Braces,
+  ChevronRight,
+  CodeXml,
+  File,
+  FileImage,
+  FileText,
+  GitBranch,
+  Search,
+  Workflow,
+  X,
+} from 'lucide-react'
 import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react'
 import type { TengriFileEntry, TengriFileList, TengriFileSearchResult } from '@/lib/tengri/types'
 import { runTengriAction } from './client'
@@ -10,6 +22,8 @@ import styles from './workspace-reader.module.css'
 export function FileIcon({ path }: { path: string }) {
   const name = path.split('/').at(-1)!.toLowerCase()
   const ext = name.split('.').at(-1)!
+  if (path.startsWith('.github/workflows/') && (ext === 'yml' || ext === 'yaml'))
+    return <Workflow color="#ff645f" aria-hidden />
   if (name.startsWith('.git')) return <GitBranch color="#ef8962" aria-hidden />
   if (['tsx', 'jsx'].includes(ext)) return <Atom color="#69d5ee" aria-hidden />
   if (['json', 'jsonc'].includes(ext)) return <Braces color="#edb66e" aria-hidden />

@@ -4,12 +4,23 @@ import { useCallback, useEffect, useEffectEvent, useRef, useState, type RefObjec
 import { appPreviewPath, appPreviewPort, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { runTengriAction } from './client'
 import type { WorkspaceTab } from './workspace-tools-model'
+import { useReviewTabs } from './review/navigation'
+import type { PullRequest } from '@/lib/tengri/review-target'
 
 type PreviewMode = 'closed' | 'chat' | 'split' | 'expanded'
 
 export function useAppPreview() {
   const [tab, setTab] = useState<WorkspaceTab>('start')
   const [mode, setMode] = useState<PreviewMode>('closed')
+  const reviews = useReviewTabs()
+  const openReview = useCallback(
+    (pr?: PullRequest) => {
+      reviews.open(pr)
+      setTab('review')
+      setMode((current) => (current === 'expanded' ? 'expanded' : 'split'))
+    },
+    [reviews.open],
+  )
   const [target, setTarget] = useState<AppPreviewTarget | null>(null)
   const [compact, setCompact] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -50,6 +61,7 @@ export function useAppPreview() {
     [open],
   )
   function reset() {
+    reviews.clear()
     setTab('start')
     setMode('closed')
     setTarget(null)
@@ -62,6 +74,8 @@ export function useAppPreview() {
 
   return {
     tab,
+    reviews,
+    openReview,
     setTab,
     clear: () => setTarget(null),
     target,
