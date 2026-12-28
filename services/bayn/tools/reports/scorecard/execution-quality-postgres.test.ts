@@ -6,6 +6,7 @@ import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-suppor
 import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
 import { buildScorecard, renderScorecardMarkdown } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 
+const noCrypto = { postedCoinCostMicros: '0', cryptoFeeCount: 0 }
 const fillSlippageRows = [
   {
     sessionDate: '2026-12-23',
@@ -56,7 +57,7 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
         const text = parts.join('?')
         queries.push({ text, values })
         if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
-        if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
+        if (text.includes('FROM public.execution_fill_slippage_daily') && text.includes('UNION')) {
           expect(text).not.toContain('broker_fee_accounting')
           expect(values).toEqual(['2026-12-24', accountId, '2026-12-24', accountId, 30])
           return Effect.succeed([{ sessionDate: '2026-12-24' }, { sessionDate: '2026-12-23' }])
@@ -75,15 +76,18 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
         if (text.includes('FROM public.broker_fee_accounting AS f')) {
           expect(text).toContain("AT TIME ZONE 'America/New_York'")
           expect(text).toContain('f.first_observed_at <= transaction_timestamp()')
-          expect(text).toContain('-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)')
-          expect(text).toContain('FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp())')
-          expect(text).toContain('FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())')
+          expect(text).toContain('FROM public.broker_inventory_debits')
+          expect(text).toContain('EXCEPT ALL')
+          expect(text).toContain('sum(coin_micros) FILTER (WHERE posted)')
+          expect(text).toContain('sum(cash_micros) FILTER (WHERE posted)')
+          expect(text).toContain('posted_at IS NOT NULL AND posted_at <= transaction_timestamp() AS posted')
+          expect(text).toContain('FILTER (WHERE NOT posted)')
           const [query, params] = postgresQueryFixture()(parts, ...values).compile()
-          expect(query).toContain('account_id')
-          expect(params).toEqual([accountId, '2026-12-23', '2026-12-24', null])
+          expect(query.match(/"account_id" IN /g)).toHaveLength(2)
+          expect(params).toEqual([accountId, accountId, '2026-12-23', '2026-12-24', null])
           return Effect.succeed([
-            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
-            { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1, cryptoFeeCount: 0 },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, ...noCrypto },
+            { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1, ...noCrypto },
           ])
         }
         return Effect.die(`Unexpected query: ${text}`)
@@ -96,8 +100,8 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
   expect(queries.some((q) => q.text.includes("SET LOCAL statement_timeout = '25s'"))).toBe(true)
   expect(queries.some((q) => q.text.includes("SET LOCAL lock_timeout = '2s'"))).toBe(true)
   expect(executionQuality.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
-    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1, cryptoFeeCount: 0 },
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, ...noCrypto },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1, ...noCrypto },
   ])
 
   const scorecard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality }))
@@ -106,7 +110,8 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
     avgFillFeeBps: 0,
     postedFeeDebitMicros: '4120000',
     pendingPostedFeeCount: 1,
-    totalFeeMicros: '4120000',
+    observedFeeMicros: '4120000',
+    totalFeeMicros: null,
   })
   expect(scorecard.executionQuality?.summary.avgTotalFeeBps).toBeNull()
   expect(renderScorecardMarkdown(scorecard)).toContain('fee rate unavailable (direct $0.00, posted $4.12, 1 pending)')
@@ -118,7 +123,7 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const text = parts.join('?')
         if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
-        if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
+        if (text.includes('FROM public.execution_fill_slippage_daily') && text.includes('UNION')) {
           expect(text).not.toContain('broker_fee_accounting')
           expect(values).toEqual(['2026-12-24', '2026-12-24', 30])
           return Effect.succeed([])
@@ -126,7 +131,7 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
         if (text.includes('FROM public.broker_fee_accounting AS f')) {
           expect(text).toContain('recent_fee_dates')
           const [query, params] = postgresQueryFixture()(parts, ...values).compile()
-          expect(query).not.toContain('account_id')
+          expect(query).not.toContain('"account_id" IN')
           expect(params).toEqual(['-infinity', '2026-12-24', 30])
           return Effect.succeed([])
         }
@@ -149,27 +154,21 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const text = parts.join('?')
         if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
-        if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
+        if (text.includes('FROM public.execution_fill_slippage_daily') && text.includes('UNION')) {
           expect(text).not.toContain('account_id')
           expect(text).not.toContain('broker_fee_accounting')
           expect(values).toEqual(['2026-10-23', '2026-10-23', 30])
           return Effect.succeed([])
         }
         if (text.includes('FROM public.broker_fee_accounting AS f')) {
-          expect(text).not.toContain('account_id')
           expect(text).toContain('recent_fee_dates')
           expect(text).toContain("AT TIME ZONE 'America/New_York'")
           expect(text).toContain('f.first_observed_at <= transaction_timestamp()')
           const [query, params] = postgresQueryFixture()(parts, ...values).compile()
-          expect(query).not.toContain('account_id')
+          expect(query).not.toContain('"account_id" IN')
           expect(params).toEqual(['-infinity', '2026-10-23', 30])
           return Effect.succeed([
-            {
-              sessionDate: '2026-10-23',
-              postedFeeDebitMicros: '218220000',
-              pendingFeeCount: 0,
-              cryptoFeeCount: 0,
-            },
+            { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0, ...noCrypto },
           ])
         }
         return Effect.die(`Unexpected query: ${text}`)
@@ -179,7 +178,7 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
   )
   const feeOnly = await Effect.runPromise(readExecutionQuality(feeOnlySql, '2026-10-23'))
   expect(feeOnly.postedFees).toEqual([
-    { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+    { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0, ...noCrypto },
   ])
   const scorecard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality: feeOnly }))
   expect(scorecard.executionQuality).toMatchObject({
@@ -190,7 +189,8 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
       totalNotionalMicros: '0',
       postedFeeDebitMicros: '218220000',
       pendingPostedFeeCount: 0,
-      totalFeeMicros: '218220000',
+      observedFeeMicros: '218220000',
+      totalFeeMicros: null,
       avgTotalFeeBps: null,
     },
   })

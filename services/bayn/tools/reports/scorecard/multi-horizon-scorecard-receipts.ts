@@ -569,8 +569,9 @@ export type ExecutionQualityWindowFilledIntents = typeof ExecutionQualityWindowF
 export const ExecutionQualityPostedFeeRow = Schema.Struct({
   sessionDate: Date,
   postedFeeDebitMicros: Micros,
+  postedCoinCostMicros: UnsignedMicros,
   pendingFeeCount: Count,
-  // A missing source time leaves the crypto activity count for a New York date unknown.
+  // An accrual or missing source time leaves the crypto count for a New York execution date unknown.
   cryptoFeeCount: Schema.NullOr(Count),
 })
 export type ExecutionQualityPostedFeeRow = typeof ExecutionQualityPostedFeeRow.Type

@@ -68,8 +68,11 @@ const ExecutionQualityScorecardSummary = Schema.Struct({
   summary: Schema.Struct({
     ...ExecutionQualityMetrics,
     postedFeeDebitMicros: Schema.optionalKey(Money),
+    postedCoinCostMicros: Schema.optionalKey(Money),
     pendingPostedFeeCount: Schema.optionalKey(Schema.NullOr(Count)),
     unverifiedFeeDateCount: Schema.optionalKey(Schema.NullOr(Count)),
+    observedFeeMicros: Schema.optionalKey(Money),
+    cryptoCashAccrualsUnverified: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
     totalFeeMicros: Schema.optionalKey(Money),
     avgTotalFeeBps: Schema.optionalKey(FiniteOrNull),
   }),

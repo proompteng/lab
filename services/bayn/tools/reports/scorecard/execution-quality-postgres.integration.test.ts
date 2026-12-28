@@ -11,6 +11,7 @@ import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
 import { buildScorecard, renderScorecardMarkdown } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import type { ExecutionQualityPostedFeeRow } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test
 
@@ -18,6 +19,13 @@ const testLayer = () => {
   const url = localPostgresTestUrl(baynTestPostgresUrl)
   return Layer.mergeAll(NodeServices.layer, PgClient.layer({ url: Redacted.make(url.toString()), maxConnections: 1 }))
 }
+
+const cashOnly = (
+  sessionDate: ExecutionQualityPostedFeeRow['sessionDate'],
+  postedFeeDebitMicros: string,
+  cryptoFeeCount: number | null = 0,
+  pendingFeeCount = 0,
+) => ({ sessionDate, postedFeeDebitMicros, postedCoinCostMicros: '0', pendingFeeCount, cryptoFeeCount })
 
 let sequence = 0
 
@@ -189,6 +197,8 @@ const scenarioSuite = Effect.gen(function* () {
       totalFillFeeMicros: '0',
       postedFeeDebitMicros: '4120000',
       pendingPostedFeeCount: 0,
+      observedFeeMicros: '4120000',
+      cryptoCashAccrualsUnverified: false,
       totalFeeMicros: '4120000',
     },
   })
@@ -196,15 +206,11 @@ const scenarioSuite = Effect.gen(function* () {
   expect(renderScorecardMarkdown(v59Card)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12)')
 
   const v59Dec23Only = yield* readExecutionQuality(sql, '2026-12-23', v59Account, 1)
-  expect(v59Dec23Only.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
-  ])
+  expect(v59Dec23Only.postedFees).toEqual([cashOnly('2026-12-23', '2390000')])
   expect(v59Dec23Only.fillSlippage.map((row) => row.sessionDate)).toEqual(['2026-12-23'])
 
   const v59Dec24Only = yield* readExecutionQuality(sql, '2026-12-24', v59Account, 1)
-  expect(v59Dec24Only.postedFees).toEqual([
-    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, cryptoFeeCount: 0 },
-  ])
+  expect(v59Dec24Only.postedFees).toEqual([cashOnly('2026-12-24', '1730000')])
   expect(v59Dec24Only.fillSlippage.map((row) => row.sessionDate)).toEqual(['2026-12-24'])
 
   // Scenario 2A: Reviewer's BTC/USD 03:00Z Dec 24 fill (NY 2026-12-23) with UTC fee_date 2026-12-24
@@ -225,7 +231,9 @@ const scenarioSuite = Effect.gen(function* () {
   expect(beforeFeesCard.executionQuality?.summary).toMatchObject({
     unverifiedFeeDateCount: 1,
     avgTotalFeeBps: null,
-    totalFeeMicros: '0',
+    observedFeeMicros: '0',
+    cryptoCashAccrualsUnverified: true,
+    totalFeeMicros: null,
   })
   yield* seedBrokerFee(sql, {
     accountId: btcSingleAccount,
@@ -240,14 +248,10 @@ const scenarioSuite = Effect.gen(function* () {
 
   const btcSingleDec23 = yield* readExecutionQuality(sql, '2026-12-23', btcSingleAccount, 1)
   expect(btcSingleDec23.fillSlippage.map((row) => row.sessionDate)).toEqual(['2026-12-23'])
-  expect(btcSingleDec23.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-  ])
+  expect(btcSingleDec23.postedFees).toEqual([cashOnly('2026-12-23', '2500000', 1)])
   const btcSingleDec24 = yield* readExecutionQuality(sql, '2026-12-24', btcSingleAccount, 1)
   expect(btcSingleDec24.fillSlippage.map((row) => row.sessionDate)).toEqual(['2026-12-23'])
-  expect(btcSingleDec24.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-  ])
+  expect(btcSingleDec24.postedFees).toEqual([cashOnly('2026-12-23', '2500000', 1)])
 
   // Nanosecond activity timestamps must not round up into the following session.
   yield* seedBrokerFee(sql, {
@@ -311,15 +315,11 @@ const scenarioSuite = Effect.gen(function* () {
   const btcTwoDec23 = yield* readExecutionQuality(sql, '2026-12-23', btcTwoAccount, 1)
   expect(btcTwoDec23.fillSlippage).toHaveLength(1)
   expect(btcTwoDec23.fillSlippage[0]?.sessionDate).toBe('2026-12-23')
-  expect(btcTwoDec23.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-  ])
+  expect(btcTwoDec23.postedFees).toEqual([cashOnly('2026-12-23', '2500000', 1)])
   const btcTwoDec24 = yield* readExecutionQuality(sql, '2026-12-24', btcTwoAccount, 1)
   expect(btcTwoDec24.fillSlippage).toHaveLength(1)
   expect(btcTwoDec24.fillSlippage[0]?.sessionDate).toBe('2026-12-24')
-  expect(btcTwoDec24.postedFees).toEqual([
-    { sessionDate: '2026-12-24', postedFeeDebitMicros: '3100000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-  ])
+  expect(btcTwoDec24.postedFees).toEqual([cashOnly('2026-12-24', '3100000', 1)])
 
   // Scenario 2C: Legacy pre-0130 crypto fees without sourceCreatedAt
   const legacyCryptoAccount = 'eq-scorecard-legacy-crypto'
@@ -343,8 +343,8 @@ const scenarioSuite = Effect.gen(function* () {
   })
   const legacyCryptoRead = yield* readExecutionQuality(sql, '2026-12-24', legacyCryptoAccount, 30)
   expect(legacyCryptoRead.postedFees).toEqual([
-    { sessionDate: '2026-10-16', postedFeeDebitMicros: '589180000', pendingFeeCount: 0, cryptoFeeCount: null },
-    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1200000', pendingFeeCount: 0, cryptoFeeCount: null },
+    cashOnly('2026-10-16', '589180000', null),
+    cashOnly('2026-12-24', '1200000', null),
   ])
 
   const earlierRead = yield* readExecutionQuality(sql, '2026-12-23', legacyCryptoAccount, 30)
@@ -428,16 +428,16 @@ const scenarioSuite = Effect.gen(function* () {
 
   const histFull = yield* readExecutionQuality(sql, '2026-10-23', histAccount, 30)
   expect(histFull.postedFees).toEqual([
-    { sessionDate: '2026-10-18', postedFeeDebitMicros: '955810000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-    { sessionDate: '2026-10-19', postedFeeDebitMicros: '327540000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-    { sessionDate: '2026-10-22', postedFeeDebitMicros: '67830000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-    { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0, cryptoFeeCount: 1 },
+    cashOnly('2026-10-18', '955810000', 1),
+    cashOnly('2026-10-19', '327540000', 1),
+    cashOnly('2026-10-22', '67830000', 1),
+    cashOnly('2026-10-23', '150390000', 1),
   ])
   const histOct23OneSession = yield* readExecutionQuality(sql, '2026-10-23', histAccount, 1)
   expect(histOct23OneSession.fillSlippage.map((row) => row.sessionDate)).toEqual(['2026-10-22'])
   expect(histOct23OneSession.postedFees).toEqual([
-    { sessionDate: '2026-10-22', postedFeeDebitMicros: '67830000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-    { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0, cryptoFeeCount: 1 },
+    cashOnly('2026-10-22', '67830000', 1),
+    cashOnly('2026-10-23', '150390000', 1),
   ])
   const histOct23Card = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality: histOct23OneSession }))
   expect(histOct23Card.executionQuality).toMatchObject({
@@ -448,15 +448,14 @@ const scenarioSuite = Effect.gen(function* () {
     summary: {
       postedFeeDebitMicros: '218220000',
       unverifiedFeeDateCount: 1,
-      totalFeeMicros: '218220000',
+      observedFeeMicros: '218220000',
+      totalFeeMicros: null,
     },
   })
   expect(renderScorecardMarkdown(histOct23Card)).toContain('Execution quality (1/1 sessions):')
 
   const histOct22OneSession = yield* readExecutionQuality(sql, '2026-10-22', histAccount, 1)
-  expect(histOct22OneSession.postedFees).toEqual([
-    { sessionDate: '2026-10-22', postedFeeDebitMicros: '67830000', pendingFeeCount: 0, cryptoFeeCount: 1 },
-  ])
+  expect(histOct22OneSession.postedFees).toEqual([cashOnly('2026-10-22', '67830000', 1)])
 
   // Scenario 4: Observation/posting cutoff at transaction_timestamp()
   const cutoffAccount = 'eq-scorecard-cutoff'
@@ -504,9 +503,40 @@ const scenarioSuite = Effect.gen(function* () {
     postedAt: '2999-01-01T00:00:01.000Z',
   })
   const cutoffRead = yield* readExecutionQuality(sql, '2026-12-24', cutoffAccount, 30)
-  expect(cutoffRead.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '1000000', pendingFeeCount: 2, cryptoFeeCount: 0 },
-  ])
+  expect(cutoffRead.postedFees).toEqual([cashOnly('2026-12-23', '1000000', 0, 2)])
+
+  // A residual coin debit also appears in broker_inventory_debits. Count it once,
+  // honor the source date across midnight, and leave future or pending postings out.
+  const coinAccount = 'eq-scorecard-residual-coin'
+  for (const [activityId, postedAt] of [
+    ['first', '2026-12-24T07:00:01.000Z'],
+    ['second', '2026-12-24T07:00:01.000Z'],
+    ['pending', null],
+    ['future', '2999-01-01T00:00:00.000Z'],
+  ] as const) {
+    yield* seedBrokerFee(sql, {
+      accountId: coinAccount,
+      activityId,
+      feeDate: '2026-12-24',
+      netAmountMicros: '0',
+      coinCostBasisMicros: '200392',
+      coinDebit: { symbol: 'ETH/USD', quantityAtoms: '82625', priceAtoms: '2425310000000' },
+      sourceCreatedAt: '2026-12-24T03:00:00.000000000Z',
+      firstObservedAt: '2026-12-24T07:00:00.000Z',
+      postedAt,
+    })
+  }
+  const residualRead = yield* readExecutionQuality(sql, '2026-12-24', coinAccount)
+  expect(residualRead.postedFees).toEqual([{ ...cashOnly('2026-12-23', '0', 4, 2), postedCoinCostMicros: '400784' }])
+  const residualCard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality: residualRead }))
+  expect(residualCard.executionQuality?.summary).toMatchObject({
+    observedFeeMicros: '400784',
+    cryptoCashAccrualsUnverified: true,
+    totalFeeMicros: null,
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(residualCard)).toContain('coin inventory $0.40')
+  expect((yield* readExecutionQuality(sql, '2026-12-24', v59Account, 1)).postedFees).toEqual(v59Dec24Only.postedFees)
 
   // Scenario 5: Fee-only account fallback (no fills/orders)
   const feeOnlyAccount = 'eq-scorecard-fee-only'
@@ -521,9 +551,7 @@ const scenarioSuite = Effect.gen(function* () {
   const feeOnlyRead = yield* readExecutionQuality(sql, '2026-10-23', feeOnlyAccount, 30)
   expect(feeOnlyRead.fillSlippage).toEqual([])
   expect(feeOnlyRead.orderChurn).toEqual([])
-  expect(feeOnlyRead.postedFees).toEqual([
-    { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0, cryptoFeeCount: 0 },
-  ])
+  expect(feeOnlyRead.postedFees).toEqual([cashOnly('2026-10-23', '218220000')])
   const feeOnlyCard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality: feeOnlyRead }))
   expect(feeOnlyCard.executionQuality).toMatchObject({
     observedSessions: 1,
@@ -533,7 +561,8 @@ const scenarioSuite = Effect.gen(function* () {
       totalNotionalMicros: '0',
       postedFeeDebitMicros: '218220000',
       unverifiedFeeDateCount: 1,
-      totalFeeMicros: '218220000',
+      observedFeeMicros: '218220000',
+      totalFeeMicros: null,
       avgTotalFeeBps: null,
     },
   })
