@@ -1,4 +1,5 @@
 import { Effect } from 'effect'
+import type { JevPositionMark } from '@/src/cycle/runner/pass-observation'
 import { OrderSide } from '@/src/execution/contracts'
 import { ceilDivSigned } from '@/src/fixed-point'
 import { intradayInstantNanos as ns, millisecondsAsNanos } from '@/src/market-data/intraday/time'
@@ -14,7 +15,7 @@ import { gainMaxAgeMs, gainTickMs, readGainQuotes, type GainQuote } from './gain
 import type { PaperAudit } from './settled-paper'
 
 const policy = {
-  id: 'xenon-mature-giveback.v1',
+  id: 'xenon-mature-giveback.v2',
   basis: 'IEX_FULL_SIZE_GROSS_MARKS_BEFORE_FIRST_EXIT_FILL',
   grantsLiveCapitalAuthority: false,
   gainTickMs,
@@ -22,7 +23,8 @@ const policy = {
   armBps: 30,
   minimumHoldMinutes: 75,
   givebackBpsOfPeak: 5_000,
-  delaysSeconds: [3, 6, 12, 30],
+  delaysSeconds: [3, 6, 12, 30, 60],
+  delayedMarkBasis: 'IEX_VISIBLE_AND_STILL_DISPLAYED',
   toleranceSeconds: 9,
 } as const
 const tickNs = millisecondsAsNanos(gainTickMs)
@@ -30,11 +32,17 @@ const ageNs = millisecondsAsNanos(gainMaxAgeMs)
 const minHoldNs = millisecondsAsNanos(policy.minimumHoldMinutes * 60_000)
 const bps = 10_000n
 const quantity = (fills: readonly AuditFill[]) => fills.reduce((sum, f) => sum + BigInt(f.quantityAtoms), 0n)
-type Mark = GainQuote & { readonly grossMicros: string }
+type Observation = Omit<GainQuote, 'stillDisplayed'>
+type Mark = Observation & { readonly grossMicros: string }
 
 // Freeze the high at the first breach. The eventual best bid/ask is hindsight only.
 // The lagged prices are observations, never booked fills or a source of promotion credit.
-export const replayPositionGains = ({ entry, entered, exited }: ClosedEpisode, quotes: readonly GainQuote[]) => {
+export const replayPositionGains = (
+  { entry, entered, exited }: ClosedEpisode,
+  quotes: readonly GainQuote[],
+  holds?: readonly JevPositionMark[] | null,
+  brokerMarks: AuditSession['positionMarks'] = [],
+) => {
   const lastEntry = entered.at(-1)
   const firstExit = exited[0]
   if (lastEntry === undefined || firstExit === undefined) return null
@@ -60,50 +68,41 @@ export const replayPositionGains = ({ entry, entered, exited }: ClosedEpisode, q
     return null
   const sign = entry.side === OrderSide.Buy ? 1n : -1n
   const actual = sign * (tradedNotionalMicros(exited) - cost)
-  let peak: Mark | null = null
-  let breach: { trigger: Mark; peak: Mark; at: bigint } | null = null
-  let previous = start
-  for (const q of quotes) {
-    if (
-      q.entryId !== entry.id ||
-      !isUtcSourceTimestamp(q.tickAt) ||
-      !isUtcSourceTimestamp(q.eventAt) ||
-      !isUtcSourceTimestamp(q.ingestedAt) ||
-      !/^[1-9][0-9]*$/.test(q.priceMicros) ||
-      !Number.isSafeInteger(q.displayedShares) ||
-      BigInt(q.displayedShares) * quantityScale < qty
-    )
-      return null
-    const tick = ns(q.tickAt),
-      event = ns(q.eventAt),
-      ingest = ns(q.ingestedAt)
-    if (
-      tick <= previous ||
-      tick >= end ||
-      tick % tickNs !== 0n ||
-      event <= start ||
-      event > ingest ||
-      ingest > tick ||
-      tick - event > ageNs
-    )
-      return null
-    previous = tick
-    const gross = sign * ((BigInt(q.priceMicros) * qty) / quantityScale - cost)
-    const mark = { ...q, grossMicros: gross.toString() }
-    if (peak === null || gross > BigInt(peak.grossMicros)) peak = mark
-    const best = BigInt(peak.grossMicros)
-    if (
-      breach === null &&
-      tick - start >= minHoldNs &&
-      best * bps >= cost * BigInt(policy.armBps) &&
-      (best - gross) * bps >= best * BigInt(policy.givebackBpsOfPeak)
-    )
-      breach = { trigger: mark, peak, at: tick }
+  const giveback = (best: bigint | null) =>
+    best === null ? null : best > 0n && best > actual ? (best - actual).toString() : '0'
+
+  // Broker marks explain account P&L. They lack displayed size and are never trigger or exit prices.
+  const broker = () => {
+    let peak: { at: string; priceMicros: string; grossMicros: string } | null = null
+    let profitableSamples = 0
+    const seen = new Map<bigint, string>()
+    for (const m of brokerMarks) {
+      if (m.symbol !== entry.symbol || BigInt(m.quantityAtoms) !== sign * qty) continue
+      const at = ns(m.at)
+      if (at <= start || at >= end) continue
+      const prior = seen.get(at)
+      if (prior !== undefined) {
+        if (m.priceMicros !== prior) return { status: 'CONFLICTING_MARKS' } as const
+        continue
+      }
+      seen.set(at, m.priceMicros)
+      const gross = sign * ((BigInt(m.priceMicros) * qty) / quantityScale - cost)
+      if (gross > 0n) profitableSamples++
+      if (peak === null || gross > BigInt(peak.grossMicros) || (gross === BigInt(peak.grossMicros) && at < ns(peak.at)))
+        peak = { at: m.at, priceMicros: m.priceMicros, grossMicros: gross.toString() }
+    }
+    return {
+      status: peak === null ? 'NO_MARKS' : 'OBSERVED',
+      samples: seen.size,
+      profitableSamples,
+      peak,
+      givebackMicros: giveback(peak === null ? null : BigInt(peak.grossMicros)),
+    } as const
   }
   const delayed = (triggerAt: bigint, delaySeconds: number) => {
     const earliest = triggerAt + millisecondsAsNanos(delaySeconds * 1_000)
     const latest = earliest + millisecondsAsNanos(policy.toleranceSeconds * 1_000)
-    const q = quotes.find((row) => ns(row.tickAt) >= earliest && ns(row.tickAt) <= latest)
+    const q = quotes.find((row) => row.stillDisplayed && ns(row.tickAt) >= earliest && ns(row.tickAt) <= latest)
     if (q === undefined)
       return { delaySeconds, mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null }
     const value = (BigInt(q.priceMicros) * qty) / quantityScale
@@ -117,15 +116,96 @@ export const replayPositionGains = ({ entry, entered, exited }: ClosedEpisode, q
       deltaAfter5BpsMicros: delta(5n),
     }
   }
-  const best = peak === null ? null : BigInt(peak.grossMicros)
-  const reversal =
-    breach === null
-      ? null
-      : {
-          peak: breach.peak,
-          trigger: breach.trigger,
-          delayedMarks: policy.delaysSeconds.map((seconds) => delayed(breach.at, seconds)),
-        }
+
+  // The controller and the archive have independent clocks. A late market update can
+  // veto a delayed estimate, but can never change a peak or trigger seen by the strategy.
+  const measure = (rows: readonly Observation[], grid: boolean) => {
+    let peak: Mark | null = null
+    let breach: { trigger: Mark; peak: Mark; at: bigint } | null = null
+    let profitableSamples = 0
+    let previous = start
+    for (const q of rows) {
+      if (
+        q.entryId !== entry.id ||
+        !isUtcSourceTimestamp(q.tickAt) ||
+        !isUtcSourceTimestamp(q.eventAt) ||
+        !isUtcSourceTimestamp(q.ingestedAt) ||
+        !/^[1-9][0-9]*$/.test(q.priceMicros) ||
+        !Number.isSafeInteger(q.displayedShares) ||
+        BigInt(q.displayedShares) * quantityScale < qty
+      )
+        return null
+      const tick = ns(q.tickAt),
+        event = ns(q.eventAt),
+        ingest = ns(q.ingestedAt)
+      if (
+        tick <= previous ||
+        tick >= end ||
+        (grid && tick % tickNs !== 0n) ||
+        event <= start ||
+        event > ingest ||
+        ingest > tick ||
+        tick - event > ageNs
+      )
+        return null
+      previous = tick
+      const gross = sign * ((BigInt(q.priceMicros) * qty) / quantityScale - cost)
+      if (gross > 0n) profitableSamples++
+      const mark = { ...q, grossMicros: gross.toString() }
+      if (peak === null || gross > BigInt(peak.grossMicros)) peak = mark
+      const best = BigInt(peak.grossMicros)
+      if (
+        breach === null &&
+        tick - start >= minHoldNs &&
+        best * bps >= cost * BigInt(policy.armBps) &&
+        (best - gross) * bps >= best * BigInt(policy.givebackBpsOfPeak)
+      )
+        breach = { trigger: mark, peak, at: tick }
+    }
+    const best = peak === null ? null : BigInt(peak.grossMicros)
+    const reversal =
+      breach === null
+        ? null
+        : {
+            peak: breach.peak,
+            trigger: breach.trigger,
+            delayedMarks: policy.delaysSeconds.map((seconds) => delayed(breach.at, seconds)),
+          }
+
+    return {
+      samples: rows.length,
+      profitableSamples,
+      peak,
+      givebackMicros: giveback(best),
+      reversal,
+    }
+  }
+  const archive = measure(quotes, true)
+  if (archive === null) return null
+  const observed = () => {
+    if (holds === null) return { status: 'INVALID_EVIDENCE' } as const
+    if (holds === undefined || holds.length === 0) return { status: 'NO_HOLDS' } as const
+    const eligible: Observation[] = []
+    for (const h of holds) {
+      if (h.entryId !== entry.id || h.symbol !== entry.symbol || h.side !== entry.side)
+        return { status: 'INVALID_EVIDENCE' } as const
+      const tick = ns(h.observedAt),
+        event = ns(h.eventAt)
+      if (
+        tick <= start ||
+        tick >= end ||
+        event <= start ||
+        tick - event > ageNs ||
+        BigInt(h.displayedShares) * quantityScale < qty
+      )
+        continue
+      const { observedAt, symbol: _symbol, side: _side, ...q } = h
+      eligible.push({ ...q, tickAt: observedAt })
+    }
+    const result = measure(eligible, false)
+    if (result === null) return { status: 'INVALID_EVIDENCE' } as const
+    return { ...result, status: eligible.length === 0 ? 'NO_ELIGIBLE_HOLDS' : 'OBSERVED', holds: holds.length } as const
+  }
   return {
     entryId: entry.id,
     symbol: entry.symbol,
@@ -136,10 +216,10 @@ export const replayPositionGains = ({ entry, entered, exited }: ClosedEpisode, q
     entryNotionalMicros: cost.toString(),
     actualGrossMicros: actual.toString(),
     possibleTicks: Number((end - 1n) / tickNs - start / tickNs),
-    samples: quotes.length,
-    peak,
-    givebackMicros: best === null ? null : best > 0n && best > actual ? (best - actual).toString() : '0',
-    reversal,
+    confirmedSamples: quotes.filter((q) => q.stillDisplayed).length,
+    ...archive,
+    controller: observed(),
+    broker: broker(),
   }
 }
 
@@ -150,6 +230,7 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   episodes: readonly ClosedEpisode[],
   flatToFlat: boolean,
   read: typeof readGainQuotes = readGainQuotes,
+  marks?: readonly JevPositionMark[] | null,
 ) {
   if (strategyProtocol === null || !xenonV59Protocols.includes(strategyProtocol)) return undefined
   const identity = { policy, sessionDate: session.date, strategyProtocol }
@@ -185,9 +266,16 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
     return unavailable('UNMATCHED_FILL_EPISODE')
   if (episodes.length === 0) return { ...identity, status: 'NO_FILLS', positions: [] } as const
   const result = yield* Effect.result(read(episodes))
-  if (result._tag === 'Failure') return unavailable(result.failure.reason)
+  const holds = new Map<string, JevPositionMark[]>()
+  let invalid = marks === null
+  for (const mark of marks ?? []) {
+    if (!byId.has(mark.entryId)) invalid = true
+    const rows = holds.get(mark.entryId)
+    if (rows !== undefined) rows.push(mark)
+    else holds.set(mark.entryId, [mark])
+  }
   const grouped = new Map<string, GainQuote[]>()
-  for (const q of result.success) {
+  for (const q of result._tag === 'Success' ? result.success : []) {
     if (!byId.has(q.entryId)) return unavailable('UNKNOWN_ENTRY')
     const rows = grouped.get(q.entryId)
     if (rows !== undefined) rows.push(q)
@@ -195,10 +283,16 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   }
   const positions = []
   for (const ep of episodes) {
-    const row = replayPositionGains(ep, grouped.get(ep.entry.id) ?? [])
+    const row = replayPositionGains(
+      ep,
+      grouped.get(ep.entry.id) ?? [],
+      invalid ? null : holds.get(ep.entry.id),
+      session.positionMarks,
+    )
     if (row === null) return unavailable('INVALID_EPISODE')
     positions.push(row)
   }
+  if (result._tag === 'Failure') return { ...unavailable(result.failure.reason), positions } as const
   const missing = positions.filter((row) => row.peak === null).length
   return { ...identity, status: missing === 0 ? 'OBSERVED' : 'INCOMPLETE', missing, positions } as const
 })

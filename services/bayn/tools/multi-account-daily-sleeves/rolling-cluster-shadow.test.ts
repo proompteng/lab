@@ -387,7 +387,21 @@ test('the scheduled refresh replaces the provisional result exactly once without
           receipts,
           {
             input: now === due ? { ...input, sessions: [{ ...session, entries }] } : input,
-            clocks,
+            clocks: {
+              ...clocks,
+              positionMarks: [
+                {
+                  entryId: 'b',
+                  symbol: 'QQQ',
+                  side: Buy,
+                  observedAt: at(49.011),
+                  eventAt: at(49),
+                  ingestedAt: at(49.005),
+                  priceMicros: '101500000',
+                  displayedShares: 3,
+                },
+              ],
+            },
             daily: { intradayAccountId: '11111111-1234-4234-8123-000000000001', date, strategyProtocol },
             overnightCash: now === due ? overnightCash : null,
             executionQuality: {
@@ -406,6 +420,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
                       const tickAt = new Date(Date.parse(entered[0]!.at) + 3_000).toISOString()
                       return {
                         entryId: entry.id,
+                        stillDisplayed: true,
                         tickAt,
                         eventAt: tickAt,
                         ingestedAt: tickAt,
@@ -437,7 +452,14 @@ test('the scheduled refresh replaces the provisional result exactly once without
   const read = () => handlers.intradayResult(ctx, { session: date })
   expect(await read()).not.toHaveProperty('evidenceDriftShadow')
   expect((await read())?.rollingClusterShadow).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null })
-  expect((await read())?.positionGains).toMatchObject({ status: 'UNAVAILABLE', reason: 'archive' })
+  const unavailable = (await read())?.positionGains
+  expect(unavailable).toMatchObject({ status: 'UNAVAILABLE', reason: 'archive' })
+  if (unavailable === undefined || !('positions' in unavailable)) throw Error('controller evidence missing')
+  expect(unavailable.positions.find((p) => p.entryId === 'b')?.controller).toMatchObject({
+    status: 'OBSERVED',
+    peak: { grossMicros: '3000000' },
+    reversal: null,
+  })
   now = due
   expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
     skipped: false,
@@ -453,12 +475,14 @@ test('the scheduled refresh replaces the provisional result exactly once without
   expect(gains.positions).toHaveLength(2)
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
     samples: 1,
+    controller: { status: 'OBSERVED', samples: 1, peak: { grossMicros: '3000000' } },
     actualGrossMicros: '4000000',
     peak: { grossMicros: '2000000' },
     givebackMicros: '0',
   })
   expect(gains.positions.find((row) => row.symbol === 'SMH')).toMatchObject({
     samples: 1,
+    controller: { status: 'NO_HOLDS' },
     actualGrossMicros: '-4000000',
     peak: { grossMicros: '-2000000' },
     givebackMicros: '0',
