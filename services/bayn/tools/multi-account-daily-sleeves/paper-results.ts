@@ -359,6 +359,9 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     ...(openingObserve === undefined ? {} : { openingObserve }),
     ...(rollingXenonCostShadow === undefined ? {} : { rollingXenonCostShadow }),
     ...(rollingClusterShadow === undefined ? {} : { rollingClusterShadow }),
+    ...(analyzedSession.evidenceDriftShadow === undefined
+      ? {}
+      : { evidenceDriftShadow: analyzedSession.evidenceDriftShadow }),
     ...(xenonShadowDay === null
       ? {}
       : {

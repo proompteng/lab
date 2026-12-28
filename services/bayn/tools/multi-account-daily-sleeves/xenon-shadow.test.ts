@@ -7,7 +7,8 @@ import {
   initializeShadowCompounding,
   ShadowSleeveLifecycle,
 } from '@/src/compounding/shadow-advisor'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
+import { buildSelfLearningFeedbackReceipt } from '@/src/forward-performance/prospective-shadow-challenger'
 import { canonicalHashV1Result } from '@/src/hash'
 import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
 import type { Panel } from '@/src/strategy/deterministic-intraday-core/model'
@@ -17,7 +18,13 @@ import { analyzeProfitability } from '@/tools/reports/live-profitability/live-pr
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { scorePaperDay } from './paper-results'
-import { buildXenonShadowDay, isXenonV58Session, learnXenonShadow, xenonShadowCompoundingConfig } from './xenon-shadow'
+import {
+  buildXenonShadowDay,
+  isXenonV58Session,
+  learnXenonShadow,
+  toLiveSessionSummaryForComparison,
+  xenonShadowCompoundingConfig,
+} from './xenon-shadow'
 
 const accountId = '11111111-1234-4234-8123-000000000001'
 const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
@@ -239,6 +246,32 @@ const runScore = (
   )
 
 describe('xenon-shadow daily sleeves wiring', () => {
+  test('counts each short once across pre-submit expiries and sessions without skips', () => {
+    const summarize = (date: AuditInput['sessions'][number]['date'], expired: boolean, skip: boolean) => {
+      const sample = makeXenonAuditInput(date).sessions[0]!
+      const input = makeXenonAuditInput(date, {
+        entries: ['NVDA', 'AAPL', 'INTC', 'AMD'].map((symbol) => ({
+          ...sample.entries[0]!,
+          id: symbol,
+          symbol,
+          side: OrderSide.Sell,
+          ...(expired ? { intentTerminalOutcome: TerminalOutcome.Expired } : {}),
+        })),
+        skippedEntries: skip ? sample.skippedEntries! : [],
+        orders: [],
+        fills: [],
+      })
+      return toLiveSessionSummaryForComparison(analyzeProfitability(input).sessions[0]!)
+    }
+    const rate = (...liveSessions: ReturnType<typeof summarize>[]) =>
+      Result.getOrThrow(buildSelfLearningFeedbackReceipt({ liveSessions })).signals.find(
+        (signal) => signal.code === 'SHORT_BID_DEPTH_STARVATION',
+      )?.observedValue
+
+    expect(rate(summarize('2026-12-21', false, true), summarize('2026-12-22', false, false))).toBeUndefined()
+    expect(rate(summarize('2026-12-21', true, true))).toBe(0.2)
+  })
+
   test('wires Xenon parity shortfall, self-learning feedback, and ShadowSession into Monday scorePaperDay', async () => {
     const monday = '2026-12-21'
     const history = makeHistory()

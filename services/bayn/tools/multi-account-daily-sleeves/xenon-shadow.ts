@@ -466,6 +466,9 @@ export const toLiveSessionSummaryForComparison = (analyzed: AnalyzedAuditSession
             side: leg.side,
             reason: leg.reason,
             stage: leg.stage,
+            ...(leg.stage === 'PRE_SUBMIT' && analyzed.entries.some((entry) => entry.id === leg.id)
+              ? { countedAsEntry: true as const }
+              : {}),
           })),
         },
       }),
