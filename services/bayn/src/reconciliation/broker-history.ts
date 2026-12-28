@@ -309,38 +309,12 @@ const readCursorPages = <A, E>(
     return first.head
   })
 
-const isVerifiedReplacedStopPredecessor = (
-  id: string,
-  successor: BrokerOrder,
-  response: Observed<BrokerOrder>,
-  notAfter?: string,
-): boolean => {
-  const prior = response.value
-  return (
-    prior.brokerOrderId === id &&
-    prior.replacedBy === successor.brokerOrderId &&
-    alpacaOrderStatusToContract(prior.status) === OrderStatus.Replaced &&
-    alpacaOrderTypeToContract(prior.orderType) === OrderType.StopLimit &&
-    prior.legs === undefined &&
-    prior.filledQuantityAtoms === '0' &&
-    prior.accountId === successor.accountId &&
-    prior.assetId === successor.assetId &&
-    prior.symbol === successor.symbol &&
-    prior.side === successor.side &&
-    (prior.parentBrokerOrderId === undefined || prior.parentBrokerOrderId === successor.parentBrokerOrderId) &&
-    prior.observedAt === response.evidence.observedAt &&
-    (notAfter === undefined || response.evidence.observedAt <= notAfter)
-  )
-}
-
 // Nested order pages can expose only the successor. Complete each history cut before hashing
 // it, keeping the replaced stop's own broker evidence separate from the parent page.
 const readMissingStopPredecessors = (
   rows: readonly Observed<BrokerOrder>[],
   listed: ReadonlySet<string>,
   orderById: BrokerReadShape['orderById'],
-  verifiedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
-  notAfter?: string,
 ) =>
   Effect.gen(function* () {
     const missing = new Map<string, BrokerOrder>()
@@ -366,12 +340,21 @@ const readMissingStopPredecessors = (
       missing,
       ([id, successor]) =>
         Effect.gen(function* () {
-          const cached = verifiedPredecessors?.get(id)
-          if (cached !== undefined && isVerifiedReplacedStopPredecessor(id, successor, cached, notAfter)) {
-            return cached
-          }
           const response = yield* orderById(id)
-          if (!isVerifiedReplacedStopPredecessor(id, successor, response))
+          const prior = response.value
+          if (
+            prior.brokerOrderId !== id ||
+            prior.replacedBy !== successor.brokerOrderId ||
+            alpacaOrderStatusToContract(prior.status) !== OrderStatus.Replaced ||
+            alpacaOrderTypeToContract(prior.orderType) !== OrderType.StopLimit ||
+            prior.legs !== undefined ||
+            prior.filledQuantityAtoms !== '0' ||
+            prior.accountId !== successor.accountId ||
+            prior.assetId !== successor.assetId ||
+            prior.symbol !== successor.symbol ||
+            prior.side !== successor.side ||
+            (prior.parentBrokerOrderId !== undefined && prior.parentBrokerOrderId !== successor.parentBrokerOrderId)
+          )
             return yield* validationFailure('UnexpectedOrderEvent', 'Unverified replaced stop readback')
           return response
         }),
@@ -384,14 +367,11 @@ const readOrderPages = (
   until: string,
   cursorHints: readonly string[],
   prefetchHead: boolean,
-  verifiedReplacedStops?: ReadonlyMap<string, Observed<BrokerOrder>>,
-  verifiedReplacedStopsNotAfter?: string,
 ): Effect.Effect<
   {
     readonly history: OrderRead
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
     readonly cursors: readonly string[]
-    readonly replacedStopPredecessors: readonly Observed<BrokerOrder>[]
   },
   BrokerReadError | ReconciliationError
 > =>
@@ -425,14 +405,7 @@ const readOrderPages = (
       )
 
     const firstPage = yield* readCursorPages(fetchPage, applyPage, cursorHints, orderPageConcurrency, prefetchHead)
-    const replacedStopPredecessors = yield* readMissingStopPredecessors(
-      rows,
-      ids,
-      read.orderById,
-      verifiedReplacedStops,
-      verifiedReplacedStopsNotAfter,
-    )
-    for (const prior of replacedStopPredecessors) {
+    for (const prior of yield* readMissingStopPredecessors(rows, ids, read.orderById)) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
     }
@@ -440,7 +413,6 @@ const readOrderPages = (
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },
       cursors,
-      replacedStopPredecessors,
     }
   })
 
@@ -560,19 +532,10 @@ const readHistory = (
   orderCursorHints: readonly string[],
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
   prefetchOrderHead = false,
-  verifiedReplacedStops?: ReadonlyMap<string, Observed<BrokerOrder>>,
-  verifiedReplacedStopsNotAfter?: string,
 ) =>
   Effect.all(
     {
-      orders: readOrderPages(
-        read,
-        until,
-        orderCursorHints,
-        prefetchOrderHead,
-        verifiedReplacedStops,
-        verifiedReplacedStopsNotAfter,
-      ),
+      orders: readOrderPages(read, until, orderCursorHints, prefetchOrderHead),
       activities:
         paperActivities === undefined
           ? Effect.all({ fills: readFillPages(read, until), fees: readFees }, { concurrency: 2 }).pipe(
@@ -608,7 +571,6 @@ const readHistory = (
       recentFills: fills.recentFills,
       pendingCashFeeCount,
       orderPageCursors: orders.cursors,
-      replacedStopPredecessors: orders.replacedStopPredecessors,
     })),
   )
 
@@ -719,7 +681,6 @@ interface BrokerSnapshotCapture {
   readonly pendingCashFeeCount: number
   readonly orderPageCursors: readonly string[]
   readonly historyHash: string
-  readonly replacedStopPredecessors: readonly Observed<BrokerOrder>[]
 }
 
 export function readBrokerSnapshotOnce(
@@ -740,8 +701,6 @@ export function readBrokerSnapshotOnce(
   previousHistoryHash: string | undefined,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
-  verifiedReplacedStops?: ReadonlyMap<string, Observed<BrokerOrder>>,
-  verifiedReplacedStopsNotAfter?: string,
 ): Effect.Effect<
   BrokerSnapshotCapture & { readonly openOrders: ReadResult<readonly BrokerOrder[]> },
   BrokerReadError | ReconciliationError
@@ -758,8 +717,6 @@ export function readBrokerSnapshotOnce(
     BrokerReadError | ReconciliationError
   > = makeFeePageReader()(read),
   readOpenOrders?: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
-  verifiedReplacedStops?: ReadonlyMap<string, Observed<BrokerOrder>>,
-  verifiedReplacedStopsNotAfter?: string,
 ) {
   return Effect.gen(function* () {
     const beforeUntil = yield* now
@@ -771,16 +728,7 @@ export function readBrokerSnapshotOnce(
       afterCursorHints = orderCursorHints
       beforeHash = previousHistoryHash
     } else {
-      const beforeRead = yield* readHistory(
-        read,
-        beforeUntil,
-        paperActivities,
-        orderCursorHints,
-        readFees,
-        false,
-        verifiedReplacedStops,
-        verifiedReplacedStopsNotAfter,
-      )
+      const beforeRead = yield* readHistory(read, beforeUntil, paperActivities, orderCursorHints, readFees)
       before = beforeRead.history
       afterCursorHints = beforeRead.orderPageCursors
     }
@@ -794,16 +742,7 @@ export function readBrokerSnapshotOnce(
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
-    const after = yield* readHistory(
-      read,
-      afterUntil,
-      paperActivities,
-      afterCursorHints,
-      readFees,
-      true,
-      verifiedReplacedStops,
-      verifiedReplacedStopsNotAfter,
-    )
+    const after = yield* readHistory(read, afterUntil, paperActivities, afterCursorHints, readFees, true)
     const { history, historyHash } = yield* Effect.fromResult(
       decideStableHistoryWithHash(before, after.history, beforeHash),
     )
@@ -816,7 +755,6 @@ export function readBrokerSnapshotOnce(
       pendingCashFeeCount: after.pendingCashFeeCount,
       orderPageCursors: after.orderPageCursors,
       historyHash,
-      replacedStopPredecessors: after.replacedStopPredecessors,
       ...extra,
     }
   })

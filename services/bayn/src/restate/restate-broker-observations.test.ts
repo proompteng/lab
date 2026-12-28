@@ -704,7 +704,7 @@ describe('event-driven Restate broker observation owner', () => {
     await h.handlers.reconcile(h.context, receipt)
     await h.handlers.reconcile(h.context, { eventId: 'e'.repeat(64) })
     expect(h.invalidations()).toBe(1)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: 'e'.repeat(64), sequence: 1 })
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: receipt.eventId, sequence: 1 })
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
     expect(h.timers()).toEqual([])
   })
@@ -715,8 +715,7 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.timers()).toHaveLength(1)
     expect(h.invalidations()).toBe(1)
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
-    expect(h.durable.has('dirty-requeue')).toBe(false)
-    expect(h.state()?.pendingNotificationId).toBe((99).toString(16).padStart(64, '0'))
+    expect(h.state()?.pendingNotificationId).toBe('0'.repeat(64))
     expect(h.timers()[0]?.delay?.milliseconds).toBe(16_800)
     const capture = h.timers()[0]
     if (capture === undefined) throw new Error('missing coalesced capture')
@@ -728,7 +727,7 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.timers().at(-1)?.method).toBe('freshness')
   })
 
-  test('reconcile arriving before capture starts updates pendingNotificationId without writing dirtyRequeue', async () => {
+  test('queued notifications share the first invalidation and a post-publication notification schedules its own capture', async () => {
     const notif1 = '1'.repeat(64)
     const notif2 = '2'.repeat(64)
     const notif3 = '3'.repeat(64)
@@ -738,14 +737,12 @@ describe('event-driven Restate broker observation owner', () => {
     await h.handlers.reconcile(h.context, { eventId: notif3 })
     expect(h.invalidations()).toBe(1)
     expect(h.timers()).toHaveLength(1)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif3 })
-    expect(h.durable.has('dirty-requeue')).toBe(false)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif1 })
 
     const firstCapture = h.timers()[0]!
     h.advance(100)
     await h.handlers.capture(h.context, firstCapture.parameter)
     expect(h.calls().polls).toBe(1)
-    expect(h.durable.has('dirty-requeue')).toBe(false)
     expect(h.state()?.captureScheduled).toBe(false)
     expect(h.state()?.pendingNotificationId).toBeUndefined()
     expect(h.timers().at(-1)?.method).toBe('freshness')
@@ -763,16 +760,20 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.state()?.captureScheduled).toBe(false)
   })
 
-  test('refresh clears any stale dirty-requeue state and pre-existing pending notification', async () => {
+  test('mutation refresh replaces a pending notification with a new capture timer', async () => {
     const h = harness({
       state: active({ captureScheduled: true, pendingNotificationId: '1'.repeat(64) }),
     })
-    h.durable.set('dirty-requeue', { notificationId: '2'.repeat(64), sequence: 1 })
     await h.handlers.refresh(h.context, { sourceRevision })
-    expect(h.durable.has('dirty-requeue')).toBe(false)
     expect(h.state()?.pendingNotificationId).toBeUndefined()
     expect(h.state()?.captureScheduled).toBe(true)
     expect(h.timers()).toHaveLength(1)
+    await h.handlers.capture(h.context, tick(active()))
+    expect(h.calls().polls).toBe(0)
+    h.advance(100)
+    await h.handlers.capture(h.context, h.timers()[0]!.parameter)
+    expect(h.calls().polls).toBe(1)
+    expect(h.state()?.captureScheduled).toBe(false)
   })
 
   test('QuotaWait schedules at the exact future durable deadline and falls back to recoveryDelayMs when elapsed', async () => {
@@ -1409,7 +1410,7 @@ describe('event-driven Restate broker observation owner', () => {
       { snapshotHash: 'c'.repeat(64), eventId: uncoveredEventId },
     ])
     expect(h.invalidations()).toBe(1)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: '5'.repeat(64) })
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: uncoveredEventId })
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
     expect(h.durable.has('activity-evidence')).toBe(false)
     expect(h.timers().at(-1)).toMatchObject({ method: 'capture', delay: { milliseconds: 14_000 } })
@@ -1520,7 +1521,7 @@ describe('event-driven Restate broker observation owner', () => {
             : { _tag: 'CanonicallyCovered', eventId, observedAt: new Date(initialNow).toISOString() },
       },
     })
-    const origSleep = h.context.sleep
+    const origSleep = h.context.sleep.bind(h.context)
     let activatedDuringSleep = false
     h.context.sleep = (async (duration: { milliseconds: number }) => {
       if (!activatedDuringSleep) {
