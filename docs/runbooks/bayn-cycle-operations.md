@@ -440,6 +440,15 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynCycleStalled`: branch on `cycle.reason` in `GET /v1/status`. `submissionCutoffAt` remains a hard deadline for an
   ACTIVE cycle until its immutable decision is bound. A decision-bound ACTIVE cycle may continue broker recovery and
   reconciliation through `executionCloseAt`; an unbound ACTIVE cycle at the cutoff is a missed-submission incident.
+- `BaynExecutionControllerErrorBurst` names the stage with the largest recent error estimate in the subject.
+  The message lists broker capture failures observed in the same three minutes. These counts measure different
+  events. Many controller passes can wait on one failed capture. Use the `trace_id` on the controller's
+  `Broker observation poll failed` log to inspect the capture in Tempo. For `preflight` with
+  `snapshot_rejected`, compare nested order history with flat open orders and individual held-leg reads.
+  Check identity, parent, quantities, prices, status and timestamp precision. For `orders` with `transport`,
+  check request attempts and response header timing. A stale reconciliation can still be exact at its
+  original observation time. Verify current positions, protection and fills against the broker. Missing
+  diagnostic series and an alert resolution cannot establish recovery.
 - `BaynCycleFailed`: this is an operational fail-closed condition, not necessarily a terminal cycle failure.
   Preserve `cycle.reason` and the matching current or last cycle identity. Reconciliation that predates a mutation,
   an unresolved mutation, or active kill state can trigger it while an ACTIVE cycle is safely recovering.
