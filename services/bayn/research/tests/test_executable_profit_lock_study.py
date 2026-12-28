@@ -232,6 +232,51 @@ def test_dec21_24_keeps_latest_received_quote_per_second(tmp_path) -> None:
     assert panel["epl50Triggered"] == 0
 
 
+def test_hft_exit_clock_and_missing_iex_quote_exclusion(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    open_ms = epl._session_open_utc_ms("2026-11-16")
+    # TIME/FLATTEN close at exit_minute + 1; STOP/open-based exits anchor at exit_minute.
+    assert epl._resolve_hft_exit_ms(open_ms, 100, "TIME") == open_ms + 101 * 60_000
+    assert epl._resolve_hft_exit_ms(open_ms, 100, "FLATTEN") == open_ms + 101 * 60_000
+    assert epl._resolve_hft_exit_ms(open_ms, 100, "STOP") == open_ms + 100 * 60_000
+    assert epl._resolve_hft_exit_ms(open_ms, 100, "F3_W1B_DROP") == open_ms + 100 * 60_000
+
+    # Empty HFT quote panel must exclude the session (no SIP exit_price fallback).
+    fake_trade = epl.TradeRecord(
+        session_date="2026-11-16",
+        symbol="NVDA",
+        tag="P2_MID_SEMI",
+        side="LONG",
+        sleeve="P2_ROLLING",
+        signal_minute=45,
+        entry_minute=46,
+        exit_minute=120,
+        shares=100,
+        entry_price=140.0,
+        exit_price=141.0,
+        notional_usd=14_000.0,
+        turnover_usd=28_100.0,
+        gross_pnl_usd=100.0,
+        fees_usd=0.0,
+        exit_reason="TIME",
+        rq_bps=20.0,
+        atr_bps=200.0,
+        macro_bps=10.0,
+        basket_idx=1,
+    )
+    fake_out = SimpleNamespace(complete_dates=lambda: ("2026-11-16",), trades=(fake_trade,))
+    fake_sess = SimpleNamespace(date="2026-11-16", total_minutes=390)
+    monkeypatch.setattr(epl, "replay_arm_1m", lambda *a, **kw: fake_out)
+    monkeypatch.setattr(epl, "load_hft_5s_panels_for_dates", lambda *a, **kw: ({}, {}))
+    panel = epl._eval_hft_5s_panel([fake_sess], frozenset({"2026-11-16"}), tmp_path)
+    assert panel["completeDays"] == 0
+    assert panel["trades"] == 0
+    assert panel["incompleteSessionsCount"] == 1
+    assert panel["incompleteSessions"] == ["2026-11-16"]
+    assert panel["arms"]["BASE"]["candidateDailyUsd"] == 0.0
+
+
 def test_fail_closed_and_markdown_rendering() -> None:
     valid = _pt(4_500, 140_500_000, 140_520_000)
     assert (

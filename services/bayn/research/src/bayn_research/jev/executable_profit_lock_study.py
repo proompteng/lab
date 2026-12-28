@@ -658,25 +658,37 @@ def _convert_1m_trades(
     return converted
 
 
+def _resolve_hft_exit_ms(open_ms: int, exit_minute: int, exit_reason: str) -> int:
+    """Resolve HFT baseline/cutoff clock from replay_arm_1m's recorded exit minute and reason.
+
+    TIME and FLATTEN exits fill at bar `exit_minute` close (`exit_minute + 1`), whereas open-filled
+    exits (pending rebalance/phase exits) and intrabar stops anchor conservatively at `exit_minute` open.
+    """
+    if exit_reason in ("TIME", "FLATTEN"):
+        return open_ms + (exit_minute + 1) * 60_000
+    return open_ms + exit_minute * 60_000
+
+
 def _eval_hft_5s_panel(
     sessions: Sequence[Any],
     scored_dates: frozenset[str],
     hft_dir: Path,
 ) -> dict[str, Any]:
     out = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", scored_dates=scored_dates, equity_usd=EQUITY_USD)
-    dates = sorted(out.complete_dates())
-    q_panels, t_panels = load_hft_5s_panels_for_dates(hft_dir, XENON_CANDIDATE_SYMBOLS, frozenset(dates))
+    sip_dates = sorted(out.complete_dates())
+    q_panels, t_panels = load_hft_5s_panels_for_dates(hft_dir, XENON_CANDIDATE_SYMBOLS, frozenset(sip_dates))
     smap = {s.date: s for s in sessions}
 
-    timelines: list[tuple[TradeRecord, int, int, float, list[QuoteTracePoint], dict[int, int]]] = []
+    raw_timelines: list[tuple[TradeRecord, int, int, float, list[QuoteTracePoint], dict[int, int]]] = []
+    incomplete_hft_dates: set[str] = set()
     for tr in out.trades:
-        if tr.session_date not in dates:
+        if tr.session_date not in sip_dates:
             continue
         open_ms = _session_open_utc_ms(tr.session_date)
         # In rolling_xenon_economics.replay_arm_1m, entry_minute already indexes the fill bar open
-        # (ent_px = nb.open, entry_min = m + 1), and exit_minute indexes the exit bar open.
+        # (ent_px = nb.open, entry_min = m + 1).
         entry_ms = open_ms + tr.entry_minute * 60_000
-        exit_ms = open_ms + tr.exit_minute * 60_000
+        exit_ms = _resolve_hft_exit_ms(open_ms, tr.exit_minute, tr.exit_reason)
         sess = smap[tr.session_date]
         flatten_m = sess.total_minutes - 5
         phase_close = min(329, flatten_m - 5)
@@ -689,7 +701,10 @@ def _eval_hft_5s_panel(
         tp = t_panels.get((tr.symbol, tr.session_date), {})
         is_long = tr.side == "LONG"
         bq = _select_hft_quote(qp, exit_ms, max_stale_ms=30_000)
-        base_iex_px = (bq.last_bid_micros if is_long else bq.last_ask_micros) / 1e6 if bq else tr.exit_price
+        if bq is None:
+            incomplete_hft_dates.add(tr.session_date)
+            continue
+        base_iex_px = (bq.last_bid_micros if is_long else bq.last_ask_micros) / 1e6
         pts: list[QuoteTracePoint] = []
         t_extremes: dict[int, int] = {}
         for bms in sorted(qp.keys()):
@@ -714,7 +729,11 @@ def _eval_hft_5s_panel(
             tb = tp.get(bms)
             if tb is not None:
                 t_extremes[ts_end_ms * 1_000_000] = tb.low_micros if is_long else tb.high_micros
-        timelines.append((tr, entry_ms * 1_000_000, nom_exit_m, base_iex_px, pts, t_extremes))
+        raw_timelines.append((tr, entry_ms * 1_000_000, nom_exit_m, base_iex_px, pts, t_extremes))
+
+    dates = [d for d in sip_dates if d not in incomplete_hft_dates]
+    valid_dates = set(dates)
+    timelines = [row for row in raw_timelines if row[0].session_date in valid_dates]
 
     def run_epl(policy: ExecutableProfitLockPolicy | None, name: str) -> dict[str, Any]:
         g_by = {d: 0.0 for d in dates}
@@ -799,6 +818,8 @@ def _eval_hft_5s_panel(
     return {
         "panel": "CHRON_TEST_HFT_5S_2026",
         "completeDays": len(dates),
+        "incompleteSessionsCount": len(incomplete_hft_dates),
+        "incompleteSessions": sorted(incomplete_hft_dates),
         "trades": len(timelines),
         "basis": "APPLES_TO_APPLES_IEX_5S_EXIT_VS_IEX_5S_EXIT",
         "arms": {
