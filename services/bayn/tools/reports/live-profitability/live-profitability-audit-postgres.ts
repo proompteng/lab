@@ -8,7 +8,7 @@ import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { equityClockSession } from '@/src/equity-hours'
-import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
@@ -289,8 +289,9 @@ const mapTargetPlanSkipReason = (reason: string | null): EntrySkipReason => {
 const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): EntrySkipReason => {
   switch (reason) {
     case JevSourceExclusion.Freshness:
+      return EntrySkipReason.SourceStale
     case JevSourceExclusion.NotReady:
-      return EntrySkipReason.QuoteDrift
+      return EntrySkipReason.SourceNotReady
     case JevEntryExclusion.Spread:
       return EntrySkipReason.SpreadGate
     case JevEntryExclusion.DisplayedSize:
@@ -311,7 +312,7 @@ interface V59DecisionAuditContext {
   readonly basketDroppedReasons: Readonly<Record<string, string>>
   readonly p2SingleLegShadow: Result.Result.Success<ReturnType<typeof decideJevEntryWithPostInferencePolicy>> | null
   readonly hasFilledP2InWindow: boolean
-  readonly fullOrders: readonly XenonPlannedEnterOrder[]
+  readonly skipCandidates: readonly XenonPlannedEnterOrder[]
   readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['observation']
   readonly plan: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['plan']
   readonly featureContextBySymbol: ReadonlyMap<
@@ -618,7 +619,8 @@ const extractXenonV59DecisionAudit = (
     basketDroppedReasons: basketResult.droppedReasons,
     p2SingleLegShadow,
     hasFilledP2InWindow,
-    fullOrders,
+    // Reconciled baskets can only skip a leg still eligible on this tick.
+    skipCandidates: reconciled ? evaluatedPlan.success.featureContexts.map(({ order }) => order) : fullOrders,
     observation,
     plan,
     featureContextBySymbol,
@@ -652,7 +654,7 @@ const extractXenonSkippedEntries = (
   const { observation, plan } = reproduced.success
   const plannedOrders =
     v59Context != null
-      ? Result.succeed(v59Context.fullOrders)
+      ? Result.succeed(v59Context.skipCandidates)
       : xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
   if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
 
@@ -1222,6 +1224,7 @@ export const projectAuditDecisionRow = (
       : undefined
     const decidedAt =
       isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+    const risk = document.deltaRisk[index]?.evaluation.decision
     const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
     const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
       driftShadowComparison !== undefined && driftShadowSymbol !== undefined
@@ -1251,6 +1254,9 @@ export const projectAuditDecisionRow = (
       ...(xenonTag === undefined ? {} : { xenonTag }),
       ...(barCloseAt === undefined ? {} : { barCloseAt }),
       ...(decidedAt === undefined ? {} : { decidedAt }),
+      ...(isXenonSleeve && risk?.intentId === id && risk.outcome === RiskOutcome.Approved
+        ? { riskExpiresAt: risk.expiresAt }
+        : {}),
       ...(v59Context?.p2SingleLegShadow == null
         ? {}
         : {
