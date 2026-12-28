@@ -502,17 +502,31 @@ export type BrokerActivityReadyCursorState = Omit<
   readonly fresh: true
 }
 
-export const brokerActivityCursorIsReady = (
+const hasFreshActivitySession = (
   current: BrokerActivityReadableCursorState,
-  sourceRevision: string,
 ): current is BrokerActivityReadyCursorState =>
-  current.sourceRevision === sourceRevision &&
   current.caughtUp &&
   current.completionHash !== null &&
   current.fillFeeComplete &&
   current.sessionId !== null &&
   current.requestId !== null &&
   current.fresh
+
+export const brokerActivityCursorIsReady = (
+  current: BrokerActivityReadableCursorState,
+  sourceRevision: string,
+): current is BrokerActivityReadyCursorState =>
+  current.sourceRevision === sourceRevision && hasFreshActivitySession(current)
+
+// Scheduling only. The capture must independently recheck readiness for its own revision.
+export const brokerActivityHandoffStatus = (
+  cursor: BrokerActivityReadableCursorState | undefined,
+  sourceRevision: string,
+) => {
+  if (cursor === undefined || !cursor.caughtUp || !cursor.fillFeeComplete) return 'RestFallback'
+  if (!hasFreshActivitySession(cursor)) return 'AwaitHeartbeat'
+  return cursor.sourceRevision === sourceRevision ? 'Ready' : 'AwaitReconnect'
+}
 
 export const brokerActivitySessionEvidence = (input: {
   readonly sourceRevision: string
