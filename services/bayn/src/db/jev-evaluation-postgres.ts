@@ -1,15 +1,16 @@
 import { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Effect, Layer, Option, Schema } from 'effect'
+import { Array as Arr, Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalJsonEqualV1 } from '../hash'
 import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest, type JevEvaluationRequest } from '../jev/evidence'
 import { JevEvaluationStore, type JevEvaluationRecord } from '../jev/evaluation'
 import { JevResolutionStatus, makeJevResolution, type JevResolution } from '../jev/resolution'
-import { strictParseOptions } from '../schemas'
+import { Sha256Schema, strictParseOptions } from '../schemas'
 import { readJevEvaluationEvidence } from './jev-evaluation-read'
 
 const Matches = Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])
+const InsertedRequestIds = Schema.Array(Schema.Struct({ request_id: Sha256Schema }))
 const persistError = (cause: unknown) =>
   operationalError({
     component: 'database',
@@ -18,29 +19,52 @@ const persistError = (cause: unknown) =>
     cause,
   })
 
+export const hasAllInsertedRequestIds = (rows: unknown, expectedRequestIds: readonly string[]): boolean => {
+  const decoded = Schema.decodeUnknownResult(InsertedRequestIds, strictParseOptions)(rows)
+  if (Result.isFailure(decoded) || decoded.success.length !== expectedRequestIds.length) return false
+  const insertedIds = new Set(decoded.success.map((row) => row.request_id))
+  return insertedIds.size === expectedRequestIds.length && expectedRequestIds.every((id) => insertedIds.has(id))
+}
+
+// RETURNING reflects BEFORE INSERT triggers. Count only exact rows as fresh.
+// A conflict or omitted row needs a new statement snapshot under READ COMMITTED.
 export const insertJevEvaluationReceipts = (
   sql: PgClient.PgClient,
   entries: Arr.NonEmptyReadonlyArray<JevEvaluationRecord>,
 ) =>
-  sql`INSERT INTO jev_evaluation_receipts ${sql.insert(
-    Arr.map(entries, ({ request, receipt }) => ({
-      request_id: request.requestId,
-      receipt_hash: receipt.receiptHash,
-      payload: sql.json(receipt),
-    })),
-  )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id`
+  sql`WITH submitted AS (
+    SELECT * FROM jsonb_to_recordset(${sql.json(
+      entries.map(({ request, receipt }) => ({
+        request_id: request.requestId,
+        receipt_hash: receipt.receiptHash,
+        payload: receipt,
+      })),
+    )}::jsonb) AS expected(request_id text, receipt_hash text, payload jsonb)
+  ), inserted AS (
+    INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+    SELECT request_id, receipt_hash, payload FROM submitted
+    ON CONFLICT (request_id) DO NOTHING RETURNING request_id, receipt_hash, payload
+  )
+  SELECT request_id FROM inserted JOIN submitted USING (request_id, receipt_hash, payload)`
 
 export const insertJevEvaluationResolutions = (
   sql: PgClient.PgClient,
   resolutions: Arr.NonEmptyReadonlyArray<JevResolution>,
 ) =>
-  sql`INSERT INTO jev_evaluation_resolutions ${sql.insert(
-    Arr.map(resolutions, (resolution) => ({
-      request_id: resolution.requestId,
-      resolution_hash: resolution.resolutionHash,
-      payload: sql.json(resolution),
-    })),
-  )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id`
+  sql`WITH submitted AS (
+    SELECT * FROM jsonb_to_recordset(${sql.json(
+      resolutions.map((resolution) => ({
+        request_id: resolution.requestId,
+        resolution_hash: resolution.resolutionHash,
+        payload: resolution,
+      })),
+    )}::jsonb) AS expected(request_id text, resolution_hash text, payload jsonb)
+  ), inserted AS (
+    INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+    SELECT request_id, resolution_hash, payload FROM submitted
+    ON CONFLICT (request_id) DO NOTHING RETURNING request_id, resolution_hash, payload
+  )
+  SELECT request_id FROM inserted JOIN submitted USING (request_id, resolution_hash, payload)`
 
 /** Writes in the caller's transaction so final receipts and their batch share one commit. */
 export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: readonly JevEvaluationRecord[]) =>
@@ -85,31 +109,30 @@ export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: read
     if (rows.length !== entries.length) return yield* persistError('Receipt batch has a missing request')
     const stored = new Map(rows.map((row) => [row.request_id, row.payload]))
     for (const { request } of entries) {
-      if (
-        (yield* Effect.fromResult(canonicalHashV1Result(stored.get(request.requestId)))) !==
-        (yield* Effect.fromResult(canonicalHashV1Result(request)))
-      )
+      if (!canonicalJsonEqualV1(stored.get(request.requestId), request))
         return yield* persistError('Receipt request differs from its committed payload')
     }
     const { evidence } = yield* readJevEvaluationEvidence(sql, ids)
-    yield* insertJevEvaluationReceipts(sql, entries)
-    yield* Schema.decodeUnknownEffect(
-      Matches,
-      strictParseOptions,
-    )(
-      yield* sql`SELECT NOT EXISTS (
-        SELECT 1 FROM jsonb_to_recordset(${sql.json(
-          Arr.map(entries, ({ request, receipt }) => ({
-            request_id: request.requestId,
-            receipt_hash: receipt.receiptHash,
-            payload: receipt,
-          })),
-        )}::jsonb) AS expected(request_id text, receipt_hash text, payload jsonb)
-        LEFT JOIN jev_evaluation_receipts AS stored USING (request_id)
-        WHERE stored.receipt_hash IS DISTINCT FROM expected.receipt_hash
-          OR stored.payload IS DISTINCT FROM expected.payload
-      ) AS matches`,
-    )
+    const insertedReceipts = yield* insertJevEvaluationReceipts(sql, entries)
+    if (!hasAllInsertedRequestIds(insertedReceipts, ids)) {
+      yield* Schema.decodeUnknownEffect(
+        Matches,
+        strictParseOptions,
+      )(
+        yield* sql`SELECT NOT EXISTS (
+          SELECT 1 FROM jsonb_to_recordset(${sql.json(
+            Arr.map(entries, ({ request, receipt }) => ({
+              request_id: request.requestId,
+              receipt_hash: receipt.receiptHash,
+              payload: receipt,
+            })),
+          )}::jsonb) AS expected(request_id text, receipt_hash text, payload jsonb)
+          LEFT JOIN jev_evaluation_receipts AS stored USING (request_id)
+          WHERE stored.receipt_hash IS DISTINCT FROM expected.receipt_hash
+            OR stored.payload IS DISTINCT FROM expected.payload
+        ) AS matches`,
+      )
+    }
     const pending: JevResolution[] = []
     for (const { request, receipt } of entries) {
       const existing = evidence.get(request.requestId)?.resolution

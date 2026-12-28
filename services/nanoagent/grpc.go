@@ -302,6 +302,11 @@ func (server *guestRPCServer) CodexCall(ctx context.Context, req *pb.CodexReques
 	}
 	result, err := server.api.codex.call(ctx, req.Method, req.ParamsJson)
 	if err != nil {
+		if errors.Is(err, errCodexHistoryItemTooLarge) {
+			return nil, rpcOperationError(&operationError{
+				code: codes.ResourceExhausted, resourceTooLarge: true, message: errCodexHistoryItemTooLarge.Error(),
+			})
+		}
 		if errors.Is(err, errCodexOperationRejected) {
 			failure, detailErr := status.New(codes.InvalidArgument, errCodexOperationRejected.Error()).WithDetails(&pb.OperationFailure{CodexOperationRejected: true})
 			if detailErr != nil {

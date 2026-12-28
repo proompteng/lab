@@ -384,6 +384,10 @@ export type BrokerActivityCatchupResult =
   | BrokerActivityPersistenceResult<BrokerActivityCursorState>
   | { readonly _tag: 'CoverageConflict'; readonly eventId: string }
 
+export type BrokerActivityHeartbeatResult =
+  | BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+  | { readonly _tag: 'HeartbeatConflict'; readonly eventId: string }
+
 export interface BrokerActivityCursorDecisionState {
   readonly cursor: string | null
   readonly caughtUp: boolean

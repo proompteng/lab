@@ -330,7 +330,11 @@ message ResumeCodexThreadRequest {
   string thread_id = 2;
   // Exclusive native item cursor for the previous window. Empty opens the newest items.
   string cursor = 5;
+  // A generated image card can read just its own saved item instead of paging
+  // through unrelated media. Mutually exclusive with cursor.
+  CodexImageItem image_item = 6;
 }
+message CodexImageItem { string turn_id = 1; string item_id = 2; }
 message SendCodexInputRequest {
   string agent_id = 1;
   string thread_id = 2;

@@ -7,12 +7,27 @@ import { canonicalHashV1Result } from './hash'
 import {
   decodeCycleDecisionDocument,
   decodeExecutionDecisionDocument,
+  decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence,
   executionDecisionPlannerInput,
   makeExecutionDecisionDocument,
 } from './shadow-decision-contract'
 import { decisionConstructionFixture } from './shadow-decision-worker.test-support'
 
 describe('shadow decision contract optimizations', () => {
+  test('registered replay reproduces evidence even after the same target passed admission', async () => {
+    const { expected } = await Effect.runPromise(decisionConstructionFixture)
+    const input = structuredClone(expected)
+    const target = input.strategyDecision
+    if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a Jev entry fixture')
+    const { protocol, portfolio } = target.evidence.observation
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const decoded = Result.getOrThrow(decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence(input, protocol))
+      expect(decoded.verifiedJevEvidence?.evidence).toEqual(target.evidence)
+      expect(decoded.document.contentHash).toBe(expected.contentHash)
+    }
+    expect(Object.isFrozen(portfolio.brokerState.orders)).toBe(false)
+  })
+
   test('makeExecutionDecisionDocument produces bit-identical output for unfrozen vs frozen JevEntryTarget and isolates mutable caller fields', async () => {
     const fixture = await Effect.runPromise(decisionConstructionFixture)
     const { contentHash: _hash, ...material } = fixture.expected

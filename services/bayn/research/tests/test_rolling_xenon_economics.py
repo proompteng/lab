@@ -76,6 +76,36 @@ def _make_synthetic_sessions(n_days: int = 30, total_minutes: int = 390) -> list
     return sessions
 
 
+def test_missing_candidate_day_invalidates_scored_history_until_it_rolls_off() -> None:
+    sessions = _make_synthetic_sessions(n_days=14)
+    missing = sessions[1]
+    sessions[1] = replace(missing, bars_by_sym={s: bars for s, bars in missing.bars_by_sym.items() if s != "INTC"})
+    dates = tuple(s.date for s in sessions)
+    scored = frozenset(dates) - {missing.date}
+    out = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", scored_dates=scored)
+
+    # The gap is in unscored warmup. Every bar is present on the ten affected scored dates.
+    assert out.incomplete_sessions == dates[2:12]
+    assert out.complete_dates() == (dates[0], *dates[12:])
+    assert out.rejections["missing-candidate-history"] == 10
+    assert out.p2_session_returns.keys().isdisjoint(out.incomplete_sessions)
+    assert all(t.session_date in out.complete_dates() for t in out.trades)
+    assert set(out.daily_net_by_date(3)) == set(out.complete_dates())
+
+    # Deliberate universe exclusions are not missing observations.
+    subset = tuple(meta for meta in XENON_SYMBOL_META if meta.symbol != "INTC")
+    assert replay_arm_1m(sessions, "A2_ROLLING_CURRENT", meta_list=subset).incomplete_sessions == ()
+
+
+def test_empty_candidate_day_cannot_be_marked_complete_without_a_trade() -> None:
+    day = _make_synthetic_sessions(n_days=1)[0]
+    empty = replace(day, bars_by_sym={**day.bars_by_sym, "INTC": {}})
+    out = replay_arm_1m([empty], "A0_RETIRE_OFF", include_opening=False)
+    assert out.incomplete_sessions == (day.date,)
+    assert out.rejections["missing-candidate-session"] == 1
+    assert out.daily_net_by_date(3) == {}
+
+
 def test_rolling_window_schedule_parity() -> None:
     assert max_rolling_xenon_minute_exclusive(None) == 329
     assert max_rolling_xenon_minute_exclusive(390) == 329
