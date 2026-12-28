@@ -65,6 +65,7 @@ type AnalyzedAuditSession = ReturnType<typeof analyzeProfitability>['sessions'][
 import {
   xenonParityOneMinBars,
   xenonParityPriorHistory,
+  xenonParitySipOneMinBars,
   type ShadowMarketError,
   type ShadowSession as MarketShadowSession,
 } from './intraday-shadow/market'
@@ -88,9 +89,12 @@ export {
   xenonV59WinnerProtectChallengerId,
 }
 
-// v6 adds empirically backed strong-rolling and mature-giveback-protected shadow arms.
+// v6 adds empirically backed strong-rolling and mature-giveback-protected shadow arms
+// and decouples signal bars (IEX 1m) from execution/mark bars (post-embargo SIP 1m).
 export const xenonShadowPolicy = {
   version: 'bayn.xenon.shadow.v6',
+  signalBarFeed: 'iex' as const,
+  executionBarFeed: 'sip' as const,
   regulatoryFees: intradayExecutionModel.fees,
   paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
   parityFeeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
@@ -301,11 +305,13 @@ export interface XenonShadowReport {
 export interface XenonParityMarketReaders<E = ShadowMarketError, R = HttpClient.HttpClient> {
   readonly readPriorHistory: (sessionDate: string) => Effect.Effect<XenonHistorySnapshot, E, R>
   readonly readOneMinBars: (day: MarketShadowSession) => Effect.Effect<Panel, E, R>
+  readonly readExecutionOneMinBars?: (day: MarketShadowSession) => Effect.Effect<Panel | null, E, R>
 }
 
 export const defaultXenonParityMarketReaders: XenonParityMarketReaders = {
   readPriorHistory: xenonParityPriorHistory,
   readOneMinBars: xenonParityOneMinBars,
+  readExecutionOneMinBars: xenonParitySipOneMinBars,
 }
 
 const isXenonAuditSleeve = (sleeve: string): boolean =>
@@ -562,12 +568,16 @@ export const measureXenonParity = <E, R>(
     if (session.openingEquityMicros === null || BigInt(session.openingEquityMicros) <= 0n) {
       return { status: 'unavailable' as const, reason: 'missing-opening-equity' }
     }
-    const [historyResult, barsResult] = yield* Effect.all(
+    const readExecutionBars = readers.readExecutionOneMinBars
+    const [historyResult, barsResult, execBarsResult] = yield* Effect.all(
       [
         readers.readPriorHistory(session.date).pipe(Effect.timeout('30 seconds'), Effect.result),
         readers.readOneMinBars(day).pipe(Effect.timeout('30 seconds'), Effect.result),
+        readExecutionBars === undefined
+          ? Effect.succeed(Result.succeed(undefined as Panel | null | undefined))
+          : readExecutionBars(day).pipe(Effect.timeout('30 seconds'), Effect.result),
       ],
-      { concurrency: 2 },
+      { concurrency: 3 },
     )
     if (Result.isFailure(historyResult)) {
       return { status: 'unavailable' as const, reason: `history:${sanitizeMarketError(historyResult.failure)}` }
@@ -575,9 +585,25 @@ export const measureXenonParity = <E, R>(
     if (Result.isFailure(barsResult)) {
       return { status: 'unavailable' as const, reason: `bars:${sanitizeMarketError(barsResult.failure)}` }
     }
+    if (Result.isFailure(execBarsResult)) {
+      return {
+        status: 'unavailable' as const,
+        reason: `execution-bars:${sanitizeMarketError(execBarsResult.failure)}`,
+      }
+    }
+    if (execBarsResult.success === null) {
+      return { status: 'unavailable' as const, reason: 'execution-bars:sip-embargo' }
+    }
     const minuteBarsBySymbol: Record<string, readonly (XenonMinuteBar | null)[]> = {}
     for (const [symbol, series] of Object.entries(barsResult.success)) {
       if (series !== undefined) minuteBarsBySymbol[symbol] = series
+    }
+    let executionMinuteBarsBySymbol: Record<string, readonly (XenonMinuteBar | null)[]> | undefined
+    if (execBarsResult.success !== undefined) {
+      executionMinuteBarsBySymbol = {}
+      for (const [symbol, series] of Object.entries(execBarsResult.success)) {
+        if (series !== undefined) executionMinuteBarsBySymbol[symbol] = series
+      }
     }
     const calendarWindow = { openMs: day.openMs, totalMinutes: day.minutes }
     const isV59 =
@@ -598,6 +624,9 @@ export const measureXenonParity = <E, R>(
       sessionOpenAt: session.calendar?.openAt ?? null,
       priorHistory: historyResult.success,
       minuteBarsBySymbol,
+      ...(executionMinuteBarsBySymbol === undefined
+        ? { signalFeed: 'iex' as const, executionFeed: 'iex' as const }
+        : { executionMinuteBarsBySymbol, signalFeed: 'iex' as const, executionFeed: 'sip' as const }),
       slippageBps: XENON_PARITY_SLIPPAGE_BPS,
       feeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
       protocolSchemaVersion,
