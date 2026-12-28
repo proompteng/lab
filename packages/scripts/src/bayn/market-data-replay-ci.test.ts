@@ -40,10 +40,19 @@ const gate = required.steps.find((step) => step.name === 'Require every applicab
 if (gate?.run === undefined) throw new Error('Missing executable release gate')
 const command = gate.run
 
-test('a stalled HTTP fetch can retry before consuming a Bayn integration shard', () => {
+test('Bayn integration shards bound the whole checkout and require a successful retry after failure', () => {
+  const checkout = {
+    uses: 'actions/checkout@v5',
+    'timeout-minutes': 2,
+    env: { GIT_HTTP_LOW_SPEED_LIMIT: '1024', GIT_HTTP_LOW_SPEED_TIME: '60' },
+  }
   for (const job of ['postgres-integration', 'ledger-integration']) {
-    const checkout = workflow.jobs[job]?.steps.find((step) => step.uses === 'actions/checkout@v5')
-    expect(checkout?.env).toMatchObject({ GIT_HTTP_LOW_SPEED_LIMIT: '1024', GIT_HTTP_LOW_SPEED_TIME: '60' })
+    const steps = workflow.jobs[job]?.steps
+    expect(steps?.slice(0, 2)).toEqual([
+      { ...checkout, id: 'checkout', 'continue-on-error': true },
+      { ...checkout, name: 'Retry checkout', if: "steps.checkout.outcome != 'success'" },
+    ])
+    expect(steps?.filter((step) => step.uses === checkout.uses)).toHaveLength(2)
   }
 })
 
