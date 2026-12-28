@@ -380,14 +380,15 @@ const aggregateExecutionQualityGroup = (
 
 const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => {
   if (input === undefined) return null
-  const observedDates = [
+  const executionDates = [
     ...new Set([
       ...input.fillSlippage.map((row) => row.sessionDate),
       ...input.orderChurn.map((row) => row.sessionDate),
-      ...(input.postedFees ?? []).map((row) => row.sessionDate),
     ]),
   ].sort()
-  const allowSingleSessionFallback = observedDates.length <= 1
+  const feeDates = [...new Set((input.postedFees ?? []).map((row) => row.sessionDate))].sort()
+  const observedDates = executionDates.length > 0 ? executionDates : feeDates
+  const allowSingleSessionFallback = executionDates.length <= 1
   const windowFilledIntentsByGroup = new Map<string, number>(
     (input.windowFilledIntents?.byStrategySymbol ?? []).map((row) => [
       strategySymbolKey(row.strategyName, row.symbol),

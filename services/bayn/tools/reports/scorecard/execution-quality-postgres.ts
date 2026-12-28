@@ -87,6 +87,8 @@ export const readExecutionQuality = (
 
       // Use sargable predicates (avoid `($1 IS NULL OR account_id = $1)`) so PostgreSQL pushes
       // `account_id` into the underlying view scans, and materialize `recent_sessions` once.
+      // Exclude fee-only dates from `recent_sessions` so delayed/settlement-only postings never
+      // displace execution sessions in a bounded window.
       const recentSessionRows = yield* (
         accountId === undefined
           ? sql`
@@ -97,9 +99,6 @@ export const readExecutionQuality = (
                 UNION
                 SELECT session_date FROM public.execution_order_churn_daily
                 WHERE session_date <= ${asOfDate}::date
-                UNION
-                SELECT fee_date AS session_date FROM public.broker_fee_accounting
-                WHERE fee_date <= ${asOfDate}::date
               ) AS observed
               ORDER BY "sessionDate" DESC
               LIMIT ${windowSessions}
@@ -114,10 +113,6 @@ export const readExecutionQuality = (
                 SELECT session_date FROM public.execution_order_churn_daily
                 WHERE session_date <= ${asOfDate}::date
                   AND account_id = ${accountId}
-                UNION
-                SELECT fee_date AS session_date FROM public.broker_fee_accounting
-                WHERE fee_date <= ${asOfDate}::date
-                  AND account_id = ${accountId}
               ) AS observed
               ORDER BY "sessionDate" DESC
               LIMIT ${windowSessions}
@@ -126,17 +121,97 @@ export const readExecutionQuality = (
 
       const recentDates = recentSessionRows.map((row) => row.sessionDate)
       if (recentDates.length === 0) {
+        const postedFees = yield* (
+          accountId === undefined
+            ? sql`
+                WITH fee_rows AS (
+                  SELECT
+                    CASE
+                      WHEN f.data ? 'coinDebit' OR f.data->>'cryptoCashFee' = 'true' THEN
+                        CASE
+                          WHEN f.read_evidence->>'sourceCreatedAt' IS NOT NULL
+                            THEN ((f.read_evidence->>'sourceCreatedAt')::timestamptz AT TIME ZONE 'America/New_York')::date
+                          ELSE LEAST(f.fee_date, (f.first_observed_at AT TIME ZONE 'America/New_York')::date)
+                        END
+                      ELSE f.fee_date
+                    END AS session_date,
+                    f.net_amount_micros,
+                    f.coin_cost_basis_micros,
+                    f.posted_at
+                  FROM public.broker_fee_accounting AS f
+                  WHERE f.first_observed_at <= transaction_timestamp()
+                ), recent_fee_dates AS (
+                  SELECT DISTINCT session_date
+                  FROM fee_rows
+                  WHERE session_date <= ${asOfDate}::date
+                  ORDER BY session_date DESC
+                  LIMIT ${windowSessions}
+                )
+                SELECT
+                  to_char(f.session_date, 'YYYY-MM-DD') AS "sessionDate",
+                  coalesce(
+                    sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0))
+                      FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp()),
+                    0
+                  )::numeric(39, 0)::text AS "postedFeeDebitMicros",
+                  count(*) FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())::integer AS "pendingFeeCount"
+                FROM fee_rows AS f
+                JOIN recent_fee_dates AS d USING (session_date)
+                GROUP BY f.session_date
+                ORDER BY f.session_date ASC
+              `
+            : sql`
+                WITH fee_rows AS (
+                  SELECT
+                    CASE
+                      WHEN f.data ? 'coinDebit' OR f.data->>'cryptoCashFee' = 'true' THEN
+                        CASE
+                          WHEN f.read_evidence->>'sourceCreatedAt' IS NOT NULL
+                            THEN ((f.read_evidence->>'sourceCreatedAt')::timestamptz AT TIME ZONE 'America/New_York')::date
+                          ELSE LEAST(f.fee_date, (f.first_observed_at AT TIME ZONE 'America/New_York')::date)
+                        END
+                      ELSE f.fee_date
+                    END AS session_date,
+                    f.net_amount_micros,
+                    f.coin_cost_basis_micros,
+                    f.posted_at
+                  FROM public.broker_fee_accounting AS f
+                  WHERE f.account_id = ${accountId}
+                    AND f.first_observed_at <= transaction_timestamp()
+                ), recent_fee_dates AS (
+                  SELECT DISTINCT session_date
+                  FROM fee_rows
+                  WHERE session_date <= ${asOfDate}::date
+                  ORDER BY session_date DESC
+                  LIMIT ${windowSessions}
+                )
+                SELECT
+                  to_char(f.session_date, 'YYYY-MM-DD') AS "sessionDate",
+                  coalesce(
+                    sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0))
+                      FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp()),
+                    0
+                  )::numeric(39, 0)::text AS "postedFeeDebitMicros",
+                  count(*) FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())::integer AS "pendingFeeCount"
+                FROM fee_rows AS f
+                JOIN recent_fee_dates AS d USING (session_date)
+                GROUP BY f.session_date
+                ORDER BY f.session_date ASC
+              `
+        ).pipe(decodeRows(ExecutionQualityPostedFeeRow))
         return {
           windowSessions,
           fillSlippage: [],
           orderChurn: [],
-          postedFees: [],
+          postedFees,
           windowFilledIntents: {
             overall: 0,
             byStrategySymbol: [],
           },
         }
       }
+
+      const oldestExecutionDate = recentDates.at(-1)!
 
       const fillSlippage = yield* (
         accountId === undefined
@@ -313,34 +388,75 @@ export const readExecutionQuality = (
             `
       ).pipe(decodeRows(WindowFilledIntentRow))
 
+      // Align crypto fees to their America/New_York economic session date (matching
+      // execution_fill_slippage_daily / execution_order_churn_daily) and gate observation/posting
+      // visibility at transaction_timestamp() so future records never leak into historical cuts.
       const postedFees = yield* (
         accountId === undefined
           ? sql`
+              WITH fee_rows AS (
+                SELECT
+                  CASE
+                    WHEN f.data ? 'coinDebit' OR f.data->>'cryptoCashFee' = 'true' THEN
+                      CASE
+                        WHEN f.read_evidence->>'sourceCreatedAt' IS NOT NULL
+                          THEN ((f.read_evidence->>'sourceCreatedAt')::timestamptz AT TIME ZONE 'America/New_York')::date
+                        ELSE LEAST(f.fee_date, (f.first_observed_at AT TIME ZONE 'America/New_York')::date)
+                      END
+                    ELSE f.fee_date
+                  END AS session_date,
+                  f.net_amount_micros,
+                  f.coin_cost_basis_micros,
+                  f.posted_at
+                FROM public.broker_fee_accounting AS f
+                WHERE f.first_observed_at <= transaction_timestamp()
+              )
               SELECT
-                to_char(f.fee_date, 'YYYY-MM-DD') AS "sessionDate",
+                to_char(f.session_date, 'YYYY-MM-DD') AS "sessionDate",
                 coalesce(
-                  sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)) FILTER (WHERE f.posted_at IS NOT NULL),
+                  sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0))
+                    FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp()),
                   0
                 )::numeric(39, 0)::text AS "postedFeeDebitMicros",
-                count(*) FILTER (WHERE f.posted_at IS NULL)::integer AS "pendingFeeCount"
-              FROM public.broker_fee_accounting AS f
-              WHERE f.fee_date = ANY(${recentDates}::date[])
-              GROUP BY f.fee_date
-              ORDER BY f.fee_date ASC
+                count(*) FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())::integer AS "pendingFeeCount"
+              FROM fee_rows AS f
+              WHERE f.session_date >= ${oldestExecutionDate}::date
+                AND f.session_date <= ${asOfDate}::date
+              GROUP BY f.session_date
+              ORDER BY f.session_date ASC
             `
           : sql`
+              WITH fee_rows AS (
+                SELECT
+                  CASE
+                    WHEN f.data ? 'coinDebit' OR f.data->>'cryptoCashFee' = 'true' THEN
+                      CASE
+                        WHEN f.read_evidence->>'sourceCreatedAt' IS NOT NULL
+                          THEN ((f.read_evidence->>'sourceCreatedAt')::timestamptz AT TIME ZONE 'America/New_York')::date
+                        ELSE LEAST(f.fee_date, (f.first_observed_at AT TIME ZONE 'America/New_York')::date)
+                      END
+                    ELSE f.fee_date
+                  END AS session_date,
+                  f.net_amount_micros,
+                  f.coin_cost_basis_micros,
+                  f.posted_at
+                FROM public.broker_fee_accounting AS f
+                WHERE f.account_id = ${accountId}
+                  AND f.first_observed_at <= transaction_timestamp()
+              )
               SELECT
-                to_char(f.fee_date, 'YYYY-MM-DD') AS "sessionDate",
+                to_char(f.session_date, 'YYYY-MM-DD') AS "sessionDate",
                 coalesce(
-                  sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)) FILTER (WHERE f.posted_at IS NOT NULL),
+                  sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0))
+                    FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp()),
                   0
                 )::numeric(39, 0)::text AS "postedFeeDebitMicros",
-                count(*) FILTER (WHERE f.posted_at IS NULL)::integer AS "pendingFeeCount"
-              FROM public.broker_fee_accounting AS f
-              WHERE f.account_id = ${accountId}
-                AND f.fee_date = ANY(${recentDates}::date[])
-              GROUP BY f.fee_date
-              ORDER BY f.fee_date ASC
+                count(*) FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())::integer AS "pendingFeeCount"
+              FROM fee_rows AS f
+              WHERE f.session_date >= ${oldestExecutionDate}::date
+                AND f.session_date <= ${asOfDate}::date
+              GROUP BY f.session_date
+              ORDER BY f.session_date ASC
             `
       ).pipe(decodeRows(ExecutionQualityPostedFeeRow))
 

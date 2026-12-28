@@ -1125,9 +1125,9 @@ test('includes session-level posted broker fees in execution quality totals and 
     },
   })
   expect(combined.executionQuality).toMatchObject({
-    observedSessions: 2,
+    observedSessions: 1,
     firstSession: '2026-12-23',
-    lastSession: '2026-12-25',
+    lastSession: '2026-12-23',
     summary: {
       totalFillFeeMicros: '1000000',
       postedFeeDebitMicros: '2000000',
@@ -1136,6 +1136,50 @@ test('includes session-level posted broker fees in execution quality totals and 
     },
   })
   expect(renderScorecardMarkdown(combined)).toContain('(direct $1.00, posted $2.00, 2 pending)')
+
+  const oneSessionWithDelayedFee = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 1,
+      fillSlippage: [{ ...fillSlippage[0], sessionDate: '2026-10-22' }],
+      orderChurn: [
+        {
+          sessionDate: '2026-10-22',
+          symbol: 'BTC/USD',
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+          orderCount: 2,
+          filledOrders: 1,
+          canceledOrders: 1,
+          expiredOrders: 0,
+          rejectedOrders: 0,
+          partiallyExecutedOrders: 0,
+          intentOrderCount: 2,
+          filledIntents: 1,
+          cancelRatio: 0.5,
+          partialFillRate: 0,
+          ordersPerFilledIntent: 2,
+        },
+      ],
+      postedFees: [
+        { sessionDate: '2026-10-22', postedFeeDebitMicros: '144240000', pendingFeeCount: 0 },
+        { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0 },
+      ],
+    },
+  })
+  expect(oneSessionWithDelayedFee.executionQuality).toMatchObject({
+    windowSessions: 1,
+    observedSessions: 1,
+    firstSession: '2026-10-22',
+    lastSession: '2026-10-22',
+    summary: {
+      filledIntents: 1,
+      ordersPerFilledIntent: 2,
+      postedFeeDebitMicros: '294630000',
+      totalFeeMicros: '294630000',
+    },
+  })
+  expect(renderScorecardMarkdown(oneSessionWithDelayedFee)).toContain('Execution quality (1/1 sessions):')
 
   const legacy = score({
     intraday: [],

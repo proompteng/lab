@@ -57,8 +57,8 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
         queries.push({ text, values })
         if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
         if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
-          expect(text).toContain('FROM public.broker_fee_accounting')
-          expect(values).toEqual(['2026-12-24', accountId, '2026-12-24', accountId, '2026-12-24', accountId, 30])
+          expect(text).not.toContain('broker_fee_accounting')
+          expect(values).toEqual(['2026-12-24', accountId, '2026-12-24', accountId, 30])
           return Effect.succeed([{ sessionDate: '2026-12-24' }, { sessionDate: '2026-12-23' }])
         }
         if (text.includes('FROM public.execution_fill_slippage_daily AS s')) {
@@ -73,10 +73,12 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
           return Effect.succeed([{ isOverall: true, strategyName: null, symbol: null, filledIntents: 0 }])
         }
         if (text.includes('FROM public.broker_fee_accounting AS f')) {
+          expect(text).toContain("AT TIME ZONE 'America/New_York'")
+          expect(text).toContain('f.first_observed_at <= transaction_timestamp()')
           expect(text).toContain('-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)')
-          expect(text).toContain('FILTER (WHERE f.posted_at IS NOT NULL)')
-          expect(text).toContain('FILTER (WHERE f.posted_at IS NULL)')
-          expect(values).toEqual([accountId, ['2026-12-24', '2026-12-23']])
+          expect(text).toContain('FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp())')
+          expect(text).toContain('FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())')
+          expect(values).toEqual([accountId, '2026-12-23', '2026-12-24'])
           return Effect.succeed([
             { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
             { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1 },
@@ -108,13 +110,22 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
   expect(renderScorecardMarkdown(scorecard)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12, 1 pending)')
 })
 
-test('readExecutionQuality supports unscoped reads, empty windows, and fee-settlement-only dates', async () => {
+test('readExecutionQuality supports unscoped reads, empty windows, and fee-settlement-only fallback', async () => {
   const emptySql = postgresQueryFixture(
     Object.assign(
-      (parts: TemplateStringsArray) => {
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const text = parts.join('?')
         if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
-        if (text.includes('AS "sessionDate"') && text.includes('UNION')) return Effect.succeed([])
+        if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
+          expect(text).not.toContain('broker_fee_accounting')
+          expect(values).toEqual(['2026-12-24', '2026-12-24', 30])
+          return Effect.succeed([])
+        }
+        if (text.includes('FROM public.broker_fee_accounting AS f')) {
+          expect(text).toContain('recent_fee_dates')
+          expect(values).toEqual(['2026-12-24', 30])
+          return Effect.succeed([])
+        }
         return Effect.die(`Unexpected query: ${text}`)
       },
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
@@ -136,15 +147,16 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
         if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
         if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
           expect(text).not.toContain('account_id')
-          expect(values).toEqual(['2026-10-23', '2026-10-23', '2026-10-23', 30])
-          return Effect.succeed([{ sessionDate: '2026-10-23' }])
+          expect(text).not.toContain('broker_fee_accounting')
+          expect(values).toEqual(['2026-10-23', '2026-10-23', 30])
+          return Effect.succeed([])
         }
-        if (text.includes('FROM public.execution_fill_slippage_daily AS s')) return Effect.succeed([])
-        if (text.includes('FROM public.execution_order_churn_daily AS c')) return Effect.succeed([])
-        if (text.includes('AS "isOverall"')) return Effect.succeed([])
         if (text.includes('FROM public.broker_fee_accounting AS f')) {
           expect(text).not.toContain('account_id')
-          expect(values).toEqual([['2026-10-23']])
+          expect(text).toContain('recent_fee_dates')
+          expect(text).toContain("AT TIME ZONE 'America/New_York'")
+          expect(text).toContain('f.first_observed_at <= transaction_timestamp()')
+          expect(values).toEqual(['2026-10-23', 30])
           return Effect.succeed([{ sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0 }])
         }
         return Effect.die(`Unexpected query: ${text}`)
