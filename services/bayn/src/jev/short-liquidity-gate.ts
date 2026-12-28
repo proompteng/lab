@@ -400,23 +400,17 @@ export const evaluateShortLiquidityGateV2 = (
       ) {
         rejectionReasons.push(ShortLiquidityGateRejectionReason.InvalidTradeProvenance)
       } else if (ageNanos > millisecondsAsNanos(policy.maximumTradeAgeMs)) {
-        if (candidate.tightFreshQuoteConfirmed === true) {
-          usedTightQuoteFallback = true
-        } else {
-          rejectionReasons.push(ShortLiquidityGateRejectionReason.StaleTrade)
-        }
+        rejectionReasons.push(ShortLiquidityGateRejectionReason.StaleTrade)
       }
     }
 
-    if (!usedTightQuoteFallback) {
-      const barClose = candidate.completedBarClosePriceMicros
-      if (barClose === undefined || barClose === null || barClose <= 0n) {
-        rejectionReasons.push(ShortLiquidityGateRejectionReason.InvalidBarClosePrice)
-      } else if (tradePrice > 0n) {
-        const diff = tradePrice >= barClose ? tradePrice - barClose : barClose - tradePrice
-        if (diff * BPS > BigInt(policy.maximumTradeToBarCloseDriftBps) * barClose) {
-          rejectionReasons.push(ShortLiquidityGateRejectionReason.TradeToBarCloseDriftExceedsCap)
-        }
+    const barClose = candidate.completedBarClosePriceMicros
+    if (barClose === undefined || barClose === null || barClose <= 0n) {
+      rejectionReasons.push(ShortLiquidityGateRejectionReason.InvalidBarClosePrice)
+    } else if (tradePrice > 0n) {
+      const diff = tradePrice >= barClose ? tradePrice - barClose : barClose - tradePrice
+      if (diff * BPS > BigInt(policy.maximumTradeToBarCloseDriftBps) * barClose) {
+        rejectionReasons.push(ShortLiquidityGateRejectionReason.TradeToBarCloseDriftExceedsCap)
       }
     }
   } else if (candidate.tightFreshQuoteConfirmed === true) {

@@ -41,7 +41,7 @@ import {
   usesWindowTradeEvidence,
   usesOptionalTradeEvidence,
 } from '../market-data/intraday/model'
-import { intradayAgeNanos } from '../market-data/intraday/time'
+import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { canonicalHashV1Result } from '../hash'
 import { quantityFromNumber } from '../quantity'
 import { strictParseOptions } from '../schemas'
@@ -371,22 +371,23 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
     return decision.admitted ? null : JevEntryExclusion.Spread
   })
 
-const pricingAgeMs = (snapshot: StrategyMarketSnapshot, eventAt: string) =>
-  Number(intradayAgeNanos(snapshot.manifest.observedAt, eventAt)) / 1_000_000
-
 export const jevStalePricingSymbols = (snapshot: VerifiedStrategyMarketSnapshot) => {
   const index = signalIndexFor(snapshot)
   const latestTrades = indexedLatestTrades(snapshot, index)
+  const maxAgeNanos = millisecondsAsNanos(snapshot.manifest.maximumQuoteAgeMs)
   return snapshot.manifest.symbols.filter((symbol) => {
     if (index.exclusionsBySymbol.has(symbol)) return false
     if (usesCompletedBarBenchmark(snapshot.manifest, symbol) || usesOptionalSpyBars(snapshot.manifest, symbol))
       return false
     const quote = snapshot.latestQuotes[symbol]
     const trade = latestTrades.get(symbol)
+    if (trade !== undefined && intradayAgeNanos(snapshot.manifest.observedAt, trade.eventAt) < 0n) return true
     const pricingEvidence = usesWindowTradeEvidence(snapshot.manifest, symbol) ? [quote] : [quote, trade]
-    return pricingEvidence.some(
-      (entry) => entry !== undefined && pricingAgeMs(snapshot, entry.eventAt) > snapshot.manifest.maximumQuoteAgeMs,
-    )
+    return pricingEvidence.some((entry) => {
+      if (entry === undefined) return false
+      const ageNanos = intradayAgeNanos(snapshot.manifest.observedAt, entry.eventAt)
+      return ageNanos < 0n || ageNanos > maxAgeNanos
+    })
   })
 }
 
@@ -542,14 +543,17 @@ export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =
     const trade = indexedLatestTrades(snapshot, index).get(symbol)
     if (quote === undefined || (trade === undefined && !usesOptionalTradeEvidence(manifest, symbol)))
       return yield* unavailable('Jev signals require the verified rolling window, quote and trade')
-    const quoteAgeMs = pricingAgeMs(snapshot, quote.eventAt)
-    const tradeAgeMs = trade === undefined ? null : pricingAgeMs(snapshot, trade.eventAt)
-    const pricingAges = usesWindowTradeEvidence(manifest, symbol) ? [quoteAgeMs] : [quoteAgeMs, tradeAgeMs]
+    const quoteAgeNanos = intradayAgeNanos(snapshot.manifest.observedAt, quote.eventAt)
+    const tradeAgeNanos = trade === undefined ? null : intradayAgeNanos(snapshot.manifest.observedAt, trade.eventAt)
+    const maxAgeNanos = millisecondsAsNanos(manifest.maximumQuoteAgeMs)
+    const pricingAgeNanos = usesWindowTradeEvidence(manifest, symbol) ? [quoteAgeNanos] : [quoteAgeNanos, tradeAgeNanos]
     if (
-      (tradeAgeMs !== null && tradeAgeMs < 0) ||
-      pricingAges.some((age) => age === null || age < 0 || age > manifest.maximumQuoteAgeMs)
+      (tradeAgeNanos !== null && tradeAgeNanos < 0n) ||
+      pricingAgeNanos.some((age) => age === null || age < 0n || age > maxAgeNanos)
     )
       return yield* unavailable('Jev signal pricing evidence is stale or future dated')
+    const quoteAgeMs = Number(quoteAgeNanos) / 1_000_000
+    const tradeAgeMs = tradeAgeNanos === null ? null : Number(tradeAgeNanos) / 1_000_000
     return {
       prices: {
         ...base.prices,

@@ -214,91 +214,6 @@ describe('bayn.jev-short-liquidity-gate-policy.v2', () => {
     expect(noEvidence.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.MissingFreshTradeAndTightQuote)
   })
 
-  test('falls back to confirmed tight fresh quote on merely stale trades while staying fail-closed on corrupt, future, or fresh drifted trades', () => {
-    const stale45s = '2026-12-21T14:59:25.000Z'
-    const base = {
-      symbol: 'QQQ',
-      side: 'SHORT' as const,
-      plannedQuantityAtoms: 100n * quantityScale,
-      plannedNotionalMicros: 100n * 500_000_000n,
-      prior1mVolumeShares: 10_000n,
-      observedAt,
-      completedBarClosePriceMicros: 500_000_000n,
-    }
-
-    // Merely stale trade (45s > 30s, valid provenance, positive price) + tightFreshQuoteConfirmed: true
-    // admits via fallback even if the stale print differs by >25bp from current bar close.
-    const staleWithFallback = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: { priceMicros: '505000000', eventAt: stale45s, ingestedAt: stale45s },
-      tightFreshQuoteConfirmed: true,
-    })
-    expect(staleWithFallback.admitted).toBe(true)
-    expect(staleWithFallback.usedTightQuoteFallback).toBe(true)
-    expect(staleWithFallback.rejectionReasons).toEqual([])
-
-    // Stale trade without confirmed tight fresh quote still rejects with STALE_TRADE.
-    const staleWithoutFallback = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: { priceMicros: '500000000', eventAt: stale45s, ingestedAt: stale45s },
-      tightFreshQuoteConfirmed: false,
-    })
-    expect(staleWithoutFallback.admitted).toBe(false)
-    expect(staleWithoutFallback.usedTightQuoteFallback).toBe(false)
-    expect(staleWithoutFallback.rejectionReasons).toEqual([ShortLiquidityGateRejectionReason.StaleTrade])
-
-    // Future trade, future ingestedAt, inverted provenance, or non-positive price NEVER fall back.
-    const futureEvent = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: { priceMicros: '500000000', eventAt: futureTradeAt },
-      tightFreshQuoteConfirmed: true,
-    })
-    expect(futureEvent.admitted).toBe(false)
-    expect(futureEvent.usedTightQuoteFallback).toBe(false)
-    expect(futureEvent.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.FutureTrade)
-
-    const futureIngest = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: { priceMicros: '500000000', eventAt: stale45s, ingestedAt: futureTradeAt },
-      tightFreshQuoteConfirmed: true,
-    })
-    expect(futureIngest.admitted).toBe(false)
-    expect(futureIngest.usedTightQuoteFallback).toBe(false)
-    expect(futureIngest.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.FutureTrade)
-
-    const invertedProvenance = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: {
-        priceMicros: '500000000',
-        eventAt: stale45s,
-        ingestedAt: '2026-12-21T14:59:24.999Z',
-      },
-      tightFreshQuoteConfirmed: true,
-    })
-    expect(invertedProvenance.admitted).toBe(false)
-    expect(invertedProvenance.usedTightQuoteFallback).toBe(false)
-    expect(invertedProvenance.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.InvalidTradeProvenance)
-
-    const nonPositivePrice = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: { priceMicros: '0', eventAt: stale45s, ingestedAt: stale45s },
-      tightFreshQuoteConfirmed: true,
-    })
-    expect(nonPositivePrice.admitted).toBe(false)
-    expect(nonPositivePrice.usedTightQuoteFallback).toBe(false)
-    expect(nonPositivePrice.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.InvalidTradePrice)
-
-    // Fresh trade with >25bp drift from bar close STILL fails closed even with tightFreshQuoteConfirmed: true.
-    const freshDrifted = evaluateShortLiquidityGateV2({
-      ...base,
-      freshTrade: { priceMicros: '501300000', eventAt: freshTradeAt, ingestedAt: freshTradeAt }, // 26bp drift
-      tightFreshQuoteConfirmed: true,
-    })
-    expect(freshDrifted.admitted).toBe(false)
-    expect(freshDrifted.usedTightQuoteFallback).toBe(false)
-    expect(freshDrifted.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.TradeToBarCloseDriftExceedsCap)
-  })
-
   test('non-mega-cap and excluded sparse symbols retain strict legacy 90% IEX bid-depth enforcement', () => {
     for (const symbol of [...EXCLUDED_SPARSE_IEX_SYMBOLS, 'XYZ']) {
       const fail89 = evaluateShortLiquidityGateV2({
@@ -412,5 +327,30 @@ describe('bayn.jev-short-liquidity-gate-policy.v2', () => {
       }),
     )
     expect(v56Amd.quantities['AMD']).toBe('0')
+  })
+
+  test('rejects a stale trade with STALE_TRADE even when tightFreshQuoteConfirmed is true (no stale-trade fallback)', () => {
+    const decision = evaluateShortLiquidityGateV2(
+      {
+        symbol: 'NVDA',
+        side: 'SHORT',
+        plannedQuantityAtoms: 100n * quantityScale,
+        plannedNotionalMicros: 15_000_000_000n,
+        prior1mVolumeShares: 50_000n,
+        displayedBidQuantityAtoms: 100n * quantityScale,
+        observedAt,
+        freshTrade: {
+          priceMicros: '150000000',
+          eventAt: staleTradeAt,
+          ingestedAt: staleTradeAt,
+        },
+        completedBarClosePriceMicros: 150_000_000n,
+        tightFreshQuoteConfirmed: true,
+      },
+      defaultShortLiquidityGatePolicyV2,
+    )
+    expect(decision.admitted).toBe(false)
+    expect(decision.usedTightQuoteFallback).toBe(false)
+    expect(decision.rejectionReasons).toContain(ShortLiquidityGateRejectionReason.StaleTrade)
   })
 })

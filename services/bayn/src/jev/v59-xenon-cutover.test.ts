@@ -1776,73 +1776,108 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     ])
   })
 
-  test('compileJevEntry falls back on stale prior-session trade only when the execution quote is tight, fresh, and provenance-valid', async () => {
-    const fixture = makeV59Fixture({ barVolume: 5_000 })
-    const batch = await runV59BatchWithStubClient(fixture, (_, request) => Effect.succeed(makeV59Response(request)))
-    const target = Result.getOrThrow(
+  test('tightFreshQuoteConfirmed fails closed on stale, future, or inverted-provenance quotes when no trade is present', async () => {
+    const base = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 5_000 })
+    const batch = await runV59BatchWithStubClient(base, (_symbol, req) => Effect.succeed(makeV59Response(req)))
+    const admittedTarget = Result.getOrThrow(
       decideJevEntry({
-        observation: fixture.observation.payload,
+        observation: base.observation.payload,
         batchPlan: batch.plan,
         batchResult: batch.batchResult,
         decidedAt: batch.decidedAt,
       }),
     )
-    const shortSymbol = target.selectedSymbols.find((sym) => (target.targetWeights[sym] ?? 0) < 0)
-    expect(shortSymbol).toBeDefined()
-
-    const observedMs = Date.parse(fixture.snapshot.manifest.observedAt)
-    const stale45s = new Date(observedMs - 45_000).toISOString()
-    const staleQuote11s = new Date(observedMs - 11_000).toISOString()
-    const futureQuote1s = new Date(observedMs + 1_000).toISOString()
-    const baseQuote = fixture.snapshot.latestQuotes[shortSymbol!]!
-    const invertedQuoteIngest = new Date(Date.parse(baseQuote.eventAt) - 1_000).toISOString()
-    const withPricing = (
-      quoteOverride: Partial<typeof baseQuote>,
-      tradeOverride?: { readonly eventAt: string; readonly ingestedAt: string },
-    ) => ({
-      ...fixture.snapshot,
-      trades: fixture.snapshot.trades.map((trade) =>
-        trade.symbol === shortSymbol
-          ? {
-              ...trade,
-              eventAt: tradeOverride?.eventAt ?? stale45s,
-              ingestedAt: tradeOverride?.ingestedAt ?? stale45s,
-            }
-          : trade,
-      ),
-      latestQuotes: {
-        ...fixture.snapshot.latestQuotes,
-        [shortSymbol!]: {
-          ...baseQuote,
-          ...quoteOverride,
-        },
-      },
+    const shortSymbol = admittedTarget.selectedSymbols.find((symbol) => {
+      const plan = admittedTarget.exitPolicy.plans[symbol]
+      return plan !== undefined && 'minimumEntryPriceMicros' in plan.levels
     })
+    if (shortSymbol === undefined) throw new Error('Expected at least one selected SHORT symbol in v59 fixture')
 
-    // Valid tight fresh quote recovers despite 45s-old prior-session trade.
-    const admitted = compileJevEntry(target, fixture.snapshot, withPricing({}))
-    expect(Result.isSuccess(admitted)).toBe(true)
-
-    // Stale quote, future quote, or inverted quote provenance MUST fail closed on a purpose-undefined snapshot.
-    for (const badQuote of [
-      { eventAt: staleQuote11s, ingestedAt: staleQuote11s },
-      { eventAt: futureQuote1s, ingestedAt: futureQuote1s },
-      { ingestedAt: invertedQuoteIngest },
-    ]) {
-      const rejected = compileJevEntry(target, fixture.snapshot, withPricing(badQuote))
-      expect(Result.isFailure(rejected)).toBe(true)
-      if (Result.isFailure(rejected)) {
-        expect('message' in rejected.failure ? rejected.failure.message : '').toContain('STALE_TRADE')
-      }
+    const observedAt = base.snapshot.manifest.observedAt
+    const observedMs = Date.parse(observedAt)
+    const maxAgeMs = base.snapshot.manifest.maximumQuoteAgeMs
+    const baseQuote = base.snapshot.latestQuotes[shortSymbol]!
+    const tightQuote = {
+      ...baseQuote,
+      bidPrice: 100.19,
+      askPrice: 100.21,
+      bidSize: 1_000,
+      askSize: 1_000,
+      eventAt: new Date(observedMs - 1_000).toISOString(),
+      ingestedAt: new Date(observedMs - 1_000).toISOString(),
     }
 
-    // Future trade or inverted trade provenance MUST fail closed even with a tight fresh quote.
-    for (const badTrade of [
-      { eventAt: futureQuote1s, ingestedAt: futureQuote1s },
-      { eventAt: stale45s, ingestedAt: new Date(observedMs - 46_000).toISOString() },
-    ]) {
-      const rejected = compileJevEntry(target, fixture.snapshot, withPricing({}, badTrade))
-      expect(Result.isFailure(rejected)).toBe(true)
+    const withNoTradeAndQuote = (quote: typeof tightQuote) => ({
+      ...base.snapshot,
+      latestQuotes: { ...base.snapshot.latestQuotes, [shortSymbol]: quote },
+      quotes: base.snapshot.quotes.map((entry) => (entry.symbol === shortSymbol ? quote : entry)),
+      trades: base.snapshot.trades.filter((trade) => trade.symbol !== shortSymbol),
+    })
+
+    const inferences = Result.getOrThrow(
+      usableEntryBatchInferences(batch.plan, batch.batchResult, Date.parse(batch.decidedAt), JevBatchPlanVersion.V8),
+    )
+    const requestedCandidates = batch.plan.candidates.filter(
+      (candidate) =>
+        candidate.status === JevCandidatePlanStatus.Requested ||
+        candidate.reason === JevEntryExclusion.DeterministicSignal,
+    )
+
+    // Control: valid tight fresh quote passes both selectJevEntryCandidates and compileJevEntry without a trade.
+    const validSnap = withNoTradeAndQuote(tightQuote)
+    const validSelection = Result.getOrThrow(
+      selectJevEntryCandidates({ ...base.owned.verified, snapshot: validSnap }, inferences, requestedCandidates),
+    )
+    expect(validSelection.selected.map((entry) => entry.symbol)).toContain(shortSymbol)
+    expect(Result.isSuccess(compileJevEntry(admittedTarget, validSnap, validSnap))).toBe(true)
+
+    const badCases = [
+      {
+        label: 'stale quote',
+        quote: {
+          ...tightQuote,
+          eventAt: new Date(observedMs - maxAgeMs - 1).toISOString(),
+          ingestedAt: new Date(observedMs - maxAgeMs - 1).toISOString(),
+        },
+      },
+      {
+        label: 'future quote eventAt',
+        quote: {
+          ...tightQuote,
+          eventAt: new Date(observedMs + 1).toISOString(),
+          ingestedAt: new Date(observedMs + 1).toISOString(),
+        },
+      },
+      {
+        label: 'inverted quote ingestedAt < eventAt',
+        quote: {
+          ...tightQuote,
+          eventAt: new Date(observedMs - 1_000).toISOString(),
+          ingestedAt: new Date(observedMs - 1_001).toISOString(),
+        },
+      },
+      {
+        label: 'future quote ingestedAt > observedAt',
+        quote: {
+          ...tightQuote,
+          eventAt: new Date(observedMs - 1_000).toISOString(),
+          ingestedAt: new Date(observedMs + 1).toISOString(),
+        },
+      },
+    ]
+
+    for (const { label, quote } of badCases) {
+      const badSnap = withNoTradeAndQuote(quote)
+      const compiled = compileJevEntry(admittedTarget, badSnap, badSnap)
+      expect(Result.isFailure(compiled), `compileJevEntry should reject ${label}`).toBe(true)
+
+      const selected = Result.getOrThrow(
+        selectJevEntryCandidates({ ...base.owned.verified, snapshot: badSnap }, inferences, requestedCandidates),
+      )
+      expect(
+        selected.selected.map((entry) => entry.symbol),
+        `selectJevEntryCandidates should exclude ${label}`,
+      ).not.toContain(shortSymbol)
     }
   })
 })
