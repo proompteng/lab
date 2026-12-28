@@ -44,6 +44,10 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 
+const isSnapshotSetup = (statement: string) =>
+  statement === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY' ||
+  statement.startsWith('SELECT pg_catalog.set_config(')
+
 test('sandbox audit uses only retained sandbox bindings inside a read-only transaction', async () => {
   const date = '2026-11-27'
   const queries: string[] = []
@@ -56,7 +60,7 @@ test('sandbox audit uses only retained sandbox bindings inside a read-only trans
           expect(values).toEqual(['paper-account', BrokerEnvironment.Sandbox])
           return Effect.succeed([{ key: 'paper-fixture' }])
         }
-        if (statement.startsWith('SET ') || statement.startsWith('WITH bounds')) return Effect.succeed([])
+        if (isSnapshotSetup(statement) || statement.startsWith('WITH bounds')) return Effect.succeed([])
         return Effect.die('Unexpected sandbox audit query')
       },
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
@@ -64,6 +68,12 @@ test('sandbox audit uses only retained sandbox bindings inside a read-only trans
   )
   const result = await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox))
   expect(queries[0]).toBe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+  const timeouts = queries.filter((statement) => statement.includes('timeout'))
+  expect(timeouts).toHaveLength(2)
+  for (const statement of timeouts) {
+    expect(statement).toContain("pg_catalog.set_config('statement_timeout', '25s', true)")
+    expect(statement).toContain("pg_catalog.set_config('lock_timeout', '2s', true)")
+  }
   expect(queries.some((query) => query.includes('live_capital_grants'))).toBe(false)
   expect(result.sessions).toEqual([])
 })
@@ -82,7 +92,7 @@ test.each([
       (parts: TemplateStringsArray) =>
         Effect.gen(function* () {
           const query = parts.join('?').trimStart()
-          if (query.startsWith('SET ')) return []
+          if (isSnapshotSetup(query)) return []
           if (query.includes('FROM authority_generations')) {
             bindings++
             return [{ key: 'paper-fixture' }]
@@ -126,7 +136,7 @@ test('rejects a late commit that adds a decision before the original session cut
     Object.assign(
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
-        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (isSnapshotSetup(statement)) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
@@ -506,7 +516,11 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   }
   const observations = Array.from({ length: 17 }, (_, index) => `obs-${index + 1}`)
   let marketReads = 0
-  const controllerRefs = Array.from({ length: 513 }, (_, index) => ({ id: String(index + 1), version: '1' }))
+  const controllerPage = 2048
+  const controllerRefs = Array.from({ length: controllerPage + 1 }, (_, index) => ({
+    id: String(index + 1),
+    version: '1',
+  }))
   const receipt = {
     id: 'live-fixture:receipt',
     at: `${date}T15:02:02.000Z`,
@@ -518,7 +532,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     Object.assign(
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
-        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (isSnapshotSetup(statement)) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([])
         if (statement.includes('FROM live_capital_grants')) return Effect.succeed([{ key: 'live-fixture' }])
         if (statement.startsWith('WITH bounds'))
@@ -543,17 +557,16 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (statement.startsWith('WITH projected')) {
           const ids = values.find((value) => Array.isArray(value))
           if (!Array.isArray(ids)) return Effect.die('Expected a bounded controller batch')
-          expect(ids.length).toBe(ids[0] === '1' ? 512 : 1)
+          const page = ids[0] === '1' ? controllerRefs.slice(0, controllerPage) : controllerRefs.slice(controllerPage)
+          expect(ids).toEqual(page.map(({ id }) => id))
           return Effect.succeed(
-            controllerRefs
-              .filter(({ id }) => ids.includes(id))
-              .map((observation) => ({
-                ...receipt,
-                observation,
-                expectedSession: null,
-                inWindow: observation.id !== '513',
-                id: observation.id === '512' ? 'live-fixture:other' : receipt.id,
-              })),
+            page.map((observation) => ({
+              ...receipt,
+              observation,
+              expectedSession: null,
+              inWindow: observation.id !== String(controllerPage + 1),
+              id: observation.id === String(controllerPage) ? 'live-fixture:other' : receipt.id,
+            })),
           )
         }
         if (statement.includes('SELECT o.content_hash AS key'))
@@ -609,7 +622,7 @@ const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
         queries.push(statement)
-        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (isSnapshotSetup(statement)) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([

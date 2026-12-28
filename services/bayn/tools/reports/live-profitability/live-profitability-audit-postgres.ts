@@ -185,8 +185,10 @@ const auditSnapshot =
     forwardPerformanceSnapshot(sql)
       .withTransaction(
         Effect.gen(function* () {
-          yield* sql`SET LOCAL statement_timeout = '25s'`
-          yield* sql`SET LOCAL lock_timeout = '2s'`
+          yield* sql`
+            SELECT pg_catalog.set_config('statement_timeout', '25s', true),
+                   pg_catalog.set_config('lock_timeout', '2s', true)
+          `
           return yield* effect
         }),
       )
@@ -265,7 +267,7 @@ const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof Decisi
 
 const batchSize = 4
 const marketBatchSize = 16
-const controllerBatchSize = 512
+const controllerBatchSize = 2048
 
 const mapTargetPlanSkipReason = (reason: string | null): EntrySkipReason => {
   switch (reason) {
