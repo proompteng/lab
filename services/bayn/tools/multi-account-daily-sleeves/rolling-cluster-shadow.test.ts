@@ -218,6 +218,45 @@ test('a first expired intent still excludes the next semiconductor short and bot
   })
 })
 
+test('a protective OCO stop requires both exit legs to identify its partial entry', () => {
+  const f = fixture()
+  const exit = f.session.orders.find((o) => o.id === 'a-exit')!
+  const measure = (parentEntryId: string | null, childEntryId: string | null) => {
+    const parent = {
+      ...exit,
+      id: 'profit',
+      entryId: parentEntryId,
+      protective: true,
+      status: OrderStatus.Canceled,
+      limitMicros: '97000000',
+    }
+    const stop = {
+      ...exit,
+      entryId: childEntryId,
+      parentId: parent.id,
+      protective: true,
+      type: OrderType.StopLimit,
+      stopMicros: '101900000',
+    }
+    const entries = f.session.entries.map((e) =>
+      e.id === 'a' ? { ...e, quantityAtoms: '3000000000', intentTerminalOutcome: TerminalOutcome.Canceled } : e,
+    )
+    const orders = f.session.orders
+      .filter((o) => o.id !== exit.id)
+      .map((o) => (o.id === 'a' ? { ...o, quantityAtoms: '3000000000', status: OrderStatus.Canceled } : o))
+    const session = { ...f.session, entries, orders: [...orders, parent, stop] }
+    const input = Result.getOrThrow(decodeAuditInput({ ...f.input, sessions: [session] }))
+    const episodes: ClosedEpisode[] = []
+    const audit = analyzeProfitability(input, (ep) => episodes.push(ep)).sessions[0]!
+    return measureRollingClusterShadow({ ...f, session, audit, episodes })
+  }
+
+  expect(measure('a', 'a')).toMatchObject({ status: 'MEASURED', pairedDeltaMicros: '4030000' })
+  for (const result of [measure('b', 'a'), measure('a', 'b'), measure(null, 'a'), measure('a', null)]) {
+    expect(result).toMatchObject({ status: 'UNAVAILABLE', reason: 'UNVERIFIED_EPISODE', pairedDeltaMicros: null })
+  }
+})
+
 test('fails closed on recording gaps, ambiguous timing, unverified selection, open inventory or fees', () => {
   const f = fixture()
   const { session, audit, clocks, episodes } = f

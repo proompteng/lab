@@ -13,7 +13,11 @@ import {
   auditRuntimeIssue,
   readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
-import { readExecutionQuality, readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
+import {
+  readClosedDayFeeDebit,
+  readExecutionQuality,
+  readOvernightCash,
+} from '@/tools/reports/scorecard/execution-quality-postgres'
 import {
   buildScorecard,
   renderScorecardJson,
@@ -197,6 +201,15 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const executionQuality = yield* readExecutionQuality(sql, date, account)
       const clock = clocks.get(date)
       const overnightCash = yield* readOvernightCash(sql, date, account, clock?.nextOpen ?? null)
+      const session = validated.sessions[0]
+      const closedDayFees =
+        shadows?.openingCapture?.status === 'CLOSED' &&
+        shadows.openingCapture.sessionDate === date &&
+        session?.calendar === null &&
+        session.openingEquityMicros !== null &&
+        overnightCash !== null
+          ? yield* readClosedDayFeeDebit(sql, account, date, session.openingEquityMicros, overnightCash.reconciledAt)
+          : null
       const cuts =
         shadows !== undefined && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
       const diagnostics =
@@ -211,7 +224,15 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
                 clock?.strategyProtocol ?? null,
               ),
             }
-      return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts, ...diagnostics }
+      return {
+        input: validated,
+        executionQuality,
+        overnightCash,
+        clocks: clock,
+        ...cuts,
+        ...diagnostics,
+        ...(closedDayFees === null ? {} : { closedDayFees }),
+      }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool

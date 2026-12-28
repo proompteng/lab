@@ -203,13 +203,21 @@ const runScore = (
     readonly readOneMinBars: () => Effect.Effect<Panel, unknown>
   },
   strategyProtocol: string | null = v58Protocol,
+  nextOpen: string | null = null,
 ) =>
   Effect.runPromise(
     scorePaperDay(
       { sessionDate: date },
       {
         input: auditInput,
-        clocks: undefined,
+        clocks: {
+          strategyProtocol,
+          nextOpen,
+          available: new Map(),
+          entryBindings: new Map(),
+          decisions: new Map(),
+          v53ExitPlans: new Map(),
+        },
         overnightCash: { reconciledAt: at(date, '21:35'), cashMicros: '100019500000' },
         executionQuality: {
           windowSessions: 30,
@@ -390,6 +398,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
     const wedAudit = analyzeProfitability(makeXenonAuditInput(wednesday)).sessions[0]!
     const d3Blocked = buildXenonShadowDay({
       accountId,
+      nextOpen: null,
       strategyProtocol: v58Protocol,
       analyzed: wedAudit,
       parity: { status: 'unavailable', reason: 'bars:http-503' },
@@ -682,6 +691,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
       }),
       reader,
       v59Protocol,
+      at('2026-12-22', '14:30'),
     )
     expect(scored.xenonShadowDay?.parity.status).toBe('ok')
     if (scored.xenonShadowDay?.parity.status === 'ok') {
@@ -748,46 +758,49 @@ describe('xenon-shadow daily sleeves wiring', () => {
 
     // All-vetoed clean no-trade day -> MEASURED_NO_TRADE_V59_BLOCKED and NO_FILLS challenger.
     const tuesday = '2026-12-22'
-    const tueBase = detLegs.map((leg, idx) =>
-      makeAuditEval(`jev-tue-${idx}`, leg.symbol, leg.side, leg.tag, leg.signalMinute, false, 'ALL_VETOED', tuesday),
-    )
-    const tueProbe = await runScore(
-      tuesday,
-      makeXenonAuditInput(tuesday, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: tueBase }),
-      reader,
-      v59Protocol,
-    )
-    const tueExtra = (
-      tueProbe.xenonShadowDay?.parity.status === 'ok'
-        ? (tueProbe.xenonShadowDay.parity.parity.v59ApprovalParity?.v59GatedCoverageGaps ?? [])
-        : []
-    )
-      .filter((g) => g.startsWith('GATED_MISSING_JEV_EVALUATION:'))
-      .map((g, i) => {
-        const [, symbol, side, tag, minuteStr] = g.split(':')
-        return makeAuditEval(
-          `jev-tue-gated-${i}`,
-          symbol!,
-          side as 'LONG' | 'SHORT',
-          tag!,
-          Number(minuteStr!.slice(1)),
-          false,
-          'ALL_VETOED',
-          tuesday,
-        )
-      })
-    const allVetoedScore = await runScore(
-      tuesday,
-      makeXenonAuditInput(tuesday, {
-        entries: [],
-        skippedEntries: [],
-        orders: [],
-        fills: [],
-        jevEvaluations: [...tueBase, ...tueExtra],
-      }),
-      reader,
-      v59Protocol,
-    )
+    const allVetoedOn = async (date: AuditInput['sessions'][number]['date']) => {
+      const vetoes = detLegs.map((leg, idx) =>
+        makeAuditEval(`jev-${date}-${idx}`, leg.symbol, leg.side, leg.tag, leg.signalMinute, false, 'ALL_VETOED', date),
+      )
+      const probeDay = await runScore(
+        date,
+        makeXenonAuditInput(date, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: vetoes }),
+        reader,
+        v59Protocol,
+      )
+      const extra = (
+        probeDay.xenonShadowDay?.parity.status === 'ok'
+          ? (probeDay.xenonShadowDay.parity.parity.v59ApprovalParity?.v59GatedCoverageGaps ?? [])
+          : []
+      )
+        .filter((g) => g.startsWith('GATED_MISSING_JEV_EVALUATION:'))
+        .map((g, i) => {
+          const [, symbol, side, tag, minuteStr] = g.split(':')
+          return makeAuditEval(
+            `jev-${date}-gated-${i}`,
+            symbol!,
+            side as 'LONG' | 'SHORT',
+            tag!,
+            Number(minuteStr!.slice(1)),
+            false,
+            'ALL_VETOED',
+            date,
+          )
+        })
+      return runScore(
+        date,
+        makeXenonAuditInput(date, {
+          entries: [],
+          skippedEntries: [],
+          orders: [],
+          fills: [],
+          jevEvaluations: [...vetoes, ...extra],
+        }),
+        reader,
+        v59Protocol,
+      )
+    }
+    const allVetoedScore = await allVetoedOn(tuesday)
     expect(allVetoedScore.xenonShadowDay?.parity.status).toBe('ok')
     if (allVetoedScore.xenonShadowDay?.parity.status === 'ok') {
       expect(allVetoedScore.xenonShadowDay.parity.parity.v59ApprovalParity?.sessionClassification).toBe(
@@ -828,7 +841,32 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(row.cumulativeLiveNetMicros).toBe(suiteRows[0]!.cumulativeLiveNetMicros)
     }
 
-    expect(pairedTwoDay!.report.v59PairedSummary?.pairedMeasuredSessions).toBe(2)
+    expect(pairedTwoDay!.report.v59PairedSummary).toMatchObject({
+      pairedMeasuredSessions: 2,
+      pairedMeasuredSessionsSinceLastGap: 2,
+      partialOrIncompleteSessions: 0,
+    })
+    expect(learned!.report.nextOpen).toBe(at(tuesday, '14:30'))
+    const wed = (await allVetoedOn('2026-12-23')).xenonShadowDay!
+    const resume = (track: NonNullable<typeof learned>['track']) =>
+      learnXenonShadow(track, wed, '2026-12-24T10:20:00.000Z', 'e'.repeat(40))!.report.v59PairedSummary
+    // No settlement at all on Tuesday. Retain Monday's P&L, but do not bridge the missed session.
+    const afterGap = resume(learned!.track)
+    expect(afterGap).toMatchObject({
+      totalSessions: 3,
+      pairedMeasuredSessions: 2,
+      pairedMeasuredSessionsSinceLastGap: 1,
+      partialOrIncompleteSessions: 1,
+      cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros:
+        pairedTwoDay!.report.v59PairedSummary!.cumulativeV59GatedTrajectoryVsDeterministicNetPnlMicros,
+    })
+    // Tuesday was measured but its next-open calendar was unavailable. No invented missing day.
+    expect(resume(pairedTwoDay!.track)).toMatchObject({
+      totalSessions: 3,
+      pairedMeasuredSessions: 3,
+      pairedMeasuredSessionsSinceLastGap: 1,
+      partialOrIncompleteSessions: 0,
+    })
     const { contentHash: _hash, ...second } = allVetoedScore.xenonShadowDay!
     const first = scored.xenonShadowDay!
     if (first.parity.status !== 'ok' || second.parity.status !== 'ok') throw new Error('Expected both parity days')
