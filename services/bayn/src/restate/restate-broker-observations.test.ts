@@ -1105,6 +1105,73 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.durable.has('polling')).toBe(false)
     expect(h.durable.has('next-poll-not-before-ms')).toBe(false)
   })
+  test('a failed poll keeps only page boundaries through a revision handoff and quota wait', async () => {
+    const cursors = ['2026-11-09T12:12:17.809192700Z', '2026-11-08T12:12:17.001Z']
+    const previous = harness({
+      runtime: {
+        poll: async (_, reservation) =>
+          pollResult(
+            reservation.handoff
+              ? {
+                  _tag: 'Published',
+                  snapshotHash: 'a'.repeat(64),
+                  observedAt: new Date(initialNow).toISOString(),
+                  nextPollNotBeforeMs: 0,
+                  orderPageHints: cursors,
+                }
+              : { _tag: 'Unavailable', nextPollNotBeforeMs: initialNow + 1_000 },
+          ),
+      },
+    })
+    await previous.handlers.activate(previous.context, { sourceRevision })
+    previous.nextRequest()
+    const failed = await previous.handlers.activate(previous.context, { sourceRevision })
+    expect(failed.lastSnapshotHash).toBeUndefined()
+    const replacement = 'b'.repeat(40)
+    const inputs: (readonly string[] | undefined)[] = []
+    const next = harness({
+      ownerConfig: { sourceRevision: replacement },
+      runtime: {
+        poll: async (_, reservation) => {
+          inputs.push(reservation.orderPageHints)
+          return pollResult({
+            _tag: inputs.length === 1 ? 'QuotaWait' : 'Unavailable',
+            nextPollNotBeforeMs: initialNow + 1_000,
+          })
+        },
+      },
+    })
+    for (const [name, value] of previous.durable) next.durable.set(name, value)
+    const state = await next.handlers.activate(next.context, { sourceRevision: replacement })
+    expect(inputs).toEqual([cursors, cursors])
+    expect(next.sleeps).toEqual([1_000])
+    expect(state).toEqual({
+      sourceRevision: replacement,
+      epoch: 2,
+      sequence: 3,
+      captureScheduled: true,
+      nextCaptureNotBeforeMs: initialNow + 1_000,
+    })
+    expect(next.deliveries.map((d) => d.method)).toEqual(['capture'])
+  })
+  test('invalid page hints cannot become broker requests or block a full reread', async () => {
+    for (const invalid of [['not-a-timestamp'], Array(9).fill('2026-11-09T12:12:17.809Z')]) {
+      const inputs: unknown[] = []
+      const h = harness({
+        runtime: {
+          poll: async (_, reservation) => {
+            inputs.push(reservation.orderPageHints)
+            return pollResult({ _tag: 'Unavailable', nextPollNotBeforeMs: 0 })
+          },
+        },
+      })
+      h.durable.set('order-page-hints', invalid)
+      await h.handlers.activate(h.context, { sourceRevision })
+      expect(inputs).toEqual([undefined])
+      expect(h.durable.has('order-page-hints')).toBe(false)
+      expect(h.state()?.lastSnapshotHash).toBeUndefined()
+    }
+  })
   test('restart and revision handover preserve quota and fence retained work', async () => {
     const current = active({
       sourceRevision: 'e'.repeat(40),
