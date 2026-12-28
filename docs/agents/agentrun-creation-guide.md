@@ -131,8 +131,9 @@ agentctl --kube --context galactic-tailscale -n agents run submit \
 
 The `agy-ultra-shared-session` claim holds the personal Antigravity OAuth sign-in. Jobs mount the claim read-only and copy
 the session into their own writable CLI home before launch. Each job can refresh its access token in that home.
-The controller exempts the exact `agents/agy-ultra` Agent from active-run ceilings. Parallel runs share the owner's
-subscription quota and available Kubernetes capacity.
+Ultra runs count toward the same active-run limits as other Agents. The [shared configuration](../../argocd/applications/agents/values.yaml)
+allows 96 active runs per Agent, 112 per namespace, and 160 across the cluster. Parallel Ultra runs also share the owner's
+subscription quota.
 If Google revokes the session, use `agy acp --login` in an owner-controlled terminal and install the resulting
 `~/.gemini/antigravity-cli/antigravity-oauth-token` as `antigravity-oauth-token` on the claim with mode `0600`.
 Pause new Ultra submissions while replacing the seed. Flush the file and verify authentication from a fresh pod
@@ -391,6 +392,11 @@ Resource resolution order for Job containers (lowest to highest precedence):
 
 Use `spec.workload.resources` for normal per-run sizing. `spec.runtime.config.resources` is accepted for runtime-level
 submissions and is overridden by explicit workload resources.
+
+Shared Jobs request half a CPU and default to an eight-CPU limit. For a larger request, set
+`spec.workload.resources.limits.cpu` to at least the requested amount. The controller rejects a request above the
+effective limit before it creates a Job. It also uses the limit to size the OpenMP and OpenBLAS thread pools unless
+the provider sets their thread counts.
 
 Jobs using the standard runner image default to memory-backed scratch. Standard GitHub Lab Codex Jobs with an
 8 GiB or larger `ephemeral-storage` request and 16 GiB or larger limit use disk for their generated `/workspace`

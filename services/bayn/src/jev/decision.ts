@@ -1361,16 +1361,19 @@ export const withVerifiedJevTargetCapture = <A>(
 export const JevEntryTargetSchema = TargetBase.check(
   Schema.makeFilter((target) => {
     const capture = activeJevTargetCapture
-    const fingerprint = canonicalHashV1Result(target)
+    // Audit replay always reproduces the evidence. Defer its full target hash until that evidence is immutable.
+    const admissionHash = capture === undefined ? canonicalHashV1Result(target) : undefined
     if (
-      capture === undefined &&
-      Result.isSuccess(fingerprint) &&
-      verifiedEntryTargetHashes.delete(fingerprint.success)
+      admissionHash !== undefined &&
+      Result.isSuccess(admissionHash) &&
+      verifiedEntryTargetHashes.delete(admissionHash.success)
     ) {
-      verifiedEntryTargetHashes.add(fingerprint.success)
+      verifiedEntryTargetHashes.add(admissionHash.success)
       return []
     }
     const { evidence, ...material } = target
+    // The schema decoded these orders. Reuse their canonical bytes for the observation, target and planner checks.
+    if (capture !== undefined) freezeEvidence(evidence.observation.portfolio.brokerState.orders)
     const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8)
     const reproduced = verifiedSource.pipe(
       Result.flatMap(deriveEntryTargetFromSource),
@@ -1383,6 +1386,7 @@ export const JevEntryTargetSchema = TargetBase.check(
       Result.isSuccess(supplied) &&
       reproduced.success === supplied.success
     ) {
+      const fingerprint = admissionHash ?? canonicalHashV1Result(target)
       if (Result.isSuccess(fingerprint)) {
         recordVerifiedEntryTargetHash(fingerprint.success)
         if (capture !== undefined) {

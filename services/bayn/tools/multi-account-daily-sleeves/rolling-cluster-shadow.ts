@@ -45,8 +45,9 @@ export const measureRollingClusterShadow = ({
     strategyProtocol,
     rollingIntents: rolling.length,
   } as const
-  const unavailable = (reason: string) =>
-    ({ ...identity, status: 'UNAVAILABLE', reason, pairedDeltaMicros: null, matchedNetRealizedMicros: null }) as const
+  const unpriced = (reason: string) =>
+    ({ status: 'UNAVAILABLE', reason, pairedDeltaMicros: null, matchedNetRealizedMicros: null }) as const
+  const unavailable = (reason: string) => ({ ...identity, ...unpriced(reason) })
   if (
     program === undefined ||
     clocks?.strategyProtocol !== strategyProtocol ||
@@ -119,6 +120,7 @@ export const measureRollingClusterShadow = ({
     return unavailable('UNATTRIBUTED_FILLS')
 
   let pairedDelta = 0n
+  let firstOnlyDelta = 0n
   const last = new Map<PortfolioRiskCluster, string>()
   const intents = []
   for (const { entry, createdAt, cluster } of selected.sort((a, b) =>
@@ -175,7 +177,9 @@ export const measureRollingClusterShadow = ({
     const gross = fills.reduce((n, f) => n + BigInt(f.realizedMicros!), 0n)
     const directFees = fills.reduce((n, f) => n + BigInt(f.feeMicros), 0n)
     const skipped = previous !== undefined
-    if (skipped) pairedDelta += directFees - gross
+    const avoided = directFees - gross
+    if (skipped) pairedDelta += avoided
+    if (intents.length > 0) firstOnlyDelta += avoided
     intents.push({
       createdAt,
       symbol: entry.symbol,
@@ -188,15 +192,24 @@ export const measureRollingClusterShadow = ({
       directFeesMicros: directFees.toString(),
     })
   }
+  const measured = (delta: bigint) => ({
+    status: 'MEASURED' as const,
+    matchedNetRealizedMicros: (BigInt(netRealizedMicros) + delta).toString(),
+    pairedDeltaMicros: delta.toString(),
+  })
+  // Only the session-wide control needs a unique first intent across clusters.
+  const [first, second] = intents
   return {
     ...identity,
-    status: 'MEASURED' as const,
+    ...measured(pairedDelta),
+    firstIntentOnly:
+      first !== undefined && second !== undefined && !before(first.createdAt, second.createdAt)
+        ? unpriced('AMBIGUOUS_INTENT_ORDER')
+        : measured(firstOnlyDelta),
     intents,
     skippedIntents: intents.filter((i) => i.skipped).length,
     skippedFilled: intents.filter((i) => i.skipped && i.filledQuantityAtoms !== '0').length,
     actualNetRealizedMicros: netRealizedMicros,
     unallocatedPostedFeesMicros,
-    matchedNetRealizedMicros: (BigInt(netRealizedMicros) + pairedDelta).toString(),
-    pairedDeltaMicros: pairedDelta.toString(),
   }
 }
