@@ -156,8 +156,10 @@ export const runAudit = (args: readonly string[]) =>
   Effect.gen(function* () {
     const options = yield* Effect.fromResult(parseAuditArguments(args))
     if (options.kind === 'help') return yield* Console.log(usage)
-    if (options.source.kind === 'postgres' && auditRuntimeIssue !== null)
-      return yield* new AuditUsageError({ message: auditRuntimeIssue })
+    if (options.source.kind === 'postgres') {
+      const issue = auditRuntimeIssue()
+      if (issue !== null) return yield* new AuditUsageError({ message: issue })
+    }
     const fs = yield* FileSystem.FileSystem
     const input =
       options.source.kind === 'postgres'
