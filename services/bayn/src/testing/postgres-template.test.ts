@@ -27,37 +27,45 @@ test('standalone clones have independent names outside the worker cleanup scope'
   }
 })
 
-test('timeout waits for an opening clone and retires it before continuing', async () => {
-  const started = Promise.withResolvers<void>()
-  const opened = Promise.withResolvers<PostgresTestDatabase>()
-  const hook = Promise.withResolvers<() => Promise<void>>()
-  const events: string[] = []
-  const template = Promise.resolve({
-    clone: () => {
-      started.resolve()
-      return opened.promise
-    },
-    dispose: () => Promise.resolve(),
-  })
-  const program = withPostgresClone(template, () =>
-    Effect.sync(() => {
-      events.push('used')
-    }),
-  )
-  const body = runPostgresTest(hook.resolve, Effect.andThen(program, program))
-  await started.promise
-  const cleanup = (await hook.promise)()
-  opened.resolve({
-    url: 'unused',
-    clone: () => opened.promise,
-    dispose: async () => {
-      events.push('disposed')
-    },
-  })
-  await cleanup
-  expect(events).toEqual(['disposed'])
-  await body
-})
+test.each(['success', 'failure'])(
+  'timeout retires a pending clone and reports cleanup %s in the hook',
+  async (outcome) => {
+    const started = Promise.withResolvers<void>()
+    const opened = Promise.withResolvers<PostgresTestDatabase>()
+    const hook = Promise.withResolvers<() => Promise<void>>()
+    const error = new Error('cleanup failed')
+    const events: string[] = []
+    const template = Promise.resolve({
+      clone: () => {
+        started.resolve()
+        return opened.promise
+      },
+      dispose: () => Promise.resolve(),
+    })
+    const program = withPostgresClone(template, () =>
+      Effect.sync(() => {
+        events.push('used')
+      }),
+    )
+    const body = runPostgresTest(hook.resolve, Effect.andThen(program, program))
+    await started.promise
+    const cleanup = (await hook.promise)()
+    opened.resolve({
+      url: 'unused',
+      clone: () => opened.promise,
+      dispose: async () => {
+        events.push('disposed')
+        if (outcome === 'failure') throw error
+      },
+    })
+    const [result] = await Promise.allSettled([cleanup])
+    expect(result).toEqual(
+      outcome === 'failure' ? { status: 'rejected', reason: error } : { status: 'fulfilled', value: undefined },
+    )
+    expect(events).toEqual(['disposed'])
+    await body
+  },
+)
 
 test('test failures and independent interruptions still reject', async () => {
   const error = new Error('body error')
