@@ -35,6 +35,8 @@ import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-suppor
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import {
+  auditDecisionWorkerCount,
+  projectAuditDecisionRow,
   readProfitability,
   readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
@@ -1969,5 +1971,281 @@ test('evaluates compositeReversalDriftShadowCandidate on retained non-Xenon JEV_
     rejectedEntries: 1,
     rejectedByKind: { POST_OBSERVATION_REVERSAL: 1 },
     rejectedUnfilledEntries: 1,
+  })
+})
+
+test('audit parallelism respects available memory as well as cores and retained rows', () => {
+  const MiB = 1024 ** 2
+  expect(auditDecisionWorkerCount(24, 4, 512 * MiB)).toBe(0)
+  expect(auditDecisionWorkerCount(24, 4, 2048 * MiB)).toBe(2)
+  expect(auditDecisionWorkerCount(24, 1, 8192 * MiB)).toBe(0)
+  expect(auditDecisionWorkerCount(3, 4, 8192 * MiB)).toBe(0)
+  expect(auditDecisionWorkerCount(4, 16, 8192 * MiB)).toBe(4)
+  expect(auditDecisionWorkerCount(24, 16, 8192 * MiB)).toBe(8)
+})
+
+test('worker-pool readDecisions matches inline projectAuditDecisionRow across mixed JEV_V59 rows and rejects tampered payloads', async () => {
+  const { makeV59Response, v59SessionFixture } = await import('@/src/jev/v59-xenon-cutover.test-support')
+  const { buildV59XenonJevRequestFromEntryInput } = await import('@/src/jev/v59-xenon-candidate-request')
+  const { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } =
+    await import('@/src/jev/batch')
+  const { prepareJevTradingSignalBatch } = await import('@/src/jev/trading-signals')
+  const { makeJevEvaluationReceipt, JevOutcome } = await import('@/src/jev/evidence')
+  const { makeJevResolution, JevResolutionStatus } = await import('@/src/jev/resolution')
+  const { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } =
+    await import('@/src/jev/native.test-support')
+  const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
+  const { JevPurpose } = await import('@/src/jev/portfolio')
+  const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
+  const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
+  const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
+  const { canonicalHashV1Result } = await import('@/src/hash')
+  const { decideJevEntry } = await import('@/src/jev/decision')
+  const { matchedCommittedDecisionFixture } = await import('@/src/intraday-replay/matched-entry.test-support')
+  const { regularEquitySessions } = await import('@/src/market-hours')
+  const { jevPricingQuery } = await import('@/src/jev/runtime')
+  const { originatingXenonDecisionMinute } = await import('@/src/jev/xenon-signals')
+
+  const { calendar, sessionDate: date } = streamingFixtureRequest()
+  const openMs = Date.parse(regularEquitySessions(calendar).find((entry) => entry.date === date)!.openAt)
+
+  const makeDoc = async (kind: 'planned' | 'veto' | 'pure-no-trade' | 'corrupt', minute: number, seedHex: string) => {
+    const proto = candidateJevProtocolV59Document
+    const origin = originatingXenonDecisionMinute(minute, 2, proto) ?? minute
+    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+    const portfolio =
+      kind === 'planned' ? xenonOpeningPortfolioAt(observedAt) : Result.getOrThrow(flatJevPortfolioAt(observedAt))
+    const account = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, proto)
+    const values = (n: number) => Object.fromEntries(query.candidateSymbols.map((s) => [s, n]))
+    const raw = makeIntradayMomentumTestSnapshot(protocol, query, values(0.002), 100, values(1_000))
+    const { snapshot } = streamingFixtureFromRaw(
+      kind === 'planned'
+        ? {
+            ...raw,
+            trades: [
+              ...raw.trades.map((trade) => ({
+                ...trade,
+                eventAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+                ingestedAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+              })),
+              ...raw.trades.map((trade) => ({
+                ...trade,
+                sourceOffset: String(Number(trade.sourceOffset) + raw.trades.length),
+              })),
+            ],
+            bars: raw.bars.map((bar) => ({
+              ...bar,
+              close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
+            })),
+          }
+        : { ...raw, bars: raw.bars.map((bar) => ({ ...bar, close: 100.2, volume: 5000 })) },
+      query,
+    )
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      account,
+      observedAt,
+      openMs,
+      true,
+      kind !== 'pure-no-trade',
+    )
+    const draft = nativeJevCycleDraft(protocol, calendar, account, seedHex.repeat(64))
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        ...(kind === 'planned' ? { equityShortEligibility } : {}),
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(obs.payload))
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+    const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const requestedIndices = prepared.plan.candidates
+      .map((c, idx) => (c.status === JevCandidatePlanStatus.Requested ? idx : -1))
+      .filter((idx) => idx >= 0)
+    const candidates = prepared.plan.candidates.map((candidate, idx) => {
+      if (candidate.status === JevCandidatePlanStatus.Excluded) {
+        return { status: JevCandidateResultStatus.Excluded, symbol: candidate.symbol }
+      }
+      const req = candidate.request
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+      const v59Req = built.jevRequest as Parameters<typeof makeV59Response>[0]
+      const startedAt = new Date(Date.parse(observedAt) + 10).toISOString()
+      const completedAt = new Date(Date.parse(observedAt) + 100).toISOString()
+      const handoffMaterial = {
+        schemaVersion: 'bayn.entry-handoff.v6' as const,
+        requestId: req.requestId,
+        inputHash: req.requestHash,
+        visualRequestHash: built.chartHash,
+        recordedAt: startedAt,
+        disposition: { status: 'READY' as const, jevRequest: v59Req, jevRequestHash: built.jevRequestHash },
+      }
+      const handoff = { ...handoffMaterial, handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)) }
+      const v59Resp =
+        kind === 'veto' && idx === requestedIndices[0]
+          ? makeV59Response(v59Req, { exhaustionChase: 0.9 })
+          : makeV59Response(v59Req)
+      const jev = {
+        status: 'RECEIVED' as const,
+        inference: {
+          requestHash: built.jevRequestHash,
+          responseHash: Result.getOrThrow(canonicalHashV1Result(v59Resp)),
+          startedAt,
+          completedAt,
+          response: v59Resp,
+        },
+      }
+      const receipt = Result.getOrThrow(
+        makeJevEvaluationReceipt(req, {
+          schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+          requestId: req.requestId,
+          startedAt,
+          completedAt,
+          outcome: { status: JevOutcome.Completed, completion: { handoff, completedAt, jev } },
+        }),
+      )
+      const resolution = Result.getOrThrow(
+        makeJevResolution(req, receipt, {
+          schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+          requestId: req.requestId,
+          status: JevResolutionStatus.Recorded,
+          receiptHash: receipt.receiptHash,
+        }),
+      )
+      return {
+        status: JevCandidateResultStatus.Resolved,
+        symbol: candidate.symbol,
+        requestId: req.requestId,
+        receipt,
+        resolution,
+      }
+    })
+    const decidedAt = new Date(Date.parse(observedAt) + 200).toISOString()
+    const batchResult = Result.getOrThrow(
+      makeJevBatchResult(prepared.plan, {
+        schemaVersion: 'bayn.jev-batch-result.v1',
+        batchId: prepared.plan.batchId,
+        completedAt: decidedAt,
+        candidates,
+      }),
+    )
+    const evidenceObj = { observation: obs.payload, batchPlan: prepared.plan, batchResult, decidedAt }
+    const target = Result.getOrThrow(decideJevEntry(evidenceObj))
+    const pricing =
+      kind === 'planned' && target.selectedSymbols.length > 0
+        ? streamingFixtureFromRaw(
+            snapshot,
+            Result.getOrThrow(jevPricingQuery(draft, protocol, calendar, decidedAt, target.selectedSymbols)),
+          ).snapshot
+        : snapshot
+    const committed = await Effect.runPromise(
+      matchedCommittedDecisionFixture(
+        { observation: obs, snapshot, portfolio, protocol, draft },
+        evidenceObj,
+        '100000000000',
+        pricing,
+        kind === 'planned' ? 6 : 3,
+        1,
+      ),
+    )
+    const doc = (() => {
+      if (kind !== 'corrupt') return committed
+      if (committed.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7') {
+        throw new Error('Expected native Jev entry target for corrupt test row')
+      }
+      return {
+        ...committed,
+        strategyDecision: {
+          ...committed.strategyDecision,
+          evidence: {
+            ...committed.strategyDecision.evidence,
+            observation: {
+              ...committed.strategyDecision.evidence.observation,
+              cycleId: 'f'.repeat(64),
+            },
+          },
+        },
+      }
+    })()
+    return {
+      account,
+      row: {
+        source: 'entry' as const,
+        key: committed.bindings.cycleId,
+        cycle_id: committed.bindings.cycleId,
+        decision_hash: committed.contentHash,
+        created_at: new Date(committed.createdAt),
+        document_json: JSON.stringify(doc),
+      },
+    }
+  }
+
+  const built = [
+    await makeDoc('planned', 45, '1'),
+    await makeDoc('veto', 2, '2'),
+    await makeDoc('pure-no-trade', 5, '3'),
+    await makeDoc('corrupt', 6, '4'),
+  ]
+  const account = built[0]!.account
+  const rows = built.map((item) => item.row)
+  const refs = rows.map(({ document_json: _json, ...ref }) => ref)
+  const inline = rows.map((row) => projectAuditDecisionRow(row, account, date))
+
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (q.startsWith('WITH cycles')) return Effect.succeed(refs)
+        if (q.includes('AS document_json')) return Effect.succeed(rows)
+        if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+
+  const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const session = Result.getOrThrow(decodeAuditInput(input)).sessions[0]!
+  expect(session.entries).toEqual(inline.flatMap((p) => p.entries))
+  expect(session.skippedEntries ?? []).toEqual(inline.flatMap((p) => p.skippedEntries))
+  expect(session.jevEvaluations ?? []).toEqual(inline.flatMap((p) => p.jevEvaluations))
+  expect(session.unverifiedDecisions).toBe(1)
+  expect(session.entries.length).toBe(1)
+  expect((session.skippedEntries ?? []).length).toBeGreaterThanOrEqual(2)
+  expect((session.jevEvaluations ?? []).length).toBeGreaterThanOrEqual(2)
+
+  // Ensure worker-pool path also rejects a disappeared row with AuditScopeError.
+  const missingSql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (q.startsWith('WITH cycles')) return Effect.succeed(refs)
+        if (q.includes('AS document_json')) return Effect.succeed(rows.slice(0, 3))
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const missingErr = await Effect.runPromise(
+    Effect.flip(readTimedProfitability(missingSql, account, [date], BrokerEnvironment.Sandbox)),
+  )
+  expect(missingErr).toMatchObject({
+    _tag: 'AuditScopeError',
+    message: `Retained decisions disappeared during audit for ${date}`,
   })
 })

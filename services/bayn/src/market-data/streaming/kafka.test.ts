@@ -33,6 +33,7 @@ import {
 import { makeNativeArrivalJournal, type NativeArrivalCapture, type NativeArrivalEnd } from './native-arrival-journal'
 import { advanceHistoricalMarketCursor, createHistoricalMarketCursor, type HistoricalMarketCursor } from './historical'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
+import { intradayEquityClockSession } from '../intraday/time'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot } from './snapshot'
@@ -3261,5 +3262,103 @@ describe('Kafka bootstrap and scoped consumption', () => {
       Consumer.prototype.consume = originalConsume
       Consumer.prototype.close = originalClose
     }
+  })
+
+  test('historical bars preserve durable dispositions and only changes to retained bars wake readers', async () => {
+    await program(
+      Effect.gen(function* () {
+        const rthOpen = Date.parse('2026-09-11T13:30:00.000Z')
+        const availableMs = rthOpen + 400 * 60_000
+        yield* TestClock.setTime(availableMs)
+        const barRecord = (offset: number, eventMs: number, ingestMs: number): KafkaConsumedRecord => {
+          const eventTs = new Date(eventMs).toISOString()
+          return {
+            topic: universe.topics.bars,
+            partition: 0,
+            offset: String(offset),
+            timestampMs: ingestMs,
+            leaderEpoch: 1,
+            ...decodeKafkaTransportValue(
+              Buffer.from(
+                JSON.stringify({
+                  provider: 'alpaca',
+                  feed: 'iex',
+                  delayClass: 'real_time_exchange_only',
+                  marketSession: intradayEquityClockSession(eventTs),
+                  channel: 'bars',
+                  symbol: 'AAPL',
+                  eventTs,
+                  ingestTs: new Date(ingestMs).toISOString(),
+                  version: 2,
+                  isFinal: true,
+                  payload: { o: 100, h: 101, l: 99, c: 100.5, v: 10, vw: 100, n: 1, t: eventTs },
+                }),
+                'utf8',
+              ),
+              true,
+              true,
+            ),
+          }
+        }
+        const seedBars = Array.from({ length: 391 }, (_, minute) =>
+          barRecord(minute, rthOpen + minute * 60_000, rthOpen + minute * 60_000 + 61_000),
+        )
+        const priorDayOpen = Date.parse('2026-09-10T13:30:00.000Z')
+        const droppedBars = Array.from({ length: 10 }, (_, minute) =>
+          barRecord(391 + minute, priorDayOpen + minute * 60_000, availableMs),
+        )
+        const transport = new FakeTransport()
+        const bounds = positions('0').map((position) =>
+          position.topic === universe.topics.bars ? { ...position, offset: '402' } : position,
+        )
+        transport.offsets = async (topics, timestamp) =>
+          (timestamp === -1n ? bounds : positions('0')).filter((position) => topics.includes(position.topic))
+        transport.drained = bounds
+        const captured: NativeArrivalObservation[] = []
+        const reasons: MarketChangeReason[] = []
+        const ready = yield* Deferred.make<void>()
+        const retainedRevision = barRecord(401, rthOpen, availableMs)
+        for (const record of [...seedBars, ...droppedBars, droppedBars[9]!, retainedRevision]) transport.send(record)
+        const projection = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => transport,
+          undefined,
+          () =>
+            Effect.succeed({
+              flush: Effect.void,
+              observe: (observation) =>
+                Effect.sync(() => {
+                  captured.push(observation)
+                }),
+              status: () => ({
+                captureId: '0'.repeat(64),
+                status: 'RECORDING',
+                observedConsumerSequence: captured.length,
+                durableConsumerSequence: 0,
+                queuedCompressedBytes: 0,
+                failure: null,
+                failureSnapshot: null,
+              }),
+            }),
+          {
+            changed: (reason) =>
+              Effect.sync(() => {
+                reasons.push(reason)
+                if (reason === MarketChangeReason.Ready) Deferred.doneUnsafe(ready, Exit.void)
+              }),
+          },
+        )
+        yield* Deferred.await(ready)
+        while (captured.length < 403) yield* Effect.yieldNow
+        expect(captured.slice(0, 401).every((item) => item.disposition === CaptureDisposition.Accepted)).toBe(true)
+        expect(captured[401]).toMatchObject({ disposition: CaptureDisposition.Ignored, projectionSequence: 401 })
+        expect(captured[402]).toMatchObject({ disposition: CaptureDisposition.Accepted, projectionSequence: 402 })
+        expect(reasons.filter((reason) => reason === MarketChangeReason.Data)).toHaveLength(392)
+        const cut = yield* projection.read
+        expect(cut.projection.bars.get('AAPL')).toHaveLength(392)
+        expect(cut.projection.offsets.get(`${universe.topics.bars}:0`)).toBe('401')
+      }),
+    )
   })
 })

@@ -14,7 +14,7 @@ import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
 import { makeV4Shadow, v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
-import { buildXenonShadowDay, xenonShadowPolicy } from './xenon-shadow'
+import { buildXenonShadowDay } from './xenon-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
@@ -334,6 +334,7 @@ describe('overnight fee refresh', () => {
       overnightCash: { reconciledAt: due, cashMicros: '100000000000' },
     }
     const xenonShadowDay = buildXenonShadowDay({
+      strategyProtocol: jevPrograms.JEV_V59.strategyProtocol,
       accountId: '11111111-1234-4234-8123-000000000001',
       analyzed: {
         date: sessionDate,
@@ -428,6 +429,20 @@ describe('overnight fee refresh', () => {
       intraday: baseIntraday,
       xenonShadowDay,
     }))
+    const archivedPolicy = '48e419a13f1cb969c10fd204d1edca86eb67b96e43fd8666143cea91e470dd87'
+    const archiveKey = 'xenonShadow:' + archivedPolicy
+    const archived = {
+      session: '2026-12-11',
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      blocked: 'evidence',
+    } as const
+    const prior = { policy: archivedPolicy, observations: [{ sessionDate: archived.session }] }
+    state.set(archiveKey, prior)
+    state.set(archiveKey + ':' + archived.session, archived)
+    state.set('xenonShadowDay:' + archived.session, { sessionDate: archived.session, policy: archivedPolicy })
+    state.set('latestXenonShadow', archived)
+    expect((await handlers.status(ctx)).xenonShadow).toBeNull()
     await handlers.ensureScheduled(ctx)
     setNow(Date.parse(due))
     expect((await refresh()).error).toBeNull()
@@ -443,7 +458,13 @@ describe('overnight fee refresh', () => {
       compounding: { status: 'blocked', sessions: 0, latestSnapshot: null },
     })
     expect(await handlers.xenonShadowResult(ctx, { session: sessionDate })).toEqual(status.xenonShadow)
-    expect(state.has('xenonShadow:' + xenonShadowPolicy.hash)).toBe(true)
+    expect(state.has('xenonShadow:' + xenonShadowDay.policy)).toBe(true)
+
+    expect(state.get(archiveKey)).toEqual(prior)
+    expect(await handlers.xenonShadowResult(ctx, { session: archived.session })).toEqual(archived)
+    expect(status.xenonShadow).toMatchObject({
+      v59PairedSummary: { totalSessions: 1, pairedMeasuredSessions: 0, partialOrIncompleteSessions: 1 },
+    })
 
     // Corrupted xenonShadow track must isolate failure without breaking scorecard settlement.
     const badHarness = start(async () => ({
@@ -453,7 +474,7 @@ describe('overnight fee refresh', () => {
       xenonShadowDay,
     }))
     await badHarness.handlers.ensureScheduled(badHarness.ctx)
-    badHarness.state.set('xenonShadow:' + xenonShadowPolicy.hash, { corrupted: true })
+    badHarness.state.set('xenonShadow:' + xenonShadowDay.policy, { corrupted: true })
     badHarness.setNow(Date.parse(due))
     expect((await badHarness.refresh()).error).toBeNull()
     expect((await badHarness.handlers.status(badHarness.ctx)).xenonShadow).toEqual({

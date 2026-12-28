@@ -37,6 +37,7 @@ from bayn_research.jev.compound_stack_w2 import (
     replay_compound_portfolio,
     resolve_session_close_minutes,
     simulate_compound_outcome,
+    validate_session_close_minutes,
 )
 from bayn_research.jev.hft_ofi_microstructure import (
     EXPECTED_COMPOUND_MANIFEST_SHA256,
@@ -656,15 +657,18 @@ def measure_empirical_gap_distribution(
     close_mins: Mapping[str, int],
 ) -> dict[str, Any]:
     """Measure observed replay stop-gaps AND full 4-month live IEX 1m consecutive bar gaps."""
+    resolved_close_mins = validate_session_close_minutes(oos_dates, close_mins)
     replay_gaps: list[tuple[float, str, str, str]] = []
     for d in oos_dates:
         for p in v54_proposals.get(d, ()):
+            if p.session_date != d:
+                raise ValueError(f"Proposal {p.proposal_id!r} has session_date={p.session_date!r} inside bucket {d!r}")
             out, skip = simulate_compound_outcome(
                 p,
                 rth_bars.get((p.symbol, d)),
                 base_cfg,
                 breadth_by_date_minute=breadth_map,
-                session_close_minute=close_mins.get(d, 390),
+                session_close_minute=resolved_close_mins[d],
             )
             if out is not None and skip is None and out.is_stop:
                 replay_gaps.append((out.stop_gap_bps, d, p.symbol, out.exit_reason))

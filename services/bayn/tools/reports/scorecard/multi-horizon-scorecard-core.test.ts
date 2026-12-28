@@ -680,6 +680,14 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       partialFillRate: null,
       ordersPerFilledIntent: null,
       replaceChurnRatio: null,
+      postedFeeDebitMicros: null,
+      postedCoinCostMicros: null,
+      pendingPostedFeeCount: null,
+      unverifiedFeeDateCount: null,
+      observedFeeMicros: null,
+      cryptoCashAccrualsUnverified: null,
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
     },
     byStrategySymbol: [],
   })
@@ -1033,6 +1041,227 @@ test('deduplicates multi-session filled intents using windowFilledIntents and av
               { strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 },
             ],
           },
+        },
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('includes session-level posted broker fees in execution quality totals and markdown even when fills.fee_micros is zero', () => {
+  const fillSlippage = [
+    {
+      sessionDate: '2026-12-23',
+      symbol: 'NVDA',
+      side: OrderSide.Buy,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+      fillCount: 19,
+      totalNotionalMicros: '229771500000',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 19,
+      limitPriceImprovementBps: 0.5,
+      limitPriceImprovementMicros: 11_488_575,
+      limitBenchmarkNotionalMicros: 229_771_500_000,
+      referenceBenchmarkFillCount: 19,
+      referenceSlippageBps: 0.2,
+      referenceSlippageMicros: 4_595_430,
+      referenceBenchmarkNotionalMicros: 229_771_500_000,
+      fillFeeBps: 0,
+    },
+    {
+      sessionDate: '2026-12-24',
+      symbol: 'QQQ',
+      side: OrderSide.Sell,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+      fillCount: 9,
+      totalNotionalMicros: '167549970000',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 9,
+      limitPriceImprovementBps: 0,
+      limitPriceImprovementMicros: 0,
+      limitBenchmarkNotionalMicros: 167_549_970_000,
+      referenceBenchmarkFillCount: 9,
+      referenceSlippageBps: 0.1,
+      referenceSlippageMicros: 1_675_499.7,
+      referenceBenchmarkNotionalMicros: 167_549_970_000,
+      fillFeeBps: 0,
+    },
+  ]
+  const noCrypto = { postedCoinCostMicros: '0', cryptoFeeCount: 0 }
+  const postedFees = [
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, ...noCrypto },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, ...noCrypto },
+  ]
+  const result = score({
+    intraday: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [], postedFees },
+  })
+  const reversed = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage,
+      orderChurn: [],
+      postedFees: postedFees.toReversed(),
+    },
+  })
+  expect(Result.getOrThrow(renderScorecardJson(reversed))).toBe(Result.getOrThrow(renderScorecardJson(result)))
+  expect(result.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: '4120000',
+    pendingPostedFeeCount: 0,
+    observedFeeMicros: '4120000',
+    cryptoCashAccrualsUnverified: false,
+    totalFeeMicros: '4120000',
+  })
+  expect(result.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
+  expect(renderScorecardMarkdown(result)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12)')
+
+  const combined = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [{ ...fillSlippage[0], totalFillFeeMicros: '1000000', fillFeeBps: 0.04352 }],
+      orderChurn: [],
+      postedFees: [
+        { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 2, ...noCrypto },
+        { sessionDate: '2026-12-25', postedFeeDebitMicros: '-500000', pendingFeeCount: 0, ...noCrypto },
+      ],
+    },
+  })
+  expect(combined.executionQuality).toMatchObject({
+    observedSessions: 1,
+    firstSession: '2026-12-23',
+    lastSession: '2026-12-23',
+    summary: {
+      totalFillFeeMicros: '1000000',
+      postedFeeDebitMicros: '2000000',
+      pendingPostedFeeCount: 2,
+      unverifiedFeeDateCount: 1,
+      avgTotalFeeBps: null,
+      observedFeeMicros: '3000000',
+      totalFeeMicros: null,
+    },
+  })
+  expect(renderScorecardMarkdown(combined)).toContain(
+    'fee rate unavailable (direct $1.00, posted $2.00, 2 pending, 1 unverified fee date)',
+  )
+
+  const missingSource = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 1,
+      fillSlippage: [fillSlippage[0]],
+      orderChurn: [],
+      postedFees: [{ ...postedFees[0], cryptoFeeCount: null }],
+    },
+  })
+  expect(missingSource.executionQuality?.summary).toMatchObject({
+    unverifiedFeeDateCount: 1,
+    observedFeeMicros: '2390000',
+    totalFeeMicros: null,
+    cryptoCashAccrualsUnverified: true,
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(missingSource)).toContain(
+    'observed fees $2.39, fee rate unavailable (direct $0.00, posted $2.39, 1 unverified fee date, crypto cash accruals unverified)',
+  )
+
+  const mixed = (cryptoFeeCount: number) =>
+    score({
+      intraday: [],
+      executionQuality: {
+        windowSessions: 1,
+        fillSlippage: [fillSlippage[0], { ...fillSlippage[0], symbol: 'BTC/USD' }],
+        orderChurn: [],
+        postedFees: [{ ...postedFees[0], cryptoFeeCount }],
+      },
+    }).executionQuality?.summary
+  for (const count of [0, 18, 19]) {
+    expect(mixed(count)).toMatchObject({
+      observedFeeMicros: '2390000',
+      unverifiedFeeDateCount: count === 19 ? 0 : 1,
+      cryptoCashAccrualsUnverified: true,
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
+    })
+  }
+
+  const oneSessionWithDelayedFee = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 1,
+      fillSlippage: [{ ...fillSlippage[0], sessionDate: '2026-10-22' }],
+      orderChurn: [
+        {
+          sessionDate: '2026-10-22',
+          symbol: 'BTC/USD',
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+          orderCount: 2,
+          filledOrders: 1,
+          canceledOrders: 1,
+          expiredOrders: 0,
+          rejectedOrders: 0,
+          partiallyExecutedOrders: 0,
+          intentOrderCount: 2,
+          filledIntents: 1,
+          cancelRatio: 0.5,
+          partialFillRate: 0,
+          ordersPerFilledIntent: 2,
+        },
+      ],
+      postedFees: [
+        { sessionDate: '2026-10-22', postedFeeDebitMicros: '144240000', pendingFeeCount: 0, ...noCrypto },
+        { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0, ...noCrypto },
+      ],
+    },
+  })
+  expect(oneSessionWithDelayedFee.executionQuality).toMatchObject({
+    windowSessions: 1,
+    observedSessions: 1,
+    firstSession: '2026-10-22',
+    lastSession: '2026-10-22',
+    summary: {
+      filledIntents: 1,
+      ordersPerFilledIntent: 2,
+      postedFeeDebitMicros: '294630000',
+      observedFeeMicros: '294630000',
+      totalFeeMicros: null,
+      unverifiedFeeDateCount: 1,
+      avgTotalFeeBps: null,
+    },
+  })
+  expect(renderScorecardMarkdown(oneSessionWithDelayedFee)).toContain('Execution quality (1/1 sessions):')
+
+  const legacy = score({
+    intraday: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [] },
+  })
+  expect(legacy.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: null,
+    pendingPostedFeeCount: null,
+    totalFeeMicros: null,
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(legacy)).toContain('avg direct fill fee 0.0000 bp (posted fees unread)')
+
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        intraday: [],
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: [],
+          postedFees: [
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, ...noCrypto },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, ...noCrypto },
+          ],
         },
       }),
     ),

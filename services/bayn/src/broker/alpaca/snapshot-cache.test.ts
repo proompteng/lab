@@ -3621,6 +3621,23 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     )
   })
 
+  test('a later broker correction to a replaced stop invalidates a warm capture', async () => {
+    const { read } = nestedOnly(OrderStatus.New, (prior, pass) =>
+      pass <= 2 ? prior : { ...prior, replacedBy: 'another-order' },
+    )
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+        yield* TestClock.adjust(1_000)
+        const startedAt = yield* currentUtcInstant
+        const result = yield* capture(read, { generation: 3, startedAt }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(result)).toBe(true)
+      }),
+    )
+  })
+
   test('rejects a wrong, unrelated, filled or changing direct predecessor', async () => {
     for (const tamper of [
       { brokerOrderId: 'other' },
@@ -4109,6 +4126,7 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     ).key
     const feeCounts = new Map([[feeKey, 1]])
     const source = fixture({ fees })
+    let streaming = false
     const read: BrokerReadShape = {
       ...source.read,
       fillActivities: () => Effect.die('unexpected REST fill read'),
@@ -4116,6 +4134,7 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         Effect.map((observedAt) => ({
           version: 'v1',
           feeVersion: 'fee-v1',
+          ...(streaming ? { sessionEvidence: 'stable-stream-session' } : {}),
           fills: [],
           feeCounts,
           evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
@@ -4149,8 +4168,16 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         expect(Result.isFailure(yield* observe(5).pipe(Effect.result))).toBe(true)
         source.failAccount(undefined)
         // Generation 6 after error MUST re-read REST fees rather than serving stale verifiedFees.
+        streaming = true
         yield* observe(6)
         expect(source.calls.filter((call) => call === 'fees')).toHaveLength(3)
+        // REST can correct a fee before Activity SSE moves its cursor.
+        fees[0] = { ...fees[0]!, netAmountMicros: '-20000' }
+        const correction = yield* observe(8).pipe(Effect.result)
+        expect(correction).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        })
       }),
     )
   })

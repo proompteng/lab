@@ -14,6 +14,7 @@ import {
 import {
   ExecutionQualityFillSlippageRow,
   ExecutionQualityOrderChurnRow,
+  ExecutionQualityPostedFeeRow,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 export const executionQualityWindowSessions = 30
@@ -86,6 +87,8 @@ export const readExecutionQuality = (
 
       // Use sargable predicates (avoid `($1 IS NULL OR account_id = $1)`) so PostgreSQL pushes
       // `account_id` into the underlying view scans, and materialize `recent_sessions` once.
+      // Exclude fee-only dates from `recent_sessions` so delayed/settlement-only postings never
+      // displace execution sessions in a bounded window.
       const recentSessionRows = yield* (
         accountId === undefined
           ? sql`
@@ -117,11 +120,65 @@ export const readExecutionQuality = (
       ).pipe(decodeRows(RecentSessionRow))
 
       const recentDates = recentSessionRows.map((row) => row.sessionDate)
+      const oldestExecutionDate = recentDates.at(-1)
+      // This is a retrospective statement. Observation time bounds visibility, never the trade date.
+      // Migration 0130 only permits canonical UTC source times on crypto. Strip fractional seconds
+      // before converting so PostgreSQL's microsecond rounding cannot cross local midnight.
+      const accountScope = accountId === undefined ? sql.literal('TRUE') : sql.in('account_id', [accountId])
+      const postedFees = yield* sql`
+        WITH fee_rows AS (
+          SELECT f.account_id, f.first_observed_at, f.posted_at, f.net_amount_micros, f.coin_cost_basis_micros,
+            coalesce(
+              ((left(f.read_evidence->>'sourceCreatedAt', 19) || 'Z')::timestamptz AT TIME ZONE 'America/New_York')::date,
+              f.fee_date
+            ) AS session_date,
+            f.read_evidence->>'sourceCreatedAt' AS source_time,
+            (f.data ? 'coinDebit' OR f.data->>'cryptoCashFee' = 'true')
+              AND f.read_evidence->>'sourceCreatedAt' IS NULL AS missing_source
+          FROM public.broker_fee_accounting AS f
+          WHERE f.first_observed_at <= transaction_timestamp() AND ${accountScope}
+        ), coin_accruals AS (
+          -- View 0102 also contains unmatched statement residuals. Remove each copy once,
+          -- retaining its authoritative statement date and full posting timestamp below.
+          SELECT account_id, effective_at, cost_basis_micros, posted
+          FROM public.broker_inventory_debits
+          WHERE effective_at <= transaction_timestamp() AND cost_basis_micros > 0 AND ${accountScope}
+          EXCEPT ALL
+          SELECT account_id, first_observed_at, coin_cost_basis_micros, posted_at IS NOT NULL
+          FROM fee_rows WHERE coin_cost_basis_micros > 0
+        ), charges AS (
+          SELECT session_date, -net_amount_micros AS cash_micros, coin_cost_basis_micros AS coin_micros,
+            posted_at IS NOT NULL AND posted_at <= transaction_timestamp() AS posted, source_time, missing_source
+          FROM fee_rows
+          UNION ALL
+          -- The inventory view exposes an effective date, not a verified execution timestamp.
+          SELECT (effective_at AT TIME ZONE 'America/New_York')::date, 0, cost_basis_micros, posted, NULL, true
+          FROM coin_accruals
+        ), recent_fee_dates AS (
+          SELECT session_date,
+            coalesce(sum(cash_micros) FILTER (WHERE posted), 0)::numeric(39, 0)::text AS "postedFeeDebitMicros",
+            coalesce(sum(coin_micros) FILTER (WHERE posted), 0)::numeric(39, 0)::text AS "postedCoinCostMicros",
+            count(*) FILTER (WHERE NOT posted)::integer AS "pendingFeeCount",
+            CASE WHEN bool_or(missing_source) THEN NULL ELSE count(source_time)::integer END AS "cryptoFeeCount"
+          FROM charges
+          WHERE session_date BETWEEN ${oldestExecutionDate ?? '-infinity'}::date AND ${asOfDate}::date
+          GROUP BY session_date
+          ORDER BY session_date DESC
+          -- With executions, retain all later fee-only dates without displacing a fill.
+          LIMIT ${oldestExecutionDate === undefined ? windowSessions : null}
+        )
+        SELECT to_char(session_date, 'YYYY-MM-DD') AS "sessionDate",
+          "postedFeeDebitMicros", "postedCoinCostMicros", "pendingFeeCount", "cryptoFeeCount"
+        FROM recent_fee_dates
+        ORDER BY session_date
+      `.pipe(decodeRows(ExecutionQualityPostedFeeRow))
+
       if (recentDates.length === 0) {
         return {
           windowSessions,
           fillSlippage: [],
           orderChurn: [],
+          postedFees,
           windowFilledIntents: {
             overall: 0,
             byStrategySymbol: [],
@@ -315,6 +372,7 @@ export const readExecutionQuality = (
         windowSessions,
         fillSlippage,
         orderChurn,
+        postedFees,
         windowFilledIntents: {
           overall: overallFilledIntents,
           byStrategySymbol: byStrategySymbolFilledIntents,

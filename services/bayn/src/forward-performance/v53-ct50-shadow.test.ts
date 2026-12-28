@@ -463,6 +463,7 @@ test('the scheduled daily refresh retains CT50 by session without changing the P
             windowSessions: 30,
             fillSlippage: [],
             orderChurn: [],
+            postedFees: [],
             windowFilledIntents: { overall: 0, byStrategySymbol: [] },
           },
         },

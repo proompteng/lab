@@ -220,6 +220,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     isXenon && xenonParity !== null
       ? buildXenonShadowDay({
           accountId: daily.intradayAccountId,
+          strategyProtocol: daily.strategyProtocol,
           analyzed: analyzedSession,
           parity: xenonParity,
           shadowComparison: 'shadowComparison' in scorecard ? (scorecard.shadowComparison ?? null) : null,

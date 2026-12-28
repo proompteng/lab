@@ -200,8 +200,7 @@ export const computeExecutionAdvanceDeadline = (
       const evidence = result.closedEntryWindow
       const session = selectIntradayExecutionSession(evidence.calendar, evidence.executionPolicy, observedAt)
       if (session !== undefined) {
-        const eligibleAt = firstIntradayObservationAtMs(session, evidence.executionPolicy)
-        if (eligibleAt > now) add(eligibleAt, ExecutionDeadlineReason.Eligibility)
+        add(firstIntradayObservationAtMs(session, evidence.executionPolicy), ExecutionDeadlineReason.Eligibility)
       }
     } else if (result.outcome === 'ALREADY_TERMINAL' && result.readiness !== undefined) {
       add(Date.parse(result.readiness.availableAt), ExecutionDeadlineReason.Eligibility)
