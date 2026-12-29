@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Effect, Exit, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { restoreJevObservation, verifiedObservationSnapshot } from '../../jev/observation'
 import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
@@ -7,7 +8,12 @@ import { fixtureStreamingReference } from '../../testing/streaming-market-fixtur
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
 import type { CycleDecisionDocument } from '../../shadow-decision-contract'
 import { persistenceDocumentFixture } from '../../system-assessment/decision-persistence.test-support'
-import { verifyDecisionBindingEvidence } from './reconciliation-cache'
+import { reconciliationResultAt } from '../observe-composition-harness.test-support'
+import {
+  reconciliationForPreparation,
+  reconciliationReusableUntil,
+  verifyDecisionBindingEvidence,
+} from './reconciliation-cache'
 
 const makeCapturingMarketData = () => {
   const seenSnapshots: Parameters<IntradayMarketDataService['verifyReference']>[0][] = []
@@ -117,5 +123,45 @@ describe('verifyDecisionBindingEvidence identity parity', () => {
       expect(exit.cause.reasons[0].error.failure).toBe('contract')
     }
     expect(capture.seenSnapshots).toHaveLength(0)
+  })
+})
+
+describe('reconciliation cache ET trading-date rollover', () => {
+  test('invalidates cached and preflight reconciliation passes across ET midnight rollover', async () => {
+    // 2026-09-05T03:59:59.000Z is 2026-09-04 23:59:59 EDT (same ET trading day).
+    const beforeMidnight = '2026-09-05T03:59:59.000Z'
+    const beforeMidnightMs = Date.parse(beforeMidnight)
+    // 2026-09-05T04:00:00.000Z is 2026-09-05 00:00:00 EDT (next ET trading day).
+    const afterMidnight = '2026-09-05T04:00:00.000Z'
+    const afterMidnightMs = Date.parse(afterMidnight)
+
+    const cached = reconciliationResultAt(beforeMidnight)
+    const authority = cached.riskContext.authority
+    if (authority === null) throw new Error('Expected authority in reconciliation fixture')
+
+    expect(cached.riskContext.tradingDate).toBe('2026-09-04')
+    expect(reconciliationReusableUntil(cached, beforeMidnightMs, 30_000, authority)).toBe(beforeMidnightMs + 30_000)
+    expect(reconciliationReusableUntil(cached, afterMidnightMs, 30_000, authority)).toBeUndefined()
+
+    const refreshed = reconciliationResultAt(afterMidnight)
+    let refreshCalls = 0
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(afterMidnightMs)
+        const cache = yield* reconciliationForPreparation(
+          cached,
+          Effect.sync(() => {
+            refreshCalls += 1
+            return refreshed
+          }),
+          Effect.succeed(authority),
+          30_000,
+        )
+        return yield* cache.read
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+
+    expect(refreshCalls).toBe(1)
+    expect(result).toBe(refreshed)
   })
 })

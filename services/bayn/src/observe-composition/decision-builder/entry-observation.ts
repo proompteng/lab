@@ -13,8 +13,13 @@ import {
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
-import { isJevProtocolV59, isXenonProtocol } from '../../jev/protocol-features'
+import { hasPostStopCooldownProtocol, isJevProtocolV59, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
+import {
+  filterSessionStoppedSidesForSession,
+  isSideInPostStopCooldown,
+  postStopCooldownWindowForProtocol,
+} from '../../jev/session-stop-cooldown'
 import {
   compileJevEntry,
   JevAwaitingEvidence,
@@ -59,6 +64,11 @@ import {
  * risk-expiry collapse during dispatch/broker RTT (e.g. Dec 24 TSLA #2 entered with 1,002ms left).
  */
 export const MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS = 2_000 as const
+
+const entryCooldownSessionDate = (cycle: ObserveDecisionInput<unknown>['cycle'], timestamp: string): string =>
+  cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
+    ? accountTradingDate(timestamp)
+    : cycle.identity.executionSessionDate
 
 export const prepareObserveDecisionReads = <R>(
   input: ObserveDecisionInput<R>,
@@ -252,7 +262,10 @@ export const readObserveDecisionFacts = <R>(
         message: 'Unresolved broker mutations prevent Jev entry',
       })
     const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
-    const stoppedSides = reconciliation.sessionStoppedSides ?? []
+    const stoppedSides = filterSessionStoppedSidesForSession(
+      reconciliation.sessionStoppedSides,
+      entryCooldownSessionDate(input.cycle, evaluatedAt),
+    )
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
@@ -458,8 +471,15 @@ export const compileObserveStrategyDecision = <R>(
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
     const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
+    const refreshedSessionDate = entryCooldownSessionDate(
+      input.cycle,
+      reconciliation.brokerState.reconciliation.reconciledAt,
+    )
+    const refreshedStoppedSides = filterSessionStoppedSidesForSession(
+      reconciliation.sessionStoppedSides,
+      refreshedSessionDate,
+    )
     if (reconciliation !== initialFacts.reconciliation) {
-      const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
       yield* Effect.fromResult(
         decodeJevPortfolio({
           purpose: JevPurpose.Entry,
@@ -487,6 +507,26 @@ export const compileObserveStrategyDecision = <R>(
         component: 'strategy',
         operation: 'current-decision',
         message: 'Selected symbol position opened during Jev inference',
+      })
+    if (
+      reconciliation !== initialFacts.reconciliation &&
+      hasPostStopCooldownProtocol(protocol) &&
+      decision.selectedSymbols.some((symbol) => {
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan === undefined) return false
+        const side = isShortExitPlan(plan) ? 'SHORT' : 'LONG'
+        return isSideInPostStopCooldown(
+          refreshedStoppedSides,
+          symbol,
+          side,
+          postStopCooldownWindowForProtocol(protocol, reconciliation.brokerState.reconciliation.reconciledAt),
+        )
+      })
+    )
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Selected symbol entered post-stop cooldown during Jev inference',
       })
     yield* Effect.fromResult(
       requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
