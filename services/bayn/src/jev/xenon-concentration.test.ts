@@ -143,9 +143,11 @@ test('uses the next eligible independent core and ETF beside a pinned fill witho
         blocked === 'stopped' ? [{ symbol: 'AMZN', side: 'LONG', stoppedAt: xenonTestSession.at(55) }] : [],
       closeAtMinute: (symbol, minute) => {
         if (symbol === 'NVDA') return path(3, '++++++++', minute)
-        if (symbol === 'MSFT') return path(2.5, '+++++++-', minute)
+        // Both leaders crowd the fill. Each substitute tracks the other
+        // blocked leader, but not the fill or the other substitute.
+        if (symbol === 'MSFT') return path(2.5, '++..++..', minute)
         if (symbol === 'AMZN') return path(0.7, '+-+-+-+-', minute)
-        if (symbol === 'QQQ') return path(1.5, '+++++++-', minute)
+        if (symbol === 'QQQ') return path(1.5, '+.+.+.+.', minute)
         if (symbol === 'IWM') return path(1, '++--++--', minute)
         return path(0.5, '', minute)
       },

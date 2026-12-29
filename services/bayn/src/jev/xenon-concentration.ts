@@ -15,9 +15,18 @@ const exposureLimit = (
   policy: PortfolioRiskPolicy,
 ) => {
   const limit = observedRolling ? OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster : policy.maxSameDirectionPerCluster
+  // All combinations share one immutable cut. Measure each unordered pair once, before applying sides.
+  const pairs = new Map<string, number | null>()
   const shares = (left: Exposure, right: Exposure): boolean | null => {
     if (peers === null) return null
-    const correlation = matchedPeerCorrelation(peers, left.symbol, right.symbol, originatingMinute)
+    const a = left.symbol
+    const b = right.symbol
+    const key = a < b ? `${a}:${b}` : `${b}:${a}`
+    let correlation = pairs.get(key)
+    if (correlation === undefined) {
+      correlation = matchedPeerCorrelation(peers, a, b, originatingMinute)
+      pairs.set(key, correlation)
+    }
     if (correlation === null) return null
     const directional = left.side === right.side ? correlation : -correlation
     return directional >= PEER_CONTEXT_CONFIG.crowdedCorrelationAtLeast
@@ -34,21 +43,48 @@ const exposureLimit = (
   return { shares, crowded }
 }
 
-export const preferIndependentXenonLeg = (
+export const preferIndependentXenonLegs = (
   peers: PeerContextIndex,
   originatingMinute: number,
   rolling: boolean,
   policy: PortfolioRiskPolicy,
 ): XenonExposurePreference => {
   const { shares, crowded } = exposureLimit(peers, originatingMinute, rolling, policy)
-  return (leader, alternatives, side, reserved) => {
-    if (!crowded({ symbol: leader.sym, side }, reserved)) return leader
-    // Unknown coverage is not diversification. Keep the leader for Jev if
-    // no eligible alternative is measurably independent of the other slots.
-    return (
-      alternatives.find((other) => reserved.every((leg) => shares({ symbol: other.sym, side }, leg) === false)) ??
-      leader
-    )
+  return (slots, side, held) => {
+    const leaders = slots.map((slot) => slot.leader)
+    const assess = (choice: typeof leaders) => {
+      const legs = choice.map(({ sym }) => ({ symbol: sym, side }))
+      // An order already blocked by a fill cannot reserve exposure against another slot.
+      const possible = legs.filter((leg) => !crowded(leg, held))
+      return legs.map((leg) => {
+        const reserved = [...held, ...possible.filter((other) => other !== leg)]
+        if (crowded(leg, reserved)) return 'CROWDED'
+        return reserved.every((other) => shares(leg, other) === false) ? 'INDEPENDENT' : 'UNPROVEN'
+      })
+    }
+
+    // Two independent replacements can each track the leader of the other slot.
+    // Compare the eligible combinations in rank order, at most two core slots and one ETF.
+    const initial = assess(leaders)
+    let choices = [leaders]
+    for (const [i, slot] of slots.entries()) {
+      if (initial[i] !== 'CROWDED' || slot.alternatives.length === 0) continue
+      choices = choices.flatMap((choice) => [choice, ...slot.alternatives.map((other) => choice.with(i, other))])
+    }
+    let best = leaders
+    let conflicts = initial.filter((state) => state === 'CROWDED').length
+    for (const choice of choices) {
+      if (choice === leaders) continue
+      const states = assess(choice)
+      if (states.some((state, i) => choice[i] !== leaders[i] && state !== 'INDEPENDENT')) continue
+      const remaining = states.filter((state) => state === 'CROWDED').length
+      if (remaining === 0) return choice
+      if (remaining < conflicts) {
+        best = choice
+        conflicts = remaining
+      }
+    }
+    return best
   }
 }
 
