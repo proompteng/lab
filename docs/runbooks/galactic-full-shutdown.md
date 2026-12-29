@@ -131,11 +131,10 @@ command separately and confirm power state out of band before moving on.
 | Altra | `galactic_talos 100.100.244.142 shutdown --force --wait=false` | Confirm off. Kubernetes API writes cease here. |
 | Ryzen | `galactic_talos 100.100.244.141 shutdown --force --wait=false` | Confirm off before removing power. |
 
-Label both ends of existing cables. Preserve boot and Ceph DB devices. Use the
-[Turin BMC](../../devices/turin/docs/bmc-fan-bringup.md) and
-[Altra BMC](../../devices/altra/docs/bmc-ipmi.md) cookbooks for the correct board and sensor
-readback. Verify case fans near the requested 1,300 RPM, pump speed and CPU/DIMM thermals after
-a reset. Do not copy PWM values between boards. Check SOL and the event log before another reset.
+Label both ends of existing cables. Preserve boot and Ceph DB devices. Follow the
+[fan and temperature checklist](../../devices/galactic/docs/cooling.md) after a reset.
+Verify case fans near 1,300 RPM on Turin and Altra, Turin's pump, CPU and DIMM
+temperatures, and storage NICs. Do not copy PWM values between boards. Check SOL and the event log before another reset.
 
 Start Ryzen, Altra and Turin close together. For a normal restart keep the existing etcd data.
 Verify the checksums, API, quorum, boot IDs and original disk inventory before uncordoning.
