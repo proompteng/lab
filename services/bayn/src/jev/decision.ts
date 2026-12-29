@@ -1294,6 +1294,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       ? yield* resolveCausalSessionClosedRoundTrips({
           sessionDate: source.observation.snapshot.manifest.sessionDate,
           cutoffAt: source.observation.snapshot.manifest.observedAt,
+          feeModel: source.observation.protocol.executionModel,
           ...(effectiveSessionFills === undefined ? {} : { sessionFills: effectiveSessionFills }),
           ...(options?.sessionClosedRoundTrips === undefined
             ? {}

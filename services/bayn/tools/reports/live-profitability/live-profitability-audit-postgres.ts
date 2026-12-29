@@ -351,7 +351,7 @@ const recordedSignalOptions = (
   return { featureFlags, signalOptions }
 }
 
-interface XenonSystemOneDecisionAuditContext {
+export interface XenonSystemOneDecisionAuditContext {
   readonly jevEvaluations: readonly AuditJevEvaluation[]
   readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
   readonly usableBySymbol: ReadonlySet<string>
@@ -367,7 +367,7 @@ interface XenonSystemOneDecisionAuditContext {
   >
 }
 
-const extractXenonSystemOneDecisionAudit = (
+export const extractXenonSystemOneDecisionAudit = (
   cycleId: string,
   decisionHash: string,
   target: Pick<
@@ -535,9 +535,22 @@ const extractXenonSystemOneDecisionAudit = (
     isPaperRollingXenonProtocol(observation.protocol) && featureFlags?.xenonP2SingleLegPerWindow === true
       ? ('SINGLE_LEG_PER_WINDOW' as const)
       : undefined
+  const hasP2Mid = ordersForBasket.some((order) => order.tag.startsWith('P2_'))
+  const p2OccupiedFills =
+    !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid
+      ? new Set(
+          ordersForBasket
+            .filter(
+              (order) =>
+                order.tag.startsWith('P2_') &&
+                (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
+            )
+            .map((order) => order.symbol),
+        )
+      : undefined
   const isF1Plan = fullOrders.some((order) => order.tag.startsWith('F1_'))
   const plannedF1DirNotionalMicros = isF1Plan
-    ? fullOrders.filter((order) => order.tag !== 'F1_MEGA_HEDGE').reduce((sum, order) => sum + order.notionalMicros, 0n)
+    ? fullOrders.reduce((sum, order) => (order.tag !== 'F1_MEGA_HEDGE' ? sum + order.notionalMicros : sum), 0n)
     : undefined
   const basketResult = applyV59BasketHedgePolicy({
     orders: ordersForBasket,
@@ -546,7 +559,11 @@ const extractXenonSystemOneDecisionAudit = (
     equityMicros,
     ...(isF1Plan && plannedF1DirNotionalMicros !== undefined ? { plannedF1DirNotionalMicros } : {}),
     ...(p2ConcentrationPolicy === undefined ? {} : { p2ConcentrationPolicy }),
-    ...(reconciled ? { reconciledFills: filledSet } : {}),
+    ...(reconciled
+      ? { reconciledFills: filledSet }
+      : p2OccupiedFills !== undefined && p2OccupiedFills.size > 0
+        ? { reconciledFills: p2OccupiedFills }
+        : {}),
   })
 
   const jevEvaluations: AuditJevEvaluation[] = []
@@ -557,7 +574,10 @@ const extractXenonSystemOneDecisionAudit = (
     const usable = usableBySymbol.has(order.symbol)
     const requestHash = requestHashBySymbol.get(order.symbol)
     const activeAdmitted = active?.admitted ?? false
-    const basketDroppedReason = activeAdmitted ? (basketResult.droppedReasons[order.symbol] ?? null) : null
+    const basketDroppedReason =
+      activeAdmitted && !target.selectedSymbols.includes(order.symbol)
+        ? (basketResult.droppedReasons[order.symbol] ?? null)
+        : null
     jevEvaluations.push({
       id: `${decisionHash}:${order.symbol}:${order.tag}:jev`,
       cycleId,
@@ -594,7 +614,7 @@ const extractXenonSystemOneDecisionAudit = (
   }
 }
 
-const extractXenonSkippedEntries = (
+export const extractXenonSkippedEntries = (
   decisionHash: string,
   target: Pick<
     JevEntryTarget,

@@ -15,6 +15,7 @@ import { prepareNormalizedSnapshot } from './broker-normalization'
 import { deriveSessionClosedRoundTrips } from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
 import { canonicalSessionFills } from '../jev/xenon-rolling-flags'
+import { intradayExecutionModel } from '../strategy/intraday-market'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -82,6 +83,7 @@ const makePassResult = (
     fills: sessionFills,
     sessionDate,
     asOf: decision.snapshot.reconciledAt,
+    feeModel: intradayExecutionModel,
   })
   return {
     report,
