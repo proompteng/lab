@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Deferred, Effect, Fiber, Layer, Logger, References, Schema } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, References, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import type { FeatureFlagsRuntimeConfig } from '../config/model'
@@ -63,6 +63,35 @@ const jsonResponse = (body: unknown, status = 200): Response =>
   })
 
 describe('Bayn feature flags client and service', () => {
+  test('a defective flag provider disables all switches and emits a warning without the cause', async () => {
+    const capture = makeWarningCapture()
+    const snapshot = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provideService(BaynFeatureFlagsService, {
+          snapshot: Effect.die('unexpected provider detail'),
+          evaluateBoolean: () => Effect.succeed(true),
+        }),
+        Effect.provide(capture.layer),
+      ),
+    )
+    expect(snapshot).toEqual(defaultBaynFeatureFlags)
+    expect(capture.warnings).toHaveLength(1)
+    expect(capture.warnings[0]?.annotations['event']).toBe('bayn.feature-flags.snapshot-fallback')
+    expect(JSON.stringify(capture.warnings)).not.toContain('unexpected provider detail')
+  })
+
+  test('interrupting the provider cancels the decision without evaluating the default strategy', async () => {
+    const exit = await Effect.runPromiseExit(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provideService(BaynFeatureFlagsService, {
+          snapshot: Effect.interrupt,
+          evaluateBoolean: () => Effect.succeed(true),
+        }),
+      ),
+    )
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+  })
+
   test('disabled config returns defaultBaynFeatureFlags (all 10 false) without calling transport or logging warnings', async () => {
     let calls = 0
     const transport: FliptFetch = async () => {
