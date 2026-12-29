@@ -143,13 +143,6 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: bayn-intraday-shadow
-      ports:
-        - port: 5432
-          protocol: TCP
-    - from:
-        - podSelector:
-            matchLabels:
               cnpg.io/cluster: bayn-db
       ports:
         - port: 5432
@@ -232,9 +225,6 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: bayn-broker-feed
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: bayn-intraday-shadow
       ports:
         - port: 3128
           protocol: TCP

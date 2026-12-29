@@ -399,7 +399,7 @@ test.each([...jevCohorts])(
   },
 )
 
-test('decodes JEV_V58 Xenon v2d scorecards with xenonDiagnostics and shadowComparison deterministically', () => {
+test('decodes JEV_V58 Xenon v2d scorecards with xenonDiagnostics deterministically', () => {
   const program = jevPrograms.JEV_V58
   const makeMultiHorizonSession = (
     date: Session['date'],
@@ -450,31 +450,10 @@ test('decodes JEV_V58 Xenon v2d scorecards with xenonDiagnostics and shadowCompa
       makeMultiHorizonSession(dates[2], 'P2_MID_SEMI', 149),
     ],
   })
-  const challengerMaterial = {
-    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
-    mode: 'shadow' as const,
-    grantsLiveCapitalAuthority: false as const,
-    challengerId: 'xenon-v2d-theoretical-parity',
-    strategyName: 'xenon-intraday-core',
-    protocolSchemaVersion: 'bayn.jev.protocol.v58',
-    sessionDate: dates[0],
-    status: 'MEASURED' as const,
-    entries: 1,
-    fills: 2,
-    grossPnlMicros: '25000000',
-    feesMicros: '0',
-    netPnlMicros: '25000000',
-    tradedNotionalMicros: '10000000000',
-    entryFillRate: 1,
-    entryVsSignalMedianBps: 0.5,
-    entryVsReferenceMedianBps: null,
-    roundTrip: { samples: 1, meanBps: 1.5, medianBps: 1.5 },
-  }
   const scorecard = Result.getOrThrow(
     buildScorecard(
       {
         intraday: [{ ...audit, sessions: [audit.sessions[0]!] }],
-        shadowChallengers: [{ ...challengerMaterial, contentHash: hash(challengerMaterial) }],
       },
       {
         intradayAccountId: intradayId,
@@ -484,7 +463,7 @@ test('decodes JEV_V58 Xenon v2d scorecards with xenonDiagnostics and shadowCompa
     ),
   )
   expect(scorecard).toHaveProperty('xenonDiagnostics')
-  expect(scorecard).toHaveProperty('shadowComparison')
+  expect('shadowComparison' in scorecard).toBe(false)
   const accountEvidence = {
     schemaVersion: 'bayn.weekly-attribution-evidence.v1',
     intraday: { accountId: intradayId, auditSha256: hash(audit) },
@@ -600,7 +579,10 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
     },
   }
   const decodeCard = Schema.decodeUnknownResult(ScorecardReceipt, strictParseOptions)
+  // Both legacy retained scorecards with shadowComparison and clean scorecards without it decode strictly.
   expect(Result.isSuccess(decodeCard(v59Scorecard))).toBe(true)
+  const { shadowComparison: _legacyShadowComparison, ...cleanV59Scorecard } = v59Scorecard
+  expect(Result.isSuccess(decodeCard(cleanV59Scorecard))).toBe(true)
   expect(
     Result.isFailure(
       decodeCard({
