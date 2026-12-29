@@ -223,7 +223,8 @@ const extractXenonChartParameters = (
       if (
         context.featureInputs.observedMarket !== undefined &&
         (context.featureInputs.peerContext === undefined ||
-          input.funding === undefined ||
+          typeof input.funding !== 'object' ||
+          input.funding === null ||
           !matchesObservedXenonEvidence(input, context))
       ) {
         return yield* Result.fail(
@@ -327,10 +328,11 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
     if (isFrozenEvidence(raw) && frozenBuiltV59Requests.has(raw)) continue
     const candidate = raw as EntryInferenceMaterial
     if (
-      candidate.protocol === undefined ||
-      candidate.numericalState === undefined ||
-      candidate.chartSource === undefined ||
-      !Array.isArray(candidate.chartSource.bars)
+      typeof candidate.protocol !== 'object' ||
+      candidate.protocol === null ||
+      typeof candidate.numericalState !== 'object' ||
+      candidate.numericalState === null ||
+      !Array.isArray(candidate.chartSource?.bars)
     )
       continue
     const extracted = extractXenonChartParameters(candidate)

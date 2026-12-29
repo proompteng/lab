@@ -307,6 +307,7 @@ const observedIexTime = (record: IntradayRecordIdentity, symbol: string, index: 
   const cutoff = millisecondsAsNanos(index.observedMs)
   if (
     record.symbol !== symbol ||
+    !index.symbols.has(symbol) ||
     record.marketSession !== 'regular' ||
     !matchesObservedIexSource(record, manifest) ||
     event === null ||

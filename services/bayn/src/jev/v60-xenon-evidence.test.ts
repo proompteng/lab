@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from 'bun:test'
-import { Result, Schema } from 'effect'
+import { Effect, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence } from '../immutable-evidence'
@@ -14,7 +14,7 @@ import {
   reproduceJevTradingSignalBatchEvidence,
   xenonV59RequestFromObservation,
 } from './trading-signals'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { buildV59XenonJevRequestFromEntryInput, prewarmV59XenonChartBatch } from './v59-xenon-candidate-request'
 import {
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
@@ -92,6 +92,28 @@ describe('observed V60 entry evidence', () => {
     const book = structuredClone(input)
     record(record(book.numericalState['candidate'])['quote'])['bidSize'] = 7000
     expectRejected(book, 'mismatched non-execution side of quote')
+  })
+
+  test('verifies the full current-session chart overlay and safely skips malformed prewarm rows', async () => {
+    const fixture = makeObservedEntryFixture({ minute: 45 })
+    const { entryInput, built } = buildObservedCandidateRequest(fixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { input } = entryInput
+    const visibleSessionVwap = [...built.context.visibleSessionVwap]
+    visibleSessionVwap[10] = visibleSessionVwap[10]! + 1
+    const xenonCandidate = { ...built.context, visibleSessionVwap }
+    const altered = { ...input, numericalState: { ...input.numericalState, xenonCandidate } }
+    expectRejected(altered, 'forged session overlay')
+    await Effect.runPromise(
+      prewarmV59XenonChartBatch([
+        { ...input, funding: null },
+        { ...input, chartSource: null },
+        { ...input, protocol: null },
+        { ...input, numericalState: null },
+        altered,
+        input,
+      ]),
+    )
+    expectRejected(altered, 'prewarm must not grant admission')
   })
 
   test('rejects every incorrect tape literal at both direct build and native ingress', () => {
@@ -404,6 +426,17 @@ describe('observed V60 point-in-time sources', () => {
     Object.assign(spy, { close: 1, low: 1 })
     expect(facts().marketContext?.benchmarkRegime).toBe('STRONG_HEADWIND')
     const { universeSymbolHash } = spy
+    const excluded = {
+      ...snapshot,
+      manifest: { ...snapshot.manifest, symbols: snapshot.manifest.symbols.filter((symbol) => symbol !== 'SPY') },
+    }
+    const excludedEntry = Result.getOrThrow(
+      xenonV59RequestFromObservation({ ...verified, snapshot: excluded }, context),
+    )
+    const excludedFacts = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(excludedEntry.input)).jevRequest.state
+      .candidate
+    expect(excludedFacts.peerContext?.coverage).toBe('SPARSE')
+    expect(excludedFacts.marketContext?.benchmarkRegime).toBe('UNAVAILABLE')
     Object.assign(spy, { universeSymbolHash: '0'.repeat(64) })
     expect(facts().peerContext?.coverage).toBe('SPARSE')
     expect(facts().marketContext?.benchmarkRegime).not.toBe('STRONG_HEADWIND')

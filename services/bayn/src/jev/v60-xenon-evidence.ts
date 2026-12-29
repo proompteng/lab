@@ -9,6 +9,7 @@ import { UtcInstantSchema } from '../schemas'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
 import { usdToMicros } from '../strategy/xenon-intraday-core/signals'
+import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { jevSignalWindowEndMs } from './observation-query'
@@ -173,6 +174,7 @@ export const matchesObservedXenonEvidence = (
     context.lookbackStartMinute !== Math.max(0, originatingMinute - rollingXenonSchedule.lookbackMinutes) ||
     last.minuteBeforeWindowEnd !== 1 ||
     !isDeepStrictEqual(candidate.bars1m, bars) ||
+    (signalMinute < 120 && !isDeepStrictEqual(context.visibleSessionVwap, computeCausalSessionVwap(bars))) ||
     !matchesPriceWindow(candidate, bars, endMs, signalMinute) ||
     !isObservedWebullContext(webullContext, symbol, windowEndAt, observedAt)
   )
@@ -183,7 +185,7 @@ export const matchesObservedXenonEvidence = (
   const ask = priceNumberToMicros(quote.ask, 'ask', 'UP')
   if (
     origin === undefined ||
-    !Number.isFinite(origin.close) ||
+    !Number.isSafeInteger(Math.round(origin.close * 1_000_000)) ||
     usdToMicros(origin.close).toString() !== context.originatingBarCloseMicros ||
     context.entryPriceMicros !== context.originatingBarCloseMicros ||
     featureInputs.stopBps !== context.stopBps ||
