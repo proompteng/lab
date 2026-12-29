@@ -189,6 +189,17 @@ message Agent {
   string runtime_epoch = 19;
   // Ofz policy version whose runtime intent the controller has actually reconciled.
   uint64 policy_version = 20;
+  // Only returned by GetAgent. No guest call, activity touch or wake.
+  WorkspaceVersions versions = 21;
+}
+
+message WorkspaceVersions {
+  string controller_revision = 1;
+  string assigned_guest_sha256 = 2;
+  string default_guest_sha256 = 3;
+  // The controller observed a ready guest for this generation, slot and epoch.
+  bool guest_ready = 4;
+  bool active_run_pin = 5;
 }
 
 message UpdatePowerSettingsRequest {

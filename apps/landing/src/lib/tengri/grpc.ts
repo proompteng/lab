@@ -64,6 +64,7 @@ import { parseCodexThreadPage } from './codex-threads'
 import { readCodexHistory, MAX_HISTORY_PAGES, type CodexHistoryPage } from './codex-history'
 import { generatedImageContent } from './generated-image-content'
 import { CODEX_LOGIN_READ_TIMEOUT_MS, TENGRI_UNARY_TIMEOUT_MS } from './limits'
+import { readWorkspaceVersions } from './workspace-versions'
 
 const LIFECYCLE_GRPC_DEADLINE_MS = 310_000
 const MAX_GRPC_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -75,6 +76,7 @@ const CODEX_PRESERVED_SCALAR_DEFAULTS = new Set(['fastMode'])
 
 type RawRecord = Record<string, unknown>
 type RawAgent = RawRecord & {
+  versions?: RawRecord | null
   id?: string
   uid?: string
   runtimeEpoch?: string
@@ -217,6 +219,12 @@ export async function getAgent(
   deadlineMs = TENGRI_UNARY_TIMEOUT_MS,
 ) {
   return normalizeAgent(await unary<RawAgent>('getAgent', { id }, identity, deadlineMs, signal))
+}
+
+export async function getWorkspaceVersions(identity: PlatformIdentity, id: string, uid: string, signal: AbortSignal) {
+  const agent = await unary<RawAgent>('getAgent', { id }, identity, 5000, signal)
+  if (agent.id !== id || agent.uid !== uid) throw new TengriUnavailableError('The workspace has changed.', 409)
+  return readWorkspaceVersions(process.env.APP_SOURCE_REVISION, agent.versions)
 }
 
 export async function sleepAgent(
