@@ -167,6 +167,7 @@ export const entryCapacity = (
     direction: 'LONG' | 'SHORT',
     entryPriceMicros: bigint,
     stopPriceMicros: bigint,
+    exposurePriceMicros = entryPriceMicros,
   ): bigint => {
     const netHeadroomMicros =
       direction === 'LONG'
@@ -188,11 +189,12 @@ export const entryCapacity = (
     if (exposureHeadroomMicros <= 0n) return 0n
     const perShareRiskMicros =
       direction === 'SHORT' ? stopPriceMicros - entryPriceMicros : entryPriceMicros - stopPriceMicros
-    if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0n
+    if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n || exposurePriceMicros < entryPriceMicros) return 0n
     const effectiveRiskMicros =
       isV60 && perOrderRiskBudgetMicros < remainingOpenRiskMicros ? perOrderRiskBudgetMicros : remainingOpenRiskMicros
     const maxRiskShares = effectiveRiskMicros / perShareRiskMicros
-    const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+    // A discounted short limit increases stop loss, but must not buy more room against the higher bid.
+    const maxExposureShares = exposureHeadroomMicros / exposurePriceMicros
     return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
   }
   return {
