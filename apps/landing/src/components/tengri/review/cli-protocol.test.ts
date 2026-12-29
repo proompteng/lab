@@ -25,7 +25,9 @@ test('terminal framing waits for the right viewer, handles partial UTF-8 and nev
 test('a different GitHub user receives no repository or comment data', () => {
   const sent: string[] = []
   const exchange = new ReviewExchange('123', [{ endpoint }], (s) => sent.push(s))
-  expect(() => exchange.receive(bytes('\x1eready\x1f\x1eaccount\x1f'))).toThrow('must match')
+  expect(() => exchange.receive(bytes('\x1eready\x1f\x1eaccount\x1f'))).toThrow(
+    'signed in to a different GitHub account',
+  )
   expect(sent).toEqual(['123\n'])
   expect(() => new ReviewExchange('account', [{ endpoint }], () => {})).toThrow('Sign in')
 })

@@ -201,8 +201,14 @@ export const makeExecutionCycleDriver = (
           brokerRead: services.session.read,
           brokerMutation,
           persistedCapitalGrants: services.persistedCapitalGrants,
-          readFinalExecutionRiskContext: (observedAt) =>
-            readFinalExecutionRiskContext(services.pgClient, plan.config.alpaca.expectedAccountId, observedAt),
+          readFinalExecutionRiskContext: (observedAt, committedTripleRiskIntentId) =>
+            readFinalExecutionRiskContext(
+              services.pgClient,
+              plan.config.alpaca.expectedAccountId,
+              observedAt,
+              undefined,
+              committedTripleRiskIntentId,
+            ),
           readProtectionSubmit: (intentId, proofId) =>
             readProtectionSubmit(intentId, proofId, 'transmission').pipe(
               Effect.provideService(PgClient.PgClient, services.pgClient),

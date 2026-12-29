@@ -1,6 +1,7 @@
 import { Schema } from 'effect'
 
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { XENON_ORDER_TAGS } from '../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis } from '../time'
 import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
 
@@ -8,16 +9,7 @@ const Price = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
 
 export const XenonEntrySourceSchema = Schema.Struct({
   setup: Schema.Literal('XENON_V2D'),
-  tag: Schema.Literals([
-    'F1_MEGA_HEDGE',
-    'F1_DIR_ETF',
-    'F1_DIR_SEMI',
-    'F3_W1A_L',
-    'F3_W1A_S',
-    'F3_W1B_ETF',
-    'P2_MID_SEMI',
-    'P2_MID_ETF',
-  ]),
+  tag: Schema.Literals(XENON_ORDER_TAGS),
   targetBasis: Schema.Literal('PROTECTIVE_BRACKET'),
 })
 

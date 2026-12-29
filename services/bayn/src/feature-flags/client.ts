@@ -4,6 +4,7 @@ import type { FeatureFlagsRuntimeConfig } from '../config/model'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
   baynFeatureFlagsFromEvaluations,
+  defaultBaynFeatureFlags,
   featureFlagValueFromSnapshot,
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlagKey,
@@ -202,13 +203,20 @@ export const makeBaynFeatureFlagsService = (
   const endpoint =
     trimmedUrl !== undefined && trimmedUrl.length > 0 ? fliptBooleanEvaluateEndpoint(trimmedUrl) : undefined
 
-  const evaluateRemoteBoolean = (flagKey: BaynFeatureFlagKey): Effect.Effect<boolean> => {
+  type FlagEvaluationOutcome =
+    | { readonly flagKey: BaynFeatureFlagKey; readonly ok: true; readonly enabled: boolean }
+    | { readonly flagKey: BaynFeatureFlagKey; readonly ok: false }
+
+  const evaluateRemoteBoolean = (flagKey: BaynFeatureFlagKey): Effect.Effect<FlagEvaluationOutcome> => {
     if (endpoint === undefined) {
-      return logFallback(config, flagKey, 'unset-url').pipe(Effect.as(false))
+      return logFallback(config, flagKey, 'unset-url').pipe(Effect.as({ flagKey, ok: false as const }))
     }
     return evaluateBooleanOnce(endpoint, config, flagKey, transport).pipe(
+      Effect.map((enabled): FlagEvaluationOutcome => ({ flagKey, ok: true, enabled })),
       Effect.catchTag('FliptEvaluationError', (error) =>
-        logFallback(config, error.flagKey, error.reason, error.httpStatus).pipe(Effect.as(false)),
+        logFallback(config, error.flagKey, error.reason, error.httpStatus).pipe(
+          Effect.as({ flagKey: error.flagKey, ok: false as const }),
+        ),
       ),
     )
   }
@@ -217,11 +225,20 @@ export const makeBaynFeatureFlagsService = (
     const cacheRef = yield* Ref.make<CachedFeatureFlagsSnapshot | undefined>(undefined)
     const refreshGate = yield* Semaphore.make(1)
 
-    const evaluateAll = Effect.forEach(
-      BAYN_FEATURE_FLAG_CATALOG,
-      (entry) => evaluateRemoteBoolean(entry.flagKey).pipe(Effect.map((enabled) => [entry.flagKey, enabled] as const)),
-      { concurrency: FLIPT_EVALUATION_CONCURRENCY },
-    ).pipe(Effect.map((entries) => baynFeatureFlagsFromEvaluations(new Map(entries))))
+    // Evaluate both keys concurrently without short-circuiting so all failing keys log warnings,
+    // but fail the incomplete two-key snapshot closed to defaults if either read failed.
+    const evaluateAll = Effect.forEach(BAYN_FEATURE_FLAG_CATALOG, (entry) => evaluateRemoteBoolean(entry.flagKey), {
+      concurrency: FLIPT_EVALUATION_CONCURRENCY,
+    }).pipe(
+      Effect.map((outcomes) => {
+        const values = new Map<BaynFeatureFlagKey, boolean>()
+        for (const outcome of outcomes) {
+          if (!outcome.ok) return defaultBaynFeatureFlags
+          values.set(outcome.flagKey, outcome.enabled)
+        }
+        return baynFeatureFlagsFromEvaluations(values)
+      }),
+    )
 
     const snapshot: Effect.Effect<BaynFeatureFlags> = Effect.gen(function* () {
       if (config.cacheTtlMs <= 0) {

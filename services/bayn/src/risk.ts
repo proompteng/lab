@@ -11,6 +11,7 @@ export {
   RiskEvaluationFailure,
   UncappedTurnoverRiskPolicySchema,
   V7LeveragedPaperRiskPolicySchema,
+  V8LeveragedPaperRiskPolicySchema,
   decodePolicy,
   entryQuoteExpiresAtMillis,
   executionRiskPolicySchemaVersion,
@@ -20,5 +21,6 @@ export {
   type GateResult,
   type Policy,
   type RiskGateDefinition,
+  type V8LeveragedPaperRiskPolicy,
 } from './risk/limits'
 export { EvaluationSchema, StateSchema, type Evaluation, type RiskIntent, type State } from './risk/schemas'

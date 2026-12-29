@@ -9,6 +9,7 @@ import type {
 } from '../../broker/alpaca/model'
 import type { BrokerMutationShape } from '../../broker/alpaca-mutations/model'
 import type { InstrumentError } from '../../instruments'
+import type { Policy } from '../../risk'
 import type {
   ExecutionAuthorityConstructionFailure,
   ExecutionCapitalLimits,
@@ -240,6 +241,8 @@ export interface ExecutionCapitalLimitContext {
   readonly maxDrawdownMicros: string
   readonly hardCloseLimits?: Pick<ExecutionCapitalLimits, 'maxOrderNotionalMicros' | 'maxDailyLossMicros'>
   readonly regularEquityCloseAt?: string
+  readonly riskPolicySchemaVersion?: Policy['schemaVersion']
+  readonly committedXenonTripleRisk?: boolean
 }
 
 export type PersistedCapitalGrantRefreshFailure =

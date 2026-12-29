@@ -224,7 +224,7 @@ export async function getAgent(
 export async function getWorkspaceVersions(identity: PlatformIdentity, id: string, uid: string, signal: AbortSignal) {
   const agent = await unary<RawAgent>('getAgent', { id }, identity, 5000, signal)
   if (agent.id !== id || agent.uid !== uid) throw new TengriUnavailableError('The workspace has changed.', 409)
-  return readWorkspaceVersions(process.env.APP_SOURCE_REVISION, agent.versions)
+  return readWorkspaceVersions(process.env.APP_SOURCE_REVISION, agent.versions, agent.runtimeEpoch)
 }
 
 export async function sleepAgent(

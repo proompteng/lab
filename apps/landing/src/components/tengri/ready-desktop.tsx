@@ -916,6 +916,7 @@ export function ReadyDesktop({
                   user={user}
                   workspaceName={agent.displayName}
                   workspaceUid={agent.uid}
+                  runtimeEpoch={agent.runtimeEpoch}
                   dirtyEditor={dirtyCodeWindows.size > 0}
                   operationActive={guestOperationActive}
                   onOpenCode={openCode}

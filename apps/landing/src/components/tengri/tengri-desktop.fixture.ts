@@ -5,6 +5,7 @@ import type { tengriActionSchema } from '@/lib/tengri/schemas'
 import type { TengriCodexRun } from '@/lib/tengri/codex-run'
 import type { TengriCodexEvent } from '@/lib/tengri/types'
 import { codexThreadTitle, type TengriCodexThreadSummary } from '@/lib/tengri/codex-threads'
+import { checkOrigin, isolateDesktop, terminalFixtureOrigin } from './workspace-check.fixture'
 import { codexModelFixtures } from './codex-models.fixture'
 import { codexEvent } from './codex.fixture'
 
@@ -13,6 +14,8 @@ export { readyAgent, user }
 
 export const desktopOrigin =
   process.env.TENGRI_PLAYWRIGHT_BASE_URL ?? `http://127.0.0.1:${process.env.TENGRI_PLAYWRIGHT_PORT ?? '3000'}`
+
+export const terminalOrigin = terminalFixtureOrigin(desktopOrigin)
 
 const workspaceEntries = [
   fileEntry('/workspace/README.md', 418, '2026-08-26T12:02:00.000Z'),
@@ -76,6 +79,7 @@ export type MockOptions = {
 }
 
 export async function mockTengri(page: Page, options: MockOptions = {}) {
+  if (desktopOrigin === checkOrigin) await isolateDesktop(page)
   let agent = options.agent === undefined ? readyAgent : options.agent
   let snapshotFailuresRemaining = 0
   let snapshotRequests = 0
@@ -200,7 +204,7 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
       clearDraftStorage: !options.preserveDraftStorageOnReload,
     },
   )
-  await page.routeWebSocket('ws://127.0.0.1:8080/**', (socket) => {
+  await page.routeWebSocket(terminalOrigin + '/**', (socket) => {
     terminalSockets.push(socket)
     let ready = false
     socket.onMessage((message) => {
@@ -473,7 +477,7 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
       case 'terminal-ticket':
         result = {
           ticket: 'ticket.signature',
-          websocketUrl: 'ws://127.0.0.1:8080/v1/terminal/ws',
+          websocketUrl: terminalOrigin + '/v1/terminal/ws',
           expiresAt: '2026-08-26T12:34:30.000Z',
         }
         break
