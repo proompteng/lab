@@ -5333,4 +5333,382 @@ describePostgres('Durable per-account broker observations', () => {
       expect(err.kind).toBe(BrokerReadErrorKind.ObservationPending)
     }),
   )
+
+  test('Dec 29 race: queued refresh and source reconciles preserve a fresh covering cut behind quota wait', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const intentId = 'a'.repeat(64)
+      const oldSnapshotHash = 'b'.repeat(64)
+      const setupAt = utcInstantFromEpochMillis(Date.now() - 10_000)
+      const cancelAt = utcInstantFromEpochMillis(Date.now() - 3_000)
+      const receiptAt = utcInstantFromEpochMillis(Date.now() - 1_500)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${setupAt}::timestamptz)`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+        ${intentId}, ${'4'.repeat(64)}, ${accountId}, 'dec29-smh-cancel', 'SMH', 'SELL', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${setupAt}::timestamptz, ${setupAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${intentId}, ${accountId}, 'dec29-stop-order', ${cancelAt}::timestamptz, false)`
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${intentId}, ${accountId}, 'dec29-stop-order', ${cancelAt}::timestamptz,
+        ${'5'.repeat(64)}, 'dec29-cancel-req', 204, ${'6'.repeat(64)}, ${receiptAt}::timestamptz
+      )`
+      const notif1 = { eventId: '1'.repeat(64), receivedAt: cancelAt }
+      const notif2 = { eventId: '2'.repeat(64), receivedAt: receiptAt }
+      for (const notif of [notif1, notif2]) {
+        yield* sql`INSERT INTO broker_source_events (
+          account_id, event_id, source_revision, received_at, recorded_at, event_kind, session_id, notification
+        ) VALUES (
+          ${accountId}, ${notif.eventId}, ${revision}, ${notif.receivedAt}::timestamptz,
+          ${notif.receivedAt}::timestamptz, 'TradeUpdate', 'dec29-session', '{}'::jsonb
+        )`
+      }
+
+      const futureQuotaMs = Date.now() + 17_000
+      const freshTicket = yield* claim(store)
+      yield* advanceToTicket(freshTicket)
+      const freshValue = snapshot(freshTicket)
+      const freshHash = yield* store.publish(freshTicket, freshValue, futureQuotaMs)
+      expect(freshHash).toBeDefined()
+      if (freshHash === undefined) throw new Error('expected fresh publication')
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      const controllerKey = activitySession.identityHash
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      let invalidations = 0
+      const deliveries: Array<{ service: string; method: string }> = []
+      const durable = new Map<string, unknown>([
+        [
+          'observation',
+          {
+            sourceRevision: revision,
+            epoch: 1,
+            sequence: 1,
+            captureScheduled: false,
+            nextCaptureNotBeforeMs: futureQuotaMs,
+            lastSnapshotHash: freshHash,
+            lastObservedAt: freshTicket.startedAt,
+          },
+        ],
+      ])
+      const obsHandlers = (
+        makeBaynBrokerObservations(
+          {
+            controllerKey,
+            sourceRevision: revision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verifyNotification: () => {
+              throw new Error('unexpected verifyNotification')
+            },
+            activate: () => Promise.reject(new Error('unexpected activate')),
+            recordNotification: () => Promise.reject(new Error('unexpected recordNotification')),
+            isNotificationCovered: (signal, eventId) =>
+              runEffect(store.isNotificationCovered(eventId)).then((v) => {
+                void signal
+                return v
+              }),
+            isSourceNotificationCovered: (_signal, snapshotHash, eventId) =>
+              runEffect(store.isSourceNotificationCovered(snapshotHash, eventId)),
+            isMutationRefreshCovered: (_signal, snapshotHash) =>
+              runEffect(store.isMutationRefreshCovered(snapshotHash)),
+            isActivityHeartbeatCovered: async () => false,
+            project: () => Promise.reject(new Error('unexpected project')),
+            invalidate: () => {
+              invalidations += 1
+              return runEffect(store.invalidate)
+            },
+            probeProtection: async () => undefined,
+            poll: () => Promise.reject(new Error('unexpected poll')),
+          },
+        ) as unknown as {
+          object: {
+            refresh: (ctx: unknown, input: unknown) => Promise<void>
+            reconcile: (ctx: unknown, input: unknown) => Promise<void>
+          }
+        }
+      ).object
+      let req = 0
+      const ctx = {
+        key: controllerKey,
+        date: { now: async () => Date.now() },
+        console: { warn: () => undefined },
+        request: () => ({ id: `dec29-req-${++req}`, attemptCompletedSignal: new AbortController().signal }),
+        get: async (key: string) => durable.get(key) ?? null,
+        set: (key: string, value: unknown) => durable.set(key, value),
+        clear: (key: string) => durable.delete(key),
+        run: async (_name: string, action: () => Promise<unknown>) => action(),
+        sleep: async () => undefined,
+        genericSend: (delivery: { service: string; method: string }) => deliveries.push(delivery),
+      }
+
+      yield* Effect.promise(() =>
+        obsHandlers.refresh(ctx, { sourceRevision: revision, cycleId, supersededSnapshotHash: oldSnapshotHash }),
+      )
+      yield* Effect.promise(() => obsHandlers.reconcile(ctx, { eventId: notif1.eventId }))
+      yield* Effect.promise(() => obsHandlers.reconcile(ctx, { eventId: notif2.eventId }))
+
+      expect(invalidations).toBe(0)
+      expect(deliveries).toEqual([])
+      expect(yield* store.readState).toEqual(observedBrokerState(snapshot(freshTicket)))
+      const rec = yield* store.readForReconciliation
+      expect(rec.cut.snapshotHash).toBe(freshHash)
+    }))
+
+  test('isMutationRefreshCovered checks hash, availability, revision, expiry, and admits readOnlyTerminalSubmitRecovery', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const { ticket: freshTicket, value: freshValue } = yield* publishFresh(store)
+      const freshHash = Result.getOrThrow(canonicalHashV1Result(freshValue))
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+      expect(yield* store.isMutationRefreshCovered('f'.repeat(64))).toBe(false)
+
+      // available = false
+      yield* sql`UPDATE broker_observations SET available = false WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+      yield* sql`UPDATE broker_observations SET available = true WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      // foreign sourceRevision
+      const foreignStore = makeBrokerObservationStore(sql, accountId, 'f'.repeat(40), 60_000, valkeyFixture().cache)
+      expect(yield* foreignStore.isMutationRefreshCovered(freshHash)).toBe(false)
+
+      // expired cut
+      yield* sql`UPDATE broker_observations SET observed_at = clock_timestamp() - interval '61 seconds'
+        WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+      yield* sql`UPDATE broker_observations SET observed_at = ${freshTicket.startedAt}::timestamptz
+        WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      // Exempt readOnlyTerminalSubmitRecovery RECOVERY_FOUND mutation keeps isMutationRefreshCovered = true.
+      const [obsFence] = yield* sql<{ notification_fence_at: Date }>`
+        SELECT notification_fence_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      const wellBefore = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 5_000)
+      const orderObservedAt = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 2_000)
+      const afterComplete = utcInstantFromEpochMillis(Date.parse(freshTicket.startedAt) + 5_000)
+      const intentId = 'a'.repeat(64)
+      yield* reserve(sql, intentId, wellBefore, wellBefore)
+      yield* sql`UPDATE intents SET state = 'ACKNOWLEDGED', state_version = 4,
+        updated_at = updated_at + interval '1 millisecond' WHERE intent_id = ${intentId}`
+      yield* sql`UPDATE intents SET state = 'TERMINAL', terminal_outcome = 'FILLED', state_version = 5,
+        updated_at = updated_at + interval '1 millisecond' WHERE intent_id = ${intentId}`
+      yield* sql`INSERT INTO mutation_events (
+        event_id, schema_version, intent_id, mutation_id, sequence, operation, event_type,
+        request_hash, consistency_delay_ms, broker_order_id, occurred_at
+      ) VALUES (
+        ${'4'.padStart(64, 'a')}, 'bayn.paper-mutation-event.v1', ${intentId}, ${intentId}, 2, 'SUBMIT', 'SUBMIT_ACCEPTED',
+        ${'f'.repeat(64)}, 1000, 'cov-order-1', ${wellBefore}::timestamptz
+      )`
+      const orderEventId = 'b'.padStart(64, 'c')
+      const canonicalOrderUpdatedAt = orderObservedAt.replace(/\.(\d{3})Z$/, '.$1000000Z')
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO broker_events (
+            event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+            account_id, source_event_id, source_sequence, occurred_at, observed_at
+          ) VALUES (
+            ${orderEventId}, 'bayn.paper-broker-event.v1', ${orderEventId}, ${orderEventId},
+            'ORDER', 'ALPACA', ${accountId}, ${`order:cov-order-1:${orderObservedAt}`}, 100,
+            ${orderObservedAt}::timestamptz, ${orderObservedAt}::timestamptz
+          )`
+          yield* sql`INSERT INTO orders (
+            event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, symbol, side,
+            order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros,
+            parent_broker_order_id, status, broker_updated_at
+          ) VALUES (
+            ${orderEventId}, ${accountId}, 'bayn.order.v3', 'cov-order-1', ${intentId.slice(0, 32)}, ${intentId},
+            'AAPL', 'BUY', 'LIMIT', 'DAY', 1000000, 1000000, 1000000000000, NULL, 'FILLED', ${canonicalOrderUpdatedAt}
+          )`
+        }),
+      )
+      yield* sql`UPDATE broker_observations SET financial_reconciliation_fence_at = notification_fence_at
+        WHERE account_id = ${accountId}`
+      yield* sql`INSERT INTO mutation_events (
+        event_id, schema_version, intent_id, mutation_id, sequence, operation, event_type,
+        request_hash, consistency_delay_ms, broker_order_id, occurred_at
+      ) VALUES (
+        ${'c'.padStart(64, 'd')}, 'bayn.paper-mutation-event.v1', ${intentId}, ${intentId}, 3, 'SUBMIT', 'RECOVERY_FOUND',
+        ${'f'.repeat(64)}, 1000, 'cov-order-1', ${afterComplete}::timestamptz
+      )`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+    }))
+
+  test.each([
+    'near-mutation',
+    'near-be30',
+    'near-cancel-command',
+    'near-cancel-receipt',
+    'newer-broker-event',
+    'newer-source-event',
+    'newer-activity-event',
+  ] as const)('isMutationRefreshCovered rejects uncovered cut when %s exists', async (scenario) =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const { ticket: freshTicket, value: freshValue } = yield* publishFresh(store)
+      const freshHash = Result.getOrThrow(canonicalHashV1Result(freshValue))
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      const [obsFence] = yield* sql<{ notification_fence_at: Date }>`
+        SELECT notification_fence_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      const nearFenceAt = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 500)
+      const wellBefore = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 5_000)
+      const afterComplete = utcInstantFromEpochMillis(Date.parse(freshTicket.startedAt) + 5_000)
+      const intentId = 'a'.repeat(64)
+
+      if (scenario === 'near-mutation') {
+        yield* reserve(sql, intentId, wellBefore, nearFenceAt)
+      } else if (scenario === 'near-be30') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        const be30Command = {
+          schemaVersion: 'bayn.jev-be30.v1',
+          intentId,
+          accountId,
+          requestHash: 'c'.repeat(64),
+          replacementClientOrderId: 'cov-be30-replace',
+          stopPriceMicros: '100050000',
+          stopLimitPriceMicros: '100000000',
+          validUntil: utcInstantFromEpochMillis(Date.parse(nearFenceAt) + 5_000),
+          snapshot: { protection: { identity: { brokerOrderId: 'cov-be30-stop-1' } } },
+        }
+        yield* sql`INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+          VALUES (${intentId}, ${accountId}, ${'6'.repeat(64)}, ${sql.json(be30Command)}, ${nearFenceAt}::timestamptz)`
+      } else if (scenario === 'near-cancel-command') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+          VALUES (${intentId}, ${accountId}, 'cov-stop-1', ${nearFenceAt}::timestamptz, false)`
+      } else if (scenario === 'near-cancel-receipt') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+          VALUES (${intentId}, ${accountId}, 'cov-stop-1', ${wellBefore}::timestamptz, false)`
+        yield* sql`INSERT INTO native_protection_cancel_receipts (
+          intent_id, account_id, broker_order_id, requested_at,
+          request_hash, request_id, response_status, response_content_hash, observed_at
+        ) VALUES (
+          ${intentId}, ${accountId}, 'cov-stop-1', ${wellBefore}::timestamptz,
+          ${'7'.repeat(64)}, 'cov-cancel-req', 204, ${'8'.repeat(64)}, ${nearFenceAt}::timestamptz
+        )`
+      } else if (scenario === 'newer-broker-event') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        const newerEventId = '9'.padStart(64, 'a')
+        const canonicalNewerUpdatedAt = afterComplete.replace(/\.(\d{3})Z$/, '.$1000000Z')
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events (
+              event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+              account_id, source_event_id, source_sequence, occurred_at, observed_at
+            ) VALUES (
+              ${newerEventId}, 'bayn.paper-broker-event.v1', ${newerEventId}, ${newerEventId},
+              'ORDER', 'ALPACA', ${accountId}, ${`order:cov-newer-order:${afterComplete}`}, 99, ${afterComplete}::timestamptz, ${afterComplete}::timestamptz
+            )`
+            yield* sql`INSERT INTO orders (
+              event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, symbol, side,
+              order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros,
+              parent_broker_order_id, status, broker_updated_at
+            ) VALUES (
+              ${newerEventId}, ${accountId}, 'bayn.order.v3', 'cov-newer-order', ${intentId.slice(0, 32)}, ${intentId},
+              'AAPL', 'BUY', 'LIMIT', 'DAY', 1000000, 0, 1000000000000, NULL, 'NEW', ${canonicalNewerUpdatedAt}
+            )`
+          }),
+        )
+      } else if (scenario === 'newer-source-event') {
+        yield* sql`INSERT INTO broker_source_events (
+          account_id, event_id, source_revision, received_at, recorded_at, event_kind, session_id, notification
+        ) VALUES (
+          ${accountId}, ${'a'.padStart(64, 'b')}, ${revision}, ${afterComplete}::timestamptz,
+          ${afterComplete}::timestamptz, 'TradeUpdate', 'cov-session', '{}'::jsonb
+        )`
+      } else {
+        const act = activityEvent(7, 7, 'fill')
+        yield* sql`INSERT INTO broker_activity_events (
+          account_id, source_event_id, transport_event_id, source_event_hash, source_revision,
+          ref_id, previous_ref_id, activity_type, session_id, request_id, received_at, recorded_at, activity_json
+        ) VALUES (
+          ${accountId}, ${act.sourceEventId}, ${act.eventId}, ${act.contentHash}, ${revision},
+          ${act.refId}, NULL, ${act.activityType}, ${act.session.sessionId}, ${act.session.requestId},
+          ${act.receivedAt}::timestamptz, ${afterComplete}::timestamptz, ${act.activityJson}
+        )`
+      }
+
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+    }),
+  )
+
+  test('native_protection_cancel_receipts.observed_at fences begin, publish, availableProjection, and isMutationRefreshCovered', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const intentId = 'a'.repeat(64)
+      const oldCmdAt = utcInstantFromEpochMillis(Date.now() - 5_000)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${oldCmdAt}::timestamptz)`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+        ${intentId}, ${'4'.repeat(64)}, ${accountId}, 'rcpt-fence-client', 'SMH', 'SELL', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${oldCmdAt}::timestamptz, ${oldCmdAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${intentId}, ${accountId}, 'rcpt-stop-1', ${oldCmdAt}::timestamptz, false)`
+
+      const inFlight = yield* claim(store)
+      yield* advanceToTicket(inFlight)
+      const receiptAt = utcInstantFromEpochMillis(Date.parse(inFlight.startedAt) + 10)
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${intentId}, ${accountId}, 'rcpt-stop-1', ${oldCmdAt}::timestamptz,
+        ${'5'.repeat(64)}, 'rcpt-fence-req', 204, ${'6'.repeat(64)}, ${receiptAt}::timestamptz
+      )`
+
+      // In-flight capture claimed before receipt observed_at cannot publish.
+      expect(yield* store.publish(inFlight, snapshot(inFlight), 0)).toBeUndefined()
+
+      // begin() must wait until receipt.observed_at + mutationConsistencyDelayMs even though requested_at is 5s old.
+      const waitingBegin = yield* store.begin(`rcpt-wait-${randomUUID()}`, 0)
+      expect(waitingBegin.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+      if (waitingBegin.status === BrokerObservationClaimStatus.QuotaWait) {
+        expect(waitingBegin.nextPollNotBeforeMs).toBeGreaterThanOrEqual(Date.parse(receiptAt) + 1_000)
+      }
+
+      // Wait past receipt.observed_at + mutationConsistencyDelayMs, then publish a cut whose
+      // poll_started_at <= receipt.observed_at; it must be rejected as ObservationPending and
+      // isMutationRefreshCovered must return false.
+      yield* sql`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+        ${receiptAt}::timestamptz + interval '1020 milliseconds' - clock_timestamp())))`
+      const { ticket: freshTicket, value: freshValue } = yield* publishFresh(store)
+      const freshHash = Result.getOrThrow(canonicalHashV1Result(freshValue))
+      void freshTicket
+      yield* sql`UPDATE broker_observations
+        SET poll_started_at = ${receiptAt}::timestamptz - interval '5 milliseconds'
+        WHERE account_id = ${accountId}`
+      const stateErr = yield* Effect.flip(store.readState)
+      expect(stateErr.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      const recErr = yield* Effect.flip(store.readForReconciliation)
+      expect(recErr.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+    }))
 })

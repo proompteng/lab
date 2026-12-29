@@ -94,10 +94,7 @@ cephClusterSpec:
       # Seagate Exos X24 24TB sustained transfer rate (285 MB/s / 272 MiB/s).
       # Keep the mClock HDD bandwidth model explicit so client/recovery QoS is not based on the conservative default.
       osd_mclock_max_sequential_bandwidth_hdd: "285212672"
-      # 48 GiB target keeps the full ~28 GiB RocksDB metadata DB resident in RAM plus ~20 GiB
-      # BlueStore data cache per OSD while leaving headroom for future OSD expansion on both hosts.
-      osd_memory_target: "51539607552"
-      # Give BlueStore RocksDB onode cache 10% (4.8 GiB) instead of 4% (1.9 GiB) so metadata scans stay hot.
+      # Give BlueStore RocksDB onode cache 10% (4.8 GiB on HDD) instead of 4% so metadata scans stay hot.
       bluestore_cache_kv_onode_ratio: "0.10"
       # Shard HDD OSDs across 3x2 threads (down from 5x2 while sharing consumer DRAM-less NVMe DBs)
       # so RAM cache hits stay parallel without piling KV queues past 5s during bursts; restore 5 after PLP U.2 DB migration.
@@ -125,7 +122,11 @@ cephClusterSpec:
       osd_scrub_begin_hour: "0"
       osd_scrub_end_hour: "0"
       # mClock forces osd_scrub_sleep to zero. Keep no ineffective sleep override.
-    # Scale the target to each 3.84 TB SSD. Keep the existing 24 TB HDD cache unchanged.
+    # Use only class masks for this option. Mixing an unmasked osd target with a
+    # masked target causes conflicting values during Rook config assimilation.
+    "osd/class:hdd":
+      # Cache the ~28 GiB RocksDB metadata DB and ~20 GiB of data per 24 TB HDD.
+      osd_memory_target: "51539607552"
     "osd/class:ssd":
       osd_memory_target: "8589934592"
     # Per-OSD mClock HDD IOPS capacity, measured with Ceph's documented 4 KiB OSD bench path on 2026-07-07.
@@ -351,7 +352,7 @@ cephClusterSpec:
 
 # Disable chart-managed default block/filesystem classes to avoid duplicates.
 # Canonical classes are managed in storageclasses.yaml as:
-# - hdd (default RWO) and rook-ceph-block (existing RWO claims)
+# - hdd (default RWO), ssd (opt-in RWO) and rook-ceph-block (existing HDD claims)
 # - rook-ceph-block-nbd-canary (RWO, non-default rbd-nbd proof lane)
 # - rook-cephfs (RWX, kernel-capable nodes only)
 # - rook-cephfs-fuse (RWX on Talos-compatible nodes)

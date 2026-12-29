@@ -68,3 +68,14 @@ it('limits new OSDs to the verified SAS WWNs and keeps DB devices scoped to HDDs
   expect(resources['osd-ssd'].requests.memory).toBe('8Gi')
   expect(resources['osd-ssd'].limits.memory).toBe('10Gi')
 })
+
+it('routes opt-in KRBD claims to a dedicated host-replicated SSD pool', () => {
+  const ssd = classes.find((sc) => sc.metadata.name === 'ssd')
+  const hdd = classes.find((sc) => sc.metadata.name === 'hdd')
+  const pool = resources.find((r) => r.kind === 'CephBlockPool' && r.metadata.name === 'ssd')
+  expect(pool.spec).toMatchObject({ deviceClass: 'ssd', failureDomain: 'host', replicated: { size: 2 } })
+  expect(ssd.metadata.annotations[defaultKey]).toBe('false')
+  expect(ssd).toEqual({ ...hdd, metadata: ssd.metadata, parameters: { ...hdd.parameters, pool: pool.metadata.name } })
+  const wave = 'argocd.argoproj.io/sync-wave'
+  expect(Number(ssd.metadata.annotations[wave])).toBeGreaterThan(Number(pool.metadata.annotations?.[wave] ?? 0))
+})
