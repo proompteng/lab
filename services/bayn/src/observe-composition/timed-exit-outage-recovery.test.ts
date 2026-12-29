@@ -3056,7 +3056,8 @@ describe('Jev timed-exit outage recovery and signaling', () => {
               (at) =>
                 Effect.suspend(() => {
                   reconAttempts += 1
-                  if (mode === 'timeout') return Effect.sleep(1_000).pipe(Effect.andThen(Effect.succeed(makeReconciliationAt(at))))
+                  if (mode === 'timeout')
+                    return Effect.sleep(1_000).pipe(Effect.andThen(Effect.succeed(makeReconciliationAt(at))))
                   return Effect.succeed(makeReconciliationAt(at))
                 }),
               (reason) => restrictions.push(reason),
@@ -3308,10 +3309,9 @@ describe('Jev timed-exit outage recovery and signaling', () => {
           Effect.provideService(JevPositionStore, {
             read: ({ brokerState }) =>
               Effect.succeed(
-                f.makePortfolio(
-                  brokerState.reconciliation.reconciledAt === nowAt ? freshRecon : staleRecon,
-                  { armed: true },
-                ),
+                f.makePortfolio(brokerState.reconciliation.reconciledAt === nowAt ? freshRecon : staleRecon, {
+                  armed: true,
+                }),
               ),
           }),
           Effect.provideService(
