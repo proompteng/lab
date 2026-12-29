@@ -1,6 +1,11 @@
-import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer } from '../jev/protocol-features'
+import {
+  hasBreakevenRatchetProtocol,
+  isJevProtocolV55OrNewer,
+  isXenonTripleRiskRequested,
+  type XenonRiskScaleInput,
+} from '../jev/protocol-features'
 import { be30Config, be30ConfigForProtocol } from './be30'
-import { Cause, Effect, Result } from 'effect'
+import { Cause, Effect, Exit, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -89,6 +94,8 @@ export interface ExecutionProgramDependencies {
     intentId: string,
     proofId: string,
   ) => Effect.Effect<typeof VerifiedProtectionReleaseSchema.Type | undefined, FinalSubmitAuthorizationFailure>
+  /** Optional fail-closed selector for v60 3x risk; any failure or defect resolves to 1x baseline. */
+  readonly readXenonRiskScale?: () => Effect.Effect<XenonRiskScaleInput, Error>
 }
 
 interface FinalExecutionCapitalAuthorization {
@@ -214,6 +221,13 @@ const finalBrokerAuthorization = (
         ? Result.succeed(authority)
         : validatePersistedCapitalGrantForSubmit(authority, capital.persistedAuthority, observedAt)
     if (Result.isFailure(refreshedAuthority)) return yield* Effect.fail(refreshedAuthority.failure)
+    const xenonRiskScale =
+      dependencies.readXenonRiskScale === undefined
+        ? false
+        : Exit.match(yield* Effect.exit(dependencies.readXenonRiskScale()), {
+            onFailure: () => false,
+            onSuccess: (value) => isXenonTripleRiskRequested(value),
+          })
     const validation = validateExecutionBrokerSubmitSnapshot(
       refreshedAuthority.success,
       capital.limits,
@@ -230,6 +244,7 @@ const finalBrokerAuthorization = (
         dayStartEquityMicros: riskContext.dayStartEquityMicros,
         peakEquityMicros: riskContext.peakEquityMicros,
         maxDrawdownMicros: dependencies.riskPolicy.maxDrawdownMicros,
+        xenonRiskScale,
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
         ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
       },

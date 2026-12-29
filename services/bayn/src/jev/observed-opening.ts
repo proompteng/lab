@@ -8,7 +8,7 @@ import { entryCapacity } from './entry-capacity'
 import type { reproduceJevCandidateObservation } from './observation'
 import { JevPurpose } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
-import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesXenonJevSystemOneFilter, type XenonRiskScaleInput } from './protocol-features'
 import { jevTradeAnchoredQuoteExclusion } from './trading-signals'
 import { tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import { applyV59BasketHedgePolicy } from './v59-xenon-jev-questions'
@@ -18,7 +18,10 @@ import { evaluateXenonPlanWithFullBasket } from './xenon-signals'
 type Observation = Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
-export const planObservedOpening = (observation: Observation) =>
+export const planObservedOpening = (
+  observation: Observation,
+  options?: { readonly xenonRiskScale?: XenonRiskScaleInput },
+) =>
   Result.gen(function* () {
     const { protocol, portfolio, snapshot, xenonFilledSymbols: filledSymbols = [] } = observation
     const { manifest } = snapshot
@@ -27,7 +30,7 @@ export const planObservedOpening = (observation: Observation) =>
       return yield* invalid('Expected an opening Xenon Jev entry or its two-minute grace period')
     const original = yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
     const baseline = original.fullOriginatingOrders.filter((o): o is XenonPlannedEnterOrder => o.action === 'ENTER')
-    const capacity = entryCapacity(observation)
+    const capacity = entryCapacity(observation, { xenonRiskScale: options?.xenonRiskScale })
     const pinned = filledSymbols.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
     const rejected: Record<string, string> = {}
     const exclusion = (order: XenonPlannedEnterOrder) =>
@@ -89,6 +92,7 @@ export const planObservedOpening = (observation: Observation) =>
       orders: paired ? orders : [],
       contexts: paired ? candidates : [],
       hedge: paired ? (orders.find((o) => o.tag === 'F1_MEGA_HEDGE')?.symbol ?? null) : null,
+      xenonRiskScale: options?.xenonRiskScale,
     }
   })
 
@@ -110,7 +114,7 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       if (!bySymbol.has(symbol)) return yield* invalid('Admission outside the observed opening candidates')
     const rejected = { ...plan.rejected }
     const funded: ObservedOpeningLeg[] = []
-    const capacity = entryCapacity(observation)
+    const capacity = entryCapacity(observation, { xenonRiskScale: plan.xenonRiskScale })
     if (capacity === null || contexts.length === 0) return { funded, rejected }
     const held = new Set(filledSymbols)
     const decisionsBySymbol = Object.fromEntries(

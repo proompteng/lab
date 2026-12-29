@@ -58,6 +58,7 @@ import {
   JEV_PROTOCOL_VERSIONS,
   isRegisteredJevProtocolVersion,
   jevProtocolDescriptor,
+  jevProtocolExecutionRiskEnvelope,
   jevProtocolRegistry,
   jevProtocolSessionSchedule,
   jevProtocolVersionsWithCapability,
@@ -103,6 +104,16 @@ describe('jevProtocolRegistry', () => {
     expect(isRegisteredJevProtocolVersion('bayn.jev.protocol.v39')).toBe(false)
     expect(isRegisteredJevProtocolVersion('bayn.jev.protocol.v48')).toBe(false)
     expect(jevProtocolDescriptor({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBeUndefined()
+    expect(jevProtocolExecutionRiskEnvelope()).toBe('standard')
+    expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe('standard')
+    for (const version of JEV_PROTOCOL_VERSIONS) {
+      const descriptor = jevProtocolRegistry[version]
+      const expectedEnvelope =
+        descriptor.versionNumber <= 55 ? 'standard' : descriptor.versionNumber <= 59 ? 'v7' : 'v8'
+      expect(descriptor.executionRiskEnvelope).toBe(expectedEnvelope)
+      expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: version })).toBe(expectedEnvelope)
+    }
+    expect(jevProtocolRegistry['bayn.jev.protocol.v60'].sandboxOnly).toBe(true)
   })
 
   test('preserves all golden v47..v59 policy and protocol hashes bit-for-bit', () => {

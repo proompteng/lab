@@ -23,6 +23,7 @@ import {
 } from './markets'
 import { hasRiskSymmetryProtocol, isJevProtocolV59 } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
+export { jevProtocolExecutionRiskEnvelope, type JevExecutionRiskEnvelope } from './protocol-registry'
 import {
   JevProtocolSchema,
   RegisteredJevProtocolSchema,
@@ -113,6 +114,7 @@ export {
   isJevProtocolV59OrNewer,
   isJevProtocolV60,
   isXenonProtocol,
+  isXenonTripleRiskRequested,
   supportsXenonTripleRiskSizing,
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
@@ -147,6 +149,7 @@ export {
   xenonTripleRiskSelection,
   type JevProtocol,
   type RegisteredJevProtocol,
+  type XenonRiskScaleInput,
   type XenonRiskScaleProfile,
   type XenonRiskScaleSelection,
 } from './protocol-schema'

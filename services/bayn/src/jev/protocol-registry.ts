@@ -23,6 +23,7 @@ export const JEV_PROTOCOL_VERSIONS = Object.freeze([
 
 export type JevProtocolVersion = (typeof JEV_PROTOCOL_VERSIONS)[number]
 export type JevSessionSchedule = 'MORNING_ONLY' | 'ROLLING_15M' | 'CONTINUOUS'
+export type JevExecutionRiskEnvelope = 'standard' | 'v7' | 'v8'
 export type JevProtocolFamily = 'legacy-chart' | 'composite-equity' | 'xenon'
 export type JevModelGeneration = 'jev-1.15' | 'jev-1.16'
 export type JevQuestionPolicyKind =
@@ -97,6 +98,7 @@ export interface JevProtocolDescriptor {
   readonly sessionSchedule: JevSessionSchedule
   readonly qualifyingForLiveAdmission: boolean
   readonly sandboxOnly: boolean
+  readonly executionRiskEnvelope: JevExecutionRiskEnvelope
   readonly modelGeneration: JevModelGeneration
   readonly positionPolicy: 'long-only' | 'equity-long-short'
   readonly questionPolicyKind: JevQuestionPolicyKind
@@ -170,6 +172,7 @@ const v40Descriptor = freezeDescriptor({
   sessionSchedule: 'CONTINUOUS',
   qualifyingForLiveAdmission: false,
   sandboxOnly: false,
+  executionRiskEnvelope: 'standard',
   modelGeneration: 'jev-1.15',
   positionPolicy: 'long-only',
   questionPolicyKind: 'entry',
@@ -405,6 +408,7 @@ const v56Descriptor = freezeDescriptor({
   schemaVersion: 'bayn.jev.protocol.v56',
   versionNumber: 56,
   sandboxOnly: true,
+  executionRiskEnvelope: 'v7',
   equityPolicyProfile: 'v56',
   decisionDelaySeconds: 1,
   exactGrossWeight: 2.5,
@@ -502,6 +506,7 @@ const v60Descriptor = freezeDescriptor({
   sessionSchedule: 'ROLLING_15M',
   qualifyingForLiveAdmission: true,
   sandboxOnly: true,
+  executionRiskEnvelope: 'v8',
   equityPolicyProfile: 'v60',
   defaultEntryMaxMinutesFromOpen: undefined,
   morningEntryMaxMinutesFromOpen: undefined,
@@ -551,6 +556,11 @@ export const jevProtocolDescriptor = (protocol: {
   readonly schemaVersion: string
 }): JevProtocolDescriptor | undefined =>
   isRegisteredJevProtocolVersion(protocol.schemaVersion) ? jevProtocolRegistry[protocol.schemaVersion] : undefined
+
+export const jevProtocolExecutionRiskEnvelope = (protocol?: {
+  readonly schemaVersion: string
+}): JevExecutionRiskEnvelope =>
+  protocol === undefined ? 'standard' : (jevProtocolDescriptor(protocol)?.executionRiskEnvelope ?? 'standard')
 
 export const jevProtocolSessionSchedule = (protocol: {
   readonly schemaVersion: string

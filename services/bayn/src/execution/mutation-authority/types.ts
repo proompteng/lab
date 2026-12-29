@@ -240,6 +240,7 @@ export interface ExecutionCapitalLimitContext {
   readonly maxDrawdownMicros: string
   readonly hardCloseLimits?: Pick<ExecutionCapitalLimits, 'maxOrderNotionalMicros' | 'maxDailyLossMicros'>
   readonly regularEquityCloseAt?: string
+  readonly xenonRiskScale?: import('../../jev/protocol-features').XenonRiskScaleInput
 }
 
 export type PersistedCapitalGrantRefreshFailure =

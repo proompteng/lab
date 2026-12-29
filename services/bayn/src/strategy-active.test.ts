@@ -15,11 +15,14 @@ import {
   decodeJevProtocol,
   hasShortBidDepthGateProtocol,
   jevDocumentsByVersion,
+  jevProtocolExecutionRiskEnvelope,
   matchesQualifyingJevProtocolIdentity,
+  xenonTripleRiskSelection,
 } from './jev/protocol'
 import { shortLiquidityGateForSizingMode } from './jev/short-liquidity-gate'
 import {
   adaptiveStopCollarPolicyForProtocol,
+  effectiveProtocolExposureWeights,
   executionRiskParityMode,
   flowExhaustionGatePolicyForProtocol,
   hftOfiGatePolicyForProtocol,
@@ -30,6 +33,7 @@ import {
   shortLiquidityGatePolicyForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
   v52TradeAnchoredEntryPolicy,
+  v56PortfolioRiskPolicy,
   v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
@@ -104,7 +108,17 @@ describe('active strategy composition', () => {
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV58Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV57Identity.protocolHash)).toBe(false)
     expect(v58SafetyTakeProfitBps).toBe(1500)
-    expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v60PortfolioRiskPolicy)
+    expect(jevProtocolExecutionRiskEnvelope(protocol)).toBe('v8')
+    expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v56PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(protocol, xenonTripleRiskSelection)).toEqual(v60PortfolioRiskPolicy)
+    expect(effectiveProtocolExposureWeights(protocol)).toEqual({
+      maximumGrossWeight: 2.5,
+      maximumSymbolWeight: 1.5,
+    })
+    expect(effectiveProtocolExposureWeights(protocol, xenonTripleRiskSelection)).toEqual({
+      maximumGrossWeight: 3.0,
+      maximumSymbolWeight: 1.5,
+    })
     expect(protocol.entryMaxMinutesFromOpen).toBeUndefined()
     expect(protocol).toMatchObject({
       maximumPositions: 4,

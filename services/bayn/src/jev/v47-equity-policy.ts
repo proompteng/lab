@@ -27,7 +27,7 @@ import {
 import { v52BreadthRegimeUnchokedPolicy } from './intraday-regime-policy'
 import type { PortfolioRiskPolicy } from './portfolio-risk-allocator'
 import { calOnlyV53OosFoldPolicy } from './probability-calibration'
-import { hasCompositeEntryProtocol } from './protocol-features'
+import { hasCompositeEntryProtocol, isXenonTripleRiskRequested, type XenonRiskScaleInput } from './protocol-features'
 import {
   jevProtocolDescriptor,
   type JevAlphaFilterProfile,
@@ -277,8 +277,37 @@ export const flowExhaustionGatePolicyForProtocol = (protocol: { readonly schemaV
 export const intradayRegimePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
   jevProtocolDescriptor(protocol)?.capabilities.intradayRegime === true ? v52BreadthRegimeUnchokedPolicy : undefined
 
-export const portfolioRiskPolicyForProtocol = (protocol: { readonly schemaVersion: string }): PortfolioRiskPolicy =>
-  portfolioRiskPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.portfolioRisk ?? 'v52']
+/**
+ * Resolves the effective portfolio risk policy for a protocol.
+ * For `bayn.jev.protocol.v60`, an omitted, false, baseline, contradictory, or failed risk-scale
+ * selector fails closed to the 1x baseline (`v56PortfolioRiskPolicy`: 25,000bp gross, 16,670bp net,
+ * 375bp aggregate open risk, 167bp risk budget). Only explicit 3x selection returns `v60PortfolioRiskPolicy`.
+ */
+export const portfolioRiskPolicyForProtocol = (
+  protocol: { readonly schemaVersion: string },
+  riskScale?: XenonRiskScaleInput,
+): PortfolioRiskPolicy => {
+  const profile = jevProtocolDescriptor(protocol)?.policyProfiles.portfolioRisk ?? 'v52'
+  if (profile === 'v60') {
+    return isXenonTripleRiskRequested(riskScale) ? v60PortfolioRiskPolicy : v56PortfolioRiskPolicy
+  }
+  return portfolioRiskPoliciesByProfile[profile]
+}
+
+export const effectiveProtocolExposureWeights = (
+  protocol: {
+    readonly schemaVersion: string
+    readonly maximumGrossWeight: number
+    readonly maximumSymbolWeight: number
+  },
+  riskScale?: XenonRiskScaleInput,
+): { readonly maximumGrossWeight: number; readonly maximumSymbolWeight: number } => {
+  const policy = portfolioRiskPolicyForProtocol(protocol, riskScale)
+  return {
+    maximumGrossWeight: Math.min(protocol.maximumGrossWeight, policy.maxPortfolioGrossWeightBps / 10_000),
+    maximumSymbolWeight: Math.min(protocol.maximumSymbolWeight, policy.maxPerPositionWeightBps / 10_000),
+  }
+}
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
@@ -700,20 +729,30 @@ const riskParityPoliciesByProfile: Readonly<Record<Exclude<JevRiskParityProfile,
 export const equityRiskParityMode = (
   protocol: { readonly schemaVersion: string },
   macro?: MacroContext['long'],
+  riskScale?: XenonRiskScaleInput,
 ): EntrySizingMode => {
   const profile = jevProtocolDescriptor(protocol)?.policyProfiles.riskParity ?? 'none'
   if (profile === 'none') return { mode: 'risk-parity' }
+  const policy =
+    profile === 'v60'
+      ? isXenonTripleRiskRequested(riskScale)
+        ? v60RiskParityPolicy
+        : v56RiskParityPolicy
+      : riskParityPoliciesByProfile[profile]
   return {
     mode: 'risk-parity',
-    policy: riskParityPoliciesByProfile[profile],
+    policy,
     ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
   }
 }
 
-export const executionRiskParityMode = (protocol: { readonly schemaVersion: string }): EntrySizingMode => {
+export const executionRiskParityMode = (
+  protocol: { readonly schemaVersion: string },
+  riskScale?: XenonRiskScaleInput,
+): EntrySizingMode => {
   switch (jevProtocolDescriptor(protocol)?.policyProfiles.executionRiskParity ?? 'inherit') {
     case 'v60':
-      return v60ExecutionRiskParityMode
+      return isXenonTripleRiskRequested(riskScale) ? v60ExecutionRiskParityMode : v57ExecutionRiskParityMode
     case 'v57':
       return v57ExecutionRiskParityMode
     case 'v56':

@@ -265,7 +265,7 @@ export const validateExecutionCapitalLimits = (
       const lastEquityMicros = BigInt(snapshot.account.lastEquityMicros)
       const dayStartEquityMicros = BigInt(context.dayStartEquityMicros)
       const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
-      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol)
+      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, context.xenonRiskScale)
       return validateBracketRisk(
         snapshot,
         intent,

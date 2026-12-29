@@ -1,4 +1,4 @@
-import { Effect, Result } from 'effect'
+import { Effect, Exit, Result } from 'effect'
 
 import type { BrokerRead } from '../../broker/alpaca/model'
 import { DecisionReadinessReason } from '../../cycle/runner/readiness'
@@ -20,6 +20,8 @@ import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
 import { verifiedJevEntryTargetHash } from '../../jev/decision'
+import { isXenonTripleRiskRequested, type XenonRiskScaleInput } from '../../jev/protocol-features'
+import { effectiveProtocolExposureWeights } from '../../jev/v47-equity-policy'
 import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
 import type {
   CycleDecisionDocument,
@@ -202,6 +204,8 @@ type PlanningRequirements =
       readonly documentMode: Authority.Execution
       readonly entrySizingControl?: ReplayEntrySizingControl
       readonly freshAnchorCandidate?: FreshAnchorCandidateEvaluator
+      readonly xenonRiskScale?: XenonRiskScaleInput
+      readonly readXenonRiskScale?: () => Effect.Effect<XenonRiskScaleInput, Error>
     }
 
 type CycleDecisionRequirements = PlanningRequirements & { readonly observeEntry: EntryObservation }
@@ -226,6 +230,8 @@ export function buildStrategyCycleDecision<R>(
     readonly documentMode: Authority.Execution
     readonly entrySizingControl?: ReplayEntrySizingControl
     readonly freshAnchorCandidate?: FreshAnchorCandidateEvaluator
+    readonly xenonRiskScale?: XenonRiskScaleInput
+    readonly readXenonRiskScale?: () => Effect.Effect<XenonRiskScaleInput, Error>
   },
 ): Effect.Effect<
   ExecutionDecisionDocument,
@@ -410,6 +416,15 @@ export function buildCompiledCycleDecision<R>(
         })
       }
     }
+    const effectiveXenonRiskScale: boolean =
+      requirements.authorityRequirement === Authority.Execution
+        ? requirements.readXenonRiskScale !== undefined
+          ? Exit.match(yield* Effect.exit(requirements.readXenonRiskScale()), {
+              onFailure: () => false,
+              onSuccess: (value) => isXenonTripleRiskRequested(value),
+            })
+          : isXenonTripleRiskRequested(requirements.xenonRiskScale)
+        : false
     const weightValues = Object.values(planningTargetWeights)
     const maxAbsPlanningWeight = weightValues.reduce((max, weight) => Math.max(max, Math.abs(weight)), 0)
     const grossPlanningWeight = weightValues.reduce((sum, weight) => sum + Math.abs(weight), 0)
@@ -419,9 +434,10 @@ export function buildCompiledCycleDecision<R>(
       input.strategy.definition.holdingPeriod === 'INTRADAY'
         ? (() => {
             const protocol = strategyTradingProtocol(input.strategy)
+            const weights = effectiveProtocolExposureWeights(protocol, effectiveXenonRiskScale)
             return {
-              ...(protocol.maximumSymbolWeight > 1 ? { maximumSymbolWeight: protocol.maximumSymbolWeight } : {}),
-              ...(protocol.maximumGrossWeight > 1 ? { maximumGrossWeight: protocol.maximumGrossWeight } : {}),
+              ...(weights.maximumSymbolWeight > 1 ? { maximumSymbolWeight: weights.maximumSymbolWeight } : {}),
+              ...(weights.maximumGrossWeight > 1 ? { maximumGrossWeight: weights.maximumGrossWeight } : {}),
             }
           })()
         : {}
@@ -522,6 +538,7 @@ export function buildCompiledCycleDecision<R>(
         ...(leveragedBounds.maximumSymbolWeight === undefined
           ? {}
           : { maximumSymbolWeight: leveragedBounds.maximumSymbolWeight }),
+        xenonRiskScale: effectiveXenonRiskScale,
       })
       if (Result.isFailure(bracketSizedCapital)) {
         return yield* new ObserveDecisionAwaitingSignal({

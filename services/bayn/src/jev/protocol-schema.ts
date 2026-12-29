@@ -70,7 +70,20 @@ import {
   v60PortfolioRiskPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
-import { supportsXenonTripleRiskSizing } from './protocol-features'
+import {
+  XENON_TRIPLE_RISK_FLAG_KEY,
+  XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS,
+  XENON_V60_BASELINE_RISK_MULTIPLIER,
+  XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS,
+  XENON_V60_TRIPLE_RISK_MULTIPLIER,
+  isXenonTripleRiskRequested,
+  supportsXenonTripleRiskSizing,
+  xenonBaselineRiskSelection,
+  xenonTripleRiskSelection,
+  type XenonRiskScaleInput,
+  type XenonRiskScaleProfile,
+  type XenonRiskScaleSelection,
+} from './protocol-features'
 import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
 export const hashCompositeQuestions = (instructions: string) =>
@@ -179,40 +192,21 @@ export const v59EquityPolicy = Object.freeze({
 })
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
 
-export const XENON_TRIPLE_RISK_FLAG_KEY = 'bayn_xenon_triple_risk_enabled' as const
-export const XENON_V60_BASELINE_RISK_MULTIPLIER = 1 as const
-export const XENON_V60_TRIPLE_RISK_MULTIPLIER = 3 as const
-export const XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS = 70 as const
-export const XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS = 210 as const
-
-export const XenonRiskScaleProfileSchema = Schema.Literals(['BASELINE_1X', 'TRIPLE_3X'])
-export type XenonRiskScaleProfile = typeof XenonRiskScaleProfileSchema.Type
-
-export interface XenonRiskScaleSelection {
-  readonly profile: XenonRiskScaleProfile
-  readonly flagKey: typeof XENON_TRIPLE_RISK_FLAG_KEY
-  readonly flagEnabled: boolean
-  readonly targetScaleFactor: typeof XENON_V60_BASELINE_RISK_MULTIPLIER | typeof XENON_V60_TRIPLE_RISK_MULTIPLIER
-  readonly entryRiskBudgetBps:
-    | typeof XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS
-    | typeof XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS
+export {
+  XENON_TRIPLE_RISK_FLAG_KEY,
+  XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS,
+  XENON_V60_BASELINE_RISK_MULTIPLIER,
+  XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS,
+  XENON_V60_TRIPLE_RISK_MULTIPLIER,
+  isXenonTripleRiskRequested,
+  xenonBaselineRiskSelection,
+  xenonTripleRiskSelection,
+  type XenonRiskScaleInput,
+  type XenonRiskScaleProfile,
+  type XenonRiskScaleSelection,
 }
 
-export const xenonBaselineRiskSelection: XenonRiskScaleSelection = Object.freeze({
-  profile: 'BASELINE_1X',
-  flagKey: XENON_TRIPLE_RISK_FLAG_KEY,
-  flagEnabled: false,
-  targetScaleFactor: XENON_V60_BASELINE_RISK_MULTIPLIER,
-  entryRiskBudgetBps: XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS,
-})
-
-export const xenonTripleRiskSelection: XenonRiskScaleSelection = Object.freeze({
-  profile: 'TRIPLE_3X',
-  flagKey: XENON_TRIPLE_RISK_FLAG_KEY,
-  flagEnabled: true,
-  targetScaleFactor: XENON_V60_TRIPLE_RISK_MULTIPLIER,
-  entryRiskBudgetBps: XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS,
-})
+export const XenonRiskScaleProfileSchema = Schema.Literals(['BASELINE_1X', 'TRIPLE_3X'])
 
 export const v60XenonScaledSizingPolicy = Object.freeze({
   schemaVersion: 'bayn.xenon-scaled-sizing-policy.v1' as const,
@@ -256,9 +250,11 @@ export const canSelectXenonTripleRisk = (protocol: XenonPolicyIdentity): boolean
 
 export const resolveXenonRiskScaleSelection = (
   protocol: XenonPolicyIdentity,
-  tripleRiskEnabled = false,
+  tripleRisk: XenonRiskScaleInput = false,
 ): XenonRiskScaleSelection =>
-  tripleRiskEnabled && canSelectXenonTripleRisk(protocol) ? xenonTripleRiskSelection : xenonBaselineRiskSelection
+  isXenonTripleRiskRequested(tripleRisk) && canSelectXenonTripleRisk(protocol)
+    ? xenonTripleRiskSelection
+    : xenonBaselineRiskSelection
 
 export const requireXenonRiskScaleSelection = (
   protocol: XenonPolicyIdentity,

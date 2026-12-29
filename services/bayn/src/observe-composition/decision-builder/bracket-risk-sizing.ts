@@ -10,7 +10,7 @@ import {
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, type XenonRiskScaleInput } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -44,6 +44,7 @@ export interface BracketRiskAllocationInput {
     readonly minimumBuyNotionalMicros: string
   }
   readonly maximumSymbolWeight?: number
+  readonly xenonRiskScale?: XenonRiskScaleInput
 }
 
 interface SizedLeg {
@@ -79,9 +80,12 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (Result.isFailure(held)) {
     return Result.fail(`Held position protection is unverified or stop limit is breached for ${held.failure.symbol}`)
   }
-  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol({
-    schemaVersion: input.protocolSchemaVersion,
-  })
+  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(
+    {
+      schemaVersion: input.protocolSchemaVersion,
+    },
+    input.xenonRiskScale,
+  )
   const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
   const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
   const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)

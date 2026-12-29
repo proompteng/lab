@@ -2,15 +2,24 @@ import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV52OrNewer } from './protocol-features'
+import { isJevProtocolV52OrNewer, type XenonRiskScaleInput } from './protocol-features'
+import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
-export const entryCapacity = (observation: {
-  readonly protocol: JevProtocolMaterial
-  readonly portfolio?: JevPortfolio
-}) => {
+export const entryCapacity = (
+  observation: {
+    readonly protocol: JevProtocolMaterial & { readonly equityPolicyHash?: string }
+    readonly portfolio?: JevPortfolio
+    readonly xenonRiskScale?: XenonRiskScaleInput
+  },
+  options?: { readonly xenonRiskScale?: XenonRiskScaleInput },
+) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
-  const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
+  const riskScale = resolveXenonRiskScaleSelection(
+    observation.protocol,
+    options?.xenonRiskScale ?? observation.xenonRiskScale,
+  )
+  const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, riskScale)
   const heldPositions =
     v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
       ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)

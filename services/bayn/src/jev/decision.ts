@@ -6,6 +6,7 @@ import {
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
   usesXenonJevSystemOneFilter,
+  type XenonRiskScaleInput,
 } from './protocol-features'
 import {
   v59P2SingleLegSelectionPolicyHash,
@@ -657,7 +658,11 @@ export const selectJevEntryCandidates = (
     readonly status: JevCandidatePlanStatus
     readonly reason?: string
   }[],
-  options?: { readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy; readonly legacyXenonPlan?: boolean },
+  options?: {
+    readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy
+    readonly legacyXenonPlan?: boolean
+    readonly xenonRiskScale?: XenonRiskScaleInput
+  },
 ) =>
   Result.gen(function* () {
     const xenon = isJevProtocolV58(observation.protocol)
@@ -827,7 +832,7 @@ export const selectJevEntryCandidates = (
         })
       }
     }
-    const capacity = entryCapacity(observation)
+    const capacity = entryCapacity(observation, { xenonRiskScale: options?.xenonRiskScale })
     if (capacity === null) return { entryPlanRejections, selected: [] }
     const {
       v52Concurrent,
