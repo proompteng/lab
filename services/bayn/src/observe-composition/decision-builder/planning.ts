@@ -337,7 +337,9 @@ export function buildCompiledCycleDecision<R>(
               Result.flatMap(
                 capitalMicros > 0n &&
                   (disjointEntry ||
-                    facts.reconciliation.brokerState.positions.every((position) => BigInt(position.quantityAtoms) === 0n))
+                    facts.reconciliation.brokerState.positions.every(
+                      (position) => BigInt(position.quantityAtoms) === 0n,
+                    ))
                   ? executionMandateExposureEnvelope(mandateFacts)
                   : Result.succeed(undefined),
                 (envelope) => {

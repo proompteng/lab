@@ -36,10 +36,7 @@ import {
   type Intent,
 } from '../../execution/contracts'
 import { deriveExecutionIntentPricing } from '../../execution/intent-pricing'
-import {
-  executionMandateAllocationCapitalMicros,
-  executionMandateExposureEnvelope,
-} from '../../execution/mandate'
+import { executionMandateAllocationCapitalMicros, executionMandateExposureEnvelope } from '../../execution/mandate'
 import { validateExecutionCapitalLimits } from '../../execution/mutation-authority'
 import { priceOpenOrders } from '../../execution/mutation-authority/order-pricing'
 import { canonicalHashV1Result } from '../../hash'
@@ -667,7 +664,7 @@ describe('buildMutationShadowCycleDecision end-to-end buying-power alignment', (
     expect(constrainAllocationCapitalByBuyingPower(input)).toEqual(Result.succeed(93_005_280_000n))
   })
 
-  test('enforces executable capital limits for gross, net, symbol, order, and turnover with held positions and slippage', () => {
+  test('enforces executable capital limits for gross, net, symbol, order, and turnover with held positions', () => {
     const observedAt = '2026-12-28T15:33:12.525Z'
     const heldNvda: BrokerPosition = {
       accountId: 'acct-limits',

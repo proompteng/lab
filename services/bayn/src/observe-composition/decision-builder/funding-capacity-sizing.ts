@@ -161,8 +161,7 @@ export const constrainAllocationCapitalByBuyingPower = (
   const maxWeightOption =
     input.maximumSymbolWeight === undefined ? undefined : { maximumWeight: input.maximumSymbolWeight }
 
-  const enforceCapitalLimits =
-    input.capitalLimits !== undefined && legs.every((leg) => leg.currentQuantityAtoms === 0n)
+  const enforceCapitalLimits = input.capitalLimits !== undefined && legs.every((leg) => leg.currentQuantityAtoms === 0n)
 
   const evaluateCapital = (capital: bigint) => {
     let totalOpeningAtoms = 0n
@@ -322,7 +321,11 @@ export const constrainAllocationCapitalByBuyingPower = (
   }
 
   const isViable = (capital: bigint, candidate: EvaluatedCapital | null): boolean =>
-    capital > 0n && candidate !== null && candidate.totalOpeningAtoms > 0n && candidate.meetsMinBuy && !candidate.hasZeroShortLeg
+    capital > 0n &&
+    candidate !== null &&
+    candidate.totalOpeningAtoms > 0n &&
+    candidate.meetsMinBuy &&
+    !candidate.hasZeroShortLeg
 
   const initial = evaluateCapital(input.allocationCapitalMicros)
   if (initial === null) {
