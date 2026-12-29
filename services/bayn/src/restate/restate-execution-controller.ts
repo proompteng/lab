@@ -55,6 +55,7 @@ const stateKey = 'controller'
 const deadlineTickStateKey = 'deadlineTick'
 const recoveryTickStateKey = 'recoveryTick'
 const recoveryWaitingStateKey = 'recoveryWaiting'
+const retryTickStateKey = 'retryTick'
 const DeadlineTickInvocationSchema = Schema.String.check(Schema.isPattern(/^inv_[A-Za-z0-9]+$/))
 const executionTickSerde = restate.serde.json.schema<ExecutionControllerTick>({
   type: 'object',
@@ -749,11 +750,17 @@ interface RecoveryWaitingState {
   readonly recoveryWindow?: number
 }
 
+interface RetryTickState {
+  readonly sequence: number
+  readonly invocationId: string
+}
+
 type ControllerObjectState = {
   readonly controller: ExecutionControllerState
   readonly deadlineTick: string
   readonly recoveryTick: string
   readonly recoveryWaiting: RecoveryWaitingState
+  readonly retryTick: RetryTickState
 }
 
 const terminal = (message: string): restate.TerminalError =>
@@ -929,6 +936,16 @@ const clearRecoveryWaiting = async (ctx: restate.ObjectContext<ControllerObjectS
   }
 }
 
+const clearRetryTick = async (ctx: restate.ObjectContext<ControllerObjectState>): Promise<void> => {
+  const retryTick = await ctx.get(retryTickStateKey)
+  if (retryTick !== null) {
+    if (retryTick.invocationId !== ctx.request().id) {
+      ctx.invocation(restate.InvocationIdParser.fromString(retryTick.invocationId)).cancel()
+    }
+    ctx.clear(retryTickStateKey)
+  }
+}
+
 const transitionTickRetry = async (
   ctx: restate.ObjectContext<ControllerObjectState>,
   event: ControllerTickRetryEvent,
@@ -938,6 +955,7 @@ const transitionTickRetry = async (
   applyTickRetryTransition(ctx, before, after)
   if (event.type === 'RETIRE_ALL') {
     await clearRecoveryWaiting(ctx)
+    await clearRetryTick(ctx)
   }
   return after
 }
@@ -1343,7 +1361,10 @@ export const makeBaynExecutionController = (
                       failure.attemptStartedAtMs,
                     )
                   : defaultRetryDelayMs
-              scheduleTick(
+              if (tick.sourceCatchUpRevision === undefined) {
+                await clearRetryTick(ctx)
+              }
+              const retryHandle = scheduleTick(
                 ctx,
                 state,
                 retryDelayMs,
@@ -1353,6 +1374,13 @@ export const makeBaynExecutionController = (
                 tick.retryWindowHash,
                 tick.recoveryWindow,
               )
+              if (tick.sourceCatchUpRevision === undefined) {
+                const retryInvocationId = await retryHandle.invocationId
+                ctx.set(retryTickStateKey, {
+                  sequence: state.nextSequence,
+                  invocationId: retryInvocationId,
+                })
+              }
               await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller advance will retry', {
                 controllerKey: ctx.key,
                 epoch: state.epoch,
@@ -1380,6 +1408,7 @@ export const makeBaynExecutionController = (
               return
             }
             if (state === null) throw terminal('execution controller state disappeared during retry recovery')
+            await clearRetryTick(ctx)
             const currentRecoveryWindow = tick.retryWindowHash === undefined ? 0 : (tick.recoveryWindow ?? 1)
             // Bound each delivery's retries, not the lifetime of recovery. Saturating this diagnostic counter
             // preserves the wire contract while the invocation-bound hash gives each later window a durable key.
@@ -1446,6 +1475,7 @@ export const makeBaynExecutionController = (
             type: 'TICK_COMPLETED',
           })
           applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
+          await clearRetryTick(ctx)
           if (tick.retryWindowHash !== undefined) {
             await clearRecoveryWaiting(ctx)
           }
@@ -1645,6 +1675,37 @@ export const makeBaynExecutionController = (
                   nextSequence: state.nextSequence,
                 })
             }
+            return
+          }
+          const retryTick = await ctx.get(retryTickStateKey)
+          if (retryTick !== null && retryTick.sequence < state.nextSequence) {
+            ctx.invocation(restate.InvocationIdParser.fromString(retryTick.invocationId)).cancel()
+            ctx.clear(retryTickStateKey)
+          } else if (
+            retryTick !== null &&
+            retryTick.sequence === state.nextSequence &&
+            event._tag === 'ProtectionRelease'
+          ) {
+            ctx.invocation(restate.InvocationIdParser.fromString(retryTick.invocationId)).cancel()
+            ctx.clear(retryTickStateKey)
+            ctx.set(stateKey, {
+              ...nextState,
+              wakeScheduledSequence: state.nextSequence,
+              wakeAcceptedAt: new Date(await ctx.date.now()).toISOString(),
+            })
+            ctx.genericSend({
+              service: executionServiceName('controller', config.servicePrefix),
+              method: 'tick',
+              key: ctx.key,
+              parameter: {
+                schemaVersion: 'bayn.execution-controller-tick.v1',
+                epoch: state.epoch,
+                sequence: state.nextSequence,
+              },
+              inputSerde: executionTickSerde,
+              delay: 0,
+              idempotencyKey: `bayn-execution-protection-wake-${state.epoch}-${state.nextSequence}-${event.proofId}`,
+            })
             return
           }
           // A closed owner has no quote-dependent work. Canonical broker snapshots and source events still recheck

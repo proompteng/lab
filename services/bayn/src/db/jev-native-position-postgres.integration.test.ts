@@ -3814,4 +3814,322 @@ describeNativeJevPostgres((postgres) => {
       ),
     )
   })
+
+  test.each([
+    { label: 'single-symbol', partialProfitAtoms: undefined },
+    { label: 'partial-profit resized stop', partialProfitAtoms: '1000000000' },
+  ])(
+    'pending_protection holds capture through unstaged Phase 1 grace and staged Phase 2, staged reads work, and proof cache stays fail-closed ($label)',
+    async ({ partialProfitAtoms }) => {
+      const at = fixture.observation.payload.observedAt
+      const source = fixture.portfolio.brokerState
+      const entryReconciliation: ReconciliationPassResult = {
+        brokerState: source,
+        report: {
+          reconciliation: source.reconciliation,
+          metrics: {
+            brokerPollAgeMs: 0,
+            oldestUnknownMutationAgeMs: 0,
+            cashDifferenceMicros: '0',
+            positionDifferenceMicros: '0',
+            equityDifferenceMicros: '0',
+            accountingExact: true,
+            discrepancyCount: 0,
+          },
+        },
+        riskContext: {
+          tradingDate: fixture.snapshot.manifest.sessionDate,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: nativeInput.authorityGenerationHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: at,
+          },
+          authorityObservedAt: at,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: source.account.equityMicros,
+          peakEquityMicros: source.account.equityMicros,
+        },
+      }
+      const unused = Effect.die(new Error('Unexpected broker read'))
+      const entryBroker: BrokerReadShape = {
+        ...longEntryBrokerReads(source.account, at),
+        positions: unused,
+        orders: () => unused,
+        orderById: () => unused,
+        orderByClientId: () => unused,
+        feeActivities: () => unused,
+        fillActivities: () => unused,
+        marketCalendar: () =>
+          Effect.succeed({
+            value: fixture.snapshot.manifest.calendar,
+            evidence: { requestId: 'calendar-test', status: 200, contentHash: 'f'.repeat(64), observedAt: at },
+          }),
+      }
+      let calls = 0
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          yield* acquireEntryCycle(at)
+          const active = yield* (yield* CycleStore).activate(nativeInput.cycleId, at)
+          const closePolicy = yield* Effect.fromResult(
+            makeExecutionRiskPolicy(replayAccountId, fixture.protocol.universe),
+          )
+          const entryDocument = yield* buildMutationShadowCycleDecision({
+            authorityGenerationHash: nativeInput.authorityGenerationHash,
+            cycle: active.cycle,
+            executionModel: fixture.protocol.executionModel,
+            policy: closePolicy,
+            strategy: retainedRuntime,
+            reconcile: Effect.succeed(entryReconciliation),
+            intradayMarketData: {
+              check: Effect.void,
+              verifyReference: fixtureStreamingReference,
+              loadSnapshot: (query) =>
+                Effect.sync(() =>
+                  query.purpose === undefined
+                    ? fixture.snapshot
+                    : streamingFixtureFromRaw(
+                        makeIntradayMomentumTestSnapshot(
+                          fixture.protocol,
+                          { ...query, archiveWatermarks: [] },
+                          { AAPL: 0.02 },
+                        ),
+                        query,
+                      ).snapshot,
+                ),
+            },
+          })
+          const { sql, obsStore, basis, proof, claimId, readAt, readMs, reconciledAt } =
+            yield* seedProtectionReleaseReadback({
+              heldStop: true,
+              ...(partialProfitAtoms === undefined ? { earlyCancellation: true } : { partialProfitAtoms }),
+              entryDocument,
+              completeNativeEntry: true,
+              orderIds: { profit: 'protective-profit-child', stop: 'protective-stop-child' },
+              observedAt: new Date(Date.parse(entryDocument.createdAt) + 3 * 60_000 + 2_000).toISOString(),
+            })
+          const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+          expect(proofId).toMatch(/^[a-f0-9]{64}$/)
+          if (proofId === undefined) throw new Error('Expected recorded proof')
+
+          const beforeQuota = yield* sql<{ readonly quota_generation: string | null }>`
+            SELECT quota_generation::text AS quota_generation FROM broker_observations WHERE account_id = ${replayAccountId}
+          `
+          yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+            WHERE account_id = ${replayAccountId}`
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${readAt}::timestamptz WHERE account_id = ${replayAccountId}`
+
+          // Phase 1 hold: unstaged proof holds off capture during the 2,000ms dispatch grace without bumping quota_generation.
+          const phase1Hold = yield* obsStore.begin('competing-phase1', 0)
+          expect(phase1Hold.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+          if (phase1Hold.status === BrokerObservationClaimStatus.QuotaWait) {
+            expect(phase1Hold.nextPollNotBeforeMs).toBeGreaterThanOrEqual(readMs + 2_000)
+          }
+          const afterPhase1Quota = yield* sql<{ readonly quota_generation: string | null }>`
+            SELECT quota_generation::text AS quota_generation FROM broker_observations WHERE account_id = ${replayAccountId}
+          `
+          expect(afterPhase1Quota[0]?.quota_generation).toBe(beforeQuota[0]?.quota_generation)
+
+          // Verify proof cache returns identical verified evidence on repeated calls.
+          const readProofOnce = () =>
+            withCurrentProtectionReleaseProof(
+              { proofId, cycleId: nativeInput.cycleId, accountId: replayAccountId },
+              60_000,
+              (evidence, trigger) => Effect.succeed({ evidence, trigger }),
+            )
+          const firstProof = yield* readProofOnce()
+          const secondProof = yield* readProofOnce()
+          expect(firstProof).toBeDefined()
+          expect(secondProof).toEqual(firstProof)
+
+          // Stage a valid protection close plan (Phase 2).
+          const cycleStore = yield* CycleStore
+          const cycle = Option.getOrThrow(yield* cycleStore.read(nativeInput.cycleId))
+          const persistedEntryDocument = Option.getOrThrow(yield* cycleStore.readDecisionDocument(nativeInput.cycleId))
+          if (persistedEntryDocument.mode !== 'PAPER') throw new Error('Expected execution entry document')
+          if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+            throw new Error('Expected v3 execution policy')
+          const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
+          const longMarketValueMicros = String(
+            BigInt(source.account.equityMicros) - BigInt(source.account.cashMicros),
+          )
+          yield* sql`INSERT INTO valuations(valuation_id,schema_version,account_id,source_hash,cash_micros,
+            long_market_value_micros,short_market_value_micros,equity_micros,as_of)
+            VALUES (${'f'.repeat(64)},'bayn.paper-valuation.v1',${replayAccountId},${'e'.repeat(64)},
+              ${source.account.cashMicros},${longMarketValueMicros},0,
+              ${source.account.equityMicros},${reconciledAt}::timestamptz)
+            ON CONFLICT DO NOTHING`
+          const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
+          expect(closeEvidence?._tag).toBe('ProtectionRelease')
+          if (closeEvidence === undefined) throw new Error('Expected ProtectionRelease close evidence')
+          const closeMarketData: IntradayMarketDataService = {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query) =>
+              Effect.succeed(
+                streamingFixtureFromRaw(
+                  makeIntradayMomentumTestSnapshot(
+                    fixture.protocol,
+                    { ...query, archiveWatermarks: [] },
+                    { AAPL: -0.02 },
+                  ),
+                  query,
+                ).snapshot,
+              ),
+          }
+          const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
+            {
+              input: {
+                accountId: replayAccountId,
+                authorityGenerationHash: nativeInput.authorityGenerationHash,
+                reconciliationIntervalMs: 1000,
+                reconciliationPassTimeoutMs: 1000,
+                strategy: retainedRuntime,
+                intradayMarketData: closeMarketData,
+              },
+              preparation: {
+                executionModel: fixture.protocol.executionModel,
+                executionPolicy: cycle.identity.executionPolicy,
+                strategyProtocolHash: cycle.identity.strategyProtocolHash,
+              },
+              policy: closePolicy,
+              cycle,
+              entryDocument: persistedEntryDocument,
+              closeExpiresAt: cycle.window.executionCloseAt,
+              exitTarget: closeEvidence.trigger,
+            },
+            closeEvidence,
+          )
+          const closure = yield* Effect.fromResult(
+            makeExecutionCycleClosure({
+              schemaVersion: 'bayn.paper-cycle-closure.v1',
+              cycleId: nativeInput.cycleId,
+              entryDecisionHash: persistedEntryDocument.contentHash,
+              document: preparedClose.document,
+              createdAt: preparedClose.document.createdAt,
+              expiresAt: preparedClose.document.expiresAt,
+            }),
+          )
+          const closureStore = yield* ExecutionCycleClosureStore
+          if (closureStore.stageProtectionClose === undefined) throw new Error('Expected stageProtectionClose')
+          expect(yield* closureStore.stageProtectionClose(closure)).toBe(true)
+
+          // readStagedProtectionClose returns Some(closure) for matching proofId+cycleId and None otherwise.
+          if (closureStore.readStagedProtectionClose === undefined)
+            throw new Error('Expected readStagedProtectionClose')
+          const stagedRead = yield* closureStore.readStagedProtectionClose(proofId, nativeInput.cycleId)
+          expect(Option.isSome(stagedRead)).toBe(true)
+          if (Option.isSome(stagedRead)) expect(stagedRead.value.contentHash).toBe(closure.contentHash)
+          expect(Option.isNone(yield* closureStore.readStagedProtectionClose('0'.repeat(64), nativeInput.cycleId))).toBe(
+            true,
+          )
+          expect(Option.isNone(yield* closureStore.readStagedProtectionClose(proofId, '0'.repeat(64)))).toBe(true)
+
+          // Phase 2: staged close plan holds off capture beyond Phase 1 grace through the close deadline.
+          const graceExpiredAt = utcInstantFromEpochMillis(readMs + 2_000)
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${graceExpiredAt}::timestamptz WHERE account_id = ${replayAccountId}`
+          yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+            WHERE account_id = ${replayAccountId}`
+          const phase2Hold = yield* obsStore.begin('competing-phase2', 0)
+          expect(phase2Hold.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+          const afterPhase2Quota = yield* sql<{ readonly quota_generation: string | null }>`
+            SELECT quota_generation::text AS quota_generation FROM broker_observations WHERE account_id = ${replayAccountId}
+          `
+          expect(afterPhase2Quota[0]?.quota_generation).toBe(beforeQuota[0]?.quota_generation)
+
+          // Bind succeeds via RETURNING fast path and returns exact closure.
+          const bound = yield* closureStore.bind(closure)
+          expect(bound.contentHash).toBe(closure.contentHash)
+
+          // Cached proof still rejects immediately when TestClock crosses maxAgeMs.
+          yield* TestClock.setTime(readMs + 60_000)
+          expect(yield* readProofOnce()).toBeUndefined()
+
+          // Cached proof also rejects immediately on a post-reconciliation broker event even while fresh.
+          yield* TestClock.setTime(readMs)
+          expect(yield* readProofOnce()).toBeDefined()
+          const postProofEventId = partialProfitAtoms === undefined ? '9'.repeat(64) : '8'.repeat(64)
+          yield* insertProtectionOrderEvent(
+            sql,
+            postProofEventId,
+            999,
+            readAt,
+            basis.command.intentId,
+            'protective-stop-child',
+            '1000000000',
+            {
+              stopPriceMicros: '100000000',
+              stopLimitPriceMicros: '99000000',
+            },
+            OrderStatus.Canceled,
+          )
+          expect(yield* readProofOnce()).toBeUndefined()
+        }).pipe(
+          Effect.provideService(BrokerRead, entryBroker),
+          Effect.provideService(
+            JevClient,
+            entryProviderFixture({
+              evaluate: (request) =>
+                Effect.gen(function* () {
+                  calls += 1
+                  if (calls === currentEquityMarketProfile.candidateSymbols.length)
+                    yield* TestClock.setTime(observed + 7000)
+                  return nativeJevInference(
+                    request,
+                    new Date(yield* Clock.currentTimeMillis).toISOString(),
+                    calls <= currentEquityMarketProfile.candidateSymbols.length,
+                  )
+                }),
+            }),
+          ),
+          atObservation,
+        ),
+      )
+    },
+  )
+
+  test.each([
+    { label: 'single-symbol', retainedCount: undefined },
+    { label: 'multi-symbol retained protection', retainedCount: 1 as const },
+  ])(
+    'Phase 1 capture hold releases after grace window and cached proof rejects immediately on quota_generation bump ($label)',
+    async ({ retainedCount }) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, obsStore, basis, proof, claimId, readAt, readMs } = yield* seedProtectionReleaseReadback({
+            heldStop: true,
+            earlyCancellation: true,
+            ...(retainedCount === undefined ? {} : { retainedCount }),
+          })
+          const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+          if (proofId === undefined) throw new Error('Expected recorded proof')
+          const readProofOnce = () =>
+            withCurrentProtectionReleaseProof(
+              { proofId, cycleId: nativeInput.cycleId, accountId: replayAccountId },
+              60_000,
+              (evidence, trigger) => Effect.succeed({ evidence, trigger }),
+            )
+          expect(yield* readProofOnce()).toBeDefined()
+
+          yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+            WHERE account_id = ${replayAccountId}`
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${readAt}::timestamptz WHERE account_id = ${replayAccountId}`
+          const held = yield* obsStore.begin('phase1-held', 0)
+          expect(held.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+
+          const graceExpiredAt = utcInstantFromEpochMillis(readMs + 2_000)
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${graceExpiredAt}::timestamptz WHERE account_id = ${replayAccountId}`
+          const released = yield* obsStore.begin('phase1-released', 0)
+          expect(released.status).toBe(BrokerObservationClaimStatus.Reserved)
+
+          // Cached proof MUST immediately reject after capture bumped quota_generation.
+          expect(yield* readProofOnce()).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
 }, true)

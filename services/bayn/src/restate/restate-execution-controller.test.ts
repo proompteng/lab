@@ -4330,4 +4330,63 @@ describe('native Restate execution controller', () => {
     await fire({ ...initial, attempt: lastAttempt, issuedAt, retryWindowHash, recoveryWindow: 1 })
     expect(takeTick().delay).toBe(8_500)
   })
+
+  test('ProtectionRelease wake preempts a delayed RetryAttempt backoff immediately without waiting for the retry timer', async () => {
+    const { controls, initial, privateState, messages, cancelled, send, fire, takeTick } = recoveryFixture(
+      12,
+      '2026-08-13T18:00:08.000Z',
+      60_000,
+    )
+    controls.invocationId = 'inv_initial'
+    await fire(initial)
+    const retry = takeTick()
+    expect(retry.delay).toBe(1_000)
+    expect(retry.parameter.attempt).toBe(1)
+
+    const proofId = 'a'.repeat(64)
+    const cycleId = 'b'.repeat(64)
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: proofId,
+      proofId,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:08.000Z',
+    })
+    expect(cancelled).toEqual([retry.invocationId])
+    expect(privateState.has('retryTick')).toBe(false)
+    const immediate = takeTick()
+    expect(immediate.delay).toBe(0)
+    expect(immediate.idempotencyKey).toBe(`bayn-execution-protection-wake-7-12-${proofId}`)
+    expect(immediate.parameter).toEqual({
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+    })
+    expect(messages).toHaveLength(0)
+
+    // A second wake for the exact same proof is still deduplicated and does not schedule another tick.
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: proofId,
+      proofId,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:08.000Z',
+    })
+    expect(messages).toHaveLength(0)
+    expect(cancelled).toEqual([retry.invocationId])
+
+    // A non-ProtectionRelease MarketChanged wake does not preempt RetryAttempt backoff.
+    controls.invocationId = immediate.invocationId
+    await fire(immediate.parameter)
+    const secondRetry = takeTick()
+    expect(secondRetry.delay).toBe(1_000)
+    cancelled.length = 0
+    await send(marketChange(1))
+    expect(cancelled).toEqual([])
+    expect(messages).toHaveLength(0)
+  })
 })
