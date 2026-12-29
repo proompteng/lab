@@ -24,6 +24,12 @@ key from its dedicated, namespace-bound SealedSecret. Restore this key and the p
 from backup together. Regenerating the key invalidates the existing installer signatures.
 The local registry and temporary storage live under `/var/lib/image-factory`.
 
+During [publication](../../galactic/releases/README.md#building-and-publishing-an-installer), the NUC uses
+its existing `galactic` kubectl identity to pull installers over `eno1` from the worker's API on TCP 6443.
+Install the [provider firewall rules](../pihole/README.md) before publishing. The copy helper runs on
+demand over SSH. Keep the registry port private and the worker port forward bound to loopback.
+Serving and verifying a cached installer work independently of the cluster.
+
 ## Bootstrap and deploy
 
 The operator command expects the NUC's Compose project in `~/image-factory`. For recovery, restore
