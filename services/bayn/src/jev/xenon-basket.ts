@@ -529,11 +529,20 @@ export const selectFundedXenonBasket = (
         : 'NO_FUNDED_CANDIDATES'
     }
 
-    for (const order of finalBasket.admittedOrders) {
-      if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
-      const verified = fundedBySymbol.get(order.symbol)
-      if (verified === undefined || verified.notionalMicros !== order.notionalMicros) continue
-      const { funded } = verified
+    const prioritizeByJevEvidence =
+      isV60 &&
+      options?.featureFlags?.xenonObservedRanking === true &&
+      finalBasket.admittedOrders.length > 0 &&
+      finalBasket.admittedOrders.every((order) => order.tag.startsWith('P2_MID'))
+    const funded = selectExecutableFundedOrder({
+      admittedOrders: finalBasket.admittedOrders,
+      filledSet,
+      heldSymbols,
+      fundedBySymbol,
+      decisionsBySymbol,
+      prioritizeByJevEvidence,
+    })
+    if (funded !== undefined) {
       return {
         entryPlanRejections,
         selected: [{ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan }],
@@ -544,3 +553,33 @@ export const selectFundedXenonBasket = (
     }
     return { entryPlanRejections, selected: [] }
   })
+
+function selectExecutableFundedOrder(input: {
+  readonly admittedOrders: readonly XenonPlannedEnterOrder[]
+  readonly filledSet: ReadonlySet<string>
+  readonly heldSymbols: ReadonlySet<string>
+  readonly fundedBySymbol: ReadonlyMap<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>
+  readonly decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>
+  readonly prioritizeByJevEvidence: boolean
+}): FundedXenonEntry | undefined {
+  let bestFunded: FundedXenonEntry | undefined
+  let bestQualityMicros: bigint | undefined
+  for (const order of input.admittedOrders) {
+    if (input.filledSet.has(order.symbol) || input.heldSymbols.has(order.symbol)) continue
+    const verified = input.fundedBySymbol.get(order.symbol)
+    if (verified === undefined || verified.notionalMicros !== order.notionalMicros) continue
+    if (!input.prioritizeByJevEvidence) return verified.funded
+    const decision = input.decisionsBySymbol[order.symbol]
+    const qualityMicros = decision?.admitted === true ? decision.compositeQualityMicros : undefined
+    if (bestFunded === undefined) {
+      bestFunded = verified.funded
+      bestQualityMicros = qualityMicros
+      continue
+    }
+    if (qualityMicros !== undefined && (bestQualityMicros === undefined || qualityMicros > bestQualityMicros)) {
+      bestFunded = verified.funded
+      bestQualityMicros = qualityMicros
+    }
+  }
+  return bestFunded
+}
