@@ -30,14 +30,13 @@ resources:
   - status-pdb.yaml
   - networkpolicy.yaml
   - jev-sealedsecret.yaml
-  - jev-rehearsal.yaml
   - bayn-research-db-sealedsecret.yaml
   - bayn-audit-ro-db-sealedsecret.yaml
   - bayn-research-writer-db-sealedsecret.yaml
   - bayn-research-authority-sealedsecret.yaml
   - research-worker.yaml
-  - intraday-shadow-worker.yaml
-  - intraday-shadow-networkpolicy.yaml
+  - daily-scorecard-worker.yaml
+  - daily-scorecard-networkpolicy.yaml
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml
   - research-writer-networkpolicy.yaml

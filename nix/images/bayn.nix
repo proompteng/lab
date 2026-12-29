@@ -37,7 +37,6 @@ let
     "src/inference-cost-command.ts"
     "src/streaming-diagnostics-command.ts"
     "src/glitchtip-smoke-command.ts"
-    "src/jev-rehearsal-command.ts"
     "src/valkey-command.ts"
   ];
   runtimeCommands = map (entrypoint: lib.removeSuffix ".ts" (builtins.baseNameOf entrypoint)) runtimeEntrypoints ++ [

@@ -9,14 +9,32 @@ import {
   usdToNotionalMicros,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
+import { regularEquitySessions } from '../market-hours'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
+import { entryCapacity } from './entry-capacity'
 import { compileJevEntry } from './runtime'
-import { nativeJevDecisionEvidence } from './native.test-support'
+import { nativeJevDecisionEvidence, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
+import { makeJevObservation, makeOwnedJevObservation } from './observation'
+import { JevPurpose } from './portfolio'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
+import { candidateJevProtocolV59Document } from './protocol'
 import { ShortLiquidityGateMode } from './short-liquidity-gate'
 import { TradeAnchoredEntrySide } from './trade-anchored-entry'
+import { JevBatchPlanVersion, JevCandidatePlanStatus } from './batch'
+import { prepareJevTradingSignalBatch } from './trading-signals'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { V59XenonJevRequestSchema, type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { selectFundedXenonBasket } from './xenon-basket'
 import { xenonEntryFixture } from './xenon-entry.test-support'
-import { evaluateXenonGraceAntiChaseGuard, fundXenonEntry } from './xenon-orders'
-import { xenonEntryOrders } from './xenon-signals'
+import {
+  evaluateXenonGraceAntiChaseGuard,
+  fundXenonEntry,
+  v59MarketableTightTradeAnchoredEntryPolicy,
+} from './xenon-orders'
+import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from './xenon-signals'
 
 const fixture = (shortAllowed: boolean, minute = 1, bidSize = 1_000) => {
   const { snapshot, observation, protocol } = xenonEntryFixture(shortAllowed, minute, bidSize)
@@ -523,4 +541,413 @@ test('v59 L3 anti-chase grace guard enforces <= 25bp adverse drift fail-closed',
     }),
   )
   expect(chasedGrace).toBeNull()
+})
+
+test('the tight-quote flag changes the actual v59 entry limit and leaves the default intact', () => {
+  const { fundingObservation, signalObservation } = fixtureFunding(true, 1, 1000)
+  const longOrder = Result.getOrThrow(xenonEntryOrders(signalObservation)).find((o) => o.side === 'LONG')!
+  const symbol = longOrder.symbol
+  const quote = fundingObservation.snapshot.latestQuotes[symbol]!
+  const tightSnapshot = {
+    ...fundingObservation.snapshot,
+    latestQuotes: {
+      ...fundingObservation.snapshot.latestQuotes,
+      [symbol]: { ...quote, bidPrice: 100.18, askPrice: 100.2, bidSize: 200, askSize: 200 },
+    },
+    trades: fundingObservation.snapshot.trades.map((trade) =>
+      trade.symbol === symbol ? { ...trade, price: 100.19 } : trade,
+    ),
+  }
+  const tightObservation = { ...fundingObservation, protocol: candidateJevProtocolV59Document, snapshot: tightSnapshot }
+  const fund = (enabled: boolean) =>
+    Result.getOrThrow(
+      fundXenonEntry(tightObservation, longOrder, plentyOfShares, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonTightQuoteUnclampedEntry: enabled }),
+      }),
+    )
+  const baseline = fund(false)
+  expect(baseline?.exitPlan.levels).toMatchObject({ maximumEntryPriceMicros: '100200000' })
+  expect(fund(true)?.exitPlan.levels).toMatchObject({ maximumEntryPriceMicros: '100300000' })
+  expect(fund(false)).toEqual(baseline)
+})
+
+test('unclamped tight-quote candidate applies grace anti-chase guard to displayed touch reference', () => {
+  const { fundingObservation, signalObservation } = fixtureFunding(true, 1, 1000)
+  const longOrder = Result.getOrThrow(xenonEntryOrders(signalObservation)).find((o) => o.side === 'LONG')!
+  const symbol = longOrder.symbol
+  const quote = fundingObservation.snapshot.latestQuotes[symbol]!
+  const divergedQuoteSnapshot = {
+    ...fundingObservation.snapshot,
+    latestQuotes: {
+      ...fundingObservation.snapshot.latestQuotes,
+      [symbol]: { ...quote, bidPrice: 100.28, askPrice: 100.3, bidSize: 200, askSize: 200 },
+    },
+    trades: fundingObservation.snapshot.trades.map((trade) =>
+      trade.symbol === symbol ? { ...trade, price: 100.2 } : trade,
+    ),
+  }
+  const graceObservation = { ...fundingObservation, snapshot: divergedQuoteSnapshot }
+  const graceOrder: XenonPlannedEnterOrder = {
+    ...longOrder,
+    bracketMicros: planXenonProtectiveBracket({
+      symbol,
+      side: 'LONG',
+      refPriceMicros: 100_000_000n,
+      stopBps: longOrder.bracketMicros.stopDistanceBps,
+      stopLimitSlippageBps: 20,
+      entryLimitSlippageBps: v59MarketableTightTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps,
+    })!,
+  }
+  // Same snapshot is admitted outside the grace window (proving rejection is specifically grace anti-chase).
+  const nonGraceCandidate = Result.getOrThrow(
+    fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute: 1,
+      originatingMinute: 1,
+      originatingBarCloseMicros: 100_000_000n,
+      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(nonGraceCandidate).not.toBeNull()
+
+  // Control anchors anti-chase to the $100.20 trade (+20bp <= 25bp) and admits clamped at $100.30.
+  const controlGrace = Result.getOrThrow(
+    fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute: 2,
+      originatingMinute: 1,
+      originatingBarCloseMicros: 100_000_000n,
+    }),
+  )
+  expect(controlGrace).not.toBeNull()
+
+  // Candidate prices off the $100.30 displayed ask (+30bp > 25bp) and must fail closed on grace anti-chase.
+  const candidateGrace = Result.getOrThrow(
+    fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute: 2,
+      originatingMinute: 1,
+      originatingBarCloseMicros: 100_000_000n,
+      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(candidateGrace).toBeNull()
+})
+
+test('v59 LONG falls back to tight fresh quote on stale IEX trade while SHORT and all safety guards fail closed', () => {
+  const { fundingObservation, signalObservation, snapshot } = fixtureFunding(true, 1, 1)
+  const orders = Result.getOrThrow(xenonEntryOrders(signalObservation))
+  const longOrder = orders.find((o) => o.side === 'LONG')!
+  const shortOrder = orders.find((o) => o.side === 'SHORT')!
+  const observedAtMs = Date.parse(snapshot.manifest.observedAt)
+  const stale33s = new Date(observedAtMs - 33_100).toISOString()
+  const staleQuote11s = new Date(observedAtMs - 11_000).toISOString()
+  const future1s = new Date(observedAtMs + 1_000).toISOString()
+  const invertedBeforeStale = new Date(observedAtMs - 34_100).toISOString()
+  const freshTrade1s = new Date(observedAtMs - 1_000).toISOString()
+
+  const liquidBars = snapshot.bars.map((bar) => (bar.symbol === shortOrder.symbol ? { ...bar, volume: 5_000 } : bar))
+  const withPatch = (
+    targetSymbol: string,
+    quotePatch: Partial<(typeof snapshot.latestQuotes)[string]>,
+    tradePatch: Partial<(typeof snapshot.trades)[number]>,
+    barsOverride = liquidBars,
+  ) => ({
+    ...fundingObservation,
+    snapshot: {
+      ...snapshot,
+      bars: barsOverride,
+      latestQuotes: {
+        ...snapshot.latestQuotes,
+        [targetSymbol]: { ...snapshot.latestQuotes[targetSymbol]!, ...quotePatch },
+      },
+      trades: snapshot.trades.map((trade) => (trade.symbol === targetSymbol ? { ...trade, ...tradePatch } : trade)),
+    },
+  })
+
+  // LONG tight fresh quote (1bp <= 5bp, positive displayed size) + stale 33.1s IEX trade recovers.
+  const longRecovered = Result.getOrThrow(
+    fundXenonEntry(
+      withPatch(
+        longOrder.symbol,
+        { bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 80 },
+        { eventAt: stale33s, ingestedAt: stale33s },
+      ),
+      longOrder,
+      plentyOfShares,
+      { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+    ),
+  )
+  expect(longRecovered).not.toBeNull()
+  expect(longRecovered!.tradeAnchoredEntryDecision).toBeUndefined()
+  // 100.20 * 1.0010 = 100.3002 -> quantized DOWN to 100.30.
+  expect(longRecovered!.exitPlan.levels.schemaVersion).toBe('bayn.jev-strategy-exit-plan.v4')
+  if (longRecovered!.exitPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4') {
+    expect(longRecovered!.exitPlan.levels.maximumEntryPriceMicros).toBe('100300000')
+  }
+
+  // SHORT with the same stale 33.1s IEX trade + tight fresh quote MUST stay fail-closed (no stale-trade fallback).
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(
+        withPatch(
+          shortOrder.symbol,
+          { bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 320 },
+          { eventAt: stale33s, ingestedAt: stale33s },
+        ),
+        shortOrder,
+        plentyOfShares,
+        { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+      ),
+    ),
+  ).toBeNull()
+
+  // LONG fail-closed guards when paired with stale 33.1s trade:
+  // (a) wide spread (> 5bp)
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(
+        withPatch(
+          longOrder.symbol,
+          { bidPrice: 100.1, askPrice: 100.2, bidSize: 320, askSize: 80 },
+          { eventAt: stale33s, ingestedAt: stale33s },
+        ),
+        longOrder,
+        plentyOfShares,
+        { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+      ),
+    ),
+  ).toBeNull()
+  // (b) stale quote (> 10s)
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(
+        withPatch(
+          longOrder.symbol,
+          { bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 80, eventAt: staleQuote11s },
+          { eventAt: stale33s, ingestedAt: stale33s },
+        ),
+        longOrder,
+        plentyOfShares,
+        { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+      ),
+    ),
+  ).toBeNull()
+  // (c) zero displayed size (bidSize === 0 or askSize === 0)
+  for (const zeroSize of [{ bidSize: 0 }, { askSize: 0 }]) {
+    expect(
+      Result.getOrThrow(
+        fundXenonEntry(
+          withPatch(
+            longOrder.symbol,
+            { bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 80, ...zeroSize },
+            { eventAt: stale33s, ingestedAt: stale33s },
+          ),
+          longOrder,
+          plentyOfShares,
+          { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+        ),
+      ),
+    ).toBeNull()
+  }
+  // (d) hair-trigger stop (< 15bp from executable ask)
+  const tightStopLongOrder: XenonPlannedEnterOrder = {
+    ...longOrder,
+    bracketMicros: planXenonProtectiveBracket({
+      symbol: longOrder.symbol,
+      side: 'LONG',
+      refPriceMicros: 100_200_000n,
+      stopBps: 150,
+      stopLimitSlippageBps: 20,
+      entryLimitSlippageBps: 10,
+    })!,
+  }
+  const hairAsk = Number((Number(tightStopLongOrder.bracketMicros.stopPriceMicros) / 1_000_000 + 0.1).toFixed(2))
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(
+        withPatch(
+          longOrder.symbol,
+          { bidPrice: Number((hairAsk - 0.02).toFixed(2)), askPrice: hairAsk, bidSize: 320, askSize: 80 },
+          { eventAt: stale33s, ingestedAt: stale33s },
+        ),
+        tightStopLongOrder,
+        plentyOfShares,
+        { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+      ),
+    ),
+  ).toBeNull()
+  // (e) grace anti-chase (> 25bp from originating bar close)
+  const graceOrder: XenonPlannedEnterOrder = {
+    ...longOrder,
+    bracketMicros: planXenonProtectiveBracket({
+      symbol: longOrder.symbol,
+      side: 'LONG',
+      refPriceMicros: 99_900_000n,
+      stopBps: longOrder.bracketMicros.stopDistanceBps,
+      stopLimitSlippageBps: 20,
+      entryLimitSlippageBps: 10,
+    })!,
+  }
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(
+        withPatch(
+          longOrder.symbol,
+          { bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 80 },
+          { eventAt: stale33s, ingestedAt: stale33s },
+        ),
+        graceOrder,
+        plentyOfShares,
+        {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: 2,
+          originatingMinute: 1,
+          originatingBarCloseMicros: 99_900_000n,
+        },
+      ),
+    ),
+  ).toBeNull()
+  // (f) future trade timestamp, (g) inverted trade provenance, (h) fresh drifted trade (> 25bp)
+  for (const badTrade of [
+    { eventAt: future1s, ingestedAt: future1s },
+    { eventAt: stale33s, ingestedAt: invertedBeforeStale },
+    { eventAt: freshTrade1s, ingestedAt: freshTrade1s, price: 101.0 },
+  ]) {
+    expect(
+      Result.getOrThrow(
+        fundXenonEntry(
+          withPatch(longOrder.symbol, { bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 80 }, badTrade),
+          longOrder,
+          plentyOfShares,
+          { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' },
+        ),
+      ),
+    ).toBeNull()
+  }
+})
+
+test('selectFundedXenonBasket admits paid VETO_ONLY LONG candidate with co-held peers, tight fresh quote, and stale 33.1s IEX trade', () => {
+  const minute = 180
+  const { calendar, sessionDate } = streamingFixtureRequest()
+  const openMs = Date.parse(regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt)
+  const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+  const stale33s = new Date(Date.parse(observedAt) - 33_100).toISOString()
+
+  const buildP2Obs = (
+    targetSymbol: string | undefined,
+    filledSymbols: readonly string[],
+    quotePatch: Partial<{ bidPrice: number; askPrice: number; bidSize: number; askSize: number }> = {},
+  ) => {
+    const portfolio = xenonOpeningPortfolioAt(observedAt, {
+      filledSymbol: filledSymbols[0],
+      filledSide: 'LONG',
+    })
+    const accountId = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const raw = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 1_000),
+    )
+    const { snapshot } = streamingFixtureFromRaw(
+      {
+        ...raw,
+        bars: raw.bars.map((bar) => ({
+          ...bar,
+          close: Date.parse(bar.eventAt) === openMs + 150 * 60_000 ? 100 : 100.2,
+          volume: 5_000,
+        })),
+        quotes: raw.quotes.map((quote) =>
+          quote.symbol === targetSymbol
+            ? { ...quote, bidPrice: 100.19, askPrice: 100.2, bidSize: 320, askSize: 80, ...quotePatch }
+            : quote,
+        ),
+        trades: raw.trades.map((trade) =>
+          trade.symbol === targetSymbol ? { ...trade, eventAt: stale33s, ingestedAt: stale33s } : trade,
+        ),
+      },
+      query,
+    )
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      accountId,
+      observedAt,
+      openMs,
+      false,
+      false,
+    )
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: 'a'.repeat(64),
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+        ...(filledSymbols.length === 0 ? {} : { xenonFilledSymbols: [...filledSymbols] }),
+      }),
+    )
+    const owned = Result.getOrThrow(makeOwnedJevObservation({ ...obs.payload, snapshot }))
+    return { owned, portfolio, protocol }
+  }
+
+  const base = buildP2Obs(undefined, [])
+  const basePlan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(base.owned.verified, { graceMinutes: 2 }))
+  const longs = basePlan.featureContexts.filter((ctx) => ctx.order.side === 'LONG').map((ctx) => ctx.order.symbol)
+  expect(longs.length).toBeGreaterThanOrEqual(2)
+  const coHeld = longs[0]!
+  const target = longs[1]!
+
+  const expiresAt = new Date(Date.parse(observedAt) + base.protocol.inferenceValidityMs).toISOString()
+  const tightScenario = buildP2Obs(target, [coHeld])
+  const tightPlan = Result.getOrThrow(
+    evaluateXenonPlanWithFullBasket(tightScenario.owned.verified, { graceMinutes: 2 }),
+  )
+  const batch = Result.getOrThrow(prepareJevTradingSignalBatch(tightScenario.owned, expiresAt, JevBatchPlanVersion.V8))
+  const reqCandidate = batch.plan.candidates.find(
+    (candidate) => candidate.status === JevCandidatePlanStatus.Requested && candidate.symbol === target,
+  )
+  expect(reqCandidate).toBeDefined()
+  if (reqCandidate?.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected requested target candidate')
+  const request: V59XenonJevRequest = Schema.decodeUnknownSync(V59XenonJevRequestSchema)(
+    Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(reqCandidate.request.request)).jevRequest,
+  )
+  const rawResponse = makeV59Response(request)
+  const lookup = (symbol: string) => (symbol === target ? { request, rawResponse } : undefined)
+
+  // Tight fresh quote (<= 5bp) with stale 33.1s IEX trade admits the paid VETO_ONLY LONG candidate.
+  const tightCapacity = entryCapacity({ protocol: tightScenario.protocol, portfolio: tightScenario.portfolio })!
+  const admitted = Result.getOrThrow(
+    selectFundedXenonBasket(
+      { ...tightScenario.owned.verified, xenonFilledSymbols: [coHeld] },
+      tightCapacity,
+      tightPlan,
+      lookup,
+    ),
+  )
+  expect(admitted.selected).toHaveLength(1)
+  expect(admitted.selected[0]?.symbol).toBe(target)
+  expect(admitted.entryPlanRejections[target]).toBeUndefined()
+
+  // Wide quote (> 5bp) with the same stale 33.1s IEX trade and paid answer still fails closed with NO_FUNDED_CANDIDATES.
+  const wideScenario = buildP2Obs(target, [coHeld], { bidPrice: 100.1, askPrice: 100.2 })
+  const widePlan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(wideScenario.owned.verified, { graceMinutes: 2 }))
+  const wideCapacity = entryCapacity({ protocol: wideScenario.protocol, portfolio: wideScenario.portfolio })!
+  const rejected = Result.getOrThrow(
+    selectFundedXenonBasket(
+      { ...wideScenario.owned.verified, xenonFilledSymbols: [coHeld] },
+      wideCapacity,
+      widePlan,
+      lookup,
+    ),
+  )
+  expect(rejected.selected).toEqual([])
+  expect(rejected.entryPlanRejections[target]).toBe('NO_FUNDED_CANDIDATES')
 })

@@ -3,6 +3,7 @@ import { Effect, Schema } from 'effect'
 import {
   FillActivitySchema,
   brokerActivityCursorIsReady,
+  brokerActivityHandoffStatus,
   brokerActivitySessionEvidence,
   type AccountActivityCut,
   type AccountActivityReadState,
@@ -123,16 +124,8 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
     activeActivityFees.pipe(Effect.map(summarizeActivityFees)),
   )
 
-  const activityHandoffPending = runBrokerObservationStore(
-    cursorRows.pipe(
-      Effect.map(
-        ([cursor]) =>
-          cursor !== undefined &&
-          cursor.caughtUp &&
-          cursor.fillFeeComplete &&
-          !brokerActivityCursorIsReady(cursor, sourceRevision),
-      ),
-    ),
+  const activityHandoffStatus = runBrokerObservationStore(
+    cursorRows.pipe(Effect.map(([cursor]) => brokerActivityHandoffStatus(cursor, sourceRevision))),
   )
 
   const readAccountActivityState: Effect.Effect<AccountActivityReadState, BrokerReadError> = runBrokerObservationStore(
@@ -222,7 +215,7 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
     readAccountActivity,
     readRetainedFeeWitnesses,
     readAccountActivityState,
-    activityHandoffPending,
+    activityHandoffStatus,
     isActivityEventCovered,
     isActivityHeartbeatCovered,
   }

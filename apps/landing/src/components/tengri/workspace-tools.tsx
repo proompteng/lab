@@ -39,6 +39,7 @@ export function WorkspaceTools(props: Parameters<typeof ToolPanels>[0]) {
 function ToolPanels({
   user,
   onDraftReview,
+  onPageDirty,
   onOpenCode,
   onSettings,
   changes,
@@ -59,6 +60,7 @@ function ToolPanels({
 }: {
   user: TengriUser
   onDraftReview: (text: string) => void
+  onPageDirty: (dirty: boolean) => void
   onOpenCode?: (path: string) => void
   onSettings: OpenSettings
   changes: ReadonlyMap<string, string>
@@ -300,7 +302,7 @@ function ToolPanels({
             ) : tool === 'chat' ? (
               sideChat(focused)
             ) : tool === 'page' ? (
-              <WorkspacePage agentId={agentId} />
+              <WorkspacePage agentId={agentId} onDirty={onPageDirty} />
             ) : (
               <ChromeApp
                 agentId={agentId}

@@ -1,7 +1,8 @@
 # Altra BMC and IPMI
 
 Use this runbook to access Altra's BMC, read temperatures, control carrier fan
-PWM, and restore automatic cooling.
+PWM, and restore automatic cooling. Start with the [1,300 RPM profile](#set-case-fans-near-1300-rpm)
+and [temperature checks](../../galactic/docs/cooling.md).
 
 ## Identity
 
@@ -99,6 +100,8 @@ from pathlib import Path
 import subprocess
 
 credentials = json.loads((Path.home() / '.config/lab-secrets/altra-bmc.json').read_text())
+if credentials['host'] != '100.100.244.132':
+    raise SystemExit('Credential target does not match the verified Altra BMC')
 env = os.environ.copy()
 env['IPMI_PASSWORD'] = credentials['password']
 command = [
@@ -211,31 +214,36 @@ of an RPM value and compare duty changes using the same interface. The native
 fan-property table was uninitialized, so do not use `--set-fan-speed` as a
 calibrated RPM controller or change its property table to conceal the mismatch.
 
-### Set the installed Noctua case fans near 1,250 RPM
+### Set case fans near 1,300 RPM
 
-The operator identified four connected Noctua case fans on 2026-10-12:
-three at the front and one at the rear, with no pump identified on these
-headers. The header-to-position mapping is not established.
+The four Noctua case fans use the channels below. Confirm the wiring before reducing duty.
+Three fans are at the front and one at the rear. The position of each header is unverified.
+Keep any pump on its dedicated supply.
 
-The earlier 1,200-RPM fixed profile let the hottest RAM channels reach
-86–87 C against an 80 C memory-hot threshold. After a higher-airflow trial,
-the operator selected 1,250 RPM. Check RAM temperatures under the current
-load; matching the requested RPM does not establish adequate cooling.
+1. Verify the [BMC identity](#identity). Read the [module temperatures](#read-cpu-and-ram-temperatures)
+   and the [host sensors](../../galactic/docs/cooling.md) before changing anything.
+2. Check native RPM with the [BMC shell commands](#bmc-shell-control) or the read-only
+   [Agent Shell BMC tool](../../../docs/agents/agents-shell-infrastructure.md) using
+   `{"node":"altra","operation":"fan_state"}`. Check the `thermalmgr` process count too.
+   If all four speeds already meet the target and temperatures are acceptable, skip the write.
+3. For changes use the operator's BMC SSH shell on `100.100.244.132` after checking its pinned
+   host key. With the operator login and an existing trusted host entry, run
+   `ssh -o StrictHostKeyChecking=yes sysadmin@100.100.244.132` from the management Mac.
+   The read-only key cannot set duty. Keep [automatic recovery](#restore-automatic-cooling) available.
 
-The tested fixed duties are:
+Use the native tachometer for comparison. On 2026-12-29 the carrier IPMI sensors showed
+2,500 to 2,600 RPM at the following native readings. Do not apply a conversion factor.
 
-| Carrier header | PWM/tach channel | Duty | Native RPM samples |
-| -------------- | ---------------: | ---: | -----------------: |
-| `FAN_1`        |                0 |  55% |               1256 |
-| `FAN_2`        |                1 |  33% |               1251 |
-| `FAN_4`        |                3 |  67% |               1246 |
-| `FAN_5`        |                4 |  67% |               1249 |
+| Carrier header | PWM/tach channel | Duty | Native RPM sample |
+| --- | ---: | ---: | ---: |
+| `FAN_1` | 0 | 57% | 1,286 |
+| `FAN_2` | 1 | 35% | 1,312 |
+| `FAN_4` | 3 | 70% | 1,295 |
+| `FAN_5` | 4 | 70% | 1,306 |
 
-These are native-tool readings, not calibrated physical speeds. The BMC
-carrier's IPMI RPM values use a different scale, as described above.
-
-Apply the profile inside the BMC shell. On a command failure, the cleanup
-attempts full duty on every channel and starts the stock manager if absent:
+An earlier 1,200 RPM trial let RAM reach 86 to 87 °C against an 80 °C memory-hot threshold.
+Supervise fixed duty under load. The block stops automatic ramping and leaves the profile
+active on success. On failure it attempts full duty and starts the stock manager if absent.
 
 ```sh
 (
@@ -254,25 +262,35 @@ attempts full duty on every channel and starts the stock manager if absent:
     }
     trap restore_failed_trial 0
     trap 'exit 1' HUP INT TERM
-    /etc/init.d/thermalmgr.sh stop
-    if ps | grep -q '[t]hermalmgr$'; then
+    processes=$(ps)
+    if echo "$processes" | grep -q '[t]hermalmgr$'; then
+        /etc/init.d/thermalmgr.sh stop
+    fi
+    processes=$(ps)
+    if echo "$processes" | grep -q '[t]hermalmgr$'; then
         echo 'thermalmgr is still running' >&2
         exit 1
     fi
-    "$tool" 0 --set-pwm-dutycycle 0 55
-    "$tool" 0 --set-pwm-dutycycle 1 33
-    "$tool" 0 --set-pwm-dutycycle 3 67
-    "$tool" 0 --set-pwm-dutycycle 4 67
+    set -- 0:57 1:35 3:70 4:70
+    for pair; do
+        "$tool" 0 --set-pwm-dutycycle "${pair%:*}" "${pair#*:}"
+    done
     sleep 5
-    for channel in 0 1 3 4; do
-        "$tool" 0 --get-pwm-dutycycle "$channel"
-        "$tool" 0 --get-fan-speed "$channel"
+    for pair; do
+        channel=${pair%:*}
+        duty=$("$tool" 0 --get-pwm-dutycycle "$channel")
+        speed=$("$tool" 0 --get-fan-speed "$channel")
+        printf '%s\n' "$duty" "$speed"
+        test "$(echo "$duty" | awk '{print $NF}')" = "${pair#*:}"
+        test "$(echo "$speed" | awk '{print $NF}')" -gt 0
     done
     trap - 0 HUP INT TERM
 )
 ```
 
-If a fan reports zero or its reading is unavailable, restore automatic cooling.
+Repeat the native checks after settling. Expect zero manager processes and four speeds near
+the table. If any fan stalls, telemetry fails or temperatures approach an alarm, restore
+automatic cooling and verify airflow immediately.
 Read CPU, RAM, regulator, and [NIC temperatures](../../galactic/network/README.md#read-nic-temperature)
 again after the fans settle.
 The profile disables automatic temperature response and does not install a
@@ -309,7 +327,9 @@ Set all four channels to full duty, then restart the stock manager:
     for channel in 0 1 3 4; do
         "$tool" 0 --set-pwm-dutycycle "$channel" 100 || result=1
     done
-    /etc/init.d/thermalmgr.sh stop || result=1
+    if ps | grep -q '[t]hermalmgr$'; then
+        /etc/init.d/thermalmgr.sh stop || result=1
+    fi
     /etc/init.d/thermalmgr.sh start >/dev/null 2>&1 </dev/null || result=1
     ps | grep '[t]hermalmgr$' || result=1
     exit "$result"

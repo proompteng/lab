@@ -132,6 +132,13 @@ class FactorioTests(unittest.TestCase):
         self.assertEqual((self.root / "saves/gamesave.zip").read_bytes(), b"owner-progress-save")
         self.assertIn('"base"', (self.root / "mods/mod-list.json").read_text())
 
+        # A zero-byte server-settings.json (e.g. created by a failed preflight) is repopulated.
+        (self.root / "data/server-settings.json").write_bytes(b"")
+        third = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True, timeout=15)
+        self.assertIn("Factorio 2.1.28 (Space Age) installed.", third.stdout)
+        repopulated = json.loads((self.root / "data/server-settings.json").read_text())
+        self.assertRegex(repopulated["game_password"], r"^[a-f0-9]{32}$")
+
     def test_start_auto_updates_when_newer_and_falls_back_on_api_error(self):
         script = self._rendered_install().replace("export HOME=/mnt/server", f"export HOME={self.root}")
         env = self._http_env()

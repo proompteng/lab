@@ -13,6 +13,7 @@ import { alpacaHttpLayer } from './broker/alpaca/http'
 import { brokerSnapshotCacheConfig } from './broker/alpaca/snapshot-cache'
 import { BrokerObservationsLive } from './db/broker-observations'
 import { ValkeyCacheLive } from './valkey-cache'
+import { BaynFeatureFlagsLive } from './feature-flags/service'
 import { HttpServerLive } from './http'
 
 export const runApplicationPlan = (plan: ApplicationPlan) => {
@@ -23,6 +24,7 @@ export const runApplicationPlan = (plan: ApplicationPlan) => {
     ),
   )
   const resources = Layer.mergeAll(
+    BaynFeatureFlagsLive(plan.config.featureFlags),
     postgres,
     ExecutionControllerStatusStoreLive.pipe(Layer.provide(postgres)),
     CycleObservabilityLive({

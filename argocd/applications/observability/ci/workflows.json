@@ -119,36 +119,20 @@
       "pattern": "^fast-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
-      "id": "shadow-worker-tests",
-      "pattern": "^shadow-worker-tests(?: \\(.*\\))?$"
+      "id": "daily-scorecard-tests",
+      "pattern": "^daily-scorecard-tests(?: \\(.*\\))?$"
     },
     {
       "id": "formal-verification",
       "pattern": "^formal-verification(?: \\(.*\\))?(?: /.*)?$"
     },
     {
-      "id": "pr-checks",
-      "pattern": "^pr-checks(?: \\(.*\\))?(?: /.*)?$"
-    },
-    {
-      "id": "gepa",
-      "pattern": "^gepa(?: \\(.*\\))?$"
-    },
-    {
-      "id": "research",
-      "pattern": "^research(?: \\(.*\\))?$"
-    },
-    {
-      "id": "unit-tests",
-      "pattern": "^unit-tests(?: \\(.*\\))?$"
-    },
-    {
       "id": "market-data-replay",
       "pattern": "^market-data-replay(?: \\(.*\\))?$"
     },
     {
-      "id": "streaming-integration",
-      "pattern": "^streaming-integration(?: \\(.*\\))?$"
+      "id": "ledger-integration",
+      "pattern": "^ledger-integration(?: \\(.*\\))?$"
     },
     {
       "id": "postgres-integration",
@@ -159,12 +143,28 @@
       "pattern": "^archive-integration(?: \\(.*\\))?$"
     },
     {
-      "id": "ledger-integration",
-      "pattern": "^ledger-integration(?: \\(.*\\))?$"
+      "id": "unit-tests",
+      "pattern": "^unit-tests(?: \\(.*\\))?$"
+    },
+    {
+      "id": "pr-checks",
+      "pattern": "^pr-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
       "id": "replay-execution-observer",
       "pattern": "^replay-execution-observer(?: \\(.*\\))?$"
+    },
+    {
+      "id": "streaming-integration",
+      "pattern": "^streaming-integration(?: \\(.*\\))?$"
+    },
+    {
+      "id": "gepa",
+      "pattern": "^gepa(?: \\(.*\\))?$"
+    },
+    {
+      "id": "research",
+      "pattern": "^research(?: \\(.*\\))?$"
     },
     {
       "id": "required",
@@ -175,6 +175,10 @@
     {
       "id": "preflight",
       "pattern": "^preflight(?: \\(.*\\))?$"
+    },
+    {
+      "id": "replay-session",
+      "pattern": "^replay-session(?: \\(.*\\))?$"
     },
     {
       "id": "replay",

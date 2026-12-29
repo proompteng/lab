@@ -2,6 +2,7 @@
 
 import {
   ArrowLeft,
+  Boxes,
   CircleUserRound,
   GitPullRequest,
   Keyboard,
@@ -15,11 +16,13 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, 
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriCodexAccount, TengriUser } from '@/lib/tengri/types'
 import { AppLibrary } from './app-library-view'
+import { hasDesignSamples } from './design-samples'
 import { useModalFocus } from './modal-focus'
+import { WorkspaceVersions, type LocalWork } from './workspace-versions'
 import { storageKey, usePreference as useReviewPreference } from './review/storage'
 import styles from './tengri-settings.module.css'
 
-type Section = 'account' | 'general' | 'apps' | 'keys' | 'review'
+type Section = 'account' | 'general' | 'apps' | 'keys' | 'review' | 'versions'
 export type OpenSettings = (section: Section) => void
 
 const sections: { key: Section; group: string; title: string; description: string; terms: string; Icon: LucideIcon }[] =
@@ -64,6 +67,14 @@ const sections: { key: Section; group: string; title: string; description: strin
       terms: 'builds published delete preview links sites running saved deployments',
       Icon: LayoutGrid,
     },
+    {
+      key: 'versions',
+      group: 'Workspace',
+      title: 'Versions',
+      description: 'Compare this workspace with the release Tengri is serving.',
+      terms: 'deployment update build health diagnostics controller desktop guest release version',
+      Icon: Boxes,
+    },
   ]
 
 type Props = {
@@ -71,6 +82,9 @@ type Props = {
   account: TengriCodexAccount | null
   agentId: string
   workspaceName: string
+  workspaceUid: string
+  localWork: LocalWork
+  onDraft: (text: string) => void
   active: boolean
   onPreview: (target: AppPreviewTarget) => void
 }
@@ -101,7 +115,11 @@ function usePreference(key: string) {
 
 export function useTengriSettings(props: Props) {
   const { active, user, account, onPreview } = props
-  const [page, setPage] = useState<Section | null>(null)
+  const [page, setPage] = useState<Section | null>(() =>
+    process.env.NODE_ENV === 'development' && active && hasDesignSamples(props.agentId) && location.hash === '#versions'
+      ? 'versions'
+      : null,
+  )
   const opener = useRef<HTMLElement | null>(null)
   const enter = usePreference('tengri.' + user.id + '.enter')
   const usage = usePreference('tengri.' + user.id + '.usage')
@@ -142,6 +160,10 @@ export function useTengriSettings(props: Props) {
           usage={usage}
           setPage={setPage}
           onClose={close}
+          onDraft={(text) => {
+            setPage(null)
+            props.onDraft(text)
+          }}
           onPreview={(target) => {
             setPage(null)
             onPreview(target)
@@ -277,6 +299,9 @@ function Preferences({
   agentId,
   user,
   workspaceName,
+  workspaceUid,
+  localWork,
+  onDraft,
   account,
   page,
   setPage,
@@ -414,6 +439,15 @@ function Preferences({
             </>
           )}
           {page === 'review' && <ReviewPreferences user={user} agentId={agentId} />}
+          {page === 'versions' && (
+            <WorkspaceVersions
+              key={workspaceUid}
+              agentId={agentId}
+              workspaceUid={workspaceUid}
+              localWork={localWork}
+              onDraft={account.authenticated ? onDraft : undefined}
+            />
+          )}
           {page === 'apps' && (
             <AppLibrary
               agentId={agentId}

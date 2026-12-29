@@ -915,6 +915,9 @@ export function ReadyDesktop({
                 <MemoizedAgentChat
                   user={user}
                   workspaceName={agent.displayName}
+                  workspaceUid={agent.uid}
+                  dirtyEditor={dirtyCodeWindows.size > 0}
+                  operationActive={guestOperationActive}
                   onOpenCode={openCode}
                   desktopId={desktopId}
                   active={desktopWindow.id === windowState.activeWindowId}

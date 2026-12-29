@@ -144,6 +144,16 @@ export type ExecutionCapitalLimitFailure =
       readonly observedMicros: string
     }
   | {
+      readonly _tag: 'EntryProtectionUnverified'
+      readonly symbol: string
+    }
+  | {
+      readonly _tag: 'ProjectedEntryRiskExceeded'
+      readonly budget: 'open' | 'daily' | 'drawdown'
+      readonly remainingMicros: string
+      readonly projectedMicros: string
+    }
+  | {
       readonly _tag: 'OpenOrderLimitExceeded'
       readonly limit: number
       readonly observed: number
@@ -224,6 +234,7 @@ export interface ExecutionCapitalLimitContext {
   readonly maxBrokerStateAgeMs: number
   readonly maxNetExposureMicros: string
   readonly currentDailyTradedNotionalMicros: string
+  readonly dayStartEquityMicros: string | null
   readonly maxDailyTradedNotionalMicros: string | null
   readonly peakEquityMicros: string
   readonly maxDrawdownMicros: string

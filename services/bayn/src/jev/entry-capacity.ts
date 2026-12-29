@@ -1,14 +1,18 @@
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
 import { isJevProtocolV52OrNewer } from './protocol-features'
 import { portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
-export const entryCapacity = (observation: {
-  readonly protocol: JevProtocolMaterial
-  readonly portfolio?: JevPortfolio
-}) => {
+export const entryCapacity = (
+  observation: {
+    readonly protocol: JevProtocolMaterial
+    readonly portfolio?: JevPortfolio
+  },
+  _options?: { readonly featureFlags?: BaynFeatureFlags },
+) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
   const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
   const heldPositions =

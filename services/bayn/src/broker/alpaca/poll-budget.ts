@@ -1,12 +1,18 @@
 import { Clock, Effect, Ref } from 'effect'
 import { HttpClient, type HttpClientResponse } from 'effect/http'
 
+import { maximumRetainedProtections } from '../../execution/protection-close-basis'
+
 const accountLimit = 200
 const minimumRequestCostMs = 600
 export const brokerObservationQuotaWindowMs = 60_000
 // The account, positions, open orders and canceled root always cost four requests.
-// A second protected position needs its root and possibly an omitted held stop.
-export const protectionReleaseReadCount = (concurrent: boolean) => (concurrent ? 6 : 4)
+// Each retained bracket needs a nested root and possibly an omitted held stop.
+export const protectionReleaseReadCount = (retainedCount: number) => {
+  if (!Number.isInteger(retainedCount) || retainedCount < 0 || retainedCount > maximumRetainedProtections)
+    throw new RangeError('Invalid retained protection count')
+  return 4 + 2 * retainedCount
+}
 
 export interface ProtectionReadAllowance {
   readonly expiresAtMs: number
@@ -251,6 +257,18 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
       ),
     observeExternal,
     nextPollNotBeforeMs: Effect.map(Ref.get(state), nextPollAt),
+    canSpendAdditionalReads: (readCount: number): Effect.Effect<boolean> =>
+      Effect.gen(function* () {
+        if (!Number.isSafeInteger(readCount) || readCount < 0) return false
+        const now = yield* Clock.currentTimeMillis
+        const current = yield* Ref.get(state)
+        if (current.quotaResetAtMs > now) return false
+        const { headroom } = current
+        if (headroom === undefined || headroom.expiresAtMs <= now) return true
+        const reserveFloor = Math.max(1, Math.floor(headroom.limit / 4))
+        const unattested = Math.max(0, current.requests - current.quotaResponses)
+        return headroom.remaining - unattested - readCount > reserveFloor
+      }),
     protectionReadAllowance: Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis
       const current = yield* Ref.get(state)
@@ -259,7 +277,9 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
         headroom === undefined ||
         quotaResetAtMs > now ||
         headroom.expiresAtMs <= now ||
-        headroom.remaining - (current.requests - current.quotaResponses) - protectionReleaseReadCount(true) <
+        headroom.remaining -
+          (current.requests - current.quotaResponses) -
+          protectionReleaseReadCount(maximumRetainedProtections) <
           Math.ceil(headroom.limit / 4)
       )
         return undefined

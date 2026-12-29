@@ -10,11 +10,13 @@ import { IntentStore } from '../../execution/intents/domain'
 import { legacyCycleClosureSchemaVersion } from '../../execution/legacy-wire'
 import { executionAuthorityDisposition } from '../../execution/mandate'
 import { MutationStoreError } from '../../execution/mutations/model'
+import { protectionReleaseCommitDeadlineAt } from '../../execution/protection-close-basis'
 import type { Policy } from '../../risk'
 import { strategyTradingProtocol } from '../../strategy'
 import { isBrokerManagedAlphaTarget } from '../../strategy/runtime-decision'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
+import { executionCloseMarketDataDiagnostics } from '../decision-builder/contracts'
 import { prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
 import type {
   ExecutionCapability,
@@ -81,7 +83,9 @@ export const executeProtectionReleaseClose = (
     )
     const observedAt = yield* currentUtcInstant
     const window = yield* closeWindowForCycle(cycle, entryDocument, strategyTradingProtocol(input.strategy), observedAt)
-    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, evidence.trigger.commitDeadlineAt)
+    const commitDeadlineAt = protectionReleaseCommitDeadlineAt(evidence.trigger, evidence.protectionClose.checkedAt)
+    if (commitDeadlineAt === undefined) return undefined
+    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, commitDeadlineAt)
     if (observedAt >= cutoff) return undefined
     const prepared = yield* prepareProtectionClosingExecutionCycleDecision(
       {
@@ -96,11 +100,27 @@ export const executeProtectionReleaseClose = (
       evidence,
     ).pipe(
       Effect.catchTags({
-        ExecutionCloseAwaitingMarketData: () => Effect.void,
+        ExecutionCloseAwaitingMarketData: (failure) =>
+          Effect.gen(function* () {
+            if (failure.quotePending !== true || (yield* currentUtcInstant) >= cutoff) return undefined
+            yield* Effect.logInfo('Execution close awaits market data').pipe(
+              Effect.annotateLogs({
+                cycleId: reference.cycleId,
+                ...executionCloseMarketDataDiagnostics(failure),
+              }),
+            )
+            return {
+              _tag: 'Wait' as const,
+              observedAt: failure.observedAt,
+              waitReason: 'CLOSE_QUOTE_PENDING' as const,
+            }
+          }),
         ExecutionCloseAwaitingReconciliation: () => Effect.void,
       }),
     )
-    if (prepared === undefined || decideExecutionCycleCloseDocument(prepared.document)._tag !== 'Bind') return undefined
+    if (prepared === undefined) return undefined
+    if ('_tag' in prepared) return prepared
+    if (decideExecutionCycleCloseDocument(prepared.document)._tag !== 'Bind') return undefined
     const [target] = yield* readPreparedExecutionIntents(prepared.document)
     if (target === undefined || target.stored !== undefined) return undefined
     const approval = target.riskBinding.evaluation.decision

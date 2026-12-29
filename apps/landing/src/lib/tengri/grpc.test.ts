@@ -1782,6 +1782,36 @@ describe('Tengri gRPC BFF transport', () => {
     expect(await getCodexLogin(identity, 'no-active-login')).toBeNull()
   })
 
+  test('reads only workspace versions through GetAgent and rejects a changed workspace', async () => {
+    const versions = {
+      controllerRevision: 'a'.repeat(40),
+      assignedGuestSha256: 'b'.repeat(64),
+      defaultGuestSha256: 'c'.repeat(64),
+      guestReady: true,
+      activeRunPin: false,
+    }
+    const original = process.env.APP_SOURCE_REVISION
+    const signal = new AbortController().signal
+    const reads = agentReads
+    try {
+      process.env.APP_SOURCE_REVISION = 'd'.repeat(40)
+      staleAgents.push({ ...runtimeAgent(agentId), nodeName: 'private node', versions })
+      expect(await client.getWorkspaceVersions(identity, agentId, workspaceUid, signal)).toEqual({
+        desktopRevision: 'd'.repeat(40),
+        ...versions,
+      })
+      expect(agentReads).toBe(reads + 1)
+      await expectFailure(client.getWorkspaceVersions(identity, agentId, randomUUID(), signal), { status: 409 })
+      expect(await client.getWorkspaceVersions(identity, agentId, workspaceUid, signal)).toMatchObject({
+        guestReady: null,
+        activeRunPin: null,
+      })
+    } finally {
+      if (original === undefined) delete process.env.APP_SOURCE_REVISION
+      else process.env.APP_SOURCE_REVISION = original
+    }
+  })
+
   test('preserves a leading UTF-8 BOM for lossless editor round trips', async () => {
     const file = await client.readFile(identity, 'agent-test', '/workspace/bom.txt')
 
