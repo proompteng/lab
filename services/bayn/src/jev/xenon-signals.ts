@@ -1,8 +1,9 @@
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
+import type { Fill } from '../execution/contracts'
 import type { IntradayBar } from '../market-data/intraday/model'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
@@ -27,6 +28,15 @@ import {
 import { JevContractError } from './contract'
 import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import {
+  defaultSessionReentryPolicy,
+  evaluateSessionReentryGate,
+  isXenonSessionReentryGateEnabled,
+  isXenonSessionReentryGateProtocol,
+  resolveCausalSessionClosedRoundTrips,
+  type SessionClosedRoundTrip,
+  type SessionReentryError,
+} from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { evaluateV59RollingOpportunityGate, type V59RollingOpportunityGatePolicy } from './v59-rolling-opportunity-gate'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
@@ -44,7 +54,9 @@ interface XenonObservation {
     readonly manifest: Pick<
       StrategyMarketSnapshot['manifest'],
       'calendar' | 'sessionDate' | 'rangeStartAt' | 'rangeEndAt'
-    >
+    > & {
+      readonly observedAt?: StrategyMarketSnapshot['manifest']['observedAt']
+    }
     readonly bars: readonly Bar[]
   }
   readonly portfolio?: {
@@ -80,6 +92,9 @@ export const effectiveXenonRiskMultiplier = (
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly featureFlags?: BaynFeatureFlags
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string) => boolean
   readonly rollingOpportunityGate?: {
@@ -421,6 +436,49 @@ const evaluateXenonPlan = (
           }
         }
       }
+    }
+  }
+
+  if (
+    isXenonSessionReentryGateEnabled(options?.featureFlags) &&
+    isXenonSessionReentryGateProtocol(protocol) &&
+    orders.some((order) => order.action === 'ENTER')
+  ) {
+    const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+    const resolved = resolveCausalSessionClosedRoundTrips({
+      sessionDate,
+      cutoffAt,
+      cutoffMinute: minute,
+      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+      ...(options?.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+      ...(options?.sessionClosedRoundTripsError === undefined
+        ? {}
+        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+    })
+    if (Result.isFailure(resolved)) {
+      return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
+    }
+    const closedRoundTrips = resolved.success
+    if (closedRoundTrips.length > 0) {
+      const admitsOrder = (order: XenonPlannedOrder): boolean => {
+        if (order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol)) return true
+        const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === order.symbol)
+        if (symbolTrips.length === 0) return true
+        const useEvaluatedAt = symbolTrips.some((trip) => trip.closedAt !== undefined)
+        const useEvaluatedMinute = !useEvaluatedAt && symbolTrips.some((trip) => trip.closedMinute !== undefined)
+        return evaluateSessionReentryGate({
+          symbol: order.symbol,
+          side: order.side,
+          ...(useEvaluatedAt ? { evaluatedAt: cutoffAt } : {}),
+          ...(useEvaluatedMinute ? { evaluatedMinute: minute } : {}),
+          closedRoundTrips,
+          policy: defaultSessionReentryPolicy,
+        }).admitted
+      }
+      fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
+      orders = orders.filter(admitsOrder)
     }
   }
 

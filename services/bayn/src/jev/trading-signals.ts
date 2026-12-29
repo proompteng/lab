@@ -1,3 +1,4 @@
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import {
@@ -23,7 +24,8 @@ import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import type { Fill } from '../execution/contracts'
+import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
@@ -1182,7 +1184,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((xenonOptions) =>
       xenonEntryOrdersWithFeatures(observation, {
         ...xenonOptions,
-        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        ...xenonReentryOptions(options),
       }),
     ),
     Result.flatMap((contexts) => {
@@ -1247,7 +1249,21 @@ export const reproduceJevRequestFromVerifiedObservation = (
 
 export interface JevTradingSignalOptions {
   readonly featureFlags?: BaynFeatureFlags
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly sessionFills?: readonly Fill[]
 }
+
+const xenonReentryOptions = (options?: JevTradingSignalOptions) => ({
+  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+  ...(options?.sessionClosedRoundTrips === undefined
+    ? {}
+    : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+  ...(options?.sessionClosedRoundTripsError === undefined
+    ? {}
+    : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+  ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+})
 
 const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
@@ -1288,11 +1304,11 @@ const batchFromObservation = (
             xenonMode === 'legacy'
               ? {
                   graceMinutes: 2 as const,
-                  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+                  ...xenonReentryOptions(options),
                 }
               : {
                   ...(yield* resolveXenonV59LiveSignalOptions(observation, index)),
-                  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+                  ...xenonReentryOptions(options),
                 },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )

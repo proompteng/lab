@@ -44,7 +44,11 @@ import {
   type Trailing5sTradeBucket,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
-import { prior1mBarVolumeWholeShares, trailing5sTradeBucketForSymbol } from './trading-signals'
+import {
+  prior1mBarVolumeWholeShares,
+  trailing5sTradeBucketForSymbol,
+  type JevTradingSignalOptions,
+} from './trading-signals'
 import {
   evaluateJevEntryEvidenceDrift,
   isXenonMiddayContinuationPlan,
@@ -71,8 +75,9 @@ import {
 } from './observation-query'
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
-import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -331,6 +336,9 @@ export type JevEntrySessionContext = {
 export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
   readonly sessionContext?: JevEntrySessionContext
   readonly featureFlags?: BaynFeatureFlags
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly sessionFills?: readonly Fill[]
 }
 
 export type JevEntryEligibilityLoader<E, R> =
@@ -345,7 +353,7 @@ export const loadNativeEntryObservation = <E, R>(
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   loadEligibility?: JevEntryEligibilityLoader<E, R>,
   sessionContext?: JevEntrySessionContext,
-  featureFlags?: BaynFeatureFlags,
+  signalOptions?: JevTradingSignalOptions,
 ) =>
   Effect.gen(function* () {
     const store = yield* CandidateObservationStore
@@ -470,7 +478,14 @@ export const loadNativeEntryObservation = <E, R>(
             },
             {
               graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
-              ...(featureFlags === undefined ? {} : { featureFlags }),
+              ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
+              ...(signalOptions?.sessionClosedRoundTrips === undefined
+                ? {}
+                : { sessionClosedRoundTrips: signalOptions.sessionClosedRoundTrips }),
+              ...(signalOptions?.sessionClosedRoundTripsError === undefined
+                ? {}
+                : { sessionClosedRoundTripsError: signalOptions.sessionClosedRoundTripsError }),
+              ...(signalOptions?.sessionFills === undefined ? {} : { sessionFills: signalOptions.sessionFills }),
               eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
             },
           )
@@ -721,13 +736,29 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           availableAt: utcInstantFromEpochMillis(options.admissionDeadlineAt),
         })
       }
+      const signalOptions: JevTradingSignalOptions | undefined =
+        options.featureFlags === undefined &&
+        options.sessionClosedRoundTrips === undefined &&
+        options.sessionClosedRoundTripsError === undefined &&
+        options.sessionFills === undefined
+          ? undefined
+          : {
+              ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+              ...(options.sessionClosedRoundTrips === undefined
+                ? {}
+                : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+              ...(options.sessionClosedRoundTripsError === undefined
+                ? {}
+                : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+              ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+            }
       const { snapshot, observation, source, inputAvailableAt } = yield* loadNativeEntryObservation(
         input,
         rangeEndAt,
         loadSnapshot,
         loadEligibility,
         options.sessionContext,
-        options.featureFlags,
+        signalOptions,
       )
       if (
         options.admissionDeadlineAt !== undefined &&
@@ -752,7 +783,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             source,
             utcInstantFromEpochMillis(inferenceExpiresAt),
             planVersion,
-            options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+            signalOptions,
           ),
         ),
       ).pipe(

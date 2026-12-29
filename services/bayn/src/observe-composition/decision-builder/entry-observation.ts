@@ -17,6 +17,13 @@ import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-que
 import { hasPostStopCooldownProtocol, isJevProtocolV59, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
+  defaultSessionReentryPolicy,
+  evaluateSessionReentryGate,
+  isXenonSessionReentryGateEnabled,
+  isXenonSessionReentryGateProtocol,
+  resolveCausalSessionClosedRoundTrips,
+} from '../../jev/session-reentry-policy'
+import {
   filterSessionStoppedSidesForSession,
   isSideInPostStopCooldown,
   postStopCooldownWindowForProtocol,
@@ -417,7 +424,18 @@ export const compileObserveStrategyDecision = <R>(
         ),
       )
     const featureFlags = yield* readBaynFeatureFlagsSnapshot
+    const reentryGateEnabled = isXenonSessionReentryGateEnabled(featureFlags)
+    const reentryGateActive = reentryGateEnabled && isXenonSessionReentryGateProtocol(protocol)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
+    yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_session_reentry_gate', reentryGateEnabled)
+    if (reentryGateActive && initialFacts.reconciliation.sessionClosedRoundTripsError !== undefined) {
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: `Session reentry round-trip derivation failed: ${initialFacts.reconciliation.sessionClosedRoundTripsError.message}`,
+        cause: initialFacts.reconciliation.sessionClosedRoundTripsError,
+      })
+    }
     const { snapshot, decision } = yield* observeEntry({
       strategy: input.strategy,
       query,
@@ -427,6 +445,15 @@ export const compileObserveStrategyDecision = <R>(
       observedAt: initialFacts.evaluatedAt,
       admissionExpiresAt,
       featureFlags,
+      ...(initialFacts.reconciliation.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: initialFacts.reconciliation.sessionClosedRoundTrips }),
+      ...(initialFacts.reconciliation.sessionClosedRoundTripsError === undefined
+        ? {}
+        : { sessionClosedRoundTripsError: initialFacts.reconciliation.sessionClosedRoundTripsError }),
+      ...(initialFacts.reconciliation.sessionFills === undefined
+        ? {}
+        : { sessionFills: initialFacts.reconciliation.sessionFills }),
       ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
       loadSnapshot,
     })
@@ -561,6 +588,51 @@ export const compileObserveStrategyDecision = <R>(
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
       })
+    if (reentryGateActive && decision.selectedSymbols.length > 0) {
+      const closedRoundTrips = yield* Effect.fromResult(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: refreshedSessionDate,
+          cutoffAt: pricingAt,
+          ...(reconciliation.sessionFills === undefined ? {} : { sessionFills: reconciliation.sessionFills }),
+          ...(reconciliation.sessionClosedRoundTrips === undefined
+            ? {}
+            : { sessionClosedRoundTrips: reconciliation.sessionClosedRoundTrips }),
+          ...(reconciliation.sessionClosedRoundTripsError === undefined
+            ? {}
+            : { sessionClosedRoundTripsError: reconciliation.sessionClosedRoundTripsError }),
+        }),
+      ).pipe(
+        Effect.mapError((cause) =>
+          operationalError({
+            component: 'strategy',
+            operation: 'current-decision',
+            message: `Session reentry round-trip derivation failed: ${cause.message}`,
+            cause,
+          }),
+        ),
+      )
+      if (closedRoundTrips.length > 0) {
+        for (const symbol of decision.selectedSymbols) {
+          const plan = decision.exitPolicy.plans[symbol]
+          if (plan === undefined) continue
+          const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === symbol)
+          if (symbolTrips.length === 0) continue
+          const gate = evaluateSessionReentryGate({
+            symbol,
+            side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+            evaluatedAt: pricingAt,
+            closedRoundTrips,
+            policy: defaultSessionReentryPolicy,
+          })
+          if (!gate.admitted) {
+            return yield* new JevAwaitingEvidence({
+              message: `Xenon target ${symbol} blocked by same-session reentry gate: ${gate.reason ?? 'REJECTED'}`,
+              readiness: DecisionReadinessReason.NoEligibleCandidate,
+            })
+          }
+        }
+      }
+    }
     const pricingQuery =
       decision.selectedSymbols.length === 0
         ? undefined

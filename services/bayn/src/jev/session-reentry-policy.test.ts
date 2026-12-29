@@ -1,13 +1,18 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { type Fill, OrderSide } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import {
+  SessionClosedRoundTripsSchema,
+  canonicalizeSessionClosedRoundTrips,
   defaultSessionReentryPolicy,
   defaultSessionReentryPolicyHash,
   deriveSessionClosedRoundTrips,
   evaluateSessionReentryGate,
+  isXenonSessionReentryGateEnabled,
+  isXenonSessionReentryGateProtocol,
+  resolveCausalSessionClosedRoundTrips,
 } from './session-reentry-policy'
 
 const makeFill = (overrides: {
@@ -366,5 +371,166 @@ describe('session-reentry-policy', () => {
     expect(trips).toHaveLength(2)
     expect(trips[0]?.netPnlMicros).toBe('200001')
     expect(trips[1]?.netPnlMicros).toBe('200001')
+  })
+
+  test('scopes reentry gate strictly to v59/v60+ Xenon PAPER protocols and fail-closed flag helper', () => {
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v59' })).toBe(true)
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v58' })).toBe(false)
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v57' })).toBe(false)
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v52' })).toBe(false)
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe(false)
+    expect(isXenonSessionReentryGateProtocol(undefined)).toBe(false)
+
+    expect(isXenonSessionReentryGateEnabled(undefined)).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: false })).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: true })).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: false, xenonSessionReentryGate: false })).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: false, xenonSessionReentryGate: true })).toBe(true)
+  })
+
+  test('resolveCausalSessionClosedRoundTrips propagates errors, prefers sessionFills, canonicalizes, and fails closed', () => {
+    const propagated = resolveCausalSessionClosedRoundTrips({
+      sessionDate: '2026-12-23',
+      cutoffAt: '2026-12-23T17:00:00.000Z',
+      sessionClosedRoundTripsError: { _tag: 'SessionReentryError', message: 'cross-zero failure' },
+      sessionClosedRoundTrips: [],
+    })
+    expect(Result.isFailure(propagated)).toBe(true)
+
+    const fills: readonly Fill[] = [
+      makeFill({
+        fillId: 's-1',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        shares: '10',
+        priceMicros: '500000000',
+        occurredAt: '2026-12-23T15:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 's-2',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        shares: '10',
+        priceMicros: '501000000',
+        occurredAt: '2026-12-23T16:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 's-3',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        shares: '10',
+        priceMicros: '130000000',
+        occurredAt: '2026-12-23T17:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 's-4',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        shares: '10',
+        priceMicros: '129000000',
+        occurredAt: '2026-12-23T17:05:00.000Z',
+      }),
+    ]
+    const fromFills = Result.getOrThrow(
+      resolveCausalSessionClosedRoundTrips({
+        sessionDate: '2026-12-23',
+        cutoffAt: '2026-12-23T17:00:00.000Z',
+        sessionFills: fills,
+        sessionClosedRoundTrips: [
+          { symbol: 'NVDA', side: 'LONG', netPnlMicros: '-999', closedAt: '2026-12-23T15:30:00.000Z' },
+        ],
+      }),
+    )
+    expect(fromFills).toEqual([
+      { symbol: 'QQQ', side: 'LONG', netPnlMicros: '10000000', closedAt: '2026-12-23T16:00:00.000Z' },
+    ])
+
+    const unsorted = [
+      { symbol: 'QQQ', side: 'LONG' as const, netPnlMicros: '100', closedAt: '2026-12-23T16:00:00.000Z' },
+      { symbol: 'NVDA', side: 'LONG' as const, netPnlMicros: '200', closedAt: '2026-12-23T16:05:00.000Z' },
+    ]
+    const canonical = canonicalizeSessionClosedRoundTrips(unsorted)
+    expect(Schema.is(SessionClosedRoundTripsSchema)(unsorted)).toBe(false)
+    expect(Schema.is(SessionClosedRoundTripsSchema)(canonical)).toBe(true)
+
+    expect(
+      Result.isSuccess(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffAt: '2026-12-23T17:00:00.000Z',
+          sessionClosedRoundTrips: unsorted,
+        }),
+      ),
+    ).toBe(true)
+
+    // Out-of-session close fails closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffAt: '2026-12-23T17:00:00.000Z',
+          sessionClosedRoundTrips: [
+            { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-22T16:00:00.000Z' },
+          ],
+        }),
+      ),
+    ).toBe(true)
+
+    // Equal/future close fails closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffAt: '2026-12-23T17:00:00.000Z',
+          sessionClosedRoundTrips: [
+            { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-23T17:00:00.000Z' },
+          ],
+        }),
+      ),
+    ).toBe(true)
+
+    // Missing causal timestamp fails closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffAt: '2026-12-23T17:00:00.000Z',
+          sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100' }],
+        }),
+      ),
+    ).toBe(true)
+
+    // Invalid PnL fails closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffAt: '2026-12-23T17:00:00.000Z',
+          sessionClosedRoundTrips: [
+            { symbol: 'NVDA', side: 'LONG', netPnlMicros: 'bad', closedAt: '2026-12-23T16:00:00.000Z' },
+          ],
+        }),
+      ),
+    ).toBe(true)
+
+    // Minute-based cutoff admits closedMinute <= cutoffMinute and rejects > cutoffMinute.
+    expect(
+      Result.isSuccess(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffMinute: 90,
+          sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 90 }],
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-23',
+          cutoffMinute: 90,
+          sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 91 }],
+        }),
+      ),
+    ).toBe(true)
   })
 })
