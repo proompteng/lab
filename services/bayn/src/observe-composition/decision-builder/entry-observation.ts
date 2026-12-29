@@ -1,4 +1,4 @@
-import { Cause, Effect, Option, Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
 
 import { BrokerRead } from '../../broker/alpaca/model'
 import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
@@ -11,7 +11,6 @@ import {
   type ExecutionSessionBinding,
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
-import { defaultBaynFeatureFlags } from '../../feature-flags/catalog'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
 import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol-features'
@@ -426,16 +425,7 @@ export const compileObserveStrategyDecision = <R>(
           ).pipe(Effect.flatMap(Effect.fail)),
         ),
       )
-    const requestedFlags = yield* readBaynFeatureFlagsSnapshot.pipe(
-      Effect.catchCause((cause) =>
-        Cause.hasInterrupts(cause)
-          ? Effect.failCause(cause)
-          : Effect.logWarning('Bayn feature flags snapshot failed during entry admission; failing closed').pipe(
-              Effect.annotateLogs({ event: 'bayn.feature-flags.snapshot-fallback' }),
-              Effect.as(defaultBaynFeatureFlags),
-            ),
-      ),
-    )
+    const requestedFlags = yield* readBaynFeatureFlagsSnapshot
     const featureFlags =
       requestedFlags.xenonTripleRisk && !admitsTripleRisk(protocol.schemaVersion, input.policy.schemaVersion)
         ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false })
