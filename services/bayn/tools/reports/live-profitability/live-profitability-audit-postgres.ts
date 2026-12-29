@@ -57,7 +57,7 @@ import {
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
-import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
+import { fundV59Order, resolveV59XenonAdmissionMode, resolveV59XenonFilterInterpretation } from '@/src/jev/xenon-basket'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -494,8 +494,10 @@ export const extractXenonSystemOneDecisionAudit = (
       continue
     }
     usableBySymbol.add(order.symbol)
+    const interpretation = resolveV59XenonFilterInterpretation(observation.protocol)
     const activeDecision = evaluateV59XenonJevFilter({
       admission: orderAdmissionMode,
+      interpretation,
       request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
       rawResponse: inf.jev.inference.response,
       symbol: order.symbol,
@@ -507,6 +509,7 @@ export const extractXenonSystemOneDecisionAudit = (
         ? activeDecision
         : evaluateV59XenonJevFilter({
             admission: 'CONVICTION',
+            interpretation,
             request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
             rawResponse: inf.jev.inference.response,
             symbol: order.symbol,

@@ -124,15 +124,89 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
 }
 
 export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
+export type V59XenonFilterInterpretation = 'V59_LEGACY' | 'V60_OBSERVED'
+
+const SCORE_UNIFORM_MAD_MICROS = 1_200_000n
+const CONFIDENCE_ROUTING_FLOOR_MICROS = SINGLE_STAGE_HALF_SCALE
+const ADVERSE_CHOICE_REJECT_AT_LEAST_MICROS = v59XenonJevPolicy.noulYesAtLeastMicros
+const FAVORABLE_CHOICE_GROUP_AT_LEAST_MICROS = v59XenonJevPolicy.noulYesAtLeastMicros
+const ADVERSE_CHOICE_TIE_OR_MAJORITY_AT_LEAST_MICROS = SINGLE_STAGE_HALF_SCALE
+
+const minBigInt = (a: bigint, b: bigint): bigint => (a < b ? a : b)
+
+const clampUnitMicros = (value: bigint): bigint =>
+  value < 0n ? 0n : value > SINGLE_STAGE_SCALE ? SINGLE_STAGE_SCALE : value
+
+export const computeNoulConfidenceMicros = (noulMicros: bigint): bigint => {
+  const delta = 2n * noulMicros - SINGLE_STAGE_SCALE
+  return clampUnitMicros(delta < 0n ? -delta : delta)
+}
+
+export const computeChoiceConfidenceMicros = (probabilities: Readonly<Record<string, number>>): bigint => {
+  const values = Object.values(probabilities).map(roundUnitToMicros)
+  if (values.length === 0) return 0n
+  if (values.length === 1) return SINGLE_STAGE_SCALE
+  const n = BigInt(values.length)
+  const maxProb = values.reduce((best, value) => (value > best ? value : best), 0n)
+  return clampUnitMicros(divRoundSigned(n * maxProb - SINGLE_STAGE_SCALE, n - 1n))
+}
+
+export const hasTiedChoiceTopProbabilities = (probabilities: Readonly<Record<string, number>>): boolean => {
+  const values = Object.values(probabilities).map(roundUnitToMicros)
+  if (values.length < 2) return false
+  let top = -1n
+  let second = -1n
+  for (const value of values) {
+    if (value >= top) {
+      second = top
+      top = value
+    } else if (value > second) {
+      second = value
+    }
+  }
+  return top === second
+}
+
+export const computeScoreConfidenceMicros = (probabilities: Readonly<Record<string, number>>): bigint => {
+  const probs = [0, 1, 2, 3, 4].map((level) => roundUnitToMicros(probabilities[String(level)] ?? 0))
+  const maxProb = probs.reduce((best, value) => (value > best ? value : best), 0n)
+  let minConfidence = SINGLE_STAGE_SCALE
+  for (let mode = 0; mode < probs.length; mode++) {
+    if (probs[mode] !== maxProb) continue
+    let spread = 0n
+    for (let level = 0; level < probs.length; level++) {
+      spread += probs[level]! * BigInt(Math.abs(level - mode))
+    }
+    const conf = clampUnitMicros(
+      SINGLE_STAGE_SCALE - divRoundSigned(spread * SINGLE_STAGE_SCALE, SCORE_UNIFORM_MAD_MICROS),
+    )
+    if (conf < minConfidence) minConfidence = conf
+  }
+  return minConfidence
+}
+
+const shrinkScoreByConfidenceMicros = (
+  score: number,
+  confidenceMicros: bigint,
+  maxLevel: number = SINGLE_STAGE_MAX_SCORE_LEVEL,
+): bigint => {
+  const normMicros = roundUnitToMicros(score / maxLevel)
+  return clampUnitMicros(
+    SINGLE_STAGE_HALF_SCALE +
+      divRoundSigned(confidenceMicros * (normMicros - SINGLE_STAGE_HALF_SCALE), SINGLE_STAGE_SCALE),
+  )
+}
 
 export const evaluateV59XenonJevFilter = (input: {
   readonly admission?: V59XenonAdmissionMode
+  readonly interpretation?: V59XenonFilterInterpretation
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
 }): V59XenonFilterDecision => {
+  const interpretation: V59XenonFilterInterpretation = input.interpretation ?? 'V59_LEGACY'
   const failClosed = (): V59XenonFilterDecision => ({
     symbol: input.symbol,
     tag: input.tag,
@@ -206,11 +280,60 @@ export const evaluateV59XenonJevFilter = (input: {
   const maxScoreLowerTailMicros =
     convTail >= corrTail ? (convTail >= tapeTail ? convTail : tapeTail) : corrTail >= tapeTail ? corrTail : tapeTail
 
-  const convMicros = shrinkV59ScoreToMicros(conviction.score, conviction.confidence)
-  const corrMicros = shrinkV59ScoreToMicros(corridor.score, corridor.confidence)
-  const tapeMicros = shrinkV59ScoreToMicros(tape.score, tape.confidence)
-  const regimeQualityMicros = computeV59RegimeQualityMicros(chartIdMicros, regime.probabilities)
-  const vwapQualityMicros = computeV59VwapQualityMicros(vwapIdMicros, vwap.probabilities)
+  const isV60Observed = interpretation === 'V60_OBSERVED'
+  const convEffConfMicros = isV60Observed
+    ? minBigInt(roundUnitToMicros(conviction.confidence), computeScoreConfidenceMicros(conviction.probabilities))
+    : 0n
+  const corrEffConfMicros = isV60Observed
+    ? minBigInt(roundUnitToMicros(corridor.confidence), computeScoreConfidenceMicros(corridor.probabilities))
+    : 0n
+  const tapeEffConfMicros = isV60Observed
+    ? minBigInt(roundUnitToMicros(tape.confidence), computeScoreConfidenceMicros(tape.probabilities))
+    : 0n
+  const minEffectiveScoreConfMicros = minBigInt(convEffConfMicros, minBigInt(corrEffConfMicros, tapeEffConfMicros))
+
+  const regimePresent = chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
+  const whipsawRegimeMicros = roundUnitToMicros(regime.probabilities['erratic_whipsaw'] ?? 0)
+  const adverseRegimeMicros = exhaustRegimeMicros + whipsawRegimeMicros
+  const favorableRegimeMicros =
+    roundUnitToMicros(regime.probabilities['orderly_directional'] ?? 0) +
+    roundUnitToMicros(regime.probabilities['tight_compression'] ?? 0)
+  const reportedRegimeConfMicros = roundUnitToMicros(regime.confidence)
+  const derivedRegimeConfMicros = isV60Observed ? computeChoiceConfidenceMicros(regime.probabilities) : 0n
+  const effectiveRegimeConfMicros = minBigInt(reportedRegimeConfMicros, derivedRegimeConfMicros)
+  const regimeTied = isV60Observed && regimePresent ? hasTiedChoiceTopProbabilities(regime.probabilities) : false
+
+  const vwapPresent = vwapIdMicros >= v59XenonJevPolicy.noulYesAtLeastMicros
+  const adverseVwapMicros =
+    roundUnitToMicros(vwap.probabilities['aligned_adverse'] ?? 0) +
+    roundUnitToMicros(vwap.probabilities['slicing_whipsaw'] ?? 0)
+  const nonAdverseVwapMicros =
+    roundUnitToMicros(vwap.probabilities['aligned_favorable'] ?? 0) +
+    roundUnitToMicros(vwap.probabilities['pinned_neutral'] ?? 0)
+  const reportedVwapConfMicros = roundUnitToMicros(vwap.confidence)
+  const derivedVwapConfMicros = isV60Observed ? computeChoiceConfidenceMicros(vwap.probabilities) : 0n
+  const effectiveVwapConfMicros = minBigInt(reportedVwapConfMicros, derivedVwapConfMicros)
+  const vwapTied = isV60Observed && vwapPresent ? hasTiedChoiceTopProbabilities(vwap.probabilities) : false
+
+  const convMicros = isV60Observed
+    ? shrinkScoreByConfidenceMicros(conviction.score, convEffConfMicros)
+    : shrinkV59ScoreToMicros(conviction.score, conviction.confidence)
+  const corrMicros = isV60Observed
+    ? shrinkScoreByConfidenceMicros(corridor.score, corrEffConfMicros)
+    : shrinkV59ScoreToMicros(corridor.score, corridor.confidence)
+  const tapeMicros = isV60Observed
+    ? shrinkScoreByConfidenceMicros(tape.score, tapeEffConfMicros)
+    : shrinkV59ScoreToMicros(tape.score, tape.confidence)
+  const regimeQualityMicros = isV60Observed
+    ? regimePresent
+      ? computeV59RegimeQualityMicros(minBigInt(chartIdMicros, effectiveRegimeConfMicros), regime.probabilities)
+      : SINGLE_STAGE_HALF_SCALE
+    : computeV59RegimeQualityMicros(chartIdMicros, regime.probabilities)
+  const vwapQualityMicros = isV60Observed
+    ? vwapPresent
+      ? computeV59VwapQualityMicros(minBigInt(vwapIdMicros, effectiveVwapConfMicros), vwap.probabilities)
+      : SINGLE_STAGE_HALF_SCALE
+    : computeV59VwapQualityMicros(vwapIdMicros, vwap.probabilities)
 
   const w = v59XenonJevPolicy.weights
   const compositeQualityMicros =
@@ -248,39 +371,104 @@ export const evaluateV59XenonJevFilter = (input: {
   if (chartIdMicros <= v59XenonJevPolicy.chartUnreadableAtMostMicros) {
     return reject('UNREADABLE_CHART')
   }
-  if (
-    chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros &&
-    exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros
-  ) {
-    return reject('REGIME_EXHAUSTION')
-  }
-  if (input.admission === 'VETO_ONLY') {
-    if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+  if (isV60Observed) {
+    if (
+      regimePresent &&
+      (exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros ||
+        adverseRegimeMicros >= ADVERSE_CHOICE_REJECT_AT_LEAST_MICROS)
+    ) {
+      return reject('REGIME_EXHAUSTION')
+    }
+    if (vwapPresent && adverseVwapMicros >= ADVERSE_CHOICE_REJECT_AT_LEAST_MICROS) {
+      return reject('THESIS_UNSUPPORTED')
+    }
+    if (
+      maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros ||
+      minEffectiveScoreConfMicros === 0n
+    ) {
       return reject('BIMODAL_SCORE_RISK')
     }
-    return {
-      symbol: input.symbol,
-      tag: input.tag,
-      side: input.side,
-      admitted: true,
-      rejectionReason: null,
-      tier: null,
-      catalystBand,
-      excursionBand,
-      redFlagBand,
-      maxRedFlagMicros,
-      maxScoreLowerTailMicros,
-      compositeQualityMicros,
+    if (catalystBand === 'NO' || excursionBand === 'NO') {
+      return reject('THESIS_UNSUPPORTED')
     }
-  }
-  if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros) {
-    return reject('BIMODAL_SCORE_RISK')
-  }
-  if (catalystBand === 'NO' || excursionBand === 'NO') {
-    return reject('THESIS_UNSUPPORTED')
-  }
-  if (catalystBand === 'UNCERTAIN' && excursionBand === 'UNCERTAIN') {
-    return reject('BOTH_CORE_UNCERTAIN')
+    if (input.admission === 'VETO_ONLY') {
+      if ((regimePresent && effectiveRegimeConfMicros === 0n) || (vwapPresent && effectiveVwapConfMicros === 0n)) {
+        return reject('MIDDLE_BAND_UNCERTAIN')
+      }
+      return {
+        symbol: input.symbol,
+        tag: input.tag,
+        side: input.side,
+        admitted: true,
+        rejectionReason: null,
+        tier: null,
+        catalystBand,
+        excursionBand,
+        redFlagBand,
+        maxRedFlagMicros,
+        maxScoreLowerTailMicros,
+        compositeQualityMicros,
+      }
+    }
+    if (catalystBand === 'UNCERTAIN' && excursionBand === 'UNCERTAIN') {
+      return reject('BOTH_CORE_UNCERTAIN')
+    }
+    if (!regimePresent || minEffectiveScoreConfMicros < CONFIDENCE_ROUTING_FLOOR_MICROS) {
+      return reject('MIDDLE_BAND_UNCERTAIN')
+    }
+    if (
+      adverseRegimeMicros >= ADVERSE_CHOICE_TIE_OR_MAJORITY_AT_LEAST_MICROS ||
+      (effectiveRegimeConfMicros < CONFIDENCE_ROUTING_FLOOR_MICROS &&
+        favorableRegimeMicros < FAVORABLE_CHOICE_GROUP_AT_LEAST_MICROS) ||
+      (reportedRegimeConfMicros < CONFIDENCE_ROUTING_FLOOR_MICROS &&
+        derivedRegimeConfMicros >= CONFIDENCE_ROUTING_FLOOR_MICROS) ||
+      (regimeTied && favorableRegimeMicros < FAVORABLE_CHOICE_GROUP_AT_LEAST_MICROS)
+    ) {
+      return reject('MIDDLE_BAND_UNCERTAIN')
+    }
+    if (
+      vwapPresent &&
+      (adverseVwapMicros >= ADVERSE_CHOICE_TIE_OR_MAJORITY_AT_LEAST_MICROS ||
+        (effectiveVwapConfMicros < CONFIDENCE_ROUTING_FLOOR_MICROS &&
+          nonAdverseVwapMicros < FAVORABLE_CHOICE_GROUP_AT_LEAST_MICROS) ||
+        (reportedVwapConfMicros < CONFIDENCE_ROUTING_FLOOR_MICROS &&
+          derivedVwapConfMicros >= CONFIDENCE_ROUTING_FLOOR_MICROS) ||
+        (vwapTied && nonAdverseVwapMicros < FAVORABLE_CHOICE_GROUP_AT_LEAST_MICROS))
+    ) {
+      return reject('MIDDLE_BAND_UNCERTAIN')
+    }
+  } else {
+    if (regimePresent && exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) {
+      return reject('REGIME_EXHAUSTION')
+    }
+    if (input.admission === 'VETO_ONLY') {
+      if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+        return reject('BIMODAL_SCORE_RISK')
+      }
+      return {
+        symbol: input.symbol,
+        tag: input.tag,
+        side: input.side,
+        admitted: true,
+        rejectionReason: null,
+        tier: null,
+        catalystBand,
+        excursionBand,
+        redFlagBand,
+        maxRedFlagMicros,
+        maxScoreLowerTailMicros,
+        compositeQualityMicros,
+      }
+    }
+    if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros) {
+      return reject('BIMODAL_SCORE_RISK')
+    }
+    if (catalystBand === 'NO' || excursionBand === 'NO') {
+      return reject('THESIS_UNSUPPORTED')
+    }
+    if (catalystBand === 'UNCERTAIN' && excursionBand === 'UNCERTAIN') {
+      return reject('BOTH_CORE_UNCERTAIN')
+    }
   }
 
   let tier: V59ConvictionTier

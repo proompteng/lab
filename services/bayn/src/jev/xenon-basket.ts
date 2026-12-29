@@ -17,6 +17,7 @@ import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
   type V59XenonAdmissionMode,
+  type V59XenonFilterInterpretation,
   type XenonOrderTag,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
@@ -31,6 +32,10 @@ import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } f
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+
+export const resolveV59XenonFilterInterpretation = (
+  protocol: Parameters<typeof isV60PaperXenonProtocol>[0],
+): V59XenonFilterInterpretation => (isV60PaperXenonProtocol(protocol) ? 'V60_OBSERVED' : 'V59_LEGACY')
 
 export const resolveV59XenonAdmissionMode = (input: {
   readonly protocol: Parameters<typeof usesXenonVetoes>[0]
@@ -165,6 +170,7 @@ export const selectFundedXenonBasket = (
           protocol: observation.protocol,
           tag,
         }),
+        interpretation: resolveV59XenonFilterInterpretation(observation.protocol),
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol,

@@ -73,11 +73,16 @@ export {
 export {
   applyV59BasketHedgePolicy,
   bandForV59NoulMicros,
+  computeChoiceConfidenceMicros,
+  computeNoulConfidenceMicros,
+  computeScoreConfidenceMicros,
   computeV59RegimeQualityMicros,
   computeV59VwapQualityMicros,
   evaluateV59XenonJevFilter,
+  hasTiedChoiceTopProbabilities,
   shrinkV59ScoreToMicros,
   type V59BasketFilterResult,
   type V59XenonAdmissionMode,
   type V59XenonFilterDecision,
+  type V59XenonFilterInterpretation,
 } from './v59-xenon-filter'
