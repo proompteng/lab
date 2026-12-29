@@ -6,6 +6,7 @@
     "dev": "next dev --turbopack",
     "dev:preview": "node scripts/dev-preview.mjs",
     "inspect:preview": "node scripts/inspect-preview.mjs",
+    "check:workspace": "bun scripts/check-workspace.mjs",
     "build": "next build --webpack",
     "start": "next start",
     "test": "bun test --path-ignore-patterns='**/*.e2e.test.ts' ./src",

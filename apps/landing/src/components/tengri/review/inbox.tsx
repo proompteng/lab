@@ -1,7 +1,6 @@
 'use client'
 
 import {
-  ExternalLink,
   GitPullRequest,
   Inbox,
   Pin,
@@ -121,7 +120,7 @@ export function InboxPanel({
         {connection ? (
           <div className={s.inboxTop}>
             <h2>Inbox</h2>
-            <Button icon={Unplug} label="Disconnect workspace GitHub" onClick={disconnect}>
+            <Button icon={Unplug} label="Disconnect from GitHub" onClick={disconnect}>
               @{connection.login}
             </Button>
           </div>
@@ -185,11 +184,11 @@ export function InboxPanel({
             <Inbox aria-hidden />
             <strong>Find your pull requests</strong>
             <p>
-              See reviews requested from you or your team and follow changes you’ve opened. Public links work without
+              See your open pull requests and reviews assigned to you or your team. Public links work without
               connecting.
             </p>
-            <Button label="Connect workspace GitHub" className={s.primary} icon={ExternalLink} onClick={connect}>
-              Connect workspace GitHub
+            <Button label="Connect to GitHub" className={s.primary} onClick={connect}>
+              Connect to GitHub
             </Button>
           </div>
         )}

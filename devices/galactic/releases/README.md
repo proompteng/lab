@@ -1,7 +1,8 @@
 # Galactic Talos release procedure
 
-The current target is Talos `v1.14.5`; Kubernetes remains `v1.37.0`. Downtime is authorized. Keep the three existing
-machine identities, boot disks, data volumes, provider networking, PodCIDRs, and `maxPods: 500`. Maintain etcd quorum
+The current target is Talos `v1.14.5` with Kubernetes `v1.37.0`. Schedule downtime before a rollout.
+Keep the three existing machine identities, boot disks, data volumes, provider networking, PodCIDRs,
+and `maxPods: 500`. Maintain etcd quorum
 by upgrading only one control-plane node at a time. Subsequent Omni upgrades use `maxParallelism: 1`. Individual
 control-plane nodes cannot be locked; the cluster-wide maintenance lock is supported.
 
@@ -9,10 +10,12 @@ control-plane nodes cannot be locked; the cluster-wide maintenance lock is suppo
 
 The current patch target is Talos `v1.14.5` with Linux `6.18.58`. Kubernetes remains `v1.37.0`.
 Use the signed catalog in `devices/nuc/image-factory/release.json` and the installer identities in
-[`talos-v1.14.5.json`](talos-v1.14.5.json). The existing schematics install the pinned Kata r6 and preserve each machine's GPU
-extensions, Tailscale, kernel arguments, disk selectors and network configuration.
+[`talos-v1.14.5.json`](talos-v1.14.5.json). The target images use the pinned Kata r6, each machine's GPU extensions and Tailscale.
+The Turin target includes `pcie_ports=compat`. Before syncing it, follow the
+[Micron maintenance procedure](../../turin/docs/micron-hotplug.md#before-rebooting-turin).
+Keep disk selectors and network configuration unchanged.
 
-Run `verify-installer.sh <profile> <evidence-directory>` for all three profiles before maintenance.
+Run `installer.py verify <profile> <evidence-directory>` for all three profiles before maintenance.
 The steps below record the November 1 manual rollout. They are not a safe recipe for another manual version
 handoff on Omni 1.11.0: unlocking after changing the Cluster target raced stale derived install targets and staged
 1.14.0 on Turin, despite its running 1.14.5 kernel. See the
@@ -184,26 +187,95 @@ Image Factory builds the actual node installers from the new Talos version and e
 selection. Record each schematic, installer index and architecture digest, resolved extension digest, and matching
 factory build logs before allowing that node to upgrade. A catalog build alone does not prove its installer.
 
+To reproduce the signed catalog locally, run `catalog.sh build` with GNU tar, GNU sort, a fresh output
+directory under a private parent, umask `022` and the official Crane `v0.22.1` release binary.
+BSD sort can change the archived file modes. A local rebuild of Crane with a different Go compressor
+can change the layer digest. Keep the lock intact and check the archived modes and toolchain on mismatch.
+
+## Building and publishing an installer
+
+Run the [stock worker](../../../argocd/applications/talos-image-factory/README.md) before changing
+Omni. It prefers Turin and can land on Altra. The NUC remains Omni's endpoint, including when the
+cluster is offline. A raw version request on a cache miss can start a build there, even with
+`HEAD`. Use `installer.py` for release builds and checks.
+
+Use Python 3.10+, Mike Farah yq v4, Crane, Cosign 3.1.7, kubectl with the `galactic-lan`
+context and the trusted [NUC SSH alias](../../nuc/README.md#operator-ssh-access). Start with an
+exact, reviewed schematic already registered on the NUC. Registering a schematic with
+`POST /schematics` does not install it. Keep the evidence outside the checkout.
+
+```bash
+(
+  set -euo pipefail
+  : "${SCHEMATIC_ID:?Use the 64-character ID from the NUC}"
+  : "${EVIDENCE_DIR:?Set a private directory outside the checkout}"
+  installer=devices/galactic/releases/installer.py
+  out="$EVIDENCE_DIR/$SCHEMATIC_ID"
+  "$installer" build "$SCHEMATIC_ID" "$out"
+  cat "$out/build.json"
+  "$installer" publish "$SCHEMATIC_ID" "$out"
+)
+```
+
+`build` checks the release lock and public signatures, hashes the schematic, and sends it to
+the worker through a loopback port forward. It checks the signed index, both platform configs
+and the worker's actual extension inputs. A cache hit needs the original build record in that
+pod's logs. If the worker or proof is gone, build again on a fresh worker before publishing.
+
+`publish` sends [the copy helper](copy-installer.sh) to the NUC over SSH. The NUC pulls both
+architectures and the completion signature directly from the worker through its Kubernetes
+API on the provider LAN. SSH carries commands and verification metadata. The installer layers
+stay on the LAN even if the workstation reaches the NUC through a Tailscale relay.
+
+The NUC needs its existing `galactic` kubectl identity, Docker Compose, jq, curl and the
+[established API reply rules](../../nuc/pihole/README.md). The helper selects the API for the
+pod's node, Turin (`100.100.244.190`) or Altra (`100.100.244.142`). It requires a direct
+`eno1` route from `100.100.244.148` and verifies TLS as `kubernetes.default.svc`. These settings
+apply to the command only. The helper confirms the same ready pod UID and signing key, forwards
+on NUC loopback, and runs digest-pinned Crane against the private Compose registry.
+
+If staging fails, check `ip route get <worker-ip>` and `sudo iptables -nvxL galactic-dns-in`
+on the NUC. Look for the matching TCP 6443 reply counter to increase during a transfer. A
+proxy, indirect route or changed worker stops publication. Restore the direct path before retrying.
+
+The operator verifies the staged index and signature before the NUC makes the version
+tag visible. A retry checks the existing digest. A conflicting tag stops publication. Keep the
+original image for rollback and follow the [replacement procedure](../../nuc/image-factory/README.md#rebuild-exactly-one-cached-installer).
+An interruption before the final tag write leaves the version unpublished. Retry with the same
+directory while the worker still holds the result.
+
+Both factories use the same local key. The receipt pins the SHA-256 of the public PEM from
+`/oci/cosign/signing-key.pub`. Image Factory signs its private cache without publishing to Rekor.
+Only those signatures use Cosign's local public-key verification with `--rekor-threshold=0`.
+The GHCR catalog and Kata checks require the release workflow identity and transparency proof.
+For a key rotation, verify the new fingerprint from the NUC over trusted SSH before updating the pin.
+
+Review `build.json` and the installer contents. Record the schematic, index, selected architecture
+digest, request ID and extension digests in the target profile in a release PR. Run the gate below.
+Publication and verification leave the live Omni template and boot state unchanged.
+
 ## Artifact identity gate
 
 [`talos-v1.14.5.json`](talos-v1.14.5.json) records the target factory indexes, architecture manifests, and extension
 inputs for Ryzen, Turin, and Altra. Its request IDs come from the completed Image Factory builds retained with the
-rollout evidence. Both NVIDIA machines share an index and schematic, with different architecture manifests.
+rollout evidence. Turin and Altra use the same extensions. The Turin kernel argument gives it a separate
+schematic and index.
 
-Run this read-only gate from the repository root before each node phase. It requires Curl, jq, Crane, and Cosign:
+Run this read-only gate from the repository root before each node phase. It needs the operator tools
+above and NUC SSH access. It works without the cluster builder.
 
 ```bash
 : "${EVIDENCE_DIR:?Set a private rollout evidence directory}"
-devices/galactic/releases/verify-installer.sh ryzen "$EVIDENCE_DIR/ryzen-artifact"
-devices/galactic/releases/verify-installer.sh turin "$EVIDENCE_DIR/turin-artifact"
-devices/galactic/releases/verify-installer.sh altra "$EVIDENCE_DIR/altra-artifact"
+devices/galactic/releases/installer.py verify ryzen "$EVIDENCE_DIR/ryzen-artifact"
+devices/galactic/releases/installer.py verify turin "$EVIDENCE_DIR/turin-artifact"
+devices/galactic/releases/installer.py verify altra "$EVIDENCE_DIR/altra-artifact"
 ```
 
-The gate checks the receipt against the current release lock, verifies the catalog and Kata signatures against the
-main-branch workflow identity, checks the factory's resolved Kata digest, and requires the installer tag, immutable
-index, platform manifest, and architecture to match the recorded build. It saves the schematic request, catalog,
-signature output, index, configuration, and selected receipt. Retain the corresponding completed factory build logs
-with those records. The signed catalog and extension are separate from the factory-generated installer identity.
+The gate checks the backing registry version tag, then reads the public installer by immutable digest.
+It verifies the pinned signing key, exact repository and index, the catalog and Kata signatures,
+the resolved extensions, the selected platform digest and both Linux platform configs. It saves the
+schematic, catalog, signature output, index, configurations and selected receipt. Retain the matching
+build evidence privately.
 
 An unchanged schematic or Talos version does not identify an extension's bytes. If a cache rebuild changes an index,
 this gate must fail until a reviewed receipt records the new index, platform digest, request ID, and exact extension
@@ -219,8 +291,8 @@ against the completed replacement build. Preserve both the previous receipt and 
 1. Verify no Omni machine or cluster operation is active, then lock the cluster for the direct replacement. Keep its
    desired Talos and Kubernetes versions unchanged. Finish an already-started operation before entering this path.
 2. Record the target identity, disks, PodCIDR, Kubernetes and etcd health, storage state, and an etcd snapshot from a
-   peer. Transfer etcd leadership to a healthy peer if the target is leader. Cordon and drain only the target; the
-   authorized downtime permits the documented PDB bypass, with affected workload recovery checked afterward.
+   peer. Transfer etcd leadership to a healthy peer if the target is leader. Cordon and drain only the target.
+   Confirm any PDB bypass is authorized for this window and verify affected workload recovery afterward.
 3. Select the exact target from the verified receipt and install without a second drain or an automatic reboot:
 
    ```bash

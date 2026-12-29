@@ -15,7 +15,30 @@ function accountCancellation(page: Page) {
   })
 }
 
-test('a stalled Codex check stops waiting, cancels the read and lets the user retry', async ({ page }) => {
+test('a signed-out desktop can enter chat after device login @workspace-login', async ({ page }) => {
+  const options = { authenticated: false, codexAuthenticated: false }
+  const mock = await visitDesktop(page, options)
+  await expect(page.getByRole('dialog', { name: 'Sign in to Tengri' })).toBeVisible()
+  expect(mock.calls('codex-account')).toHaveLength(0)
+  if (process.env.TENGRI_CHECK_RELEASE)
+    await expect(page.locator('meta[name="tengri-desktop-revision"]')).toHaveAttribute(
+      'content',
+      process.env.TENGRI_CHECK_RELEASE,
+    )
+  mock.setAuthenticated(true)
+  await page.reload()
+  const chat = desktopWindow(page, 'Tengri')
+  await exactButton(chat, 'Start device login').click()
+  await expect(chat.getByText('TENG-RI01')).toBeVisible()
+  options.codexAuthenticated = true
+  await exactButton(chat, 'I’ve completed login').click()
+  await expect(composerInput(chat)).toBeEditable()
+  expect(mock.calls('codex-login')).toHaveLength(1)
+})
+
+test('a stalled Codex check stops waiting, cancels the read and lets the user retry @workspace-timeout', async ({
+  page,
+}) => {
   await page.clock.install()
   const mock = await visitDesktop(page, { holdCodexAccount: true })
   const chat = desktopWindow(page, 'Tengri')

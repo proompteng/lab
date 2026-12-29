@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { mockTengri, composerInput, desktopWindow, exactButton } from '../tengri-desktop.fixture'
+import { mockTengri, composerInput, desktopWindow, exactButton, terminalOrigin } from '../tengri-desktop.fixture'
 import { reviewEndpoint, type ReviewPart } from '@/lib/tengri/review-api'
 import { fixture, pr, headSha, fileSha } from './sample.fixture'
 
@@ -18,7 +18,7 @@ async function connected(page: Page) {
   reads.set('user', { id: 12345, login: 'viewer' })
   // Real ticket, ready, frame, and byte framing code, with a simulated
   // workspace. Never run shell commands or send a live GitHub request.
-  await page.routeWebSocket('ws://127.0.0.1:8080/**', (socket) => {
+  await page.routeWebSocket(terminalOrigin + '/**', (socket) => {
     let seq = 0,
       input = ''
     const send = (message: string) => {
@@ -86,13 +86,13 @@ async function connected(page: Page) {
   await exactButton(win, 'Code review').click()
   const panel = win.getByRole('region', { name: 'Code review panel' })
   const connect = async () => {
-    await exactButton(panel, 'Connect workspace GitHub').click()
-    await exactButton(page.getByRole('dialog', { name: 'Connect workspace GitHub' }), 'Use workspace GitHub').click()
+    await exactButton(panel, 'Connect to GitHub').click()
+    await exactButton(page.getByRole('dialog', { name: 'Connect to GitHub' }), 'Connect').click()
   }
   return { mock, control, mutations, searches, panel, win, connect }
 }
 
-test('matching CLI identity gates inbox filters, review decisions, stale head and explicit GitHub posts', async ({
+test('matching CLI identity gates inbox filters, review decisions, stale head and explicit GitHub posts @workspace-review', async ({
   page,
 }) => {
   const { control, mutations, searches, panel, mock, win, connect } = await connected(page)
@@ -153,7 +153,7 @@ test('matching CLI identity gates inbox filters, review decisions, stale head an
   })
   await exactButton(panel, 'Pull request options').click()
   await page.getByRole('menuitem', { name: 'Disconnect @viewer' }).click()
-  await expect(exactButton(panel, 'Connect workspace GitHub')).toBeVisible()
+  await expect(exactButton(panel, 'Connect to GitHub')).toBeVisible()
   expect(mutations).toHaveLength(2)
   await expect.poll(() => mock.calls('terminate-terminal').length).toBe(mock.calls('create-terminal').length)
 })
@@ -194,13 +194,13 @@ test('connecting via a public comment preserves text, never auto-posts and decli
   await draft.fill('Is it ready?')
   const send = exactButton(panel, 'Post comment on GitHub')
   await send.click()
-  const dialog = page.getByRole('dialog', { name: 'Connect workspace GitHub' })
+  const dialog = page.getByRole('dialog', { name: 'Connect to GitHub' })
   control.wrongUser = true
-  await exactButton(dialog, 'Use workspace GitHub').click()
-  await expect(dialog.getByRole('alert')).toContainText('must match your Tengri sign-in')
+  await exactButton(dialog, 'Connect').click()
+  await expect(dialog.getByRole('alert')).toContainText('signed in to a different GitHub account')
   expect(searches).toHaveLength(0)
   control.wrongUser = false
-  await exactButton(dialog, 'Use workspace GitHub').click()
+  await exactButton(dialog, 'Connect').click()
   await expect(dialog).toBeHidden()
   await expect(send).toBeEnabled()
   await expect(draft).toHaveValue('Is it ready?')
