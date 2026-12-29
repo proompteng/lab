@@ -1080,7 +1080,7 @@ def _check_portfolio_and_bracket_risk(
         daily_anchor = max(day_start_equity_usd, last_equity_usd)
         daily_budget = V7_MAX_DAILY_LOSS_USD + (cur_equity - daily_anchor)
     else:
-        incurred_loss = max(0.0, day_start_equity_usd - cur_equity, -realized_pnl_usd)
+        incurred_loss = max(0.0, day_start_equity_usd - cur_equity, last_equity_usd - cur_equity)
         daily_budget = V7_MAX_DAILY_LOSS_USD - incurred_loss
     dd_limit = min(V7_MAX_DRAWDOWN_USD, (V56_HARD_HALT_DRAWDOWN_BPS / 10_000.0) * peak_equity_usd)
     dd_budget = dd_limit - max(0.0, peak_equity_usd - cur_equity)
@@ -1174,6 +1174,65 @@ def _bar_epl_stop_update(
     return cand, True
 
 
+def _finalize_position_exit(
+    *,
+    sym: str,
+    pos: dict[str, Any],
+    exit_px: float,
+    exit_reason: str,
+    exit_min: int,
+    sess_date: str,
+    is_scored: bool,
+    open_pos: dict[str, dict[str, Any]],
+    closed_rt_by_sym: dict[str, list[tuple[str, float]]],
+    stopped_sides: set[tuple[str, str]],
+    session_trades: list[JointTradeRecord],
+) -> tuple[float, float, float]:
+    """Atomically settle an exited position, update stop cooldown, and remove it from open_pos."""
+    side_sign = 1.0 if pos["side"] == "LONG" else -1.0
+    sh = int(pos["shares"])
+    ent_n = pos["entry_px"] * sh
+    ext_n = exit_px * sh
+    g = side_sign * (exit_px - pos["entry_px"]) * sh
+    turn = ent_n + ext_n
+    fees = rxe.calculate_effective_regulatory_fees(sh, ent_n, ext_n, int(side_sign), sess_date)
+    net_est = g - fees - turn * (HEADLINE_COST_BPS / 10_000.0)
+    closed_rt_by_sym[sym].append((pos["side"], net_est))
+    if exit_reason in ("STOP", "EPL_STOP"):
+        stopped_sides.add((sym, pos["side"]))
+    peak_fav_bps = side_sign * (pos["peak_close"] - pos["entry_px"]) / pos["entry_px"] * 10_000.0
+    real_bps = side_sign * (exit_px - pos["entry_px"]) / pos["entry_px"] * 10_000.0
+    if is_scored:
+        session_trades.append(
+            JointTradeRecord(
+                session_date=sess_date,
+                symbol=sym,
+                tag=pos["tag"],
+                side=pos["side"],
+                sleeve=pos["sleeve"],
+                signal_minute=pos["sig_m"],
+                entry_minute=pos["entry_min"],
+                exit_minute=exit_min,
+                shares=sh,
+                entry_price=pos["entry_px"],
+                exit_price=exit_px,
+                notional_usd=ent_n,
+                turnover_usd=turn,
+                gross_pnl_usd=g,
+                fees_usd=fees,
+                exit_reason=exit_reason,
+                peak_fav_bps=peak_fav_bps,
+                realized_bps=real_bps,
+                giveback_bps=max(0.0, peak_fav_bps - real_bps),
+                spread_bps=pos["spread_bps"],
+                delay_drift_bps=pos["delay_drift_bps"],
+                quote_filled=pos["quote_filled"],
+            )
+        )
+    del open_pos[sym]
+    return g, fees, turn
+
+
 def replay_joint_1m(
     sessions: Sequence[XenonSessionData],
     spec: ContenderSpec,
@@ -1222,6 +1281,7 @@ def replay_joint_1m(
     uses_mg = spec.exit_policy in ("mg_50_75_50", "wh_mg_50_75_50")
     uses_epl = spec.exit_policy in ("epl_50_75_50", "wh_epl_50_75_50")
     use_reentry = spec.reentry_policy == "post_win_same_max2"
+    p2_single_leg_mode = spec.p2_single_leg or spec.rolling_gate == "p2_single_leg"
 
     for index, sess in enumerate(sessions):
         is_scored = sess.date in scored_set
@@ -1294,7 +1354,41 @@ def replay_joint_1m(
                 pos = open_pos[sym]
                 if "release_ms" in pos:
                     if decision_ms >= pos["release_ms"]:
-                        del open_pos[sym]
+                        pending = pos.pop("pending_hft_exit", None)
+                        if pending is not None and q_panels is not None:
+                            side_s = 1.0 if pos["side"] == "LONG" else -1.0
+                            eq = rxe._select_hft_quote(
+                                q_panels.get((sym, sess.date)),
+                                pending["ex_ms"],
+                                max_stale_ms=30_000,
+                            )
+                            exit_depth = (eq.last_bid_size if side_s > 0 else eq.last_ask_size) if eq is not None else 0
+                            if eq is not None and exit_depth >= pos["shares"]:
+                                ex_px = (eq.last_bid_micros if side_s > 0 else eq.last_ask_micros) / 1e6
+                                g, fees, turn = _finalize_position_exit(
+                                    sym=sym,
+                                    pos=pos,
+                                    exit_px=ex_px,
+                                    exit_reason=pending["exit_reason"],
+                                    exit_min=pending["exit_minute"],
+                                    sess_date=sess.date,
+                                    is_scored=is_scored,
+                                    open_pos=open_pos,
+                                    closed_rt_by_sym=closed_rt_by_sym,
+                                    stopped_sides=stopped_sides,
+                                    session_trades=session_trades,
+                                )
+                                realized_pnl_usd += g - fees
+                                day_g += g
+                                day_f += fees
+                                day_t += turn
+                            else:
+                                unpriced_exits += 1
+                                session_incomplete = True
+                                binding["hft_unpriced_exit"] += 1
+                                pos["release_ms"] = math.inf
+                        else:
+                            del open_pos[sym]
                     continue
                 if m < pos["entry_min"]:
                     continue
@@ -1395,8 +1489,6 @@ def replay_joint_1m(
                             exit_reason = "TIME" if m < flatten_m else "FLATTEN"
 
                 if exit_px is not None and exit_reason is not None:
-                    if exit_reason in ("STOP", "EPL_STOP"):
-                        stopped_sides.add((sym, pos["side"]))
                     if use_hft and is_scored:
                         if stop_trigger_ms is not None:
                             ex_ms = stop_trigger_ms + hft_latency_ms
@@ -1404,61 +1496,41 @@ def replay_joint_1m(
                             ex_ms = decision_ms + hft_latency_ms
                         else:
                             ex_ms = open_ms + m * 60_000 + hft_latency_ms
+                        if ex_ms > decision_ms:
+                            pos["release_ms"] = ex_ms
+                            pos["pending_hft_exit"] = {
+                                "ex_ms": ex_ms,
+                                "exit_reason": exit_reason,
+                                "exit_minute": m,
+                            }
+                            continue
                         eq = rxe._select_hft_quote(q_panels.get((sym, sess.date)), ex_ms, max_stale_ms=30_000)
                         exit_depth = (eq.last_bid_size if side_s > 0 else eq.last_ask_size) if eq is not None else 0
                         if eq is not None and exit_depth >= pos["shares"]:
                             exit_px = (eq.last_bid_micros if side_s > 0 else eq.last_ask_micros) / 1e6
-                            if ex_ms > decision_ms:
-                                pos["release_ms"] = ex_ms
                         else:
                             unpriced_exits += 1
                             session_incomplete = True
                             binding["hft_unpriced_exit"] += 1
                             pos["release_ms"] = math.inf
                             continue
-                    sh = int(pos["shares"])
-                    ent_n = pos["entry_px"] * sh
-                    ext_n = exit_px * sh
-                    g = side_s * (exit_px - pos["entry_px"]) * sh
-                    turn = ent_n + ext_n
-                    fees = rxe.calculate_effective_regulatory_fees(sh, ent_n, ext_n, int(side_s), sess.date)
-                    net_est = g - fees - turn * (HEADLINE_COST_BPS / 10_000.0)
+                    g, fees, turn = _finalize_position_exit(
+                        sym=sym,
+                        pos=pos,
+                        exit_px=exit_px,
+                        exit_reason=exit_reason,
+                        exit_min=m,
+                        sess_date=sess.date,
+                        is_scored=is_scored,
+                        open_pos=open_pos,
+                        closed_rt_by_sym=closed_rt_by_sym,
+                        stopped_sides=stopped_sides,
+                        session_trades=session_trades,
+                    )
                     realized_pnl_usd += g - fees
                     day_g += g
                     day_f += fees
                     day_t += turn
-                    closed_rt_by_sym[sym].append((pos["side"], net_est))
-                    peak_fav_bps = side_s * (pos["peak_close"] - pos["entry_px"]) / pos["entry_px"] * 10_000.0
-                    real_bps = side_s * (exit_px - pos["entry_px"]) / pos["entry_px"] * 10_000.0
-                    if is_scored:
-                        session_trades.append(
-                            JointTradeRecord(
-                                session_date=sess.date,
-                                symbol=sym,
-                                tag=pos["tag"],
-                                side=pos["side"],
-                                sleeve=pos["sleeve"],
-                                signal_minute=pos["sig_m"],
-                                entry_minute=pos["entry_min"],
-                                exit_minute=m,
-                                shares=sh,
-                                entry_price=pos["entry_px"],
-                                exit_price=exit_px,
-                                notional_usd=ent_n,
-                                turnover_usd=turn,
-                                gross_pnl_usd=g,
-                                fees_usd=fees,
-                                exit_reason=exit_reason,
-                                peak_fav_bps=peak_fav_bps,
-                                realized_bps=real_bps,
-                                giveback_bps=max(0.0, peak_fav_bps - real_bps),
-                                spread_bps=pos["spread_bps"],
-                                delay_drift_bps=pos["delay_drift_bps"],
-                                quote_filled=pos["quote_filled"],
-                            )
-                        )
-                    if "release_ms" not in pos:
-                        del open_pos[sym]
 
             # Update intraday equity peak & utilization metrics
             unreal = sum(
@@ -1494,7 +1566,7 @@ def replay_joint_1m(
             # 2. Check phase-close exit latch (P2_MID).
             if m == phase_close and open_pos:
                 for pos in open_pos.values():
-                    if pos["sleeve"] == "P2_ROLLING" and not pos["wh_extended"]:
+                    if pos["sleeve"] == "P2_ROLLING" and not pos["wh_extended"] and "release_ms" not in pos:
                         pos["pending_exit"] = "P2_EXIT"
 
             # 3. Expire stale grace-queue items (>2 minutes past originating minute)
@@ -1549,7 +1621,7 @@ def replay_joint_1m(
                 enters: list[XenonPlannedEnterOrder] = []
                 for o in planned:
                     if isinstance(o, XenonPlannedExitOrder):
-                        if o.symbol in open_pos:
+                        if o.symbol in open_pos and "release_ms" not in open_pos[o.symbol]:
                             open_pos[o.symbol]["pending_exit"] = o.tag
                     else:
                         enters.append(o)
@@ -1629,8 +1701,6 @@ def replay_joint_1m(
                         if spec.rolling_gate != "fixed_m180":
                             object.__setattr__(planner, "policy", pol)
                         p2_enters = [o for o in planned_p2 if isinstance(o, XenonPlannedEnterOrder)]
-                        if (spec.p2_single_leg or spec.rolling_gate == "p2_single_leg") and len(p2_enters) > 1:
-                            p2_enters = p2_enters[:1]
                         if p2_enters and spec.sizing_policy in ("alloc_edge_cash_qp", "alloc_edge_pure_qp"):
                             allocs = _alloc_edge_qp_notionals(
                                 p2_enters,
@@ -1676,6 +1746,10 @@ def replay_joint_1m(
                 slv: str = item["sleeve"]
                 orig_m: int = item["origin_m"]
                 orig_close: float | None = item["orig_close"]
+                if p2_single_leg_mode and slv == "P2_ROLLING" and orig_m in counted_p2_origins:
+                    if is_scored:
+                        binding["p2_single_leg_cap"] += 1
+                    continue
                 if not spec.simultaneous_batch and submitted_this_min >= 1:
                     remaining_queue.append(item)
                     continue
@@ -2073,19 +2147,15 @@ def summarize_result(
 
 
 def compute_interaction_deltas(
-    panel_summaries: Mapping[str, Mapping[str, Any]],
+    panel_results: Mapping[str, JointReplayResult],
+    *,
+    headline_bps: float = HEADLINE_COST_BPS,
 ) -> dict[str, dict[str, Any]]:
-    """Compute Interaction = Joint_Net - (Base + sum(Isolated_Deltas)) for joint stacks."""
-    base = panel_summaries.get("B0_V59_LIVE")
+    """Compute Interaction = Joint_Net - (Base + sum(Isolated_Deltas)) on shared complete dates."""
+    base = panel_results.get("B0_V59_LIVE")
     if base is None:
         return {}
-    base_val = base["costGrid"]["3"]["meanPerDayUsd"]
-
-    def _iso_delta(cid: str) -> float | None:
-        s = panel_summaries.get(cid)
-        if s is None or s.get("pairedDeltaAt3bp") is None:
-            return None
-        return float(s["pairedDeltaAt3bp"]["deltaMeanPerDayUsd"])
+    base_series = _daily_net_series(base, headline_bps)
 
     recipes = {
         "J1_STRONG_UNCLAMP": ["L1_STRONG_P2", "L2_UNCLAMP_10BP"],
@@ -2112,21 +2182,28 @@ def compute_interaction_deltas(
     }
     out: dict[str, dict[str, Any]] = {}
     for jid, parts in recipes.items():
-        js = panel_summaries.get(jid)
-        if js is None or js.get("pairedDeltaAt3bp") is None:
+        joint = panel_results.get(jid)
+        if joint is None or any(panel_results.get(p) is None for p in parts):
             continue
-        p_deltas = [_iso_delta(p) for p in parts]
-        if any(d is None for d in p_deltas):
+        joint_series = _daily_net_series(joint, headline_bps)
+        part_series = [_daily_net_series(panel_results[p], headline_bps) for p in parts]
+        common_dates = [
+            d for d in base.dates if d in base_series and d in joint_series and all(d in ps for ps in part_series)
+        ]
+        if not common_dates:
             continue
-        sum_iso = sum(d for d in p_deltas if d is not None)
-        joint_delta = float(js["pairedDeltaAt3bp"]["deltaMeanPerDayUsd"])
+        base_mean = float(np.mean([base_series[d] for d in common_dates]))
+        joint_mean = float(np.mean([joint_series[d] for d in common_dates]))
+        joint_delta = joint_mean - base_mean
+        sum_iso = sum(float(np.mean([ps[d] - base_series[d] for d in common_dates])) for ps in part_series)
         out[jid] = {
             "parts": parts,
-            "baseMeanPerDayUsd": round(base_val, 2),
+            "pairedDays": len(common_dates),
+            "baseMeanPerDayUsd": round(base_mean, 2),
             "sumIsolatedDeltasUsd": round(sum_iso, 2),
-            "additiveExpectationUsd": round(base_val + sum_iso, 2),
+            "additiveExpectationUsd": round(base_mean + sum_iso, 2),
             "jointDeltaUsd": round(joint_delta, 2),
-            "jointActualUsd": round(float(js["pairedDeltaAt3bp"]["candMeanPerDayUsd"]), 2),
+            "jointActualUsd": round(joint_mean, 2),
             "interactionDeltaUsd": round(joint_delta - sum_iso, 2),
         }
     return out
@@ -2867,7 +2944,7 @@ def run_joint_study(
                     summaries[cid]["pairedDeltaAt3bp"]["pHolm"] = round(pa, 4)
             panel_outputs["DEV_SIP_1M_2024_2025"] = {
                 "summaries": summaries,
-                "interactions": compute_interaction_deltas(summaries),
+                "interactions": compute_interaction_deltas({r.contender_id: r for r in p_res}),
             }
 
         if need_chron_1m:
@@ -2895,7 +2972,7 @@ def run_joint_study(
                     summaries[cid]["pairedDeltaAt3bp"]["pHolm"] = round(pa, 4)
             panel_outputs["CHRON_SIP_1M_2026"] = {
                 "summaries": summaries,
-                "interactions": compute_interaction_deltas(summaries),
+                "interactions": compute_interaction_deltas({r.contender_id: r for r in p_res}),
             }
 
     # Shared IEX 1m loader for CHRON_IEX_1M_2026 and CHRON_HFT_5S_2026
@@ -2919,7 +2996,7 @@ def run_joint_study(
             summaries = {r.contender_id: summarize_result(r, base_r) for r in p_res}
             panel_outputs["CHRON_IEX_1M_2026"] = {
                 "summaries": summaries,
-                "interactions": compute_interaction_deltas(summaries),
+                "interactions": compute_interaction_deltas({r.contender_id: r for r in p_res}),
             }
         if need_hft:
             hft_dates = sorted(
@@ -2943,7 +3020,7 @@ def run_joint_study(
             summaries = {r.contender_id: summarize_result(r, base_r) for r in p_res}
             panel_outputs["CHRON_HFT_5S_2026"] = {
                 "summaries": summaries,
-                "interactions": compute_interaction_deltas(summaries),
+                "interactions": compute_interaction_deltas({r.contender_id: r for r in p_res}),
             }
 
     report: dict[str, Any] = {
