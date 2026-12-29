@@ -6,7 +6,15 @@ import { BrokerEnvironment } from '../broker/identity'
 import { BrokerRead } from '../broker/alpaca/model'
 import { AutonomousCycleSchema, CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
-import { Authority, OrderSide, OrderStatus, OrderType, TimeInForce, type Fill, type Order } from '../execution/contracts'
+import {
+  Authority,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TimeInForce,
+  type Fill,
+  type Order,
+} from '../execution/contracts'
 import { legacyFillSchemaVersion, legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
 import { makeV8PaperExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import {
@@ -66,11 +74,7 @@ import {
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest, V59XenonJevResponse } from './v59-xenon-jev-questions'
-import {
-  evaluateXenonPlanWithFullBasket,
-  originatingXenonDecisionMinute,
-  xenonEntryOrdersWithFeatures,
-} from './xenon-signals'
+import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
@@ -158,7 +162,11 @@ const makeOrder = (overrides: {
         : {}),
     status:
       overrides.status ??
-      (filledShares === shares ? OrderStatus.Filled : filledShares === '0' ? OrderStatus.Canceled : OrderStatus.PartiallyFilled),
+      (filledShares === shares
+        ? OrderStatus.Filled
+        : filledShares === '0'
+          ? OrderStatus.Canceled
+          : OrderStatus.PartiallyFilled),
     observedAt: overrides.observedAt,
   }
 }
@@ -483,8 +491,9 @@ const runBatch = async (
   }
 }
 
-const requestedSymbols = (plan: ReturnType<typeof prepareJevTradingSignalBatch> extends Result.Result<infer T, unknown> ? T['plan'] : never) =>
-  plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol)
+const requestedSymbols = (plan: {
+  readonly candidates: readonly { readonly status: JevCandidatePlanStatus; readonly symbol: string }[]
+}) => plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol)
 
 const makeGrossWinNetLossFills = (input: {
   readonly symbol: string
@@ -574,7 +583,8 @@ describe('V60 upstream stopped and reentry suppression without toggle dependenci
       })
       const batch = await runBatch(
         fixture,
-        (sym, req) => Effect.succeed(makeV59Response(req, sym === weakPeer.order.symbol ? weakConvictionOverrides : undefined)),
+        (sym, req) =>
+          Effect.succeed(makeV59Response(req, sym === weakPeer.order.symbol ? weakConvictionOverrides : undefined)),
         { featureFlags: V60_TRIPLE_CONVICTION_NO_REENTRY_FLAG },
       )
       expect(requestedSymbols(batch.plan)).not.toContain(stoppedLeg.order.symbol)
@@ -629,7 +639,9 @@ describe('V60 upstream stopped and reentry suppression without toggle dependenci
       minute: 1,
       shortAllowed: true,
       trending: true,
-      sessionStoppedSides: [{ symbol: hedgeLeg!.order.symbol, side: hedgeLeg!.order.side, stoppedAt: minuteIso(0, 30_000) }],
+      sessionStoppedSides: [
+        { symbol: hedgeLeg!.order.symbol, side: hedgeLeg!.order.side, stoppedAt: minuteIso(0, 30_000) },
+      ],
     })
     const batch = await runBatch(fixture, (_sym, req) => Effect.succeed(makeV59Response(req)), {
       featureFlags: V60_TRIPLE_CONVICTION_NO_REENTRY_FLAG,
@@ -759,7 +771,9 @@ describe('V60 upstream stopped and reentry suppression without toggle dependenci
       const excluded = batch.plan.candidates.find((c) => c.symbol === loser.order.symbol)
       expect(excluded?.status).toBe(JevCandidatePlanStatus.Excluded)
       if (excluded?.status === JevCandidatePlanStatus.Excluded) {
-        expect(excluded.reason).toBe(JevEntryExclusion.PostStopCooldown)
+        expect(excluded.reason).toBe(
+          flags.xenonSessionReentryGate ? JevEntryExclusion.DeterministicSignal : JevEntryExclusion.PostStopCooldown,
+        )
       }
 
       const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags, sessionFills: fills }))
@@ -796,9 +810,9 @@ describe('V60 upstream stopped and reentry suppression without toggle dependenci
       // Dropping sessionClosedRoundTrips fails closed.
       const droppedTrips = { ...coldTarget }
       delete droppedTrips['sessionClosedRoundTrips']
-      expect(
-        Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(droppedTrips)),
-      ).toBe(true)
+      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(droppedTrips))).toBe(
+        true,
+      )
       // Batch cold replay with matching sessionFills succeeds.
       expect(
         Result.isSuccess(
@@ -1153,9 +1167,9 @@ describe('V60 upstream stopped and reentry suppression without toggle dependenci
       })
 
       const postWin = await runCompile({ flags, refreshedFills: lateWinFills })
-      expect(Result.isFailure(postWin) && postWin.failure.message.includes('blocked by same-session reentry gate')).toBe(
-        false,
-      )
+      expect(
+        Result.isFailure(postWin) && postWin.failure.message.includes('blocked by same-session reentry gate'),
+      ).toBe(false)
     }
     expect(policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
     expect(makeV8PaperExecutionRiskPolicy).toBeDefined()
@@ -1171,8 +1185,12 @@ describe('V60 upstream stopped and reentry suppression without toggle dependenci
       shortAllowed: true,
       sessionStoppedSides: [{ symbol: sym, side: 'LONG', stoppedAt: minuteIso(50) }],
     })
-    const expiresAt = new Date(Date.parse(v59Stopped.observedAt) + v59Stopped.protocol.inferenceValidityMs).toISOString()
-    const batchStopped = Result.getOrThrow(prepareJevTradingSignalBatch(v59Stopped.owned, expiresAt, JevBatchPlanVersion.V8))
+    const expiresAt = new Date(
+      Date.parse(v59Stopped.observedAt) + v59Stopped.protocol.inferenceValidityMs,
+    ).toISOString()
+    const batchStopped = Result.getOrThrow(
+      prepareJevTradingSignalBatch(v59Stopped.owned, expiresAt, JevBatchPlanVersion.V8),
+    )
     expect(requestedSymbols(batchStopped.plan)).toContain(sym)
 
     const lossFills = makeGrossWinNetLossFills({

@@ -4,6 +4,7 @@ import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-e
 import {
   hasEquityShortProtocol,
   isJevProtocolV58,
+  isJevProtocolV60,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
@@ -26,7 +27,15 @@ import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import type { Fill } from '../execution/contracts'
-import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
+import {
+  defaultSessionReentryPolicy,
+  evaluateSessionReentryGate,
+  resolveCausalSessionClosedRoundTrips,
+  type SessionClosedRoundTrip,
+  type SessionReentryError,
+  type SessionReentryGateDecision,
+  type SessionReentrySide,
+} from './session-reentry-policy'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
@@ -86,7 +95,11 @@ import {
   type RetainedVisualJevProtocolSchema,
 } from './protocol'
 import { jevEntryEconomics } from './entry-economics'
-import { postStopCooldownWindowForProtocol, symbolPostStopCooldownSides } from './session-stop-cooldown'
+import {
+  isSideInPostStopCooldown,
+  postStopCooldownWindowForProtocol,
+  symbolPostStopCooldownSides,
+} from './session-stop-cooldown'
 import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-context'
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
@@ -942,9 +955,69 @@ const hasOpeningHistoryForSymbol = (
   )
 }
 
+const resolveV60CausalClosedRoundTrips = (
+  observation: Pick<XenonLiveSignalObservation, 'protocol' | 'snapshot'>,
+  cutoffMinute: number | undefined,
+  options: JevTradingSignalOptions | undefined,
+): Result.Result<readonly SessionClosedRoundTrip[], JevContractError> => {
+  if (!isJevProtocolV60(observation.protocol)) return Result.succeed([])
+  if (
+    options?.sessionFills === undefined &&
+    options?.sessionClosedRoundTrips === undefined &&
+    options?.sessionClosedRoundTripsError === undefined
+  ) {
+    return Result.succeed([])
+  }
+  const { manifest } = observation.snapshot
+  return resolveCausalSessionClosedRoundTrips({
+    sessionDate: manifest.sessionDate,
+    cutoffAt: manifest.observedAt,
+    ...(cutoffMinute === undefined ? {} : { cutoffMinute }),
+    feeModel: observation.protocol.executionModel,
+    ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+    ...(options.sessionClosedRoundTrips === undefined
+      ? {}
+      : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+    ...(options.sessionClosedRoundTripsError === undefined
+      ? {}
+      : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+  }).pipe(
+    Result.mapError(
+      (cause) =>
+        new JevContractError({
+          message: `Session reentry round-trip resolution failed: ${cause.message}`,
+          cause,
+        }),
+    ),
+  )
+}
+
+const evaluateV60SymbolSideReentry = (
+  closedRoundTrips: readonly SessionClosedRoundTrip[],
+  symbol: string,
+  side: SessionReentrySide,
+  evaluatedAt: string,
+  evaluatedMinute: number | undefined,
+): SessionReentryGateDecision | undefined => {
+  if (closedRoundTrips.length === 0) return undefined
+  const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === symbol)
+  if (symbolTrips.length === 0) return undefined
+  const useEvaluatedAt = symbolTrips.some((trip) => trip.closedAt !== undefined)
+  const useEvaluatedMinute = !useEvaluatedAt && symbolTrips.some((trip) => trip.closedMinute !== undefined)
+  return evaluateSessionReentryGate({
+    symbol,
+    side,
+    ...(useEvaluatedAt ? { evaluatedAt } : {}),
+    ...(useEvaluatedMinute && evaluatedMinute !== undefined ? { evaluatedMinute } : {}),
+    closedRoundTrips,
+    policy: defaultSessionReentryPolicy,
+  })
+}
+
 export const resolveXenonV59LiveSignalOptions = (
   observation: XenonLiveSignalObservation,
   index: SignalIndex = signalIndexFor(observation.snapshot),
+  options?: JevTradingSignalOptions,
 ): Result.Result<XenonSignalOptions, JevContractError> =>
   Result.gen(function* () {
     const { snapshot, protocol, portfolio } = observation
@@ -1005,6 +1078,13 @@ export const resolveXenonV59LiveSignalOptions = (
       )
     }
 
+    const isV60 = isJevProtocolV60(protocol)
+    const v60ClosedRoundTrips = isV60 ? yield* resolveV60CausalClosedRoundTrips(observation, signalMinute, options) : []
+    const cooldownWindow =
+      isV60 && hasPostStopCooldownProtocol(protocol) && portfolio.purpose === JevPurpose.Entry
+        ? postStopCooldownWindowForProtocol(protocol, manifest.observedAt)
+        : undefined
+    const sessionStoppedSides = portfolio.purpose === JevPurpose.Entry ? portfolio.sessionStoppedSides : undefined
     const regularCloseAt = regularEquitySessionCloseAt(manifest.calendar, manifest.sessionDate)
     const isRegularSession = equityClockSession(manifest.observedAt, regularCloseAt) === 'regular'
     const shortEligibility = observation.equityShortEligibility
@@ -1016,6 +1096,26 @@ export const resolveXenonV59LiveSignalOptions = (
       eligibleF1Hedge: (order) => {
         if (pinnedMega !== undefined) return order.symbol === pinnedMega
         if (marketEligible.get(order.symbol) !== true) return false
+        if (isV60) {
+          if (
+            cooldownWindow !== undefined &&
+            isSideInPostStopCooldown(sessionStoppedSides, order.symbol, order.side, cooldownWindow)
+          ) {
+            return false
+          }
+          if (
+            v60ClosedRoundTrips.length > 0 &&
+            evaluateV60SymbolSideReentry(
+              v60ClosedRoundTrips,
+              order.symbol,
+              order.side,
+              manifest.observedAt,
+              signalMinute,
+            )?.admitted === false
+          ) {
+            return false
+          }
+        }
         if (order.side === 'SHORT' && shortEligibility !== undefined) {
           return (
             isRegularSession &&
@@ -1196,7 +1296,7 @@ const xenonV59RequestForSymbol = (
 ) =>
   (mode === 'legacy'
     ? Result.succeed<XenonSignalOptions>({ graceMinutes: 2 })
-    : resolveXenonV59LiveSignalOptions(observation)
+    : resolveXenonV59LiveSignalOptions(observation, undefined, options)
   ).pipe(
     Result.flatMap((xenonOptions) =>
       xenonEntryOrdersWithFeatures(observation, {
@@ -1324,6 +1424,7 @@ const batchFromObservation = (
       planVersion === JevBatchPlanVersion.V8 &&
       observation.portfolio.purpose === JevPurpose.Entry &&
       usesXenonJevSystemOneFilter(protocol)
+    const isV60 = isJevProtocolV60(protocol)
     const xenonV59Contexts = xenonJevFilter
       ? new Map(
           (yield* xenonEntryOrdersWithFeatures(
@@ -1334,12 +1435,14 @@ const batchFromObservation = (
                   ...pickJevTradingSignalOptions(options),
                 }
               : {
-                  ...(yield* resolveXenonV59LiveSignalOptions(observation, index)),
+                  ...(yield* resolveXenonV59LiveSignalOptions(observation, index, options)),
                   ...pickJevTradingSignalOptions(options),
                 },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined
+    const v60ClosedRoundTrips =
+      xenonJevFilter && isV60 ? yield* resolveV60CausalClosedRoundTrips(observation, undefined, options) : []
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -1454,14 +1557,45 @@ const batchFromObservation = (
               symbol,
               snapshot.manifest.observedAt,
             )
-          if (longBlocked && !shortAvailable) {
+          const xenonPlannedSideBlocked =
+            isV60 &&
+            xenonJevFilter &&
+            xenonV59Context !== undefined &&
+            cooldownSides.includes(xenonV59Context.order.side)
+          if (xenonPlannedSideBlocked || (longBlocked && !shortAvailable)) {
             candidates.push({
               symbol,
               status: JevCandidatePlanStatus.Excluded,
               reason: JevEntryExclusion.PostStopCooldown,
-              message: usesTimedAlphaFilter(protocol)
-                ? 'Symbol is within its post-stop cooldown window for all eligible directions'
-                : 'Symbol already experienced a protective stop-out in this session for all eligible directions',
+              message: xenonPlannedSideBlocked
+                ? `Symbol is within its post-stop cooldown window for planned ${xenonV59Context!.order.side} direction`
+                : usesTimedAlphaFilter(protocol)
+                  ? 'Symbol is within its post-stop cooldown window for all eligible directions'
+                  : 'Symbol already experienced a protective stop-out in this session for all eligible directions',
+            })
+            continue
+          }
+        }
+        if (
+          isV60 &&
+          xenonJevFilter &&
+          xenonV59Context !== undefined &&
+          v60ClosedRoundTrips.length > 0 &&
+          !(observation.xenonFilledSymbols?.includes(symbol) ?? false)
+        ) {
+          const reentryDecision = evaluateV60SymbolSideReentry(
+            v60ClosedRoundTrips,
+            symbol,
+            xenonV59Context.order.side,
+            manifest.observedAt,
+            xenonV59Context.signalMinute,
+          )
+          if (reentryDecision !== undefined && !reentryDecision.admitted) {
+            candidates.push({
+              symbol,
+              status: JevCandidatePlanStatus.Excluded,
+              reason: JevEntryExclusion.PostStopCooldown,
+              message: `Symbol blocked by V60 same-session reentry policy (${reentryDecision.reason ?? 'REJECTED'}) for planned ${xenonV59Context.order.side} direction`,
             })
             continue
           }

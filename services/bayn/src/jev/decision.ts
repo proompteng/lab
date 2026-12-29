@@ -3,6 +3,7 @@ import {
   isJevProtocolV56OrNewer,
   isJevProtocolV57,
   isJevProtocolV58,
+  isJevProtocolV60,
   usesRollingXenon,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
@@ -23,6 +24,8 @@ import {
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import {
+  defaultSessionReentryPolicy,
+  evaluateSessionReentryGate,
   isXenonSessionReentryGateEnabled,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
@@ -877,16 +880,16 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
+      const signalOptions = pickJevTradingSignalOptions(options)
       const baseXenonOptions =
         options?.legacyXenonPlan === true
           ? { graceMinutes: 2 as const }
-          : yield* resolveXenonV59LiveSignalOptions(observation)
-      const signalOptions = pickJevTradingSignalOptions(options)
+          : yield* resolveXenonV59LiveSignalOptions(observation, undefined, signalOptions)
       const xenonOptions = signalOptions === undefined ? baseXenonOptions : { ...baseXenonOptions, ...signalOptions }
-      const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
+      const rawPlan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const isLiveF1Plan =
         options?.legacyXenonPlan !== true &&
-        plan.fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('F1_'))
+        rawPlan.fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('F1_'))
       const plannedF1DirNotionalMicros = isLiveF1Plan
         ? (yield* evaluateXenonPlanWithFullBasket(
             observation,
@@ -899,6 +902,62 @@ export const selectJevEntryCandidates = (
             0n,
           )
         : undefined
+      let plan = rawPlan
+      if (
+        isJevProtocolV60(observation.protocol) &&
+        !isXenonSessionReentryGateEnabled(options?.featureFlags) &&
+        (options?.sessionFills !== undefined ||
+          options?.sessionClosedRoundTrips !== undefined ||
+          options?.sessionClosedRoundTripsError !== undefined)
+      ) {
+        const cutoffAt = observation.snapshot.manifest.observedAt ?? observation.snapshot.manifest.rangeEndAt
+        const cutoffMinute = rawPlan.featureContexts[0]?.signalMinute
+        const resolvedTrips = yield* resolveCausalSessionClosedRoundTrips({
+          sessionDate: observation.snapshot.manifest.sessionDate,
+          cutoffAt,
+          ...(cutoffMinute === undefined ? {} : { cutoffMinute }),
+          feeModel: observation.protocol.executionModel,
+          ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+          ...(options.sessionClosedRoundTrips === undefined
+            ? {}
+            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+          ...(options.sessionClosedRoundTripsError === undefined
+            ? {}
+            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+        }).pipe(
+          Result.mapError(
+            (cause) =>
+              new JevContractError({
+                message: `Session reentry round-trip resolution failed: ${cause.message}`,
+                cause,
+              }),
+          ),
+        )
+        if (resolvedTrips.length > 0) {
+          const filledSet = new Set(observation.xenonFilledSymbols ?? [])
+          const admitsOrder = (order: (typeof rawPlan.orders)[number]): boolean => {
+            if (order.action !== 'ENTER' || filledSet.has(order.symbol)) return true
+            const symbolTrips = resolvedTrips.filter((trip) => trip.symbol === order.symbol)
+            if (symbolTrips.length === 0) return true
+            const useEvaluatedAt = symbolTrips.some((trip) => trip.closedAt !== undefined)
+            const useEvaluatedMinute = !useEvaluatedAt && symbolTrips.some((trip) => trip.closedMinute !== undefined)
+            return evaluateSessionReentryGate({
+              symbol: order.symbol,
+              side: order.side,
+              ...(useEvaluatedAt ? { evaluatedAt: cutoffAt } : {}),
+              ...(useEvaluatedMinute && cutoffMinute !== undefined ? { evaluatedMinute: cutoffMinute } : {}),
+              closedRoundTrips: resolvedTrips,
+              policy: defaultSessionReentryPolicy,
+            }).admitted
+          }
+          plan = {
+            ...rawPlan,
+            orders: rawPlan.orders.filter(admitsOrder),
+            fullOriginatingOrders: rawPlan.fullOriginatingOrders.filter(admitsOrder),
+            featureContexts: rawPlan.featureContexts.filter((ctx) => admitsOrder(ctx.order)),
+          }
+        }
+      }
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       const effectiveP2ConcentrationPolicy =
         isPaperRollingXenonProtocol(observation.protocol) && options?.featureFlags?.xenonP2SingleLegPerWindow === true
@@ -1289,7 +1348,8 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
         : undefined
     const effectiveSessionFills = recordedSessionFills ?? options?.sessionFills
     const reentryGateActive =
-      isXenonSessionReentryGateEnabled(activeFlags) && isXenonSessionReentryGateProtocol(source.observation.protocol)
+      isJevProtocolV60(source.observation.protocol) ||
+      (isXenonSessionReentryGateEnabled(activeFlags) && isXenonSessionReentryGateProtocol(source.observation.protocol))
     const resolvedRoundTrips = reentryGateActive
       ? yield* resolveCausalSessionClosedRoundTrips({
           sessionDate: source.observation.snapshot.manifest.sessionDate,

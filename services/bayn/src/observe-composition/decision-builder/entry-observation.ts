@@ -13,7 +13,7 @@ import {
 } from '../../execution-session'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
-import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol-features'
+import { hasPostStopCooldownProtocol, isJevProtocolV60, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
   defaultSessionReentryPolicy,
@@ -431,8 +431,13 @@ export const compileObserveStrategyDecision = <R>(
         ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false })
         : requestedFlags
     const reentryGateEnabled = isXenonSessionReentryGateEnabled(featureFlags)
-    const reentryGateActive = reentryGateEnabled && isXenonSessionReentryGateProtocol(protocol)
+    const reentryGateActive =
+      isJevProtocolV60(protocol) || (reentryGateEnabled && isXenonSessionReentryGateProtocol(protocol))
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
+    yield* Effect.annotateCurrentSpan(
+      'bayn.feature_flags.xenon_rolling_conviction_mode',
+      featureFlags.xenonRollingConvictionMode,
+    )
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_session_reentry_gate', reentryGateEnabled)
     if (reentryGateActive && initialFacts.reconciliation.sessionClosedRoundTripsError !== undefined) {
       return yield* operationalError({
