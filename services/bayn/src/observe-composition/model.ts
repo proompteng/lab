@@ -151,6 +151,7 @@ export type RecoveryFirstWaitingCycleResult = Extract<
   { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
 > & {
   readonly maximumHoldCycleId?: string
+  readonly concurrentAdmissionWakeAt?: string
 }
 
 export type RecoveryFirstCyclePassResult =
