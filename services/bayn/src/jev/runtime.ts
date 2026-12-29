@@ -46,11 +46,11 @@ import {
   type Trailing5sTradeBucket,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
+import { trailing5sTradeBucketForSymbol } from './trade-anchored-snapshot'
 import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
-  trailing5sTradeBucketForSymbol,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
