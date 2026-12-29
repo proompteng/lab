@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { canSelectXenonTripleRisk, resolveXenonRiskScaleSelection } from './protocol-schema'
+import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
@@ -21,7 +21,7 @@ export const entryCapacity = (
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
   const isV60 = isJevProtocolV60(observation.protocol)
   const riskScale = resolveXenonRiskScaleSelection(observation.protocol, options?.featureFlags?.xenonTripleRisk)
-  const tripleRisk = options?.featureFlags?.xenonTripleRisk === true && canSelectXenonTripleRisk(observation.protocol)
+  const tripleRisk = riskScale.flagEnabled
   const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, tripleRisk)
   const state =
     v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry ? observation.portfolio.brokerState : undefined
@@ -33,8 +33,8 @@ export const entryCapacity = (
   }
   const equityMicros = BigInt(state?.account.equityMicros ?? 0)
   const buyingPowerMicros = BigInt(state?.account.buyingPowerMicros ?? 0)
-  const perOrderRiskBudgetMicros =
-    equityMicros > 0n ? (equityMicros * BigInt(riskScale.entryRiskBudgetBps)) / 10_000n : 0n
+  const paperLimits = isV60 ? xenonPaperEntryLimits(equityMicros, tripleRisk) : undefined
+  const perOrderRiskBudgetMicros = paperLimits?.maxOrderRiskMicros ?? 0n
   let heldGrossMicros = 0n
   let heldNetMicros = 0n
   let heldOpenRiskMicros = 0n
@@ -142,7 +142,6 @@ export const entryCapacity = (
   if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
     return null
   }
-  const paperLimits = isV60 ? xenonPaperEntryLimits(equityMicros, tripleRisk) : undefined
   const maxSymbolExposureMicros =
     paperLimits === undefined
       ? undefined
