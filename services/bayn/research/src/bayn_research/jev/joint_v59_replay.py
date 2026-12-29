@@ -164,7 +164,7 @@ class JointRollingHookContext:
     decision_minute: int
     origin_minute: int
     order: XenonPlannedEnterOrder | None
-    completed_p2_baskets: int
+    completed_p2_baskets: int  # Distinct filled origins other than the current basket.
     admitted_p2_legs: int
     admitted_p2_entry_notional_usd: float
     benchmark_atr10_bps: float | None
@@ -1876,20 +1876,31 @@ def replay_joint_1m(
                 if slv == "P2_ROLLING" and rolling_confirmation is not None:
                     cap = rolling_confirmation.max_rolling_entry_notional_usd
                     remaining = None if cap is None else max(0.0, cap - rolling_entry_notional)
+                    # A short can execute above its limit. The existing bracket rejects fills at or
+                    # above the stop, so reserve up to that known bound before observing the next tick.
+                    price_bound = limit_px if side_s > 0 else max(limit_px, o.stop_price)
                     planned = None
                     if remaining is not None and remaining >= MIN_ORDER_NOTIONAL_USD:
-                        planned = min(requested * limit_px, remaining)
+                        planned = min(requested * price_bound, remaining)
                     leg = rolling_confirmation.evaluate(
                         JointRollingHookContext(
-                            sess, m, orig_m, o, rolling_baskets, rolling_legs, rolling_entry_notional, q_atr, planned
+                            session=sess,
+                            decision_minute=m,
+                            origin_minute=orig_m,
+                            order=o,
+                            completed_p2_baskets=len(counted_p2_origins - {orig_m}),
+                            admitted_p2_legs=rolling_legs,
+                            admitted_p2_entry_notional_usd=rolling_entry_notional,
+                            benchmark_atr10_bps=q_atr,
+                            planned_leg_notional_override_usd=planned,
                         )
                     )
                     if not leg.admitted:
                         if is_scored and leg.rejection_reason:
                             binding[f"rolling_confirm_{leg.rejection_reason}"] += 1
                         continue
-                    if remaining is not None and requested * limit_px > remaining + 1e-6:
-                        requested = int(remaining // limit_px) if limit_px > 0.0 else 0
+                    if remaining is not None and requested * price_bound > remaining:
+                        requested = int(remaining // price_bound) if price_bound > 0.0 else 0
                         if requested < 1 or requested * limit_px < MIN_ORDER_NOTIONAL_USD:
                             if is_scored:
                                 binding["rolling_confirm_P2_TURNOVER_CAP_REACHED"] += 1

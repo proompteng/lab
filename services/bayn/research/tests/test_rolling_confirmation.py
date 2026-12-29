@@ -450,6 +450,7 @@ def test_turnover_cap_and_existing_risk_controls() -> None:
             by_day_legs[t.session_date] = by_day_legs.get(t.session_date, 0) + 1
             by_day_notional[t.session_date] = by_day_notional.get(t.session_date, 0.0) + t.notional_usd
     assert by_day_legs, "Expected at least one admitted P2_ROLLING trade"
+    assert max(by_day_legs.values()) == 2
     for d, cnt in by_day_legs.items():
         assert cnt <= 2
         assert by_day_notional[d] <= cap_usd + 1e-6
@@ -460,6 +461,32 @@ def test_turnover_cap_and_existing_risk_controls() -> None:
     b0_roll_turn = sum(t.turnover_usd for t in b0.trades if t.sleeve == "P2_ROLLING")
     rc_roll_turn = sum(t.turnover_usd for t in rc.trades if t.sleeve == "P2_ROLLING")
     assert rc_roll_turn <= b0_roll_turn
+
+
+def test_one_basket_keeps_grace_legs_and_excludes_later_origins() -> None:
+    sessions = _make_synthetic_sessions(15)
+    policy = replace(PRESPECIFIED_VARIANTS[0], min_vol_ratio=0.1, max_rolling_entry_notional_usd=None)
+    for session in (sessions[12], sessions[14]):
+        rc = replay_rolling_confirmation_1m(
+            sessions, policy, panel_name="SYNTH", scored_dates=frozenset([session.date])
+        )
+        legs = [t for t in rc.trades if t.sleeve == "P2_ROLLING"]
+        assert [t.entry_minute for t in legs] == [136, 137, 138]
+        assert len({t.symbol for t in legs}) == 3
+        assert rc.binding_counts["rolling_confirm_P2_SESSION_CAP_REACHED"] > 0
+
+
+def test_short_entry_caps_share_count_before_favorable_execution() -> None:
+    sessions = _make_synthetic_sessions(15)
+    policy = replace(PRESPECIFIED_VARIANTS[0], min_vol_ratio=0.1, max_rolling_entry_notional_usd=19_877.0)
+    rc = replay_rolling_confirmation_1m(
+        sessions, policy, panel_name="SYNTH", scored_dates=frozenset([sessions[14].date])
+    )
+    legs = [t for t in rc.trades if t.sleeve == "P2_ROLLING"]
+    assert len(legs) == 1
+    assert legs[0].side == "SHORT"
+    assert 0 < legs[0].notional_usd <= 19_877.0
+    assert rc.binding_counts["clamped_rolling_turnover_cap"] == 1
 
 
 def test_no_complete_sessions_withhold_economics() -> None:
