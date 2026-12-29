@@ -161,6 +161,8 @@ const marketCalendarRetryReserveMs = 2_000
 // Retry a stuck read before it consumes the observation's whole freshness lead.
 // The read below still bounds headers, retries, body decoding and validation together.
 const readAttemptTimeoutMs = 5_000
+const orderHistoryRetryAttemptTimeoutMs = 8_000
+const orderHistoryFinalAttemptTimeoutMs = 10_000
 const assetReadRetrySchedule = Schedule.forever.pipe(
   Schedule.while(
     ({ input }) => typeof input !== 'object' || input === null || !('status' in input) || input.status !== 429,
@@ -335,15 +337,27 @@ const retryingRead = (
   // Shorter whole-read deadlines own cancellation. An equal attempt timer can race them into another retry.
   const initial = timeoutMs > readAttemptTimeoutMs ? HttpClient.timeout(client, readAttemptTimeoutMs) : client
   const shareHistoryHeaderBudget = policy === 'order-history' && retryAttempts > 1
-  const retry = shareHistoryHeaderBudget ? client : initial
+  const intermediateRetry =
+    shareHistoryHeaderBudget && timeoutMs > orderHistoryRetryAttemptTimeoutMs
+      ? HttpClient.timeout(client, orderHistoryRetryAttemptTimeoutMs)
+      : shareHistoryHeaderBudget
+        ? client
+        : initial
+  const finalRetry = shareHistoryHeaderBudget ? client : initial
   const attempts = HttpClient.makeWith((request) => {
     // Local to this GET. The outer retry policy still owns the count, backoff and deadline.
     let attemptState: SnapshotFrom<typeof alpacaReadAttemptMachine> = initialTransition(alpacaReadAttemptMachine)[0]
-    return Effect.suspend(() =>
-      attemptState.matches('IsolatedRetry')
-        ? observeAttempt('isolated', retry.postprocess(request).pipe(Effect.provideService(isolatedReadRetry, true)))
-        : observeAttempt('primary', initial.postprocess(request)),
-    ).pipe(
+    let attemptsStarted = 0
+    return Effect.suspend(() => {
+      attemptsStarted += 1
+      if (!attemptState.matches('IsolatedRetry')) return observeAttempt('primary', initial.postprocess(request))
+      // Bound intermediate isolated retries so a stalled retry poisons its pool and rotates to a fresh one.
+      const retryClient = attemptsStarted <= retryAttempts ? intermediateRetry : finalRetry
+      return observeAttempt(
+        'isolated',
+        retryClient.postprocess(request).pipe(Effect.provideService(isolatedReadRetry, true)),
+      )
+    }).pipe(
       Effect.tapError((error) =>
         Effect.sync(() => {
           if (isTransportFailure(error)) {
@@ -367,7 +381,9 @@ const retryingRead = (
           : {}),
     }),
   )
-  const headerBudgetMs = readAttemptTimeoutMs * (retryAttempts + 1)
+  const headerBudgetMs = shareHistoryHeaderBudget
+    ? readAttemptTimeoutMs + (retryAttempts - 1) * orderHistoryRetryAttemptTimeoutMs + orderHistoryFinalAttemptTimeoutMs
+    : readAttemptTimeoutMs * (retryAttempts + 1)
   return shareHistoryHeaderBudget && timeoutMs > headerBudgetMs
     ? HttpClient.timeout(attempts, headerBudgetMs)
     : attempts

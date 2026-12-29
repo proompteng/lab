@@ -13,7 +13,7 @@ Inventory:
 - CPU: AMD EPYC Turin `9965`
 - Memory: 12x Micron 96GB DDR5 ECC RDIMM, 1152GB total when all sticks are installed
 - Cooler: SilverStone `XE360-SP5`
-- Expected NVMe: 4x M.2 disks on a PCIe carrier card; motherboard M.2 slots are not used
+- Expected NVMe: four M.2 disks on the carrier plus five Micron U.2 drives on MCIO. The motherboard M.2 slots are unused.
 - Cluster target: existing Talos cluster `ryzen`, Kubernetes contexts `galactic-lan` / `galactic-tailscale`
 
 Safety notes:
@@ -30,6 +30,7 @@ Docs:
 - `devices/turin/docs/cluster-join-plan.md` (join + Ceph OSD migration plan)
 - `devices/turin/docs/bmc-fan-bringup.md` (BMC and fan alert notes)
 - [Restore the Talos boot default](docs/talos-boot-default.md) (ORICO UEFI entry and persistent image verification)
+- [Check the five Micron U.2 drives](docs/micron-hotplug.md) (MCIO slot map, power loss and single-boot mitigation)
 - [Diagnose the XFS quota boot delay](docs/xfs-quota-boot-recovery.md) (quota recount, pending growth fix, and Ceph recovery profile)
 - `docs/runbooks/galactic-storage-and-workload-recovery.md` (BMC, NVMe, Ceph, filesystem, and workload recovery)
 - `devices/turin/docs/nvidia-gpu-on-talos.md` (NVIDIA driver/runtime plan)
