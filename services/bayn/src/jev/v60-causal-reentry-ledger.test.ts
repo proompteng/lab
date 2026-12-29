@@ -750,8 +750,8 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
       }),
     ]
     const sessionFills = [todayClosePart1, todayClosePart2, ...interveningFills]
-    const sessionCarryFills = [carryFill]
-    const opts = { sessionFills, sessionCarryFills }
+    const sessionPriorFills = [carryFill]
+    const opts = { sessionFills, sessionPriorFills }
 
     const { plan, evidence } = runBatchAndEvidence(probe, opts)
     const requested = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)

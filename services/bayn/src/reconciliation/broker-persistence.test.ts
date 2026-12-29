@@ -1331,7 +1331,7 @@ test('persistStableSnapshot retains overnight carry fills and emits closed losin
   const result = await Effect.runPromise(persistStableSnapshot(carryStore, cut, Effect.succeed(reconciledAt)))
   expect(result.sessionClosedRoundTripsError).toBeUndefined()
   expect(result.sessionFills?.map((f) => f.fillId)).toEqual(['f-carry-close'])
-  expect(result.sessionCarryFills?.map((f) => f.fillId)).toEqual(['f-carry-open'])
+  expect(result.sessionPriorFills?.map((f) => f.fillId)).toEqual(['f-carry-open'])
   expect(result.sessionClosedRoundTrips).toHaveLength(1)
   expect(result.sessionClosedRoundTrips?.[0]?.symbol).toBe('SMH')
   expect(result.sessionClosedRoundTrips?.[0]?.side).toBe('LONG')

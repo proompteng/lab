@@ -11,15 +11,9 @@ import {
   snapshotFailure,
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
-import {
-  canonicalizeSessionClosedRoundTrips,
-  deriveSessionClosedRoundTrips,
-  extractCanonicalSessionCarryFills,
-  extractCanonicalSessionFills,
-} from '../jev/session-reentry-policy'
+import { extractSessionReentryFills, resolveCausalSessionReentry } from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
 import { compareIntradayInstants } from '../market-data/intraday/time'
-import { intradayExecutionModel } from '../strategy/intraday-market'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -73,56 +67,46 @@ export const buildReconciliationPass = (
     metrics: persisted.metrics,
   }
   const sessionDate = accountTradingDate(snapshot.reconciledAt)
-  const durableIds = new Set(persisted.reentryFills.map((fill) => fill.fillId))
-  const missing = snapshot.fills.some(
-    (fill) => fill.accountId === snapshot.account.accountId && !durableIds.has(fill.fillId),
+  const accountId = snapshot.account.accountId
+  const durableIds = new Set(
+    persisted.reentryFills.filter((fill) => fill.accountId === accountId).map((fill) => fill.fillId),
   )
-  const extractedFills = missing
+  const missing = snapshot.fills.some((fill) => fill.accountId === accountId && !durableIds.has(fill.fillId))
+  const extracted = missing
     ? Result.fail({ _tag: 'SessionReentryError' as const, message: 'Missing reconciled fill evidence' })
-    : extractCanonicalSessionFills({
+    : extractSessionReentryFills({
         fills: persisted.reentryFills,
         sessionDate,
-        accountId: snapshot.account.accountId,
+        accountId,
         asOf: snapshot.reconciledAt,
         asOfInclusive: true,
       })
   const sessionStoppedSides = deriveSessionStoppedSides({
     orders: snapshot.orders,
-    fills: Result.isSuccess(extractedFills) ? extractedFills.success : [],
+    fills: Result.isSuccess(extracted) ? extracted.success.sessionFills : snapshot.fills,
     sessionDate,
-    ...(persisted.protectiveStopIntentIds !== undefined && persisted.protectiveStopIntentIds.length > 0
-      ? { protectiveStopIntentIds: persisted.protectiveStopIntentIds }
-      : {}),
+    ...(persisted.protectiveStopIntentIds === undefined
+      ? {}
+      : { protectiveStopIntentIds: persisted.protectiveStopIntentIds }),
   })
-  const extractedCarryFills = extractCanonicalSessionCarryFills({
-    fills: persisted.reentryFills,
-    sessionDate,
-    accountId: snapshot.account.accountId,
-    asOf: snapshot.reconciledAt,
-    asOfInclusive: true,
-  })
-  const verifiedClosedRoundTripsResult = Result.isFailure(extractedFills)
-    ? Result.fail(extractedFills.failure)
-    : Result.isFailure(extractedCarryFills)
-      ? Result.fail(extractedCarryFills.failure)
-      : deriveSessionClosedRoundTrips({
-          fills: extractedFills.success,
-          priorSessionFills: extractedCarryFills.success,
-          sessionEquityFees: persisted.equityFees,
-          expectedPositions: snapshot.positions,
-          requireCompletePositionCoverage: true,
-          brokerOrders: snapshot.orders,
-          sessionDate,
-          accountId: snapshot.account.accountId,
-          asOf: snapshot.reconciledAt,
-          asOfInclusive: true,
-          feeModel: intradayExecutionModel,
-        }).pipe(Result.map(canonicalizeSessionClosedRoundTrips))
-  const strictClosedRoundTripsResult = Result.map(verifiedClosedRoundTripsResult, (trips) =>
-    trips.filter(
-      (trip) => trip.closedAt === undefined || compareIntradayInstants(trip.closedAt, snapshot.reconciledAt) < 0,
-    ),
+  const history = Result.flatMap(extracted, (source) =>
+    resolveCausalSessionReentry({
+      ...source,
+      sessionEquityFees: persisted.equityFees,
+      expectedPositions: snapshot.positions,
+      requireCompletePositionCoverage: true,
+      brokerOrders: snapshot.orders,
+      sessionDate,
+      accountId,
+      cutoffAt: snapshot.reconciledAt,
+      cutoffInclusive: true,
+    }),
   )
+  const closed = Result.isSuccess(history)
+    ? history.success.sessionClosedRoundTrips.filter(
+        (trip) => trip.closedAt !== undefined && compareIntradayInstants(trip.closedAt, snapshot.reconciledAt) < 0,
+      )
+    : []
   return {
     report,
     brokerState: {
@@ -139,14 +123,11 @@ export const buildReconciliationPass = (
     protectionGroups,
     ...(persisted.equityFees.length > 0 ? { sessionEquityFees: persisted.equityFees } : {}),
     ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
-    ...(Result.isSuccess(strictClosedRoundTripsResult)
-      ? strictClosedRoundTripsResult.success.length > 0
-        ? { sessionClosedRoundTrips: strictClosedRoundTripsResult.success }
-        : {}
-      : { sessionClosedRoundTripsError: strictClosedRoundTripsResult.failure }),
-    ...(Result.isSuccess(extractedFills) ? { sessionFills: extractedFills.success } : {}),
-    ...(Result.isSuccess(extractedCarryFills) && extractedCarryFills.success.length > 0
-      ? { sessionCarryFills: extractedCarryFills.success }
+    ...(Result.isSuccess(extracted) ? extracted.success : {}),
+    ...(Result.isFailure(history) ? { sessionClosedRoundTripsError: history.failure } : {}),
+    ...(closed.length === 0 ? {} : { sessionClosedRoundTrips: closed }),
+    ...(Result.isSuccess(history) && history.success.sessionIncompleteSymbols.length > 0
+      ? { sessionIncompleteSymbols: history.success.sessionIncompleteSymbols }
       : {}),
   }
 }

@@ -11,7 +11,7 @@ import {
   defaultSessionReentryPolicyHash,
   deriveSessionClosedRoundTrips,
   evaluateSessionReentryGate,
-  extractCanonicalSessionCarryFills,
+  extractSessionReentryFills,
   hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionReentry,
@@ -708,6 +708,58 @@ describe('session-reentry-policy', () => {
     }
   })
 
+  test('underfilled, missing, and stale evidence close only the affected symbol, including balanced omissions', () => {
+    const sessionDate = '2026-12-29'
+    const cutoffAt = '2026-12-29T15:15:00.000Z'
+    const open = makeFill({
+      fillId: 'buy',
+      symbol: 'QQQ',
+      side: OrderSide.Buy,
+      shares: '100',
+      priceMicros: '100000000',
+      occurredAt: '2026-12-29T15:00:00.000Z',
+    })
+    const close = makeFill({
+      fillId: 'sell',
+      symbol: 'QQQ',
+      side: OrderSide.Sell,
+      shares: '100',
+      priceMicros: '100010000',
+      occurredAt: '2026-12-29T15:01:00.000Z',
+    })
+    const brokerOrders = [open, close].map((fill) => ({
+      brokerOrderId: fill.brokerOrderId,
+      symbol: fill.symbol,
+      side: fill.side,
+      accountId: fill.accountId,
+      filledQuantityAtoms: fill.quantityAtoms,
+      status: OrderStatus.Filled,
+    }))
+    const resolve = (sessionFills: readonly Fill[]) =>
+      Result.getOrThrow(
+        resolveCausalSessionReentry({
+          accountId: open.accountId,
+          sessionDate,
+          cutoffAt,
+          brokerOrders,
+          sessionFills,
+        }),
+      )
+    expect(resolve([]).sessionIncompleteSymbols).toEqual(['QQQ'])
+    const omitted = resolve([open, close].map((fill) => ({ ...fill, quantityAtoms: '50000000000' })))
+    expect(omitted.sessionIncompleteSymbols).toEqual(['QQQ'])
+    expect(resolve([close, open]).sessionIncompleteSymbols).toEqual([])
+    expect(resolve([{ ...open, symbol: 'SMH' }, close]).sessionIncompleteSymbols).toEqual(['QQQ', 'SMH'])
+    const prior = [open, close].map((fill) => ({ ...fill, occurredAt: fill.occurredAt.replace('12-29', '12-28') }))
+    const rollover = Result.getOrThrow(
+      extractSessionReentryFills({ fills: prior, sessionDate, accountId: open.accountId, asOf: cutoffAt }),
+    )
+    const next = Result.getOrThrow(
+      resolveCausalSessionReentry({ sessionDate, cutoffAt, accountId: open.accountId, brokerOrders, ...rollover }),
+    )
+    expect(next).toEqual({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: [] })
+  })
+
   test('late observed fills and dated USD fees only change the affected trade at a causal cut', () => {
     const open = makeFill({
       fillId: 'open',
@@ -1225,15 +1277,16 @@ describe('session-reentry-policy', () => {
       priceMicros: '248500000',
       occurredAt: '2026-10-01T14:01:00.000Z',
     })
-    const carry = Result.getOrThrow(
-      extractCanonicalSessionCarryFills({
+    const { sessionPriorFills: carry, sessionFills: today } = Result.getOrThrow(
+      extractSessionReentryFills({
         fills: [priorFlatOpen, priorFlatClose, carryOpen, carryCloseLoss1, carryCloseLoss2],
         sessionDate: '2026-10-01',
         accountId: 'paper-account-1',
         asOf: '2026-10-01T14:05:00.000Z',
       }),
     )
-    expect(carry.map((f) => f.fillId)).toEqual(['carry-open'])
+    expect(carry.map((f) => f.fillId)).toEqual(['pf-open', 'pf-close', 'carry-open'])
+    expect(today.map((f) => f.fillId)).toEqual(['carry-close-1', 'carry-close-2'])
 
     // Direct replay and split priorSessionFills replay must agree and apply each leg's dated tariff.
     // Open 2026-09-30: CAT 100*100 = 10_000.

@@ -30,7 +30,7 @@ export interface SessionFill extends Fill {
 
 export interface SessionReentrySourceOptions extends Partial<SessionReentryHistory> {
   readonly sessionFills?: readonly SessionFill[]
-  readonly sessionCarryFills?: readonly SessionFill[]
+  readonly sessionPriorFills?: readonly SessionFill[]
   readonly sessionEquityFees?: readonly SessionEquityFee[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
 }
@@ -38,7 +38,7 @@ export interface SessionReentrySourceOptions extends Partial<SessionReentryHisto
 export const pickSessionReentrySourceOptions = (source?: SessionReentrySourceOptions): SessionReentrySourceOptions => ({
   ...(source?.sessionEquityFees === undefined ? {} : { sessionEquityFees: source.sessionEquityFees }),
   ...(source?.sessionFills === undefined ? {} : { sessionFills: source.sessionFills }),
-  ...(source?.sessionCarryFills === undefined ? {} : { sessionCarryFills: source.sessionCarryFills }),
+  ...(source?.sessionPriorFills === undefined ? {} : { sessionPriorFills: source.sessionPriorFills }),
   ...(source?.sessionIncompleteSymbols === undefined
     ? {}
     : { sessionIncompleteSymbols: source.sessionIncompleteSymbols }),
@@ -48,9 +48,8 @@ export const pickSessionReentrySourceOptions = (source?: SessionReentrySourceOpt
     : { sessionClosedRoundTripsError: source.sessionClosedRoundTripsError }),
 })
 
-export type SessionReentryBrokerOrder = Pick<Order, 'brokerOrderId' | 'filledQuantityAtoms'> & {
-  readonly status?: OrderStatus
-}
+export type SessionReentryBrokerOrder = Pick<Order, 'brokerOrderId' | 'filledQuantityAtoms'> &
+  Partial<Pick<Order, 'accountId' | 'status' | 'symbol' | 'side'>>
 
 export type SessionReentryExpectedPosition = Pick<Position, 'symbol' | 'quantityAtoms'>
 
@@ -230,35 +229,43 @@ export const hasPositiveFilledBrokerOrders = (
 
 const validateBrokerOrders = (
   orders: readonly SessionReentryBrokerOrder[] | undefined,
-): Result.Result<Map<string, bigint> | undefined, SessionReentryError> => {
-  if (orders === undefined) return Result.succeed(undefined)
-  const filledByOrder = new Map<string, bigint>()
-  for (const order of orders) {
-    const filled = parseUnsignedBigIntStrict(order.filledQuantityAtoms)
-    if (filled === null) {
-      return fail(`Invalid filledQuantityAtoms for broker order: ${order.brokerOrderId}`)
+  accountId: string | undefined,
+) =>
+  Result.gen(function* () {
+    const byId = new Map<string, { order: SessionReentryBrokerOrder; filled: bigint }>()
+    for (const order of orders ?? []) {
+      if (accountId !== undefined && order.accountId !== undefined && order.accountId !== accountId) continue
+      if (order.brokerOrderId.trim().length === 0 || byId.has(order.brokerOrderId)) {
+        return yield* fail('Missing or duplicate broker order ID in session history')
+      }
+      const filled = parseUnsignedBigIntStrict(order.filledQuantityAtoms)
+      if (filled === null) {
+        return yield* fail(`Invalid filledQuantityAtoms for broker order: ${order.brokerOrderId}`)
+      }
+      if ((order.status === OrderStatus.Filled || order.status === OrderStatus.PartiallyFilled) && filled === 0n) {
+        return yield* fail(`Stale terminal order status with zero filled quantity: ${order.brokerOrderId}`)
+      }
+      byId.set(order.brokerOrderId, { order, filled })
     }
-    if ((order.status === OrderStatus.Filled || order.status === OrderStatus.PartiallyFilled) && filled === 0n) {
-      return fail(`Stale terminal order status with zero filled quantity: ${order.brokerOrderId}`)
-    }
-    filledByOrder.set(order.brokerOrderId, filled)
-  }
-  return Result.succeed(filledByOrder)
-}
+    return byId
+  })
 
 interface ExtractedFillEntry {
   readonly fill: SessionFill
   readonly tradingDate: string
 }
 
-const extractValidatedFills = (input: {
+interface SessionFillCut {
   readonly fills: readonly SessionFill[]
   readonly sessionDate: string
   readonly accountId?: string
   readonly asOf?: string
   readonly asOfInclusive?: boolean
-  readonly dateFilter: 'equal' | 'before' | 'through'
-}): Result.Result<readonly ExtractedFillEntry[], SessionReentryError> => {
+}
+
+const extractValidatedFills = (
+  input: SessionFillCut,
+): Result.Result<readonly ExtractedFillEntry[], SessionReentryError> => {
   if (!isIsoDate(input.sessionDate)) {
     return fail(`Invalid sessionDate for session fill extraction: ${input.sessionDate}`)
   }
@@ -284,13 +291,7 @@ const extractValidatedFills = (input: {
     if (input.accountId !== undefined && fill.accountId !== input.accountId) continue
     const parsedOccurred = parseCausalInstant(fill.occurredAt)
     if (parsedOccurred === null) return fail(`Invalid occurredAt UTC timestamp for fillId: ${fill.fillId}`)
-    const matchesDate =
-      input.dateFilter === 'equal'
-        ? parsedOccurred.tradingDate === input.sessionDate
-        : input.dateFilter === 'before'
-          ? parsedOccurred.tradingDate < input.sessionDate
-          : parsedOccurred.tradingDate <= input.sessionDate
-    if (!matchesDate) continue
+    if (parsedOccurred.tradingDate > input.sessionDate) continue
     if (input.asOf !== undefined) {
       const cmp = compareIntradayInstants(fill.occurredAt, input.asOf)
       if (input.asOfInclusive === true ? cmp > 0 : cmp >= 0) continue
@@ -322,124 +323,21 @@ const extractValidatedFills = (input: {
   return Result.succeed(selected)
 }
 
-/**
- * Extract, validate, isolate, and canonically sort positive-quantity broker fills
- * for `sessionDate` (ET trading day). Fails closed on malformed timestamps, invalid
- * numeric fields, duplicate `fillId`s, cross-day cutoffs, or mixed accounts when
- * `accountId` is omitted.
- */
-export const extractCanonicalSessionFills = (input: {
-  readonly fills: readonly SessionFill[]
-  readonly sessionDate: string
-  readonly accountId?: string
-  readonly asOf?: string
-  readonly asOfInclusive?: boolean
-}): Result.Result<readonly SessionFill[], SessionReentryError> =>
-  extractValidatedFills({ ...input, dateFilter: 'equal' }).pipe(
-    Result.map((entries) => entries.map((entry) => entry.fill)),
+// Keep yesterday's executions for cumulative order quantities and daily fee attribution.
+// Only a return to flat today contributes to today's closed-trip count.
+export const extractSessionReentryFills = (input: SessionFillCut) =>
+  extractValidatedFills(input).pipe(
+    Result.map((entries) => {
+      const sessionFills: SessionFill[] = []
+      const sessionPriorFills: SessionFill[] = []
+      for (const { fill, tradingDate } of entries) {
+        if (tradingDate === input.sessionDate) sessionFills.push(fill)
+        else sessionPriorFills.push(fill)
+      }
+      return { sessionFills, sessionPriorFills }
+    }),
   )
 
-const checkNoAmbiguousSameInstantFills = (
-  symbol: string,
-  symbolFills: readonly ExtractedFillEntry[],
-): Result.Result<void, SessionReentryError> => {
-  let groupStart = 0
-  while (groupStart < symbolFills.length) {
-    const groupFirst = symbolFills[groupStart]!.fill
-    let sawBuy = groupFirst.side === OrderSide.Buy
-    let sawSell = groupFirst.side === OrderSide.Sell
-    let groupEnd = groupStart + 1
-    while (
-      groupEnd < symbolFills.length &&
-      compareIntradayInstants(symbolFills[groupEnd]!.fill.occurredAt, groupFirst.occurredAt) === 0
-    ) {
-      const side = symbolFills[groupEnd]!.fill.side
-      if (side === OrderSide.Buy) sawBuy = true
-      else sawSell = true
-      groupEnd += 1
-    }
-    if (sawBuy && sawSell) {
-      return fail(`Ambiguous same-instant opposite-side fills for ${symbol} at ${groupFirst.occurredAt}`)
-    }
-    groupStart = groupEnd
-  }
-  return Result.succeed(undefined)
-}
-
-/**
- * Extract canonical unclosed prior-session carry fills (`tradingDate < sessionDate`) for
- * symbols entering `sessionDate` non-flat. Prior-day completed round trips are omitted.
- */
-export const extractCanonicalSessionCarryFills = (input: {
-  readonly fills: readonly SessionFill[]
-  readonly sessionDate: string
-  readonly accountId?: string
-  readonly asOf?: string
-  readonly asOfInclusive?: boolean
-}): Result.Result<readonly SessionFill[], SessionReentryError> => {
-  const extracted = extractValidatedFills({ ...input, dateFilter: 'before' })
-  if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
-
-  const fillsBySymbol = new Map<string, ExtractedFillEntry[]>()
-  for (const entry of extracted.success) {
-    const list = fillsBySymbol.get(entry.fill.symbol)
-    if (list === undefined) fillsBySymbol.set(entry.fill.symbol, [entry])
-    else list.push(entry)
-  }
-
-  const carryFills: SessionFill[] = []
-  const orderedSymbols = [...fillsBySymbol.keys()].toSorted(compareCodePoint)
-  for (const symbol of orderedSymbols) {
-    const symbolFills = fillsBySymbol.get(symbol)!
-    const ambiguityCheck = checkNoAmbiguousSameInstantFills(symbol, symbolFills)
-    if (Result.isFailure(ambiguityCheck)) return Result.fail(ambiguityCheck.failure)
-
-    let positionAtoms = 0n
-    let activeLotFills: SessionFill[] = []
-    for (const { fill } of symbolFills) {
-      const qty = BigInt(fill.quantityAtoms)
-      const signedQty = fill.side === OrderSide.Buy ? qty : -qty
-      if (positionAtoms === 0n) {
-        positionAtoms = signedQty
-        activeLotFills = [fill]
-        continue
-      }
-      const nextPosition = positionAtoms + signedQty
-      if ((positionAtoms > 0n && nextPosition < 0n) || (positionAtoms < 0n && nextPosition > 0n)) {
-        return fail(`Fill flips position across zero for ${symbol} at fillId: ${fill.fillId}`)
-      }
-      positionAtoms = nextPosition
-      if (positionAtoms === 0n) {
-        activeLotFills = []
-      } else {
-        activeLotFills.push(fill)
-      }
-    }
-    if (positionAtoms !== 0n) {
-      carryFills.push(...activeLotFills)
-    }
-  }
-
-  carryFills.sort(compareFillsCanonical)
-  return Result.succeed(carryFills)
-}
-
-/**
- * Derive completed flat-to-flat round trips per symbol from reconciled broker fills
- * closing during `sessionDate` (optionally capped before/at `asOf` for causal evaluation).
- *
- * Replays prior-session carry fills (from `fills` or `priorSessionFills`) so overnight
- * opens closing on `sessionDate` retain true opening side, cost basis, and per-leg dated
- * fee schedules. Each fill's notional is rounded half-up to micros before summing signed
- * cashflows (matching `accounting/domain.ts`); zero/sub-micro proceeds fail closed.
- * Because broker `FILL` observations carry `feeMicros: '0'` and equity `FEE` activities
- * post session-aggregated next morning, each closed round trip applies the effective-dated
- * execution fee model (`calculateSessionFees`) with `max(explicitFeeMicros, modeledFeeMicros)`.
- * Equity partial fills sharing `(tradingDate, brokerOrderId, side)` are aggregated before
- * fee calculation so per-order TAF caps apply once per order-day. When `brokerOrders` or
- * `expectedPositions` are supplied, stale terminal orders, over-filled orders, and
- * position/fill divergences fail closed.
- */
 const deriveSessionReentryHistory = (input: {
   readonly fills: readonly SessionFill[]
   readonly priorSessionFills?: readonly SessionFill[]
@@ -456,8 +354,8 @@ const deriveSessionReentryHistory = (input: {
 }): Result.Result<SessionReentryHistory, SessionReentryError> => {
   const feeModel = input.feeModel ?? intradayExecutionModel
   const takerFeeBps = input.cryptoTakerFeeBps ?? cryptoMaximumTakerFeeBps
-  const orderFilledById = validateBrokerOrders(input.brokerOrders)
-  if (Result.isFailure(orderFilledById)) return Result.fail(orderFilledById.failure)
+  const orders = validateBrokerOrders(input.brokerOrders, input.accountId)
+  if (Result.isFailure(orders)) return Result.fail(orders.failure)
 
   const combinedFills =
     input.priorSessionFills === undefined || input.priorSessionFills.length === 0
@@ -466,7 +364,6 @@ const deriveSessionReentryHistory = (input: {
   const extracted = extractValidatedFills({
     fills: combinedFills,
     sessionDate: input.sessionDate,
-    dateFilter: 'through',
     ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
     ...(input.asOf === undefined ? {} : { asOf: input.asOf }),
     ...(input.asOfInclusive === undefined ? {} : { asOfInclusive: input.asOfInclusive }),
@@ -474,6 +371,7 @@ const deriveSessionReentryHistory = (input: {
   if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
 
   const priced: (ExtractedFillEntry & { feeLeg: SessionFeeLeg })[] = []
+  const incomplete = new Set<string>()
   const replayedQtyByOrder = new Map<string, bigint>()
   for (const entry of extracted.success) {
     const { fill, tradingDate } = entry
@@ -493,6 +391,15 @@ const deriveSessionReentryHistory = (input: {
         explicitFeeMicros: BigInt(fill.feeMicros),
       },
     })
+    const order = orders.success.get(fill.brokerOrderId)?.order
+    if (order === undefined) continue
+    if (
+      (order.symbol !== undefined && order.symbol !== fill.symbol) ||
+      (order.side !== undefined && order.side !== fill.side)
+    ) {
+      incomplete.add(order.symbol ?? fill.symbol)
+      incomplete.add(fill.symbol)
+    }
     replayedQtyByOrder.set(fill.brokerOrderId, (replayedQtyByOrder.get(fill.brokerOrderId) ?? 0n) + qty)
   }
   const fillsBySymbol = Map.groupBy(priced, ({ fill }) => fill.symbol)
@@ -505,13 +412,13 @@ const deriveSessionReentryHistory = (input: {
     takerFeeBps,
   )
   if (Result.isFailure(bounds)) return Result.fail(bounds.failure)
-  const incomplete = new Set<string>()
-  if (orderFilledById.success !== undefined) {
-    for (const [brokerOrderId, replayedQty] of replayedQtyByOrder) {
-      const orderQty = orderFilledById.success.get(brokerOrderId)
-      if (orderQty !== undefined && replayedQty > orderQty) {
-        return fail(`Causal fill quantity exceeds broker order filledQuantityAtoms for ${brokerOrderId}`)
-      }
+  // An equal omission on both legs preserves a flat broker position. Check each order, not just net inventory.
+  for (const [id, { order, filled }] of orders.success) {
+    const quantity = replayedQtyByOrder.get(id) ?? 0n
+    if (quantity > filled) return fail(`Causal fill quantity exceeds broker order filledQuantityAtoms for ${id}`)
+    if (quantity < filled) {
+      if (order.symbol === undefined) return fail(`Incomplete executions for unscoped order: ${id}`)
+      incomplete.add(order.symbol)
     }
   }
 
@@ -521,15 +428,21 @@ const deriveSessionReentryHistory = (input: {
 
   for (const symbol of orderedSymbols) {
     const symbolFills = fillsBySymbol.get(symbol)!
-    const ambiguityCheck = checkNoAmbiguousSameInstantFills(symbol, symbolFills)
-    if (Result.isFailure(ambiguityCheck)) return Result.fail(ambiguityCheck.failure)
-
+    let previous: SessionFill | undefined
     let positionAtoms = 0n
     let openingSide: SessionReentrySide | null = null
     let grossCashMicros = 0n
     let roundTripLegs: SessionFeeLeg[] = []
 
     for (const { fill, tradingDate, feeLeg } of symbolFills) {
+      if (
+        previous !== undefined &&
+        previous.side !== fill.side &&
+        compareIntradayInstants(previous.occurredAt, fill.occurredAt) === 0
+      ) {
+        return fail(`Ambiguous same-instant opposite-side fills for ${symbol} at ${fill.occurredAt}`)
+      }
+      previous = fill
       const isBuy = fill.side === OrderSide.Buy
       const signedQty = isBuy ? feeLeg.quantityAtoms : -feeLeg.quantityAtoms
       const signedGrossCash = isBuy ? -feeLeg.notionalMicros : feeLeg.notionalMicros
@@ -640,11 +553,7 @@ export const resolveCausalSessionReentry = (
   if (input.sessionClosedRoundTripsError !== undefined) {
     return Result.fail(input.sessionClosedRoundTripsError)
   }
-  const orderValidation = validateBrokerOrders(input.brokerOrders)
-  if (Result.isFailure(orderValidation)) {
-    return Result.fail(orderValidation.failure)
-  }
-  if (input.sessionFills !== undefined || input.sessionCarryFills !== undefined) {
+  if (input.sessionFills !== undefined || input.sessionPriorFills !== undefined) {
     if (input.sessionFills === undefined) {
       return fail(`Missing same-session fills alongside carry fills for ${input.sessionDate}`)
     }
@@ -652,7 +561,7 @@ export const resolveCausalSessionReentry = (
       fills: input.sessionFills,
       ...(input.sessionEquityFees === undefined ? {} : { sessionEquityFees: input.sessionEquityFees }),
       sessionDate: input.sessionDate,
-      ...(input.sessionCarryFills === undefined ? {} : { priorSessionFills: input.sessionCarryFills }),
+      ...(input.sessionPriorFills === undefined ? {} : { priorSessionFills: input.sessionPriorFills }),
       ...(input.expectedPositions === undefined ? {} : { expectedPositions: input.expectedPositions }),
       ...(input.requireCompletePositionCoverage === undefined
         ? {}
@@ -665,6 +574,9 @@ export const resolveCausalSessionReentry = (
       ...(input.cryptoTakerFeeBps === undefined ? {} : { cryptoTakerFeeBps: input.cryptoTakerFeeBps }),
     })
   }
+  const orders = validateBrokerOrders(input.brokerOrders, input.accountId)
+  if (Result.isFailure(orders)) return Result.fail(orders.failure)
+  if (input.requireSource === true) return fail(`Missing causal session history for ${input.sessionDate}`)
   if (input.sessionClosedRoundTrips !== undefined) {
     const clockKindBySymbol = new Map<string, 'at' | 'minute'>()
     for (const trip of input.sessionClosedRoundTrips) {
@@ -718,9 +630,6 @@ export const resolveCausalSessionReentry = (
       sessionClosedRoundTrips: canonicalizeSessionClosedRoundTrips(input.sessionClosedRoundTrips),
       sessionIncompleteSymbols: input.sessionIncompleteSymbols ?? [],
     })
-  }
-  if (input.requireSource === true) {
-    return fail(`Missing causal session history for ${input.sessionDate}`)
   }
   return Result.succeed({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: input.sessionIncompleteSymbols ?? [] })
 }
