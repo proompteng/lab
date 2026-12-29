@@ -573,11 +573,17 @@ test('readEquityShortEligibility refreshes aged cached account and config after 
   const client = HttpClient.make((request, url) => {
     if (url.pathname === '/v2/account') {
       accountCalls += 1
-      return Effect.succeed(jsonResponse(request, accountBody))
+      const delayMs = slowPeer ? 50 : 0
+      return delayMs > 0
+        ? Effect.sleep(delayMs).pipe(Effect.as(jsonResponse(request, accountBody)))
+        : Effect.succeed(jsonResponse(request, accountBody))
     }
     if (url.pathname === '/v2/account/configurations') {
       configCalls += 1
-      return Effect.succeed(jsonResponse(request, configBody))
+      const delayMs = slowPeer ? 50 : 0
+      return delayMs > 0
+        ? Effect.sleep(delayMs).pipe(Effect.as(jsonResponse(request, configBody)))
+        : Effect.succeed(jsonResponse(request, configBody))
     }
     const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
     if (slowPeer && symbol === 'TSLA') {
@@ -594,20 +600,28 @@ test('readEquityShortEligibility refreshes aged cached account and config after 
       expect(accountCalls).toBe(1)
       expect(configCalls).toBe(1)
 
-      // Advance 1.5s (still inside 2s TTL), then read slow TSLA taking 1.2s -> account/config aged to 2.7s >= 2s.
+      // Advance 1.5s (still inside 2s TTL), then start two overlapping batches with slow TSLA (1.2s).
+      // Both see account/config aged to 2.7s >= 2s and must coalesce onto one 50ms refresh.
       slowPeer = true
       yield* TestClock.setTime(startMs + 1_500)
-      const fiber = yield* readEquityShortEligibility(['AAPL', 'TSLA']).pipe(
+      const f1 = yield* readEquityShortEligibility(['AAPL', 'TSLA']).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      const f2 = yield* readEquityShortEligibility(['MSFT', 'TSLA']).pipe(
         Effect.provideService(BrokerRead, broker),
         Effect.forkChild({ startImmediately: true }),
       )
       yield* TestClock.adjust(1_200)
-      const result = yield* Fiber.join(fiber)
+      yield* TestClock.adjust(50)
+      const [r1, r2] = yield* Effect.all([Fiber.join(f1), Fiber.join(f2)], { concurrency: 2 })
       expect(accountCalls).toBe(2)
       expect(configCalls).toBe(2)
-      const expectedRefreshedAt = new Date(startMs + 2_700).toISOString()
-      expect(result['TSLA']?.accountObservedAt).toBe(expectedRefreshedAt)
-      expect(result['TSLA']?.configurationObservedAt).toBe(expectedRefreshedAt)
+      const expectedRefreshedAt = new Date(startMs + 2_750).toISOString()
+      expect(r1['TSLA']?.accountObservedAt).toBe(expectedRefreshedAt)
+      expect(r1['TSLA']?.configurationObservedAt).toBe(expectedRefreshedAt)
+      expect(r2['TSLA']?.accountObservedAt).toBe(expectedRefreshedAt)
+      expect(r2['TSLA']?.configurationObservedAt).toBe(expectedRefreshedAt)
     }).pipe(
       Effect.provideService(HttpClient.HttpClient, client),
       Effect.provide(TestClock.layer()),

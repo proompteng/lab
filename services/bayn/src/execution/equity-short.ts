@@ -176,8 +176,8 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
         if (cooldown !== undefined) yield* cooldown
         const refreshed = yield* Effect.all(
           {
-            account: accountStale ? cache.refreshAccount : Effect.succeed(account),
-            configuration: configurationStale ? cache.refreshAccountConfiguration : Effect.succeed(configuration),
+            account: accountStale ? cache.account : Effect.succeed(account),
+            configuration: configurationStale ? cache.accountConfiguration : Effect.succeed(configuration),
           },
           { concurrency: 2 },
         )

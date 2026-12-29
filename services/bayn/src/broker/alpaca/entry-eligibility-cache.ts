@@ -23,8 +23,6 @@ export interface EntryEligibilityCache {
   readonly asset: (symbol: string) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
   readonly account: Effect.Effect<ReadResult<Account>, BrokerReadError>
   readonly accountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
-  readonly refreshAccount: Effect.Effect<ReadResult<Account>, BrokerReadError>
-  readonly refreshAccountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
   readonly invalidate: Effect.Effect<void>
 }
 
@@ -91,76 +89,69 @@ export const makeEntryEligibilityCache = (
     readonly setCached: (entry: CachedEntry<A>) => void
     readonly getInFlight: () => InFlightEntry<A> | undefined
     readonly setInFlight: (entry: InFlightEntry<A> | undefined) => void
-  }) => {
-    const read = (forceRefresh: boolean): Effect.Effect<A, BrokerReadError> =>
-      Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const nowMs = yield* Clock.currentTimeMillis
-          if (!forceRefresh) {
-            const cached = params.getCached()
-            if (isEntryFresh(cached, nowMs, ttlMs)) {
-              return cloneReadResult(cached.value)
-            }
-          }
+  }): Effect.Effect<A, BrokerReadError> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis
+        const cached = params.getCached()
+        if (isEntryFresh(cached, nowMs, ttlMs)) {
+          return cloneReadResult(cached.value)
+        }
 
-          let entry = forceRefresh ? undefined : params.getInFlight()
-          if (entry !== undefined && entry.generation === generation) {
-            entry.waiters += 1
-          } else {
-            const deferred = yield* Deferred.make<A, BrokerReadError>()
-            const created: InFlightEntry<A> = {
-              generation,
-              deferred,
-              waiters: 1,
-              fiber: undefined,
-            }
-            if (!forceRefresh) {
-              params.setInFlight(created)
-            }
-            const producer = Effect.exit(restore(params.upstream)).pipe(
-              Effect.flatMap((exit) =>
-                Effect.gen(function* () {
-                  const completedAtMs = yield* Clock.currentTimeMillis
-                  if (!forceRefresh && params.getInFlight() === created) {
-                    params.setInFlight(undefined)
-                  }
-                  if (Exit.isSuccess(exit) && created.generation === generation) {
-                    const observedAtMs = Date.parse(exit.value.value.observedAt)
-                    if (Number.isFinite(observedAtMs)) {
-                      params.setCached({
-                        value: cloneReadResult(exit.value),
-                        cachedAtMs: completedAtMs,
-                        observedAtMs,
-                      })
-                    }
-                  }
-                  yield* Deferred.done(created.deferred, exit)
-                }),
-              ),
-              Effect.asVoid,
-            )
-            created.fiber = yield* Effect.forkDetach(producer, { startImmediately: true })
-            entry = created
+        let entry = params.getInFlight()
+        if (entry !== undefined && entry.generation === generation) {
+          entry.waiters += 1
+        } else {
+          const deferred = yield* Deferred.make<A, BrokerReadError>()
+          const created: InFlightEntry<A> = {
+            generation,
+            deferred,
+            waiters: 1,
+            fiber: undefined,
           }
-
-          const activeEntry = entry
-          const result = yield* restore(Deferred.await(activeEntry.deferred)).pipe(
-            Effect.onInterrupt(() =>
-              Effect.suspend(() => {
-                activeEntry.waiters -= 1
-                if (activeEntry.waiters > 0) return Effect.void
-                if (!forceRefresh && params.getInFlight() === activeEntry) {
+          params.setInFlight(created)
+          const producer = Effect.exit(restore(params.upstream)).pipe(
+            Effect.flatMap((exit) =>
+              Effect.gen(function* () {
+                const completedAtMs = yield* Clock.currentTimeMillis
+                if (params.getInFlight() === created) {
                   params.setInFlight(undefined)
                 }
-                return activeEntry.fiber === undefined ? Effect.void : Effect.asVoid(Fiber.interrupt(activeEntry.fiber))
+                if (Exit.isSuccess(exit) && created.generation === generation) {
+                  const observedAtMs = Date.parse(exit.value.value.observedAt)
+                  if (Number.isFinite(observedAtMs)) {
+                    params.setCached({
+                      value: cloneReadResult(exit.value),
+                      cachedAtMs: completedAtMs,
+                      observedAtMs,
+                    })
+                  }
+                }
+                yield* Deferred.done(created.deferred, exit)
               }),
             ),
+            Effect.asVoid,
           )
-          return cloneReadResult(result)
-        }),
-      )
-    return read
-  }
+          created.fiber = yield* Effect.forkDetach(producer, { startImmediately: true })
+          entry = created
+        }
+
+        const activeEntry = entry
+        const result = yield* restore(Deferred.await(activeEntry.deferred)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.suspend(() => {
+              activeEntry.waiters -= 1
+              if (activeEntry.waiters > 0) return Effect.void
+              if (params.getInFlight() === activeEntry) {
+                params.setInFlight(undefined)
+              }
+              return activeEntry.fiber === undefined ? Effect.void : Effect.asVoid(Fiber.interrupt(activeEntry.fiber))
+            }),
+          ),
+        )
+        return cloneReadResult(result)
+      }),
+    )
 
   const readAsset = (symbol: string): Effect.Effect<ReadResult<AssetObservation>, BrokerReadError> =>
     Effect.suspend(() =>
@@ -176,10 +167,10 @@ export const makeEntryEligibilityCache = (
             assetInFlight.set(symbol, entry)
           }
         },
-      })(false),
+      }),
     )
 
-  const accountReader = makeSlotReader<ReadResult<Account>>({
+  const account = makeSlotReader<ReadResult<Account>>({
     upstream: source.account,
     getCached: () => cachedAccount,
     setCached: (entry) => {
@@ -191,7 +182,7 @@ export const makeEntryEligibilityCache = (
     },
   })
 
-  const configurationReader = makeSlotReader<ReadResult<AccountConfigurationObservation>>({
+  const accountConfiguration = makeSlotReader<ReadResult<AccountConfigurationObservation>>({
     upstream: source.accountConfiguration,
     getCached: () => cachedConfiguration,
     setCached: (entry) => {
@@ -206,10 +197,8 @@ export const makeEntryEligibilityCache = (
   return {
     ttlMs,
     asset: readAsset,
-    account: accountReader(false),
-    accountConfiguration: configurationReader(false),
-    refreshAccount: accountReader(true),
-    refreshAccountConfiguration: configurationReader(true),
+    account,
+    accountConfiguration,
     invalidate,
   }
 }
