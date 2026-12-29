@@ -31,7 +31,7 @@ import {
 } from '../../shadow-decision-contract'
 import { isReconciliationPreparationContention } from '../../reconciliation/broker-containment'
 import { reconciliationObservationCut } from '../../reconciliation/broker-reconciler-program'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, newYorkDateFromEpochMillis } from '../../time'
 import {
   ReconciliationPassTimeoutError,
   observePass,
@@ -59,6 +59,8 @@ export const reconciliationReusableUntil = (
   authority = cached.riskContext.authority,
 ): number | undefined => {
   if (
+    !Number.isFinite(now) ||
+    newYorkDateFromEpochMillis(now) !== cached.riskContext.tradingDate ||
     authority === null ||
     cached.riskContext.authority?.generationHash !== authority.generationHash ||
     cached.riskContext.authority.version !== authority.version ||
@@ -141,7 +143,13 @@ export const reconciliationForPreparation = <R>(
         const current = yield* Ref.get(state)
         if (current.matches('PreflightFresh')) {
           const next = yield* send({ type: 'CONSUME_PREFLIGHT', authority })
-          if (next.matches('ConfirmedFresh') && next.context.cached !== undefined) return next.context.cached
+          if (
+            next.matches('ConfirmedFresh') &&
+            next.context.cached !== undefined &&
+            Number.isFinite(now) &&
+            newYorkDateFromEpochMillis(now) === next.context.cached.riskContext.tradingDate
+          )
+            return next.context.cached
           return yield* refreshAndRemember
         }
         const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
