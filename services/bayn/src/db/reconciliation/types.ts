@@ -48,6 +48,7 @@ export interface ReconciliationReport {
 export interface ReconciliationWriteResult extends ReconciliationReport {
   readonly accountingHash: string
   readonly riskContext: ReconciliationRiskContext
+  readonly protectiveStopIntentIds?: readonly string[]
 }
 
 export type ReconciliationFinalization = ReconciliationWriteResult | { readonly pendingCashFeeCount: number }
@@ -163,6 +164,10 @@ export interface AccountReconciliationCache {
       readonly quantityAtoms: string
       readonly costBasisMicros: string
     }[]
+  }
+  protectiveStopIntents?: {
+    readonly key: string
+    readonly intentIds: readonly string[]
   }
 }
 

@@ -46,22 +46,28 @@ export const SessionStoppedSidesSchema = Schema.Array(SessionStoppedSideSchema).
 )
 
 /**
- * Derive `(symbol, side)` pairs that already experienced a protective `STOP_LIMIT` fill
+ * Derive `(symbol, side)` pairs that already experienced a protective stop fill
+ * (native `STOP_LIMIT` or a Bayn-initiated `PROTECTIVE_STOP` / stop-release `LIMIT` intent)
  * during the current Eastern Time trading session (`sessionDate`), recording the latest
  * same-session stop fill timestamp (`stoppedAt`) per `(symbol, side)`.
  *
- * A `SELL STOP_LIMIT` fill closes a `LONG` position and places `(symbol, 'LONG')` in cooldown;
- * a `BUY STOP_LIMIT` fill closes a `SHORT` position and places `(symbol, 'SHORT')` in cooldown.
- * Profit-target (`LIMIT`) and time-stop (`LIMIT`) exits never trigger post-stop cooldown.
+ * A `SELL` stop fill closes a `LONG` position and places `(symbol, 'LONG')` in cooldown;
+ * a `BUY` stop fill closes a `SHORT` position and places `(symbol, 'SHORT')` in cooldown.
+ * Non-stop profit-target, time-stop, and phase-close `LIMIT` exits never trigger cooldown.
  */
 export const deriveSessionStoppedSides = (input: {
   readonly orders: readonly Order[]
   readonly fills: readonly Fill[]
   readonly sessionDate: string
+  readonly protectiveStopIntentIds?: Iterable<string>
 }): readonly SessionStoppedSide[] => {
+  const stopIntentIds = input.protectiveStopIntentIds === undefined ? undefined : new Set(input.protectiveStopIntentIds)
   const stopOrdersById = new Map<string, Order>()
   for (const order of input.orders) {
-    if (order.orderType === OrderType.StopLimit) {
+    if (
+      order.orderType === OrderType.StopLimit ||
+      (stopIntentIds !== undefined && order.intentId !== undefined && stopIntentIds.has(order.intentId))
+    ) {
       stopOrdersById.set(order.brokerOrderId, order)
     }
   }
