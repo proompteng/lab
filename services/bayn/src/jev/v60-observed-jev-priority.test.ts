@@ -1,20 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Result, Schema } from 'effect'
-import { TestClock } from 'effect/testing'
+import { Result, Schema } from 'effect'
 
-import { defaultBaynFeatureFlags, resolveBaynFeatureFlagsOverride, type BaynFeatureFlags } from '../feature-flags'
-import { canonicalHashV1Result } from '../hash'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags'
 import { quantityScale } from '../quantity'
 import { strictParseOptions } from '../schemas'
-import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
 import { entryCapacity } from './entry-capacity'
-import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { candidateJevProtocolV59Document } from './protocol'
-import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry } from './runtime'
-import { prepareJevTradingSignalBatch } from './trading-signals'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
   evaluateV59XenonJevFilter,
@@ -25,14 +18,13 @@ import {
 import { selectFundedXenonBasket } from './xenon-basket'
 import {
   buildAndDecodeExecutionDoc,
+  buildBatchResultForFixture,
   makeScaleFixture,
-  TRIPLE_RISK_FLAGS,
+  OBSERVED_ON_FLAGS as OBSERVED_1X_FLAGS,
+  OBSERVED_TRIPLE_RISK_FLAGS as OBSERVED_3X_FLAGS,
   type ScaleFixtureOptions,
 } from './xenon-risk.test-support'
 import { evaluateXenonPlanWithFullBasket } from './xenon-signals'
-
-const OBSERVED_1X_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
-const OBSERVED_3X_FLAGS: BaynFeatureFlags = { ...TRIPLE_RISK_FLAGS, xenonObservedRanking: true }
 
 const HIGH_QUALITY = {
   catalyst: 0.96,
@@ -69,114 +61,11 @@ const withAnswerConfidence = (response: V59XenonJevResponse, confidence: number)
   return { ...response, answers }
 }
 
-const buildCustomBatch = async (
+const buildCustomBatch = (
   fixture: ReturnType<typeof makeScaleFixture>,
   featureFlags: BaynFeatureFlags,
   responseFor: (symbol: string, request: V59XenonJevRequest) => unknown,
-) => {
-  const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
-  const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
-  )
-  const { plan } = prepared
-  const startedMs = Date.parse(fixture.observedAt)
-  const requestsBySymbol = new Map<string, V59XenonJevRequest>()
-  const candidates = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(startedMs)
-      const out = []
-      for (const candidate of plan.candidates) {
-        if (candidate.status === JevCandidatePlanStatus.Excluded) {
-          out.push({ status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol })
-          continue
-        }
-        const req = candidate.request
-        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
-        const v59Req = built.jevRequest as V59XenonJevRequest
-        requestsBySymbol.set(candidate.symbol, v59Req)
-        const response = responseFor(candidate.symbol, v59Req)
-        const startedAt = new Date(startedMs + 10).toISOString()
-        const completedAt = new Date(startedMs + 150).toISOString()
-        const handoffMaterial = {
-          schemaVersion: 'bayn.entry-handoff.v6' as const,
-          requestId: req.requestId,
-          inputHash: req.requestHash,
-          visualRequestHash: built.chartHash,
-          recordedAt: new Date(startedMs + 20).toISOString(),
-          disposition: {
-            status: 'READY' as const,
-            jevRequest: v59Req,
-            jevRequestHash: built.jevRequestHash,
-          },
-        }
-        const handoff = {
-          ...handoffMaterial,
-          handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
-        }
-        const jev = {
-          status: 'RECEIVED' as const,
-          inference: {
-            requestHash: built.jevRequestHash,
-            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
-            startedAt: new Date(startedMs + 30).toISOString(),
-            completedAt: new Date(startedMs + 130).toISOString(),
-            response,
-          },
-        }
-        const receipt = Result.getOrThrow(
-          makeJevEvaluationReceipt(req, {
-            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-            requestId: req.requestId,
-            startedAt,
-            completedAt,
-            outcome: {
-              status: JevOutcome.Completed,
-              completion: { handoff, completedAt: new Date(startedMs + 140).toISOString(), jev },
-            },
-          }),
-        )
-        const resolution = Result.getOrThrow(
-          makeJevResolution(req, receipt, {
-            schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-            requestId: req.requestId,
-            status: JevResolutionStatus.Recorded,
-            receiptHash: receipt.receiptHash,
-          }),
-        )
-        out.push({
-          status: JevCandidateResultStatus.Resolved as const,
-          symbol: candidate.symbol,
-          requestId: req.requestId,
-          receipt,
-          resolution,
-        })
-      }
-      return out
-    }).pipe(Effect.provide(TestClock.layer())),
-  )
-  const completedAt = new Date(startedMs + 200).toISOString()
-  const decidedAt = new Date(startedMs + 210).toISOString()
-  const batchResult = Result.getOrThrow(
-    makeJevBatchResult(plan, {
-      schemaVersion: 'bayn.jev-batch-result.v1',
-      batchId: plan.batchId,
-      completedAt,
-      candidates,
-    }),
-  )
-  return {
-    plan,
-    batchResult,
-    decidedAt,
-    requestsBySymbol,
-    evidence: {
-      observation: fixture.observation.payload,
-      batchPlan: JSON.parse(JSON.stringify(plan)) as typeof plan,
-      batchResult,
-      decidedAt,
-    },
-  }
-}
+) => buildBatchResultForFixture(fixture, featureFlags, { responseFor })
 
 const p2OrderSymbols = (fixture: ReturnType<typeof makeScaleFixture>, featureFlags: BaynFeatureFlags) => {
   const plan = Result.getOrThrow(
@@ -293,25 +182,10 @@ describe('V60 observed P2 post-funding Jev evidence priority', () => {
           : makeV59Response(req, BASE_QUALITY),
     )
 
-    const responseForSymbol = (symbol: string) => {
-      const candidate = batch.batchResult.candidates.find(
-        (item) => item.symbol === symbol && item.status === JevCandidateResultStatus.Resolved,
-      )
-      if (
-        candidate === undefined ||
-        candidate.status !== JevCandidateResultStatus.Resolved ||
-        candidate.receipt === null ||
-        candidate.receipt.outcome.status !== JevOutcome.Completed ||
-        candidate.receipt.outcome.completion.jev.status !== 'RECEIVED'
-      ) {
-        throw new Error(`missing received Jev response for ${symbol}`)
-      }
-      return candidate.receipt.outcome.completion.jev.inference.response
-    }
     const dFirst = evaluateV59XenonJevFilter({
       admission: 'CONVICTION',
       request: batch.requestsBySymbol.get(first)!,
-      rawResponse: responseForSymbol(first),
+      rawResponse: batch.responsesBySymbol.get(first)!,
       symbol: first,
       tag: 'P2_MID_SEMI',
       side: 'LONG',
@@ -319,7 +193,7 @@ describe('V60 observed P2 post-funding Jev evidence priority', () => {
     const dSecond = evaluateV59XenonJevFilter({
       admission: 'CONVICTION',
       request: batch.requestsBySymbol.get(second)!,
-      rawResponse: responseForSymbol(second),
+      rawResponse: batch.responsesBySymbol.get(second)!,
       symbol: second,
       tag: 'P2_MID_SEMI',
       side: 'LONG',
@@ -423,20 +297,9 @@ describe('V60 observed P2 post-funding Jev evidence priority', () => {
         shortPlan,
         (sym) => {
           const req = shortBatch.requestsBySymbol.get(sym)
-          const cand = shortBatch.batchResult.candidates.find(
-            (item) => item.symbol === sym && item.status === JevCandidateResultStatus.Resolved,
-          )
-          if (
-            req === undefined ||
-            cand === undefined ||
-            cand.status !== JevCandidateResultStatus.Resolved ||
-            cand.receipt === null ||
-            cand.receipt.outcome.status !== JevOutcome.Completed ||
-            cand.receipt.outcome.completion.jev.status !== 'RECEIVED'
-          ) {
-            return undefined
-          }
-          return { request: req, rawResponse: cand.receipt.outcome.completion.jev.inference.response }
+          const rawResponse = shortBatch.responsesBySymbol.get(sym)
+          if (req === undefined || rawResponse === undefined) return undefined
+          return { request: req, rawResponse }
         },
         { featureFlags: OBSERVED_1X_FLAGS },
       ),
