@@ -76,6 +76,39 @@ Talos install and local-only disks on `turin`:
 
 Do not place replicated Ceph data, databases, registry canonical storage, Kafka data, or Torghut durable state on the single-host 256GB Turin NVMes. They are acceptable only for rebuildable scratch such as CI work directories, model caches, and temporary download paths pinned to Turin.
 
+## RBD storage tiers
+
+Use `storageClassName: hdd` for HDD block volumes or omit the field. The `hdd` class and existing
+`rook-ceph-block` claims both use KRBD and `replicapool`. Keep the original class available for explicit
+references and expansion. Do not rename bound claims or recreate volumes. CephFS and RGW stay on HDD.
+
+### One-time isolation of the original six HDDs
+
+Before admitting another device class, merge the HDD pool declarations and verify `hdd` is the sole default.
+Rook's [device class setting](https://rook.io/docs/rook/v1.21/CRDs/Block-Storage/ceph-block-pool-crd/)
+alone does not rewrite existing rules with `enableCrushUpdates` off. Use Ceph's
+[CRUSH reclassification](https://docs.ceph.com/en/latest/rados/operations/crush-map-edits/) once on the
+original six-OSD map. This keeps bucket IDs for HDD placement, including EC, manager and gateway pools.
+A conventional replacement with new rule or bucket IDs could move existing data.
+
+```bash
+kubectl --context galactic-lan -n rook-ceph get storageclass
+backup=$(mktemp -d "$HOME/galactic-crush.XXXXXXXX")
+devices/galactic/scripts/ceph-isolate-hdd.sh "$backup/check"
+# Only after the check reports identical placement for every PG:
+devices/galactic/scripts/ceph-isolate-hdd.sh "$backup/commit" --commit
+kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd crush rule dump
+kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s
+```
+
+The script verifies a private off-cluster backup, compares every raw, up and acting set offline and checks
+the map version on write. Stop if any original rule takes a root other than `default~hdd`, a PG loses
+availability or any original OSD goes down. Never replay this conversion on a mixed cluster. To roll
+back before adding disks, verify `shasum -a 256 -c SHA256SUMS` in the commit backup directory, confirm the
+only CRUSH change was this conversion and all six original OSDs are still up/in, then feed `before.bin`
+to `ceph osd setcrushmap <current-crush-version> -i -` in the toolbox. After any topology change, a stale
+map can remove live OSDs. Repair the current map instead.
+
 ## Replication settings (2 storage hosts)
 
 Because OSDs are only on 2 hosts, any pools with `failureDomain: host` must use replicated size `2` (not `3`).
@@ -193,7 +226,7 @@ Current GitOps target in `argocd/applications/rook-ceph/cluster-values.yaml`:
 1. `rbd_default_map_options: "ms_mode=prefer-crc,read_from_replica=balance"` with `csi.readAffinity.enabled: false`
 1. `rgw_enable_usage_log: "false"` with RGW and MDS pinned to 100GbE hosts (`network.proompteng.ai/100g: "true"`)
 1. `replicapool` inline BlueStore compression (`compression_mode: aggressive`, `compression_algorithm: lz4`)
-1. `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
+1. `hdd` and `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
 
 Do not leave recovery-only overrides in the Ceph config store after backfill is
 done. In particular, remove these if they were set for a maintenance window:
