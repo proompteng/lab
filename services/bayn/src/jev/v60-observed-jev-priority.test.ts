@@ -13,6 +13,7 @@ import {
 } from './decision'
 import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document } from './protocol'
+import { rollingEntryRejection } from './rolling-entry-confirmation'
 import { compileJevEntry } from './runtime'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
@@ -186,6 +187,42 @@ describe('V60 Jev evidence priority through basket funding', () => {
             ),
           )
         }
+      },
+    )
+
+    test.each(['LONG', 'SHORT'] as const)(
+      `checks each %s leg at final grace before it can displace a confirmed peer (${label})`,
+      async (side) => {
+        const short = side === 'SHORT'
+        const options = {
+          minute: 62,
+          shortAllowed: short,
+          decliningP2: short,
+          decliningStart: 100.2,
+          buyingPowerMicros: short ? '160000000' : '110000000',
+        }
+        const initial = makeScaleFixture({ ...options, minute: 60 })
+        const [first, second, etf] = p2OrderSymbols(initial, featureFlags)
+        const best = etf!.symbol
+        const peer = second!.symbol
+        const answers = (symbol: string, req: V59XenonJevRequest) =>
+          makeV59Response(req, symbol === best ? HIGH_QUALITY : symbol === peer ? MID_QUALITY : BASE_QUALITY)
+        // The original 20bp move has faded to 2bp on just the leading leg.
+        const faded = short ? 100.18 : 100.02
+        const fixture = makeScaleFixture({ ...options, graceCloses: { [best]: faded } })
+        const batch = await buildCustomBatch(fixture, featureFlags, answers)
+        const target = await assertFundedShare(fixture, batch, featureFlags, peer, side)
+        expect(rollingEntryRejection(target, fixture.snapshot)).toBeUndefined()
+        expect(batch.calledSymbols).toEqual([first!.symbol, peer].toSorted())
+        expect(target.entryPlanRejections[best]).toBeUndefined()
+
+        const allFaded = makeScaleFixture({
+          ...options,
+          graceCloses: { [best]: faded, [peer]: faded, [first!.symbol]: faded },
+        })
+        const expired = await buildCustomBatch(allFaded, featureFlags, answers)
+        expect(expired.calledSymbols).toEqual([])
+        expect(Result.getOrThrow(decideJevEntry(expired.evidence, { featureFlags })).selectedSymbols).toEqual([])
       },
     )
 
