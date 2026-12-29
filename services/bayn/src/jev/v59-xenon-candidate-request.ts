@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
 import { isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import {
@@ -14,6 +15,7 @@ import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { MarketContextSchema, verifyXenonMarketContextAgainstEvidence } from './xenon-market-context'
+import { TapeContextSchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
@@ -45,6 +47,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
     marketContext: Schema.optionalKey(MarketContextSchema),
+    tapeContext: Schema.optionalKey(TapeContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -121,10 +124,20 @@ const extractXenonChartParameters = (
     if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
     }
+    if (context.featureInputs.marketContext !== undefined || context.featureInputs.tapeContext !== undefined) {
+      if (context.featureInputs.observedMarket === undefined)
+        return yield* Result.fail(
+          new JevContractError({ message: 'Market context requires an observed V60 PAPER entry' }),
+        )
+      const expectedMinute = context.tag.startsWith('P2_MID')
+        ? isRollingXenonMinute(context.originatingMinute)
+        : context.originatingMinute === (context.tag === 'F3_W1B_ETF' ? 29 : 1)
+      if (!expectedMinute)
+        return yield* Result.fail(
+          new JevContractError({ message: 'Supplemental facts require the matching observed Xenon window' }),
+        )
+    }
     if (context.featureInputs.marketContext !== undefined) {
-      if (!isV60PaperXenonProtocol(input.protocol) || context.featureInputs.observedMarket === undefined) {
-        return yield* Result.fail(new JevContractError({ message: 'Market context requires an observed V60 PAPER entry' }))
-      }
       const session = input.numericalState['session']
       const observedAt =
         typeof session === 'object' &&
