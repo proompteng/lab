@@ -2683,13 +2683,28 @@ const buildXenonAuditTestHarness = async () => {
     const pricing = (() => {
       if (target.selectedSymbols.length === 0) return snapshot
       const pricingQuery = Result.getOrThrow(
-        jevPricingQuery(draft, protocol, calendar, decidedAt, target.selectedSymbols, IntradaySnapshotPurpose.EntryPricing),
+        jevPricingQuery(
+          draft,
+          protocol,
+          calendar,
+          decidedAt,
+          target.selectedSymbols,
+          IntradaySnapshotPurpose.EntryPricing,
+        ),
       )
       const endMs = Date.parse(pricingQuery.rangeEndAt)
       const quotes = target.selectedSymbols.map((symbol) => {
         const quote = snapshot.latestQuotes[symbol]!
         const eventAt = new Date(endMs).toISOString()
-        return { ...quote, eventAt, ingestedAt: eventAt, bidPrice: 100.49, askPrice: 100.51, bidSize: 5_000, askSize: 5_000 }
+        return {
+          ...quote,
+          eventAt,
+          ingestedAt: eventAt,
+          bidPrice: 100.49,
+          askPrice: 100.51,
+          bidSize: 5_000,
+          askSize: 5_000,
+        }
       })
       const trades = target.selectedSymbols.flatMap((symbol) => {
         const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
@@ -2929,8 +2944,12 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
   expect(vetoOnProj.skippedEntries.every((s) => s.sleeve === 'JEV_V60')).toBe(true)
   expect(new Set(vetoOnProj.skippedEntries.map((s) => s.reason))).toContain(EntrySkipReason.JevVeto)
   expect(new Set(vetoOnProj.skippedEntries.map((s) => s.reason))).toContain(EntrySkipReason.BasketUnpaired)
-  const onSkipNotional = BigInt(vetoOnProj.skippedEntries.find((s) => s.symbol === vetoOn.firstSymbol)!.plannedNotionalMicros!)
-  const offSkipNotional = BigInt(vetoOffProj.skippedEntries.find((s) => s.symbol === vetoOff.firstSymbol)!.plannedNotionalMicros!)
+  const onSkipNotional = BigInt(
+    vetoOnProj.skippedEntries.find((s) => s.symbol === vetoOn.firstSymbol)!.plannedNotionalMicros!,
+  )
+  const offSkipNotional = BigInt(
+    vetoOffProj.skippedEntries.find((s) => s.symbol === vetoOff.firstSymbol)!.plannedNotionalMicros!,
+  )
   expect(onSkipNotional).toBe(offSkipNotional * 3n)
 
   // 2) Open-risk headroom boundary (~500bp held stop risk on the filled opening hedge leg):

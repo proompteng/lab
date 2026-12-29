@@ -54,11 +54,7 @@ import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } fro
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from './risk-policy'
 import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from './runtime-authority'
-import {
-  authorizeFinalBrokerSubmit,
-  makeExecutionProgram,
-  type ExecutionProgramDependencies,
-} from './runtime-program'
+import { authorizeFinalBrokerSubmit, makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
 const authorityGenerationHash = '1'.repeat(64)
@@ -1713,7 +1709,9 @@ describe('v60 PAPER research close-only authority end-to-end', () => {
   )
 
   const makeIsCloseOnlyIntent =
-    (closureIntentIds: ReadonlySet<string> = new Set()): NonNullable<ExecutionProgramDependencies['isCloseOnlyIntent']> =>
+    (
+      closureIntentIds: ReadonlySet<string> = new Set(),
+    ): NonNullable<ExecutionProgramDependencies['isCloseOnlyIntent']> =>
     (intentId, knownIntent) =>
       Effect.succeed(
         (knownIntent?.protection !== undefined && !isBracketProtection(knownIntent.protection)) ||
@@ -1746,10 +1744,7 @@ describe('v60 PAPER research close-only authority end-to-end', () => {
     return resolved
   }
 
-  const resolveGrantedSandboxAuthority = async (
-    limits: ExecutionCapitalLimits,
-    readGrantCalls: string[],
-  ) => {
+  const resolveGrantedSandboxAuthority = async (limits: ExecutionCapitalLimits, readGrantCalls: string[]) => {
     const grant = Result.getOrThrow(
       makeCapitalGrantRecord({
         schemaVersion: 'bayn.capital-grant.v2',

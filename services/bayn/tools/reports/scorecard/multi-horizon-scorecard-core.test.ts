@@ -2024,7 +2024,9 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
     ['JEV_V60', v60Hash, true],
     ['JEV_V59', v59Hash, false],
   ] as const) {
-    const card = Result.getOrThrow(buildScorecard({ intraday: [makeSession('2026-12-29', cohort, protocolHash, zeroEntry)] }))
+    const card = Result.getOrThrow(
+      buildScorecard({ intraday: [makeSession('2026-12-29', cohort, protocolHash, zeroEntry)] }),
+    )
     expect(card.intraday.slippage).toMatchObject({ cohort, strategyProtocol: protocolHash })
     expect(card).toHaveProperty('xenonDiagnostics')
     expect(card.protocolCohorts).toHaveLength(1)

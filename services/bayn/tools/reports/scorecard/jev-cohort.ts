@@ -283,7 +283,9 @@ export const summarizeJevProtocolCohorts = (
         ? settledValues.reduce<bigint>((sum, value) => sum + (value ?? 0n), 0n).toString()
         : null
       const groupProgram =
-        group.strategyProtocol !== null ? (jevProgramForHash(group.strategyProtocol) ?? fallbackProgram) : fallbackProgram
+        group.strategyProtocol !== null
+          ? (jevProgramForHash(group.strategyProtocol) ?? fallbackProgram)
+          : fallbackProgram
       const slippage =
         group.strategyProtocol !== null
           ? jevSlippage(cohortAudits, groupProgram)

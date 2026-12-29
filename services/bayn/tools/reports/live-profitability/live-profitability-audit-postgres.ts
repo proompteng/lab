@@ -59,7 +59,11 @@ import {
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
 import { isPaperRollingXenonProtocol } from '@/src/jev/xenon-rolling-flags'
-import { effectiveXenonRiskMultiplier, evaluateXenonPlanWithFullBasket, xenonEntryOrders } from '@/src/jev/xenon-signals'
+import {
+  effectiveXenonRiskMultiplier,
+  evaluateXenonPlanWithFullBasket,
+  xenonEntryOrders,
+} from '@/src/jev/xenon-signals'
 import { evaluateShortLiquidityGateV2 } from '@/src/jev/short-liquidity-gate'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
@@ -594,7 +598,12 @@ const extractXenonSkippedEntries = (
   decisionHash: string,
   target: Pick<
     JevEntryTarget,
-    'selectedSymbols' | 'entryPlanRejections' | 'decidedAt' | 'featureFlags' | 'sessionFills' | 'sessionClosedRoundTrips'
+    | 'selectedSymbols'
+    | 'entryPlanRejections'
+    | 'decidedAt'
+    | 'featureFlags'
+    | 'sessionFills'
+    | 'sessionClosedRoundTrips'
   > & {
     readonly evidence: { readonly observation: unknown; readonly batchPlan: unknown }
   },
