@@ -217,7 +217,7 @@ export const selectObservedP2Candidates = (input: {
   const approved = new Set(policy.candidateSymbols)
   const seen = new Set<string>()
   const validReturns: number[] = []
-  const benchmarks: ObservedOpportunity[] = []
+  const benchmarks: (ObservedOpportunity & { readonly needsBorrow: boolean })[] = []
   const opportunities: ObservedOpportunity[] = []
   const corePool: XenonObservedRankedCandidate[] = []
   const etfPool: XenonObservedRankedCandidate[] = []
@@ -261,24 +261,18 @@ export const selectObservedP2Candidates = (input: {
     if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
 
     const direction = Math.sign(retBps)
-    const sideTobUsd =
-      direction > 0
-        ? quote.askNotionalUsd
-        : direction < 0
-          ? quote.bidNotionalUsd
-          : Math.min(quote.bidNotionalUsd, quote.askNotionalUsd)
-    if (sideTobUsd < config.minObservedSideTobUsd || direction * driftBps < -config.maxAdverseQuoteDriftBps) continue
+    if (direction * driftBps < -config.maxAdverseQuoteDriftBps) continue
     const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
     if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
     if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
       continue
-    if (!pinned && eligibleCandidate !== undefined) {
-      const eligible =
-        direction === 0
-          ? eligibleCandidate(meta.symbol, 'LONG') || eligibleCandidate(meta.symbol, 'SHORT')
-          : eligibleCandidate(meta.symbol, direction > 0 ? 'LONG' : 'SHORT')
-      if (eligible !== true) continue
-    }
+    // A flat ETF can veto the basket. Prefer its LONG side when usable; otherwise its
+    // evidence depends on confirming SHORT eligibility just like a falling benchmark.
+    const eligible = (side: XenonOrderSide) =>
+      pinned || eligibleCandidate === undefined || eligibleCandidate(meta.symbol, side) === true
+    const long = direction >= 0 && quote.askNotionalUsd >= config.minObservedSideTobUsd && eligible('LONG')
+    const short = !long && direction <= 0 && quote.bidNotionalUsd >= config.minObservedSideTobUsd && eligible('SHORT')
+    if (!long && !short) continue
     const dv = dvol[si]
     const opportunity = {
       ...leg,
@@ -288,10 +282,10 @@ export const selectObservedP2Candidates = (input: {
       windowDollarVolumeUsd: stats.windowDollarVolumeUsd,
       pathEfficiency: stats.pathEfficiency,
       spreadBps: quote.spreadBps,
-      sideTobUsd,
+      sideTobUsd: long ? quote.askNotionalUsd : quote.bidNotionalUsd,
     }
     // A filled ETF retains its measured benchmark return, not a second entry or a new borrow requirement.
-    if (meta.cluster === 'BROAD_INDEX') benchmarks.push(opportunity)
+    if (meta.cluster === 'BROAD_INDEX') benchmarks.push({ ...opportunity, needsBorrow: short && !pinned })
     if (!pinned) opportunities.push(opportunity)
   }
 
@@ -303,13 +297,12 @@ export const selectObservedP2Candidates = (input: {
   const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
   const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
   const side = rqBps > 0 ? 1 : -1
-  // A negative benchmark can veto the entire provisional cut. Resolve its borrow and
-  // that of its possible substitutes before relying on that veto or a median fallback.
+  // Resolve the provisional benchmark and possible substitutes before trusting a veto or fallback.
   const shortEligibilitySymbols: string[] = []
-  if (rqBps < 0) {
+  if (benchmark?.needsBorrow === true) {
     for (const row of benchmarks) {
       if (pinnedSymbols?.has(row.sym) === true) break
-      if (row.retBps < 0) shortEligibilitySymbols.push(row.sym)
+      if (row.needsBorrow) shortEligibilitySymbols.push(row.sym)
     }
   }
   const admitted = Math.abs(rqBps) >= minBenchBps && universeMedianRetBps * side >= 0

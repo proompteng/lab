@@ -899,6 +899,23 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(weakFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
   })
 
+  test('a flat ETF needs depth and permission on the same side to count as evidence', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const quote = side === 'LONG' ? makeQuote(100, 1, 500, 50_000) : makeQuote(100, 1, 50_000, 500)
+      const s = baseScenario({ ret30Bps: { QQQ: 0, IWM: 30 }, quotes: { QQQ: quote } })
+      const input = { ...s, policy, symbols, observed: s }
+      const flat = selectObservedP2Candidates(input)
+      expect(flat.rqBps).toBe(0)
+      expect(flat.side).toBeNull()
+      expect(flat.shortEligibilitySymbols).toEqual(side === 'SHORT' ? ['QQQ'] : [])
+      const blocked = selectObservedP2Candidates({
+        ...input,
+        eligibleCandidate: (sym, proposed) => sym !== 'QQQ' || proposed !== side,
+      })
+      expect(blocked.rqBps).toBeCloseTo(30, 6)
+    }
+  })
+
   test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
     for (const dir of [1, -1] as const) {
       const s = baseScenario({

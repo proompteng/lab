@@ -36,6 +36,7 @@ import {
   prepareObservedBatchRequests,
   requestedCandidateSymbols,
   xenonTestSession,
+  type RawFixtureQuote,
 } from './xenon-observed.test-support'
 import {
   buildBatchResultForFixture,
@@ -1143,6 +1144,10 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
 
   const observedOptions = { featureFlags: OBSERVED_ON_FLAGS }
   const peerReturns: Readonly<Record<string, number>> = { QQQ: 35, IWM: 30, AMD: 110, MRVL: 95, META: 85, TSLA: 80 }
+  const tighterQqq = (quote: RawFixtureQuote, close: number) => {
+    const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+    return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+  }
 
   for (const side of ['LONG', 'SHORT'] as const) {
     const sign = side === 'LONG' ? 1 : -1
@@ -1175,10 +1180,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
         makeObservedEntryFixture({
           minute: filled ? 46 : 45,
           retFor: (symbol) => sign * (returns[symbol] ?? 5),
-          transformQuote: (quote, close) => {
-            const half = quote.symbol === 'IWM' ? 0.02 : 0.01
-            return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
-          },
+          transformQuote: tighterQqq,
           ...(filled
             ? {
                 heldPosition: { symbol: 'QQQ', side },
@@ -1478,6 +1480,24 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     const { events, batch } = await observedIntake(fixture)
     expect(events).toEqual(['snapshot', ['IWM', 'QQQ'], 'snapshot'])
     expect(batch.requestedSymbols).toEqual([])
+  })
+
+  test('resolves a flat benchmark when only its SHORT side could still veto the request', async () => {
+    const fixture = (sign: 1 | -1, shortable: boolean) =>
+      makeObservedEntryFixture({
+        minute: 45,
+        retFor: (symbol) => (symbol === 'QQQ' ? 0 : sign * (peerReturns[symbol] ?? 5)),
+        transformQuote: tighterQqq,
+        sessionStoppedSides: [{ symbol: 'QQQ', side: 'LONG', stoppedAt: at(40) }],
+        mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable } }),
+      })
+    const veto = await observedIntake(fixture(1, true))
+    expect(veto.events).toEqual(['snapshot', ['QQQ'], 'snapshot'])
+    expect(veto.batch.requestedSymbols).toEqual([])
+    const fallback = await observedIntake(fixture(-1, false))
+    expect(fallback.events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+    expect(fallback.batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    for (const { context } of fallback.batch.builtBySymbol.values()) expect(context.side).toBe('SHORT')
   })
 
   test('a weak provisional ETF does not hide SHORT peers when only the alternate benchmark can be borrowed', async () => {
