@@ -119,10 +119,6 @@
       "pattern": "^fast-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
-      "id": "shadow-worker-tests",
-      "pattern": "^shadow-worker-tests(?: \\(.*\\))?$"
-    },
-    {
       "id": "formal-verification",
       "pattern": "^formal-verification(?: \\(.*\\))?(?: /.*)?$"
     },
