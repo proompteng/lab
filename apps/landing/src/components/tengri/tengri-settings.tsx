@@ -288,8 +288,7 @@ function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
       {error && <p role="alert">This browser couldn’t save your instructions. Check site storage and try again.</p>}
       <h3>GitHub access</h3>
       <p>
-        Open Code review in chat to connect your workspace GitHub CLI account. You choose which comments and reviews to
-        submit to GitHub.
+        Open Code review in chat and choose Connect to GitHub. You decide when to post a comment or submit a review.
       </p>
     </form>
   )

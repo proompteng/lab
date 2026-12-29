@@ -9,7 +9,6 @@ import { TENGRI_UNARY_TIMEOUT_MS } from '@/lib/tengri/limits'
 import { Button, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Skeleton } from '@proompteng/design/ui'
 import {
   ArrowDown,
-  ArrowUp,
   ArrowUpRight,
   Blocks,
   Bug,
@@ -28,6 +27,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
+import { ComposerInput, ComposerSubmit, createComposerText, WithDraft } from './composer-input'
 import { CodexModelPicker, composerSelectMenuClass, composerSelectItemClass } from './composer-model'
 import { ReplyDraft } from './replies/context'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
@@ -278,7 +278,8 @@ function AgentChatView({
   const [resolvedAsyncQuestions, setResolvedAsyncQuestions] = useState<ReadonlyMap<string, ReadonlySet<string>>>(
     new Map(),
   )
-  const [prompt, setPrompt] = useState('')
+  const [composer] = useState(createComposerText)
+  const { set: setPrompt } = composer
   const [pageDraft, setPageDraft] = useState<boolean>()
   const [images, setImages] = useState<DraftImage[]>([])
   const imagesRef = useRef<DraftImage[]>([])
@@ -320,15 +321,18 @@ function AgentChatView({
   const lastScrollTop = useRef(0)
   const conversationContentRef = useRef<HTMLDivElement | null>(null)
   const promptRef = useRef<HTMLTextAreaElement | null>(null)
-  const appendSuggestion = useCallback((text: string) => {
-    setPrompt((current) => (current.trim() ? current.trimEnd() + '\n' + text : text))
-    requestAnimationFrame(() => {
-      const field = promptRef.current
-      if (!field) return
-      field.focus({ preventScroll: true })
-      field.setSelectionRange(field.value.length, field.value.length)
-    })
-  }, [])
+  const appendSuggestion = useCallback(
+    (text: string) => {
+      setPrompt((current) => (current.trim() ? current.trimEnd() + '\n' + text : text))
+      requestAnimationFrame(() => {
+        const field = promptRef.current
+        if (!field) return
+        field.focus({ preventScroll: true })
+        field.setSelectionRange(field.value.length, field.value.length)
+      })
+    },
+    [setPrompt],
+  )
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
@@ -384,7 +388,6 @@ function AgentChatView({
       run.state.phase === 'authorization_required' ||
       !(runTurnId && completedTurns.current.has(runTurnId))),
   )
-  const showStopAction = Boolean(activeTurnId || canStopRun) && !prompt.trim() && images.length === 0
   const runPhase = runPending ? run?.state.phase : undefined
   const sendBlocked =
     runPhase === 'authorization_required' || runPhase === 'needs_reconciliation' || runPhase === 'cancelling'
@@ -412,7 +415,7 @@ function AgentChatView({
       pageDraft,
       chatActive: responsePending || submitting || workspaceRuns.some((candidate) => !codexRunIsTerminal(candidate)),
       chatDraft: Boolean(
-        prompt || images.length || selectedElement || recoverableDrafts.length || draftsRef.current.size,
+        composer.get() || images.length || selectedElement || recoverableDrafts.length || draftsRef.current.size,
       ),
     },
     onDraft: draftInChat,
@@ -1179,41 +1182,6 @@ function AgentChatView({
     return () => observer.disconnect()
   }, [account?.authenticated, active, followingConversation, threadId, threadReady])
 
-  const resizePrompt = useCallback(() => {
-    const textarea = promptRef.current
-    if (!textarea) return
-    // Before the sidebar collapses, an empty field can measure the wrapped
-    // placeholder at a fraction of its final width. Let rows and min-height
-    // size it until there is a draft to measure.
-    if (!textarea.value) {
-      textarea.style.height = ''
-      return
-    }
-    const scrollTop = textarea.scrollTop
-    textarea.style.height = 'auto'
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`
-    // Measuring a capped draft must not reset the reader's position inside it.
-    textarea.scrollTop = scrollTop
-  }, [])
-
-  // Commit value and height together so wrapping never paints at the old height.
-  useLayoutEffect(() => {
-    resizePrompt()
-  }, [account?.authenticated, prompt, resizePrompt])
-
-  useEffect(() => {
-    const textarea = promptRef.current
-    if (!textarea) return
-    let width = textarea.clientWidth
-    const observer = new ResizeObserver(([entry]) => {
-      if (!entry || entry.contentRect.width === width) return
-      width = entry.contentRect.width
-      resizePrompt()
-    })
-    observer.observe(textarea)
-    return () => observer.disconnect()
-  }, [account?.authenticated, resizePrompt])
-
   const historyIds = useMemo(() => new Set(historyItems.map((item) => item.id)), [historyItems])
   const historyById = useMemo(() => new Map(historyItems.map((item) => [item.id, item])), [historyItems])
   const renderedEvents = useMemo(
@@ -1571,7 +1539,7 @@ function AgentChatView({
   }
 
   function currentDraft(): ChatDraft {
-    return { text: prompt, images: imagesRef.current, element: elementRef.current }
+    return { text: composer.get(), images: imagesRef.current, element: elementRef.current }
   }
 
   function restoreComposer(draft?: ChatDraft) {
@@ -1763,9 +1731,7 @@ function AgentChatView({
         setSubmittedPrompts((current) => current.filter((submitted) => submitted.id !== submissionId))
         return
       }
-      const draft = stillSelected
-        ? { ...currentDraft(), text: promptRef.current?.value ?? '' }
-        : draftsRef.current.get(submittedThread)
+      const draft = stillSelected ? currentDraft() : draftsRef.current.get(submittedThread)
       const restoreDraft = !hasDraft(draft)
       if (!submittedThread && !restoreDraft) {
         setRecoverableDrafts((current) => [...current, { id: submissionId, ...original }])
@@ -2111,7 +2077,7 @@ function AgentChatView({
     threadId && !threadReady && (!recoveryFailed || error instanceof AgentConnectionError),
   )
   const runObservationUnavailable = Boolean(activeRunsRecoveryFailure.current || runRecoveryFailure.current)
-  const showRecoveryStop = canStopRun && !showStopAction && Boolean(runStatus || runObservationUnavailable)
+  const showRecoveryStop = canStopRun && Boolean(runStatus || runObservationUnavailable)
   const threadPhases = new Map(
     workspaceRuns
       .filter((candidate) => !codexRunIsTerminal(candidate))
@@ -2268,17 +2234,19 @@ function AgentChatView({
             </Button>
           ) : null}
           {showRecoveryStop ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="size-7 shrink-0"
-              aria-label="Stop response"
-              disabled={interrupting}
-              onClick={() => void interruptTurn()}
-            >
-              <Square className="size-3 fill-current" aria-hidden="true" />
-            </Button>
+            <WithDraft composer={composer} hasImages={images.length > 0}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="size-7 shrink-0"
+                aria-label="Stop response"
+                disabled={interrupting}
+                onClick={() => void interruptTurn()}
+              >
+                <Square className="size-3 fill-current" aria-hidden="true" />
+              </Button>
+            </WithDraft>
           ) : null}
           {!sidebarOpen ? (
             <button
@@ -2521,13 +2489,12 @@ function AgentChatView({
                       }}
                     />
                   )}
-                  <textarea
-                    ref={promptRef}
+                  <ComposerInput
+                    composer={composer}
+                    promptRef={promptRef}
                     data-window-default-focus
                     aria-label={activeTurnId ? 'Steer the current turn' : 'Message your agent'}
                     disabled={replayRecovering || Boolean(threadId && !threadReady)}
-                    value={prompt}
-                    onChange={(event) => setPrompt(event.target.value)}
                     onPaste={(event) => {
                       const files = Array.from(event.clipboardData.items)
                         .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
@@ -2566,7 +2533,7 @@ function AgentChatView({
                             ? 'Steer the current turn…'
                             : 'Message your agent…'
                     }
-                    className="block max-h-40 min-h-12 w-full min-w-0 resize-none bg-transparent py-1 text-copy-14 text-zinc-100 outline-none placeholder:text-zinc-400 disabled:opacity-60"
+                    className="block field-sizing-content placeholder-shown:field-sizing-fixed max-h-40 min-h-12 w-full min-w-0 resize-none bg-transparent py-1 text-copy-14 text-zinc-100 outline-none placeholder:text-zinc-400 disabled:opacity-60"
                   />
                   {images.length ? (
                     <ul aria-label="Image attachments" className="flex flex-wrap gap-2 pt-2 pb-1">
@@ -2679,32 +2646,25 @@ function AgentChatView({
                     onRetry={() => setModelReload((version) => version + 1)}
                     selection={selection}
                   />
-                  <button
-                    type={showStopAction ? 'button' : 'submit'}
-                    aria-label={showStopAction ? 'Stop response' : activeTurnId ? 'Steer turn' : 'Send message'}
-                    disabled={
-                      showStopAction
-                        ? !canStopRun || interrupting
-                        : sendBlocked ||
-                          (Boolean(activeTurnId) && !runMatchesThread) ||
-                          (!prompt.trim() && !images.length) ||
-                          readingImages ||
-                          (Boolean(threadId) && !runRecovered) ||
-                          submitting ||
-                          interrupting ||
-                          replayRecovering ||
-                          (!activeTurnId && !canStartTurn) ||
-                          Boolean(threadId && !threadReady)
+                  <ComposerSubmit
+                    composer={composer}
+                    hasImages={images.length > 0}
+                    steering={Boolean(activeTurnId)}
+                    canStop={canStopRun}
+                    interrupting={interrupting}
+                    sendBlocked={
+                      sendBlocked ||
+                      (Boolean(activeTurnId) && !runMatchesThread) ||
+                      readingImages ||
+                      (Boolean(threadId) && !runRecovered) ||
+                      submitting ||
+                      interrupting ||
+                      replayRecovering ||
+                      (!activeTurnId && !canStartTurn) ||
+                      Boolean(threadId && !threadReady)
                     }
-                    onClick={showStopAction ? () => void interruptTurn() : undefined}
-                    className="mb-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-zinc-100 text-zinc-900 outline-none transition-[background-color,scale] duration-150 hover:bg-white motion-safe:enabled:active:scale-95 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:bg-zinc-800 disabled:text-zinc-500 motion-reduce:transition-none"
-                  >
-                    {showStopAction ? (
-                      <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                    ) : (
-                      <ArrowUp className="size-4" aria-hidden="true" />
-                    )}
-                  </button>
+                    onStop={() => void interruptTurn()}
+                  />
                 </div>
               </form>
             </div>

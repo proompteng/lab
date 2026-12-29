@@ -249,7 +249,12 @@
   color: #161619;
   font-weight: 530;
 }
+/* Radix places menus outside the desktop, where the page uses a different font. */
 .menu {
+  font-family: var(--font-geist-sans, system-ui);
+  font-weight: 400;
+  letter-spacing: normal;
+  -webkit-font-smoothing: antialiased;
   background: #232325;
   border: 1px solid #ffffff1c;
   box-shadow:
@@ -972,6 +977,9 @@ img.avatar {
   max-height: calc(100dvh - 36px);
   font-size: 14px;
 }
+.dialog:focus-visible {
+  outline: none;
+}
 .dialog::backdrop {
   background: #0007;
   backdrop-filter: blur(3px);
@@ -990,6 +998,23 @@ img.avatar {
 .dialog p {
   margin-top: 12px;
   color: #c4c4c9;
+}
+.connectionDetails {
+  margin-top: 12px;
+}
+.connectionDetails summary {
+  width: fit-content;
+  color: #d8d8dc;
+  font-size: 13px;
+  padding-block: 2px;
+}
+.connectionDetails summary::marker {
+  color: var(--muted);
+  font-size: 10px;
+}
+.connectionDetails p {
+  font-size: 13px;
+  margin-top: 8px;
 }
 .dialog footer {
   justify-content: flex-end;

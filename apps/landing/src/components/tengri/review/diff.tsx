@@ -20,7 +20,7 @@ import {
   WrapText,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReviewFile } from '@/lib/tengri/review-api'
 import { diffAnchor, githubPullUrl, reviewKey } from '@/lib/tengri/review-target'
 import { FileIcon } from '../workspace-tree'
@@ -35,7 +35,7 @@ import s from './diff.module.css'
 const noNotes: CommentThread[] = []
 const minWidthForDockedTree = 800
 
-function FilePatch({
+const FilePatch = memo(function FilePatch({
   file,
   split,
   query,
@@ -62,6 +62,10 @@ function FilePatch({
   const request = useRef<AbortController | null>(null)
   useEffect(() => () => request.current?.abort(), [])
   const patch = useMemo(() => parsePatch(file), [file])
+  const hunks = useMemo(
+    () => (split ? patch.hunks : patch.hunks.map((hunk) => ({ ...hunk, rows: unified(hunk.rows) }))),
+    [patch, split],
+  )
   const grouped = useMemo(() => {
     const map = new Map<string, CommentThread[]>()
     if (includeComments)
@@ -107,12 +111,14 @@ function FilePatch({
   return (
     <div className={s.patch} aria-label={'Changes in ' + file.filename}>
       {error && <p role="alert">{error}</p>}
-      {patch.hunks.map(({ rows, gap }, i) => (
+      {hunks.map(({ rows, gap }, i) => (
         <div key={i}>
           {gap && file.sha && <ContextGap gap={gap} {...props} />}
           <Rows
-            pairs={split ? rows : unified(rows)}
-            {...props}
+            pairs={rows}
+            file={file}
+            split={split}
+            query={query}
             selected={selection}
             focus={focus}
             notes={grouped}
@@ -123,7 +129,7 @@ function FilePatch({
       {patch.trailing && <ContextGap gap={patch.trailing} {...props} />}
     </div>
   )
-}
+})
 
 function FileTree({
   files,
@@ -242,6 +248,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
   }
   const split = sideBySide ?? width - (showTree && !compact ? 268 : 0) >= 680
   const term = query.trim().toLowerCase()
+  const highlight = useDeferredValue(term)
   const results = useMemo(
     () =>
       files?.filter((f) => !term || f.filename.toLowerCase().includes(term) || f.patch?.toLowerCase().includes(term)) ??
@@ -393,6 +400,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
         />
         <Menu
           label="Diff options"
+          align="start"
           items={[
             { label: 'Split view', icon: Columns2, checked: split, select: () => setSideBySide(true) },
             { label: 'Unified view', icon: Rows2, checked: !split, select: () => setSideBySide(false) },
@@ -487,6 +495,10 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
                       onClick={() => {
                         const next = toggled(viewed, path)
                         save(next.size ? prefix + JSON.stringify([...next]) : '')
+                        setCollapsed((current) => {
+                          if (current.has(path) === next.has(path)) return current
+                          return toggled(current, path)
+                        })
                       }}
                     />
                     <Menu
@@ -539,7 +551,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
                         key={file.sha ?? path}
                         file={file}
                         split={split}
-                        query={term}
+                        query={highlight}
                         focus={focus?.path === path ? focus : undefined}
                         notes={grouped.get(path) ?? noNotes}
                         includeComments={comments}

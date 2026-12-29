@@ -160,11 +160,12 @@ const server = createServer(
     const url = URL.parse(req.url, local)
     if (!url || url.origin !== local) return json(res, { error: 'Invalid preview URL' }, 400)
     const path = url.pathname
-    if (examples && req.method === 'GET' && (path === '/examples' || path === '/examples/versions')) {
+    if (examples && req.method === 'GET' && ['/examples', '/examples/review', '/examples/versions'].includes(path)) {
+      const thread = path === '/examples/review' ? 'review-basics' : examples.sampleThreads[0].id
       const target = path === '/examples/versions' ? '/#versions' : '/'
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
       res.end(
-        `<!doctype html><title>Tengri local examples</title><script>localStorage.setItem("tengri-thread:${sampleAgent.id}","${examples.sampleThreads[0].id}");location.replace("${target}")</script>`,
+        `<!doctype html><title>Tengri local examples</title><script>localStorage.setItem("tengri-thread:${sampleAgent.id}","${thread}");location.replace("${target}")</script>`,
       )
       return
     }

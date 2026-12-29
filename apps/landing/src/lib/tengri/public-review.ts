@@ -28,11 +28,10 @@ export async function publicReview(
       await response.body?.cancel()
       if (response.status === 404)
         return {
-          error:
-            'Pull request or resource not found. Check the link or connect workspace GitHub for private repositories.',
+          error: 'Pull request not found. Check the link or connect to GitHub for private repositories.',
         }
       if (response.status === 403 || response.status === 429)
-        return { error: 'Public GitHub access is limited. Connect workspace GitHub or try again later.' }
+        return { error: 'GitHub has temporarily limited requests. Connect to GitHub or try again later.' }
       return { error: 'GitHub could not load this review. Try again.' }
     }
     const reader = response.body.getReader()
