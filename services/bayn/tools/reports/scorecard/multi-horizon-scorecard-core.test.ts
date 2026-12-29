@@ -15,7 +15,13 @@ import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
-import { jevPrograms, xenonV59Protocols } from '@/tools/reports/scorecard/jev-cohort'
+import {
+  jevPrograms,
+  xenonStrategyProtocols,
+  xenonSystemOneProtocols,
+  xenonV59Protocols,
+  xenonV60Protocols,
+} from '@/tools/reports/scorecard/jev-cohort'
 import {
   buildScorecard,
   Gate,
@@ -1955,4 +1961,81 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
   const badDup = { ...d21, sessions: [{ ...d21.sessions[0]!, strategyProtocolHashes: [morningHash, morningHash] }] }
   expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badEmpty))).toBe(true)
   expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badDup))).toBe(true)
+})
+
+test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol lists and scorecards', () => {
+  const v58Hash = jevPrograms.JEV_V58.strategyProtocol
+  const v59Hash = jevPrograms.JEV_V59.strategyProtocol
+  const v60Hash = jevPrograms.JEV_V60.strategyProtocol
+
+  expect(xenonV59Protocols).toHaveLength(4)
+  expect(xenonV59Protocols).toContain(v59Hash)
+  expect(xenonV59Protocols).not.toContain(v60Hash)
+  expect(xenonV60Protocols).toEqual([v60Hash])
+  expect(xenonSystemOneProtocols).toEqual([...xenonV59Protocols, v60Hash])
+  expect(xenonStrategyProtocols).toEqual([v58Hash, ...xenonSystemOneProtocols])
+
+  const makeDate = (date: string) => ({
+    date,
+    openAt: at(date, '14:30:00.000000000'),
+    closeAt: at(date, '21:00:00.000'),
+  })
+  const makeSession = (date: string, cohort: 'JEV_V59' | 'JEV_V60', protocolHash: string, zeroEntry = false) => {
+    const base = report(makeDate(date), zeroEntry ? '0' : '14180000', cohort, 'NVDA', 119)
+    const s = base.sessions[0]!
+    return {
+      ...base,
+      sessions: [
+        {
+          ...s,
+          strategyProtocolHashes: [protocolHash],
+          ...(zeroEntry
+            ? {
+                entries: [],
+                bySleeve: [],
+                bySymbol: [],
+                metrics: {
+                  ...s.metrics,
+                  fills: 0,
+                  entries: 0,
+                  realizedMicros: '0',
+                  directFeesMicros: '0',
+                  unallocatedPostedFeesMicros: '0',
+                  netRealizedMicros: '0',
+                  tradedNotionalMicros: '0',
+                  entryFillRate: null,
+                  entryFullFillRate: null,
+                  collarMissRate: null,
+                  entryVsSignal: { samples: 0, meanBps: null, medianBps: null },
+                  entryVsReference: { samples: 0, meanBps: null, medianBps: null },
+                  entryVsLimit: { samples: 0, meanBps: null, medianBps: null },
+                  roundTrip: { samples: 0, meanBps: null, medianBps: null },
+                  unmeasuredRoundTrips: 0,
+                },
+              }
+            : {}),
+        },
+      ],
+    }
+  }
+
+  for (const [cohort, protocolHash, zeroEntry] of [
+    ['JEV_V60', v60Hash, false],
+    ['JEV_V60', v60Hash, true],
+    ['JEV_V59', v59Hash, false],
+  ] as const) {
+    const card = Result.getOrThrow(buildScorecard({ intraday: [makeSession('2026-12-29', cohort, protocolHash, zeroEntry)] }))
+    expect(card.intraday.slippage).toMatchObject({ cohort, strategyProtocol: protocolHash })
+    expect(card).toHaveProperty('xenonDiagnostics')
+    expect(card.protocolCohorts).toHaveLength(1)
+    expect(card.protocolCohorts?.[0]).toMatchObject({ cohort, strategyProtocol: protocolHash })
+  }
+
+  const mixed = buildScorecard({
+    intraday: [makeSession('2026-12-28', 'JEV_V59', v59Hash), makeSession('2026-12-29', 'JEV_V60', v60Hash)],
+  })
+  expect(Result.isFailure(mixed)).toBe(true)
+  if (Result.isFailure(mixed)) {
+    expect(Redacted.value(mixed.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
 })

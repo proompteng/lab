@@ -2,6 +2,7 @@ import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
+import { jevProtocolVersionsWithCapability } from '@/src/jev/protocol-registry'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
@@ -58,6 +59,14 @@ const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
+export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+const xenonAuditSleeveSet = new Set<string>(
+  jevProtocolVersionsWithCapability('xenon').flatMap((version) => {
+    const sleeve = jevAuditSleeve(version)
+    return sleeve === undefined ? [] : [sleeve]
+  }),
+)
+export const isXenonAuditSleeve = (sleeve: string): sleeve is XenonAuditSleeve => xenonAuditSleeveSet.has(sleeve)
 
 export const XenonEntryTagSchema = Schema.Literals([
   'F1_MEGA_HEDGE',
