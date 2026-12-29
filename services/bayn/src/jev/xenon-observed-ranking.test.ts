@@ -7,7 +7,8 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { TechnicalReadiness } from '../market-data/features/technical-contract'
 import type { IntradayBar } from '../market-data/intraday/model'
 import { quantityScale } from '../quantity'
-import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
+import { JevCandidatePlanStatus, JevEntryExclusion, prepareJevBatchPlan } from './batch'
+import { prepareJevEvaluationRequest } from './evidence'
 import { decideJevEntry } from './decision'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
@@ -1137,6 +1138,135 @@ const LONG_LEADER_RET_FOR = (symbol: string) =>
 
 describe('observed P2 peer replacement end-to-end through Jev', () => {
   const shortRetFor = (symbol: string) => -LONG_LEADER_RET_FOR(symbol)
+
+  const observedOptions = { featureFlags: OBSERVED_ON_FLAGS }
+  const peerReturns: Readonly<Record<string, number>> = { QQQ: 35, IWM: 30, AMD: 110, MRVL: 95, META: 85, TSLA: 80 }
+
+  for (const side of ['LONG', 'SHORT'] as const) {
+    const sign = side === 'LONG' ? 1 : -1
+
+    test(`revalidates tight ${side} quotes against actual trades before the Jev cut and replays the replacements`, async () => {
+      const fixture = makeObservedEntryFixture({
+        minute: 45,
+        retFor: (symbol) => sign * (peerReturns[symbol] ?? 5),
+        tradePrice: (symbol, _, close) => (['AMD', 'META', 'QQQ'].includes(symbol) ? close * 1.01 : close),
+      })
+      const batch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS)
+      expect(batch.plan.candidates.map((c) => c.symbol)).toEqual([...v52CandidateSymbols])
+      expect(batch.calledSymbols.toSorted()).toEqual(['IWM', 'MRVL', 'TSLA'])
+      for (const request of batch.requestsBySymbol.values()) {
+        expect(request.state.candidate).toMatchObject({ direction: side })
+        expect(lintV59XenonJevRequest(request)).toEqual([])
+      }
+      const replay = Result.getOrThrow(
+        reproduceJevTradingSignalBatchEvidence(fixture.observation.payload, batch.evidence.batchPlan, observedOptions),
+      )
+      expect(replay.plan.batchId).toBe(batch.plan.batchId)
+      const decision = Result.getOrThrow(decideJevEntry(batch.evidence, observedOptions))
+      expect(decision.selectedSymbols).toEqual(['MRVL'])
+      expect(sign * decision.targetWeights['MRVL']!).toBeGreaterThan(0)
+    })
+
+    test(`checks ${side} grace drift at the refreshed price without moving the signal origin`, () => {
+      const refreshed = (symbol: string, price: number) => (symbol === 'AMD' ? price * (1 + sign * 0.003) : price)
+      const fixture = makeObservedEntryFixture({
+        minute: 46,
+        closeAtMinute: (symbol, t, origin) => {
+          const progress = Math.min(1, Math.max(0, (t - origin + 30) / 30))
+          const price = 100 + (sign * (peerReturns[symbol] ?? 5) * progress) / 100
+          return t > origin ? refreshed(symbol, price) : price
+        },
+        transformQuote: (quote, close) => {
+          const price = refreshed(quote.symbol, close)
+          return { ...quote, bidPrice: price - 0.01, askPrice: price + 0.01, bidSize: 500, askSize: 700 }
+        },
+        tradePrice: (symbol, _, close) => refreshed(symbol, close),
+      })
+      const batch = prepareObservedBatchRequests(fixture, observedOptions)
+      expect(batch.requestedSymbols).toEqual(['META', 'MRVL', 'QQQ'])
+      expect(batch.builtBySymbol.get('MRVL')?.context.side).toBe(side)
+    })
+
+    test(`every approved name can win its cluster and reach a signed ${side} Jev request`, () => {
+      const inCluster = (cluster: string) =>
+        v52CandidateSymbols.filter((s) => portfolioRiskClusterForSymbol(s) === cluster)
+      const semis = inCluster('SEMICONDUCTORS')
+      const megas = inCluster('MEGACAP_TECH')
+      const etfs = inCluster('BROAD_INDEX')
+      const requested = new Set<string>()
+      for (const [i, semi] of semis.entries()) {
+        const mega = megas[i % megas.length]!
+        const etf = etfs[i % etfs.length]!
+        const fixture = makeObservedEntryFixture({
+          minute: 45,
+          retFor: (symbol) => sign * (symbol === semi ? 110 : symbol === mega ? 95 : symbol === etf ? 40 : 15),
+        })
+        const batch = prepareObservedBatchRequests(fixture, observedOptions)
+        expect(batch.requestedSymbols).toEqual([semi, mega, etf].sort())
+        for (const [symbol, { context, jevRequest }] of batch.builtBySymbol) {
+          expect(jevRequest.state.candidate).toMatchObject({ direction: side })
+          expect(context.featureInputs.side).toBe(side)
+          expect(sign * context.featureInputs.rawSignalValue).toBeGreaterThan(0)
+          expect(context.featureInputs.observedMarket).toBeDefined()
+          requested.add(symbol)
+        }
+      }
+      expect([...requested].sort()).toEqual([...v52CandidateSymbols])
+    }, 30_000)
+  }
+
+  test('does not promote a weaker name when no candidate can be priced', () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: LONG_LEADER_RET_FOR,
+      tradePrice: (_symbol, _minute, close) => close * 1.01,
+    })
+    expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([])
+  })
+
+  test('legacy reproduction cannot bypass observed P2 pricing even with a correctly sealed request', () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: (symbol) => (symbol === 'AMD' ? 110 : symbol === 'QQQ' || symbol === 'IWM' ? 12 : 5),
+      tradePrice: (symbol, _, close) => (symbol === 'AMD' ? close * 1.01 : close),
+    })
+    const { plan, requestedSymbols } = prepareObservedBatchRequests(fixture, observedOptions)
+    expect(requestedSymbols).toEqual([])
+    const { entryInput } = buildObservedCandidateRequest(fixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { batchId: _batchId, questionSetHash: _questionSetHash, candidates, ...binding } = plan
+    const { cycleId, authorityGenerationHash, snapshotId, observedAt, expiresAt } = binding
+    const request = Result.getOrThrow(
+      prepareJevEvaluationRequest(
+        {
+          schemaVersion: 'bayn.jev-evaluation-request.v3',
+          cycleId,
+          authorityGenerationHash,
+          snapshotId,
+          observedAt,
+          expiresAt,
+          symbol: 'AMD',
+        },
+        entryInput,
+      ),
+    )
+    const unfiltered = Result.getOrThrow(
+      prepareJevBatchPlan(
+        binding,
+        candidates
+          .filter((candidate) => candidate.status === JevCandidatePlanStatus.Excluded)
+          .map((candidate) =>
+            candidate.symbol === 'AMD'
+              ? { symbol: 'AMD', status: JevCandidatePlanStatus.Requested, request }
+              : candidate,
+          ),
+      ),
+    )
+    const payload = fixture.observation.payload
+    expect({
+      request: Result.isFailure(reproduceJevRequestFromObservation(request.request, payload, observedOptions)),
+      batch: Result.isFailure(reproduceJevTradingSignalBatchEvidence(payload, unfiltered.plan, observedOptions)),
+    }).toEqual({ request: true, batch: true })
+  })
 
   test('adverse LONG reentry promotes next qualifying cluster peer through Jev and replays identically', async () => {
     const fixture = makeObservedEntryFixture({ minute: 180, retFor: LONG_LEADER_RET_FOR })

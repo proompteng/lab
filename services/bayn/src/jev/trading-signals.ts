@@ -1,6 +1,10 @@
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { hasCompleteObstructionWindow } from './target-obstruction'
-import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+import {
+  equityMacroContext,
+  shortLiquidityGatePolicyForProtocol,
+  tradeAnchoredEntryPolicyForProtocol,
+} from './v47-equity-policy'
 import {
   hasEquityShortProtocol,
   isJevProtocolV58,
@@ -17,11 +21,14 @@ import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
   originatingXenonDecisionMinute,
+  xenonDecisionWindow,
   xenonEntryOrdersWithFeatures,
   type XenonCandidateFeatureContext,
   type XenonSignalOptions,
 } from './xenon-signals'
-import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
+import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
+import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
+import { priceXenonEntry } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { tapeContextForCandidate } from './xenon-tape-context'
@@ -980,6 +987,71 @@ const withResolvedSessionRoundTrips = (
   sessionClosedRoundTrips: closedRoundTrips,
 })
 
+const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
+  if (!isV60PaperXenonProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
+    return false
+  const window = xenonDecisionWindow(observation.snapshot.manifest, observation.protocol, 2)
+  return (
+    Result.isSuccess(window) &&
+    window.success.originatingMinute !== null &&
+    isRollingXenonMinute(window.success.originatingMinute, window.success.totalMinutes)
+  )
+}
+
+const pricedP2Sides = (
+  observation: XenonLiveSignalObservation,
+  index: SignalIndex,
+  symbol: string,
+  minute: number,
+  originatingMinute: number,
+) =>
+  Result.gen(function* () {
+    const { protocol, snapshot } = observation
+    const bars = indexedBarsBySymbol(snapshot, index).get(symbol)?.byEventMs
+    const origin = bars?.get(index.rangeStartMs + originatingMinute * 60_000)
+    const lastBar = bars?.get(index.rangeEndMs - 60_000)
+    const sides: XenonOrderSide[] = []
+    if (
+      origin?.final !== true ||
+      lastBar?.final !== true ||
+      !Number.isFinite(origin.close) ||
+      origin.close <= 0 ||
+      !Number.isFinite(lastBar.close) ||
+      lastBar.close <= 0
+    )
+      return sides
+    const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(protocol)
+    const tradeAnchoredEntryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
+    if (!isTradeAnchoredEntryPolicyV2(tradeAnchoredEntryPolicy)) return sides
+    const stopBps =
+      portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX'
+        ? defaultXenonIntradayCorePolicy.etfStopBps
+        : defaultXenonIntradayCorePolicy.p2StopBps
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const price = yield* priceXenonEntry({
+        symbol,
+        side,
+        protocol,
+        snapshot,
+        lastBar,
+        minute,
+        originatingMinute,
+        stopBps,
+        originatingBarCloseMicros: usdToMicros(origin.close),
+        options: {
+          tradeAnchoredEntryPolicy,
+          ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
+        },
+      }).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: `Cannot price observed P2 candidate ${symbol}`, cause }),
+        ),
+      )
+      if (price !== null) sides.push(side)
+    }
+    return sides
+  })
+
 export const resolveXenonV59LiveSignalOptions = (
   observation: XenonLiveSignalObservation,
   index: SignalIndex = signalIndexFor(observation.snapshot),
@@ -1043,21 +1115,14 @@ export const resolveXenonV59LiveSignalOptions = (
         : undefined
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
-    const marketEligible = new Map<string, boolean>()
+    const observedP2 = usesObservedP2(observation, options)
+    const marketEligible = new Map<string, readonly XenonOrderSide[]>()
 
     for (const symbol of manifest.candidateSymbols ?? protocol.candidateSymbols) {
-      if (filledSet.has(symbol)) {
-        marketEligible.set(symbol, true)
+      if (filledSet.has(symbol)) continue
+      if (concurrentCapacityReached || heldSymbols?.has(symbol) === true || index.exclusionsBySymbol.has(symbol))
         continue
-      }
-      if (concurrentCapacityReached || heldSymbols?.has(symbol) === true || index.exclusionsBySymbol.has(symbol)) {
-        marketEligible.set(symbol, false)
-        continue
-      }
-      if (snapshot.latestQuotes[symbol] === undefined) {
-        marketEligible.set(symbol, false)
-        continue
-      }
+      if (snapshot.latestQuotes[symbol] === undefined) continue
       const entryExclusion = yield* jevTradeAnchoredQuoteExclusion({ snapshot, symbol, policy: entryPolicy }).pipe(
         Result.mapError((cause) =>
           cause instanceof JevContractError
@@ -1065,14 +1130,15 @@ export const resolveXenonV59LiveSignalOptions = (
             : new JevContractError({ message: `Cannot evaluate Xenon quote eligibility for ${symbol}`, cause }),
         ),
       )
-      if (entryExclusion !== null) {
-        marketEligible.set(symbol, false)
-        continue
-      }
-      marketEligible.set(
-        symbol,
-        hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index),
+      if (
+        entryExclusion !== null ||
+        !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index)
       )
+        continue
+      const sides = observedP2
+        ? yield* pricedP2Sides(observation, index, symbol, signalMinute, originatingMinute)
+        : (['LONG', 'SHORT'] as const)
+      if (sides.length > 0) marketEligible.set(symbol, sides)
     }
 
     const isV60 = isJevProtocolV60(protocol)
@@ -1086,7 +1152,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const shortEligibility = observation.equityShortEligibility
 
     const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean => {
-      if (marketEligible.get(symbol) !== true) return false
+      if (marketEligible.get(symbol)?.includes(side) !== true) return false
       if (isV60) {
         if (
           cooldownWindow !== undefined &&
@@ -1128,7 +1194,7 @@ export const resolveXenonV59LiveSignalOptions = (
         filledSet.has(symbol)
           ? true
           : side === undefined
-            ? marketEligible.get(symbol) === true
+            ? marketEligible.has(symbol)
             : isSymbolSideEligible(symbol, side),
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
