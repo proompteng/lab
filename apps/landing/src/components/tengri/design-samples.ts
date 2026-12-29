@@ -40,6 +40,7 @@ export function sampleResponse(action: TengriAction) {
     case 'codex-account':
     case 'codex-login-status':
     case 'active-codex-runs':
+    case 'workspace-versions':
     case 'find-preview-apps':
       break
     default:

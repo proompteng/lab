@@ -270,4 +270,185 @@ describe('armed native protection IEX stop confirmation', () => {
     )
     expect(armedNativeProtectionRequiresStopCancellation(profitTarget, plan)).toBe(true)
   })
+
+  test('confirms gap-through past stopLimitPriceMicros when fresh IEX executable side and broker mark both blow past limit', () => {
+    const withBrokerMark = (target: ReturnType<typeof buildLongStopTarget>['target'], marketPriceMicros: bigint) => {
+      const portfolio = target.evidence.portfolio
+      const prev = portfolio.brokerState
+      const positions = prev.positions.map((pos) => {
+        const qty = BigInt(pos.quantityAtoms)
+        const value = (qty * marketPriceMicros) / 1_000_000_000n
+        const basis = BigInt(pos.costBasisMicros)
+        return {
+          ...pos,
+          marketPriceMicros: marketPriceMicros.toString(),
+          marketValueMicros: value.toString(),
+          unrealizedPnlMicros: (value - basis).toString(),
+        }
+      })
+      const nextState = { ...prev, positions }
+      const hash = Result.getOrThrow(reconciledStateHash(nextState))
+      const nextPortfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          ...portfolio,
+          brokerState: {
+            ...nextState,
+            reconciliation: { ...prev.reconciliation, expectedHash: hash, observedHash: hash },
+          },
+        }),
+      )
+      return {
+        ...target,
+        evidence: {
+          ...target.evidence,
+          portfolio: nextPortfolio,
+        },
+      }
+    }
+
+    // LONG: bid gaps strictly below stopLimit while ask stays wide above stop (or askSize=0).
+    const longBase = buildLongStopTarget((_bid, stopPrice) => ({
+      bidPrice: stopPrice - 1.5,
+      askPrice: stopPrice + 1.5,
+      bidSize: 100,
+      askSize: 0,
+    }))
+    const longStopLimitMicros = BigInt(longBase.plan.levels.stopLimitPriceMicros)
+    const longGappedTarget = withBrokerMark(longBase.target, longStopLimitMicros - 500_000n)
+    expect(armedNativeProtectionRequiresStopCancellation(longGappedTarget, longBase.plan)).toBe(true)
+
+    const longQty = BigInt(longBase.plan.maximumQuantityAtoms)
+    expect(
+      decidePositionProtection({
+        plan: longBase.plan,
+        entry: { _tag: 'Settled' },
+        protection: {
+          _tag: 'Armed',
+          intentId: 'native-long-stop',
+          method: 'BRACKET',
+          quantityAtoms: longQty,
+          stopPriceMicros: BigInt(longBase.plan.levels.stopPriceMicros),
+          stopLimitPriceMicros: longStopLimitMicros,
+          profitLimitPriceMicros: BigInt(longBase.plan.levels.profitLimitPriceMicros),
+        },
+        quantityAtoms: longQty,
+        exitDue: false,
+        exitTarget: longGappedTarget,
+        observedAt: longGappedTarget.observedAt,
+      }),
+    ).toEqual({ _tag: 'CancelProtection', intentId: 'native-long-stop' })
+
+    // Adaptive stop-limit override tighter/wider than static plan.levels.stopLimitPriceMicros.
+    const adaptiveLongLimit = longStopLimitMicros - 200_000n
+    const adaptiveLongTarget = withBrokerMark(longBase.target, adaptiveLongLimit - 10_000n)
+    const longBidInsideAdaptive = buildLongStopTarget(() => ({
+      bidPrice: Number(adaptiveLongLimit) / 1_000_000,
+      askPrice: Number(longBase.plan.levels.stopPriceMicros) / 1_000_000 + 1.0,
+      bidSize: 100,
+      askSize: 100,
+    }))
+    const longBidInsideAdaptiveWithMark = withBrokerMark(longBidInsideAdaptive.target, adaptiveLongLimit - 10_000n)
+    expect(
+      armedNativeProtectionRequiresStopCancellation(longBidInsideAdaptiveWithMark, longBase.plan, adaptiveLongLimit),
+    ).toBe(false)
+    expect(armedNativeProtectionRequiresStopCancellation(adaptiveLongTarget, longBase.plan, adaptiveLongLimit)).toBe(
+      true,
+    )
+
+    // Negative controls LONG: broker mark safe, OR IEX bid at/above stopLimit, OR IEX bidSize=0.
+    const longSafeMark = withBrokerMark(longBase.target, longStopLimitMicros)
+    expect(armedNativeProtectionRequiresStopCancellation(longSafeMark, longBase.plan)).toBe(false)
+    const longBidRecovered = buildLongStopTarget(() => ({
+      bidPrice: Number(longStopLimitMicros) / 1_000_000,
+      askPrice: Number(longBase.plan.levels.stopPriceMicros) / 1_000_000 + 1.0,
+      bidSize: 100,
+      askSize: 100,
+    }))
+    expect(
+      armedNativeProtectionRequiresStopCancellation(
+        withBrokerMark(longBidRecovered.target, longStopLimitMicros - 500_000n),
+        longBase.plan,
+      ),
+    ).toBe(false)
+    const longTrigger = longGappedTarget.evidence.trigger
+    if (longTrigger.reason !== JevExitReason.ProtectiveStop) throw new Error('Expected protective stop trigger')
+    const longZeroBidSize = {
+      ...longGappedTarget,
+      evidence: {
+        ...longGappedTarget.evidence,
+        trigger: {
+          ...longTrigger,
+          rows: {
+            ...longTrigger.rows,
+            quotes: longTrigger.rows.quotes.map((row) => ({ ...(row as Record<string, unknown>), bid_size: 0 })),
+          },
+        },
+      },
+    }
+    expect(armedNativeProtectionRequiresStopCancellation(longZeroBidSize, longBase.plan)).toBe(false)
+
+    // SHORT: ask gaps strictly above stopLimit while bid stays wide below stop (or bidSize=0).
+    const shortBase = buildShortStopTarget((stopPrice) => ({
+      bidPrice: stopPrice - 1.5,
+      askPrice: stopPrice + 1.5,
+      bidSize: 0,
+      askSize: 100,
+    }))
+    const shortStopLimitMicros = BigInt(shortBase.plan.levels.stopLimitPriceMicros)
+    const shortGappedTarget = withBrokerMark(shortBase.target, shortStopLimitMicros + 500_000n)
+    expect(armedNativeProtectionRequiresStopCancellation(shortGappedTarget, shortBase.plan)).toBe(true)
+
+    const shortQty = BigInt(shortBase.plan.maximumQuantityAtoms)
+    expect(
+      decidePositionProtection({
+        plan: shortBase.plan,
+        entry: { _tag: 'Settled' },
+        protection: {
+          _tag: 'Armed',
+          intentId: 'native-short-stop',
+          method: 'BRACKET',
+          quantityAtoms: shortQty,
+          stopPriceMicros: BigInt(shortBase.plan.levels.stopPriceMicros),
+          stopLimitPriceMicros: shortStopLimitMicros,
+          profitLimitPriceMicros: BigInt(shortBase.plan.levels.profitLimitPriceMicros),
+        },
+        quantityAtoms: -shortQty,
+        exitDue: false,
+        exitTarget: shortGappedTarget,
+        observedAt: shortGappedTarget.observedAt,
+      }),
+    ).toEqual({ _tag: 'CancelProtection', intentId: 'native-short-stop' })
+
+    // Negative controls SHORT: broker mark safe, OR IEX ask at/below stopLimit, OR IEX askSize=0.
+    const shortSafeMark = withBrokerMark(shortBase.target, shortStopLimitMicros)
+    expect(armedNativeProtectionRequiresStopCancellation(shortSafeMark, shortBase.plan)).toBe(false)
+    const shortAskRecovered = buildShortStopTarget(() => ({
+      bidPrice: Number(shortBase.plan.levels.stopPriceMicros) / 1_000_000 - 1.0,
+      askPrice: Number(shortStopLimitMicros) / 1_000_000,
+      bidSize: 100,
+      askSize: 100,
+    }))
+    expect(
+      armedNativeProtectionRequiresStopCancellation(
+        withBrokerMark(shortAskRecovered.target, shortStopLimitMicros + 500_000n),
+        shortBase.plan,
+      ),
+    ).toBe(false)
+    const shortTrigger = shortGappedTarget.evidence.trigger
+    if (shortTrigger.reason !== JevExitReason.ProtectiveStop) throw new Error('Expected protective stop trigger')
+    const shortZeroAskSize = {
+      ...shortGappedTarget,
+      evidence: {
+        ...shortGappedTarget.evidence,
+        trigger: {
+          ...shortTrigger,
+          rows: {
+            ...shortTrigger.rows,
+            quotes: shortTrigger.rows.quotes.map((row) => ({ ...(row as Record<string, unknown>), ask_size: 0 })),
+          },
+        },
+      },
+    }
+    expect(armedNativeProtectionRequiresStopCancellation(shortZeroAskSize, shortBase.plan)).toBe(false)
+  })
 })

@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { executionCloseRecoveryExpiry, isContinuousMarket, regularEquitySessions } from '../market-hours'
+import { protectionReleaseCommitDeadlineAt } from '../execution/protection-close-basis'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { currentUtcInstant } from '../time'
@@ -265,10 +266,13 @@ const makeStore = Effect.gen(function* () {
         return
       }
       const now = yield* currentUtcInstant
+      const commitDeadlineAt =
+        release === undefined ? target.commitDeadlineAt : protectionReleaseCommitDeadlineAt(target, release.checkedAt)
       if (
         closure.document.replanGenerationHash !== undefined ||
         now < closure.createdAt ||
-        now >= target.commitDeadlineAt
+        commitDeadlineAt === undefined ||
+        now >= commitDeadlineAt
       )
         return yield* storeError('bind', 'invariant', 'The initial Jev exit evidence expired before durable commitment')
       yield* verifyJevPortfolioSources(sql, closure.cycleId, target.evidence.portfolio)

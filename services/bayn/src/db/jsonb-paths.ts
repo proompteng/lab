@@ -126,11 +126,13 @@ export const ClosureDocumentPaths = {
   orderedIntentIds: ['document', 'orderedIntentIds'],
   submissionCutoffAt: ['document', 'submissionCutoffAt'],
   commitDeadlineAt: ['document', 'strategyDecision', 'commitDeadlineAt'],
+  strategyProtocolMaximumQuoteAgeMs: ['document', 'strategyDecision', 'evidence', 'protocol', 'maximumQuoteAgeMs'],
   strategyDecisionHash: ['document', 'bindings', 'strategyDecisionHash'],
   firstDeltaRiskDecisionId: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'decisionId'],
   maximumInputAgeMs: ['document', 'plannerInput', 'maximumInputAgeMs'],
   protectionClose: ['document', 'plannerInput', 'protectionClose'],
   protectionCloseProofId: ['document', 'plannerInput', 'protectionClose', 'proofId'],
+  protectionCloseCheckedAt: ['document', 'plannerInput', 'protectionClose', 'checkedAt'],
   strategySchemaVersion: ['document', 'strategyDecision', 'schemaVersion'],
   strategyExitReason: ['document', 'strategyDecision', 'reason'],
 } as const satisfies Record<string, JsonbPathSegments>

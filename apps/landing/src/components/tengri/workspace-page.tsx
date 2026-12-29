@@ -28,8 +28,20 @@ function readDraft(key: string): PageDraft {
   return blank
 }
 
-export function WorkspacePage({ agentId }: { agentId: string }) {
-  const key = 'tengri:page-draft:' + agentId
+function pageDraftKey(agentId: string) {
+  return 'tengri:page-draft:' + agentId
+}
+
+export function hasStoredPageDraft(agentId: string) {
+  try {
+    return Boolean(sessionStorage.getItem(pageDraftKey(agentId)))
+  } catch {
+    return false
+  }
+}
+
+export function WorkspacePage({ agentId, onDirty }: { agentId: string; onDirty: (dirty: boolean) => void }) {
+  const key = pageDraftKey(agentId)
   const [draft, setDraft] = useState(() => readDraft(key))
   const [view, setView] = useState(false)
   const [saved, setSaved] = useState(false)
@@ -39,6 +51,7 @@ export function WorkspacePage({ agentId }: { agentId: string }) {
   const title = useRef<HTMLInputElement>(null)
   const path = pagePath(draft.title)
   useEffect(() => {
+    onDirty(!saved && Boolean(draft.content || draft.title))
     try {
       if (saved || (!draft.content && !draft.title)) sessionStorage.removeItem(key)
       else sessionStorage.setItem(key, JSON.stringify(draft))
@@ -46,7 +59,7 @@ export function WorkspacePage({ agentId }: { agentId: string }) {
     } catch {
       setLocalError(true)
     }
-  }, [key, draft, saved])
+  }, [key, draft, saved, onDirty])
   function update(next: PageDraft) {
     setError('')
     setSaved(false)
