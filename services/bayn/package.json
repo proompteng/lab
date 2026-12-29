@@ -36,7 +36,7 @@
     "tsc:all": "find ../../node_modules/.bun -path '*/@effect/tsgo-*/lib/tsc*' -type f ! -name '*.json' -exec chmod +x {} + 2>/dev/null || true; \"$(bun node_modules/@effect/tsgo/dist/effect-tsgo.js get-exe-path)\" --noEmit --project tsconfig.json",
     "tsc:production": "\"$(bun node_modules/@effect/tsgo/dist/effect-tsgo.js get-exe-path)\" --noEmit --project tsconfig.production.json",
     "history": "bun tools/market-data/history.ts",
-    "build:research": "bun build src/jev-study-export-command.ts src/native-arrival-export-command.ts src/backtest-command.ts src/control-study-command.ts tools/research/equities/equity-edge-screen.ts tools/research/execution/entry-timing-export.ts tools/reports/live-profitability/audit-bayn-live-profitability.ts tools/reports/live-profitability/live-profitability-audit-decision-worker.ts --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist/research",
+    "build:research": "bun build src/jev-study-export-command.ts src/native-arrival-export-command.ts src/backtest-command.ts src/control-study-command.ts tools/research/equities/equity-edge-screen.ts tools/research/execution/entry-timing-export.ts tools/reports/live-profitability/audit-bayn-live-profitability.ts tools/reports/live-profitability/live-profitability-audit-decision-worker.ts tools/reports/opening-hedge-window.ts --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist/research",
     "equity:screen": "node dist/research/equity-edge-screen.js",
     "native:export": "node dist/research/native-arrival-export-command.js"
   },

@@ -149,6 +149,7 @@ function readWindow(input: unknown) {
   const { cohort, planEntryLimitMicros, risk, entryQuote } = verifiedHedge(decision, parent, started.requestHash)
   const submit = ns(started.occurredAt)
   const newAt = ns(newOrder.sourceTimestamp)
+  const newObserved = ns(newOrder.observedAt)
   const routing = accepted.routing
   const dispatch = routing?.requestDispatchedAt
   const ack = ns(accepted.occurredAt)
@@ -164,12 +165,10 @@ function readWindow(input: unknown) {
     submit >= expiry ||
     expiry > quoteExpiry ||
     submit > newAt ||
-    newAt > ns(newOrder.observedAt) ||
-    ns(newOrder.observedAt) > ack ||
-    (routing !== undefined &&
-      (ns(routing.startedAt) < submit ||
-        ns(routing.completedAt) < ns(newOrder.observedAt) ||
-        ns(routing.completedAt) > ack)) ||
+    newAt > newObserved ||
+    newAt > terminal ||
+    newObserved > observed ||
+    (routing !== undefined && (ns(routing.startedAt) < submit || ns(routing.completedAt) > ack)) ||
     (dispatch != null && ns(dispatch) > newAt) ||
     ack > cancel ||
     cancel > terminal ||
@@ -181,6 +180,7 @@ function readWindow(input: unknown) {
     quotes,
     cohort,
     quoteExpiry,
+    newObservedMinusAckMs: ms(newObserved - ack),
     submitToDispatchMs: dispatch == null ? null : ms(ns(dispatch) - submit),
     acknowledgedAt: accepted.occurredAt,
     window: {
@@ -201,6 +201,8 @@ function readWindow(input: unknown) {
 }
 
 type OpeningWindow = ReturnType<typeof readWindow>['window']
+// REST can acknowledge a pending order before the broker publishes its NEW update.
+const startAt = ({ newAt, ack }: OpeningWindow) => (newAt > ack ? newAt : ack)
 const cutoffAt = ({ cancel, expiry }: OpeningWindow) => (cancel < expiry ? cancel : expiry)
 
 class QuoteCounts {
@@ -248,6 +250,7 @@ function earliestArrival(rows: Quotes) {
 
 export function summarizeOpeningFeed(window: OpeningWindow, feed: 'sip' | 'iex', quotes: Quotes) {
   const { ack, cancel, terminal } = window
+  const start = startAt(window)
   const cutoff = cutoffAt(window)
   const sell = window.side === OrderSide.Sell
   const limit = BigInt(window.limitPriceMicros)
@@ -297,7 +300,7 @@ export function summarizeOpeningFeed(window: OpeningWindow, feed: 'sip' | 'iex',
       continue
     }
     const edge = edgeAt(sell ? bidMicros : askMicros)
-    if (at <= ack || at >= cutoff) {
+    if (at <= start || at >= cutoff) {
       if (edge < 0n) continue
       if (at <= window.newAt) outsideAtOrBetter.beforeOrAtNew++
       else if (at <= ack) outsideAtOrBetter.afterNewToAck++
@@ -319,8 +322,10 @@ export function summarizeOpeningFeed(window: OpeningWindow, feed: 'sip' | 'iex',
 }
 
 export function openingHedgeWindow(input: unknown) {
-  const { window, quotes, cohort, quoteExpiry, submitToDispatchMs, acknowledgedAt } = readWindow(input)
+  const { window, quotes, cohort, quoteExpiry, submitToDispatchMs, acknowledgedAt, newObservedMinusAckMs } =
+    readWindow(input)
   const { submit, ack, cancel, terminal, expiry } = window
+  const start = startAt(window)
   const cutoff = cutoffAt(window)
   return {
     cohort,
@@ -333,12 +338,13 @@ export function openingHedgeWindow(input: unknown) {
     submitToDispatchMs,
     submitToAckMs: ms(ack - submit),
     newUpdateToAckMs: ms(ack - window.newAt),
+    newObservedMinusAckMs,
     quoteRemainingAtAckMs: ms(quoteExpiry - ack),
     riskRemainingAtAckMs: ms(expiry - ack),
     cancelStartMinusRiskExpiryMs: ms(cancel - expiry),
     cancelStartToTerminalMs: ms(terminal - cancel),
     terminalToObservedMs: ms(window.observed - terminal),
-    windowMs: cutoff > ack ? ms(cutoff - ack) : 0,
+    windowMs: cutoff > start ? ms(cutoff - start) : 0,
     sip: summarizeOpeningFeed(window, 'sip', quotes),
     iex: summarizeOpeningFeed(window, 'iex', quotes),
     interpretation:
@@ -346,7 +352,8 @@ export function openingHedgeWindow(input: unknown) {
   }
 }
 
-const usage = `Usage: bun tools/reports/opening-hedge-window.ts < private-receipt.json
+const usage = `Build with bun run build:research, then use Node to reproduce the execution runtime.
+Usage: node dist/research/opening-hedge-window.js < private-receipt.json
 Supply one PAPER opening hedge as a JSON object:
   identity: sandbox BrokerIdentity, not the legacy PAPER wire token
   decision: retained execution decision document for the F1_MEGA_HEDGE entry
@@ -355,8 +362,9 @@ Supply one PAPER opening hedge as a JSON object:
   quotes: MarketEvidence.quotes, including ingestedAt when available
 
 observed covers [submit start, cancellation observed). Its row counts precede exclusions and deduplication.
-eventTime counts distinct, uncrossed, unlocked two-sided instants strictly after SUBMIT_ACCEPTED
-and before both risk expiry and CANCEL_STARTED. These local cutoffs do not time broker eligibility.
+eventTime counts distinct, uncrossed, unlocked two-sided instants strictly after both SUBMIT_ACCEPTED
+and the NEW source timestamp, before both risk expiry and CANCEL_STARTED.
+newObservedMinusAckMs measures when Bayn observed NEW relative to the submit response.
 arrived requires ingestion before that cutoff. Lead times are time left, not time at a price.
 planOnly met the plan bound but missed the actual parent limit. Through means strictly better.
 `
@@ -365,6 +373,9 @@ if (import.meta.main) {
   if (process.argv.length > 2) {
     process.stdout.write(usage)
     if (process.argv.length !== 3 || process.argv[2] !== '--help') process.exitCode = 1
+  } else if (process.versions.bun !== undefined) {
+    process.stderr.write(usage)
+    process.exitCode = 1
   } else {
     try {
       process.stdout.write(JSON.stringify(openingHedgeWindow(await json(process.stdin))) + '\n')

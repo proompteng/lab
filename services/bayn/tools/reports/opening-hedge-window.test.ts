@@ -199,6 +199,41 @@ test('binds the actual parent price and separates SIP arrival, NEW, risk, cancel
   expect(JSON.stringify(result)).not.toContain(brokerOrderId)
 })
 
+test('the submit response can precede both the NEW update and its observation', () => {
+  const { receipt, mutations, quote } = hedge
+  const result = openingHedgeWindow({
+    ...receipt,
+    mutations: mutations('03.500'),
+    quotes: [quote('03.600'), quote('03.700'), quote('03.700000001'), quote('03.950')],
+  })
+  expect(result).toMatchObject({
+    newUpdateToAckMs: -200,
+    newObservedMinusAckMs: 400,
+    windowMs: 6300,
+    sip: {
+      outsideAtOrBetter: { beforeOrAtNew: 2 },
+      eventTime: { quotes: 2, fullSizeThrough: 2 },
+      arrived: { quotes: 2, fullSizeThrough: 2 },
+    },
+  })
+})
+
+test('a delayed NEW observation does not move the broker timestamp or the submit response', () => {
+  const { receipt, mutations, quote } = hedge
+  expect(
+    openingHedgeWindow({
+      ...receipt,
+      mutations: mutations('03.800'),
+      quotes: [quote('03.775'), quote('03.800'), quote('03.825')],
+    }),
+  ).toMatchObject({
+    newUpdateToAckMs: 100,
+    newObservedMinusAckMs: 100,
+    windowMs: 6200,
+    sip: { outsideAtOrBetter: { afterNewToAck: 2 }, eventTime: { quotes: 1 } },
+  })
+})
+
 test('identical snapshots count once with the earliest valid arrival; conflicting, locked and withdrawn books are excluded', () => {
   const { quote, receipt } = hedge
   const quotes = [
