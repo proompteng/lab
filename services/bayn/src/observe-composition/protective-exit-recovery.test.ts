@@ -2078,9 +2078,14 @@ describe('protective exit and flat-at-close recovery', () => {
     },
   )
 
-  test.each([false, true])(
-    'dual-leg partial fill race cancels stop first, then sibling profit, then releases exact residual (short=%s)',
-    async (short) => {
+  test.each([
+    { short: false, profitQty: 100, stopQty: 100 },
+    { short: true, profitQty: 100, stopQty: 100 },
+    { short: false, profitQty: 60, stopQty: 90 },
+    { short: true, profitQty: 60, stopQty: 90 },
+  ])(
+    'dual-leg partial fill race cancels stop first, then profit, then releases exact residual (short=$short, profit=$profitQty, stop=$stopQty)',
+    async ({ short, profitQty, stopQty }) => {
       const fx = await jevFixture(100, 100, short)
       const at = fx.baseAt
       const step2At = after(at, 5_000)
@@ -2099,11 +2104,13 @@ describe('protective exit and flat-at-close recovery', () => {
       const profit: Order = {
         ...baseOrders[0],
         parentBrokerOrderId: entry.brokerOrderId,
+        quantityAtoms: shares(profitQty).toString(),
         filledQuantityAtoms: profitFilled.toString(),
       }
       const stop: Order = {
         ...baseOrders[1],
         parentBrokerOrderId: entry.brokerOrderId,
+        quantityAtoms: shares(stopQty).toString(),
         filledQuantityAtoms: stopFilled.toString(),
       }
       const makePort = (r: ReconciliationPassResult, exitRequestedAt: string | null) =>
@@ -2119,6 +2126,18 @@ describe('protective exit and flat-at-close recovery', () => {
             exitRequestedAt,
           }),
         ) as ReturnType<JevFixture['makePortfolio']>
+
+      for (const visible of [entryQty - profitFilled, entryQty - stopFilled, residual - stopFilled]) {
+        const mismatched = fx.makeRecon(at, [fx.makePosition(at, visible)], [entry, profit, stop])
+        expect(
+          await run(fx, {
+            at,
+            reconciliation: mismatched,
+            protective: [fx.terminalEntry],
+            portfolio: () => makePort(mismatched, null),
+          }),
+        ).toEqual(wait(at, 'PROTECTION_AWAITING_RECONCILIATION'))
+      }
 
       // Step 1: cancel StopLimit first.
       const r1 = fx.makeRecon(at, [fx.makePosition(at, residual)], [entry, profit, stop])

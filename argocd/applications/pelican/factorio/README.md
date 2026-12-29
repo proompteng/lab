@@ -3,7 +3,7 @@
 One Pelican server runs the official Linux x64 Factorio headless server with the
 **Space Age** expansion (`base`, `elevated-rails`, `quality`, `space-age`) inside
 the existing Wings VM. The server uses 4 GiB RAM, up to four CPUs, 8 GiB storage,
-no swap, and UDP allocation `34197`. Gameplay stays private to the home LAN (`100.100.244.184:34197`) and tailnet
+no swap, and UDP allocation `34197`. Gameplay stays private to the home LAN (`100.100.244.185:34197`) and tailnet
 (`pelican-games.ide-newton.ts.net:34197`; `visibility.public = false`,
 `visibility.lan = true`, `auto_pause = true`, generated 32-character `game_password`).
 
@@ -36,7 +36,7 @@ Open Factorio (with the **Space Age** DLC enabled), choose
 home (`<1 ms` UDP, avoiding Tailscale DERP relaying):
 
 ```text
-100.100.244.184:34197
+100.100.244.185:34197
 ```
 
 When playing remotely over Tailscale, use `<pelican-games tailnet IPv4>:34197`.

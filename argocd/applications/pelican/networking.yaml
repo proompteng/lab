@@ -105,7 +105,7 @@ metadata:
   name: pelican-games-lan
   annotations:
     metallb.io/address-pool: metallb-ip-pool
-    metallb.io/loadBalancerIPs: 100.100.244.184
+    metallb.io/loadBalancerIPs: 100.100.244.185
     argocd.argoproj.io/sync-wave: "2"
 spec:
   type: LoadBalancer

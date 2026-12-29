@@ -20,10 +20,29 @@ import {
   type BrokerReadShape,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment } from '../broker/identity'
-import { sourceTimestamp } from '../broker/observations'
-import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { orderObservation, sourceTimestamp } from '../broker/observations'
+import { microsToAlpacaDecimal } from '../broker/alpaca/replace-order'
+import { projectBrokerTradeUpdate } from '../broker/trade-update-projection'
+import { quantityToDecimal } from '../quantity'
+import { makeBrokerEventInterpreter } from './execution-store/broker-events'
+import { readIntentBindings } from './intent-bindings'
+import { MutationOperation, unknownOutcome, type SubmitReceipt } from '../broker/alpaca-mutations/model'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
+import { ExecutionFailure, recover } from '../execution/coordinator'
+import { MutationEventType, MutationStore } from '../execution/mutations/model'
+import { SubmissionDenialReason } from '../execution/submission-denial'
 import { CycleStore } from '../cycle/store/model'
-import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { compareCodePoint } from '../compare'
+import {
+  Authority,
+  IntentState,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TerminalOutcome,
+  TimeInForce,
+  type Intent,
+} from '../execution/contracts'
 import { matchesProtectionCloseBook } from '../execution/protection-close-basis'
 import { readProtectionRelease } from '../execution/protection-release'
 import { canonicalHashV1Result } from '../hash'
@@ -33,26 +52,26 @@ import { clientOrderIdForIntentId, IntentStore } from '../execution/intents/doma
 import { WriterFence, WriterFenceError } from '../execution/writer-fence'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { reconciledStateHash } from '../reconciliation/broker-model'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
-import {
-  buildMutationShadowCycleDecision,
-  prepareProtectionClosingExecutionCycleDecision,
-} from '../observe-composition/decision-builder'
-import type { ReconciliationPassResult } from '../reconciler'
+import { prepareProtectionClosingExecutionCycleDecision } from '../observe-composition/decision-builder'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { ExecutionCycleClosureStore, makeExecutionCycleClosure } from './execution-cycle-closure'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { nativeJevInference } from '../jev/native.test-support'
 import { evaluateJevObservation, evaluateJevPositionManagement } from '../jev/runtime'
 import { JevExitReason, jevProfitTargetLimitFloors } from '../jev/exit'
-import { currentEquityMarketProfile } from '../jev/markets'
 import { decodeJevProtocol, jevBehaviorHash, defaultJevProtocolDocument } from '../jev/protocol'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { longEntryBrokerReads, shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
+import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { fixtureStreamingReference, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './broker-observations'
+import {
+  buildReleaseEntry,
+  closeMarketData,
+  withReleaseProviders,
+  releaseDispatcher,
+} from './protection-release-dispatch.test-support'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
 import {
   readCurrentProtectionClose,
@@ -62,11 +81,9 @@ import {
   withCurrentProtectionReleaseProof,
 } from './protection-release'
 import {
-  acquireEntryCycle,
   describeNativeJevPostgres,
   replayAccountId,
   fixture,
-  observed,
   retainedRuntime,
   atObservation,
   nativeInput,
@@ -1047,7 +1064,7 @@ const insertProtectionOrderEvent = (
   brokerOrderId: string,
   quantityAtoms: string,
   levels: { readonly stopLimitPriceMicros: string; readonly stopPriceMicros: string },
-  status: 'NEW' | 'PENDING' | 'CANCELED',
+  status: 'NEW' | 'PENDING' | 'PARTIALLY_FILLED' | 'CANCELED',
   projection?: {
     readonly parent: string
     readonly filled: string
@@ -1082,18 +1099,25 @@ const seedProtectionReleaseReadback = (options?: {
   readonly cancelProfit?: boolean
   readonly retainedCount?: 1 | 2 | 3 | 4
   readonly partialProfitAtoms?: string
+  readonly partialStopAtoms?: string
   readonly orderIds?: { readonly profit: string; readonly stop: string }
   readonly entryDocument?: ExecutionDecisionDocument
-  readonly completeNativeEntry?: boolean
 }) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     if (options?.sessionTimeZone !== undefined) yield* sql.unsafe(`SET TIME ZONE '${options.sessionTimeZone}'`)
+    const entryDocument = options?.entryDocument
     const { managed, portfolio } = yield* seedManagedPosition({
       nativeProtection: 'strategy',
+      ...(entryDocument === undefined
+        ? {}
+        : {
+            entryDocument,
+            completeNativeEntry: true,
+            settleEntry: true,
+            observedAt: utcInstantFromEpochMillis(Date.parse(entryDocument.createdAt) + 3 * 60_000 + 2_000),
+          }),
       ...(options?.observedAt === undefined ? {} : { observedAt: options.observedAt }),
-      ...(options?.entryDocument === undefined ? {} : { entryDocument: options.entryDocument }),
-      ...(options?.completeNativeEntry === undefined ? {} : { completeNativeEntry: options.completeNativeEntry }),
     })
     const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
     const intentId = portfolio.entryIntentIds[0]
@@ -1108,13 +1132,13 @@ const seedProtectionReleaseReadback = (options?: {
     const parentBrokerOrderId = entryOrder.brokerOrderId
     const profitBrokerOrderId = options?.orderIds?.profit ?? 'protective-tp-child'
     const stopBrokerOrderId = options?.orderIds?.stop ?? 'protective-stop-child'
-    const partialProfitAtoms = options?.partialProfitAtoms
-    const remainingAtoms =
-      partialProfitAtoms === undefined
-        ? position.quantityAtoms
-        : String(BigInt(position.quantityAtoms) - BigInt(partialProfitAtoms))
+    const profitFilled = options?.partialProfitAtoms ?? '0'
+    const stopFilled = options?.partialStopAtoms ?? '0'
+    const profitQuantity = String(BigInt(position.quantityAtoms) - BigInt(stopFilled))
+    const stopQuantity = String(BigInt(position.quantityAtoms) - BigInt(profitFilled))
+    const remainingAtoms = String(BigInt(stopQuantity) - BigInt(stopFilled))
     const activePosition =
-      partialProfitAtoms === undefined
+      remainingAtoms === position.quantityAtoms
         ? position
         : {
             ...position,
@@ -1139,13 +1163,13 @@ const seedProtectionReleaseReadback = (options?: {
         clientOrderId: 'tp-client',
         side: OrderSide.Sell,
         orderType: OrderType.Limit,
-        quantityAtoms: position.quantityAtoms,
-        filledQuantityAtoms: partialProfitAtoms ?? '0',
+        quantityAtoms: profitQuantity,
+        filledQuantityAtoms: profitFilled,
         limitPriceMicros: levels.profitLimitPriceMicros,
         status:
-          partialProfitAtoms !== undefined
+          profitFilled !== '0'
             ? OrderStatus.PartiallyFilled
-            : options?.heldStop
+            : options?.heldStop || stopFilled !== '0'
               ? OrderStatus.New
               : OrderStatus.Pending,
       },
@@ -1157,11 +1181,12 @@ const seedProtectionReleaseReadback = (options?: {
         clientOrderId: 'stop-client',
         side: OrderSide.Sell,
         orderType: OrderType.StopLimit,
-        quantityAtoms: remainingAtoms,
-        filledQuantityAtoms: '0',
+        quantityAtoms: stopQuantity,
+        filledQuantityAtoms: stopFilled,
         limitPriceMicros: levels.stopLimitPriceMicros,
         stopPriceMicros: levels.stopPriceMicros,
-        status: options?.heldStop ? OrderStatus.Pending : OrderStatus.New,
+        status:
+          stopFilled !== '0' ? OrderStatus.PartiallyFilled : options?.heldStop ? OrderStatus.Pending : OrderStatus.New,
       },
     ]
     const siblings = ['AMZN', 'NVDA', 'QQQ', 'SMH'].slice(0, options?.retainedCount ?? 0).map((symbol, index) => ({
@@ -1186,14 +1211,15 @@ const seedProtectionReleaseReadback = (options?: {
       orders: [...retainedOrders, ...ordersWithChildren],
       positions: [...siblings.map(({ symbol }) => ({ ...activePosition, symbol })), activePosition],
     }
-    const nextHash = Result.getOrThrow(
-      reconciledStateHash({ ...portfolio.brokerState, positions: [activePosition], orders: ordersWithChildren }),
-    )
-    const reconciliationId = concurrent ? 'f0'.repeat(32) : 'f'.repeat(64)
-    const stateWithChildren = {
+    const book = {
       ...portfolio.brokerState,
       positions: [activePosition],
-      orders: ordersWithChildren,
+      orders: ordersWithChildren.toSorted((a, b) => compareCodePoint(a.brokerOrderId, b.brokerOrderId)),
+    }
+    const nextHash = Result.getOrThrow(reconciledStateHash(book))
+    const reconciliationId = concurrent ? 'f0'.repeat(32) : 'f'.repeat(64)
+    const stateWithChildren = {
+      ...book,
       reconciliation: {
         ...portfolio.brokerState.reconciliation,
         reconciliationId,
@@ -1206,33 +1232,100 @@ const seedProtectionReleaseReadback = (options?: {
       VALUES (${reconciliationId}, ${stateWithChildren.reconciliation.schemaVersion}, ${replayAccountId},
         ${nextHash}, ${nextHash}, ${stateWithChildren.reconciliation.contentHash}, 'EXACT', '[]'::jsonb, ${reconciledAt})`
 
-    if (partialProfitAtoms !== undefined) {
-      const partialEventId = 'd'.repeat(64)
-      const priceAtoms = `${levels.profitLimitPriceMicros}000`
-      const notional = ((BigInt(partialProfitAtoms) * BigInt(priceAtoms)) / 1_000_000_000_000n).toString()
+    const orderBase = {
+      accountId: replayAccountId,
+      createdAt: reconciledAt,
+      assetId: 'asset-aapl',
+      symbol: 'AAPL',
+      assetClass: AssetClass.UsEquity as const,
+      quantityAtoms: position.quantityAtoms,
+      orderClass: OrderClass.Bracket as const,
+      timeInForce: BrokerTimeInForce.Day as const,
+      extendedHours: false,
+    } as const
+    const intents = yield* IntentStore
+    const { intent } = Option.getOrThrow(yield* intents.read(intentId))
+    const parentOrder = {
+      ...orderBase,
+      brokerOrderId: parentBrokerOrderId,
+      clientOrderId: intent.clientOrderId,
+      filledQuantityAtoms: position.quantityAtoms,
+      orderType: BrokerOrderType.Limit,
+      side: BrokerOrderSide.Buy,
+      limitPriceMicros: intent.limitPriceMicros,
+      status: BrokerOrderStatus.Filled,
+    } as const
+    if (stopFilled !== '0') {
+      const events = makeBrokerEventInterpreter(sql, yield* WriterFence)
+      yield* events.ingest(
+        Result.getOrThrow(
+          orderObservation(
+            { ...parentOrder, observedAt: reconciledAt, updatedAt: reconciledAt },
+            { requestId: 'entry', status: 200, contentHash: 'b'.repeat(64), observedAt: reconciledAt },
+            intentId,
+          ),
+        ),
+      )
+    }
+    for (const order of ordersWithChildren.slice(1)) {
+      const { filledQuantityAtoms, brokerOrderId, clientOrderId, orderType } = order
+      if (filledQuantityAtoms === '0') continue
+      const isStop = orderType === OrderType.StopLimit
+      const partialEventId = (isStop ? 'c' : 'd').repeat(64)
+      const fillId = isStop ? 'partial-stop-fill-1' : 'partial-tp-fill-1'
+      const sequence = isStop ? 98 : 99
+      const priceAtoms = `${order.limitPriceMicros}000`
+      const notional = ((BigInt(filledQuantityAtoms) * BigInt(priceAtoms)) / 1_000_000_000_000n).toString()
       yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
             source_event_id, source_sequence, occurred_at, observed_at) VALUES (${partialEventId}, 'bayn.paper-broker-event.v1',
-            ${partialEventId}, 'FILL', 'ALPACA', ${replayAccountId}, 'partial-tp-fill-1', 99, ${reconciledAt}, ${reconciledAt})`
+            ${partialEventId}, 'FILL', 'ALPACA', ${replayAccountId}, ${fillId}, ${sequence}, ${reconciledAt}, ${reconciledAt})`
           yield* sql`INSERT INTO fills (event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
             intent_id, symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp)
-            VALUES (${partialEventId}, ${replayAccountId}, 'bayn.fill.v2', 'partial-tp-fill-1', ${profitBrokerOrderId},
-            'tp-client', ${intentId}, 'AAPL', 'SELL', ${partialProfitAtoms}, ${priceAtoms}, '0', ${reconciledAt.replace('Z', '000000Z')})`
+            VALUES (${partialEventId}, ${replayAccountId}, 'bayn.fill.v2', ${fillId}, ${brokerOrderId},
+            ${clientOrderId}, ${intentId}, 'AAPL', 'SELL', ${filledQuantityAtoms}, ${priceAtoms}, '0', ${reconciledAt.replace('Z', '000000Z')})`
           yield* sql`INSERT INTO accounting_transactions (transaction_id, schema_version, broker_event_id, intent_id, account_id,
             symbol, side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
             quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at)
             VALUES (${partialEventId}, 'bayn.accounting-transaction.v2', ${partialEventId}, ${intentId}, ${replayAccountId},
-            'AAPL', 'SELL', ${partialProfitAtoms}, ${priceAtoms}, ${notional}, '0', ${notional}, '0',
-            ${'-' + partialProfitAtoms}, ${'-' + notional}, ${notional}, ${partialEventId}, ${partialEventId}, ${reconciledAt})`
+            'AAPL', 'SELL', ${filledQuantityAtoms}, ${priceAtoms}, ${notional}, '0', ${notional}, '0',
+            ${'-' + filledQuantityAtoms}, ${'-' + notional}, ${notional}, ${partialEventId}, ${partialEventId}, ${reconciledAt})`
           yield* sql`INSERT INTO accounting_receipts (receipt_id, schema_version, intent_id, broker_event_id,
             tigerbeetle_cluster_id, tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros,
             content_hash, recorded_at) VALUES (${partialEventId}, 'bayn.paper-accounting-receipt.v1', ${intentId},
-            ${partialEventId}, 1, 1, ARRAY[1,2]::numeric[], ARRAY[99]::numeric[], ${notional}, ${notional},
+            ${partialEventId}, 1, 1, ARRAY[1,2]::numeric[], ARRAY[${sequence}]::numeric[], ${notional}, ${notional},
             ${partialEventId}, ${reconciledAt})`
         }),
       )
     }
+
+    yield* insertProtectionOrderEvent(
+      sql,
+      '7'.repeat(64),
+      100,
+      reconciledAt,
+      intentId,
+      stopBrokerOrderId,
+      stopQuantity,
+      levels,
+      stopFilled !== '0' ? 'PARTIALLY_FILLED' : options?.heldStop ? 'PENDING' : 'NEW',
+      { parent: parentBrokerOrderId, filled: stopFilled },
+    )
+
+    if (options?.cancelProfit || stopFilled !== '0')
+      yield* insertProtectionOrderEvent(
+        sql,
+        '6'.repeat(64),
+        97,
+        reconciledAt,
+        intentId,
+        profitBrokerOrderId,
+        profitQuantity,
+        levels,
+        profitFilled === '0' ? 'NEW' : 'PARTIALLY_FILLED',
+        { parent: parentBrokerOrderId, filled: profitFilled, profitPrice: levels.profitLimitPriceMicros },
+      )
 
     yield* TestClock.setTime(Date.parse(observedAt))
     const management = yield* evaluateJevPositionManagement({
@@ -1256,37 +1349,9 @@ const seedProtectionReleaseReadback = (options?: {
     })
     if (management._tag !== 'Exit') throw new Error('Expected verified exit trigger')
 
-    yield* insertProtectionOrderEvent(
-      sql,
-      '7'.repeat(64),
-      100,
-      reconciledAt,
-      intentId,
-      stopBrokerOrderId,
-      remainingAtoms,
-      levels,
-      options?.heldStop ? 'PENDING' : 'NEW',
-      { parent: parentBrokerOrderId, filled: '0' },
-    )
-
-    if (options?.cancelProfit)
-      yield* insertProtectionOrderEvent(
-        sql,
-        '6'.repeat(64),
-        99,
-        reconciledAt,
-        intentId,
-        profitBrokerOrderId,
-        remainingAtoms,
-        levels,
-        'NEW',
-        { parent: parentBrokerOrderId, filled: '0', profitPrice: levels.profitLimitPriceMicros },
-      )
-
     const cancelMs = Date.parse(observedAt) + (options?.cancelDelayMs ?? 123)
     yield* TestClock.setTime(cancelMs)
     yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${utcInstantFromEpochMillis(cancelMs)} WHERE account_id = ${replayAccountId}`
-    const intents = yield* IntentStore
     let target = management.target
     if (concurrent) {
       const hash = Result.getOrThrow(reconciledStateHash(fullBook))
@@ -1402,18 +1467,6 @@ const seedProtectionReleaseReadback = (options?: {
     const readAt = utcInstantFromEpochMillis(readMs)
     yield* TestClock.setTime(readMs)
     const readEvidence = { requestId: 'readback-1', status: 200, contentHash: '8'.repeat(64), observedAt: readAt }
-    const orderBase = {
-      accountId: replayAccountId,
-      createdAt: reconciledAt,
-      assetId: 'asset-aapl',
-      symbol: 'AAPL',
-      assetClass: AssetClass.UsEquity as const,
-      quantityAtoms: basis.protectionIntent.quantityAtoms,
-      orderClass: OrderClass.Bracket as const,
-      timeInForce: BrokerTimeInForce.Day as const,
-      extendedHours: false,
-      observedAt: readAt,
-    }
     const readMock: Pick<BrokerReadShape, 'orderByClientId' | 'orderById' | 'orders' | 'positions' | 'account'> = {
       orderById: () => Effect.die(new Error('Unexpected held stop read')),
       account: shortEntryBrokerReads(portfolio.brokerState.account, readAt).account,
@@ -1442,40 +1495,37 @@ const seedProtectionReleaseReadback = (options?: {
         Effect.succeed({
           evidence: readEvidence,
           value: {
-            ...orderBase,
-            brokerOrderId: parentBrokerOrderId,
-            clientOrderId: basis.protectionIntent.clientOrderId,
-            filledQuantityAtoms: position.quantityAtoms,
-            orderType: BrokerOrderType.Limit,
-            side: BrokerOrderSide.Buy,
-            limitPriceMicros: basis.protectionIntent.limitPriceMicros,
-            status: BrokerOrderStatus.Filled,
+            ...parentOrder,
+            observedAt: readAt,
             legs: [
               {
                 ...orderBase,
                 brokerOrderId: profitBrokerOrderId,
                 parentBrokerOrderId,
                 clientOrderId: 'tp-client',
-                filledQuantityAtoms: partialProfitAtoms ?? '0',
+                observedAt: readAt,
+                quantityAtoms: profitQuantity,
+                filledQuantityAtoms: profitFilled,
                 orderType: BrokerOrderType.Limit,
                 side: BrokerOrderSide.Sell,
                 limitPriceMicros: levels.profitLimitPriceMicros,
                 status: BrokerOrderStatus.Canceled,
-                ...(partialProfitAtoms === undefined && !options?.cancelProfit ? {} : { canceledAt: readAt }),
+                ...(profitFilled === '0' && !options?.cancelProfit ? {} : { canceledAt: readAt }),
               },
               {
                 ...orderBase,
                 brokerOrderId: stopBrokerOrderId,
                 parentBrokerOrderId,
                 clientOrderId: 'stop-client',
-                quantityAtoms: remainingAtoms,
-                filledQuantityAtoms: '0',
+                observedAt: readAt,
+                quantityAtoms: stopQuantity,
+                filledQuantityAtoms: stopFilled,
                 orderType: BrokerOrderType.StopLimit,
                 side: BrokerOrderSide.Sell,
                 limitPriceMicros: levels.stopLimitPriceMicros,
                 stopPriceMicros: levels.stopPriceMicros,
                 status: BrokerOrderStatus.Canceled,
-                ...(options?.cancelProfit ? { canceledAt: readAt } : {}),
+                ...(options?.cancelProfit || stopFilled !== '0' ? { canceledAt: readAt } : {}),
               },
             ],
           },
@@ -1552,6 +1602,183 @@ const seedProtectionReleaseReadback = (options?: {
   })
 
 type SeededRelease = Effect.Success<ReturnType<typeof seedProtectionReleaseReadback>>
+
+const makeBracketNotification =
+  ({ basis, readAt, revision }: Pick<SeededRelease, 'basis' | 'readAt' | 'revision'>) =>
+  (
+    eventId: string,
+    brokerEvent: string,
+    orderId: string,
+    overrides: Record<string, unknown> = {},
+    extraData: Record<string, unknown> = {},
+  ) => {
+    const leg = basis.trigger.evidence.portfolio.brokerState.orders.find((order) => order.brokerOrderId === orderId)
+    if (!leg?.quantityAtoms || !leg.clientOrderId || !leg.limitPriceMicros) throw new Error('Unknown bracket leg')
+    const orderType = leg.orderType === OrderType.StopLimit ? 'stop_limit' : 'limit'
+    const price = microsToAlpacaDecimal(BigInt(leg.limitPriceMicros))
+    return {
+      _tag: 'TradeUpdate' as const,
+      schemaVersion: 'bayn.broker-notification.v1' as const,
+      eventId,
+      receivedAt: readAt,
+      session: {
+        identityHash: '1'.repeat(64),
+        accountId: replayAccountId,
+        environment: BrokerEnvironment.Sandbox as BrokerEnvironment.Sandbox,
+        credentialHash: '2'.repeat(64),
+        sessionId: '00000000-0000-4000-8000-000000000002',
+        sourceRevision: revision,
+        verifiedAt: readAt,
+        authenticatedAt: readAt,
+        subscribedAt: readAt,
+      },
+      frameJson: JSON.stringify({
+        stream: 'trade_updates',
+        data: {
+          event: brokerEvent,
+          timestamp: readAt,
+          order: {
+            id: orderId,
+            client_order_id: leg.clientOrderId,
+            created_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
+            updated_at: readAt,
+            submitted_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
+            filled_at: null,
+            expired_at: null,
+            canceled_at: brokerEvent === 'canceled' ? readAt : null,
+            failed_at: null,
+            replaced_at: null,
+            replaced_by: null,
+            replaces: null,
+            asset_id: '00000000-0000-4000-8000-000000000001',
+            symbol: leg.symbol,
+            asset_class: 'us_equity',
+            notional: null,
+            qty: quantityToDecimal(BigInt(leg.quantityAtoms)),
+            filled_qty: quantityToDecimal(BigInt(leg.filledQuantityAtoms)),
+            filled_avg_price: leg.filledQuantityAtoms === '0' ? null : price,
+            order_class: 'bracket',
+            order_type: orderType,
+            type: orderType,
+            side: 'sell',
+            time_in_force: 'day',
+            limit_price: price,
+            stop_price: leg.stopPriceMicros === undefined ? null : microsToAlpacaDecimal(BigInt(leg.stopPriceMicros)),
+            status: brokerEvent,
+            extended_hours: false,
+            legs: null,
+            trail_percent: null,
+            trail_price: null,
+            hwm: null,
+            ...overrides,
+          },
+          ...extraData,
+        },
+      }),
+    }
+  }
+
+const pendingStopNotification = (seeded: SeededRelease, readAt: string, eventId: string, updatedAt = readAt) =>
+  makeBracketNotification({ ...seeded, readAt })(eventId, 'pending_cancel', seeded.stopBrokerOrderId, {
+    updated_at: updatedAt,
+    group_role: 'stop_loss',
+    group_id: '55555555-5555-4555-8555-555555555555',
+  })
+
+const projectPendingStop = (seeded: SeededRelease, notification: ReturnType<typeof pendingStopNotification>) =>
+  Effect.gen(function* () {
+    const { sql, obsStore, stopBrokerOrderId } = seeded
+    const stop = yield* obsStore.readProtectionOrder(stopBrokerOrderId, 'stop-client')
+    if (stop === undefined) throw new Error('Missing bound protection order')
+    const projection = projectBrokerTradeUpdate(notification, yield* readIntentBindings(sql, replayAccountId), stop)
+    if (projection._tag !== 'Project') throw new Error('Expected a projected stop')
+    expect(projection.order).toMatchObject({
+      order: { status: OrderStatus.PartiallyFilled, filledQuantityAtoms: stop.filledQuantityAtoms },
+    })
+    expect(projection.fill).toBeUndefined()
+    const events = makeBrokerEventInterpreter(sql, yield* WriterFence)
+    const { eventId } = yield* events.ingest(projection.order)
+    return {
+      _tag: 'Projected' as const,
+      eventId: projection.eventId,
+      observedAt: projection.observedAt,
+      orderEventId: eventId,
+    }
+  })
+
+const seedReleaseValuation = (sql: PgClient.PgClient, reconciledAt: string) => {
+  const source = fixture.portfolio.brokerState
+  const longMarketValueMicros = String(BigInt(source.account.equityMicros) - BigInt(source.account.cashMicros))
+  return sql`INSERT INTO valuations(valuation_id,schema_version,account_id,source_hash,cash_micros,
+  long_market_value_micros,short_market_value_micros,equity_micros,as_of)
+  VALUES (${'f'.repeat(64)},'bayn.paper-valuation.v1',${replayAccountId},${'e'.repeat(64)},
+    ${source.account.cashMicros},${longMarketValueMicros},0,
+    ${source.account.equityMicros},${reconciledAt}::timestamptz)
+  ON CONFLICT DO NOTHING`
+}
+
+const closeReceipt = (
+  intent: Intent,
+  observedAt: string,
+  status: BrokerOrderStatus.PartiallyFilled | BrokerOrderStatus.Filled,
+): SubmitReceipt => {
+  const request = Result.getOrThrow(orderRequestBody(intent))
+  const order: SubmitReceipt['order'] = {
+    accountId: replayAccountId,
+    assetId: 'asset-aapl',
+    assetClass: AssetClass.UsEquity,
+    brokerOrderId: '33333333-3333-4333-8333-333333333333',
+    clientOrderId: intent.clientOrderId,
+    symbol: intent.symbol,
+    orderClass: OrderClass.Simple,
+    orderType: BrokerOrderType.Limit,
+    side: BrokerOrderSide.Sell,
+    timeInForce: BrokerTimeInForce.Day,
+    quantityAtoms: intent.quantityAtoms,
+    filledQuantityAtoms: status === BrokerOrderStatus.Filled ? intent.quantityAtoms : '1000000000',
+    limitPriceMicros: intent.limitPriceMicros,
+    extendedHours: request.extended_hours,
+    status,
+    createdAt: intent.createdAt,
+    ...(status === BrokerOrderStatus.Filled ? { filledAt: observedAt } : {}),
+    updatedAt: observedAt,
+    observedAt,
+  }
+  return {
+    requestHash: Result.getOrThrow(canonicalHashV1Result(request)),
+    order,
+    evidence: {
+      requestId: 'broker-close',
+      status: 200,
+      contentHash: Result.getOrThrow(canonicalHashV1Result(order)),
+      observedAt,
+    },
+  }
+}
+
+const seedResidualClose = Effect.gen(function* () {
+  const { entryDocument } = yield* buildReleaseEntry
+  const seeded = yield* seedProtectionReleaseReadback({
+    entryDocument,
+    partialStopAtoms: '1000000000',
+    partialProfitAtoms: '1000000000',
+    orderIds: {
+      profit: '11111111-1111-4111-8111-111111111111',
+      stop: '22222222-2222-4222-8222-222222222222',
+    },
+  })
+  const { sql, obsStore, basis, proof, claimId, readAt, reconciledAt } = seeded
+  const notification = pendingStopNotification(seeded, basis.acceptedAt, '1'.repeat(64))
+  yield* obsStore.recordNotification(notification)
+  yield* obsStore.recordProjection(yield* projectPendingStop(seeded, notification))
+  const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+  if (proofId === undefined) throw new Error('Expected a verified partial stop release')
+  yield* seedReleaseValuation(sql, reconciledAt)
+  yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${readAt} WHERE account_id = ${replayAccountId}`
+  const residual = String(BigInt(basis.protectionIntent.quantityAtoms) - 2_000_000_000n)
+  expect(proof.positions.value[0]?.quantityAtoms).toBe(residual)
+  return { seeded, residual, reference: { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt } }
+})
 
 const interveningRaceCases: {
   readonly label: string
@@ -1819,40 +2046,242 @@ describeNativeJevPostgres((postgres) => {
     )
   })
 
+  test.each([
+    { scenario: 'lost acknowledgement', expected: MutationEventType.SubmitUnknown },
+    { scenario: 'process crash', expected: MutationEventType.SubmitStarted },
+    { scenario: 'partial close fill', expected: MutationEventType.SubmitAccepted },
+  ])(
+    'crossed fills submit one residual close and recover by client ID after $scenario',
+    async ({ scenario, expected }) => {
+      const sent: Intent[] = []
+      const { reference, latest, intent } = await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { reference, residual } = yield* seedResidualClose
+          const dispatch = yield* releaseDispatcher((request) =>
+            Effect.gen(function* () {
+              sent.push(request)
+              if (scenario === 'process crash') return yield* Effect.die('simulated process crash after transmission')
+              if (scenario === 'lost acknowledgement')
+                return yield* unknownOutcome({ operation: MutationOperation.Submit, message: scenario })
+              yield* TestClock.adjust(10)
+              return closeReceipt(request, yield* currentUtcInstant, BrokerOrderStatus.PartiallyFilled)
+            }),
+          )
+          if (scenario === 'process crash') {
+            const exit = yield* Effect.exit(dispatch(reference))
+            if (Exit.isSuccess(exit)) throw new Error('Expected interruption after submission')
+            expect(Cause.pretty(exit.cause)).toContain('simulated process crash after transmission')
+          } else if (scenario === 'lost acknowledgement') {
+            expect(yield* Effect.flip(dispatch(reference))).toMatchObject({
+              failure: 'operational',
+              cause: {
+                _tag: 'UnresolvedMutationIntentError',
+                action: 'SUBMIT',
+                event: { eventType: MutationEventType.SubmitUnknown },
+              },
+            })
+          } else {
+            expect(yield* dispatch(reference)).toMatchObject({ _tag: 'PostMutationReconciliation' })
+          }
+          expect(sent).toHaveLength(1)
+          const intent = sent[0]!
+          expect(intent).toMatchObject({
+            symbol: 'AAPL',
+            side: OrderSide.Sell,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: residual,
+            state: IntentState.IoStarted,
+          })
+          const latest = yield* (yield* MutationStore).latest(intent.intentId, MutationOperation.Submit)
+          if (!latest) throw new Error('Expected a durable close mutation')
+          const request = Result.getOrThrow(orderRequestBody(intent))
+          expect(request.qty).toBe(quantityToDecimal(BigInt(residual)))
+          expect(latest.requestHash).toBe(Result.getOrThrow(canonicalHashV1Result(request)))
+          expect(latest.eventType).toBe(expected)
+          return { reference, latest, intent }
+        }).pipe(withReleaseProviders),
+      )
+
+      await postgres.restartRuntime()
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const eligible = Date.parse(latest.occurredAt) + latest.consistencyDelayMs
+          yield* TestClock.setTime(eligible - 1)
+          const observedAt = utcInstantFromEpochMillis(eligible)
+          const sql = yield* PgClient.PgClient
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${observedAt} WHERE account_id = ${replayAccountId}`
+          const dispatch = yield* releaseDispatcher(() => Effect.die('Duplicate residual submit'))
+          expect(yield* dispatch(reference)).toBeUndefined()
+          const lookups: string[] = []
+          const recoverSubmit = recover(intent.intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(BrokerRead, {
+              ...(yield* BrokerRead),
+              orderByClientId: (id) =>
+                Effect.sync(() => {
+                  lookups.push(id)
+                  const { order, evidence } = closeReceipt(intent, observedAt, BrokerOrderStatus.Filled)
+                  return { value: order, evidence }
+                }),
+            }),
+          )
+          expect(yield* Effect.flip(recoverSubmit)).toMatchObject({
+            failure: ExecutionFailure.RecoveryTooEarly,
+            eligibleAt: observedAt,
+          })
+          expect(lookups).toEqual([])
+          yield* TestClock.setTime(eligible)
+          const found = yield* recoverSubmit
+          expect(found.eventType).toBe(MutationEventType.RecoveryFound)
+          expect(yield* recoverSubmit).toEqual(found)
+          expect(lookups).toEqual([intent.clientOrderId])
+          expect(Option.getOrThrow(yield* (yield* IntentStore).read(intent.intentId)).intent).toMatchObject({
+            state: IntentState.Terminal,
+            terminalOutcome: TerminalOutcome.Filled,
+          })
+          expect(yield* dispatch(reference)).toBeUndefined()
+          expect(sent).toHaveLength(1)
+        }).pipe(withReleaseProviders),
+      )
+    },
+  )
+
+  test.each(['partial_fill', 'pending_cancel'])(
+    'a changed cumulative stop fill in %s after admission prevents residual transmission',
+    async (event) => {
+      const ingress = postgres.makeAdditionalRuntime()
+      try {
+        await postgres.runtime.runPromise(
+          Effect.gen(function* () {
+            const { seeded, reference } = yield* seedResidualClose
+            const { stopBrokerOrderId, revision, levels } = seeded
+            const notification = makeBracketNotification(seeded)(
+              '2'.repeat(64),
+              event,
+              stopBrokerOrderId,
+              {
+                group_role: 'stop_loss',
+                group_id: '55555555-5555-4555-8555-555555555555',
+                status: event === 'partial_fill' ? 'partially_filled' : event,
+                filled_qty: '2',
+              },
+              event === 'partial_fill'
+                ? {
+                    execution_id: '66666666-6666-4666-8666-666666666666',
+                    price: microsToAlpacaDecimal(BigInt(levels.stopLimitPriceMicros)),
+                    qty: '1',
+                  }
+                : {},
+            )
+            const stop = yield* seeded.obsStore.readProtectionOrder(stopBrokerOrderId, 'stop-client')
+            const projected = projectBrokerTradeUpdate(
+              notification,
+              yield* readIntentBindings(seeded.sql, replayAccountId),
+              stop,
+            )
+            if (projected._tag !== 'Project') throw new Error('Expected a valid late trade update')
+            expect(projected.fill !== undefined).toBe(event === 'partial_fill')
+
+            // Ingress commits on a separate connection while the final asset read is in flight.
+            const arrive = Effect.promise(() =>
+              ingress.runPromise(
+                Effect.gen(function* () {
+                  const sql = yield* PgClient.PgClient
+                  const [start] = yield* sql`SELECT event_type FROM mutation_events ORDER BY sequence DESC LIMIT 1`
+                  expect(start?.['event_type']).toBe(MutationEventType.SubmitStarted)
+                  const store = makeBrokerObservationStore(
+                    sql,
+                    replayAccountId,
+                    revision,
+                    60_000,
+                    valkeyFixture().cache,
+                  )
+                  yield* store.recordNotification(notification)
+                }),
+              ),
+            )
+            const dispatch = yield* releaseDispatcher(() => Effect.die('Transmitted a stale close'), arrive)
+            const outcome = yield* dispatch(reference)
+            if (outcome?._tag !== 'PostMutationReconciliation') throw new Error('Expected a recorded denial')
+            const latest = yield* (yield* MutationStore).latest(outcome.logContext.intentId, MutationOperation.Submit)
+            expect(latest).toMatchObject({
+              eventType: MutationEventType.SubmitDenied,
+              denialReason: SubmissionDenialReason.BrokerStateStale,
+            })
+            expect(yield* dispatch(reference)).toBeUndefined()
+          }).pipe(withReleaseProviders),
+        )
+      } finally {
+        await ingress.dispose()
+      }
+    },
+  )
+
+  test('a projected pending_cancel on a partial stop preserves the verified release but cannot prove it', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const seeded = yield* seedProtectionReleaseReadback({
+          partialStopAtoms: '1000000000',
+          orderIds: {
+            profit: '11111111-1111-4111-8111-111111111111',
+            stop: '22222222-2222-4222-8222-222222222222',
+          },
+        })
+        const { obsStore, basis, proof, claimId, readMock, stopBrokerOrderId } = seeded
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (!proofId) throw new Error('Expected proof of the terminal stop and sibling')
+        const reopen = withCurrentProtectionReleaseProof(
+          { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
+          60_000,
+          (stored) => Effect.succeed(stored.readback),
+        )
+        const notification = pendingStopNotification(seeded, basis.acceptedAt, '1'.repeat(64))
+        yield* obsStore.recordNotification(notification)
+        expect(yield* reopen).toEqual(proof)
+        const receipt = yield* projectPendingStop(seeded, notification)
+        expect(yield* reopen).toBeUndefined()
+        yield* obsStore.recordProjection(receipt)
+        const freshBasis = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
+        expect(freshBasis).toBeDefined()
+        expect(yield* reopen).toEqual(proof)
+        const pending = {
+          ...proof.root,
+          value: {
+            ...proof.root.value,
+            legs: proof.root.value.legs!.map((leg) => {
+              if (leg.brokerOrderId !== stopBrokerOrderId) return leg
+              const { canceledAt: _, ...order } = leg
+              return { ...order, status: BrokerOrderStatus.PendingCancel }
+            }),
+          },
+        }
+        const result = yield* readProtectionRelease(
+          { ...readMock, orderByClientId: () => Effect.succeed(pending) },
+          basis,
+          60_000,
+        )
+        expect(result._tag).toBe('Unproven')
+
+        const later = utcInstantFromEpochMillis(seeded.readMs + 1)
+        yield* TestClock.setTime(Date.parse(later))
+        yield* obsStore.recordNotification(pendingStopNotification(seeded, later, '2'.repeat(64), basis.acceptedAt))
+        expect(yield* reopen).toEqual(proof)
+        const newer = seeded.readAt.replace('Z', '000001Z')
+        yield* obsStore.recordNotification(pendingStopNotification(seeded, later, '3'.repeat(64), newer))
+        expect(yield* reopen).toBeUndefined()
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
   test('a partial stop needs post-request cancellation evidence and the same posted fills even on the fast path', async () => {
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
-        const { basis, proof, readMock, stopBrokerOrderId } = yield* seedProtectionReleaseReadback()
-        const portfolio = basis.trigger.evidence.portfolio
-        const state = portfolio.brokerState
-        const position = state.positions[0]
-        const legs = proof.root.value.legs
-        if (portfolio.purpose !== JevPurpose.Manage || !position || !legs) throw new Error('Expected managed bracket')
         const filledQuantityAtoms = '1000000000'
-        const quantityAtoms = String(BigInt(position.quantityAtoms) - BigInt(filledQuantityAtoms))
-        const remaining = {
-          quantityAtoms,
-          costBasisMicros: String(
-            (BigInt(position.costBasisMicros) * BigInt(quantityAtoms)) / BigInt(position.quantityAtoms),
-          ),
-        }
-        const updated = {
-          ...state,
-          positions: state.positions.map((p) => ({ ...p, ...remaining })),
-          orders: state.orders.map((o) =>
-            o.brokerOrderId === stopBrokerOrderId
-              ? { ...o, filledQuantityAtoms, status: OrderStatus.PartiallyFilled }
-              : o,
-          ),
-        }
-        const postedFills = [
-          ...basis.postedFills,
-          { orderId: stopBrokerOrderId, filledQuantityAtoms, signedQuantityAtoms: '-' + filledQuantityAtoms },
-        ]
-        const trigger = {
-          ...basis.trigger,
-          evidence: { ...basis.trigger.evidence, portfolio: { ...portfolio, brokerState: updated } },
-        }
+        const { basis, proof, readMock, stopBrokerOrderId } = yield* seedProtectionReleaseReadback({
+          partialStopAtoms: filledQuantityAtoms,
+        })
+        const legs = proof.root.value.legs
+        if (!legs) throw new Error('Expected managed bracket')
         const verify = (
           cancel: { readonly canceledAt?: string; readonly updatedAt?: string },
           filled = filledQuantityAtoms,
@@ -1860,26 +2289,26 @@ describeNativeJevPostgres((postgres) => {
           readProtectionRelease(
             {
               ...readMock,
-              positions: Effect.succeed({
-                ...proof.positions,
-                value: proof.positions.value.map((p) => ({ ...p, ...remaining })),
-              }),
               orderByClientId: () =>
                 Effect.succeed({
                   ...proof.root,
                   value: {
                     ...proof.root.value,
-                    legs: legs.map((o) =>
-                      o.brokerOrderId === stopBrokerOrderId ? { ...o, filledQuantityAtoms: filled, ...cancel } : o,
-                    ),
+                    legs: legs.map((leg) => {
+                      if (leg.brokerOrderId !== stopBrokerOrderId) return leg
+                      const { canceledAt: _, ...order } = leg
+                      return { ...order, filledQuantityAtoms: filled, ...cancel }
+                    }),
                   },
                 }),
             },
-            { ...basis, trigger, postedFills },
+            basis,
             60_000,
           ).pipe(Effect.map((result) => result._tag))
         expect(yield* verify({})).toBe('Unproven')
-        expect(yield* verify({ updatedAt: state.reconciliation.reconciledAt })).toBe('Unproven')
+        expect(
+          yield* verify({ updatedAt: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt }),
+        ).toBe('Unproven')
         expect(yield* verify({ canceledAt: basis.acceptedAt }, '2000000000')).toBe('Unproven')
         expect(yield* verify({ canceledAt: basis.acceptedAt })).toBe('VerifiedProtectionRelease')
         expect(yield* verify({ updatedAt: basis.acceptedAt })).toBe('VerifiedProtectionRelease')
@@ -2502,7 +2931,6 @@ describeNativeJevPostgres((postgres) => {
           proof,
           claimId,
           readAt,
-          levels,
           revision,
           profitBrokerOrderId,
           stopBrokerOrderId,
@@ -2517,86 +2945,7 @@ describeNativeJevPostgres((postgres) => {
             stop: '22222222-2222-4222-8222-222222222222',
           },
         })
-        const formatMicros = (micros: string) => {
-          const value = BigInt(micros)
-          const whole = value / 1_000_000n
-          const frac = String(value % 1_000_000n)
-            .padStart(6, '0')
-            .replace(/0+$/, '')
-          return frac.length === 0 ? String(whole) : `${whole}.${frac}`
-        }
-        const makeNotification = (
-          eventId: string,
-          brokerEvent: string,
-          orderId: string,
-          clientOrderId: string,
-          orderType: 'limit' | 'stop_limit',
-          overrides: Record<string, unknown> = {},
-          extraData: Record<string, unknown> = {},
-        ) => ({
-          _tag: 'TradeUpdate' as const,
-          schemaVersion: 'bayn.broker-notification.v1' as const,
-          eventId,
-          receivedAt: readAt,
-          session: {
-            identityHash: '1'.repeat(64),
-            accountId: replayAccountId,
-            environment: BrokerEnvironment.Sandbox as BrokerEnvironment.Sandbox,
-            credentialHash: '2'.repeat(64),
-            sessionId: '00000000-0000-4000-8000-000000000002',
-            sourceRevision: revision,
-            verifiedAt: readAt,
-            authenticatedAt: readAt,
-            subscribedAt: readAt,
-          },
-          frameJson: JSON.stringify({
-            stream: 'trade_updates',
-            data: {
-              event: brokerEvent,
-              timestamp: readAt,
-              order: {
-                id: orderId,
-                client_order_id: clientOrderId,
-                created_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
-                updated_at: readAt,
-                submitted_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
-                filled_at: null,
-                expired_at: null,
-                canceled_at: brokerEvent === 'canceled' ? readAt : null,
-                failed_at: null,
-                replaced_at: null,
-                replaced_by: null,
-                replaces: null,
-                asset_id: '00000000-0000-4000-8000-000000000001',
-                symbol: 'AAPL',
-                asset_class: 'us_equity',
-                notional: null,
-                qty: String(BigInt(basis.protectionIntent.quantityAtoms!) / 1_000_000_000n),
-                filled_qty: '0',
-                filled_avg_price: null,
-                order_class: 'bracket',
-                order_type: orderType,
-                type: orderType,
-                side: 'sell',
-                time_in_force: 'day',
-                limit_price:
-                  orderType === 'limit'
-                    ? formatMicros(levels.profitLimitPriceMicros)
-                    : formatMicros(levels.stopLimitPriceMicros),
-                stop_price: orderType === 'stop_limit' ? formatMicros(levels.stopPriceMicros) : null,
-                status: brokerEvent,
-                extended_hours: false,
-                legs: null,
-                trail_percent: null,
-                trail_price: null,
-                hwm: null,
-                ...overrides,
-              },
-              ...extraData,
-            },
-          }),
-        })
-
+        const makeNotification = makeBracketNotification({ basis, readAt, revision })
         const groupId = '55555555-5555-4555-8555-555555555555'
         const executionId = '66666666-6666-4666-8666-666666666666'
         const reportedProfit = (id: string, group = groupId, execution = executionId) =>
@@ -2604,19 +2953,17 @@ describeNativeJevPostgres((postgres) => {
             id,
             'canceled',
             profitBrokerOrderId,
-            'tp-client',
-            'limit',
             { group_role: 'take_profit', group_id: group },
             { at: readAt, event_id: '01JEEBQG3S45A1F64HHFTYWVNG', execution_id: execution },
           )
         // Both children are still awaiting projection. A PAPER venue report may carry an ID on the requested limit.
         const events = [
-          makeNotification('1'.repeat(64), 'pending_cancel', profitBrokerOrderId, 'tp-client', 'limit'),
-          makeNotification('2'.repeat(64), 'pending_cancel', stopBrokerOrderId, 'stop-client', 'stop_limit'),
+          makeNotification('1'.repeat(64), 'pending_cancel', profitBrokerOrderId),
+          makeNotification('2'.repeat(64), 'pending_cancel', stopBrokerOrderId),
           cancelProfit
             ? reportedProfit('3'.repeat(64))
-            : makeNotification('3'.repeat(64), 'canceled', profitBrokerOrderId, 'tp-client', 'limit'),
-          makeNotification('4'.repeat(64), 'canceled', stopBrokerOrderId, 'stop-client', 'stop_limit', {
+            : makeNotification('3'.repeat(64), 'canceled', profitBrokerOrderId),
+          makeNotification('4'.repeat(64), 'canceled', stopBrokerOrderId, {
             group_role: 'stop_loss',
             group_id: groupId,
           }),
@@ -2664,20 +3011,11 @@ describeNativeJevPostgres((postgres) => {
         expect(yield* probe(fixtureIntents, nativeInput.cycleId)).toEqual({ basis: nextBasis, attributes: {} })
         const conflictId = '5'.repeat(64)
         const invalid = {
-          'cancel-event': makeNotification(
-            conflictId,
-            'order_cancel_rejected',
-            stopBrokerOrderId,
-            'stop-client',
-            'stop_limit',
-            { status: 'new' },
-          ),
+          'cancel-event': makeNotification(conflictId, 'order_cancel_rejected', stopBrokerOrderId, { status: 'new' }),
           'cancel-execution-id': makeNotification(
             conflictId,
             'canceled',
             stopBrokerOrderId,
-            'stop-client',
-            'stop_limit',
             {},
             { execution_id: executionId },
           ),
@@ -2706,7 +3044,7 @@ describeNativeJevPostgres((postgres) => {
     async (stopArrives) => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          const { obsStore, basis, levels, revision, profitBrokerOrderId, stopBrokerOrderId, fixtureIntents } =
+          const { obsStore, basis, revision, profitBrokerOrderId, stopBrokerOrderId, fixtureIntents } =
             yield* seedProtectionReleaseReadback({
               heldStop: true,
               cancelProfit: true,
@@ -2717,92 +3055,21 @@ describeNativeJevPostgres((postgres) => {
             })
           const acceptedMs = Date.parse(basis.acceptedAt)
           const readAt = utcInstantFromEpochMillis(acceptedMs)
-          const formatMicros = (micros: string) => {
-            const value = BigInt(micros)
-            const whole = value / 1_000_000n
-            const frac = String(value % 1_000_000n)
-              .padStart(6, '0')
-              .replace(/0+$/, '')
-            return frac.length === 0 ? String(whole) : `${whole}.${frac}`
-          }
           const groupId = '55555555-5555-4555-8555-555555555555'
-          const makeCancel = (
-            eventId: string,
-            orderId: string,
-            clientOrderId: string,
-            orderType: 'limit' | 'stop_limit',
-            extraData: Record<string, unknown>,
-          ) => ({
-            _tag: 'TradeUpdate' as const,
-            schemaVersion: 'bayn.broker-notification.v1' as const,
-            eventId,
-            receivedAt: readAt,
-            session: {
-              identityHash: '1'.repeat(64),
-              accountId: replayAccountId,
-              environment: BrokerEnvironment.Sandbox as BrokerEnvironment.Sandbox,
-              credentialHash: '2'.repeat(64),
-              sessionId: '00000000-0000-4000-8000-000000000002',
-              sourceRevision: revision,
-              verifiedAt: readAt,
-              authenticatedAt: readAt,
-              subscribedAt: readAt,
-            },
-            frameJson: JSON.stringify({
-              stream: 'trade_updates',
-              data: {
-                event: 'canceled',
-                timestamp: readAt,
-                order: {
-                  id: orderId,
-                  client_order_id: clientOrderId,
-                  created_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
-                  updated_at: readAt,
-                  submitted_at: basis.trigger.evidence.portfolio.brokerState.reconciliation.reconciledAt,
-                  filled_at: null,
-                  expired_at: null,
-                  canceled_at: readAt,
-                  failed_at: null,
-                  replaced_at: null,
-                  replaced_by: null,
-                  replaces: null,
-                  asset_id: '00000000-0000-4000-8000-000000000001',
-                  symbol: 'AAPL',
-                  asset_class: 'us_equity',
-                  notional: null,
-                  qty: String(BigInt(basis.protectionIntent.quantityAtoms!) / 1_000_000_000n),
-                  filled_qty: '0',
-                  filled_avg_price: null,
-                  order_class: 'bracket',
-                  order_type: orderType,
-                  type: orderType,
-                  side: 'sell',
-                  time_in_force: 'day',
-                  limit_price:
-                    orderType === 'limit'
-                      ? formatMicros(levels.profitLimitPriceMicros)
-                      : formatMicros(levels.stopLimitPriceMicros),
-                  stop_price: orderType === 'stop_limit' ? formatMicros(levels.stopPriceMicros) : null,
-                  status: 'canceled',
-                  extended_hours: false,
-                  legs: null,
-                  trail_percent: null,
-                  trail_price: null,
-                  hwm: null,
-                  group_role: orderType === 'limit' ? 'take_profit' : 'stop_loss',
-                  group_id: groupId,
-                },
-                ...extraData,
-              },
-            }),
-          })
+          const makeNotification = makeBracketNotification({ basis, readAt, revision })
           // Deliver only the take-profit cancellation with execution_id before the probe starts.
           yield* obsStore.recordNotification(
-            makeCancel('3'.repeat(64), profitBrokerOrderId, 'tp-client', 'limit', {
-              at: readAt,
-              event_id: '01JEEBQG3S45A1F64HHFTYWVNG',
-              execution_id: '66666666-6666-4666-8666-666666666666',
-            }),
+            makeNotification(
+              '3'.repeat(64),
+              'canceled',
+              profitBrokerOrderId,
+              { group_role: 'take_profit', group_id: groupId },
+              {
+                at: readAt,
+                event_id: '01JEEBQG3S45A1F64HHFTYWVNG',
+                execution_id: '66666666-6666-4666-8666-666666666666',
+              },
+            ),
           )
           yield* TestClock.setTime(acceptedMs)
           const clock = yield* TestClock.testClockWith(Effect.succeed)
@@ -2829,7 +3096,10 @@ describeNativeJevPostgres((postgres) => {
                   if (stopArrives) {
                     yield* obsStore
                       .recordNotification(
-                        makeCancel('4'.repeat(64), stopBrokerOrderId, 'stop-client', 'stop_limit', {}),
+                        makeNotification('4'.repeat(64), 'canceled', stopBrokerOrderId, {
+                          group_role: 'stop_loss',
+                          group_id: groupId,
+                        }),
                       )
                       .pipe(Effect.orDie)
                   }
@@ -3374,95 +3644,14 @@ describeNativeJevPostgres((postgres) => {
   })
 
   test('slow cancel past trigger commitDeadlineAt completes protection release proof, coalescing, capture hold, and enforces stale/quota/cash/duplicate guards', async () => {
-    const at = fixture.observation.payload.observedAt
-    const source = fixture.portfolio.brokerState
-    const unused = Effect.die(new Error('Unexpected broker read'))
-    const entryBroker: BrokerReadShape = {
-      ...longEntryBrokerReads(source.account, at),
-      positions: unused,
-      orders: () => unused,
-      orderById: () => unused,
-      orderByClientId: () => unused,
-      feeActivities: () => unused,
-      fillActivities: () => unused,
-      marketCalendar: () =>
-        Effect.succeed({
-          value: fixture.snapshot.manifest.calendar,
-          evidence: { requestId: 'calendar-test', status: 200, contentHash: 'f'.repeat(64), observedAt: at },
-        }),
-    }
-    const entryReconciliation: ReconciliationPassResult = {
-      brokerState: source,
-      report: {
-        reconciliation: source.reconciliation,
-        metrics: {
-          brokerPollAgeMs: 0,
-          oldestUnknownMutationAgeMs: 0,
-          cashDifferenceMicros: '0',
-          positionDifferenceMicros: '0',
-          equityDifferenceMicros: '0',
-          accountingExact: true,
-          discrepancyCount: 0,
-        },
-      },
-      riskContext: {
-        tradingDate: fixture.snapshot.manifest.sessionDate,
-        authority: {
-          schemaVersion: 'bayn.paper-authority.v1',
-          generationHash: nativeInput.authorityGenerationHash,
-          maximum: Authority.Execution,
-          effective: Authority.Execution,
-          kill: KillState.Clear,
-          version: 1,
-          updatedAt: at,
-        },
-        authorityObservedAt: at,
-        unknownMutationCount: 0,
-        dailyTradedNotionalMicros: '0',
-        dayStartEquityMicros: source.account.equityMicros,
-        peakEquityMicros: source.account.equityMicros,
-      },
-    }
-    let calls = 0
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
-        yield* acquireEntryCycle(at)
-        const active = yield* (yield* CycleStore).activate(nativeInput.cycleId, at)
-        const closePolicy = yield* Effect.fromResult(
-          makeExecutionRiskPolicy(replayAccountId, fixture.protocol.universe),
-        )
-        const entryDocument = yield* buildMutationShadowCycleDecision({
-          authorityGenerationHash: nativeInput.authorityGenerationHash,
-          cycle: active.cycle,
-          executionModel: fixture.protocol.executionModel,
-          policy: closePolicy,
-          strategy: retainedRuntime,
-          reconcile: Effect.succeed(entryReconciliation),
-          intradayMarketData: {
-            check: Effect.void,
-            verifyReference: fixtureStreamingReference,
-            loadSnapshot: (query) =>
-              Effect.sync(() =>
-                query.purpose === undefined
-                  ? fixture.snapshot
-                  : streamingFixtureFromRaw(
-                      makeIntradayMomentumTestSnapshot(
-                        fixture.protocol,
-                        { ...query, archiveWatermarks: [] },
-                        { AAPL: 0.02 },
-                      ),
-                      query,
-                    ).snapshot,
-              ),
-          },
-        })
+        const { entryDocument, closePolicy } = yield* buildReleaseEntry
         const { sql, obsStore, basis, readMock, claimId, readMs, reconciledAt } = yield* seedProtectionReleaseReadback({
           cancelDelayMs: 123,
           earlyCancellation: true,
           entryDocument,
-          completeNativeEntry: true,
           orderIds: { profit: 'protective-profit-child', stop: 'protective-stop-child' },
-          observedAt: new Date(Date.parse(entryDocument.createdAt) + 3 * 60_000 + 2_000).toISOString(),
         })
         const acceptedMs = Date.parse(basis.acceptedAt)
         const triggerDeadlineMs = Date.parse(basis.trigger.commitDeadlineAt)
@@ -3592,21 +3781,6 @@ describeNativeJevPostgres((postgres) => {
         if (persistedEntryDocument.mode !== 'PAPER') throw new Error('Expected execution entry document')
         if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
           throw new Error('Expected v3 execution policy')
-        const closeMarketData: IntradayMarketDataService = {
-          check: Effect.void,
-          verifyReference: fixtureStreamingReference,
-          loadSnapshot: (query) =>
-            Effect.succeed(
-              streamingFixtureFromRaw(
-                makeIntradayMomentumTestSnapshot(
-                  fixture.protocol,
-                  { ...query, archiveWatermarks: [] },
-                  { AAPL: -0.02 },
-                ),
-                query,
-              ).snapshot,
-            ),
-        }
         const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
           {
             input: {
@@ -3792,26 +3966,7 @@ describeNativeJevPostgres((postgres) => {
         // Duplicate sale guard: once a close intent enters IO_STARTED with SUBMIT_STARTED, basis is no longer returned.
         yield* TestClock.setTime(readMs)
         expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
-      }).pipe(
-        Effect.provideService(BrokerRead, entryBroker),
-        Effect.provideService(
-          JevClient,
-          entryProviderFixture({
-            evaluate: (request) =>
-              Effect.gen(function* () {
-                calls += 1
-                if (calls === currentEquityMarketProfile.candidateSymbols.length)
-                  yield* TestClock.setTime(observed + 7000)
-                return nativeJevInference(
-                  request,
-                  new Date(yield* Clock.currentTimeMillis).toISOString(),
-                  calls <= currentEquityMarketProfile.candidateSymbols.length,
-                )
-              }),
-          }),
-        ),
-        atObservation,
-      ),
+      }).pipe(withReleaseProviders),
     )
   })
 
@@ -3821,96 +3976,15 @@ describeNativeJevPostgres((postgres) => {
   ])(
     'pending_protection holds capture through unstaged Phase 1 grace and staged Phase 2, staged reads work, and proof cache stays fail-closed ($label)',
     async ({ partialProfitAtoms }) => {
-      const at = fixture.observation.payload.observedAt
-      const source = fixture.portfolio.brokerState
-      const entryReconciliation: ReconciliationPassResult = {
-        brokerState: source,
-        report: {
-          reconciliation: source.reconciliation,
-          metrics: {
-            brokerPollAgeMs: 0,
-            oldestUnknownMutationAgeMs: 0,
-            cashDifferenceMicros: '0',
-            positionDifferenceMicros: '0',
-            equityDifferenceMicros: '0',
-            accountingExact: true,
-            discrepancyCount: 0,
-          },
-        },
-        riskContext: {
-          tradingDate: fixture.snapshot.manifest.sessionDate,
-          authority: {
-            schemaVersion: 'bayn.paper-authority.v1',
-            generationHash: nativeInput.authorityGenerationHash,
-            maximum: Authority.Execution,
-            effective: Authority.Execution,
-            kill: KillState.Clear,
-            version: 1,
-            updatedAt: at,
-          },
-          authorityObservedAt: at,
-          unknownMutationCount: 0,
-          dailyTradedNotionalMicros: '0',
-          dayStartEquityMicros: source.account.equityMicros,
-          peakEquityMicros: source.account.equityMicros,
-        },
-      }
-      const unused = Effect.die(new Error('Unexpected broker read'))
-      const entryBroker: BrokerReadShape = {
-        ...longEntryBrokerReads(source.account, at),
-        positions: unused,
-        orders: () => unused,
-        orderById: () => unused,
-        orderByClientId: () => unused,
-        feeActivities: () => unused,
-        fillActivities: () => unused,
-        marketCalendar: () =>
-          Effect.succeed({
-            value: fixture.snapshot.manifest.calendar,
-            evidence: { requestId: 'calendar-test', status: 200, contentHash: 'f'.repeat(64), observedAt: at },
-          }),
-      }
-      let calls = 0
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* acquireEntryCycle(at)
-          const active = yield* (yield* CycleStore).activate(nativeInput.cycleId, at)
-          const closePolicy = yield* Effect.fromResult(
-            makeExecutionRiskPolicy(replayAccountId, fixture.protocol.universe),
-          )
-          const entryDocument = yield* buildMutationShadowCycleDecision({
-            authorityGenerationHash: nativeInput.authorityGenerationHash,
-            cycle: active.cycle,
-            executionModel: fixture.protocol.executionModel,
-            policy: closePolicy,
-            strategy: retainedRuntime,
-            reconcile: Effect.succeed(entryReconciliation),
-            intradayMarketData: {
-              check: Effect.void,
-              verifyReference: fixtureStreamingReference,
-              loadSnapshot: (query) =>
-                Effect.sync(() =>
-                  query.purpose === undefined
-                    ? fixture.snapshot
-                    : streamingFixtureFromRaw(
-                        makeIntradayMomentumTestSnapshot(
-                          fixture.protocol,
-                          { ...query, archiveWatermarks: [] },
-                          { AAPL: 0.02 },
-                        ),
-                        query,
-                      ).snapshot,
-                ),
-            },
-          })
+          const { entryDocument, closePolicy } = yield* buildReleaseEntry
           const { sql, obsStore, basis, proof, claimId, readAt, readMs, reconciledAt } =
             yield* seedProtectionReleaseReadback({
               heldStop: true,
               ...(partialProfitAtoms === undefined ? { earlyCancellation: true } : { partialProfitAtoms }),
               entryDocument,
-              completeNativeEntry: true,
               orderIds: { profit: 'protective-profit-child', stop: 'protective-stop-child' },
-              observedAt: new Date(Date.parse(entryDocument.createdAt) + 3 * 60_000 + 2_000).toISOString(),
             })
           const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
           expect(proofId).toMatch(/^[a-f0-9]{64}$/)
@@ -3954,31 +4028,10 @@ describeNativeJevPostgres((postgres) => {
           if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
             throw new Error('Expected v3 execution policy')
           const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
-          const longMarketValueMicros = String(BigInt(source.account.equityMicros) - BigInt(source.account.cashMicros))
-          yield* sql`INSERT INTO valuations(valuation_id,schema_version,account_id,source_hash,cash_micros,
-            long_market_value_micros,short_market_value_micros,equity_micros,as_of)
-            VALUES (${'f'.repeat(64)},'bayn.paper-valuation.v1',${replayAccountId},${'e'.repeat(64)},
-              ${source.account.cashMicros},${longMarketValueMicros},0,
-              ${source.account.equityMicros},${reconciledAt}::timestamptz)
-            ON CONFLICT DO NOTHING`
+          yield* seedReleaseValuation(sql, reconciledAt)
           const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
           expect(closeEvidence?._tag).toBe('ProtectionRelease')
           if (closeEvidence === undefined) throw new Error('Expected ProtectionRelease close evidence')
-          const closeMarketData: IntradayMarketDataService = {
-            check: Effect.void,
-            verifyReference: fixtureStreamingReference,
-            loadSnapshot: (query) =>
-              Effect.succeed(
-                streamingFixtureFromRaw(
-                  makeIntradayMomentumTestSnapshot(
-                    fixture.protocol,
-                    { ...query, archiveWatermarks: [] },
-                    { AAPL: -0.02 },
-                  ),
-                  query,
-                ).snapshot,
-              ),
-          }
           const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
             {
               input: {
@@ -4066,26 +4119,7 @@ describeNativeJevPostgres((postgres) => {
             OrderStatus.Canceled,
           )
           expect(yield* readProofOnce()).toBeUndefined()
-        }).pipe(
-          Effect.provideService(BrokerRead, entryBroker),
-          Effect.provideService(
-            JevClient,
-            entryProviderFixture({
-              evaluate: (request) =>
-                Effect.gen(function* () {
-                  calls += 1
-                  if (calls === currentEquityMarketProfile.candidateSymbols.length)
-                    yield* TestClock.setTime(observed + 7000)
-                  return nativeJevInference(
-                    request,
-                    new Date(yield* Clock.currentTimeMillis).toISOString(),
-                    calls <= currentEquityMarketProfile.candidateSymbols.length,
-                  )
-                }),
-            }),
-          ),
-          atObservation,
-        ),
+        }).pipe(withReleaseProviders),
       )
     },
   )
