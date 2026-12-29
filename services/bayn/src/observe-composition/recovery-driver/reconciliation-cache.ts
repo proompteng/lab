@@ -352,6 +352,12 @@ export const isBusyReconciliationPreparation = (error: CycleRunnerError): boolea
   error.cause instanceof OperationalError &&
   isReconciliationPreparationContention(error.cause.cause)
 
+export const isReconciliationPassTimeout = (error: CycleRunnerError): boolean =>
+  error.operation === 'reconcile' &&
+  error.cause instanceof OperationalError &&
+  error.cause.operation === 'reconciliation' &&
+  error.cause.cause instanceof ReconciliationPassTimeoutError
+
 export const reconciliationMissReason = (
   error: CycleRunnerError,
 ):
@@ -396,12 +402,13 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
     const decision = decideIdleReconciliationCadence(state, nowNanos, input.reconciliationIntervalMs)
     if (
       decision._tag === 'RECONCILE' ||
-      // An admitted wake can find a fresh projection or a released preparation lease before the timer.
+      // An admitted wake can find a fresh projection, a released preparation lease, or a recovered pass before the timer.
       // Revalidate the durable fences; provider failures retain their existing recovery backoff.
       (state.lastFailure !== undefined &&
         (pendingBrokerReconciliation(state.lastFailure) !== undefined ||
           isMissingBrokerObservation(state.lastFailure) ||
-          isBusyReconciliationPreparation(state.lastFailure)))
+          isBusyReconciliationPreparation(state.lastFailure) ||
+          isReconciliationPassTimeout(state.lastFailure)))
     )
       return yield* attemptMutationIdleReconciliation(cadence, reconcile)
     else if (state.lastFailure !== undefined) return yield* state.lastFailure
