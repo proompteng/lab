@@ -42,7 +42,6 @@ import {
 import { buildPeerContextIndex, peerContextFromIndex, type PeerContextIndex } from './xenon-peer-context'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
-import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import type { Fill } from '../execution/contracts'
 import {
@@ -753,10 +752,12 @@ const indexedRequestMaterial = (
         'Model inference is restricted to flat entry observations; held positions use their bound exit policy',
       )
     const candidate = yield* indexedSignalFor(snapshot, symbol, index)
-    const continuous = isContinuousMarket(snapshot.manifest.calendar)
+    const { calendar, sessionDate } = snapshot.manifest
+    const continuous = isContinuousMarket(calendar)
+    // Legacy request hashes include the wider IEX capture envelope.
     const session = continuous
       ? undefined
-      : exchangeSessions(snapshot.manifest.calendar).find((entry) => entry.date === snapshot.manifest.sessionDate)
+      : (observedXenon ? regularEquitySessions(calendar) : calendar.sessions).find(({ date }) => date === sessionDate)
     if (!continuous && session === undefined)
       return yield* unavailable('Jev signal snapshot has no matching market session')
     const observed = index.observedMs

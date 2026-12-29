@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test } from 'bun:test'
 import { Effect, Result, Schema } from 'effect'
 
+import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence } from '../immutable-evidence'
 import { prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
@@ -9,6 +10,7 @@ import { decideJevEntry, JevEntryTargetSchema, withVerifiedJevTargetCapture } fr
 import { makeJevDispatch } from './evaluation'
 import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { prepareClaimedEntry } from './entry-inference'
+import { candidateJevProtocolV59Document } from './protocol'
 import {
   reproduceJevRequestFromObservation,
   reproduceJevTradingSignalBatchEvidence,
@@ -221,7 +223,60 @@ const reseal = ({ requestId: _, ...rest }: JevEvaluationRequest) => {
   return { ...material, requestId: Result.getOrThrow(canonicalHashV1Result(material)) }
 }
 
+const extendedCalendar = (close: string) => {
+  const date = xenonTestSession.sessionDate
+  return Result.getOrThrow(
+    normalizeMarketCalendarResult([{ date, session_open: '0400', session_close: '2000', open: '09:30', close }], {
+      start: date,
+      end: date,
+    }),
+  )
+}
+
 describe('observed V60 evaluation and replay', () => {
+  test.each([
+    { minute: 1, close: '16:00', duration: 390 },
+    { minute: 45, close: '13:00', duration: 210 },
+  ])(
+    'uses the regular open and $close close inside an extended IEX capture window',
+    async ({ minute, close, duration }) => {
+      const calendar = extendedCalendar(close)
+      expect(calendar.sessions[0]).toMatchObject({
+        openAt: xenonTestSession.at(-90),
+        closeAt: xenonTestSession.at(450),
+      })
+      const fixture = makeObservedEntryFixture({ minute, calendar })
+      const { prepared, requestedSymbols } = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
+      expect(requestedSymbols).toContain('AMD')
+      const elapsed = Date.parse(fixture.observedAt) - xenonTestSession.openMs
+      for (const candidate of prepared.plan.candidates) {
+        if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+        expect(candidate.request.request.numericalState['session']).toMatchObject({
+          minutesSinceOpen: elapsed / 60_000,
+          minutesUntilClose: (duration * 60_000 - elapsed) / 60_000,
+        })
+      }
+      const { bodies, outcome } = await captureXenonWire(prepared)
+      expect(Result.isSuccess(outcome)).toBe(true)
+      expect(bodies).toHaveLength(requestedSymbols.length)
+    },
+  )
+
+  test('retains the original capture hours in V59 replay', () => {
+    const calendar = extendedCalendar('16:00')
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      calendar,
+      protocolDocument: candidateJevProtocolV59Document,
+    })
+    const { entryInput } = buildObservedCandidateRequest(fixture.owned.verified, OBSERVED_ON_FLAGS)
+    const observed = Date.parse(fixture.observedAt)
+    expect(entryInput.input.numericalState['session']).toMatchObject({
+      minutesSinceOpen: (observed - Date.parse(calendar.sessions[0]!.openAt)) / 60_000,
+      minutesUntilClose: (Date.parse(calendar.sessions[0]!.closeAt) - observed) / 60_000,
+    })
+  })
+
   test('stops substituted or copied dispatches before the first HTTP request', async () => {
     const { prepared } = prepareObservedBatchRequests(populated, { featureFlags: OBSERVED_ON_FLAGS })
     const other = prepareObservedBatchRequests(makeObservedEntryFixture({ minute: 45 }), {

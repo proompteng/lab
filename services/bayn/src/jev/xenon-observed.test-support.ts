@@ -280,6 +280,7 @@ export const withObservedWebullBar =
 
 export interface ObservedEntryFixtureOptions {
   readonly minute?: number
+  readonly calendar?: typeof fixtureRequest.calendar
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
   readonly retFor?: (symbol: string) => number
   readonly closeAtMinute?: (symbol: string, t: number, origin: number) => number
@@ -369,8 +370,9 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
     JevPurpose.Entry,
     observedAt,
     options.protocolDocument ?? candidateJevProtocolV60Document,
+    options.calendar,
   )
-  const draft = nativeJevCycleDraft(protocol, xenonTestSession.calendar, accountId, 'a'.repeat(64))
+  const draft = nativeJevCycleDraft(protocol, query.calendar, accountId, 'a'.repeat(64))
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
   const raw = makeIntradayMomentumTestSnapshot(
