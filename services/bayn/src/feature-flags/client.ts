@@ -224,7 +224,7 @@ export const makeBaynFeatureFlagsService = (
       { concurrency: FLIPT_EVALUATION_CONCURRENCY },
     ).pipe(Effect.map((entries) => baynFeatureFlagsFromEvaluations(new Map(entries))))
 
-    const snapshot: Effect.Effect<BaynFeatureFlags> = Effect.gen(function* () {
+    const snapshot: Effect.Effect<BaynFeatureFlagsSnapshot> = Effect.gen(function* () {
       if (config.cacheTtlMs <= 0) {
         return yield* evaluateAll
       }

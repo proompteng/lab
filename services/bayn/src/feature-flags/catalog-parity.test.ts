@@ -69,8 +69,8 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       EXPECTED_CATALOG_PAIRS,
     )
 
-    const fields = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.field)
-    const keys = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)
+    const fields: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.field)
+    const keys: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)
     expect(new Set(fields).size).toBe(10)
     expect(new Set(keys).size).toBe(10)
 
@@ -80,16 +80,16 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     }
 
     for (const retiredField of RETIRED_FIELDS) {
-      expect(fields).not.toContain(retiredField as BaynFeatureFlagField)
+      expect(fields).not.toContain(retiredField)
     }
     for (const retiredKey of RETIRED_FLAG_KEYS) {
-      expect(keys).not.toContain(retiredKey as BaynFeatureFlagKey)
+      expect(keys).not.toContain(retiredKey)
     }
 
     expect(Object.isFrozen(defaultBaynFeatureFlags)).toBe(true)
     expect(Object.keys(defaultBaynFeatureFlags).sort()).toEqual([...fields].sort())
-    for (const field of fields) {
-      expect(defaultBaynFeatureFlags[field]).toBe(false)
+    for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
+      expect(defaultBaynFeatureFlags[entry.field]).toBe(false)
     }
     expect(Schema.is(BaynFeatureFlagsSchema)(defaultBaynFeatureFlags)).toBe(true)
   })

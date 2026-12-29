@@ -78,26 +78,23 @@ export type BaynFeatureFlagsSnapshot = {
   readonly [K in BaynFeatureFlagField]: boolean
 }
 
-type AdditionalBaynFeatureFlagField = Exclude<BaynFeatureFlagField, 'xenonTripleRisk'>
-
 const optionalBoolean = Schema.optionalKey(Schema.Boolean)
 
 type BaynFeatureFlagsSchemaFields = {
-  readonly xenonTripleRisk: typeof Schema.Boolean
-} & {
-  readonly [K in AdditionalBaynFeatureFlagField]: typeof optionalBoolean
+  readonly [K in BaynFeatureFlagField]: K extends 'xenonTripleRisk' ? typeof Schema.Boolean : typeof optionalBoolean
 }
 
-const schemaFields = Object.fromEntries(
-  BAYN_FEATURE_FLAG_CATALOG.map((entry) => [
-    entry.field,
-    entry.field === 'xenonTripleRisk' ? Schema.Boolean : optionalBoolean,
-  ]),
-) as unknown as BaynFeatureFlagsSchemaFields
+const buildSchemaFields = (): BaynFeatureFlagsSchemaFields => {
+  const fields: Record<string, typeof Schema.Boolean | typeof optionalBoolean> = {}
+  for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
+    fields[entry.field] = entry.field === 'xenonTripleRisk' ? Schema.Boolean : optionalBoolean
+  }
+  return fields as BaynFeatureFlagsSchemaFields
+}
 
 const ADDITIONAL_FLAG_COUNT = BAYN_FEATURE_FLAG_CATALOG.length - 1
 
-export const BaynFeatureFlagsSchema = Schema.Struct(schemaFields).check(
+export const BaynFeatureFlagsSchema = Schema.Struct(buildSchemaFields()).check(
   Schema.makeFilter(
     (flags) => {
       let presentAdditional = 0
@@ -108,14 +105,6 @@ export const BaynFeatureFlagsSchema = Schema.Struct(schemaFields).check(
         }
       }
       return presentAdditional === 0 || presentAdditional === ADDITIONAL_FLAG_COUNT
-        ? []
-        : [
-            {
-              path: [],
-              issue:
-                'BaynFeatureFlags must contain either only xenonTripleRisk (historical #17811 snapshot) or all 10 catalog flags',
-            },
-          ]
     },
     {
       expected: 'either { xenonTripleRisk } or the complete 10-flag BaynFeatureFlags snapshot',
