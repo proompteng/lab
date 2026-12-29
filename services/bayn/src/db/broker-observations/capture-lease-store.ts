@@ -189,6 +189,11 @@ export const makeCaptureLeaseStore = (
             SELECT max(requested_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
             FROM native_protection_cancel_commands
             WHERE account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(observed_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM native_protection_cancel_receipts
+            WHERE account_id = broker_observations.account_id
           )
         ) AS next_poll_not_before,
         clock_timestamp() AS checked_at FROM broker_observations
@@ -280,6 +285,14 @@ export const makeCaptureLeaseStore = (
           SELECT 1 FROM native_protection_cancel_commands
           WHERE account_id = ${accountId}
             AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_receipts
+          WHERE account_id = ${accountId}
+            AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
               SELECT claimed_at FROM broker_observation_captures
               WHERE account_id = ${accountId} AND generation = ${ticket.generation}
             )
@@ -428,6 +441,10 @@ export const makeCaptureLeaseStore = (
                   SELECT 1 FROM native_protection_cancel_commands
                   WHERE account_id = ${accountId} AND requested_at >= poll_started_at
                 )
+                OR EXISTS (
+                  SELECT 1 FROM native_protection_cancel_receipts
+                  WHERE account_id = ${accountId} AND observed_at >= poll_started_at
+                )
               ) AS "newerMutation",
               rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
                 WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
@@ -478,6 +495,46 @@ export const makeCaptureLeaseStore = (
           return yield* observationUnavailable('Broker observation rejected: stale-observation')
         return { ...row, pending: false }
       }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
+    )
+
+  const isMutationRefreshCovered = (snapshotHash: string) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (
+            SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(ctx, snapshotHash, now)}
+              AND notification_fence_at IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                WHERE intent.account_id = ${accountId}
+                  AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM jev_be30_commands
+                WHERE account_id = ${accountId}
+                  AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM native_protection_cancel_commands
+                WHERE account_id = ${accountId}
+                  AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM native_protection_cancel_receipts
+                WHERE account_id = ${accountId}
+                  AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+              )
+          ) AS covered
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ covered: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
+        return row.covered
+      }),
     )
 
   const isReconciliationCurrent = (cut: BrokerObservationCut, version: BrokerStateVersion) =>
@@ -569,6 +626,7 @@ export const makeCaptureLeaseStore = (
     failed,
     interrupt: recoverUnfinished,
     invalidate,
+    isMutationRefreshCovered,
     isReconciliationCurrent,
     read,
     readForReconciliation,

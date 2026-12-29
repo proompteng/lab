@@ -1293,12 +1293,56 @@ test.each(['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const
         service: 'BaynBrokerObservations',
         method: 'refresh',
         key: controllerKey,
-        parameter: { sourceRevision },
+        parameter:
+          waitReason === 'PROTECTION_EXIT_COMMITTED' ? { sourceRevision, forceRefresh: true } : { sourceRevision },
         idempotencyKey: 'bayn-post-mutation-refresh-1-4',
       }),
     ])
   },
 )
+
+test('POST_MUTATION_RECONCILIATION binds supersededSnapshotHash while PROTECTION_EXIT_COMMITTED forces refresh', async () => {
+  const lastBrokerSnapshotHash = 'e'.repeat(64)
+  for (const waitReason of ['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const) {
+    let state: ExecutionControllerState = { ...controllerStateFixture(), lastBrokerSnapshotHash }
+    const deliveries: unknown[] = []
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt: '2026-08-13T18:00:01.000Z',
+        observation: {
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason,
+          observedAt: '2026-08-13T18:00:01.000Z',
+        },
+        outcome: { _tag: ExecutionControllerOutcome.Waiting, receiptHash: 'd'.repeat(64), nextDelayMs: 1 },
+      }),
+    })
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: unknown) => deliveries.push(delivery),
+        request: () => ({ id: `refresh-${waitReason}`, attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'refresh',
+        key: controllerKey,
+        parameter:
+          waitReason === 'PROTECTION_EXIT_COMMITTED'
+            ? { sourceRevision, forceRefresh: true }
+            : { sourceRevision, supersededSnapshotHash: lastBrokerSnapshotHash },
+        idempotencyKey: 'bayn-post-mutation-refresh-1-4',
+      }),
+    ])
+  }
+})
 
 test.each([
   { absoluteWake: true, replayed: false, liveAt: '2026-08-13T18:00:05.000Z', delay: 2_000 },
