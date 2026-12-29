@@ -16,10 +16,10 @@ import {
   type JevPositionMark,
 } from '@/src/cycle/runner/pass-observation'
 import { equityClockSession } from '@/src/equity-hours'
-import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome, type Fill } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
-import { RecordedEntryFeatureFlagsSchema, type BaynFeatureFlags } from '@/src/feature-flags/catalog'
+import type { BaynFeatureFlags } from '@/src/feature-flags/catalog'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
 import { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/projection'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
@@ -43,7 +43,6 @@ import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
 import { usesXenonJevSystemOneFilter } from '@/src/jev/protocol-features'
 import { canSelectXenonTripleRisk, usesReconciledXenonBaskets } from '@/src/jev/protocol-schema'
-import type { SessionClosedRoundTrip } from '@/src/jev/session-reentry-policy'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
 import { pickJevTradingSignalOptions, reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
 import {
@@ -328,24 +327,15 @@ const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): En
   }
 }
 
-const decodeRecordedEntryFeatureFlags = Schema.decodeUnknownResult(
-  RecordedEntryFeatureFlagsSchema,
-  strictParseOptions,
-)
-
-const recordedEntryFeatureFlags = (value: unknown): BaynFeatureFlags | undefined => {
-  if (value === undefined) return undefined
-  const decoded = decodeRecordedEntryFeatureFlags(value)
-  if (Result.isFailure(decoded)) return undefined
-  const { schemaVersion: _, ...flags } = decoded.success
-  return flags
+const recordedEntryFeatureFlags = (flags: JevEntryTarget['featureFlags']): BaynFeatureFlags | undefined => {
+  if (flags === undefined) return undefined
+  const { schemaVersion: _, ...snapshot } = flags
+  return snapshot
 }
 
-const recordedSignalOptions = (target: {
-  readonly featureFlags?: unknown
-  readonly sessionFills?: readonly Fill[]
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-}) => {
+const recordedSignalOptions = (
+  target: Pick<JevEntryTarget, 'featureFlags' | 'sessionFills' | 'sessionClosedRoundTrips'>,
+) => {
   const featureFlags = recordedEntryFeatureFlags(target.featureFlags)
   const signalOptions = pickJevTradingSignalOptions({
     ...(featureFlags === undefined ? {} : { featureFlags }),
