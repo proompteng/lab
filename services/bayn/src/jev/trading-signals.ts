@@ -360,39 +360,36 @@ const indexedEquityMacroContext = (snapshot: StrategyMarketSnapshot, index: Snap
   return computed
 }
 
-const indexedPeerContext = (
+export const indexedXenonPeers = (
   snapshot: StrategyMarketSnapshot,
-  index: SnapshotSignalIndex,
-  params: {
-    readonly candidateSymbol: string
-    readonly side: 'LONG' | 'SHORT'
-    readonly sessionOpenAt: string
-    readonly startMinute: number
-    readonly endMinute: number
-  },
+  {
+    signalLookbackStartMinute: startMinute,
+    signalMinute: endMinute,
+  }: Pick<XenonCandidateFeatureContext, 'signalLookbackStartMinute' | 'signalMinute'>,
+  index = signalIndexFor(snapshot),
 ) => {
   let indexes = index.peerContextIndexes
   if (indexes === undefined) {
     indexes = new Map()
     index.peerContextIndexes = indexes
   }
-  const key = `${params.sessionOpenAt}|${params.startMinute}|${params.endMinute}`
+  const key = `${startMinute}|${endMinute}`
   let peerIndex = indexes.get(key)
-  if (peerIndex === undefined && !indexes.has(key)) {
+  if (peerIndex === undefined) {
     peerIndex = buildPeerContextIndex({
       source: snapshot.manifest,
-      sessionOpenAt: params.sessionOpenAt,
+      sessionOpenAt: snapshot.manifest.rangeStartAt,
       windowEndMs: index.rangeEndMs,
       observedAt: snapshot.manifest.observedAt,
-      startMinute: params.startMinute,
-      endMinute: params.endMinute,
+      startMinute,
+      endMinute,
       eligibleSymbols: snapshot.manifest.symbols,
       excludedSymbols: index.excludedSymbolSet,
       bars: snapshot.bars,
     })
     indexes.set(key, peerIndex)
   }
-  return peerContextFromIndex(peerIndex ?? null, params.candidateSymbol, params.side)
+  return peerIndex
 }
 
 const indexedWebullEntryContext = (snapshot: StrategyMarketSnapshot, index: SnapshotSignalIndex, symbol: string) => {
@@ -1198,6 +1195,8 @@ export const resolveXenonV59LiveSignalOptions = (
       graceMinutes: 2 as const,
       ...history,
       ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+      peerIndexFor: (signalLookbackStartMinute: number) =>
+        indexedXenonPeers(snapshot, { signalLookbackStartMinute, signalMinute }, index),
       eligibleCandidate: (symbol, side) =>
         filledSet.has(symbol)
           ? true
@@ -1512,13 +1511,7 @@ const buildXenonV59CandidateContext = (
         : undefined
     const peerContext =
       ctx.observedRanking === true
-        ? indexedPeerContext(snapshot, index, {
-            candidateSymbol: ctx.order.symbol,
-            side: ctx.order.side,
-            sessionOpenAt: regularSession.openAt,
-            startMinute: ctx.signalLookbackStartMinute,
-            endMinute: ctx.signalMinute,
-          })
+        ? peerContextFromIndex(indexedXenonPeers(snapshot, ctx, index), ctx.order.symbol, ctx.order.side)
         : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
       return yield* unavailable(`Xenon v59 candidate ${ctx.order.symbol} lacks positive entry/stop prices`)

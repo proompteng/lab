@@ -30,6 +30,8 @@ import {
 } from './xenon-signals'
 import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import { indexedXenonPeers } from './trading-signals'
+import { independentXenonChoices } from './xenon-concentration'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -565,17 +567,33 @@ export const selectFundedXenonBasket = (
       const enters = orders.filter((order) => order.action === 'ENTER')
       const held = enters.filter(isHeld)
       const pending = enters.filter((order) => !isHeld(order) && decisionsBySymbol[order.symbol]?.admitted)
-      const observedP2 =
-        options?.featureFlags?.xenonObservedRanking === true && pending.every((o) => o.tag.startsWith('P2_MID'))
+      const rolling = pending.every((order) => order.tag.startsWith('P2_MID'))
+      const observedQuality =
+        rolling && options?.featureFlags?.xenonObservedRanking === true
+          ? (order: XenonPlannedEnterOrder) => decisionsBySymbol[order.symbol]!.compositeQualityMicros
+          : undefined
       const rank = new Map(basket.admittedOrders.map((order, index) => [order.symbol, index]))
-      const ranked = pending.toSorted((a, b) => {
-        if (!observedP2) return (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
-        return Number(
-          decisionsBySymbol[b.symbol]!.compositeQualityMicros - decisionsBySymbol[a.symbol]!.compositeQualityMicros,
-        )
-      })
+      const ranked = pending.toSorted((a, b) =>
+        observedQuality === undefined
+          ? (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
+          : Number(observedQuality(b) - observedQuality(a)),
+      )
+      const choices = fundingChoices(ranked)
+      const window = plan.featureContexts[0]
+      const directional = rolling || pending.every((order) => order.tag === 'F3_W1B_ETF')
+      const allowed =
+        directional && window !== undefined
+          ? independentXenonChoices({
+              choices,
+              held: heldDirectionBySymbol,
+              policy: capacity.portfolioRiskPolicy,
+              peers: indexedXenonPeers(observation.snapshot, window),
+              originatingMinute: window.originatingMinute,
+              observedQuality,
+            })
+          : choices
       let fundedLegs: readonly XenonPlannedEnterOrder[] = []
-      for (const choice of fundingChoices(ranked)) {
+      for (const choice of allowed) {
         // Always start from unscaled orders. Recheck the pair and rescale the
         // hedge against the original plan; a prior fill cannot be dropped.
         const candidates = [...held, ...choice]
