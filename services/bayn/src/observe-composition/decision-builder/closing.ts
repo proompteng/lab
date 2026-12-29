@@ -240,18 +240,22 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         portfolio?.purpose === JevPurpose.Manage && targetSymbol !== undefined
           ? portfolio.exitPolicy.plans[targetSymbol]
           : undefined
+      const effectiveHoldDueAt =
+        mandatoryExit?.evidence.winnerHoldExtension?.extendedMaximumHoldDueAt ??
+        (firstFill === undefined
+          ? undefined
+          : jevMaximumHoldDueAt(
+              firstFill.occurredAt,
+              managedPlan?.levels.maximumHoldingMinutes ??
+                (portfolio?.purpose === JevPurpose.Manage ? portfolio.exitPolicy.maximumHoldingMinutes : 0),
+            ))
       // The sealed first-fill deadline authorizes a timed exit independently of any price trigger.
       // Before it elapses, a mark may only resume an already committed non-profit exit.
       const resumeMandatoryExit =
         mandatoryExit !== undefined &&
         portfolio?.purpose === JevPurpose.Manage &&
         mandatoryExit.observedAt <= observedAt &&
-        ((firstFill !== undefined &&
-          observedAt >=
-            jevMaximumHoldDueAt(
-              firstFill.occurredAt,
-              managedPlan?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
-            )) ||
+        ((effectiveHoldDueAt !== undefined && observedAt >= effectiveHoldDueAt) ||
           (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
             portfolio.exitRequestedAt !== null &&
             !portfolio.profitExitRequested))
