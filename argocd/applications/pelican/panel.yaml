@@ -170,6 +170,49 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /pelican-data
+        - name: game-auto-updater
+          image: ghcr.io/pelican/panel
+          command: [/bin/ash, -ec]
+          args:
+            - |
+              umask 077
+              interval="${AUTO_UPDATE_INTERVAL_SECONDS:-600}"
+              sleep_pid=""
+              trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM INT
+              sleep 30 &
+              sleep_pid=$!
+              wait "$sleep_pid" || true
+              while true; do
+                php /bootstrap/auto-update.php || true
+                sleep "$interval" &
+                sleep_pid=$!
+                wait "$sleep_pid" || true
+              done
+          envFrom:
+            - configMapRef:
+                name: pelican-config
+          env:
+            - name: APP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: pelican-bootstrap
+                  key: APP_KEY
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /pelican-data
+            - name: bootstrap
+              mountPath: /bootstrap
+              readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
