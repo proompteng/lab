@@ -15,6 +15,7 @@ import {
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
 } from './protocol-features'
+import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
@@ -476,25 +477,38 @@ export const loadNativeEntryObservation = <E, R>(
             : undefined
         const concurrentCapacityReached =
           heldSymbols !== undefined && heldSymbols.size >= input.protocol.maximumPositions
-        const checkPostStopCooldown = hasPostStopCooldownProtocol(input.protocol)
-        const stoppedLongSymbols =
-          checkPostStopCooldown && input.portfolio.purpose === JevPurpose.Entry
-            ? new Set(
-                (input.portfolio.sessionStoppedSides ?? [])
-                  .filter((entry) => entry.side === 'LONG')
-                  .map((entry) => entry.symbol),
-              )
-            : undefined
+        const checkPostStopCooldown =
+          hasPostStopCooldownProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
+        const cooldownWindow = checkPostStopCooldown
+          ? postStopCooldownWindowForProtocol(input.protocol, initialSnapshot.manifest.observedAt)
+          : undefined
         const shortSymbols = concurrentCapacityReached
           ? []
           : [
               ...new Set(
                 planned.success
-                  .filter(
-                    (ctx) =>
-                      heldSymbols?.has(ctx.order.symbol) !== true &&
-                      (ctx.order.side === 'SHORT' || stoppedLongSymbols?.has(ctx.order.symbol) === true),
-                  )
+                  .filter((ctx) => {
+                    if (heldSymbols?.has(ctx.order.symbol) === true) return false
+                    const shortBlocked =
+                      checkPostStopCooldown &&
+                      isSideInPostStopCooldown(
+                        input.portfolio.sessionStoppedSides,
+                        ctx.order.symbol,
+                        'SHORT',
+                        cooldownWindow,
+                      )
+                    if (shortBlocked) return false
+                    if (ctx.order.side === 'SHORT') return true
+                    return (
+                      checkPostStopCooldown &&
+                      isSideInPostStopCooldown(
+                        input.portfolio.sessionStoppedSides,
+                        ctx.order.symbol,
+                        'LONG',
+                        cooldownWindow,
+                      )
+                    )
+                  })
                   .map((ctx) => ctx.order.symbol),
               ),
             ].sort()

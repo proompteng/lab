@@ -41,7 +41,7 @@ import { decideJevEntry, prepareRestoredJevDecisionEvidence } from '../jev/decis
 import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevInferenceWorkStore } from '../jev/inference-work'
-import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { nativeJevCycleDraft, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import {
   ownJevObservation,
@@ -77,6 +77,9 @@ import {
   prepareObserveDecisionReads,
   readObserveDecisionFacts,
 } from './decision-builder'
+import { compileObserveStrategyDecision, prepareExecutionSessionBinding } from './decision-builder/entry-observation'
+import { accountId as harnessAccountId, reconciliationResultAt } from './observe-composition-harness.test-support'
+import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import {
   isXenonEntryEligibilityRequired,
   observeNativeAlphaEntry,
@@ -1857,4 +1860,212 @@ test('observeNativeEntry rejects a snapshot cut whose sessionDate or calendar di
     _tag: 'Failure',
     failure: { _tag: 'JevContractError', message: 'Jev signal snapshot differs from its session context' },
   })
+})
+
+test('readObserveDecisionFacts filters stale prior-session sessionStoppedSides and retains same-session entries', async () => {
+  const x = xenonEntryFixture(true, 1, 1_000, harnessAccountId)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const session = regularEquitySessions(calendar).find((entry) => entry.date === x.draft.identity.executionSessionDate)!
+  const evaluatedAtMs = Date.parse(session.openAt) + 2 * 60_000 + 2_000
+  const evaluatedAt = new Date(evaluatedAtMs).toISOString()
+  const staleAt = new Date(Date.parse(session.openAt) - 24 * 60 * 60_000).toISOString()
+  const strategy = makeXenonV58Runtime(candidateJevProtocolV59Document)
+  const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
+  const testCycle = Schema.decodeUnknownSync(
+    AutonomousCycleSchema,
+    strictParseOptions,
+  )({
+    ...nativeJevCycleDraft(candidateJevProtocolV59Document, calendar, harnessAccountId, 'a'.repeat(64)),
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt: evaluatedAt,
+    updatedAt: evaluatedAt,
+  })
+  const baseReconciliation = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
+  const reconciliation = {
+    ...baseReconciliation,
+    riskContext: {
+      ...baseReconciliation.riskContext,
+      tradingDate: x.draft.identity.executionSessionDate,
+    },
+    sessionStoppedSides: [
+      { symbol: 'AAPL', side: 'LONG' as const, stoppedAt: staleAt },
+      { symbol: 'NVDA', side: 'SHORT' as const, stoppedAt: evaluatedAt },
+    ],
+  }
+  const input = {
+    authorityGenerationHash: 'a'.repeat(64),
+    cycle: testCycle,
+    executionModel: candidateJevProtocolV59Document.executionModel,
+    policy,
+    strategy,
+    reconcile: Effect.succeed(reconciliation),
+  }
+  const prep = Result.getOrThrow(prepareObserveDecisionReads(input))
+  const read = await Effect.runPromise(
+    TestClock.setTime(evaluatedAtMs).pipe(
+      Effect.andThen(readObserveDecisionFacts(input, prep, Authority.Execution)),
+      Effect.provideService(BrokerRead, {
+        ...brokerReads,
+        marketCalendar: (query) =>
+          Effect.succeed({
+            value: calendar,
+            evidence: {
+              requestId: 'cal',
+              status: 200,
+              contentHash: 'f'.repeat(64),
+              observedAt: evaluatedAt,
+              query,
+            },
+          }),
+      }),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(read.portfolio.purpose).toBe(JevPurpose.Entry)
+  if (read.portfolio.purpose !== JevPurpose.Entry) return
+  expect(read.portfolio.sessionStoppedSides).toEqual([{ symbol: 'NVDA', side: 'SHORT', stoppedAt: evaluatedAt }])
+})
+
+test('compileObserveStrategyDecision rejects only when refreshed reconciliation records a same-session stop-out on the selected side', async () => {
+  const x = xenonEntryFixture(true, 1, 1_000, harnessAccountId)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const session = regularEquitySessions(calendar).find((entry) => entry.date === x.draft.identity.executionSessionDate)!
+  const evaluatedAtMs = Date.parse(session.openAt) + 2 * 60_000 + 2_000
+  const evaluatedAt = new Date(evaluatedAtMs).toISOString()
+  const refreshedAt = new Date(evaluatedAtMs + 1_000).toISOString()
+  const staleAt = new Date(Date.parse(session.openAt) - 24 * 60 * 60_000).toISOString()
+  const strategy = makeXenonV58Runtime(candidateJevProtocolV59Document)
+  const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
+  const entryDecision = Result.getOrThrow(decideJevEntry(evidence))
+  const selectedSymbol = entryDecision.selectedSymbols[0]
+  if (selectedSymbol === undefined) throw new Error('Expected selected symbol in entry decision fixture')
+  const selectedPlan = entryDecision.exitPolicy.plans[selectedSymbol]
+  if (selectedPlan === undefined) throw new Error('Expected exit plan for selected symbol')
+  const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
+  const oppositeSide: 'LONG' | 'SHORT' = selectedSide === 'LONG' ? 'SHORT' : 'LONG'
+
+  const runWithRefreshedStops = async (
+    stoppedSides: readonly {
+      readonly symbol: string
+      readonly side: 'LONG' | 'SHORT'
+      readonly stoppedAt: string
+    }[],
+  ) => {
+    const testCycle = Schema.decodeUnknownSync(
+      AutonomousCycleSchema,
+      strictParseOptions,
+    )({
+      ...nativeJevCycleDraft(candidateJevProtocolV59Document, calendar, harnessAccountId, 'a'.repeat(64)),
+      state: CycleState.Active,
+      bindings: {},
+      stateVersion: 1,
+      createdAt: evaluatedAt,
+      updatedAt: evaluatedAt,
+    })
+    const initialRecBase = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
+    const initialRec = {
+      ...initialRecBase,
+      riskContext: {
+        ...initialRecBase.riskContext,
+        tradingDate: x.draft.identity.executionSessionDate,
+      },
+    }
+    const refreshedRecBase = reconciliationResultAt(refreshedAt, 0, 0, [], [], Authority.Execution)
+    const refreshedRec = {
+      ...refreshedRecBase,
+      riskContext: {
+        ...refreshedRecBase.riskContext,
+        tradingDate: x.draft.identity.executionSessionDate,
+      },
+      sessionStoppedSides: stoppedSides,
+    }
+    const input = {
+      authorityGenerationHash: 'a'.repeat(64),
+      cycle: testCycle,
+      executionModel: candidateJevProtocolV59Document.executionModel,
+      policy,
+      strategy,
+      reconcile: Effect.succeed(initialRec),
+      reconcileForPricing: () =>
+        Effect.succeed({
+          reconciliation: refreshedRec,
+          freshUntil: evaluatedAtMs + 30_000,
+        }),
+      intradayMarketData: {
+        check: Effect.void,
+        loadSnapshot: () => Effect.succeed(x.snapshot),
+        verifyReference: () => Effect.die('unused'),
+      },
+    }
+    const prep = Result.getOrThrow(prepareObserveDecisionReads(input))
+    return Effect.runPromise(
+      TestClock.setTime(evaluatedAtMs).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const read = yield* readObserveDecisionFacts(input, prep, Authority.Execution)
+            const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(input, read.facts))
+            return yield* compileObserveStrategyDecision(
+              input,
+              read.facts,
+              sessionBinding,
+              Authority.Execution,
+              read.portfolio,
+              () => Effect.succeed({ snapshot: x.snapshot, decision: entryDecision }),
+            )
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          marketCalendar: (query) =>
+            Effect.succeed({
+              value: calendar,
+              evidence: {
+                requestId: 'cal',
+                status: 200,
+                contentHash: 'f'.repeat(64),
+                observedAt: evaluatedAt,
+                query,
+              },
+            }),
+        }),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        Effect.provide(newObservationServices),
+        Effect.provide(layer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+  }
+
+  const sameSessionStop = await runWithRefreshedStops([
+    { symbol: selectedSymbol, side: selectedSide, stoppedAt: refreshedAt },
+  ])
+  expect(sameSessionStop).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'OperationalError',
+      message: 'Selected symbol entered post-stop cooldown during Jev inference',
+    },
+  })
+
+  const staleStop = await runWithRefreshedStops([{ symbol: selectedSymbol, side: selectedSide, stoppedAt: staleAt }])
+  expect(
+    Result.isFailure(staleStop) &&
+      staleStop.failure.message === 'Selected symbol entered post-stop cooldown during Jev inference',
+  ).toBe(false)
+
+  const oppositeStop = await runWithRefreshedStops([
+    { symbol: selectedSymbol, side: oppositeSide, stoppedAt: refreshedAt },
+  ])
+  expect(
+    Result.isFailure(oppositeStop) &&
+      oppositeStop.failure.message === 'Selected symbol entered post-stop cooldown during Jev inference',
+  ).toBe(false)
 })
