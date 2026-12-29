@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { candidateJevProtocolV59Document } from './protocol'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import {
   isXenonDecisionOrGraceMinute,

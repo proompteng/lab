@@ -1,4 +1,4 @@
-import { entryFeatureFlagsV2Version, entryFeatureFlagsVersion } from '../../feature-flags/catalog'
+import { entryFeatureFlagsVersion } from '../../feature-flags/catalog'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 
@@ -199,8 +199,18 @@ export const readFinalExecutionRiskContext = (
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} = 'bayn.jev.protocol.v60'
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v60EquityPolicyHash}
-                AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyFeatureFlagsVersion)} IN (${entryFeatureFlagsV2Version}, ${entryFeatureFlagsVersion})
-                AND (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlagsXenonTripleRisk)}) = 'true'::jsonb
+                AND (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}) IN (
+                  ${JSON.stringify({
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: false,
+                  })}::jsonb,
+                  ${JSON.stringify({
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: true,
+                  })}::jsonb
+                )
             )`
       const [row] = yield* sql<Record<string, unknown>>`
         WITH boundary AS (
