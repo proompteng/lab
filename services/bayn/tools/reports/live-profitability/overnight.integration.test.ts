@@ -74,6 +74,39 @@ postgresTest(
   60_000,
 )
 
+const datedFees = Effect.gen(function* () {
+  const sql = yield* fixture
+  yield* sql`INSERT INTO authority_generations(account_id,broker_environment,broker_identity_hash)
+    VALUES ('paper','sandbox','paper-key')`
+  yield* sql`INSERT INTO broker_fee_accounting(account_id,fee_date,net_amount_micros,data,first_observed_at,posted_at)
+    VALUES ('paper',${session},-1730000,'{}','2025-12-20T07:53:00Z','2025-12-20T07:53:01Z'),
+           ('paper',${session},20000,'{}','2025-12-20T07:54:00Z','2025-12-20T07:54:01Z'),
+           ('paper',${session},-550000,'{}','2025-12-20T07:55:00Z',NULL),
+           ('paper',${session},-140000,'{}','2025-12-20T07:55:00Z',now()+interval '1 day'),
+           ('paper',${session},-130000,'{}',now()+interval '1 day',NULL),
+           ('paper',${session},-100000,'{"cryptoCashFee":true}',now(),now()),
+           ('other',${session},-120000,'{}',now(),now())`
+  const audit = yield* readProfitability(sql, 'paper', [session, '2025-12-20'], BrokerEnvironment.Sandbox)
+  const evidence = Result.getOrThrow(decodeAuditInput(audit))
+  const [first, next] = evidence.sessions
+  expect(first).toMatchObject({
+    postedFeeDebitMicros: '1710000',
+    pendingFees: 2,
+    lastCashFeePostedAt: '2025-12-20T07:54:01.000Z',
+  })
+  expect(next).toMatchObject({ postedFeeDebitMicros: '0', pendingFees: 0 })
+  expect(analyzeProfitability(evidence).sessions[0]).toMatchObject({
+    evidence: { feeSettlementStatus: 'PENDING' },
+    metrics: { netRealizedMicros: '-1710000' },
+  })
+})
+
+postgresTest(
+  'dates cash fees to the economic day and distinguishes future, pending and next-day postings',
+  () => Effect.runPromise(provideTestLayer(datedFees, testLayer())),
+  60_000,
+)
+
 const lateReplacement = Effect.gen(function* () {
   const sql = yield* fixture
   yield* sql`INSERT INTO authority_generations(account_id,broker_environment,broker_identity_hash)
