@@ -15,7 +15,8 @@ import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
-import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
+import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
 import { buildV59XenonJevRequestCompact, type XenonQuestionSetVersion } from './v59-xenon-prompt'
 
@@ -139,16 +140,7 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
       )
     }
-    const windowStartMinute = context.signalMinute - bars.length + 1
-    if (context.lookbackStartMinute < windowStartMinute) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: 'Xenon v59 chart window does not cover signal lookbackStartMinute',
-        }),
-      )
-    }
-    const lookbackStartIndex = context.lookbackStartMinute - windowStartMinute
-    const lookbackEndIndex = context.lookbackEndMinute - windowStartMinute
+    const v60Chart = isV60PaperXenonProtocol(input.protocol)
     const referencePrice = Number(context.entryPriceMicros) / 1_000_000
     const stopPrice = Number(context.stopPriceMicros) / 1_000_000
     const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)
@@ -160,6 +152,86 @@ const extractXenonChartParameters = (
       return yield* Result.fail(
         new JevContractError({ message: 'Xenon opening history does not match the entry policy' }),
       )
+    if (v60Chart) {
+      const windowStartMinute = Math.max(0, context.signalMinute - 119)
+      if (context.lookbackStartMinute < windowStartMinute) {
+        return yield* Result.fail(
+          new JevContractError({
+            message: 'Xenon v60 chart window does not cover signal lookbackStartMinute',
+          }),
+        )
+      }
+      const currentSpan = context.signalMinute + 1
+      let firstInLookback = -1
+      let lastInLookback = -1
+      for (let i = 0; i < bars.length; i++) {
+        const offset = bars[i]!.minuteBeforeWindowEnd
+        if (offset > currentSpan) {
+          return yield* Result.fail(new JevContractError({ message: 'Xenon v60 chart bar precedes session open' }))
+        }
+        const barMinute = currentSpan - offset
+        if (barMinute >= context.lookbackStartMinute && barMinute <= context.lookbackEndMinute) {
+          if (firstInLookback === -1) firstInLookback = i
+          lastInLookback = i
+        }
+      }
+      if (firstInLookback === -1 || lastInLookback === -1) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'Xenon v60 chart contains no bars in lookback window' }),
+        )
+      }
+      const prior =
+        history?.map(([minutes, open, high, low, close, volume]) => ({
+          minuteBeforeWindowEnd: currentSpan + minutes + 1,
+          open,
+          high,
+          low,
+          close,
+          volume,
+        })) ?? []
+      const lastClose = prior.at(-1)?.close
+      if (
+        lastClose !== undefined &&
+        (windowStartMinute !== 0 ||
+          context.signalMinute > 3 ||
+          bars[0]!.minuteBeforeWindowEnd !== currentSpan ||
+          Math.abs(bars[0]!.open - lastClose) >= maximumUnverifiedGap * lastClose)
+      )
+        return yield* Result.fail(new JevContractError({ message: 'Discontinuous Xenon opening chart' }))
+      const windowMinutes =
+        prior.length === 0
+          ? Math.min(120, currentSpan)
+          : Math.max(prior[0]!.minuteBeforeWindowEnd, currentSpan + openingContextMinutes + 1)
+      return {
+        context,
+        questionSet,
+        bars: prior.length === 0 ? bars : [...prior, ...bars],
+        chartInput: {
+          referencePrice,
+          ...(prior.length === 0 ? { vwapSeries: context.visibleSessionVwap } : { sessionStartIndex: prior.length }),
+          direction: context.side,
+          stopPrice,
+          stopBps: context.stopBps,
+          lookbackStartIndex: prior.length + firstInLookback,
+          lookbackEndIndex: prior.length + lastInLookback,
+          favorableExcursionPrice,
+          geometry: 'v60',
+          windowMinutes,
+          lookbackStartMinuteBeforeWindowEnd: currentSpan - context.lookbackStartMinute,
+          lookbackEndMinuteBeforeWindowEnd: currentSpan - context.lookbackEndMinute,
+        },
+      }
+    }
+    const windowStartMinute = context.signalMinute - bars.length + 1
+    if (context.lookbackStartMinute < windowStartMinute) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Xenon v59 chart window does not cover signal lookbackStartMinute',
+        }),
+      )
+    }
+    const lookbackStartIndex = context.lookbackStartMinute - windowStartMinute
+    const lookbackEndIndex = context.lookbackEndMinute - windowStartMinute
     const prior =
       history?.map(([minutes, open, high, low, close, volume]) => ({
         minuteBeforeWindowEnd: bars.length + minutes + 1,

@@ -211,9 +211,7 @@ describe('V60 Xenon System One question set', () => {
   test('passes jaggedness lint, contract hashing, choice reversal, and filter decoding across all 9 tags x sides x evidence modes', () => {
     for (const tag of V59_XENON_ORDER_TAGS) {
       for (const side of ['LONG', 'SHORT'] as const) {
-        const modes = tag.startsWith('P2_MID')
-          ? ([undefined, alignedLongObserved] as const)
-          : ([undefined] as const)
+        const modes = tag.startsWith('P2_MID') ? ([undefined, alignedLongObserved] as const) : ([undefined] as const)
         for (const observedMarket of modes) {
           const features = makeFeatures(tag, side, observedMarket)
           const built = Result.getOrThrow(
@@ -237,9 +235,7 @@ describe('V60 Xenon System One question set', () => {
           expect(compact.requestHash).toBe(built.requestHash)
           expect(built.request.model).toBe(V59_XENON_JEV_MODEL)
           expect(built.questionCount).toBe(12)
-          expect(Object.keys(built.request.questions).sort()).toEqual(
-            Object.values(V59_XENON_QUESTION_NAMES).sort(),
-          )
+          expect(Object.keys(built.request.questions).sort()).toEqual(Object.values(V59_XENON_QUESTION_NAMES).sort())
           expect(lintV59XenonJevRequest(built.request)).toEqual([])
 
           const types = Object.values(built.request.questions).map((q) => q.type)
@@ -300,7 +296,14 @@ describe('V60 Xenon System One question set', () => {
   })
 
   test('replaces unverifiable predictive wording with grounded observable judgments and zero numerals', () => {
-    const bannedPatterns = [/likely to touch/i, /how liquid/i, /tape readability/i, /\bpredict\b/i, /\bforecast\b/i, /[0-9]/]
+    const bannedPatterns = [
+      /likely to touch/i,
+      /how liquid/i,
+      /tape readability/i,
+      /\bpredict\b/i,
+      /\bforecast\b/i,
+      /[0-9]/,
+    ]
     for (const side of ['LONG', 'SHORT'] as const) {
       for (const mode of XENON_V60_EVIDENCE_MODES) {
         const questions = buildV60XenonQuestions(side, mode)
@@ -395,9 +398,9 @@ describe('V60 Xenon System One question set', () => {
     expect(collectQuestionStrings(rollingChartOnly.request.questions).join('\n')).not.toContain(
       'candidate.observedMarket',
     )
-    expect(rollingAligned.request.questions[V59_XENON_QUESTION_NAMES.favorableExcursion]?.instructions.inspect).toContain(
-      '`candidate.observedMarket`',
-    )
+    expect(
+      rollingAligned.request.questions[V59_XENON_QUESTION_NAMES.favorableExcursion]?.instructions.inspect,
+    ).toContain('`candidate.observedMarket`')
     expect(rollingAligned.request.questions[V59_XENON_QUESTION_NAMES.brokenTape]?.instructions.inspect).toContain(
       '`candidate.observedMarket`',
     )
