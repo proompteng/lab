@@ -686,16 +686,7 @@ describe('V60 upstream stopped and reentry suppression', () => {
     expect(target.targetWeights[targetSym]!).toBeLessThan(0)
   })
 
-  test('loadNativeEntryObservation on V60 skips short eligibility fetch for LONG-stopped candidate during LONG window', async () => {
-    const probe = makeFixture({ minute: 90, shortAllowed: true })
-    const planned = Result.getOrThrow(xenonEntryOrdersWithFeatures(probe.owned.verified, { graceMinutes: 2 }))
-    expect(planned.every((c) => c.order.side === 'LONG')).toBe(true)
-    const stoppedSym = planned[0]!.order.symbol
-    const fixture = makeFixture({
-      minute: 90,
-      shortAllowed: true,
-      sessionStoppedSides: [{ symbol: stoppedSym, side: 'LONG', stoppedAt: minuteIso(50) }],
-    })
+  const requestedShortPeers = async (fixture: ReturnType<typeof makeFixture>, featureFlags: BaynFeatureFlags) => {
     const requestedEligibility: string[][] = []
     await Effect.runPromise(
       loadNativeEntryObservation(
@@ -713,7 +704,7 @@ describe('V60 upstream stopped and reentry suppression', () => {
           return Effect.succeed(fixture.observation.payload.equityShortEligibility!)
         },
         undefined,
-        { featureFlags: tripleRiskFlags },
+        { featureFlags },
       ).pipe(
         Effect.provideService(CandidateObservationStore, {
           record: () => Effect.die('unexpected write'),
@@ -722,7 +713,38 @@ describe('V60 upstream stopped and reentry suppression', () => {
         }),
       ),
     )
-    expect(requestedEligibility.flat()).not.toContain(stoppedSym)
+    return requestedEligibility.flat()
+  }
+
+  test('observed P2 preflight can replace a blocked SHORT with any eligible peer, including megacaps', async () => {
+    const fixture = makeFixture({
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      sessionStoppedSides: [{ symbol: 'AAPL', side: 'SHORT', stoppedAt: minuteIso(170) }],
+    })
+    const peers = await requestedShortPeers(
+      fixture,
+      resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true }),
+    )
+    expect(peers).toContain('MSFT')
+    expect(peers).toContain('NVDA')
+    expect(peers).toContain('QQQ')
+    expect(peers).not.toContain('AAPL')
+    expect(new Set(peers).size).toEqual(peers.length)
+  })
+
+  test('loadNativeEntryObservation on V60 skips short eligibility fetch for LONG-stopped candidate during LONG window', async () => {
+    const probe = makeFixture({ minute: 90, shortAllowed: true })
+    const planned = Result.getOrThrow(xenonEntryOrdersWithFeatures(probe.owned.verified, { graceMinutes: 2 }))
+    expect(planned.every((c) => c.order.side === 'LONG')).toBe(true)
+    const stoppedSym = planned[0]!.order.symbol
+    const fixture = makeFixture({
+      minute: 90,
+      shortAllowed: true,
+      sessionStoppedSides: [{ symbol: stoppedSym, side: 'LONG', stoppedAt: minuteIso(50) }],
+    })
+    expect(await requestedShortPeers(fixture, tripleRiskFlags)).not.toContain(stoppedSym)
   })
 
   test('fee-adjusted timed loss blocks reentry before Jev on V60 with either risk budget, persists round trips, and cold replay rejects tampering', async () => {

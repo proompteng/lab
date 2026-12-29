@@ -15,6 +15,7 @@ import {
   UtcSourceTimestampSchema,
   strictParseOptions,
 } from '@/src/schemas'
+import { XENON_ORDER_TAGS } from '@/src/strategy/xenon-intraday-core/signals'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 
 export const before = (left: string, right: string) => compareIntradayInstants(left, right) < 0
@@ -68,16 +69,7 @@ const xenonAuditSleeveSet = new Set<string>(
 )
 export const isXenonAuditSleeve = (sleeve: string): sleeve is XenonAuditSleeve => xenonAuditSleeveSet.has(sleeve)
 
-export const XenonEntryTagSchema = Schema.Literals([
-  'F1_MEGA_HEDGE',
-  'F1_DIR_ETF',
-  'F1_DIR_SEMI',
-  'F3_W1A_L',
-  'F3_W1A_S',
-  'F3_W1B_ETF',
-  'P2_MID_SEMI',
-  'P2_MID_ETF',
-])
+export const XenonEntryTagSchema = Schema.Literals(XENON_ORDER_TAGS)
 export type XenonEntryTag = typeof XenonEntryTagSchema.Type
 
 export enum EntrySkipReason {

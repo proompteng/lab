@@ -944,7 +944,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const xenonPhaseForTag = (tag: XenonEntryTag): 'openingBasket' | 'morningOverlay' | 'rolling' =>
     tag === 'F3_W1B_ETF'
       ? 'morningOverlay'
-      : tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
+      : tag === 'P2_MID_SEMI' || tag === 'P2_MID_MEGA' || tag === 'P2_MID_ETF'
         ? 'rolling'
         : 'openingBasket'
   const isXenonSession =

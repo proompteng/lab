@@ -10,7 +10,6 @@ import {
   BaynFeatureFlagsSchema,
   RecordedEntryFeatureFlagsSchema,
   defaultBaynFeatureFlags,
-  entryFeatureFlagsV2Version,
   entryFeatureFlagsVersion,
   featureFlagValueFromSnapshot,
   formatRecordedEntryFeatureFlags,
@@ -211,8 +210,8 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument(undefined)))).toBe(true)
   })
 
-  test('RecordedEntryFeatureFlagsSchema validates minimal 2-field v3 and immutable 10-field v2 (retired flags false)', () => {
-    const v2RetiredFields = [
+  test('RecordedEntryFeatureFlagsSchema strictly validates only exact 2-field v3 and rejects v2 and malformed shapes', () => {
+    const retiredFields = [
       'xenonTightQuoteUnclampedEntry',
       'xenonP2SingleLegPerWindow',
       'xenonStrongRollingGate',
@@ -224,7 +223,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       'xenonMatureGivebackExit',
     ] as const
     const v2TripleOn = {
-      schemaVersion: entryFeatureFlagsV2Version,
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
       xenonTripleRisk: true,
       xenonTightQuoteUnclampedEntry: false,
       xenonP2SingleLegPerWindow: false,
@@ -236,23 +235,20 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       xenonWinnerHoldExtension: false,
       xenonMatureGivebackExit: false,
     }
-    expect(entryFeatureFlagsV2Version).toBe('bayn.jev-entry-feature-flags.v2')
-    expect(entryFeatureFlagsVersion).toBe('bayn.jev-entry-feature-flags.v3')
-
-    const decodedV2 = decodeRecordedFlagsStrict(v2TripleOn)
-    expect(Result.isSuccess(decodedV2)).toBe(true)
-    if (Result.isSuccess(decodedV2)) {
-      expect(decodedV2.success).toEqual(v2TripleOn)
-      expect('xenonObservedRanking' in decodedV2.success).toBe(false)
-      expect(recordedEntryFeatureFlagsToSnapshot(decodedV2.success)).toEqual({
-        xenonTripleRisk: true,
-        xenonObservedRanking: false,
-      })
+    const v2TwoField = {
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
     }
+    expect(entryFeatureFlagsVersion).toBe('bayn.jev-entry-feature-flags.v3')
 
     const rankingFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
     const v3RankingOn = formatRecordedEntryFeatureFlags(rankingFlags)
     const v3TripleOn = formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }))
+    const v3BothOn = formatRecordedEntryFeatureFlags(
+      resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true }),
+    )
+    const v3BothOff = formatRecordedEntryFeatureFlags(defaultBaynFeatureFlags)
     expect(Object.keys(v3RankingOn).sort()).toEqual(['schemaVersion', 'xenonObservedRanking', 'xenonTripleRisk'])
     expect(v3RankingOn).toEqual({
       schemaVersion: 'bayn.jev-entry-feature-flags.v3',
@@ -264,33 +260,38 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       xenonTripleRisk: true,
       xenonObservedRanking: false,
     })
-    expect(
-      formatRecordedEntryFeatureFlags(
-        resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }),
-        entryFeatureFlagsV2Version,
-      ),
-    ).toEqual(v2TripleOn)
+    expect(v3BothOn).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: true,
+      xenonObservedRanking: true,
+    })
+    expect(v3BothOff).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: false,
+      xenonObservedRanking: false,
+    })
 
-    for (const validV3 of [v3RankingOn, v3TripleOn]) {
+    for (const validV3 of [v3RankingOn, v3TripleOn, v3BothOn, v3BothOff]) {
       const decodedV3 = decodeRecordedFlagsStrict(validV3)
       expect(Result.isSuccess(decodedV3)).toBe(true)
       if (Result.isSuccess(decodedV3)) {
         expect(decodedV3.success).toEqual(validV3)
         expect(recordedEntryFeatureFlagsToSnapshot(decodedV3.success)).toEqual({
           xenonTripleRisk: validV3.xenonTripleRisk,
-          xenonObservedRanking: validV3.schemaVersion === entryFeatureFlagsVersion && validV3.xenonObservedRanking,
+          xenonObservedRanking: validV3.xenonObservedRanking,
         })
       }
     }
 
     const invalidRecorded: ReadonlyArray<unknown> = [
-      // Forged v2 with any retired flag set to true
-      ...v2RetiredFields.map((field) => ({ ...v2TripleOn, [field]: true })),
-      // v2 with excess xenonObservedRanking property
+      // Explicit v2 (both historical 10-field and 2-field) rejected under hard migration to v3
+      v2TripleOn,
+      v2TwoField,
+      ...retiredFields.map((field) => ({ ...v2TripleOn, [field]: true })),
       { ...v2TripleOn, xenonObservedRanking: false },
       { ...v2TripleOn, xenonObservedRanking: true },
       // v3 with fake/retired fields
-      ...v2RetiredFields.map((field) => ({ ...v3TripleOn, [field]: false })),
+      ...retiredFields.map((field) => ({ ...v3TripleOn, [field]: false })),
       // v3 missing either required field
       { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true },
       { schemaVersion: entryFeatureFlagsVersion, xenonObservedRanking: true },

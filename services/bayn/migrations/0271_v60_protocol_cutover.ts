@@ -1,7 +1,7 @@
 import { Effect } from 'effect'
 import { SqlClient } from 'effect/sql'
 
-import cutoverSql from './0270_v60_protocol_cutover.sql' with { type: 'text' }
+import cutoverSql from './0271_v60_protocol_cutover.sql' with { type: 'text' }
 
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient

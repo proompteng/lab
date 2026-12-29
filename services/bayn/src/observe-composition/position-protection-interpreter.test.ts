@@ -38,7 +38,7 @@ import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { BaynFeatureFlagsStatic } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { decideAccountProtection } from '../jev/account-protection'
-import { decideJevExit, JevExitReason, xenonWinnerHoldWindow } from '../jev/exit'
+import { decideJevExit, JevExitReason } from '../jev/exit'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
@@ -827,8 +827,6 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     readonly closeExpiresAt?: string
     readonly flags?: {
       readonly xenonTripleRisk?: boolean
-      readonly xenonWinnerHoldExtension?: boolean
-      readonly xenonMatureGivebackExit?: boolean
     }
     readonly commits?: Intent[]
     readonly cancels?: string[]
@@ -1182,7 +1180,7 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     expect(closeEval.decision.reasonCodes).toEqual([])
   })
 
-  test('v60 time-based MaximumHold, winner hold extension, and outside-RTH APPLICATION_ONLY protection work end-to-end', async () => {
+  test('v60 time-based MaximumHold and outside-RTH APPLICATION_ONLY protection work end-to-end', async () => {
     const sc = await buildV60Scenario({
       symbol: 'NFLX',
       totalShares: 120,
@@ -1203,14 +1201,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     const session = regularEquitySessions(calendar).find(
       (day) => day.date === sc.fx.cycle.identity.executionSessionDate,
     )!
-    const holdWindow = xenonWinnerHoldWindow(
-      v60,
-      sc.plan,
-      sc.fx.entryAt,
-      calendar,
-      sc.fx.cycle.identity.executionSessionDate,
-    )!
-    const holdAt = utcInstantFromEpochMillis(holdWindow.nominalDeadlineMs + 2_000)
+    const holdAt = utcInstantFromEpochMillis(
+      Date.parse(sc.fx.entryAt) + sc.plan.levels.maximumHoldingMinutes * 60_000 + 2_000,
+    )
     const holdOrders = sc.makeBracketOrders(holdAt, 120)
     const holdRecon = sc.makeReconV8(
       holdAt,
@@ -1219,7 +1212,7 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     )
     const holdPortfolio = sc.makePortfolioFor(holdRecon, 120, [sc.entryIntent.intentId])
 
-    // Flag OFF at nominal MaximumHold -> cancels armed bracket for timed exit.
+    // At nominal MaximumHold -> cancels armed bracket for timed exit.
     const cancels: string[] = []
     const cancelRes = await runAdvance({
       sc,
@@ -1229,37 +1222,12 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
       portfolio: holdPortfolio,
       marketData: makeMarketService('NFLX', 255, 255.05, holdAt, {
         sessionOpenAt: session.openAt,
-        checkpointMinute: holdWindow.checkpointMinute,
         barClose: 255,
       }),
-      flags: { xenonWinnerHoldExtension: false },
       cancels,
     })
     expect(cancels).toEqual([`${sc.entryIntent.intentId}:${holdOrders.profit.brokerOrderId}`])
     expect(cancelRes).toMatchObject({ _tag: 'PostMutationReconciliation' })
-
-    // Flag ON with winning directional leg -> keeps bracket armed with extended maximumHoldDueAt.
-    const extRes = await runAdvance({
-      sc,
-      at: holdAt,
-      recon: holdRecon,
-      protective,
-      portfolio: holdPortfolio,
-      marketData: makeMarketService('NFLX', 255, 255.05, holdAt, {
-        sessionOpenAt: session.openAt,
-        checkpointMinute: holdWindow.checkpointMinute,
-        barClose: 255,
-      }),
-      flags: { xenonWinnerHoldExtension: true },
-    })
-    expect(extRes).toMatchObject({
-      _tag: 'Step',
-      step: {
-        _tag: 'Wait',
-        waitReason: 'JEV_POSITION_HELD',
-        maximumHoldDueAt: holdWindow.flattenDueAt,
-      },
-    })
 
     // Outside regular hours: Absent -> APPLICATION_ONLY; Armed RTH bracket -> CancelProtection; exitDue -> Liquidate.
     const afterHoursAt = utcInstantFromEpochMillis(Date.parse(session.closeAt) + 60_000)

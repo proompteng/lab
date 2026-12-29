@@ -1,6 +1,5 @@
 import {
   defaultBaynFeatureFlags,
-  entryFeatureFlagsV2Version,
   entryFeatureFlagsVersion,
   formatRecordedEntryFeatureFlags,
   resolveBaynFeatureFlagsOverride,
@@ -299,7 +298,7 @@ describePostgres('native risk valuation index coverage', () => {
               }
               strategyDecision: {
                 schemaVersion: string
-                featureFlags?: { schemaVersion?: string; xenonTripleRisk: boolean | string }
+                featureFlags?: Record<string, unknown>
                 evidence: {
                   observation: {
                     protocol: {
@@ -354,7 +353,7 @@ describePostgres('native risk valuation index coverage', () => {
             const readFlag = (id: string | undefined = intentId) =>
               readFinalExecutionRiskContext(sql, accountId, observedAt, undefined, id)
 
-            // Valid committed v3 (2-field) ON decision returns true.
+            // Valid committed v3 (2-field) ON decision with observedRanking=false returns true.
             yield* setDocument(validDocument())
             expect(yield* readFlag()).toEqual({
               dayStartEquityMicros: '100000000000',
@@ -363,13 +362,12 @@ describePostgres('native risk valuation index coverage', () => {
               committedXenonTripleRisk: true,
             })
 
-            // Valid historical committed v2 (10-field, retired flags false) ON decision also returns true.
-            const v2Doc = validDocument()
-            v2Doc.strategyDecision.featureFlags = formatRecordedEntryFeatureFlags(
-              resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }),
-              entryFeatureFlagsV2Version,
+            // Valid committed v3 (2-field) ON decision with observedRanking=true also returns true.
+            const v3BothOnDoc = validDocument()
+            v3BothOnDoc.strategyDecision.featureFlags = formatRecordedEntryFeatureFlags(
+              resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true }),
             )
-            yield* setDocument(v2Doc)
+            yield* setDocument(v3BothOnDoc)
             expect(yield* readFlag()).toEqual({
               dayStartEquityMicros: '100000000000',
               peakEquityMicros: '100000000000',
@@ -393,6 +391,64 @@ describePostgres('native risk valuation index coverage', () => {
                 'featureFlags omitted',
                 (doc) => {
                   delete doc.strategyDecision.featureFlags
+                },
+              ],
+              [
+                'explicit v2 10-field persisted snapshot must never authorize 3x',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+                    xenonTripleRisk: true,
+                    xenonTightQuoteUnclampedEntry: false,
+                    xenonP2SingleLegPerWindow: false,
+                    xenonStrongRollingGate: false,
+                    xenonRetireRollingEntries: false,
+                    xenonRollingConvictionMode: false,
+                    jevEntryEvidenceDriftGuard: false,
+                    xenonSessionReentryGate: false,
+                    xenonWinnerHoldExtension: false,
+                    xenonMatureGivebackExit: false,
+                  }
+                },
+              ],
+              [
+                'explicit v2 2-field persisted snapshot must never authorize 3x',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: false,
+                  }
+                },
+              ],
+              [
+                'v3 missing xenonObservedRanking',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                  }
+                },
+              ],
+              [
+                'v3 non-boolean xenonObservedRanking',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: 'false',
+                  }
+                },
+              ],
+              [
+                'v3 with extra retired key',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: false,
+                    xenonRollingConvictionMode: false,
+                  }
                 },
               ],
               [

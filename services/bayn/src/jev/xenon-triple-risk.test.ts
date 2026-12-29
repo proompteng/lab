@@ -15,7 +15,6 @@ import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import {
   BaynFeatureFlagsStatic,
   defaultBaynFeatureFlags,
-  entryFeatureFlagsV2Version,
   entryFeatureFlagsVersion,
   formatRecordedEntryFeatureFlags,
   readBaynFeatureFlagsSnapshot,
@@ -56,6 +55,8 @@ import { compileJevEntry, jevPricingQuery } from './runtime'
 import { prepareJevTradingSignalBatch } from './trading-signals'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { isXenonSessionReentryGateProtocol } from './session-reentry-policy'
+import { isV60PaperXenonDescriptor, isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -320,17 +321,12 @@ const makeScaleFixture = (options?: {
 
 const buildBatchResultForFixture = async (
   fixture: ReturnType<typeof makeScaleFixture>,
-  riskMultiplier: 1 | 3,
+  featureFlags: BaynFeatureFlags,
   vetoSymbols: ReadonlySet<string> = new Set(),
 ) => {
   const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
   const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(
-      fixture.owned,
-      expiresAt,
-      JevBatchPlanVersion.V8,
-      riskMultiplier === 3 ? { featureFlags: TRIPLE_RISK_FLAGS } : undefined,
-    ),
+    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
   )
   const { plan } = prepared
   const startedMs = Date.parse(fixture.observedAt)
@@ -522,8 +518,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
   test('1-leg LONG at 3x produces ~3x planned shares (weight > 1.0) through full V8 production path and replay', async () => {
     const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
-    const batch1x = await buildBatchResultForFixture(fixture, 1)
-    const batch3x = await buildBatchResultForFixture(fixture, 3)
+    const batch1x = await buildBatchResultForFixture(fixture, defaultBaynFeatureFlags)
+    const batch3x = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
 
     const evidence1x = {
       observation: fixture.observation.payload,
@@ -595,14 +591,27 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     // Cold-process replay succeeds strictly from persisted target.featureFlags even with no Flipt service.
     const serializedTarget3x = JSON.parse(JSON.stringify(target3x))
     expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema)(serializedTarget3x))).toBe(true)
-    const v2TripleOn = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsV2Version)
-    const v3TripleOn = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsVersion)
+    const v2TripleOn = {
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+      xenonTripleRisk: true,
+      xenonTightQuoteUnclampedEntry: false,
+      xenonP2SingleLegPerWindow: false,
+      xenonStrongRollingGate: false,
+      xenonRetireRollingEntries: false,
+      xenonRollingConvictionMode: false,
+      jevEntryEvidenceDriftGuard: false,
+      xenonSessionReentryGate: false,
+      xenonWinnerHoldExtension: false,
+      xenonMatureGivebackExit: false,
+    }
+    const v3TripleOn = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS)
     for (const flags of [
       { xenonTripleRisk: true },
       TRIPLE_RISK_FLAGS,
       { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v1' },
       { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v4' },
-      { ...TRIPLE_RISK_FLAGS, schemaVersion: entryFeatureFlagsV2Version },
+      { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v2' },
+      v2TripleOn,
       { ...v2TripleOn, xenonObservedRanking: false },
       { ...v2TripleOn, xenonRollingConvictionMode: true },
       { ...v3TripleOn, xenonRollingConvictionMode: false },
@@ -612,7 +621,10 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     ]) {
       expect(
         Result.isFailure(
-          Schema.decodeUnknownResult(JevEntryTargetSchema)({
+          Schema.decodeUnknownResult(
+            JevEntryTargetSchema,
+            strictParseOptions,
+          )({
             ...serializedTarget3x,
             featureFlags: flags,
           }),
@@ -646,9 +658,9 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     ).toBe(true)
   })
 
-  test('authentic committed 10-field v2 receipt replays byte-for-byte without Flipt and rejects forged v2 flags', async () => {
+  test('explicit v2 featureFlags receipts are rejected across target and execution document decoders', async () => {
     const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
-    const batch3x = await buildBatchResultForFixture(fixture, 3)
+    const batch3x = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
     const evidence3x = {
       observation: fixture.observation.payload,
       batchPlan: batch3x.plan,
@@ -656,55 +668,90 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       decidedAt: batch3x.decidedAt,
     }
     const targetV3 = Result.getOrThrow(decideJevEntry(evidence3x, { featureFlags: TRIPLE_RISK_FLAGS }))
-    const v2Flags = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsV2Version)
-    expect(v2Flags.schemaVersion).toBe('bayn.jev-entry-feature-flags.v2')
-    expect('xenonObservedRanking' in v2Flags).toBe(false)
-
-    const rawTargetV2 = JSON.parse(JSON.stringify({ ...targetV3, featureFlags: v2Flags }))
-    const expectedV2Hash = Result.getOrThrow(canonicalHashV1Result(rawTargetV2))
-    const decodedV2 = Result.getOrThrow(
-      Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(rawTargetV2),
-    )
-    expect(decodedV2.featureFlags).toEqual(v2Flags)
-    expect(Result.getOrThrow(canonicalHashV1Result(decodedV2))).toBe(expectedV2Hash)
-
     const pricing = fixture.makePricingSnapshot(
-      decodedV2.selectedSymbols,
+      targetV3.selectedSymbols,
       new Date(Date.parse(batch3x.decidedAt) + 10).toISOString(),
     )
-    const compiledV2 = Result.getOrThrow(compileJevEntry(decodedV2, fixture.snapshot, pricing))
-    const docV2 = await buildAndDecodeExecutionDoc(fixture, compiledV2)
-    const rawDocV2 = JSON.parse(JSON.stringify(docV2))
-    const replayedDocV2 = Result.getOrThrow(decodeExecutionDecisionDocument(rawDocV2))
-    expect(Result.getOrThrow(canonicalHashV1Result(replayedDocV2))).toBe(
-      Result.getOrThrow(canonicalHashV1Result(rawDocV2)),
+    const compiledV3 = Result.getOrThrow(
+      compileJevEntry(targetV3, fixture.snapshot, pricing, { featureFlags: TRIPLE_RISK_FLAGS }),
     )
-    if (replayedDocV2.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(replayedDocV2.strategyDecision.featureFlags).toEqual(v2Flags)
-    }
+    const docV3 = await buildAndDecodeExecutionDoc(fixture, compiledV3)
 
-    const strippedV2 = { ...rawTargetV2 }
-    delete strippedV2.featureFlags
-    for (const bad of [
-      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonObservedRanking: false } },
-      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonObservedRanking: true } },
-      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonRollingConvictionMode: true } },
-      { ...rawTargetV2, featureFlags: { ...v2Flags, schemaVersion: entryFeatureFlagsVersion } },
-      { ...rawTargetV2, featureFlags: formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsVersion) },
-      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonTripleRisk: false } },
-      strippedV2,
-    ]) {
-      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(bad))).toBe(true)
+    const v2TenField = {
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+      xenonTripleRisk: true,
+      xenonTightQuoteUnclampedEntry: false,
+      xenonP2SingleLegPerWindow: false,
+      xenonStrongRollingGate: false,
+      xenonRetireRollingEntries: false,
+      xenonRollingConvictionMode: false,
+      jevEntryEvidenceDriftGuard: false,
+      xenonSessionReentryGate: false,
+      xenonWinnerHoldExtension: false,
+      xenonMatureGivebackExit: false,
     }
-    const rankingOn = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true })
-    expect(Result.isFailure(compileJevEntry(decodedV2, fixture.snapshot, pricing, { featureFlags: rankingOn }))).toBe(
-      true,
-    )
+    const v2TwoField = {
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    }
+    const rawTargetV3 = JSON.parse(JSON.stringify(targetV3))
+    const rawDocV3 = JSON.parse(JSON.stringify(docV3))
+    for (const v2Flags of [v2TenField, v2TwoField]) {
+      expect(
+        Result.isFailure(
+          Schema.decodeUnknownResult(
+            JevEntryTargetSchema,
+            strictParseOptions,
+          )({
+            ...rawTargetV3,
+            featureFlags: v2Flags,
+          }),
+        ),
+      ).toBe(true)
+      expect(
+        Result.isFailure(
+          decodeExecutionDecisionDocument({
+            ...rawDocV3,
+            strategyDecision: { ...rawDocV3.strategyDecision, featureFlags: v2Flags },
+          }),
+        ),
+      ).toBe(true)
+    }
+  })
+
+  test('V60 featureFlags and reentry scope match exact bayn.jev.protocol.v60 only (not v59 or hypothetical v61)', () => {
+    expect(isV60PaperXenonProtocol(candidateJevProtocolV60Document)).toBe(true)
+    expect(isV60PaperXenonProtocol(candidateJevProtocolV59Document)).toBe(false)
+    expect(isV60PaperXenonProtocol(candidateJevProtocolV58Document)).toBe(false)
+    expect(isXenonSessionReentryGateProtocol(candidateJevProtocolV60Document)).toBe(true)
+    expect(isXenonSessionReentryGateProtocol(candidateJevProtocolV59Document)).toBe(false)
+    expect(
+      isV60PaperXenonDescriptor({
+        schemaVersion: 'bayn.jev.protocol.v61',
+        sandboxOnly: true,
+        capabilities: { xenon: true, xenonJevSystemOneFilter: true },
+      }),
+    ).toBe(false)
+    expect(
+      isV60PaperXenonDescriptor({
+        schemaVersion: 'bayn.jev.protocol.v60',
+        sandboxOnly: false,
+        capabilities: { xenon: true, xenonJevSystemOneFilter: true },
+      }),
+    ).toBe(false)
+    expect(
+      isV60PaperXenonDescriptor({
+        schemaVersion: 'bayn.jev.protocol.v60',
+        sandboxOnly: true,
+        capabilities: { xenon: true, xenonJevSystemOneFilter: true },
+      }),
+    ).toBe(true)
   })
 
   test('xenonObservedRanking emits minimal 2-field v3 and enforces strict replay and compile binding', async () => {
     const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
-    const batch = await buildBatchResultForFixture(fixture, 1)
+    const batch = await buildBatchResultForFixture(fixture, defaultBaynFeatureFlags)
     const evidence = {
       observation: fixture.observation.payload,
       batchPlan: batch.plan,
@@ -714,7 +761,16 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     const rankingOnly = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
     const targetAbsent = Result.getOrThrow(decideJevEntry(evidence))
     const targetFalse = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: defaultBaynFeatureFlags }))
-    const targetOn = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: rankingOnly }))
+    expect(Result.isFailure(decideJevEntry(evidence, { featureFlags: rankingOnly }))).toBe(true)
+    const ranked = await buildBatchResultForFixture(fixture, rankingOnly)
+    const rankedEvidence = {
+      observation: fixture.observation.payload,
+      batchPlan: ranked.plan,
+      batchResult: ranked.batchResult,
+      decidedAt: ranked.decidedAt,
+    }
+    expect(Result.isFailure(decideJevEntry(rankedEvidence))).toBe(true)
+    const targetOn = Result.getOrThrow(decideJevEntry(rankedEvidence, { featureFlags: rankingOnly }))
 
     expect('featureFlags' in targetAbsent).toBe(false)
     expect('featureFlags' in targetFalse).toBe(false)
@@ -740,16 +796,14 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
     const pricing = fixture.makePricingSnapshot(
       targetOn.selectedSymbols,
-      new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
+      new Date(Date.parse(ranked.decidedAt) + 10).toISOString(),
     )
     expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing))).toBe(true)
     expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: rankingOnly }))).toBe(
       true,
     )
     expect(
-      Result.isFailure(
-        compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: defaultBaynFeatureFlags }),
-      ),
+      Result.isFailure(compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: defaultBaynFeatureFlags })),
     ).toBe(true)
     expect(
       Result.isFailure(compileJevEntry(targetAbsent, fixture.snapshot, pricing, { featureFlags: rankingOnly })),
@@ -758,7 +812,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
   test('BaynFeatureFlagsService drives strategy.definition.decide 3x vs 1x planned shares', async () => {
     const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
-    const batch = await buildBatchResultForFixture(fixture, 3)
+    const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
     const evidence = {
       observation: fixture.observation.payload,
       batchPlan: batch.plan,
@@ -805,8 +859,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     )
     // Affordable 2-leg F1 basket (veto 2 directional legs) stays unclipped at exact 3x.
     const vetoTwoDirs = new Set(dirs3x.slice(0, 2).map((o) => o.symbol))
-    const batch1x = await buildBatchResultForFixture(plenty, 1, vetoTwoDirs)
-    const batch3x = await buildBatchResultForFixture(plenty, 3, vetoTwoDirs)
+    const batch1x = await buildBatchResultForFixture(plenty, defaultBaynFeatureFlags, vetoTwoDirs)
+    const batch3x = await buildBatchResultForFixture(plenty, TRIPLE_RISK_FLAGS, vetoTwoDirs)
 
     const target1x = Result.getOrThrow(
       decideJevEntry({
@@ -849,7 +903,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(doc3x.dispatchable).toBe(true)
 
     // Full 4-leg F1 basket proportionally clips Leg 1 below raw 3x to fit $278,717 / $372k BP.
-    const fullBatch3x = await buildBatchResultForFixture(plenty, 3)
+    const fullBatch3x = await buildBatchResultForFixture(plenty, TRIPLE_RISK_FLAGS)
     const fullTarget3x = Result.getOrThrow(
       decideJevEntry(
         {
@@ -881,7 +935,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       barVolume: 50_000,
       buyingPowerMicros: PAPER_ACCOUNT_EQUITY_MICROS,
     })
-    const tightBatch3x = await buildBatchResultForFixture(tight, 3)
+    const tightBatch3x = await buildBatchResultForFixture(tight, TRIPLE_RISK_FLAGS)
     const tightTarget3x = Result.getOrThrow(
       decideJevEntry(
         {
@@ -925,7 +979,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
     // Veto one directional leg (3 surviving legs > $278,717): hedge rescales post-veto AND clips proportionally to fit $278,717.
     const vetoedDir = dirs3x[0]!
-    const batch3xVeto = await buildBatchResultForFixture(fixture, 3, new Set([vetoedDir.symbol]))
+    const batch3xVeto = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS, new Set([vetoedDir.symbol]))
     const target3xVeto = Result.getOrThrow(
       decideJevEntry(
         {
@@ -956,7 +1010,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
     // Veto two directional legs (2 surviving legs <= $278,717): hedge rescales cleanly with zero extra clipping.
     const vetoTwo = new Set(dirs3x.slice(0, 2).map((o) => o.symbol))
-    const batch3xTwoVeto = await buildBatchResultForFixture(fixture, 3, vetoTwo)
+    const batch3xTwoVeto = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS, vetoTwo)
     const target3xTwoVeto = Result.getOrThrow(
       decideJevEntry(
         {
@@ -1005,7 +1059,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
         },
       ],
     })
-    const batch2 = await buildBatchResultForFixture(fixture2, 3)
+    const batch2 = await buildBatchResultForFixture(fixture2, TRIPLE_RISK_FLAGS)
     const target2 = Result.getOrThrow(
       decideJevEntry(
         {
@@ -1045,7 +1099,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
         .slice(0, 2)
         .map((o) => o.symbol),
     )
-    const batch2Affordable = await buildBatchResultForFixture(fixture2, 3, otherTwoDirs)
+    const batch2Affordable = await buildBatchResultForFixture(fixture2, TRIPLE_RISK_FLAGS, otherTwoDirs)
     const target2Affordable = Result.getOrThrow(
       decideJevEntry(
         {
@@ -1093,7 +1147,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
         },
       ],
     })
-    const batchTight = await buildBatchResultForFixture(fixtureTight, 3)
+    const batchTight = await buildBatchResultForFixture(fixtureTight, TRIPLE_RISK_FLAGS)
     const targetTight = Result.getOrThrow(
       decideJevEntry(
         {

@@ -76,7 +76,11 @@ import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
 import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
-import { recordedEntryFeatureFlagsToSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
+import {
+  hasEnabledBaynFeatureFlag,
+  recordedEntryFeatureFlagsToSnapshot,
+  type BaynFeatureFlags,
+} from '../feature-flags/catalog'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -516,6 +520,7 @@ export const loadNativeEntryObservation = <E, R>(
               checkPostStopCooldown &&
               isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', cooldownWindow)
             )
+          let needObservedShortPeers = false
           let needShortMegaHedgePeers = false
           let needShortSemiPeers = false
           let needShortEtfPeers = false
@@ -523,7 +528,8 @@ export const loadNativeEntryObservation = <E, R>(
             const { symbol, side, tag } = ctx.order
             if (heldSymbols?.has(symbol) === true) continue
             if (side === 'SHORT') {
-              if (tag === 'F1_MEGA_HEDGE') needShortMegaHedgePeers = true
+              if (ctx.observedRanking === true) needObservedShortPeers = true
+              else if (tag === 'F1_MEGA_HEDGE') needShortMegaHedgePeers = true
               else if (tag === 'F1_DIR_SEMI' || tag === 'P2_MID_SEMI') needShortSemiPeers = true
               else if (tag === 'F1_DIR_ETF' || tag === 'F3_W1B_ETF' || tag === 'P2_MID_ETF') needShortEtfPeers = true
             }
@@ -539,12 +545,17 @@ export const loadNativeEntryObservation = <E, R>(
           }
           if (
             usesXenonJevSystemOneFilter(input.protocol) &&
-            (needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
+            (needObservedShortPeers || needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
           ) {
             const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
               if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
+              // Observed ranking can replace a blocked short across the whole eligible universe.
+              if (needObservedShortPeers) {
+                if (v60PreflightOptions?.eligibleCandidate?.(symbol) === true) shortSymbolSet.add(symbol)
+                continue
+              }
               const cluster = portfolioRiskClusterForSymbol(symbol)
               const halfSpreadBps = frozenInputs[symbol]?.[0]
               if (
@@ -935,7 +946,16 @@ export const compileJevEntry = (
       decision.schemaVersion === 'bayn.jev-entry-target.v7' && decision.featureFlags !== undefined
         ? recordedEntryFeatureFlagsToSnapshot(decision.featureFlags)
         : undefined
-    const featureFlags = options?.featureFlags ?? committed
+    const v60FlagsApply =
+      decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
+      isV60PaperXenonProtocol(decision.evidence.observation.protocol)
+    if (!v60FlagsApply && hasEnabledBaynFeatureFlag(committed)) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Jev entry feature flags apply only to bayn.jev.protocol.v60' }),
+      )
+    }
+    const effectiveOptionsFlags = v60FlagsApply ? options?.featureFlags : undefined
+    const featureFlags = effectiveOptionsFlags ?? committed
     if (
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
       (Boolean(committed?.xenonTripleRisk) !== Boolean(featureFlags?.xenonTripleRisk) ||
@@ -1641,7 +1661,6 @@ export const evaluateJevPositionManagement = (input: {
     const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, exitPlan, input.protocol)
     const freshUntil = jevBrokerEvidenceFreshUntilMs(portfolio.brokerState)
     const activeEvidence: Omit<JevExitEvidence, 'trigger'> = evidence
-    const observedMs = Date.parse(observedAt)
     const timing = { ...schedule, maximumHoldEvaluatedAt: evidence.observedAt }
     const exitAt = schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt
 
