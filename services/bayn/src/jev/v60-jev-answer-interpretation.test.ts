@@ -1,19 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Result } from 'effect'
-import { TestClock } from 'effect/testing'
+import { Result } from 'effect'
 
 import { RiskOutcome } from '../execution/contracts'
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
-import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
-import { decideJevEntry, selectJevEntryCandidates } from './decision'
-import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
+import { decodeJevBatchPlan, JevCandidatePlanStatus, JevCandidateResultStatus, jevBatchQuestionSetHash } from './batch'
+import { decideJevEntry, prepareJevDecisionEvidence, selectJevEntryCandidates } from './decision'
+import { JevOutcome } from './evidence'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, decodeJevProtocol } from './protocol'
-import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry } from './runtime'
-import { prepareJevTradingSignalBatch } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
@@ -23,6 +20,8 @@ import {
   buildV59XenonJevRequest,
   decodeV59JevResponse,
   evaluateV59XenonJevFilter,
+  v59XenonJevPolicyHash,
+  v60XenonJevPolicyHash,
   type V59XenonAnswer,
   type V59XenonJevRequest,
   type V59XenonJevResponse,
@@ -30,7 +29,12 @@ import {
   type XenonFeatureInputs,
   type XenonOrderTag,
 } from './v59-xenon-jev-questions'
-import { buildAndDecodeExecutionDoc, makeScaleFixture, TRIPLE_RISK_FLAGS } from './xenon-risk.test-support'
+import {
+  buildAndDecodeExecutionDoc,
+  buildBatchResultForFixture,
+  makeScaleFixture,
+  TRIPLE_RISK_FLAGS,
+} from './xenon-risk.test-support'
 
 const sampleBars: VisualBar[] = Array.from({ length: 30 }, (_, i) => {
   const open = 100 + i * 0.12
@@ -172,106 +176,11 @@ const makeResponse = (
   }
 }
 
-const buildCustomBatch = async (
+const buildCustomBatch = (
   fixture: ReturnType<typeof makeScaleFixture>,
-  respond: (symbol: string, request: V59XenonJevRequest) => unknown,
+  responseFor: (symbol: string, request: V59XenonJevRequest) => unknown,
   featureFlags?: ReturnType<typeof resolveBaynFeatureFlagsOverride>,
-) => {
-  const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
-  const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(
-      fixture.owned,
-      expiresAt,
-      JevBatchPlanVersion.V8,
-      featureFlags === undefined ? undefined : { featureFlags },
-    ),
-  )
-  const { plan } = prepared
-  const startedMs = Date.parse(fixture.observedAt)
-  const candidates = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(startedMs)
-      const out = []
-      for (const candidate of plan.candidates) {
-        if (candidate.status === JevCandidatePlanStatus.Excluded) {
-          out.push({ status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol })
-          continue
-        }
-        const req = candidate.request
-        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
-        const v59Req = built.jevRequest as V59XenonJevRequest
-        const response = respond(candidate.symbol, v59Req)
-        const startedAt = new Date(startedMs + 10).toISOString()
-        const completedAt = new Date(startedMs + 150).toISOString()
-        const handoffMaterial = {
-          schemaVersion: 'bayn.entry-handoff.v6' as const,
-          requestId: req.requestId,
-          inputHash: req.requestHash,
-          visualRequestHash: built.chartHash,
-          recordedAt: new Date(startedMs + 20).toISOString(),
-          disposition: {
-            status: 'READY' as const,
-            jevRequest: v59Req,
-            jevRequestHash: built.jevRequestHash,
-          },
-        }
-        const handoff = {
-          ...handoffMaterial,
-          handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
-        }
-        const jev = {
-          status: 'RECEIVED' as const,
-          inference: {
-            requestHash: built.jevRequestHash,
-            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
-            startedAt: new Date(startedMs + 30).toISOString(),
-            completedAt: new Date(startedMs + 130).toISOString(),
-            response: response as V59XenonJevResponse,
-          },
-        }
-        const receipt = Result.getOrThrow(
-          makeJevEvaluationReceipt(req, {
-            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-            requestId: req.requestId,
-            startedAt,
-            completedAt,
-            outcome: {
-              status: JevOutcome.Completed,
-              completion: { handoff, completedAt: new Date(startedMs + 140).toISOString(), jev },
-            },
-          }),
-        )
-        const resolution = Result.getOrThrow(
-          makeJevResolution(req, receipt, {
-            schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-            requestId: req.requestId,
-            status: JevResolutionStatus.Recorded,
-            receiptHash: receipt.receiptHash,
-          }),
-        )
-        out.push({
-          status: JevCandidateResultStatus.Resolved as const,
-          symbol: candidate.symbol,
-          requestId: req.requestId,
-          receipt,
-          resolution,
-        })
-      }
-      return out
-    }).pipe(Effect.provide(TestClock.layer())),
-  )
-  const completedAt = new Date(startedMs + 200).toISOString()
-  const decidedAt = new Date(startedMs + 210).toISOString()
-  const batchResult = Result.getOrThrow(
-    makeJevBatchResult(plan, {
-      schemaVersion: 'bayn.jev-batch-result.v1',
-      batchId: plan.batchId,
-      completedAt,
-      candidates,
-    }),
-  )
-  return { plan, batchResult, decidedAt }
-}
+) => buildBatchResultForFixture(fixture, featureFlags, { responseFor })
 
 const builtRequest = Result.getOrThrow(
   buildV59XenonJevRequest({
@@ -539,6 +448,52 @@ describe('all 12 keys positive/negative pair sensitivity under V60 PAPER', () =>
 })
 
 describe('executable funding, receipt, hedge, and no-bypass validations', () => {
+  test('the committed question set matches the actual Xenon requests and cannot mix V59 and V60', async () => {
+    const fixture = makeScaleFixture({ minute: 60, shortAllowed: false })
+    const batch = await buildCustomBatch(fixture, (_symbol, req) => makeResponse(req))
+    const requested = batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(requested).toHaveLength(3)
+    for (const candidate of requested) {
+      const wire = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(candidate.request.request))
+      expect(wire.policyHash).toBe(v60XenonJevPolicyHash)
+      expect(batch.plan.questionSetHash).toBe(wire.policyHash)
+    }
+    const { batchId: _, ...material } = batch.plan
+    const mislabeled = { ...material, questionSetHash: v59XenonJevPolicyHash }
+    expect(
+      Result.isFailure(
+        decodeJevBatchPlan({
+          ...mislabeled,
+          batchId: Result.getOrThrow(canonicalHashV1Result(mislabeled)),
+        }),
+      ),
+    ).toBe(true)
+    const legacy = await buildBatchResultForFixture(
+      makeScaleFixture({ minute: 60, shortAllowed: false, protocolDocument: candidateJevProtocolV59Document }),
+    )
+    expect(legacy.plan.questionSetHash).toBe(v59XenonJevPolicyHash)
+    const old = legacy.plan.candidates.find((c) => c.status === JevCandidatePlanStatus.Requested)!
+    expect(Result.isFailure(jevBatchQuestionSetHash([old, requested[1]!]))).toBe(true)
+  })
+
+  test('matching answers on distinct requests are valid but a reused receipt cannot fund another symbol', async () => {
+    const batch = await buildBatchResultForFixture(makeScaleFixture({ minute: 60, shortAllowed: false }))
+    const [a, b] = batch.batchResult.candidates.filter((c) => c.status === JevCandidateResultStatus.Resolved)
+    expect(a!.requestId).not.toBe(b!.requestId)
+    expect(batch.responsesBySymbol.get(a!.symbol)).toEqual(batch.responsesBySymbol.get(b!.symbol))
+    expect(Result.getOrThrow(decideJevEntry(batch.evidence)).selectedSymbols).toHaveLength(1)
+
+    const { resultHash: _, ...result } = batch.batchResult
+    const material = {
+      ...result,
+      candidates: result.candidates.map((c) => (c === b ? { ...c, receipt: a!.receipt } : c)),
+    }
+    const reused = { ...material, resultHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    const retained = prepareJevDecisionEvidence(batch.prepared, reused, batch.decidedAt)
+    expect(Result.isFailure(Result.flatMap(retained, (evidence) => decideJevEntry(evidence)))).toBe(true)
+    expect(Result.isFailure(decideJevEntry({ ...batch.evidence, batchResult: reused }))).toBe(true)
+  })
+
   test('V60 opening F1 enforces positive/negative catalyst sensitivity and STRICT_HEDGE_PRESERVING', async () => {
     const fixture = makeScaleFixture({ minute: 1, shortAllowed: true, trending: true, barVolume: 5_000 })
     const strong = await buildCustomBatch(fixture, (_sym, req) => makeResponse(req))
@@ -573,7 +528,12 @@ describe('executable funding, receipt, hedge, and no-bypass validations', () => 
       }),
     )
     expect(hedgeVetoTarget.selectedSymbols).toEqual([])
-    expect(hedgeVetoTarget.entryPlanRejections[hedgeSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+    for (const candidate of hedgeVeto.plan.candidates) {
+      if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+      expect(hedgeVetoTarget.entryPlanRejections[candidate.symbol]).toBe(
+        candidate.symbol === hedgeSym ? 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' : 'NO_FUNDED_CANDIDATES',
+      )
+    }
 
     const dirSym = strong.plan.candidates.find(
       (c) => c.status === JevCandidatePlanStatus.Requested && c.symbol !== hedgeSym,
