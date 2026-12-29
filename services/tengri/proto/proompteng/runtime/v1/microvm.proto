@@ -200,6 +200,8 @@ message WorkspaceVersions {
   // The controller observed a ready guest for this generation, slot and epoch.
   bool guest_ready = 4;
   bool active_run_pin = 5;
+  // Scoped to this workspace. Does not attest to the volume's contents.
+  string home_binding_sha256 = 6;
 }
 
 message UpdatePowerSettingsRequest {

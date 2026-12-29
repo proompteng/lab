@@ -99,6 +99,37 @@ spec:
       targetPort: 34197
       protocol: UDP
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pelican-games-lan
+  annotations:
+    metallb.io/address-pool: metallb-ip-pool
+    metallb.io/loadBalancerIPs: 100.100.244.184
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    kubevirt.io/domain: pelican-wings
+  ports:
+    - name: sftp
+      port: 2022
+      targetPort: 2022
+      protocol: TCP
+    - name: forest
+      port: 10999
+      targetPort: 10999
+      protocol: UDP
+    - name: caves
+      port: 11000
+      targetPort: 11000
+      protocol: UDP
+    - name: factorio
+      port: 34197
+      targetPort: 34197
+      protocol: UDP
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

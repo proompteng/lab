@@ -4,7 +4,7 @@ import { Clock, DateTime, Effect, Result, Schema } from 'effect'
 
 import type { JevRehearsalUsage } from '../jev-rehearsal'
 import { jevModel } from '../jev/contract'
-import { candidateJevProtocolV59Document } from '../jev/protocol'
+import { candidateJevProtocolV60Document } from '../jev/protocol'
 import { GitSourceRevisionSchema, strictParseOptions, UtcSourceTimestampSchema } from '../schemas'
 import { utcInstantFromEpochMillis as iso } from '../time'
 
@@ -12,7 +12,7 @@ const service = 'BaynJevRehearsal'
 const owner = 'daily'
 const guard = 'claim'
 const gateMs = 120_000
-const budgetMs = candidateJevProtocolV59Document.inferenceValidityMs
+const budgetMs = candidateJevProtocolV60Document.inferenceValidityMs
 const json = restate.serde.json.schema<unknown>({})
 const slot = Schema.Struct({ scheduledFor: UtcSourceTimestampSchema })
 const revision = Schema.Struct({ sourceRevision: GitSourceRevisionSchema })

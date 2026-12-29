@@ -63,14 +63,14 @@ let
   ];
   # SHA-256 identity for bayn.candidate-chart-entry.behavior.v1, verified by the production executable.
   strategyBehaviorHash = "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67";
-  # Canonical hash of the compiled bayn.jev.protocol.v59 document.
-  strategyParameterHash = "e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72";
+  # Canonical hash of the compiled bayn.jev.protocol.v60 document.
+  strategyParameterHash = "dbb7269897ba243c71cb9e48aac47387448fcd952e89b1b8478a5d70affb43d4";
   strategyName = "jev";
   # Canonical bayn.strategy-protocol.v1 identity: name, behavior, parameters, and parameter schema.
-  strategyProtocolHash = "f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452";
-  # Canonical existing sandbox risk envelope (bayn.execution-risk-policy.v7, V7_2.5X_CAPPED) for the build-contract sentinel.
+  strategyProtocolHash = "bbf18055a5feab8c4529f7dd0a6eebeb5659e5cdc7c4bc67ec427bcb0d5933d9";
+  # Canonical sandbox risk envelope (bayn.execution-risk-policy.v8) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
-  executionRiskPolicyHash = "c073e713f357c757a4cbaf86e85a04d9a3473dabf7cb46b6e1465f41c03d198a";
+  executionRiskPolicyHash = "96363befba281f354faa8d9491fd104315ff29343a554c3a253dbb9df1d6f779";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"

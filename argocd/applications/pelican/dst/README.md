@@ -4,7 +4,7 @@ One Pelican server supervises the forest (`Master`) and caves (`Caves`) in the s
 Docker container on the existing Wings VM. The game uses 4 GiB RAM, up to four CPUs,
 12 GiB server storage, no swap, and the two existing UDP allocations 10999/11000.
 Defaults: two players, Survival, PvP off, pause while empty, autosave, no mods.
-Gameplay remains private to the tailnet at `pelican-games.ide-newton.ts.net`.
+Gameplay stays private to the home LAN (`100.100.244.184`) and tailnet (`pelican-games.ide-newton.ts.net`).
 
 ## Provision
 
@@ -24,10 +24,11 @@ branch app 343050 and validates the files. The launcher is embedded from reviewe
 and refreshes `.steam/sdk{32,64}/steamclient.so` whenever SteamCMD updates them.
 Configuration files are created only when absent; a reinstall preserves worlds, passwords
 and tokens. Pelican's `AUTO_UPDATE` startup setting defaults to `1` so restarts apply
-SteamCMD delta updates automatically before launching both shards, paired with an
-idempotent daily Pelican schedule (`Daily DST update check`, `0 12 * * *` UTC,
-`only_when_online: true`, `power: restart`) that saves both shards via `c_shutdown()`
-and picks up new Klei builds overnight. Set `AUTO_UPDATE=0` or disable the schedule in
+SteamCMD delta updates automatically before launching both shards. The Panel's
+`game-auto-updater` sidecar checks Steam (`api.steamcmd.net/v1/info/343050`) and Klei
+(`s3.amazonaws.com/dstbuilds/builds.json`) every 10 minutes and triggers a graceful
+Pelican restart (`c_shutdown()`) only when a newer build is published and both `Master`
+and `Caves` shards are `Sim paused` with zero connected players. Set `AUTO_UPDATE=0` in
 Pelican if you need to pin a specific build.
 
 The upstream reference was `pelican-eggs/games-steamcmd` commit
@@ -51,11 +52,12 @@ until activation. An attempted online start without the file exits with a clear 
 there is no automatic fallback to offline authentication.
 
 The generated game password is the `cluster_password` value in the adjacent `cluster.ini`.
-Retrieve it privately in the file manager. Start the server, then connect while Tailscale
-is active, using DST's console with the resolved tailnet IPv4 address:
+Retrieve it privately in the file manager. Start the server, then connect using DST's
+console — prefer the direct LAN MetalLB address (`100.100.244.184`) when at home for
+`<1 ms` UDP, or the `pelican-games` tailnet IPv4 when remote:
 
 ```lua
-c_connect("<pelican-games tailnet IPv4>", 10999, "<cluster_password>")
+c_connect("100.100.244.184", 10999, "<cluster_password>")
 ```
 
 Changing world generation after a world exists does not regenerate its saves. Preserve

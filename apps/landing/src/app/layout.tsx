@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next'
 import localFont from 'next/font/local'
 import Script from 'next/script'
 import Providers from '@/components/providers'
+import { landingSurface } from './landing-surface'
 import './globals.css'
 
 const geistSans = localFont({
@@ -200,7 +201,7 @@ export default function RootLayout({
       suppressHydrationWarning
       className={`dark scroll-smooth ${geistSans.variable} ${geistMono.variable}`}
     >
-      <body className="dark antialiased">
+      <body className="dark antialiased" data-surface={landingSurface()}>
         <Providers>
           <Script id={WEBSITE_JSON_LD_ID} type="application/ld+json" strategy="afterInteractive">
             {JSON.stringify(jsonLd)}
