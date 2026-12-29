@@ -63,40 +63,43 @@ export const buildSessionProtectiveStopIntentQuery = (
     FROM autonomous_cycle_paper_close_replans AS replan
     WHERE replan.cycle_id IN (SELECT cycle_id FROM candidate_intents)
   )
-  SELECT DISTINCT ci.intent_id
-  FROM candidate_intents AS ci
-  JOIN closing_decisions AS cd
-    ON cd.cycle_id = ci.cycle_id
-    AND cd.ordered_intent_ids ? ci.intent_id
-  WHERE cd.strategy_schema_version = 'bayn.jev-exit-target.v5'
-    AND (
-      cd.exit_reason = 'PROTECTIVE_STOP'
-      OR (
-        cd.exit_reason = 'PROTECTION_RELEASED'
-        AND EXISTS (
-          SELECT 1
-          FROM native_protection_cancel_commands AS c
-          JOIN intents AS pi ON pi.intent_id = c.intent_id AND pi.account_id = c.account_id
-          WHERE c.account_id = ci.account_id
-            AND pi.cycle_id = ci.cycle_id
-            AND pi.symbol = ci.symbol
-            AND NOT c.reanchor
-            AND c.exit_target ->> 'reason' = 'PROTECTIVE_STOP'
-        )
-        AND NOT EXISTS (
-          SELECT 1
-          FROM native_protection_cancel_commands AS c
-          JOIN intents AS pi ON pi.intent_id = c.intent_id AND pi.account_id = c.account_id
-          WHERE c.account_id = ci.account_id
-            AND pi.cycle_id = ci.cycle_id
-            AND pi.symbol = ci.symbol
-            AND NOT c.reanchor
-            AND c.exit_target ->> 'reason' IS NOT NULL
-            AND c.exit_target ->> 'reason' NOT IN ('PROTECTIVE_STOP', 'PROTECTION_RELEASED')
+  SELECT stopped.intent_id
+  FROM (
+    SELECT DISTINCT ci.intent_id
+    FROM candidate_intents AS ci
+    JOIN closing_decisions AS cd
+      ON cd.cycle_id = ci.cycle_id
+      AND cd.ordered_intent_ids ? ci.intent_id
+    WHERE cd.strategy_schema_version = 'bayn.jev-exit-target.v5'
+      AND (
+        cd.exit_reason = 'PROTECTIVE_STOP'
+        OR (
+          cd.exit_reason = 'PROTECTION_RELEASED'
+          AND EXISTS (
+            SELECT 1
+            FROM native_protection_cancel_commands AS c
+            JOIN intents AS pi ON pi.intent_id = c.intent_id AND pi.account_id = c.account_id
+            WHERE c.account_id = ci.account_id
+              AND pi.cycle_id = ci.cycle_id
+              AND pi.symbol = ci.symbol
+              AND NOT c.reanchor
+              AND c.exit_target ->> 'reason' = 'PROTECTIVE_STOP'
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM native_protection_cancel_commands AS c
+            JOIN intents AS pi ON pi.intent_id = c.intent_id AND pi.account_id = c.account_id
+            WHERE c.account_id = ci.account_id
+              AND pi.cycle_id = ci.cycle_id
+              AND pi.symbol = ci.symbol
+              AND NOT c.reanchor
+              AND c.exit_target ->> 'reason' IS NOT NULL
+              AND c.exit_target ->> 'reason' NOT IN ('PROTECTIVE_STOP', 'PROTECTION_RELEASED')
+          )
         )
       )
-    )
-  ORDER BY ci.intent_id COLLATE "C" ASC
+  ) AS stopped
+  ORDER BY stopped.intent_id COLLATE "C" ASC
 `
 
 export const readSessionProtectiveStopIntentIds = (
