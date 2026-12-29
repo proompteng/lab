@@ -17,7 +17,6 @@ import {
   defaultTradeAnchoredEntryPolicy,
   defaultTradeAnchoredEntryPolicyV2,
   evaluateTradeAnchoredEntryPrice,
-  prepareTradeAnchoredBracketEvaluator,
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
 } from './trade-anchored-entry'

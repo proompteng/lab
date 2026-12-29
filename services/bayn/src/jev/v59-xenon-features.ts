@@ -223,6 +223,11 @@ const TAG_SEMANTICS: Readonly<
     basketRole: 'DIRECTIONAL_CORE',
     sessionWindow: 'MIDDAY_SESSION',
   },
+  P2_MID_MEGA: {
+    sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
+    basketRole: 'DIRECTIONAL_CORE',
+    sessionWindow: 'MIDDAY_SESSION',
+  },
   P2_MID_ETF: {
     sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
     basketRole: 'INDEX_ANCHOR',

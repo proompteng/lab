@@ -25,7 +25,7 @@ import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
 import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
-import v60ProtocolCutover from '../../migrations/0270_v60_protocol_cutover'
+import v60ProtocolCutover from '../../migrations/0271_v60_protocol_cutover'
 import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
 import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
@@ -756,7 +756,7 @@ const protocolCutovers = [
     cutover: xenonReconciledBaskets,
   },
   {
-    migrationId: 270,
+    migrationId: 271,
     predecessor: candidateJevProtocolV59Document,
     successor: candidateJevProtocolV60Document,
     cutover: v60ProtocolCutover,
@@ -1216,7 +1216,7 @@ for (const scenario of protocolCutovers) {
   )
 }
 
-integration('bayn.jev.protocol.v60 migration 270 cutover guards and V8 risk admission', () => {
+integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admission', () => {
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
   const v59ParamHash = Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV59Document))
   const v59ProtocolHash = Result.getOrThrow(
@@ -1413,7 +1413,7 @@ integration('bayn.jev.protocol.v60 migration 270 cutover guards and V8 risk admi
 
   test('enforces v60 sandbox/schedule/10bp/single-stage constraints and preserves historical v59 rows', async () => {
     await withPriorSchema(
-      270,
+      271,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const broker = Result.getOrThrow(
@@ -1448,7 +1448,7 @@ integration('bayn.jev.protocol.v60 migration 270 cutover guards and V8 risk admi
         const beforeV59Row =
           yield* sql`SELECT to_jsonb(g)::text AS row FROM authority_generations g WHERE generation_hash=${v59Gen}`
 
-        // Run migration 0270
+        // Run migration 0271
         yield* sql.withTransaction(v60ProtocolCutover)
         expect(
           yield* sql`SELECT to_jsonb(g)::text AS row FROM authority_generations g WHERE generation_hash=${v59Gen}`,
@@ -1680,7 +1680,7 @@ integration('bayn.jev.protocol.v60 migration 270 cutover guards and V8 risk admi
 
   test('admits exact V8 risk policy for v60 and rejects malformed V8 or widened V7 limits', async () => {
     await withPriorSchema(
-      270,
+      271,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         yield* sql.withTransaction(v60ProtocolCutover)

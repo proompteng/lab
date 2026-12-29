@@ -82,8 +82,9 @@ interface ControlledFliptTransport {
   readonly calls: string[]
   setTripleRisk: (enabled: boolean) => void
   setObservedRanking: (enabled: boolean) => void
-  setHttpStatus: (status: number | undefined) => void
+  setHttpStatus: (status: number | undefined, flagKey?: string) => void
   setMalformedFlag: (flagKey: string | undefined) => void
+  setNetworkErrorFlag: (flagKey: string | undefined) => void
 }
 
 const makeControlledFliptTransport = (
@@ -93,7 +94,9 @@ const makeControlledFliptTransport = (
   let tripleRisk = initialTripleRisk
   let observedRanking = initialObservedRanking
   let forcedStatus: number | undefined
+  let forcedStatusFlag: string | undefined
   let malformedFlag: string | undefined
+  let networkErrorFlag: string | undefined
   const calls: string[] = []
   const transport: FliptFetch = async (input, init) => {
     expect(input).toBe(FLIPT_ENDPOINT)
@@ -107,7 +110,10 @@ const makeControlledFliptTransport = (
     expect(body.namespaceKey).toBe('default')
     expect(body.entityId).toBe('bayn')
     calls.push(body.flagKey)
-    if (forcedStatus !== undefined) {
+    if (networkErrorFlag !== undefined && body.flagKey === networkErrorFlag) {
+      throw new TypeError('connect ECONNREFUSED')
+    }
+    if (forcedStatus !== undefined && (forcedStatusFlag === undefined || body.flagKey === forcedStatusFlag)) {
       return new Response('flipt error', { status: forcedStatus })
     }
     if (malformedFlag !== undefined && body.flagKey === malformedFlag) {
@@ -143,11 +149,15 @@ const makeControlledFliptTransport = (
     setObservedRanking: (enabled) => {
       observedRanking = enabled
     },
-    setHttpStatus: (status) => {
+    setHttpStatus: (status, flagKey) => {
       forcedStatus = status
+      forcedStatusFlag = flagKey
     },
     setMalformedFlag: (flagKey) => {
       malformedFlag = flagKey
+    },
+    setNetworkErrorFlag: (flagKey) => {
+      networkErrorFlag = flagKey
     },
   }
 }
@@ -963,5 +973,57 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       expect(missingRun.document.strategyDecision.featureFlags).toBeUndefined()
     }
     verifyColdReplay(missingRun.document, v60Fixture.protocol)
+  })
+
+  test('failure fetching xenonObservedRanking cannot authorize xenonTripleRisk 3x on static ranking', async () => {
+    const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
+    const policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    const baseline1x = plannedShares(
+      Result.getOrThrow(
+        await runAdmissionPipeline({
+          fixture,
+          policy,
+          featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false, false).transport),
+        }),
+      ).document,
+    )
+
+    const partialFaults: ReadonlyArray<{
+      readonly label: string
+      readonly configure: (flipt: ControlledFliptTransport) => void
+    }> = [
+      {
+        label: 'http-500-on-observed-ranking',
+        configure: (flipt) => flipt.setHttpStatus(500, BAYN_XENON_OBSERVED_RANKING_FLAG_KEY),
+      },
+      {
+        label: 'malformed-observed-ranking',
+        configure: (flipt) => flipt.setMalformedFlag(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY),
+      },
+      {
+        label: 'network-error-on-observed-ranking',
+        configure: (flipt) => flipt.setNetworkErrorFlag(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY),
+      },
+    ]
+
+    for (const fault of partialFaults) {
+      const flipt = makeControlledFliptTransport(true, true)
+      fault.configure(flipt)
+      const run = Result.getOrThrow(
+        await runAdmissionPipeline({
+          fixture,
+          policy,
+          featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, flipt.transport),
+        }),
+      )
+      expect(run.compiled.featureFlags, fault.label).toEqual(defaultBaynFeatureFlags)
+      expect(plannedShares(run.document), fault.label).toBe(baseline1x)
+      if (run.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+        expect(run.document.strategyDecision.featureFlags, fault.label).toBeUndefined()
+      }
+      verifyColdReplay(run.document, fixture.protocol)
+    }
   })
 })

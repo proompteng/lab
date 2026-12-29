@@ -2314,6 +2314,186 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
         recoveryAction: 'WAITING',
         waitReason: 'CLOSE_QUOTE_PENDING',
       })
+
+      // Slow cancel: trigger.commitDeadlineAt elapsed 5s ago, but verified release readback checkedAt is fresh.
+      const slowTriggerAt = '2026-09-04T14:34:47.000Z'
+      const slowReleaseAccount = { ...releaseAccount, observedAt: slowTriggerAt }
+      const slowReleasePositions = releasePositions.map((p) => ({ ...p, observedAt: slowTriggerAt }))
+      const slowReleaseOrders = releaseOrders.map((o) => ({ ...o, observedAt: slowTriggerAt }))
+      const slowReleaseStateHash = Result.getOrThrow(
+        reconciledStateHash({
+          account: slowReleaseAccount,
+          positions: slowReleasePositions,
+          positionsObservedAt: slowTriggerAt,
+          orders: slowReleaseOrders,
+          ordersObservedAt: slowTriggerAt,
+          accountingHash,
+        }),
+      )
+      const slowReleaseRecMaterial = {
+        ...releaseRecMaterial,
+        expectedHash: slowReleaseStateHash,
+        observedHash: slowReleaseStateHash,
+        reconciledAt: slowTriggerAt,
+      }
+      const slowReleaseRecId = Result.getOrThrow(
+        canonicalHashV1Result({ schemaVersion: 'bayn.paper-reconciliation-id.v1', material: slowReleaseRecMaterial }),
+      )
+      const slowReleaseRec = {
+        ...slowReleaseRecMaterial,
+        reconciliationId: slowReleaseRecId,
+        contentHash: Result.getOrThrow(
+          canonicalHashV1Result({ ...slowReleaseRecMaterial, reconciliationId: slowReleaseRecId }),
+        ),
+      }
+      const slowReleaseBrokerState = {
+        ...releaseBrokerState,
+        account: slowReleaseAccount,
+        positions: slowReleasePositions,
+        positionsObservedAt: slowTriggerAt,
+        orders: slowReleaseOrders,
+        ordersObservedAt: slowTriggerAt,
+        reconciliation: slowReleaseRec,
+      }
+      const slowTrigger = Result.getOrThrow(
+        decideJevExit({
+          cycleId: setup.cycle.identity.cycleId,
+          sessionDate: setup.cycle.identity.executionSessionDate,
+          protocol: fixtureProtocol,
+          portfolio: Result.getOrThrow(
+            decodeJevPortfolio({
+              ...releasePortfolio,
+              brokerState: slowReleaseBrokerState,
+              exitRequestedAt: slowTriggerAt,
+            }),
+          ),
+          observedAt: slowTriggerAt,
+          trigger: {
+            reason: JevExitReason.ProtectionReleased,
+          },
+        }),
+      )
+      const slowReleaseEvidence = {
+        _tag: 'ProtectionRelease' as const,
+        trigger: slowTrigger,
+        reconciliation: {
+          brokerState: slowReleaseBrokerState,
+          riskContext: {
+            tradingDate: v44EntryQuery.sessionDate,
+            authority: {
+              schemaVersion: 'bayn.paper-authority.v1' as const,
+              generationHash,
+              maximum: Authority.Execution,
+              effective: Authority.Execution,
+              kill: KillState.Clear,
+              version: 1,
+              updatedAt: releaseAt,
+            },
+            authorityObservedAt: releaseAt,
+            unknownMutationCount: 0,
+            dailyTradedNotionalMicros: '0',
+            dayStartEquityMicros: releaseAccount.equityMicros,
+            peakEquityMicros: releaseAccount.equityMicros,
+          },
+        },
+        protectionClose: {
+          proofId: releaseProofId,
+          accountId,
+          cycleId: setup.cycle.identity.cycleId,
+          reconciliationId: slowReleaseRecId,
+          authorityGenerationHash: generationHash,
+          protectionIntentId,
+          symbol: setup.filledEntryOrder.symbol,
+          signedQuantityAtoms: setup.openPosition.quantityAtoms,
+          checkedAt: releaseAt,
+          releasedOrderIds: ['prot-leg-1', 'prot-leg-2'],
+        },
+      }
+      const slowReleaseStore = setup.makeClosureStore()
+      const slowCancelOutcome = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt),
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: slowReleaseStore.store,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(slowReleaseEvidence),
+          })
+          const pass = yield* harness.advance(releaseRef)
+          const repeatPass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, repeatPass, submitted: harness.submitted }
+        }),
+      )
+      expect(slowCancelOutcome.submitted).toEqual([{ intentId: expect.any(String), protectionClose: true }])
+      expect(slowCancelOutcome.pass.result).toMatchObject({
+        outcome: 'RECOVERED',
+        action: 'WAITING',
+        waitReason: 'POST_MUTATION_RECONCILIATION',
+      })
+      expect(new Set(slowReleaseStore.bound.map((closure) => closure.contentHash)).size).toBe(1)
+      expect(slowCancelOutcome.submitted).toHaveLength(1)
+
+      // Stale release readback: once now >= checkedAt + maximumQuoteAgeMs, protection close must not submit.
+      const staleReleaseStore = setup.makeClosureStore()
+      const staleReleaseOutcome = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt) + 10_000,
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: staleReleaseStore.store,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(slowReleaseEvidence),
+          })
+          const pass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, submitted: harness.submitted }
+        }),
+      )
+      expect(staleReleaseOutcome.submitted).toEqual([])
+      expect(staleReleaseStore.bound).toHaveLength(0)
+
+      // Market cutoff takes precedence over an otherwise fresh checkedAt + maximumQuoteAgeMs window.
+      const cutoffCycle = {
+        ...setup.cycle,
+        window: {
+          ...setup.cycle.window,
+          executionCloseAt: releaseAt,
+          sessionCloseSubmitLeadMs: 0,
+        },
+      }
+      const cutoffStore = setup.makeClosureStore()
+      const cutoffOutcome = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt),
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: cutoffCycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: cutoffStore.store,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(slowReleaseEvidence),
+          })
+          const pass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, submitted: harness.submitted }
+        }),
+      )
+      expect(cutoffOutcome.submitted).toEqual([])
+      expect(cutoffStore.bound).toHaveLength(0)
     })
   })
 })

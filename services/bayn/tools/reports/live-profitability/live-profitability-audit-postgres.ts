@@ -58,7 +58,6 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
-import { isPaperRollingXenonProtocol } from '@/src/jev/xenon-rolling-flags'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,

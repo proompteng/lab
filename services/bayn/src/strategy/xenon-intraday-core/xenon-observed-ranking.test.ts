@@ -166,7 +166,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const enters = obsOrders.filter((o) => o.action === 'ENTER')
     expect(enters.map((o) => [o.tag, o.symbol, o.side])).toEqual([
       ['P2_MID_SEMI', 'AMD', 'LONG'],
-      ['P2_MID_SEMI', 'MSFT', 'LONG'],
+      ['P2_MID_MEGA', 'MSFT', 'LONG'],
       ['P2_MID_ETF', 'IWM', 'LONG'],
     ])
     const netSignals = obsPlanner.exportObservedNetSignalBps()
