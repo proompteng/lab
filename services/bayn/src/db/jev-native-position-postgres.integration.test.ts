@@ -9,6 +9,7 @@ import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import {
   AssetClass,
   AssetExchange,
+  BrokerRead,
   OrderClass,
   OrderCollection,
   OrderSide as BrokerOrderSide,
@@ -22,25 +23,33 @@ import { BrokerEnvironment } from '../broker/identity'
 import { sourceTimestamp } from '../broker/observations'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { CycleStore } from '../cycle/store/model'
-import { Authority, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { matchesProtectionCloseBook } from '../execution/protection-close-basis'
 import { readProtectionRelease } from '../execution/protection-release'
 import { canonicalHashV1Result } from '../hash'
 import { JevClient } from '../jev/client'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
-import { IntentStore } from '../execution/intents/domain'
+import { clientOrderIdForIntentId, IntentStore } from '../execution/intents/domain'
 import { WriterFence, WriterFenceError } from '../execution/writer-fence'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { reconciledStateHash } from '../reconciliation/broker-model'
-import { ExecutionCycleClosureStore } from './execution-cycle-closure'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import {
+  buildMutationShadowCycleDecision,
+  prepareProtectionClosingExecutionCycleDecision,
+} from '../observe-composition/decision-builder'
+import type { ReconciliationPassResult } from '../reconciler'
+import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ExecutionCycleClosureStore, makeExecutionCycleClosure } from './execution-cycle-closure'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { nativeJevInference } from '../jev/native.test-support'
 import { evaluateJevObservation, evaluateJevPositionManagement } from '../jev/runtime'
 import { JevExitReason, jevProfitTargetLimitFloors } from '../jev/exit'
+import { currentEquityMarketProfile } from '../jev/markets'
 import { decodeJevProtocol, jevBehaviorHash, defaultJevProtocolDocument } from '../jev/protocol'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
+import { longEntryBrokerReads, shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { fixtureStreamingReference, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './broker-observations'
@@ -48,13 +57,17 @@ import { verifyJevPortfolioSources } from './jev-position-postgres'
 import {
   readCurrentProtectionClose,
   readProtectionReleaseBasis,
+  readProtectionSubmit,
   recordProtectionReleaseProof,
   withCurrentProtectionReleaseProof,
 } from './protection-release'
 import {
+  acquireEntryCycle,
   describeNativeJevPostgres,
   replayAccountId,
   fixture,
+  observed,
+  retainedRuntime,
   atObservation,
   nativeInput,
   seedManagedPosition,
@@ -1070,6 +1083,8 @@ const seedProtectionReleaseReadback = (options?: {
   readonly retainedCount?: 1 | 2 | 3 | 4
   readonly partialProfitAtoms?: string
   readonly orderIds?: { readonly profit: string; readonly stop: string }
+  readonly entryDocument?: ExecutionDecisionDocument
+  readonly completeNativeEntry?: boolean
 }) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
@@ -1077,6 +1092,8 @@ const seedProtectionReleaseReadback = (options?: {
     const { managed, portfolio } = yield* seedManagedPosition({
       nativeProtection: 'strategy',
       ...(options?.observedAt === undefined ? {} : { observedAt: options.observedAt }),
+      ...(options?.entryDocument === undefined ? {} : { entryDocument: options.entryDocument }),
+      ...(options?.completeNativeEntry === undefined ? {} : { completeNativeEntry: options.completeNativeEntry }),
     })
     const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
     const intentId = portfolio.entryIntentIds[0]
@@ -3357,11 +3374,95 @@ describeNativeJevPostgres((postgres) => {
   })
 
   test('slow cancel past trigger commitDeadlineAt completes protection release proof, coalescing, capture hold, and enforces stale/quota/cash/duplicate guards', async () => {
+    const at = fixture.observation.payload.observedAt
+    const source = fixture.portfolio.brokerState
+    const unused = Effect.die(new Error('Unexpected broker read'))
+    const entryBroker: BrokerReadShape = {
+      ...longEntryBrokerReads(source.account, at),
+      positions: unused,
+      orders: () => unused,
+      orderById: () => unused,
+      orderByClientId: () => unused,
+      feeActivities: () => unused,
+      fillActivities: () => unused,
+      marketCalendar: () =>
+        Effect.succeed({
+          value: fixture.snapshot.manifest.calendar,
+          evidence: { requestId: 'calendar-test', status: 200, contentHash: 'f'.repeat(64), observedAt: at },
+        }),
+    }
+    const entryReconciliation: ReconciliationPassResult = {
+      brokerState: source,
+      report: {
+        reconciliation: source.reconciliation,
+        metrics: {
+          brokerPollAgeMs: 0,
+          oldestUnknownMutationAgeMs: 0,
+          cashDifferenceMicros: '0',
+          positionDifferenceMicros: '0',
+          equityDifferenceMicros: '0',
+          accountingExact: true,
+          discrepancyCount: 0,
+        },
+      },
+      riskContext: {
+        tradingDate: fixture.snapshot.manifest.sessionDate,
+        authority: {
+          schemaVersion: 'bayn.paper-authority.v1',
+          generationHash: nativeInput.authorityGenerationHash,
+          maximum: Authority.Execution,
+          effective: Authority.Execution,
+          kill: KillState.Clear,
+          version: 1,
+          updatedAt: at,
+        },
+        authorityObservedAt: at,
+        unknownMutationCount: 0,
+        dailyTradedNotionalMicros: '0',
+        dayStartEquityMicros: source.account.equityMicros,
+        peakEquityMicros: source.account.equityMicros,
+      },
+    }
+    let calls = 0
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
+        yield* acquireEntryCycle(at)
+        const active = yield* (yield* CycleStore).activate(nativeInput.cycleId, at)
+        const closePolicy = yield* Effect.fromResult(
+          makeExecutionRiskPolicy(replayAccountId, fixture.protocol.universe),
+        )
+        const entryDocument = yield* buildMutationShadowCycleDecision({
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          cycle: active.cycle,
+          executionModel: fixture.protocol.executionModel,
+          policy: closePolicy,
+          strategy: retainedRuntime,
+          reconcile: Effect.succeed(entryReconciliation),
+          intradayMarketData: {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query) =>
+              Effect.sync(() =>
+                query.purpose === undefined
+                  ? fixture.snapshot
+                  : streamingFixtureFromRaw(
+                      makeIntradayMomentumTestSnapshot(
+                        fixture.protocol,
+                        { ...query, archiveWatermarks: [] },
+                        { AAPL: 0.02 },
+                      ),
+                      query,
+                    ).snapshot,
+              ),
+          },
+        })
         const { sql, obsStore, basis, readMock, claimId, readMs, reconciledAt } = yield* seedProtectionReleaseReadback({
           cancelDelayMs: 123,
           earlyCancellation: true,
+          entryDocument,
+          completeNativeEntry: true,
+          orderIds: { profit: 'protective-profit-child', stop: 'protective-stop-child' },
+          observedAt: new Date(Date.parse(entryDocument.createdAt) + 3 * 60_000 + 2_000).toISOString(),
         })
         const acceptedMs = Date.parse(basis.acceptedAt)
         const triggerDeadlineMs = Date.parse(basis.trigger.commitDeadlineAt)
@@ -3451,13 +3552,18 @@ describeNativeJevPostgres((postgres) => {
           long_market_value_micros,short_market_value_micros,equity_micros,as_of)
           VALUES (${'6'.repeat(64)},'bayn.paper-valuation.v1',${replayAccountId},${'5'.repeat(64)},
             ${driftedAccount.value.cashMicros},${longMarketValueMicros},0,${driftedAccount.value.equityMicros},${reconciledAt}::timestamptz)`
+        // pending_protection capture hold extends from checkedAt + maximumQuoteAgeMs across slow cancel,
+        // and releases immediately once clock reaches that deadline.
+        // Build a real bayn.jev-exit-target.v5 protection-release closure so PostgreSQL constraint triggers
+        // (including jev_exit_commit_deadline) are exercised end-to-end.
+        const releaseDeadlineMs = slowReadMs + 10_000
+        const releaseDeadlineAt = utcInstantFromEpochMillis(releaseDeadlineMs)
         const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: slowVerified.checkedAt }
         const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
         expect(closeEvidence?._tag).toBe('ProtectionRelease')
+        if (closeEvidence === undefined) throw new Error('Expected ProtectionRelease close evidence')
 
         // At checkedAt + maximumQuoteAgeMs, readCurrentProtectionClose rejects.
-        const releaseDeadlineMs = slowReadMs + 10_000
-        const releaseDeadlineAt = utcInstantFromEpochMillis(releaseDeadlineMs)
         yield* TestClock.setTime(releaseDeadlineMs)
         expect(yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)).toBeUndefined()
 
@@ -3477,72 +3583,201 @@ describeNativeJevPostgres((postgres) => {
           ),
         ).toBeUndefined()
 
-        // pending_protection capture hold extends from checkedAt + maximumQuoteAgeMs across slow cancel,
-        // and releases immediately once clock reaches that deadline.
-        const closeIntentId = 'a'.repeat(64)
-        const closeRiskId = '9'.repeat(64)
-        const closureExpiresAt = utcInstantFromEpochMillis(slowReadMs + 120_000)
+        // Restore clock to slowReadMs (past trigger.commitDeadlineAt, within checkedAt + 10s).
+        yield* TestClock.setTime(slowReadMs)
         yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${slowReadAt}::timestamptz WHERE account_id = ${replayAccountId}`
+        const cycleStore = yield* CycleStore
+        const cycle = Option.getOrThrow(yield* cycleStore.read(nativeInput.cycleId))
+        const persistedEntryDocument = Option.getOrThrow(yield* cycleStore.readDecisionDocument(nativeInput.cycleId))
+        if (persistedEntryDocument.mode !== 'PAPER') throw new Error('Expected execution entry document')
+        if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+          throw new Error('Expected v3 execution policy')
+        const closeMarketData: IntradayMarketDataService = {
+          check: Effect.void,
+          verifyReference: fixtureStreamingReference,
+          loadSnapshot: (query) =>
+            Effect.succeed(
+              streamingFixtureFromRaw(
+                makeIntradayMomentumTestSnapshot(
+                  fixture.protocol,
+                  { ...query, archiveWatermarks: [] },
+                  { AAPL: -0.02 },
+                ),
+                query,
+              ).snapshot,
+            ),
+        }
+        const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
+          {
+            input: {
+              accountId: replayAccountId,
+              authorityGenerationHash: nativeInput.authorityGenerationHash,
+              reconciliationIntervalMs: 1000,
+              reconciliationPassTimeoutMs: 1000,
+              strategy: retainedRuntime,
+              intradayMarketData: closeMarketData,
+            },
+            preparation: {
+              executionModel: fixture.protocol.executionModel,
+              executionPolicy: cycle.identity.executionPolicy,
+              strategyProtocolHash: cycle.identity.strategyProtocolHash,
+            },
+            policy: closePolicy,
+            cycle,
+            entryDocument: persistedEntryDocument,
+            closeExpiresAt: cycle.window.executionCloseAt,
+            exitTarget: closeEvidence.trigger,
+          },
+          closeEvidence,
+        )
+        const closure = yield* Effect.fromResult(
+          makeExecutionCycleClosure({
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId: nativeInput.cycleId,
+            entryDecisionHash: entryDocument.contentHash,
+            document: preparedClose.document,
+            createdAt: preparedClose.document.createdAt,
+            expiresAt: preparedClose.document.expiresAt,
+          }),
+        )
+        const closeIntentId = preparedClose.document.orderedIntentIds[0]
+        const closeTarget = preparedClose.document.targetPlan.intentTargets[0]
+        const closeRisk = preparedClose.document.deltaRisk[0]
+        if (closeIntentId === undefined || closeTarget === undefined || closeRisk === undefined)
+          throw new Error('Expected close intent target and risk decision')
+
+        const closureStore = yield* ExecutionCycleClosureStore
+        if (closureStore.stageProtectionClose === undefined) throw new Error('Expected stageProtectionClose')
+        expect(yield* closureStore.stageProtectionClose(closure)).toBe(true)
+
+        // DB-trigger fail-closed checks BEFORE the valid closure bind (PK is cycle_id).
+        const assertDeferredDeadlineRejected = (doc: unknown, atIso: string) =>
+          Effect.gen(function* () {
+            const attempted = yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${atIso}::timestamptz WHERE account_id = ${replayAccountId}`
+                  yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+                    VALUES (${nativeInput.cycleId}, ${sql.json(doc)}, ${closure.createdAt}::timestamptz, ${closure.expiresAt}::timestamptz)`
+                  yield* sql`SET CONSTRAINTS jev_exit_commit_deadline IMMEDIATE`
+                }),
+              )
+              .pipe(Effect.exit)
+            expect(Exit.isFailure(attempted)).toBe(true)
+            if (Exit.isFailure(attempted))
+              expect(Cause.pretty(attempted.cause)).toContain(
+                'initial Jev exit evidence expired before transaction commitment',
+              )
+          })
+
+        // 1) Past release deadline (checkedAt + maximumQuoteAgeMs) fails with 23514.
+        yield* assertDeferredDeadlineRejected(closure, releaseDeadlineAt)
+        // 2) Mismatched proofId past trigger.commitDeadlineAt fails with 23514.
+        yield* assertDeferredDeadlineRejected(
+          {
+            ...closure,
+            document: {
+              ...closure.document,
+              plannerInput: {
+                ...closure.document.plannerInput,
+                protectionClose: {
+                  ...closure.document.plannerInput?.protectionClose,
+                  proofId: '0'.repeat(64),
+                },
+              },
+            },
+          },
+          slowReadAt,
+        )
+        // 3) Tampered checkedAt past trigger.commitDeadlineAt fails with 23514.
+        yield* assertDeferredDeadlineRejected(
+          {
+            ...closure,
+            document: {
+              ...closure.document,
+              plannerInput: {
+                ...closure.document.plannerInput,
+                protectionClose: {
+                  ...closure.document.plannerInput?.protectionClose,
+                  checkedAt: utcInstantFromEpochMillis(slowReadMs + 1_000),
+                },
+              },
+            },
+          },
+          slowReadAt,
+        )
+
+        // Valid slow-cancel bind commits cleanly past trigger.commitDeadlineAt while < checkedAt + maximumQuoteAgeMs.
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${slowReadAt}::timestamptz WHERE account_id = ${replayAccountId}`
+        const boundClosure = yield* closureStore.bind(closure)
+        expect(boundClosure.contentHash).toBe(closure.contentHash)
+
+        // Insert approved close intent matching the bound closure's exact hashes and risk decision.
+        const decision = closeRisk.evaluation.decision
         yield* sql`INSERT INTO intents (
           intent_id, schema_version, risk_decision_id, account_id, client_order_id, symbol, side, order_type,
           time_in_force, quantity_atoms, notional_limit_micros, state, terminal_outcome, state_version,
           created_at, updated_at, strategy_name, cycle_id, decision_hash, policy_hash,
           authority_generation_hash, replan_generation_hash, limit_price_micros, protection
-        )
-        SELECT
-          ${closeIntentId}, schema_version, NULL, account_id, 'dup-close-client', 'AAPL',
-          'SELL', 'LIMIT', 'DAY', quantity_atoms, notional_limit_micros, 'PLANNED', NULL, 1,
-          created_at, updated_at, strategy_name, cycle_id, ${closeIntentId}, policy_hash,
-          authority_generation_hash, replan_generation_hash, limit_price_micros, NULL
-        FROM intents WHERE intent_id = ${basis.command.intentId}`
+        ) VALUES (
+          ${closeIntentId}, 'bayn.execution-intent.v5', NULL, ${replayAccountId},
+          ${clientOrderIdForIntentId(closeIntentId)}, ${closeTarget.symbol}, ${closeTarget.side},
+          ${closeTarget.orderType}, ${closeTarget.timeInForce}, ${closeTarget.quantityAtoms},
+          ${closeRisk.notionalLimitMicros}, 'PLANNED', NULL, 1,
+          ${closure.createdAt}::timestamptz, ${closure.createdAt}::timestamptz, 'jev',
+          ${nativeInput.cycleId}, ${boundClosure.document.bindings.strategyDecisionHash},
+          ${boundClosure.document.bindings.policyHash}, ${nativeInput.authorityGenerationHash},
+          NULL, ${closeRisk.limitPriceMicros}, NULL
+        )`
         yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`INSERT INTO risk_decisions (
               decision_id, schema_version, input_hash, intent_id, policy_hash, outcome, reason_codes, decided_at, expires_at
             ) VALUES (
-              ${closeRiskId}, 'bayn.paper-risk-decision.v1', ${'d'.repeat(64)}, ${closeIntentId},
-              ${basis.protectionIntent.policyHash}, 'APPROVED', '{}', ${reconciledAt}::timestamptz, ${closureExpiresAt}::timestamptz
+              ${decision.decisionId}, 'bayn.paper-risk-decision.v1', ${decision.inputHash}, ${closeIntentId},
+              ${boundClosure.document.bindings.policyHash}, 'APPROVED', '{}',
+              ${decision.decidedAt}::timestamptz, ${decision.expiresAt}::timestamptz
             )`
-            yield* sql`UPDATE intents SET state = 'APPROVED', risk_decision_id = ${closeRiskId}, state_version = state_version + 1,
+            yield* sql`UPDATE intents SET state = 'APPROVED', risk_decision_id = ${decision.decisionId}, state_version = state_version + 1,
               updated_at = ${slowReadAt}::timestamptz + interval '1 millisecond'
-              WHERE intent_id = ${closeIntentId}`
-            yield* sql`UPDATE intents SET state = 'IO_STARTED', state_version = state_version + 1,
-              updated_at = ${slowReadAt}::timestamptz + interval '2 milliseconds'
               WHERE intent_id = ${closeIntentId}`
           }),
         )
-        yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
-        VALUES (
-          ${nativeInput.cycleId},
-          ${sql.json({
-            schemaVersion: 'bayn.paper-cycle-closure.v1',
-            cycleId: nativeInput.cycleId,
-            contentHash: 'c'.repeat(64),
-            createdAt: slowReadAt,
-            expiresAt: closureExpiresAt,
-            document: {
-              schemaVersion: 'bayn.paper-cycle-decision.v2',
-              mode: 'PAPER',
-              contentHash: 'e'.repeat(64),
-              expiresAt: closureExpiresAt,
-              submissionCutoffAt: closureExpiresAt,
-              bindings: { cycleId: nativeInput.cycleId },
-              orderedIntentIds: [closeIntentId],
-              strategyDecision: {
-                commitDeadlineAt: basis.trigger.commitDeadlineAt,
-                evidence: { protocol: { maximumQuoteAgeMs: 10_000 } },
-              },
-              plannerInput: {
-                protectionClose: {
-                  proofId,
-                  checkedAt: slowReadAt,
-                },
-              },
-            },
-          })},
-          ${slowReadAt}::timestamptz,
-          ${closureExpiresAt}::timestamptz
-        )`
+
+        // readProtectionSubmit('admission') succeeds past trigger.commitDeadlineAt, rejects at releaseDeadlineAt.
+        expect(yield* readProtectionSubmit(closeIntentId, proofId, 'admission', releaseDeadlineAt)).toBeDefined()
+        let expiredAdmission: unknown = 'not-checked'
+        const rolledBack = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(releaseDeadlineMs)
+              yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${releaseDeadlineAt}::timestamptz WHERE account_id = ${replayAccountId}`
+              expiredAdmission = yield* readProtectionSubmit(closeIntentId, proofId, 'admission', releaseDeadlineAt)
+              return yield* Effect.fail('rollback clock advance' as const)
+            }),
+          )
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(rolledBack)).toBe(true)
+        expect(expiredAdmission).toBeUndefined()
+
+        // Transition close intent to IO_STARTED + SUBMIT_STARTED (triggers retain_protection_close_decision_admission).
+        yield* TestClock.setTime(slowReadMs)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`UPDATE intents SET state = 'IO_STARTED', state_version = state_version + 1,
+              updated_at = ${slowReadAt}::timestamptz + interval '2 milliseconds'
+              WHERE intent_id = ${closeIntentId}`
+            yield* sql`INSERT INTO mutation_events (
+              event_id, schema_version, mutation_id, intent_id, operation, sequence, event_type, request_hash,
+              consistency_delay_ms, occurred_at
+            ) VALUES (
+              ${'b'.repeat(64)}, 'bayn.paper-mutation-event.v1', ${'b'.repeat(64)}, ${closeIntentId}, 'SUBMIT', 1, 'SUBMIT_STARTED',
+              ${'c'.repeat(64)}, 1000, ${slowReadAt}::timestamptz
+            )`
+          }),
+        )
+        expect(yield* readProtectionSubmit(closeIntentId, proofId, 'transmission')).toBeDefined()
+
         yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
           WHERE account_id = ${replayAccountId}`
         const heldDuringSlowWindow = yield* obsStore.begin('hold-slow-cancel', 0)
@@ -3556,15 +3791,27 @@ describeNativeJevPostgres((postgres) => {
 
         // Duplicate sale guard: once a close intent enters IO_STARTED with SUBMIT_STARTED, basis is no longer returned.
         yield* TestClock.setTime(readMs)
-        yield* sql`INSERT INTO mutation_events (
-          event_id, schema_version, mutation_id, intent_id, operation, sequence, event_type, request_hash,
-          consistency_delay_ms, occurred_at
-        ) VALUES (
-          ${'b'.repeat(64)}, 'bayn.paper-mutation-event.v1', ${'b'.repeat(64)}, ${closeIntentId}, 'SUBMIT', 1, 'SUBMIT_STARTED',
-          ${'c'.repeat(64)}, 1000, ${reconciledAt}::timestamptz
-        )`
         expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
-      }).pipe(Effect.provide(TestClock.layer())),
+      }).pipe(
+        Effect.provideService(BrokerRead, entryBroker),
+        Effect.provideService(
+          JevClient,
+          entryProviderFixture({
+            evaluate: (request) =>
+              Effect.gen(function* () {
+                calls += 1
+                if (calls === currentEquityMarketProfile.candidateSymbols.length)
+                  yield* TestClock.setTime(observed + 7000)
+                return nativeJevInference(
+                  request,
+                  new Date(yield* Clock.currentTimeMillis).toISOString(),
+                  calls <= currentEquityMarketProfile.candidateSymbols.length,
+                )
+              }),
+          }),
+        ),
+        atObservation,
+      ),
     )
   })
 }, true)
