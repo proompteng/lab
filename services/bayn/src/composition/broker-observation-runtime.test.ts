@@ -56,6 +56,8 @@ interface DisposalPayload {
   readonly settlements?: number
   readonly publications?: number
   readonly acquisitions?: number
+  readonly reservations?: number
+  readonly probeNextPollNotBeforeMs?: number | null
   readonly capturesBeforeBackoffEnds?: number
   readonly capturesAfterBackoff?: number
   readonly pollTag?: string
@@ -170,7 +172,7 @@ beforeAll(async () => {
     ),
     runSupportScript<Record<string, DisposalPayload>>(
       'broker-observation-disposal-and-probe.test-support.ts',
-      ['--batch', 'hung-disposal', 'probe-429'],
+      ['--batch', 'hung-disposal', 'probe-429', 'probe-slow-cancel', 'probe-stale-acceptance', 'probe-late-request'],
       'DISPOSAL_PROBE_BATCH=',
     ),
     runSupportScript<PublicationPayload>('broker-observation-publication.test-support.ts', [], 'PUBLICATION_RESULT='),
@@ -824,6 +826,18 @@ test('probeProtection reports HTTP 429 rate-limit backoff to shared broker obser
   expect(result.capturesBeforeBackoffEnds).toBe(0)
   expect(result.capturesAfterBackoff).toBe(1)
   expect(result.pollTag).toBe('Published')
+})
+
+test('probeProtection accepts slow cancel past trigger deadline while rejecting stale acceptance and late admission', () => {
+  const slowCancel = disposalBatch['probe-slow-cancel']
+  const staleAcceptance = disposalBatch['probe-stale-acceptance']
+  const lateRequest = disposalBatch['probe-late-request']
+  expect(slowCancel?.reservations).toBe(1)
+  expect(slowCancel?.probeNextPollNotBeforeMs).not.toBeNull()
+  expect(staleAcceptance?.reservations).toBe(0)
+  expect(staleAcceptance?.probeNextPollNotBeforeMs).toBeNull()
+  expect(lateRequest?.reservations).toBe(0)
+  expect(lateRequest?.probeNextPollNotBeforeMs).toBeNull()
 })
 
 test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {

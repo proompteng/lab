@@ -3355,4 +3355,216 @@ describeNativeJevPostgres((postgres) => {
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })
+
+  test('slow cancel past trigger commitDeadlineAt completes protection release proof, coalescing, capture hold, and enforces stale/quota/cash/duplicate guards', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { sql, obsStore, basis, readMock, claimId, readMs, reconciledAt } = yield* seedProtectionReleaseReadback({
+          cancelDelayMs: 123,
+          earlyCancellation: true,
+        })
+        const acceptedMs = Date.parse(basis.acceptedAt)
+        const triggerDeadlineMs = Date.parse(basis.trigger.commitDeadlineAt)
+        // Advance past trigger.commitDeadlineAt (+15s from trigger.observedAt), while still within acceptedAt + 60s.
+        const slowReadMs = triggerDeadlineMs + 5_000
+        const slowReadAt = utcInstantFromEpochMillis(slowReadMs)
+        expect(slowReadMs).toBeGreaterThan(triggerDeadlineMs)
+        expect(slowReadMs - acceptedMs).toBeLessThan(60_000)
+
+        yield* TestClock.setTime(slowReadMs)
+        // Check cash drift rejection on slow cancel.
+        const driftedAccount = yield* readMock.account
+        const cashDrifted = yield* readProtectionRelease(
+          {
+            ...readMock,
+            account: Effect.succeed({
+              ...driftedAccount,
+              value: { ...driftedAccount.value, cashMicros: String(BigInt(driftedAccount.value.cashMicros) + 1n) },
+            }),
+          },
+          basis,
+          60_000,
+        )
+        expect(cashDrifted._tag).toBe('Unproven')
+
+        const makeReadAt = (observedAt: string): typeof readMock => ({
+          orderByClientId: (id) =>
+            Effect.gen(function* () {
+              const r = yield* readMock.orderByClientId(id)
+              return {
+                evidence: { ...r.evidence, observedAt },
+                value: {
+                  ...r.value,
+                  observedAt,
+                  ...(r.value.legs === undefined ? {} : { legs: r.value.legs.map((l) => ({ ...l, observedAt })) }),
+                },
+              }
+            }),
+          orderById: readMock.orderById,
+          orders: (q) =>
+            Effect.gen(function* () {
+              const r = yield* readMock.orders(q)
+              return { ...r, evidence: { ...r.evidence, observedAt } }
+            }),
+          positions: Effect.gen(function* () {
+            const r = yield* readMock.positions
+            return {
+              evidence: { ...r.evidence, observedAt },
+              value: r.value.map((p) => ({ ...p, observedAt })),
+            }
+          }),
+          account: Effect.gen(function* () {
+            const r = yield* readMock.account
+            return {
+              evidence: { ...r.evidence, observedAt },
+              value: { ...r.value, observedAt },
+            }
+          }),
+        })
+
+        // Direct readProtectionRelease accepts slow cancel when acceptedAt is still fresh (< 60s).
+        const slowVerified = yield* readProtectionRelease(makeReadAt(slowReadAt), basis, 60_000)
+        expect(slowVerified._tag).toBe('VerifiedProtectionRelease')
+        if (slowVerified._tag !== 'VerifiedProtectionRelease') throw new Error(slowVerified.reason)
+
+        // Direct readProtectionRelease rejects when acceptedAt is stale (>= 60s).
+        const expiredAcceptMs = acceptedMs + 60_000
+        const expiredAcceptAt = utcInstantFromEpochMillis(expiredAcceptMs)
+        yield* TestClock.setTime(expiredAcceptMs)
+        const staleAcceptRead = yield* readProtectionRelease(makeReadAt(expiredAcceptAt), basis, 60_000)
+        expect(staleAcceptRead).toEqual({ _tag: 'Unproven', reason: 'stale-readback' })
+
+        // Record proof at slowReadMs (past trigger.commitDeadlineAt).
+        yield* TestClock.setTime(slowReadMs)
+        const proofId = yield* recordProtectionReleaseProof(basis, slowVerified, 60_000, claimId)
+        expect(proofId).toMatch(/^[a-f0-9]{64}$/)
+        if (proofId === undefined) throw new Error('Expected slow cancel protection release proof to record')
+
+        // Quota guard: no remaining protection_read_expires_at blocks additional reservations.
+        expect(yield* obsStore.reserveProtectionRead(basis.command, 'no-quota-claim', 1_800, 0)).toBeUndefined()
+
+        // readCurrentProtectionClose succeeds past trigger.commitDeadlineAt while < checkedAt + maximumQuoteAgeMs.
+        const longMarketValueMicros = String(
+          BigInt(driftedAccount.value.equityMicros) - BigInt(driftedAccount.value.cashMicros),
+        )
+        yield* sql`INSERT INTO valuations(valuation_id,schema_version,account_id,source_hash,cash_micros,
+          long_market_value_micros,short_market_value_micros,equity_micros,as_of)
+          VALUES (${'6'.repeat(64)},'bayn.paper-valuation.v1',${replayAccountId},${'5'.repeat(64)},
+            ${driftedAccount.value.cashMicros},${longMarketValueMicros},0,${driftedAccount.value.equityMicros},${reconciledAt}::timestamptz)`
+        const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: slowVerified.checkedAt }
+        const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
+        expect(closeEvidence?._tag).toBe('ProtectionRelease')
+
+        // At checkedAt + maximumQuoteAgeMs, readCurrentProtectionClose rejects.
+        const releaseDeadlineMs = slowReadMs + 10_000
+        const releaseDeadlineAt = utcInstantFromEpochMillis(releaseDeadlineMs)
+        yield* TestClock.setTime(releaseDeadlineMs)
+        expect(yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)).toBeUndefined()
+
+        // Expired acceptance in recordProtectionReleaseProof rejects with expired-acceptance.
+        yield* TestClock.setTime(acceptedMs + 60_000)
+        const freshAtExpiry = utcInstantFromEpochMillis(acceptedMs + 60_000)
+        expect(
+          yield* recordProtectionReleaseProof(
+            basis,
+            {
+              ...slowVerified,
+              checkedAt: freshAtExpiry,
+              root: { ...slowVerified.root, evidence: { ...slowVerified.root.evidence, observedAt: freshAtExpiry } },
+            },
+            60_000,
+            claimId,
+          ),
+        ).toBeUndefined()
+
+        // pending_protection capture hold extends from checkedAt + maximumQuoteAgeMs across slow cancel,
+        // and releases immediately once clock reaches that deadline.
+        const closeIntentId = 'a'.repeat(64)
+        const closeRiskId = '9'.repeat(64)
+        const closureExpiresAt = utcInstantFromEpochMillis(slowReadMs + 120_000)
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${slowReadAt}::timestamptz WHERE account_id = ${replayAccountId}`
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, risk_decision_id, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, state, terminal_outcome, state_version,
+          created_at, updated_at, strategy_name, cycle_id, decision_hash, policy_hash,
+          authority_generation_hash, replan_generation_hash, limit_price_micros, protection
+        )
+        SELECT
+          ${closeIntentId}, schema_version, NULL, account_id, 'dup-close-client', 'AAPL',
+          'SELL', 'LIMIT', 'DAY', quantity_atoms, notional_limit_micros, 'PLANNED', NULL, 1,
+          created_at, updated_at, strategy_name, cycle_id, ${closeIntentId}, policy_hash,
+          authority_generation_hash, replan_generation_hash, limit_price_micros, NULL
+        FROM intents WHERE intent_id = ${basis.command.intentId}`
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO risk_decisions (
+              decision_id, schema_version, input_hash, intent_id, policy_hash, outcome, reason_codes, decided_at, expires_at
+            ) VALUES (
+              ${closeRiskId}, 'bayn.paper-risk-decision.v1', ${'d'.repeat(64)}, ${closeIntentId},
+              ${basis.protectionIntent.policyHash}, 'APPROVED', '{}', ${reconciledAt}::timestamptz, ${closureExpiresAt}::timestamptz
+            )`
+            yield* sql`UPDATE intents SET state = 'APPROVED', risk_decision_id = ${closeRiskId}, state_version = state_version + 1,
+              updated_at = ${slowReadAt}::timestamptz + interval '1 millisecond'
+              WHERE intent_id = ${closeIntentId}`
+            yield* sql`UPDATE intents SET state = 'IO_STARTED', state_version = state_version + 1,
+              updated_at = ${slowReadAt}::timestamptz + interval '2 milliseconds'
+              WHERE intent_id = ${closeIntentId}`
+          }),
+        )
+        yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+        VALUES (
+          ${nativeInput.cycleId},
+          ${sql.json({
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId: nativeInput.cycleId,
+            contentHash: 'c'.repeat(64),
+            createdAt: slowReadAt,
+            expiresAt: closureExpiresAt,
+            document: {
+              schemaVersion: 'bayn.paper-cycle-decision.v2',
+              mode: 'PAPER',
+              contentHash: 'e'.repeat(64),
+              expiresAt: closureExpiresAt,
+              submissionCutoffAt: closureExpiresAt,
+              bindings: { cycleId: nativeInput.cycleId },
+              orderedIntentIds: [closeIntentId],
+              strategyDecision: {
+                commitDeadlineAt: basis.trigger.commitDeadlineAt,
+                evidence: { protocol: { maximumQuoteAgeMs: 10_000 } },
+              },
+              plannerInput: {
+                protectionClose: {
+                  proofId,
+                  checkedAt: slowReadAt,
+                },
+              },
+            },
+          })},
+          ${slowReadAt}::timestamptz,
+          ${closureExpiresAt}::timestamptz
+        )`
+        yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+          WHERE account_id = ${replayAccountId}`
+        const heldDuringSlowWindow = yield* obsStore.begin('hold-slow-cancel', 0)
+        expect(heldDuringSlowWindow.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+        if (heldDuringSlowWindow.status === BrokerObservationClaimStatus.QuotaWait) {
+          expect(heldDuringSlowWindow.nextPollNotBeforeMs).toBeGreaterThanOrEqual(releaseDeadlineMs)
+        }
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${releaseDeadlineAt}::timestamptz WHERE account_id = ${replayAccountId}`
+        const releasedAfterSlowWindow = yield* obsStore.begin('release-slow-cancel', 0)
+        expect(releasedAfterSlowWindow.status).toBe(BrokerObservationClaimStatus.Reserved)
+
+        // Duplicate sale guard: once a close intent enters IO_STARTED with SUBMIT_STARTED, basis is no longer returned.
+        yield* TestClock.setTime(readMs)
+        yield* sql`INSERT INTO mutation_events (
+          event_id, schema_version, mutation_id, intent_id, operation, sequence, event_type, request_hash,
+          consistency_delay_ms, occurred_at
+        ) VALUES (
+          ${'b'.repeat(64)}, 'bayn.paper-mutation-event.v1', ${'b'.repeat(64)}, ${closeIntentId}, 'SUBMIT', 1, 'SUBMIT_STARTED',
+          ${'c'.repeat(64)}, 1000, ${reconciledAt}::timestamptz
+        )`
+        expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
 }, true)

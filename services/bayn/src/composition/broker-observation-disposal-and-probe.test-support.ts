@@ -27,6 +27,7 @@ let state = {
   captures: 0,
   settlements: 0,
   publications: 0,
+  reservations: 0,
   startedAt: '',
   generation: 0,
 }
@@ -36,6 +37,7 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     const s = state
     const query = strings.join('')
     if (query.includes('WITH eligible AS MATERIALIZED')) {
+      s.reservations++
       return [{ paidAtMs: (yield* Clock.currentTimeMillis) + 2_400 }]
     }
     if (query.includes('RETURNING broker_observations.generation')) {
@@ -69,18 +71,24 @@ await mock.module('../db/postgres-client', () => ({
 await mock.module('../db/protection-release', () => ({
   ...actualProtectionReleaseDb,
   readProtectionReleaseReference: () => Effect.void,
-  readProtectionReleaseBasis: () =>
-    Effect.succeed({
-      acceptedAt: startIso,
+  readProtectionReleaseBasis: () => {
+    const s = state
+    const requestedAt = s.mode === 'probe-late-request' ? '2026-11-09T14:30:10.000Z' : startIso
+    return Effect.succeed({
+      acceptedAt: s.mode === 'probe-slow-cancel' ? '2026-11-09T14:30:07.300Z' : startIso,
       retainedIntents: [],
       command: {
         accountId: 'test-account',
         intentId: 'intent-1',
         brokerOrderId: 'order-1',
-        requestedAt: startIso,
+        requestedAt,
       },
-      trigger: { cycleId: 'cycle-1' },
-    }),
+      trigger: {
+        cycleId: 'cycle-1',
+        commitDeadlineAt: '2026-11-09T14:30:10.000Z',
+      },
+    })
+  },
   recordProtectionReleaseProof: () => Effect.void,
 }))
 
@@ -171,6 +179,7 @@ for (const mode of modes) {
     captures: 0,
     settlements: 0,
     publications: 0,
+    reservations: 0,
     startedAt: '',
     generation: 0,
   }
@@ -178,7 +187,15 @@ for (const mode of modes) {
   const result = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(startIso))
+        yield* TestClock.setTime(
+          Date.parse(
+            s.mode === 'probe-slow-cancel'
+              ? '2026-11-09T14:30:15.000Z'
+              : s.mode === 'probe-stale-acceptance'
+                ? '2026-11-09T14:31:00.000Z'
+                : startIso,
+          ),
+        )
         const { runtime } = yield* acquireBrokerObservationRuntime({
           config: {
             operationTimeoutMs: s.mode === 'hung-disposal' ? 500 : 60_000,
@@ -211,6 +228,16 @@ for (const mode of modes) {
             settlements: s.settlements,
             publications: s.publications,
             acquisitions: s.acquisitions,
+          }
+        }
+        if (s.mode === 'probe-slow-cancel' || s.mode === 'probe-stale-acceptance' || s.mode === 'probe-late-request') {
+          const probe = yield* Effect.promise(() =>
+            runtime.probeProtection(new AbortController().signal, 'cycle-1', `claim-${s.mode}`),
+          )
+          return {
+            mode: s.mode,
+            reservations: s.reservations,
+            probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
           }
         }
         // mode === 'probe-429': probeProtection gets 429 Retry-After=45s and MUST update shared budget!
