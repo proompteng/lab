@@ -1001,7 +1001,12 @@ test('JevExitTarget deduplicates shared order arrays across worker IPC request a
       IntradaySnapshotPurpose.Liquidation,
     ),
   )
-  const raw = makeJevMarketTestSnapshot(native.protocol, { ...query, archiveWatermarks: [] }, { [exitSymbol]: -0.02 }, 10)
+  const raw = makeJevMarketTestSnapshot(
+    native.protocol,
+    { ...query, archiveWatermarks: [] },
+    { [exitSymbol]: -0.02 },
+    10,
+  )
   const fullSnapshot = streamingFixtureFromRaw(raw, { ...query, symbols: [exitSymbol] }).snapshot
   const snapshot = {
     ...fullSnapshot,

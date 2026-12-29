@@ -330,7 +330,7 @@ if (parentPort !== null) {
                         let sharedResponseRiskOrderIndices: number[] | undefined
                         let sharedResponseExitOrders = false
                         if (Array.isArray(docPlannerOrders) && docPlannerOrders.length > 0) {
-                          let clonedRisk: typeof compactDocument.deltaRisk[number][] | undefined
+                          let clonedRisk: (typeof compactDocument.deltaRisk)[number][] | undefined
                           for (let index = 0; index < compactDocument.deltaRisk.length; index++) {
                             const entry = compactDocument.deltaRisk[index]
                             const entryOrders = entry?.facts?.state.orders
@@ -399,9 +399,7 @@ if (parentPort !== null) {
                             document: compactDocument,
                             ...(omitTarget ? { omittedOwnedStrategyDecision: true as const } : {}),
                             ...(omitMarketData ? { omittedOwnedDecisionMarketData: true as const } : {}),
-                            ...(sharedResponseRiskOrderIndices === undefined
-                              ? {}
-                              : { sharedResponseRiskOrderIndices }),
+                            ...(sharedResponseRiskOrderIndices === undefined ? {} : { sharedResponseRiskOrderIndices }),
                             ...(sharedResponseExitOrders ? { sharedResponseExitOrders: true as const } : {}),
                           }
                         }

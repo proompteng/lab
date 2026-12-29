@@ -830,7 +830,9 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
           "clientOrderId", symbol, "quantityAtoms", protection
         FROM proof_read
       `.pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(CachedProtectionReleaseProofSchema), strictParseOptions)),
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(Schema.Array(CachedProtectionReleaseProofSchema), strictParseOptions),
+        ),
       )
       if (row === undefined || row.protection === null) return undefined
       let evidence: typeof ProtectionReleaseEvidence.Type

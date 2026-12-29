@@ -3954,9 +3954,7 @@ describeNativeJevPostgres((postgres) => {
           if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
             throw new Error('Expected v3 execution policy')
           const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
-          const longMarketValueMicros = String(
-            BigInt(source.account.equityMicros) - BigInt(source.account.cashMicros),
-          )
+          const longMarketValueMicros = String(BigInt(source.account.equityMicros) - BigInt(source.account.cashMicros))
           yield* sql`INSERT INTO valuations(valuation_id,schema_version,account_id,source_hash,cash_micros,
             long_market_value_micros,short_market_value_micros,equity_micros,as_of)
             VALUES (${'f'.repeat(64)},'bayn.paper-valuation.v1',${replayAccountId},${'e'.repeat(64)},
@@ -4024,9 +4022,9 @@ describeNativeJevPostgres((postgres) => {
           const stagedRead = yield* closureStore.readStagedProtectionClose(proofId, nativeInput.cycleId)
           expect(Option.isSome(stagedRead)).toBe(true)
           if (Option.isSome(stagedRead)) expect(stagedRead.value.contentHash).toBe(closure.contentHash)
-          expect(Option.isNone(yield* closureStore.readStagedProtectionClose('0'.repeat(64), nativeInput.cycleId))).toBe(
-            true,
-          )
+          expect(
+            Option.isNone(yield* closureStore.readStagedProtectionClose('0'.repeat(64), nativeInput.cycleId)),
+          ).toBe(true)
           expect(Option.isNone(yield* closureStore.readStagedProtectionClose(proofId, '0'.repeat(64)))).toBe(true)
 
           // Phase 2: staged close plan holds off capture beyond Phase 1 grace through the close deadline.
