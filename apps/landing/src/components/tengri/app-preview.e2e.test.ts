@@ -142,7 +142,10 @@ const publication = {
   url: 'https://app-123456789012345678901234.proompteng.ai',
 }
 
-test('one owner click publishes only the selected revision and opens a copyable link', async ({ page, context }) => {
+test('one owner click publishes only the selected revision and opens a copyable link @workspace-publish', async ({
+  page,
+  context,
+}) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const { window, frame } = await setup(page)
   await routeTengriAction(page, 'get-app-publications', async (action, route) => {

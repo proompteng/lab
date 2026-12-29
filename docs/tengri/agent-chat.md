@@ -238,6 +238,27 @@ Open `localhost:4173/examples/versions` to rehearse a guest image mismatch. The 
 example are synthetic. Try **Draft in chat** to inspect the report without sending anything. Use the outer
 desktop’s **Settings → Versions** to check your own workspace.
 
+### Check the desktop before and after release
+
+With the development preview running, use `bun run --cwd apps/landing check:workspace`.
+Pass `--port 4174` if you used a different port. The command needs the Tengri Chromium runtime
+or Playwright Chromium. It checks the preview header first so a different local server is easy to spot.
+
+After [release promotion](../release-automation.md), run
+`bun run --cwd apps/landing check:workspace --release <full-merge-commit>` with the 40-character
+commit selected for the desktop. It checks the revision on the public HTML before, during and after
+the tests. A missing marker, a different revision or a skipped scenario fails the check.
+On failure, inspect the diagnostic directory printed by the command. Successful runs clean up their
+temporary results.
+
+Each scenario opens a fresh browser context. The runner reads desktop HTML and assets anonymously,
+then serves them to the browser on an isolated origin. The sign-in screens, retry after a hung login,
+recovered approval, generated image, publish dialog and review submission all run against test data.
+No external login, app publication or GitHub post takes place. The checks establish how the desktop
+handles those interactions. For the real gateway, guest and published files, also check the
+**Tengri desktop browser** workflow on the same merge commit. Its disposable guest publishes a test
+site, opens the built page and removes the publication.
+
 ## Interactive responses
 
 Ask for a comparison, a chart, a calculator or a checklist in the conversation. The assistant can read

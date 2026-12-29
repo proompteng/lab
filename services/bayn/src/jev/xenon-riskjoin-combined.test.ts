@@ -26,6 +26,7 @@ import {
   candidateJevProtocolV60Document,
 } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
+import { rollingEntryRejection } from './rolling-entry-confirmation'
 import { compileJevEntry } from './runtime'
 import { resolveCausalSessionClosedRoundTrips } from './session-reentry-policy'
 import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './trading-signals'
@@ -72,6 +73,7 @@ const makeFixture = (options?: {
   readonly shortAllowed?: boolean
   readonly atr10RangeBpsBySymbol?: Readonly<Record<string, number>>
   readonly lookbackDeltaBps?: number
+  readonly barVolume?: number
   readonly extraOrders?: readonly Order[]
 }) => {
   const minute = options?.minute ?? 90
@@ -132,6 +134,7 @@ const makeFixture = (options?: {
       bars: raw.bars.map((bar) => ({
         ...bar,
         close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : endClose,
+        volume: options?.barVolume ?? bar.volume,
       })),
     },
     query,
@@ -422,5 +425,44 @@ describe('V60 PAPER combined defaults (conviction + drift + reentry) and two-fla
       )
       expect(legacyOn).toEqual(legacyOff)
     }
+  })
+})
+
+describe('rolling PAPER entry confirmation', () => {
+  test.each([
+    { minute: 46, direction: 'long', delta: 50, threshold: 100.03, below: 100.029999 },
+    { minute: 47, direction: 'short', delta: -50, threshold: 99.97, below: 99.970001 },
+  ])(
+    'checks the $direction leg against its original lookback at minute $minute',
+    async ({ minute, delta, threshold, below }) => {
+      const fixture = makeFixture({ minute, lookbackDeltaBps: delta })
+      const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)))
+      const target = Result.getOrThrow(decideJevEntry(batch.evidence))
+      const symbol = target.selectedSymbols[0]
+      if (symbol === undefined) throw new Error('Expected a rolling entry')
+      const { snapshot } = fixture
+      const barAt = (m: number) => snapshot.bars.find((bar) => bar.symbol === symbol && bar.eventAt === minuteIso(m))!
+      const start = barAt(15)
+      const current = barAt(minute)
+      const check = (...bars: (typeof current)[]) => rollingEntryRejection(target, { ...snapshot, bars })
+      expect(rollingEntryRejection(target, snapshot)).toBeUndefined()
+      expect(check(start, { ...current, close: threshold })).toBeUndefined()
+      expect(check(start, { ...current, close: below })).toContain('3bp')
+      expect(check(start, { ...current, close: 100 })).toContain('3bp')
+      expect(check(start, { ...current, close: 100 }, { ...current, eventAt: minuteIso(minute + 1) })).toContain('3bp')
+      expect(check(barAt(minute - 30), current)).toContain('lacks completed')
+      expect(check(start, { ...current, final: false })).toContain('lacks completed')
+      expect(check(start, current, current)).toContain('duplicate')
+      expect(check({ ...start, close: 0 }, current)).toContain('invalid')
+      expect(check(start, { ...current, close: Number.NaN })).toContain('invalid')
+    },
+  )
+
+  test.each([1, 45])('leaves opening and on-time orders at minute %i alone', async (minute) => {
+    const fixture = makeFixture({ minute, lookbackDeltaBps: 20, barVolume: 5_000 })
+    const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)))
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence))
+    expect(target.selectedSymbols.length).toBeGreaterThan(0)
+    expect(rollingEntryRejection(target, { ...fixture.snapshot, bars: [] })).toBeUndefined()
   })
 })

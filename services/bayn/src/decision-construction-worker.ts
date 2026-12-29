@@ -2,7 +2,7 @@ import { parentPort } from 'node:worker_threads'
 import { NodeRuntime } from '@effect/platform-node'
 import { Cause, Effect, Layer, Logger, Match, Queue, Result, Schema } from 'effect'
 
-import { attachVerifiedFrozenCanonicalBytes, sha256 } from './hash'
+import { attachVerifiedFrozenCanonicalBytes, canonicalJsonEqualV1, sha256 } from './hash'
 import { retainCompactOwnedWorkerEntryTarget, retainOwnedWorkerEntryTarget } from './jev/decision'
 import { ExecutionMarketDataBindingSchema, type ExecutionMarketDataBinding } from './shadow-decision-contract'
 import {
@@ -136,6 +136,7 @@ const restoreSharedOrderArrays = (
   request: DecisionConstructionRequest,
   sharedOrderRiskIndices: readonly number[] | undefined,
   sharedObservationOrders: boolean | undefined,
+  sharedExitPortfolioOrders: boolean | undefined,
 ): DecisionConstructionRequest => {
   const plannerOrders = request.input.plannerInput?.brokerState?.orders
   if (!Array.isArray(plannerOrders)) return request
@@ -195,6 +196,43 @@ const restoreSharedOrderArrays = (
       }
     }
   }
+  if (sharedExitPortfolioOrders === true) {
+    const compiled: unknown = nextInput.compiledDecision
+    if (
+      typeof compiled === 'object' &&
+      compiled !== null &&
+      'schemaVersion' in compiled &&
+      compiled.schemaVersion === 'bayn.jev-exit-target.v5' &&
+      'evidence' in compiled &&
+      typeof compiled.evidence === 'object' &&
+      compiled.evidence !== null &&
+      'portfolio' in compiled.evidence &&
+      typeof compiled.evidence.portfolio === 'object' &&
+      compiled.evidence.portfolio !== null &&
+      'brokerState' in compiled.evidence.portfolio &&
+      typeof compiled.evidence.portfolio.brokerState === 'object' &&
+      compiled.evidence.portfolio.brokerState !== null
+    ) {
+      const portfolio = compiled.evidence.portfolio as Record<string, unknown>
+      const brokerState = portfolio['brokerState'] as Record<string, unknown>
+      nextInput = {
+        ...nextInput,
+        compiledDecision: {
+          ...compiled,
+          evidence: {
+            ...compiled.evidence,
+            portfolio: {
+              ...portfolio,
+              brokerState: {
+                ...brokerState,
+                orders: plannerOrders,
+              },
+            },
+          },
+        } as unknown as typeof nextInput.compiledDecision,
+      }
+    }
+  }
   if (nextInput === request.input) return request
   return request._tag === 'Observe'
     ? { _tag: 'Observe', input: nextInput as typeof request.input }
@@ -227,11 +265,17 @@ if (parentPort !== null) {
             ownedEntryTarget,
             ownedTargetTransport,
             sharedObservationOrders,
+            sharedExitPortfolioOrders,
             ownedDecisionMarketDataTransport,
             strippedEqualManifest,
             sharedOrderRiskIndices,
           }) => {
-            const withOrders = restoreSharedOrderArrays(request, sharedOrderRiskIndices, sharedObservationOrders)
+            const withOrders = restoreSharedOrderArrays(
+              request,
+              sharedOrderRiskIndices,
+              sharedObservationOrders,
+              sharedExitPortfolioOrders,
+            )
             const withTarget =
               ownedEntryTarget === true
                 ? withOwnedWorkerEntryTarget(withOrders, ownedTargetTransport)
@@ -273,21 +317,90 @@ if (parentPort !== null) {
                         const omitMarketData =
                           withMarketData.ownedDecisionMarketData !== undefined &&
                           response.document.bindings.decisionMarketData === withMarketData.ownedDecisionMarketData
-                        if (omitTarget || omitMarketData) {
-                          let compactDocument = response.document
-                          if (omitTarget) {
-                            const { strategyDecision: _omitted, ...rest } = compactDocument
-                            compactDocument = rest
+                        let compactDocument = response.document
+                        if (omitTarget) {
+                          const { strategyDecision: _omitted, ...rest } = compactDocument
+                          compactDocument = rest
+                        }
+                        if (omitMarketData) {
+                          const { decisionMarketData: _omittedMd, ...restBindings } = compactDocument.bindings
+                          compactDocument = { ...compactDocument, bindings: restBindings }
+                        }
+                        const docPlannerOrders = compactDocument.plannerInput?.brokerState?.orders
+                        let sharedResponseRiskOrderIndices: number[] | undefined
+                        let sharedResponseExitOrders = false
+                        if (Array.isArray(docPlannerOrders) && docPlannerOrders.length > 0) {
+                          let clonedRisk: (typeof compactDocument.deltaRisk)[number][] | undefined
+                          for (let index = 0; index < compactDocument.deltaRisk.length; index++) {
+                            const entry = compactDocument.deltaRisk[index]
+                            const entryOrders = entry?.facts?.state.orders
+                            if (
+                              entry === undefined ||
+                              entry.facts === undefined ||
+                              entryOrders === undefined ||
+                              entryOrders.length === 0 ||
+                              (entryOrders !== docPlannerOrders && !canonicalJsonEqualV1(entryOrders, docPlannerOrders))
+                            )
+                              continue
+                            sharedResponseRiskOrderIndices ??= []
+                            sharedResponseRiskOrderIndices.push(index)
+                            clonedRisk ??= [...compactDocument.deltaRisk]
+                            clonedRisk[index] = {
+                              ...entry,
+                              facts: {
+                                ...entry.facts,
+                                state: {
+                                  ...entry.facts.state,
+                                  orders: [],
+                                },
+                              },
+                            }
                           }
-                          if (omitMarketData) {
-                            const { decisionMarketData: _omittedMd, ...restBindings } = compactDocument.bindings
-                            compactDocument = { ...compactDocument, bindings: restBindings }
+                          if (clonedRisk !== undefined) {
+                            compactDocument = { ...compactDocument, deltaRisk: clonedRisk }
                           }
+                          if (
+                            !omitTarget &&
+                            compactDocument.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5'
+                          ) {
+                            const exitOrders = compactDocument.strategyDecision.evidence.portfolio.brokerState.orders
+                            if (
+                              exitOrders.length > 0 &&
+                              (exitOrders === docPlannerOrders || canonicalJsonEqualV1(exitOrders, docPlannerOrders))
+                            ) {
+                              sharedResponseExitOrders = true
+                              compactDocument = {
+                                ...compactDocument,
+                                strategyDecision: {
+                                  ...compactDocument.strategyDecision,
+                                  evidence: {
+                                    ...compactDocument.strategyDecision.evidence,
+                                    portfolio: {
+                                      ...compactDocument.strategyDecision.evidence.portfolio,
+                                      brokerState: {
+                                        ...compactDocument.strategyDecision.evidence.portfolio.brokerState,
+                                        orders: [],
+                                      },
+                                    },
+                                  },
+                                },
+                              }
+                            }
+                          }
+                        }
+                        if (
+                          omitTarget ||
+                          omitMarketData ||
+                          sharedResponseRiskOrderIndices !== undefined ||
+                          sharedResponseExitOrders
+                        ) {
                           wireResponse = {
                             _tag: 'Executed',
                             document: compactDocument,
                             ...(omitTarget ? { omittedOwnedStrategyDecision: true as const } : {}),
                             ...(omitMarketData ? { omittedOwnedDecisionMarketData: true as const } : {}),
+                            ...(sharedResponseRiskOrderIndices === undefined ? {} : { sharedResponseRiskOrderIndices }),
+                            ...(sharedResponseExitOrders ? { sharedResponseExitOrders: true as const } : {}),
                           }
                         }
                       }

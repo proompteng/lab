@@ -13,6 +13,7 @@ import {
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
+import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
 import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
@@ -531,6 +532,12 @@ export const compileObserveStrategyDecision = <R>(
         entryAbstention: decision,
       })
     }
+    const rejection = rollingEntryRejection(decision, snapshot)
+    if (rejection !== undefined)
+      return yield* new JevAwaitingEvidence({
+        message: rejection,
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+      })
     const pricingReconciliation =
       decision.selectedSymbols.length === 0 || input.reconcileForPricing === undefined
         ? undefined
