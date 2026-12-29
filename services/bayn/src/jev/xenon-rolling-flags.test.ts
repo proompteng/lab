@@ -736,18 +736,27 @@ describe('PAPER Rolling Xenon 4 feature flags', () => {
       ).orders,
     ).toEqual([])
 
-    // Explicit completedP2Baskets=1 rejects
+    // A prior P2 fill exhausts the session allowance.
     expect(
       Result.getOrThrow(
         evaluateXenonPlanWithFullBasket(early.owned.verified, {
           graceMinutes: 2,
           featureFlags: strongFlags,
-          completedP2Baskets: 1,
+          sessionFills: [
+            makeFill({
+              fillId: 'first-p2',
+              brokerOrderId: 'prior-p2',
+              accountId: early.accountId,
+              symbol: 'NVDA',
+              side: OrderSide.Buy,
+              occurredAt: minuteIso(46),
+            }),
+          ],
         }),
       ).orders,
     ).toEqual([])
 
-    // Missing sessionFills and completedP2Baskets when brokerState.orders has filled orders MUST fail closed
+    // Missing sessionFills when brokerState.orders has filled orders MUST fail closed
     const withFilledOrder = makeV59RollingFixture({
       minute: 90,
       atr10RangeBpsBySymbol: { QQQ: 80 },
@@ -910,7 +919,6 @@ describe('PAPER Rolling Xenon 4 feature flags', () => {
     const retiredPlan = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(early.owned.verified, {
         graceMinutes: 2,
-        completedP2Baskets: 0,
         featureFlags: retireFlags,
       }),
     )

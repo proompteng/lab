@@ -1249,7 +1249,6 @@ export const reproduceJevRequestFromVerifiedObservation = (
 
 export interface JevTradingSignalOptions {
   readonly featureFlags?: BaynFeatureFlags
-  readonly completedP2Baskets?: number
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
@@ -1258,7 +1257,6 @@ export interface JevTradingSignalOptions {
 export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
   if (
     options?.featureFlags === undefined &&
-    options?.completedP2Baskets === undefined &&
     options?.sessionClosedRoundTrips === undefined &&
     options?.sessionClosedRoundTripsError === undefined &&
     options?.sessionFills === undefined
@@ -1267,7 +1265,6 @@ export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): 
   }
   return {
     ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-    ...(options.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
     ...(options.sessionClosedRoundTrips === undefined
       ? {}
       : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),

@@ -44,7 +44,6 @@ import { v52CandidateSymbols } from './v47-equity-policy'
 import {
   evaluateV59RollingOpportunityGate,
   strongRollingV59OpportunityGatePolicy,
-  type V59RollingOpportunityGatePolicy,
 } from './v59-rolling-opportunity-gate'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
@@ -111,16 +110,11 @@ export const effectiveXenonRiskMultiplier = (
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly featureFlags?: BaynFeatureFlags
-  readonly completedP2Baskets?: number
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string) => boolean
-  readonly rollingOpportunityGate?: {
-    readonly completedP2Baskets: number
-    readonly policy?: V59RollingOpportunityGatePolicy
-  }
 }
 
 export interface XenonCandidateFeatureContext {
@@ -474,21 +468,7 @@ const evaluateXenonPlan = (
       xenonFilledSymbols.length === 0 &&
       fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_MID'))
     ) {
-      if (options?.rollingOpportunityGate !== undefined) {
-        const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
-        const gateDecision = evaluateV59RollingOpportunityGate(
-          {
-            completedP2Baskets: options.rollingOpportunityGate.completedP2Baskets,
-            rqBps,
-            benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
-            signalMinute: originatingMinute,
-          },
-          options.rollingOpportunityGate.policy,
-        )
-        if (!gateDecision.admitted) {
-          fullOriginatingOrders = []
-        }
-      } else if (paperRollingFlags?.xenonStrongRollingGate === true) {
+      if (paperRollingFlags?.xenonStrongRollingGate === true) {
         let completedP2Baskets: number
         if (options?.sessionFills !== undefined) {
           const counted = countPriorRollingP2Baskets({
@@ -501,12 +481,7 @@ const evaluateXenonPlan = (
           if (Result.isFailure(counted)) {
             return invalid(counted.failure.message)
           }
-          if (options.completedP2Baskets !== undefined && options.completedP2Baskets !== counted.success) {
-            return invalid('completedP2Baskets disagrees with verified sessionFills count')
-          }
           completedP2Baskets = counted.success
-        } else if (options?.completedP2Baskets !== undefined) {
-          completedP2Baskets = options.completedP2Baskets
         } else if (
           (portfolio.brokerState.orders ?? []).some((order) => {
             const filled = parseFillAtoms(order.filledQuantityAtoms)

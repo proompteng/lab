@@ -341,7 +341,6 @@ export type JevEntrySessionContext = {
 export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
   readonly sessionContext?: JevEntrySessionContext
   readonly featureFlags?: BaynFeatureFlags
-  readonly completedP2Baskets?: number
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]

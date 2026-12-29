@@ -1314,13 +1314,11 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
     const selectionOptions: JevEntryDecisionOptions | undefined =
       isLegacyXenonBatchPlan(source.preparedPlan) ||
       options?.featureFlags !== undefined ||
-      options?.completedP2Baskets !== undefined ||
       effectiveSessionFills !== undefined ||
       recordedRoundTrips !== undefined
         ? {
             ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
             ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-            ...(options?.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
             ...(effectiveSessionFills === undefined ? {} : { sessionFills: effectiveSessionFills }),
             ...(recordedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: recordedRoundTrips }),
           }
