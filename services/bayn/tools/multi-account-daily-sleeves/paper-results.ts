@@ -71,6 +71,8 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     strategyProtocolHashes: scored.strategyProtocolHashes ?? [],
     feeSettlementStatus: scored.trading.feeSettlementStatus,
     lastCashFeePostedAt: scored.trading.lastCashFeePostedAt,
+    ...(scored.trading.byBasket === undefined ? {} : { byBasket: scored.trading.byBasket }),
+    ...(scored.trading.byPolicy === undefined ? {} : { byPolicy: scored.trading.byPolicy }),
     tradedNotionalMicros: metrics.tradedNotionalMicros,
     unallocatedPostedFeesMicros: metrics.unallocatedPostedFeesMicros,
     evidence,

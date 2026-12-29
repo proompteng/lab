@@ -58,6 +58,7 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
+import { isV60PaperXenonProtocol } from '@/src/jev/xenon-rolling-flags'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -95,6 +96,8 @@ import {
   type AuditOrder,
   type AuditSkippedEntry,
   type XenonAuditSleeve,
+  type XenonEntryTag,
+  type XenonPolicy,
 } from '@/tools/reports/live-profitability/evidence'
 import {
   jevProgramForHash,
@@ -360,9 +363,21 @@ export interface XenonSystemOneDecisionAuditContext {
   >
 }
 
+const recordedXenonPolicy = (
+  strategyProtocol: string,
+  { observation, featureFlags }: Pick<XenonSystemOneDecisionAuditContext, 'observation' | 'featureFlags'>,
+  tag: XenonEntryTag,
+): XenonPolicy => ({
+  strategyProtocol,
+  admissionMode: resolveV59XenonAdmissionMode({ protocol: observation.protocol, tag }),
+  riskMultiplier: effectiveXenonRiskMultiplier(observation.protocol, featureFlags),
+  observedRanking: isV60PaperXenonProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
+})
+
 export const extractXenonSystemOneDecisionAudit = (
   cycleId: string,
   decisionHash: string,
+  strategyProtocol: string,
   target: Pick<JevEntryTarget, 'featureFlags' | 'decidedAt' | 'selectedSymbols' | 'sessionClosedRoundTrips'> & {
     readonly evidence: {
       readonly observation: unknown
@@ -554,7 +569,8 @@ export const extractXenonSystemOneDecisionAudit = (
       decisionStatus,
       symbol: order.symbol,
       side: order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
-      xenonTag: order.tag as NonNullable<AuditJevEvaluation['xenonTag']>,
+      xenonTag: order.tag,
+      xenonPolicy: recordedXenonPolicy(strategyProtocol, { observation, featureFlags }, order.tag),
       admissionMode: admissionFor(order),
       usable,
       activeAdmitted,
@@ -1092,6 +1108,7 @@ export const projectAuditDecisionRow = (
       ? extractXenonSystemOneDecisionAudit(
           document.bindings.cycleId,
           document.contentHash,
+          document.bindings.strategyProtocolHash,
           target,
           document.dispatchable,
           document.targetPlan.status,
@@ -1160,6 +1177,7 @@ export const projectAuditDecisionRow = (
     const decidedAt =
       isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
     const risk = document.deltaRisk[index]?.evaluation.decision
+    const originatingMinute = systemOneContext?.featureContextBySymbol.get(leg.symbol)?.originatingMinute
     entries.push({
       id,
       sleeve,
@@ -1172,6 +1190,10 @@ export const projectAuditDecisionRow = (
       planEntryLimitMicros,
       holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
       ...(xenonTag === undefined ? {} : { xenonTag }),
+      ...(originatingMinute === undefined ? {} : { originatingMinute }),
+      ...(xenonTag === undefined || systemOneContext === null
+        ? {}
+        : { xenonPolicy: recordedXenonPolicy(document.bindings.strategyProtocolHash, systemOneContext, xenonTag) }),
       ...(barCloseAt === undefined ? {} : { barCloseAt }),
       ...(decidedAt === undefined ? {} : { decidedAt }),
       ...(isXenonSleeve && risk?.intentId === id && risk.outcome === RiskOutcome.Approved
@@ -1866,7 +1888,9 @@ const readSession = (
           entryId:
             intentId !== null && entriesById.has(intentId)
               ? intentId
-              : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
+              : (exit?.release?.entryId ??
+                entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ??
+                null),
           // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
           exitReferenceMicros: order.protective ? (order.stopMicros ?? order.limitMicros) : (exit?.reference ?? null),
         }

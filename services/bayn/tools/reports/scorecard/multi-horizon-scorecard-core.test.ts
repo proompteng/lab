@@ -1778,6 +1778,8 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(md).toContain('Xenon phase gross: Opening $14.18')
   expect(md).toContain('unhedged opening legs: 1')
   expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
+  expect(card.xenonDiagnostics?.attribution?.jevFilter?.activePolicy).toBe('VETO_ONLY')
+  expect(md).toContain('active VETO_ONLY')
 })
 
 test('isolates the four v59 protocol hashes across the five-date live shape without misleading pooling', () => {

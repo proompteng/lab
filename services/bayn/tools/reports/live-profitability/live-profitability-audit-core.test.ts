@@ -1586,7 +1586,7 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
         realizedMicros: '-188340000',
       }),
     ],
-    postedFeeDebitMicros: '250000',
+    postedFeeDebitMicros: '2390000',
     pendingFees: 0,
     market: { bars: [], quotes: [] },
   }
@@ -1594,6 +1594,27 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
   const audit = analyzeProfitability(wrap(dec23Session))
   const s = audit.sessions[0]!
   expect(s.metrics.realizedMicros).toBe('671520000')
+  expect(s.metrics.netRealizedMicros).toBe('669130000')
+  expect(s.xenonAttribution?.byBasket).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        family: 'P2_MID',
+        entryKind: 'SAME_SIDE_REENTRY',
+        grossRealizedMicros: '583440000',
+        policy: null,
+      }),
+      expect.objectContaining({
+        family: 'P2_MID',
+        entryKind: 'OPPOSITE_SIDE_REENTRY',
+        grossRealizedMicros: '-188340000',
+        policy: null,
+      }),
+      expect.objectContaining({ family: 'F1', entryKind: 'NO_FILL', entries: 1, fills: 0, grossRealizedMicros: '0' }),
+    ]),
+  )
+  expect(s.xenonAttribution?.byPolicy).toMatchObject([
+    { policy: null, entries: 5, fills: 8, grossRealizedMicros: '671520000' },
+  ])
   expect(s.xenonAttribution?.byPhase.openingBasket).toMatchObject({
     grossRealizedMicros: '238700000',
     filledEntries: 1,

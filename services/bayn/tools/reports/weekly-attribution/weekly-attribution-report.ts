@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { GitSourceRevisionSchema, IsoDateSchema, strictParseOptions } from '@/src/schemas'
+import { dollars } from '@/tools/reports/live-profitability/render'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import {
   analyzeJevCohort,
@@ -37,7 +38,6 @@ export enum AttributionStatus {
 const liveBudgetBps = AuditReceipt.fields.sessions.value.fields.slippageGate.fields.promotionBps.literal
 const tradingDaysPerYear = 252
 const minimumSharpeSessions = 5
-const micros = 1_000_000
 const oneDayMs = 86_400_000
 const mean = (values: readonly number[]) => values.reduce((total, value) => total + value, 0) / values.length
 const nz = (quantity: string | null) => quantity !== null && /[1-9]/.test(quantity)
@@ -332,7 +332,6 @@ export const renderWeeklyAttributionMarkdown = ({ week, status, accounts, scorec
   const protocolCohorts = 'protocolCohorts' in accounts.intraday ? accounts.intraday.protocolCohorts : undefined
   const decimal = (n: number | null, scale = 1, suffix = '') =>
     n === null ? '—' : `${(n * scale).toFixed(4)}${suffix}`
-  const usd = (n: string | null) => (n === null ? '—' : `$${(Number(n) / micros).toFixed(2)}`)
   const label = slippage.budgetBps === null ? `#1 ${jevPrograms[slippage.cohort].label}` : '#1 Intraday v3 (QQQ + SMH)'
   const cohortLines =
     protocolCohorts !== undefined && protocolCohorts.length > 0
@@ -355,7 +354,7 @@ export const renderWeeklyAttributionMarkdown = ({ week, status, accounts, scorec
     '',
     '| Account | Status | Net P&L | Annualized Sharpe | Max drawdown | Traded notional | Weekly turnover | P&L sessions |',
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
-    `| ${label} | **${accounts.intraday.status}** | ${usd(accounts.intraday.netPnlMicros)} | ${decimal(accounts.intraday.annualizedSharpe)} | ${decimal(accounts.intraday.maxDrawdown, 100, '%')} | ${usd(accounts.intraday.tradedNotionalMicros)} | ${decimal(accounts.intraday.turnover, 100, '%')} | ${accounts.intraday.sessionsWithNetPnl}/${week.sessions.length} |`,
+    `| ${label} | **${accounts.intraday.status}** | ${dollars(accounts.intraday.netPnlMicros)} | ${decimal(accounts.intraday.annualizedSharpe)} | ${decimal(accounts.intraday.maxDrawdown, 100, '%')} | ${dollars(accounts.intraday.tradedNotionalMicros)} | ${decimal(accounts.intraday.turnover, 100, '%')} | ${accounts.intraday.sessionsWithNetPnl}/${week.sessions.length} |`,
     ...cohortLines,
     '',
     slippage.budgetBps === null

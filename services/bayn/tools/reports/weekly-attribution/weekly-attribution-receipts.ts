@@ -155,6 +155,7 @@ const XenonDiagnosticsScorecardSummary = Schema.Struct({
       modeledResumedTaf2027FeesMicros: Money,
       jevFilter: Schema.NullOr(
         Schema.Struct({
+          activePolicy: Schema.optionalKey(Schema.Literals(['VETO_ONLY', 'CONVICTION', 'MIXED'])),
           rawEvaluations: Count,
           uniqueEvaluations: Count,
           usableAnswers: Count,

@@ -6,10 +6,8 @@ import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import {
-  afterDirectFees,
-  isXenonAuditSleeve,
-} from '@/tools/reports/live-profitability/evidence'
+import { afterDirectFees, isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+import { dollars, renderXenonTrading } from '@/tools/reports/live-profitability/render'
 import {
   analyzeJevCohort,
   inJevScope,
@@ -107,14 +105,6 @@ const b0Slippage = (samples: readonly number[]) => {
     medianBelowBreakeven: slippage.medianBps === null ? null : slippage.medianBps < breakevenBps,
     meanBelowBreakeven: slippage.meanBps === null ? null : slippage.meanBps < breakevenBps,
   }
-}
-
-const dollars = (micros: string | null) => {
-  if (micros === null) return '—'
-  const value = BigInt(micros)
-  const absolute = value < 0n ? -value : value
-  const cents = (absolute + 5_000n) / microsInCent
-  return `${value < 0n ? '-' : ''}$${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
 }
 
 export const intradayLedger = (audit: AuditSession) => {
@@ -285,6 +275,8 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, je
       pendingFees: evidence.pendingFees,
       lastCashFeePostedAt: evidence.lastCashFeePostedAt ?? null,
       feeSettlementStatus: feeStatus,
+      ...(audit.xenonAttribution?.byBasket === undefined ? {} : { byBasket: audit.xenonAttribution.byBasket }),
+      ...(audit.xenonAttribution?.byPolicy === undefined ? {} : { byPolicy: audit.xenonAttribution.byPolicy }),
     },
     samples: samples ?? [],
   }
@@ -638,7 +630,7 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
     let rejectedEntryOrders = 0
     let modeled2027Complete = true
     let modeled2027Sum = 0n
-    let hasJev = false
+    const activePolicies = new Set<'VETO_ONLY' | 'CONVICTION' | 'MIXED'>()
     let jevRaw = 0
     let jevUnique = 0
     let jevUsable = 0
@@ -659,7 +651,7 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
       if (attr.fees.modeledResumedTaf2027FeesMicros === null) modeled2027Complete = false
       else modeled2027Sum += BigInt(attr.fees.modeledResumedTaf2027FeesMicros)
       if (attr.jevFilter !== null) {
-        hasJev = true
+        activePolicies.add(attr.jevFilter.activePolicy)
         jevRaw += attr.jevFilter.rawEvaluations
         jevUnique += attr.jevFilter.uniqueEvaluations
         jevUsable += attr.jevFilter.usableAnswers
@@ -710,19 +702,21 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
         rejectedEntryOrders,
       },
       modeledResumedTaf2027FeesMicros: modeled2027Complete ? modeled2027Sum.toString() : null,
-      jevFilter: hasJev
-        ? {
-            rawEvaluations: jevRaw,
-            uniqueEvaluations: jevUnique,
-            usableAnswers: jevUsable,
-            unusableAnswers: jevUnusable,
-            activeAdmitted: jevActiveAdmitted,
-            activeRejected: jevActiveRejected,
-            counterfactualConvictionAdmitted: jevConvictionAdmitted,
-            counterfactualConvictionRejected: jevConvictionRejected,
-            basketDropped: jevBasketDropped,
-          }
-        : null,
+      jevFilter:
+        activePolicies.size > 0
+          ? {
+              activePolicy: activePolicies.size === 1 ? [...activePolicies][0]! : ('MIXED' as const),
+              rawEvaluations: jevRaw,
+              uniqueEvaluations: jevUnique,
+              usableAnswers: jevUsable,
+              unusableAnswers: jevUnusable,
+              activeAdmitted: jevActiveAdmitted,
+              activeRejected: jevActiveRejected,
+              counterfactualConvictionAdmitted: jevConvictionAdmitted,
+              counterfactualConvictionRejected: jevConvictionRejected,
+              basketDropped: jevBasketDropped,
+            }
+          : null,
     }
   }
   const attribution = summarizeXenonAttributionRollup()
@@ -939,7 +933,8 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         critical.push('Reported intraday peak gross is zero despite fills')
 
       const beforeOutstandingFees = intraday?.beforeOutstandingFees ?? null
-      const unbound = jev !== undefined && !boundJev && (daily !== undefined || !audit?.strategyProtocolHashes?.length)
+      const unbound =
+        jev !== undefined && !boundJev && (daily !== undefined || (audit?.strategyProtocolHashes?.length ?? 0) === 0)
       const net = unbound ? null : (intraday?.net ?? null)
       return {
         date,
@@ -1131,11 +1126,12 @@ const tradingLines = (sessions: Scorecard['sessions']) => [
   ...sessions.flatMap(({ date, strategyProtocolHashes, trading, netMicros }) => {
     if (trading === undefined) return []
     const hashes = strategyProtocolHashes?.map((hash) => hash.slice(0, 12)).join(', ') ?? 'UNVERIFIED'
-    const status = `${netMicros === null ? 'provisional: ' : ''}${trading.feeSettlementStatus ?? 'unverified'}`
+    const status = `${netMicros === null ? 'provisional: ' : ''}${trading.feeSettlementStatus}`
     return [
       `| ${date} | ${hashes} | ${trading.entries} / ${trading.fills} | ${dollars(trading.grossRealizedMicros)} | ${dollars(trading.directFeesMicros)} | ${dollars(trading.unallocatedPostedFeesMicros)} | ${trading.pendingFees} | ${trading.lastCashFeePostedAt ?? '—'} | ${status} | ${dollars(netMicros)} |`,
     ]
   }),
+  ...sessions.flatMap(({ date, trading }) => (trading === undefined ? [] : renderXenonTrading(date, trading))),
 ]
 
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
@@ -1187,7 +1183,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
                 ...(scorecard.xenonDiagnostics.attribution.jevFilter === null
                   ? []
                   : [
-                      `- Xenon matched Jev filter: ${scorecard.xenonDiagnostics.attribution.jevFilter.uniqueEvaluations} unique (${scorecard.xenonDiagnostics.attribution.jevFilter.rawEvaluations} raw), ${scorecard.xenonDiagnostics.attribution.jevFilter.usableAnswers} usable / ${scorecard.xenonDiagnostics.attribution.jevFilter.unusableAnswers} unusable, active ${scorecard.xenonDiagnostics.attribution.jevFilter.activeAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.activeRejected} rejected, counterfactual CONVICTION ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionRejected} rejected, basket-dropped ${scorecard.xenonDiagnostics.attribution.jevFilter.basketDropped}.`,
+                      `- Xenon matched Jev filter: ${scorecard.xenonDiagnostics.attribution.jevFilter.uniqueEvaluations} unique (${scorecard.xenonDiagnostics.attribution.jevFilter.rawEvaluations} raw), ${scorecard.xenonDiagnostics.attribution.jevFilter.usableAnswers} usable / ${scorecard.xenonDiagnostics.attribution.jevFilter.unusableAnswers} unusable, active ${scorecard.xenonDiagnostics.attribution.jevFilter.activePolicy}: ${scorecard.xenonDiagnostics.attribution.jevFilter.activeAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.activeRejected} rejected, counterfactual CONVICTION on VETO_ONLY decisions: ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionRejected} rejected, basket-dropped ${scorecard.xenonDiagnostics.attribution.jevFilter.basketDropped}.`,
                     ]),
               ]),
         ]

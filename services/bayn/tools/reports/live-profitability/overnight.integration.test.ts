@@ -95,7 +95,10 @@ const datedFees = Effect.gen(function* () {
     lastCashFeePostedAt: '2025-12-20T07:54:01.000Z',
   })
   expect(next).toMatchObject({ postedFeeDebitMicros: '0', pendingFees: 0 })
-  expect(analyzeProfitability(evidence).sessions[0]).toMatchObject({evidence: {feeSettlementStatus:'PENDING'}, metrics:{netRealizedMicros:'-1710000'}})
+  expect(analyzeProfitability(evidence).sessions[0]).toMatchObject({
+    evidence: { feeSettlementStatus: 'PENDING' },
+    metrics: { netRealizedMicros: '-1710000' },
+  })
 })
 
 postgresTest(
