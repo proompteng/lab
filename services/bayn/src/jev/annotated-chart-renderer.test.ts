@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
+import { inflateSync } from 'node:zlib'
 import { Result } from 'effect'
 
+import { regularEquitySessions } from '../market-hours'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import {
   ANNOTATED_CHART_BIT_DEPTH,
   ANNOTATED_CHART_COLOR_TYPE,
@@ -16,6 +20,17 @@ import {
   renderXenonCandidateChart,
 } from './annotated-chart-renderer'
 import { renderNativeCandlesPng, type VisualBar } from './chart-evidence'
+import { pinnedChartPngGolden } from './chart-runtime'
+import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
+import { makeJevObservation, ownJevObservation } from './observation'
+import { JevPurpose } from './portfolio'
+import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
+import { reproduceJevRequestFromObservation, xenonV59RequestFromObservation } from './trading-signals'
+import { makeJevEvaluationRequest } from './evidence'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { lintV59XenonJevRequest } from './v59-xenon-prompt'
+import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 const makeIntradayBars = (count = 60, base = 105): VisualBar[] =>
   Array.from({ length: count }, (_, idx) => {
@@ -348,4 +363,500 @@ test('XENON_CANDIDATE fails closed on empty bars, inverted levels, bad indices, 
       }),
     ),
   ).toBe(true)
+})
+
+const decodeIndexedPixels = (png: Buffer): Uint8Array => {
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
+  let offset = 8
+  const idat: Uint8Array[] = []
+  while (offset + 12 <= png.byteLength) {
+    const length = view.getUint32(offset, false)
+    const kind = Buffer.from(png.subarray(offset + 4, offset + 8)).toString('ascii')
+    if (kind === 'IDAT') idat.push(png.subarray(offset + 8, offset + 8 + length))
+    if (kind === 'IEND') break
+    offset += 12 + length
+  }
+  const inflated = inflateSync(Buffer.concat(idat))
+  const stride = 1 + ANNOTATED_CHART_WIDTH / 2
+  const pixels = new Uint8Array(ANNOTATED_CHART_WIDTH * ANNOTATED_CHART_HEIGHT)
+  for (let y = 0; y < ANNOTATED_CHART_HEIGHT; y++) {
+    const row = y * stride
+    for (let x = 0; x < ANNOTATED_CHART_WIDTH; x++) {
+      const byte = inflated[row + 1 + (x >> 1)] ?? 0
+      pixels[y * ANNOTATED_CHART_WIDTH + x] = (x & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f
+    }
+  }
+  return pixels
+}
+
+const pixelAt = (pixels: Uint8Array, x: number, y: number): number => pixels[y * ANNOTATED_CHART_WIDTH + x] ?? -1
+
+const countColorInRect = (
+  pixels: Uint8Array,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  colors: readonly number[],
+): number => {
+  let count = 0
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      if (colors.includes(pixelAt(pixels, x, y))) count += 1
+    }
+  }
+  return count
+}
+
+test('v60 geometry preserves real timestamps, interior gaps, trailing silence, and clock-positioned lookback band', () => {
+  const minutes = [
+    120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 100, 99, 98, 97, 96, 70, 69, 68, 67, 66, 45, 44, 43, 42, 41, 15,
+    14, 13, 12, 11,
+  ]
+  const bars: VisualBar[] = minutes.map((minuteBeforeWindowEnd, i) => {
+    const open = 100 + i * 0.04
+    const close = open + (i % 2 === 0 ? 0.12 : -0.06)
+    return {
+      minuteBeforeWindowEnd,
+      open,
+      high: Math.max(open, close) + 0.08,
+      low: Math.min(open, close) - 0.08,
+      close,
+      volume: 10_000 + i * 250,
+    }
+  })
+  const ref = bars.at(-1)!.close
+  const chart = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      referencePrice: ref,
+      direction: 'LONG',
+      stopPrice: ref * (1 - 150 / 10_000),
+      stopBps: 150,
+      lookbackStartIndex: 25,
+      lookbackEndIndex: 29,
+      geometry: 'v60',
+      windowMinutes: 120,
+      lookbackStartMinuteBeforeWindowEnd: 31,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    }),
+  )
+  const pixels = decodeIndexedPixels(chart.png)
+  const { plot, volumePlot, bodyWidth } = chart.projection
+  const lastProj = chart.projection.bars.at(-1)!
+  expect(bodyWidth).toBe(1)
+  // Trailing 10-minute silence keeps last completed bar well left of right edge.
+  expect(lastProj.x).toBeLessThan(plot.right - 20)
+  // Zero candle, VWAP, or volume pixels in trailing silence after last bar.
+  const trailingMarks = countColorInRect(pixels, lastProj.x + bodyWidth + 1, plot.top, plot.right, plot.bottom, [
+    PaletteIndex.Up,
+    PaletteIndex.Down,
+    PaletteIndex.Ink,
+    PaletteIndex.VwapAmber,
+  ])
+  const trailingVol = countColorInRect(
+    pixels,
+    lastProj.x + bodyWidth + 1,
+    volumePlot.top,
+    plot.right,
+    volumePlot.bottom,
+    [PaletteIndex.Up, PaletteIndex.Down, PaletteIndex.Ink],
+  )
+  expect(trailingMarks).toBe(0)
+  expect(trailingVol).toBe(0)
+
+  // Interior gap between minute 96 (idx 14) and minute 70 (idx 15) stays strictly empty.
+  const gapLeft = chart.projection.bars[14]!.x + bodyWidth + 2
+  const gapRight = chart.projection.bars[15]!.x - bodyWidth - 2
+  expect(gapRight).toBeGreaterThan(gapLeft + 40)
+  expect(
+    countColorInRect(pixels, gapLeft, plot.top, gapRight, plot.bottom, [
+      PaletteIndex.Up,
+      PaletteIndex.Down,
+      PaletteIndex.Ink,
+      PaletteIndex.VwapAmber,
+    ]),
+  ).toBe(0)
+  expect(
+    countColorInRect(pixels, gapLeft, volumePlot.top, gapRight, volumePlot.bottom, [
+      PaletteIndex.Up,
+      PaletteIndex.Down,
+      PaletteIndex.Ink,
+    ]),
+  ).toBe(0)
+
+  // Clock-positioned lookback band spans to near right edge even though minute 1 has no bar.
+  const rightEdgeStruct = countColorInRect(pixels, plot.right - 12, plot.top, plot.right, plot.bottom, [
+    PaletteIndex.StructFill,
+    PaletteIndex.StructEdge,
+  ])
+  expect(rightEdgeStruct).toBeGreaterThan(100)
+})
+
+test('v60 thin tape keeps narrow bodyWidth, neutral flat ticks, and no fake VWAP bridges across gaps', () => {
+  const sparseMinutes = [110, 92, 71, 52, 35, 22, 10, 1]
+  const bars: VisualBar[] = sparseMinutes.map((minuteBeforeWindowEnd, i) => ({
+    minuteBeforeWindowEnd,
+    open: 100 + i * 0.1,
+    high: i % 2 === 0 ? 100 + i * 0.1 : 100 + i * 0.1 + 0.25,
+    low: i % 2 === 0 ? 100 + i * 0.1 : 100 + i * 0.1 - 0.15,
+    close: i % 2 === 0 ? 100 + i * 0.1 : 100 + i * 0.1 + 0.2,
+    volume: 2_000,
+  }))
+  const ref = bars.at(-1)!.close
+  const chart = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      referencePrice: ref,
+      direction: 'LONG',
+      stopPrice: ref * (1 - 150 / 10_000),
+      stopBps: 150,
+      lookbackStartIndex: 4,
+      lookbackEndIndex: 7,
+      geometry: 'v60',
+      windowMinutes: 120,
+      lookbackStartMinuteBeforeWindowEnd: 35,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    }),
+  )
+  const pixels = decodeIndexedPixels(chart.png)
+  expect(chart.projection.bodyWidth).toBe(1)
+
+  // Flat single-tick bar (idx 0) renders in neutral Ink, not Up green.
+  const flatBar = chart.projection.bars[0]!
+  expect(pixelAt(pixels, flatBar.x, flatBar.bodyTop)).toBe(PaletteIndex.Ink)
+  expect(
+    countColorInRect(
+      pixels,
+      flatBar.x - 1,
+      chart.projection.plot.top,
+      flatBar.x + 1,
+      chart.projection.plot.bottom,
+      [PaletteIndex.Up],
+    ),
+  ).toBe(0)
+
+  // Isolated bar still renders its amber VWAP tick at its own column, never bridging into the gap.
+  const isolatedVwapAtBar = countColorInRect(
+    pixels,
+    flatBar.x - 1,
+    chart.projection.plot.top,
+    flatBar.x + 1,
+    chart.projection.plot.bottom,
+    [PaletteIndex.VwapAmber],
+  )
+  expect(isolatedVwapAtBar).toBeGreaterThan(0)
+  for (let i = 1; i < chart.projection.bars.length; i++) {
+    const left = chart.projection.bars[i - 1]!.x + chart.projection.bodyWidth + 1
+    const right = chart.projection.bars[i]!.x - chart.projection.bodyWidth - 1
+    expect(
+      countColorInRect(pixels, left, chart.projection.plot.top, right, chart.projection.plot.bottom, [
+        PaletteIndex.VwapAmber,
+      ]),
+    ).toBe(0)
+  }
+})
+
+test('v60 dense 120m prevents distant VWAP stretch, auction spike volume crush, and right-badge collision', () => {
+  const bars: VisualBar[] = Array.from({ length: 120 }, (_, i) => {
+    const open = 100 + Math.sin(i * 0.2) * 0.35
+    const close = open + (i % 2 === 0 ? 0.14 : -0.1)
+    return {
+      minuteBeforeWindowEnd: 120 - i,
+      open,
+      high: Math.max(open, close) + 0.08,
+      low: Math.min(open, close) - 0.08,
+      close,
+      volume: i === 0 ? 500_000 : 10_000,
+    }
+  })
+  const distantVwap = Array.from({ length: 120 }, () => 86)
+  const ref = bars.at(-1)!.close
+  const baseInput = {
+    referencePrice: ref,
+    direction: 'LONG' as const,
+    stopPrice: ref * (1 - 150 / 10_000),
+    stopBps: 150,
+    lookbackStartIndex: 90,
+    lookbackEndIndex: 119,
+    vwapSeries: distantVwap,
+  }
+  const v59 = Result.getOrThrow(renderXenonCandidateChart(bars, baseInput))
+  const v60 = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      ...baseInput,
+      geometry: 'v60',
+      windowMinutes: 120,
+      lookbackStartMinuteBeforeWindowEnd: 30,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    }),
+  )
+  const candleSpan = (p: typeof v60.projection) =>
+    Math.max(...p.bars.map((b) => b.lowY)) - Math.min(...p.bars.map((b) => b.highY))
+  expect(candleSpan(v60.projection)).toBeGreaterThan(candleSpan(v59.projection) * 2)
+  expect(v60.projection.minPrice).toBeGreaterThan(95)
+
+  // Off-scale distant VWAP must NOT smear a horizontal amber line along PLOT.bottom.
+  const pixels = decodeIndexedPixels(v60.png)
+  expect(
+    countColorInRect(pixels, v60.projection.plot.left, v60.projection.plot.bottom - 2, v60.projection.plot.right, v60.projection.plot.bottom, [
+      PaletteIndex.VwapAmber,
+    ]),
+  ).toBe(0)
+
+  // Winsorized volume keeps normal 10k bars clearly visible (>= 20px) and caps the 500k spike with AccentDark.
+  const normalBar = v60.projection.bars[10]!
+  const normalVolHeight = countColorInRect(
+    pixels,
+    normalBar.x,
+    v60.projection.volumePlot.top,
+    normalBar.x,
+    v60.projection.volumePlot.bottom,
+    [PaletteIndex.Up, PaletteIndex.Down, PaletteIndex.Ink],
+  )
+  expect(normalVolHeight).toBeGreaterThanOrEqual(20)
+  const spikeBar = v60.projection.bars[0]!
+  expect(pixelAt(pixels, spikeBar.x, v60.projection.volumePlot.top)).toBe(PaletteIndex.AccentDark)
+
+  // Rightmost candle & volume bar stay strictly inside plot bounds with clearance before RIGHT_BADGE_LEFT (608).
+  const last = v60.projection.bars.at(-1)!
+  expect(last.x + v60.projection.bodyWidth).toBeLessThanOrEqual(v60.projection.plot.right)
+  expect(
+    countColorInRect(pixels, v60.projection.plot.right + 1, v60.projection.plot.top, 607, v60.projection.volumePlot.bottom, [
+      PaletteIndex.Up,
+      PaletteIndex.Down,
+      PaletteIndex.Ink,
+    ]),
+  ).toBe(0)
+})
+
+test('v60 opening chart keeps prior-day divider clean, clamps lookback band, and preserves right-edge margin', () => {
+  const prior: VisualBar[] = Array.from({ length: 18 }, (_, i) => {
+    const minutesBeforeClose = 30 - i - (i >= 10 ? 2 : 0)
+    const minuteBeforeWindowEnd = 4 + minutesBeforeClose + 1
+    return {
+      minuteBeforeWindowEnd,
+      open: 99 + i * 0.02,
+      high: 99.2 + i * 0.02,
+      low: 98.8 + i * 0.02,
+      close: 99.05 + i * 0.02,
+      volume: 8_000,
+    }
+  })
+  const today: VisualBar[] = [
+    { minuteBeforeWindowEnd: 4, open: 99.5, high: 99.9, low: 99.4, close: 99.8, volume: 22_000 },
+    { minuteBeforeWindowEnd: 2, open: 99.8, high: 100.1, low: 99.7, close: 100.0, volume: 18_000 },
+  ]
+  const bars = [...prior, ...today]
+  const sessionStartIndex = prior.length
+  const chart = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      referencePrice: 100.0,
+      direction: 'LONG',
+      stopPrice: 98.5,
+      stopBps: 150,
+      sessionStartIndex,
+      lookbackStartIndex: sessionStartIndex,
+      lookbackEndIndex: bars.length - 1,
+      geometry: 'v60',
+      windowMinutes: 35,
+      lookbackStartMinuteBeforeWindowEnd: 4,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    }),
+  )
+  const pixels = decodeIndexedPixels(chart.png)
+  const dividerX = Math.round(
+    (chart.projection.bars[sessionStartIndex - 1]!.x + chart.projection.bars[sessionStartIndex]!.x) / 2,
+  )
+  expect(pixelAt(pixels, dividerX, chart.projection.plot.top + 10)).toBe(PaletteIndex.Divider)
+  // Lookback band and VWAP never bleed left of the prior-day divider.
+  expect(
+    countColorInRect(pixels, chart.projection.plot.left, chart.projection.plot.top, dividerX - 2, chart.projection.plot.bottom, [
+      PaletteIndex.StructFill,
+      PaletteIndex.StructEdge,
+      PaletteIndex.VwapAmber,
+    ]),
+  ).toBe(0)
+  // Wide opening bars (bodyWidth === 5) never spill past PLOT.right.
+  expect(chart.projection.bodyWidth).toBe(5)
+  expect(chart.projection.bars.at(-1)!.x + chart.projection.bodyWidth).toBeLessThanOrEqual(chart.projection.plot.right)
+  // Prior-day gap columns stay empty.
+  const priorGapL = chart.projection.bars[9]!.x + chart.projection.bodyWidth + 1
+  const priorGapR = chart.projection.bars[10]!.x - chart.projection.bodyWidth - 1
+  expect(priorGapR).toBeGreaterThan(priorGapL)
+  expect(
+    countColorInRect(pixels, priorGapL, chart.projection.plot.top, priorGapR, chart.projection.plot.bottom, [
+      PaletteIndex.Up,
+      PaletteIndex.Down,
+      PaletteIndex.Ink,
+    ]),
+  ).toBe(0)
+})
+
+test('v60 LONG and SHORT keep last completed bar unobstructed and marked with AccentDark divider tick', () => {
+  const bars: VisualBar[] = Array.from({ length: 30 }, (_, i) => ({
+    minuteBeforeWindowEnd: 30 - i,
+    open: 100 + i * 0.03,
+    high: 100.15 + i * 0.03,
+    low: 99.85 + i * 0.03,
+    close: i === 29 ? 100.9 : 100.05 + i * 0.03,
+    volume: 10_000,
+  }))
+  for (const direction of ['LONG', 'SHORT'] as const) {
+    const ref = bars.at(-1)!.close
+    const stopPrice = direction === 'LONG' ? ref * 0.985 : ref * 1.015
+    const chart = Result.getOrThrow(
+      renderXenonCandidateChart(bars, {
+        referencePrice: ref,
+        direction,
+        stopPrice,
+        stopBps: 150,
+        lookbackStartIndex: 0,
+        lookbackEndIndex: 29,
+        geometry: 'v60',
+        windowMinutes: 30,
+        lookbackStartMinuteBeforeWindowEnd: 30,
+        lookbackEndMinuteBeforeWindowEnd: 1,
+      }),
+    )
+    const info = Result.getOrThrow(inspectIndexedPng(chart.png))
+    if (direction === 'LONG') {
+      expect(chart.projection.targetPriceY!).toBeLessThan(chart.projection.referencePriceY!)
+      expect(chart.projection.referencePriceY!).toBeLessThan(chart.projection.stopPriceY!)
+      expect(info.colorCounts[PaletteIndex.LongArrow]!).toBeGreaterThan(40)
+      expect(info.colorCounts[PaletteIndex.ShortArrow]!).toBe(0)
+    } else {
+      expect(chart.projection.stopPriceY!).toBeLessThan(chart.projection.referencePriceY!)
+      expect(chart.projection.referencePriceY!).toBeLessThan(chart.projection.targetPriceY!)
+      expect(info.colorCounts[PaletteIndex.ShortArrow]!).toBeGreaterThan(40)
+      expect(info.colorCounts[PaletteIndex.LongArrow]!).toBe(0)
+    }
+    const pixels = decodeIndexedPixels(chart.png)
+    const last = chart.projection.bars.at(-1)!
+    const refY = chart.projection.referencePriceY!
+    // Last completed bar body at referencePriceY is never overwritten by RefBlue dashed line.
+    expect(pixelAt(pixels, last.x, refY)).not.toBe(PaletteIndex.RefBlue)
+    // Pane divider carries the AccentDark alignment marker directly under the last bar.
+    expect(pixelAt(pixels, last.x, 274)).toBe(PaletteIndex.AccentDark)
+  }
+})
+
+test('v60 cache stays isolated from v59 pinned golden hash and rejects invalid v60 geometry bounds', () => {
+  const baseInput = {
+    direction: 'LONG' as const,
+    referencePrice: 100,
+    stopPrice: 98.5,
+    stopBps: 150,
+    lookbackStartIndex: 0,
+    lookbackEndIndex: 29,
+    sessionStartIndex: 0,
+  }
+  const v59Before = Result.getOrThrow(renderXenonCandidateChart(pinnedChartPngGolden.bars, baseInput))
+  const v60 = Result.getOrThrow(
+    renderXenonCandidateChart(pinnedChartPngGolden.bars, {
+      ...baseInput,
+      geometry: 'v60',
+      windowMinutes: 30,
+      lookbackStartMinuteBeforeWindowEnd: 30,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    }),
+  )
+  const v59After = Result.getOrThrow(renderXenonCandidateChart(pinnedChartPngGolden.bars, baseInput))
+  expect(v60.pngHash).not.toBe(v59Before.pngHash)
+  expect(v59After.pngHash).toBe(v59Before.pngHash)
+
+  for (const bad of [
+    { ...baseInput, geometry: 'v60' as const, windowMinutes: 20 },
+    { ...baseInput, geometry: 'v60' as const, windowMinutes: 121 },
+    { ...baseInput, geometry: 'v60' as const, lookbackStartMinuteBeforeWindowEnd: 30 },
+    {
+      ...baseInput,
+      geometry: 'v60' as const,
+      lookbackStartMinuteBeforeWindowEnd: 5,
+      lookbackEndMinuteBeforeWindowEnd: 10,
+    },
+    {
+      ...baseInput,
+      geometry: 'v60' as const,
+      sessionStartIndex: 10,
+      lookbackStartIndex: 10,
+      lookbackStartMinuteBeforeWindowEnd: 25,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    },
+  ]) {
+    expect(Result.isFailure(renderXenonCandidateChart(pinnedChartPngGolden.bars, bad))).toBe(true)
+  }
+})
+
+test('upstream v60 flow preserves real timestamps on sparse IEX minute windows while v59 stays exact', () => {
+  const { calendar, sessionDate } = streamingFixtureRequest()
+  const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
+  const openMs = Date.parse(session.openAt)
+  const signalMinute = 180
+  const observedAt = new Date(openMs + (signalMinute + 1) * 60_000 + 1_000).toISOString()
+  const expiresAt = new Date(Date.parse(observedAt) + candidateJevProtocolV60Document.inferenceValidityMs).toISOString()
+  const makeFixture = (doc: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document) => {
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const accountId = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, doc)
+    const constant = (v: number) => Object.fromEntries(query.candidateSymbols.map((s) => [s, v]))
+    const raw = makeIntradayMomentumTestSnapshot(protocol, query, constant(0.002), 100, constant(1_000))
+    const keepMinutes = new Set<number>([0, 1, 29, 150, 151, 152, 165, 166, 167, 178, 179, 180])
+    const bars = raw.bars
+      .filter((bar) => {
+        const m = (Date.parse(bar.eventAt) - openMs) / 60_000
+        return keepMinutes.has(m)
+      })
+      .map((bar) => {
+        const m = (Date.parse(bar.eventAt) - openMs) / 60_000
+        const close = m <= 150 ? 100 : 100 + ((m - 150) / 30) * 1.2
+        const open = close - 0.05
+        return { ...bar, open, high: close + 0.05, low: open - 0.05, close, vwap: close, volume: 10_000 }
+      })
+    const { snapshot } = streamingFixtureFromRaw({ ...raw, bars }, query)
+    const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        ...v59SessionFixture(query.candidateSymbols, accountId, observedAt, openMs, true, true),
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    const [ctx] = Result.getOrThrow(xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2 }))
+    if (ctx === undefined) throw new Error('Expected at least one sparse Xenon leg')
+    const prepared = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, ctx))
+    const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared.input))
+    return { draft, observation, owned, ctx, prepared, built }
+  }
+
+  const v60 = makeFixture(candidateJevProtocolV60Document)
+  const v59 = makeFixture(candidateJevProtocolV59Document)
+
+  // V60 keeps ONLY bars inside [signalMinute-119, signalMinute] with real minuteBeforeWindowEnd offsets.
+  const v60Offsets = v60.prepared.input.chartSource.bars.map((b) => b.minuteBeforeWindowEnd)
+  expect(v60Offsets).toEqual([31, 30, 29, 16, 15, 14, 3, 2, 1])
+  expect(v60.built.context.visibleSessionVwap).toHaveLength(v60Offsets.length)
+  expect(lintV59XenonJevRequest(v60.built.jevRequest)).toEqual([])
+  const evalReq = Result.getOrThrow(
+    makeJevEvaluationRequest({
+      schemaVersion: 'bayn.jev-evaluation-request.v3',
+      cycleId: v60.draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      snapshotId: v60.owned.verified.snapshot.manifest.snapshotId,
+      symbol: v60.ctx.order.symbol,
+      requestHash: v60.prepared.requestHash,
+      request: v60.prepared.input,
+      observedAt,
+      expiresAt,
+    }),
+  )
+  expect(Result.isSuccess(reproduceJevRequestFromObservation(evalReq, v60.observation.payload))).toBe(true)
+
+  // V59 retains legacy compressed offsets unchanged.
+  expect(v59.prepared.input.chartSource.bars.map((b) => b.minuteBeforeWindowEnd)).toEqual([
+    12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+  ])
+  expect(v59.built.jevRequestHash).not.toBe(v60.built.jevRequestHash)
 })
