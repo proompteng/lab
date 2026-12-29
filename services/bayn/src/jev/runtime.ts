@@ -452,6 +452,7 @@ export const loadNativeEntryObservation = <E, R>(
           readiness: DecisionReadinessReason.SnapshotStale,
         })
       const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
+      const pinnedMega = xenonFilledSymbols?.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
       const planned = canScopeXenon
         ? xenonEntryOrdersWithFeatures(
             {
@@ -463,7 +464,7 @@ export const loadNativeEntryObservation = <E, R>(
             },
             {
               graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
-              eligibleF1Hedge: () => true,
+              eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
             },
           )
         : undefined

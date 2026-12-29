@@ -44,6 +44,7 @@ import { JevPurpose, type JevPortfolio } from './portfolio'
 import { hasPostStopCooldownProtocol, type JevProtocol, type JevProtocolMaterial } from './protocol'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import {
+  isLegacyXenonBatchPlan,
   isPreparedJevBatch,
   jevEntryQuoteExclusion,
   jevTradeAnchoredQuoteExclusion,
@@ -656,7 +657,7 @@ export const selectJevEntryCandidates = (
     readonly status: JevCandidatePlanStatus
     readonly reason?: string
   }[],
-  options?: { readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy },
+  options?: { readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy; readonly legacyXenonPlan?: boolean },
 ) =>
   Result.gen(function* () {
     const xenon = isJevProtocolV58(observation.protocol)
@@ -844,7 +845,10 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
-      const xenonOptions = yield* resolveXenonV59LiveSignalOptions(observation)
+      const xenonOptions =
+        options?.legacyXenonPlan === true
+          ? { graceMinutes: 2 as const }
+          : yield* resolveXenonV59LiveSignalOptions(observation)
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       return yield* selectFundedXenonBasket(
@@ -1210,6 +1214,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence) =>
           candidate.status === JevCandidatePlanStatus.Requested ||
           candidate.reason === JevEntryExclusion.DeterministicSignal,
       ),
+      isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : undefined,
     )
     const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
@@ -1241,7 +1246,10 @@ export const decideJevEntryWithPostInferencePolicyFromSource = (
           candidate.status === JevCandidatePlanStatus.Requested ||
           candidate.reason === JevEntryExclusion.DeterministicSignal,
       ),
-      { v59P2ConcentrationPolicy: options.v59P2ConcentrationPolicy },
+      {
+        v59P2ConcentrationPolicy: options.v59P2ConcentrationPolicy,
+        ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
+      },
     )
     const target = {
       schemaVersion: 'bayn.jev-entry-shadow-decision.v1' as const,

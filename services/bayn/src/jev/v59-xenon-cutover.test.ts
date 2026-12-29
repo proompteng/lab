@@ -71,6 +71,7 @@ import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
   reproduceJevTradingSignalBatch,
+  reproduceJevTradingSignalBatchEvidence,
 } from './trading-signals'
 import {
   lintV59XenonJevRequest,
@@ -2250,5 +2251,213 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
       'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
     )
+  })
+
+  test('P2 regression: pins substituted LONG F1 hedge during negative-macro grace eligibility preload', async () => {
+    const base = makeV59Fixture({
+      minute: 2,
+      trending: true,
+      shortAllowed: true,
+      barVolume: 5_000,
+      filledSymbol: 'AMZN',
+      filledSide: 'LONG',
+    })
+    const openMs = Date.parse(
+      regularEquitySessions(
+        base.snapshot.manifest.calendar as Exclude<
+          typeof base.snapshot.manifest.calendar,
+          { readonly kind: 'continuous' }
+        >,
+      ).find((entry) => entry.date === base.snapshot.manifest.sessionDate)!.openAt,
+    )
+    const { query } = nativeJevMarketInputs(JevPurpose.Entry, base.observedAt, candidateJevProtocolV59Document)
+    const raw = makeIntradayMomentumTestSnapshot(
+      base.protocol,
+      query,
+      Object.fromEntries(query.candidateSymbols.map((sym) => [sym, 0.002])),
+      100,
+      Object.fromEntries(query.candidateSymbols.map((sym) => [sym, 1_000])),
+    )
+    // Negative opening move so F1 fires SHORT directional legs with a LONG megacap hedge.
+    const snapshot = streamingFixtureFromRaw(
+      {
+        ...raw,
+        bars: raw.bars.map((bar) => {
+          const isBar0 = Date.parse(bar.eventAt) === openMs
+          return {
+            ...bar,
+            open: isBar0 ? 100.4 : 100.0,
+            high: isBar0 ? 100.4 : 100.1,
+            low: 99.9,
+            close: 100.0,
+            volume: 5_000,
+          }
+        }),
+      },
+      query,
+    ).snapshot
+    // Negative macro trend over prior 10 sessions (`110 - i` instead of `90 + i`).
+    const negHistory = base.observation.payload.xenonHistory!.map((day, i) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([sym, entry]) => [sym, { ...entry, close: 110 - i }]),
+      ),
+    }))
+    const amznPos = base.portfolio.brokerState.positions.find((p) => p.symbol === 'AMZN')!
+    const protectionIntentId = '9'.repeat(64)
+    const baseState = {
+      ...base.portfolio.brokerState,
+      orders: [
+        {
+          ...base.portfolio.brokerState.orders[0]!,
+          brokerOrderId: 'broker-stop-amzn',
+          clientOrderId: 'client-stop-amzn',
+          intentId: protectionIntentId,
+          symbol: 'AMZN',
+          side: OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          status: OrderStatus.New,
+          quantityAtoms: amznPos.quantityAtoms,
+          filledQuantityAtoms: '0',
+        },
+      ],
+    }
+    const stateHash = Result.getOrThrow(reconciledStateHash(baseState))
+    const gracePortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...base.portfolio,
+        brokerState: {
+          ...baseState,
+          reconciliation: { ...baseState.reconciliation, expectedHash: stateHash, observedHash: stateHash },
+        },
+      }),
+    )
+    const calls: string[][] = []
+    await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId: base.draft.identity.cycleId,
+          authorityGenerationHash: base.observation.payload.authorityGenerationHash,
+          protocol: base.protocol,
+          portfolio: gracePortfolio,
+          xenonHistory: negHistory,
+        },
+        snapshot.manifest.rangeEndAt,
+        Effect.succeed(snapshot),
+        (symbols) => {
+          calls.push([...symbols])
+          return Effect.succeed(base.observation.payload.equityShortEligibility!)
+        },
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () =>
+            Effect.succeed([
+              {
+                cycleId: 'f'.repeat(64),
+                symbol: 'AMZN',
+                authorityGenerationHash: base.observation.payload.authorityGenerationHash,
+                protectionIntentIds: [protectionIntentId],
+              },
+            ]),
+        }),
+      ),
+    )
+    expect(calls.flat()).toEqual(['AVGO', 'INTC', 'IWM', 'NVDA', 'QQQ', 'SMH'])
+  })
+
+  test('P1 regression: preserves cryptographic replay of legacy pre-substitution v59 batch plans and rejects forged plans', async () => {
+    const fixture = makeV59Fixture({
+      barVolume: 5_000,
+      blockedOpening: true,
+      quoteOverrides: {
+        NFLX: { bidPrice: 58.71, askPrice: 61.35 },
+        TSLA: { bidPrice: 381.13, askPrice: 410 },
+      },
+    })
+    const liveRun = await runV59BatchWithStubClient(fixture, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const livePlan = liveRun.plan
+    // Build the exact legacy pre-substitution batch plan (NFLX excluded for Spread; TSLA and AMZN excluded for DeterministicSignal).
+    const legacyCandidates = livePlan.candidates.map((candidate) => {
+      if (candidate.symbol === 'NFLX') {
+        return {
+          status: JevCandidatePlanStatus.Excluded as const,
+          symbol: candidate.symbol,
+          reason: JevEntryExclusion.Spread,
+          message: 'Verified entry quote exceeds the maximum spread',
+        }
+      }
+      if (candidate.symbol === 'AMZN') {
+        return {
+          status: JevCandidatePlanStatus.Excluded as const,
+          symbol: candidate.symbol,
+          reason: JevEntryExclusion.DeterministicSignal,
+          message: 'No Xenon v2d candidate leg for this window',
+        }
+      }
+      return candidate
+    })
+    const { batchId: _ignored, ...material } = livePlan
+    const legacyMaterial = { ...material, candidates: legacyCandidates }
+    const legacyPlan = {
+      ...legacyMaterial,
+      batchId: Result.getOrThrow(canonicalHashV1Result(legacyMaterial)),
+    }
+    expect(legacyPlan.batchId).not.toBe(livePlan.batchId)
+
+    const serializedObs = JSON.parse(JSON.stringify(fixture.observation.payload))
+    const reproduced = Result.getOrThrow(reproduceJevTradingSignalBatch(serializedObs, legacyPlan))
+    expect(reproduced.batchId).toBe(legacyPlan.batchId)
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(serializedObs, legacyPlan)).plan.batchId).toBe(
+      legacyPlan.batchId,
+    )
+
+    // Each legacy requested candidate verifies via reproduceJevRequestFromObservation.
+    for (const candidate of legacyCandidates) {
+      if (candidate.status === JevCandidatePlanStatus.Requested) {
+        expect(
+          Result.getOrThrow(reproduceJevRequestFromObservation(candidate.request, serializedObs)).requestHash,
+        ).toBe(candidate.request.requestHash)
+      }
+    }
+
+    // Legacy batch decision reproduces STRICT_HEDGE_PRESERVING empty selection (no unhedged directional legs).
+    const { resultHash: _rh, ...resMaterial } = {
+      ...liveRun.batchResult,
+      batchId: legacyPlan.batchId,
+      candidates: liveRun.batchResult.candidates.map((entry) =>
+        entry.symbol === 'AMZN' ? { status: JevCandidateResultStatus.Excluded as const, symbol: 'AMZN' } : entry,
+      ),
+    }
+    const legacyBatchResult = {
+      ...resMaterial,
+      resultHash: Result.getOrThrow(canonicalHashV1Result(resMaterial)),
+    }
+    expect(
+      Result.getOrThrow(
+        decideJevEntry({
+          observation: serializedObs,
+          batchPlan: legacyPlan,
+          batchResult: legacyBatchResult,
+          decidedAt: liveRun.decidedAt,
+        }),
+      ).selectedSymbols,
+    ).toEqual([])
+
+    // Tampered/forged batch plan (dropping QQQ and rehashing) MUST still fail closed!
+    const forgedCandidates = legacyCandidates.map((candidate) =>
+      candidate.symbol === 'QQQ'
+        ? {
+            status: JevCandidatePlanStatus.Excluded as const,
+            symbol: 'QQQ',
+            reason: JevEntryExclusion.DeterministicSignal,
+            message: 'No Xenon v2d candidate leg for this window',
+          }
+        : candidate,
+    )
+    const forgedMaterial = { ...material, candidates: forgedCandidates }
+    const forgedPlan = { ...forgedMaterial, batchId: Result.getOrThrow(canonicalHashV1Result(forgedMaterial)) }
+    expect(Result.isFailure(reproduceJevTradingSignalBatch(serializedObs, forgedPlan))).toBe(true)
   })
 })

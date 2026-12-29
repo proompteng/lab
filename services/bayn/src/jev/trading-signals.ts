@@ -1166,11 +1166,17 @@ const buildXenonV59CandidateContext = (
     return { context, bars: visibleBars }
   })
 
+type XenonV59PlanningMode = 'live' | 'legacy'
+
 const xenonV59RequestForSymbol = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   symbol: string,
+  mode: XenonV59PlanningMode = 'live',
 ) =>
-  resolveXenonV59LiveSignalOptions(observation).pipe(
+  (mode === 'legacy'
+    ? Result.succeed<XenonSignalOptions>({ graceMinutes: 2 })
+    : resolveXenonV59LiveSignalOptions(observation)
+  ).pipe(
     Result.flatMap((xenonOptions) => xenonEntryOrdersWithFeatures(observation, xenonOptions)),
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
@@ -1207,15 +1213,21 @@ export const reproduceJevRequestFromVerifiedObservation = (
       !observation.protocol.candidateSymbols.includes(request.symbol)
     )
       return yield* unavailable('Jev request does not belong to its reproduced observation')
-    const prepared =
+    const isXenonEntry =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
-        ? yield* xenonV59RequestForSymbol(observation, request.symbol)
-        : yield* requestFromSnapshot(
-            observation.snapshot,
-            request.symbol,
-            observation,
-            request.request.schemaVersion === 'bayn.entry-ablation-input.v1' ? request.request.selectionPolicy : null,
-          )
+    if (isXenonEntry) {
+      const live = xenonV59RequestForSymbol(observation, request.symbol, 'live')
+      if (Result.isSuccess(live) && live.success.requestHash === request.requestHash) return live.success
+      const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy')
+      if (Result.isSuccess(legacy) && legacy.success.requestHash === request.requestHash) return legacy.success
+      return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
+    }
+    const prepared = yield* requestFromSnapshot(
+      observation.snapshot,
+      request.symbol,
+      observation,
+      request.request.schemaVersion === 'bayn.entry-ablation-input.v1' ? request.request.selectionPolicy : null,
+    )
     if (prepared.requestHash !== request.requestHash)
       return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
     return prepared
@@ -1225,6 +1237,7 @@ const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
+  xenonMode: XenonV59PlanningMode = 'live',
 ) =>
   Result.gen(function* () {
     const { snapshot, protocol } = observation
@@ -1255,7 +1268,9 @@ const batchFromObservation = (
       ? new Map(
           (yield* xenonEntryOrdersWithFeatures(
             observation,
-            yield* resolveXenonV59LiveSignalOptions(observation, index),
+            xenonMode === 'legacy'
+              ? { graceMinutes: 2 as const }
+              : yield* resolveXenonV59LiveSignalOptions(observation, index),
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined
@@ -1497,6 +1512,28 @@ export const prepareJevTradingSignalBatch = (
     return Object.freeze(batch)
   })
 
+const legacyXenonBatchPlans = new WeakSet<PreparedJevBatchPlan>()
+export const isLegacyXenonBatchPlan = (plan: PreparedJevBatchPlan) => legacyXenonBatchPlans.has(plan)
+
+const reproduceXenonCompatibleBatch = (
+  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  expiresAt: string,
+  schemaVersion: JevBatchPlanVersion,
+  expectedBatchId: string,
+) =>
+  Result.gen(function* () {
+    const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live')
+    if (live.plan.batchId === expectedBatchId) return live
+    if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
+      const legacy = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'legacy')
+      if (legacy.plan.batchId === expectedBatchId) {
+        legacyXenonBatchPlans.add(legacy)
+        return legacy
+      }
+    }
+    return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
+  })
+
 export const reproduceDecodedJevTradingSignalBatchEvidence = (
   inputObservation: Parameters<typeof reproduceDecodedJevCandidateObservation>[0],
   plan: JevBatchPlan,
@@ -1506,9 +1543,7 @@ export const reproduceDecodedJevTradingSignalBatchEvidence = (
     if ((yield* canonicalHashV1Result(material)) !== batchId)
       return yield* unavailable('Stored Jev batch identity differs')
     const observation = yield* reproduceDecodedJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
-    if (preparedPlan.plan.batchId !== batchId)
-      return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
+    const preparedPlan = yield* reproduceXenonCompatibleBatch(observation, plan.expiresAt, plan.schemaVersion, batchId)
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
@@ -1525,9 +1560,12 @@ export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown
         })
     // The matching rebuilt plan verifies the supplied requests through the original observation.
     const observation = yield* reproduceJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
-    if (preparedPlan.plan.batchId !== plan.batchId)
-      return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
+    const preparedPlan = yield* reproduceXenonCompatibleBatch(
+      observation,
+      plan.expiresAt,
+      plan.schemaVersion,
+      plan.batchId,
+    )
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
