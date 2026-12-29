@@ -30,16 +30,16 @@ jobs:
       ledger: >-
         ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') ||
             (steps.filter.outputs.only_paths != 'true' && fromJSON(steps.filter.outputs.affected).full) }}
-      shadow_worker: >-
+      daily_scorecard: >-
         ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')) &&
             steps.filter.outputs.only_paths != 'true' &&
             !fromJSON(steps.filter.outputs.affected).full &&
             !fromJSON(steps.filter.outputs.affected).image &&
-            fromJSON(steps.filter.outputs.affected).shadow_worker }}
+            fromJSON(steps.filter.outputs.affected).daily_scorecard }}
       pr_checks: >-
         ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
-             fromJSON(steps.filter.outputs.affected).contracts || fromJSON(steps.filter.outputs.affected).shadow_worker)) }}
+             fromJSON(steps.filter.outputs.affected).contracts || fromJSON(steps.filter.outputs.affected).daily_scorecard)) }}
       postgres: >-
         ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
@@ -93,7 +93,7 @@ jobs:
           workspaces: |
             full: ['', 'services/bayn']
             image: ['']
-            shadow_worker: ['']
+            daily_scorecard: ['']
             contracts: ['', 'packages/scripts']
             postgres: ['']
             archive: ['']
@@ -142,7 +142,7 @@ jobs:
             image:
               # The shared packaging helper is not used by the source/DB ledger shards.
               - 'nix/images/bun-workspace-service.nix'
-            shadow_worker:
+            daily_scorecard:
               - 'services/bayn/tools/multi-account-daily-sleeves/**'
               - '!services/bayn/tools/multi-account-daily-sleeves/**/*.md'
               - '!services/bayn/tools/multi-account-daily-sleeves/**/*.mdx'
@@ -155,6 +155,7 @@ jobs:
               - 'packages/scripts/src/bayn/**'
               - 'packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts'
               - 'argocd/applications/bayn/**'
+              - 'argocd/applications/torghut/clickhouse/bayn-daily-scorecard-networkpolicy.yaml'
               - 'argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml'
               - 'argocd/applicationsets/product.yaml'
             postgres:
@@ -226,9 +227,9 @@ jobs:
         --parallel=2 --timeout=15000 &&
         python3 -B -m unittest discover -s tools/research/equities
 
-  shadow-worker-tests:
+  daily-scorecard-tests:
     needs: changes
-    if: needs.changes.outputs.shadow_worker == 'true'
+    if: needs.changes.outputs.daily_scorecard == 'true'
     runs-on: arc-amd64
     timeout-minutes: 10
     steps:
@@ -257,17 +258,20 @@ jobs:
         run: >-
           bun install --frozen-lockfile --ignore-scripts
           --filter @proompteng/bayn
-      - name: Verify intraday shadow worker and scorecard tests without broker credentials
+      - name: Verify daily scorecard worker and active reporting tests without broker credentials
         working-directory: services/bayn
         run: >-
           env -u BAYN_ALPACA_ACCOUNT_ID
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
           bun test
-          tools/multi-account-daily-sleeves
+          tools/multi-account-daily-sleeves/restate-daily-sleeves.test.ts
+          tools/multi-account-daily-sleeves/paper-results.test.ts
+          tools/multi-account-daily-sleeves/position-gains.test.ts
+          tools/multi-account-daily-sleeves/gain-quotes.test.ts
+          tools/reports/scorecard/multi-horizon-scorecard-core.test.ts
           tools/reports/scorecard/opening-observe.test.ts
           tools/reports/live-profitability/live-profitability-audit-core.test.ts
-          src/forward-performance/v53-ct50-shadow.test.ts
           src/architecture-dag.test.ts
           --parallel=2 --timeout=15000
 
@@ -822,7 +826,7 @@ jobs:
     needs:
       - changes
       - fast-checks
-      - shadow-worker-tests
+      - daily-scorecard-tests
       - pr-checks
       - formal-verification
       - gepa
@@ -844,8 +848,8 @@ jobs:
           LEDGER_RELEVANT: ${{ needs.changes.outputs.ledger }}
           FAST_RELEVANT: ${{ needs.changes.outputs.fast }}
           FAST_RESULT: ${{ needs.fast-checks.result }}
-          SHADOW_WORKER_RELEVANT: ${{ needs.changes.outputs.shadow_worker }}
-          SHADOW_WORKER_RESULT: ${{ needs.shadow-worker-tests.result }}
+          DAILY_SCORECARD_RELEVANT: ${{ needs.changes.outputs.daily_scorecard }}
+          DAILY_SCORECARD_RESULT: ${{ needs.daily-scorecard-tests.result }}
           PR_CHECKS_RELEVANT: ${{ needs.changes.outputs.pr_checks }}
           PR_CHECKS_RESULT: ${{ needs.pr-checks.result }}
           POSTGRES_RELEVANT: ${{ needs.changes.outputs.postgres }}
@@ -873,16 +877,16 @@ jobs:
             echo 'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.' >&2
             exit 1
           fi
-          if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${SHADOW_WORKER_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/false/true/true/true' ]]; then
-            echo 'The full Bayn tier must select every full-tier check and no fast or shadow-worker-only checks.' >&2
+          if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${DAILY_SCORECARD_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/false/true/true/true' ]]; then
+            echo 'The full Bayn tier must select every full-tier check and no fast or daily-scorecard-only checks.' >&2
             exit 1
           fi
-          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${SHADOW_WORKER_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false/false' ]]; then
+          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${DAILY_SCORECARD_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false/false' ]]; then
             echo 'The fast Bayn tier must not select full-tier checks.' >&2
             exit 1
           fi
-          if [[ "${SHADOW_WORKER_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}" != 'false/false/true' ]]; then
-            echo 'Shadow-worker validation requires pr-checks without full or fast tiers.' >&2
+          if [[ "${DAILY_SCORECARD_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}" != 'false/false/true' ]]; then
+            echo 'Daily-scorecard validation requires pr-checks without full or fast tiers.' >&2
             exit 1
           fi
           require_check() {
@@ -903,7 +907,7 @@ jobs:
           fi
           require_check "${LEDGER_RELEVANT}" LEDGER_RESULT
           require_check "${FAST_RELEVANT}" FAST_RESULT
-          require_check "${SHADOW_WORKER_RELEVANT}" SHADOW_WORKER_RESULT
+          require_check "${DAILY_SCORECARD_RELEVANT}" DAILY_SCORECARD_RESULT
           require_check "${PR_CHECKS_RELEVANT}" PR_CHECKS_RESULT
           require_check "${POSTGRES_RELEVANT}" POSTGRES_RESULT
           require_check "${ARCHIVE_RELEVANT}" ARCHIVE_RESULT

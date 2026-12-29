@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { candidateJevProtocolV59Document } from './protocol'
 import { v52CandidateSymbols } from './v47-equity-policy'
@@ -456,7 +457,8 @@ describe('v58 Xenon completed-minute signals', () => {
     expect(Result.getOrThrow(xenonEntryOrders(fixture(183, true), { graceMinutes: 2 }))).toEqual([])
   })
 
-  test('opt-in rollingOpportunityGate filters weak and capped rolling P2 baskets before Jev emission', () => {
+  test('the strong rolling flag filters weak P2 signals before Jev emission and preserves grace continuation', () => {
+    const featureFlags = resolveBaynFeatureFlagsOverride({ xenonStrongRollingGate: true })
     const makeRollingObs = (minute: number, qqqJump: number, priorRangeBps = 200) => ({
       protocol: candidateJevProtocolV59Document,
       xenonHistory: priorDates.map((date) => ({
@@ -480,7 +482,7 @@ describe('v58 Xenon completed-minute signals', () => {
       },
     })
 
-    // Weak signal: QQQ +0.05 = +5 bps < 0.05 * 200 bps = 10 bps
+    // Weak signal: QQQ +0.05 = +5 bps < 0.25 * 200 bps = 50 bps
     const weakObs = makeRollingObs(45, 0.05, 200)
     const baselineWeak = Result.getOrThrow(xenonEntryOrdersWithFeatures(weakObs, { graceMinutes: 2 }))
     expect(baselineWeak.length).toBeGreaterThan(0)
@@ -488,40 +490,32 @@ describe('v58 Xenon completed-minute signals', () => {
       Result.getOrThrow(
         xenonEntryOrdersWithFeatures(weakObs, {
           graceMinutes: 2,
-          rollingOpportunityGate: { completedP2Baskets: 0 },
+          featureFlags,
+          sessionFills: [],
         }),
       ),
     ).toEqual([])
     // Omitted option stays bit-identical to baseline
     expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(weakObs, { graceMinutes: 2 }))).toEqual(baselineWeak)
 
-    // Strong signal: QQQ +0.20 = +20 bps >= 10 bps
-    const strongObs = makeRollingObs(45, 0.2, 200)
+    // Strong signal: QQQ +0.60 = +60 bps >= 50 bps
+    const strongObs = makeRollingObs(45, 0.6, 200)
     const baselineStrong = Result.getOrThrow(xenonEntryOrdersWithFeatures(strongObs, { graceMinutes: 2 }))
     expect(baselineStrong.length).toBeGreaterThan(0)
     expect(
       Result.getOrThrow(
         xenonEntryOrdersWithFeatures(strongObs, {
           graceMinutes: 2,
-          rollingOpportunityGate: { completedP2Baskets: 0 },
+          featureFlags,
+          sessionFills: [],
         }),
       ),
     ).toEqual(baselineStrong)
 
-    // Session cap reached blocks 2nd P2 basket before Jev emission
-    expect(
-      Result.getOrThrow(
-        xenonEntryOrdersWithFeatures(strongObs, {
-          graceMinutes: 2,
-          rollingOpportunityGate: { completedP2Baskets: 1 },
-        }),
-      ),
-    ).toEqual([])
-
     // Grace continuation of an already-started basket is never disrupted
     const firstLeg = baselineStrong[0]!.order
     const graceObs = {
-      ...makeRollingObs(46, 0.2, 200),
+      ...makeRollingObs(46, 0.6, 200),
       xenonFilledSymbols: [firstLeg.symbol],
       portfolio: {
         brokerState: {
@@ -534,7 +528,8 @@ describe('v58 Xenon completed-minute signals', () => {
       Result.getOrThrow(
         xenonEntryOrdersWithFeatures(graceObs, {
           graceMinutes: 2,
-          rollingOpportunityGate: { completedP2Baskets: 1 },
+          featureFlags,
+          sessionFills: [],
         }),
       ).map((c) => c.order),
     ).toEqual(baselineStrong.slice(1).map((c) => c.order))
@@ -543,20 +538,22 @@ describe('v58 Xenon completed-minute signals', () => {
     expect(
       Result.getOrThrow(
         xenonEntryOrders(fixture(1, true), {
-          rollingOpportunityGate: { completedP2Baskets: 1 },
+          featureFlags,
+          sessionFills: [],
         }),
       ),
     ).toEqual(Result.getOrThrow(xenonEntryOrders(fixture(1, true))))
     expect(
       Result.getOrThrow(
         xenonEntryOrders(fixture(180, true), {
-          rollingOpportunityGate: { completedP2Baskets: 1 },
+          featureFlags,
+          sessionFills: [],
         }),
       ),
     ).toEqual(Result.getOrThrow(xenonEntryOrders(fixture(180, true))))
 
     // When IWM is the top ETF by historical dollar volume and tight equity omits the ETF leg,
-    // the gate still uses IWM's ATR10 (400 bps -> 20 bps threshold), not QQQ's (200 bps -> 10 bps).
+    // the gate still uses IWM's ATR10 (400 bps -> 100 bps threshold), not QQQ's (200 bps -> 50 bps).
     const iwmTopSemiOnlyObs = {
       protocol: candidateJevProtocolV59Document,
       xenonHistory: priorDates.map((date) => ({
@@ -577,7 +574,7 @@ describe('v58 Xenon completed-minute signals', () => {
         manifest: { calendar, sessionDate, rangeStartAt: open, rangeEndAt: at(46) },
         bars: v52CandidateSymbols.flatMap((symbol) =>
           [0, 1, 15, 29, 45, 46].map((index) => {
-            const close = index >= 45 && symbol === 'IWM' ? 100.15 : index >= 45 ? 100.5 : 100
+            const close = index >= 45 && symbol === 'IWM' ? 100.65 : index >= 45 ? 100.5 : 100
             return { symbol, final: true, eventAt: at(index), open: 100, close, volume: 500 }
           }),
         ),
@@ -590,7 +587,8 @@ describe('v58 Xenon completed-minute signals', () => {
       Result.getOrThrow(
         xenonEntryOrdersWithFeatures(iwmTopSemiOnlyObs, {
           graceMinutes: 2,
-          rollingOpportunityGate: { completedP2Baskets: 0 },
+          featureFlags,
+          sessionFills: [],
         }),
       ),
     ).toEqual([])

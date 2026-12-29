@@ -67,6 +67,7 @@ import { kafkaHandoffReadiness, KafkaHandoffReadiness } from '../market-data/str
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { awaitJevInferenceDispatch } from '../db/jev-inference-work-postgres'
 import { IntradayMarketData } from '../market-data/intraday/model'
+import { BaynFeatureFlagsService } from '../feature-flags/service'
 
 export class NativeExecutionRuntimeError extends Data.TaggedError('NativeExecutionRuntimeError')<{
   readonly operation: 'binding' | 'dispose' | 'initialize'
@@ -785,8 +786,12 @@ export const acquireNativeExecutionRuntime = (
         ),
       ),
     )
+    const featureFlagsLayer = Layer.succeed(
+      BaynFeatureFlagsService,
+      Context.get(inferenceContext, BaynFeatureFlagsService),
+    )
     const sharedResources = Layer.merge(
-      AutonomousWorkerApplicationResourcesLive(plan, prewarmedProjection),
+      AutonomousWorkerApplicationResourcesLive(plan, prewarmedProjection, featureFlagsLayer),
       ExecutionControllerStatusResourceLive(plan.config),
     ).pipe(
       Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller')),

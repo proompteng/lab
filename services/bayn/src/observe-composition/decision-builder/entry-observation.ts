@@ -1,7 +1,6 @@
 import { Effect, Option, Result } from 'effect'
 
 import { BrokerRead } from '../../broker/alpaca/model'
-import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
 import { marketCalendarQueryFromSession } from '../../cycle/runner/calendar-decisions'
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
@@ -12,9 +11,17 @@ import {
   type ExecutionSessionBinding,
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
+import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
-import { hasPostStopCooldownProtocol, isJevProtocolV59, isXenonProtocol } from '../../jev/protocol-features'
+import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
+import {
+  defaultSessionReentryPolicy,
+  evaluateSessionReentryGate,
+  isXenonSessionReentryGateEnabled,
+  isXenonSessionReentryGateProtocol,
+  resolveCausalSessionClosedRoundTrips,
+} from '../../jev/session-reentry-policy'
 import {
   filterSessionStoppedSidesForSession,
   isSideInPostStopCooldown,
@@ -27,7 +34,6 @@ import {
   jevObservationQuery,
   jevPricingQuery,
 } from '../../jev/runtime'
-import { v59MarketableTightTradeAnchoredEntryPolicy } from '../../jev/v47-equity-policy'
 import type { IntradaySnapshotQuery } from '../../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../../market-data/intraday/pending'
 import { continuousMarketHours, type MarketHours } from '../../market-hours'
@@ -35,7 +41,6 @@ import type { ReconciliationPassResult } from '../../reconciler'
 import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
-import { priceNumberToMicros } from '../../strategy/execution-model/fixed-point'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
 import { protectedEntryExpiresAtMs } from '../../strategy/runtime-decision'
 import { accountTradingDate, currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
@@ -363,6 +368,11 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
+// The execution policy is bound to the sandbox strategy at startup. A switch alone
+// cannot grant extra risk to an older protocol or a different execution policy.
+const admitsTripleRisk = (protocolVersion: string, policyVersion: string): boolean =>
+  protocolVersion === 'bayn.jev.protocol.v60' && policyVersion === 'bayn.execution-risk-policy.v8'
+
 export const compileObserveStrategyDecision = <R>(
   input: ObserveDecisionInput<R>,
   initialFacts: ObserveDecisionFacts,
@@ -415,6 +425,23 @@ export const compileObserveStrategyDecision = <R>(
           ).pipe(Effect.flatMap(Effect.fail)),
         ),
       )
+    const requestedFlags = yield* readBaynFeatureFlagsSnapshot
+    const featureFlags =
+      requestedFlags.xenonTripleRisk && !admitsTripleRisk(protocol.schemaVersion, input.policy.schemaVersion)
+        ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false })
+        : requestedFlags
+    const reentryGateEnabled = isXenonSessionReentryGateEnabled(featureFlags)
+    const reentryGateActive = reentryGateEnabled && isXenonSessionReentryGateProtocol(protocol)
+    yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
+    yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_session_reentry_gate', reentryGateEnabled)
+    if (reentryGateActive && initialFacts.reconciliation.sessionClosedRoundTripsError !== undefined) {
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: `Session reentry round-trip derivation failed: ${initialFacts.reconciliation.sessionClosedRoundTripsError.message}`,
+        cause: initialFacts.reconciliation.sessionClosedRoundTripsError,
+      })
+    }
     const { snapshot, decision } = yield* observeEntry({
       strategy: input.strategy,
       query,
@@ -423,6 +450,16 @@ export const compileObserveStrategyDecision = <R>(
       sessionDate: input.cycle.identity.executionSessionDate,
       observedAt: initialFacts.evaluatedAt,
       admissionExpiresAt,
+      featureFlags,
+      ...(initialFacts.reconciliation.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: initialFacts.reconciliation.sessionClosedRoundTrips }),
+      ...(initialFacts.reconciliation.sessionClosedRoundTripsError === undefined
+        ? {}
+        : { sessionClosedRoundTripsError: initialFacts.reconciliation.sessionClosedRoundTripsError }),
+      ...(initialFacts.reconciliation.sessionFills === undefined
+        ? {}
+        : { sessionFills: initialFacts.reconciliation.sessionFills }),
       ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
       loadSnapshot,
     })
@@ -557,6 +594,51 @@ export const compileObserveStrategyDecision = <R>(
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
       })
+    if (reentryGateActive && decision.selectedSymbols.length > 0) {
+      const closedRoundTrips = yield* Effect.fromResult(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: refreshedSessionDate,
+          cutoffAt: pricingAt,
+          ...(reconciliation.sessionFills === undefined ? {} : { sessionFills: reconciliation.sessionFills }),
+          ...(reconciliation.sessionClosedRoundTrips === undefined
+            ? {}
+            : { sessionClosedRoundTrips: reconciliation.sessionClosedRoundTrips }),
+          ...(reconciliation.sessionClosedRoundTripsError === undefined
+            ? {}
+            : { sessionClosedRoundTripsError: reconciliation.sessionClosedRoundTripsError }),
+        }),
+      ).pipe(
+        Effect.mapError((cause) =>
+          operationalError({
+            component: 'strategy',
+            operation: 'current-decision',
+            message: `Session reentry round-trip derivation failed: ${cause.message}`,
+            cause,
+          }),
+        ),
+      )
+      if (closedRoundTrips.length > 0) {
+        for (const symbol of decision.selectedSymbols) {
+          const plan = decision.exitPolicy.plans[symbol]
+          if (plan === undefined) continue
+          const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === symbol)
+          if (symbolTrips.length === 0) continue
+          const gate = evaluateSessionReentryGate({
+            symbol,
+            side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+            evaluatedAt: pricingAt,
+            closedRoundTrips,
+            policy: defaultSessionReentryPolicy,
+          })
+          if (!gate.admitted) {
+            return yield* new JevAwaitingEvidence({
+              message: `Xenon target ${symbol} blocked by same-session reentry gate: ${gate.reason ?? 'REJECTED'}`,
+              readiness: DecisionReadinessReason.NoEligibleCandidate,
+            })
+          }
+        }
+      }
+    }
     const pricingQuery =
       decision.selectedSymbols.length === 0
         ? undefined
@@ -588,7 +670,7 @@ export const compileObserveStrategyDecision = <R>(
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
       })
-    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot))
+    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
     if (pricingQuery !== undefined) {
       const evaluatedAtMs = Date.parse(evaluatedAt)
       for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
@@ -601,61 +683,11 @@ export const compileObserveStrategyDecision = <R>(
           })
         }
       }
-      if (isJevProtocolV59(protocol) && decision.selectedSymbols.length > 0) {
-        const flatCapBps = BigInt(v59MarketableTightTradeAnchoredEntryPolicy.baselineFlatSpreadCapBps)
-        const offsetBps = BigInt(v59MarketableTightTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps)
-        for (const symbol of decision.selectedSymbols) {
-          const plan = decision.exitPolicy.plans[symbol]
-          const obsQuote = snapshot.latestQuotes[symbol]
-          const freshQuote = pricingSnapshot.latestQuotes[symbol]
-          if (plan === undefined || obsQuote === undefined || freshQuote === undefined) continue
-          const obsBidRes = priceNumberToMicros(obsQuote.bidPrice, 'bid', 'DOWN')
-          const obsAskRes = priceNumberToMicros(obsQuote.askPrice, 'ask', 'UP')
-          const freshBidRes = priceNumberToMicros(freshQuote.bidPrice, 'bid', 'DOWN')
-          const freshAskRes = priceNumberToMicros(freshQuote.askPrice, 'ask', 'UP')
-          if (
-            Result.isFailure(obsBidRes) ||
-            Result.isFailure(obsAskRes) ||
-            Result.isFailure(freshBidRes) ||
-            Result.isFailure(freshAskRes)
-          )
-            continue
-          const obsBid = obsBidRes.success
-          const obsAsk = obsAskRes.success
-          const freshBid = freshBidRes.success
-          const freshAsk = freshAskRes.success
-          if (obsBid <= 0n || obsAsk < obsBid || freshBid <= 0n || freshAsk < freshBid) continue
-          const isTightObs = (obsAsk - obsBid) * 20_000n <= flatCapBps * (obsAsk + obsBid)
-          if (!isTightObs) continue
-          const short = isShortExitPlan(plan)
-          const controlLimit = BigInt(short ? plan.levels.minimumEntryPriceMicros : plan.levels.maximumEntryPriceMicros)
-          const obsTouch = short
-            ? quantizeInstrumentPriceMicros(symbol, obsBid, 'UP')
-            : quantizeInstrumentPriceMicros(symbol, obsAsk, 'DOWN')
-          if (controlLimit !== obsTouch) continue
-          const candidateLimit = short
-            ? quantizeInstrumentPriceMicros(symbol, (obsBid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
-            : quantizeInstrumentPriceMicros(symbol, (obsAsk * (10_000n + offsetBps)) / 10_000n, 'DOWN')
-          const freshTouch = short ? freshBid : freshAsk
-          const wouldHaveBlockedFreshTouch = short ? freshTouch < controlLimit : freshTouch > controlLimit
-          yield* Effect.logInfo({
-            event: 'bayn.xenon-entry-clamping-shadow.v1',
-            cycleId: input.cycle.identity.cycleId,
-            symbol,
-            side: short ? 'SHORT' : 'LONG',
-            controlLimitMicros: controlLimit.toString(),
-            candidateLimitMicros: candidateLimit.toString(),
-            obsTouchMicros: obsTouch.toString(),
-            freshTouchMicros: freshTouch.toString(),
-            wouldHaveBlockedFreshTouch,
-            candidateCoversFreshTouch: short ? freshTouch >= candidateLimit : freshTouch <= candidateLimit,
-          })
-        }
-      }
     }
     return {
       compiled: {
         ...compiled,
+        featureFlags,
         decisionSnapshotBars: snapshot.bars,
         signalDate: input.cycle.identity.executionSessionDate,
       },

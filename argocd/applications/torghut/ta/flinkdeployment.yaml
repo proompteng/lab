@@ -8,7 +8,7 @@ metadata:
   labels:
     app: torghut-ta
 spec:
-  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:138a547d977fe153022c8b009b1b334a73f474046518a5bbe6ef4cfe8fc9dbe5
+  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:b857c079c3862770ca4c9c5da49fddc7da836d4971cf9d41a449b2d091848058
   imagePullPolicy: IfNotPresent
   restartNonce: 38
   flinkVersion: v2_3
@@ -164,9 +164,9 @@ spec:
                   name: flink-checkpoints
                   key: AWS_SECRET_ACCESS_KEY
             - name: TORGHUT_TA_VERSION
-              value: kargo-sha-a61cd8cd3fcc8380060d321113101eb97923e975
+              value: kargo-sha-102786d26903abb5701c24f5fe569ac60783da97
             - name: TORGHUT_TA_COMMIT
-              value: a61cd8cd3fcc8380060d321113101eb97923e975
+              value: 102786d26903abb5701c24f5fe569ac60783da97
             - name: DORVUD_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:

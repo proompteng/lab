@@ -1,3 +1,4 @@
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import {
@@ -23,6 +24,8 @@ import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
+import type { Fill } from '../execution/contracts'
+import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
@@ -1172,12 +1175,18 @@ const xenonV59RequestForSymbol = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   symbol: string,
   mode: XenonV59PlanningMode = 'live',
+  options?: JevTradingSignalOptions,
 ) =>
   (mode === 'legacy'
     ? Result.succeed<XenonSignalOptions>({ graceMinutes: 2 })
     : resolveXenonV59LiveSignalOptions(observation)
   ).pipe(
-    Result.flatMap((xenonOptions) => xenonEntryOrdersWithFeatures(observation, xenonOptions)),
+    Result.flatMap((xenonOptions) =>
+      xenonEntryOrdersWithFeatures(observation, {
+        ...xenonOptions,
+        ...pickJevTradingSignalOptions(options),
+      }),
+    ),
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
@@ -1185,24 +1194,29 @@ const xenonV59RequestForSymbol = (
     }),
   )
 
-export const makeJevTradingSignalRequest = (input: unknown, symbol: string) =>
+export const makeJevTradingSignalRequest = (input: unknown, symbol: string, options?: JevTradingSignalOptions) =>
   reproduceJevCandidateObservation(input).pipe(
     Result.flatMap((observation) => {
       if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-        return xenonV59RequestForSymbol(observation, symbol)
+        return xenonV59RequestForSymbol(observation, symbol, 'live', options)
       }
       return requestFromSnapshot(observation.snapshot, symbol, observation, null)
     }),
   )
 
-export const reproduceJevRequestFromObservation = (request: JevEvaluationRequest, input: unknown) =>
+export const reproduceJevRequestFromObservation = (
+  request: JevEvaluationRequest,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) =>
   reproduceJevCandidateObservation(input).pipe(
-    Result.flatMap((observation) => reproduceJevRequestFromVerifiedObservation(request, observation)),
+    Result.flatMap((observation) => reproduceJevRequestFromVerifiedObservation(request, observation, options)),
   )
 
 export const reproduceJevRequestFromVerifiedObservation = (
   request: JevEvaluationRequest,
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     if (
@@ -1216,9 +1230,9 @@ export const reproduceJevRequestFromVerifiedObservation = (
     const isXenonEntry =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
     if (isXenonEntry) {
-      const live = xenonV59RequestForSymbol(observation, request.symbol, 'live')
+      const live = xenonV59RequestForSymbol(observation, request.symbol, 'live', options)
       if (Result.isSuccess(live) && live.success.requestHash === request.requestHash) return live.success
-      const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy')
+      const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy', options)
       if (Result.isSuccess(legacy) && legacy.success.requestHash === request.requestHash) return legacy.success
       return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
     }
@@ -1233,11 +1247,40 @@ export const reproduceJevRequestFromVerifiedObservation = (
     return prepared
   })
 
+export interface JevTradingSignalOptions {
+  readonly featureFlags?: BaynFeatureFlags
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly sessionFills?: readonly Fill[]
+}
+
+export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
+  if (
+    options?.featureFlags === undefined &&
+    options?.sessionClosedRoundTrips === undefined &&
+    options?.sessionClosedRoundTripsError === undefined &&
+    options?.sessionFills === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...(options.sessionClosedRoundTrips === undefined
+      ? {}
+      : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+    ...(options.sessionClosedRoundTripsError === undefined
+      ? {}
+      : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+    ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+  }
+}
+
 const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
   xenonMode: XenonV59PlanningMode = 'live',
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     const { snapshot, protocol } = observation
@@ -1269,8 +1312,14 @@ const batchFromObservation = (
           (yield* xenonEntryOrdersWithFeatures(
             observation,
             xenonMode === 'legacy'
-              ? { graceMinutes: 2 as const }
-              : yield* resolveXenonV59LiveSignalOptions(observation, index),
+              ? {
+                  graceMinutes: 2 as const,
+                  ...pickJevTradingSignalOptions(options),
+                }
+              : {
+                  ...(yield* resolveXenonV59LiveSignalOptions(observation, index)),
+                  ...pickJevTradingSignalOptions(options),
+                },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined
@@ -1474,9 +1523,12 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
+  readonly options?: JevTradingSignalOptions
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
+    Result.flatMap((observation) =>
+      batchFromObservation(observation, input.expiresAt, input.planVersion, 'live', input.options),
+    ),
     Result.map(({ plan }) => plan),
   )
 
@@ -1498,10 +1550,11 @@ export const prepareJevTradingSignalBatch = (
   source: OwnedJevObservation,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     if (!isOwnedJevObservation(source)) return yield* unavailable('Jev batch requires an independently verified source')
-    const preparedPlan = yield* batchFromObservation(source.verified, expiresAt, planVersion)
+    const preparedPlan = yield* batchFromObservation(source.verified, expiresAt, planVersion, 'live', options)
     const batch: PreparedJevBatch = {
       [PreparedBatchTypeId]: true,
       plan: preparedPlan.plan,
@@ -1520,12 +1573,13 @@ const reproduceXenonCompatibleBatch = (
   expiresAt: string,
   schemaVersion: JevBatchPlanVersion,
   expectedBatchId: string,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
-    const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live')
+    const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live', options)
     if (live.plan.batchId === expectedBatchId) return live
     if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-      const legacy = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'legacy')
+      const legacy = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'legacy', options)
       if (legacy.plan.batchId === expectedBatchId) {
         legacyXenonBatchPlans.add(legacy)
         return legacy
@@ -1537,17 +1591,28 @@ const reproduceXenonCompatibleBatch = (
 export const reproduceDecodedJevTradingSignalBatchEvidence = (
   inputObservation: Parameters<typeof reproduceDecodedJevCandidateObservation>[0],
   plan: JevBatchPlan,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     const { batchId, ...material } = plan
     if ((yield* canonicalHashV1Result(material)) !== batchId)
       return yield* unavailable('Stored Jev batch identity differs')
     const observation = yield* reproduceDecodedJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* reproduceXenonCompatibleBatch(observation, plan.expiresAt, plan.schemaVersion, batchId)
+    const preparedPlan = yield* reproduceXenonCompatibleBatch(
+      observation,
+      plan.expiresAt,
+      plan.schemaVersion,
+      batchId,
+      options,
+    )
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
-export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>
+export const reproduceJevTradingSignalBatchEvidence = (
+  inputObservation: unknown,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) =>
   Result.gen(function* () {
     const plan = isVerifiedJevBatchPlan(input)
       ? input
@@ -1565,9 +1630,13 @@ export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown
       plan.expiresAt,
       plan.schemaVersion,
       plan.batchId,
+      options,
     )
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
-export const reproduceJevTradingSignalBatch = (observation: unknown, input: unknown) =>
-  reproduceJevTradingSignalBatchEvidence(observation, input).pipe(Result.map(({ plan }) => plan))
+export const reproduceJevTradingSignalBatch = (
+  observation: unknown,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) => reproduceJevTradingSignalBatchEvidence(observation, input, options).pipe(Result.map(({ plan }) => plan))

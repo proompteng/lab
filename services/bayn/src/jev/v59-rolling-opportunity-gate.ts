@@ -56,7 +56,7 @@ export type V59RollingOpportunityGateRejectionReason =
 
 export interface V59RollingOpportunityGateDecision {
   readonly schemaVersion: typeof V59_ROLLING_OPPORTUNITY_GATE_SCHEMA_VERSION
-  readonly mode: 'SHADOW_ONLY'
+  readonly mode: 'PAPER'
   readonly grantsLiveCapitalAuthority: false
   readonly admitted: boolean
   readonly reason: V59RollingOpportunityGateRejectionReason | null
@@ -102,7 +102,7 @@ const rejectDecision = (
   requiredAbsRqBps: number | null = null,
 ): V59RollingOpportunityGateDecision => ({
   schemaVersion: V59_ROLLING_OPPORTUNITY_GATE_SCHEMA_VERSION,
-  mode: 'SHADOW_ONLY',
+  mode: 'PAPER',
   grantsLiveCapitalAuthority: false,
   admitted: false,
   reason,
@@ -160,7 +160,7 @@ export const evaluateV59RollingOpportunityGate = (
   }
   return {
     schemaVersion: V59_ROLLING_OPPORTUNITY_GATE_SCHEMA_VERSION,
-    mode: 'SHADOW_ONLY',
+    mode: 'PAPER',
     grantsLiveCapitalAuthority: false,
     admitted: true,
     reason: null,

@@ -13,7 +13,7 @@ import {
 } from './v59-rolling-opportunity-gate'
 
 describe('v59RollingOpportunityGate', () => {
-  test('uses shadow-only defaults with deterministic canonical policy hash', () => {
+  test('uses PAPER defaults with deterministic canonical policy hash', () => {
     expect(defaultV59RollingOpportunityGatePolicy).toEqual({
       maxP2BasketsPerSession: 1,
       minVolNormalizedSignalRatio: 0.05,
@@ -44,7 +44,7 @@ describe('v59RollingOpportunityGate', () => {
     })
     expect(exactLong).toMatchObject({
       schemaVersion: V59_ROLLING_OPPORTUNITY_GATE_SCHEMA_VERSION,
-      mode: 'SHADOW_ONLY',
+      mode: 'PAPER',
       grantsLiveCapitalAuthority: false,
       admitted: true,
       reason: null,
