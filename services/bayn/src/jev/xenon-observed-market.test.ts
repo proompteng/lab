@@ -411,7 +411,7 @@ const baseBarContext: ObservedMarketBarContextInput = {
   sessionRangeLocation: 0.78,
   sessionRangeStatus: 'READY',
   recentFiveMinuteAvgVolume: 1_400,
-  priorSessionAvgVolume: 1_000,
+  earlierTodayAvgVolume: 1_000,
   recentVolumeStatus: 'READY',
   sessionAvgDollarVolumePerMinute: 1_300_000,
   historicalAvgDollarVolumePerMinute: 1_000_000,
@@ -483,7 +483,7 @@ const requestHashFor = (observedMarket: ObservedMarket): string => {
 }
 
 describe('xenon observed market features', () => {
-  test('emits all 28 compact normalized fields from verified technical, bar, and quote inputs', () => {
+  test('emits all 27 compact normalized fields from verified technical, bar, and quote inputs', () => {
     const result = observedMarketForCandidate(baseInput)
     expect(result).toEqual({
       minuteBars: 'COMPLETE',
@@ -495,7 +495,6 @@ describe('xenon observed market features', () => {
       macdVsSignal: 'FAR_ABOVE',
       macdHistogram: 'STRONGLY_POSITIVE',
       rsiRegime: 'FIRM',
-      closeVsBollingerMiddle: 'FAR_ABOVE',
       closeVsBollingerBands: 'UPPER_HALF',
       bollingerBandwidth: 'WIDE',
       closeVsFiveMinuteVwap: 'SLIGHTLY_ABOVE',
@@ -512,8 +511,8 @@ describe('xenon observed market features', () => {
       executionSideDepth: 'MODERATE',
       quoteDepthBalance: 'BALANCED',
       quoteVsLastClose: 'AT',
-      recentVolumeVsPrior: 'ELEVATED',
-      sessionRelativeVolume: 'ELEVATED',
+      fiveMinuteVsEarlierTodayShareVolume: 'ELEVATED',
+      sessionVsHistoricalDollarVolume: 'ELEVATED',
     })
     const built = Result.getOrThrow(
       buildV59XenonJevRequest({
@@ -568,7 +567,7 @@ describe('xenon observed market features', () => {
       {
         field: 'bollingerMiddlePriceMicros',
         value: '100400000',
-        expectedChanged: { closeVsBollingerMiddle: 'AT', closeVsBollingerBands: 'AT_MIDDLE' },
+        expectedChanged: { closeVsBollingerBands: 'AT_MIDDLE' },
       },
       {
         field: 'bollingerUpperPriceMicros',
@@ -697,7 +696,6 @@ describe('xenon observed market features', () => {
       expect(result.macdVsSignal).toBe('UNAVAILABLE')
       expect(result.macdHistogram).toBe('UNAVAILABLE')
       expect(result.rsiRegime).toBe('UNAVAILABLE')
-      expect(result.closeVsBollingerMiddle).toBe('UNAVAILABLE')
       expect(result.closeVsBollingerBands).toBe('UNAVAILABLE')
       expect(result.bollingerBandwidth).toBe('UNAVAILABLE')
       expect(result.closeVsFiveMinuteVwap).toBe('UNAVAILABLE')
@@ -798,11 +796,11 @@ describe('xenon observed market features', () => {
       },
       {
         override: { barContext: { ...baseBarContext, recentFiveMinuteAvgVolume: 2_500 } },
-        expected: { recentVolumeVsPrior: 'SURGE' },
+        expected: { fiveMinuteVsEarlierTodayShareVolume: 'SURGE' },
       },
       {
         override: { barContext: { ...baseBarContext, sessionAvgDollarVolumePerMinute: 400_000 } },
-        expected: { sessionRelativeVolume: 'DRY' },
+        expected: { sessionVsHistoricalDollarVolume: 'DRY' },
       },
     ]
 
@@ -828,17 +826,17 @@ describe('xenon observed market features', () => {
     expect(warmup).toMatchObject({
       recentFiveMinuteReturn: 'WARMING',
       lookbackPathEfficiency: 'WARMING',
-      recentVolumeVsPrior: 'WARMING',
+      fiveMinuteVsEarlierTodayShareVolume: 'WARMING',
       lookbackReturn: 'FAR_UP',
       sessionRangeLocation: 'UPPER_THIRD',
-      sessionRelativeVolume: 'ELEVATED',
+      sessionVsHistoricalDollarVolume: 'ELEVATED',
       observedSpread: 'TIGHT',
     })
   })
 
   test('every literal in ObservedMarketSchema passes jaggedness lint cleanly', () => {
     const astFields = Object.entries(ObservedMarketSchema.fields)
-    expect(astFields).toHaveLength(28)
+    expect(astFields).toHaveLength(27)
     const sample = observedMarketForCandidate(baseInput)
     for (const [key, fieldSchema] of astFields) {
       const ast = fieldSchema.ast as {

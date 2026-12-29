@@ -932,7 +932,6 @@ test('PAPER rolling evidence changes the actual Jev request while leaving the ch
     macdVsSignal: 'UNAVAILABLE',
     macdHistogram: 'SLIGHTLY_POSITIVE',
     rsiRegime: 'FIRM',
-    closeVsBollingerMiddle: 'ABOVE',
     closeVsBollingerBands: 'UPPER_HALF',
     bollingerBandwidth: 'NORMAL',
     closeVsFiveMinuteVwap: 'BELOW',
@@ -949,8 +948,8 @@ test('PAPER rolling evidence changes the actual Jev request while leaving the ch
     executionSideDepth: 'MODERATE',
     quoteDepthBalance: 'BALANCED',
     quoteVsLastClose: 'AT',
-    recentVolumeVsPrior: 'NORMAL',
-    sessionRelativeVolume: 'ELEVATED',
+    fiveMinuteVsEarlierTodayShareVolume: 'NORMAL',
+    sessionVsHistoricalDollarVolume: 'ELEVATED',
   } as const
   const observed = Result.getOrThrow(
     buildV59XenonJevRequest({
@@ -967,7 +966,7 @@ test('PAPER rolling evidence changes the actual Jev request while leaving the ch
     { closeVsFiveMinuteVwap: 'ABOVE' as const },
     { rsiRegime: 'OVERBOUGHT' as const },
     { observedSpread: 'WIDE' as const },
-    { sessionRelativeVolume: 'SURGE' as const },
+    { sessionVsHistoricalDollarVolume: 'SURGE' as const },
   ]) {
     const changed = Result.getOrThrow(
       buildV59XenonJevRequest({

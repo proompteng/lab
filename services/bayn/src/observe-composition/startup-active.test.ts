@@ -52,7 +52,7 @@ test('autonomous startup admits the exact source-selected JEV active identity', 
   ).toBe('bayn.execution-risk-policy.v8')
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('b6dd9e49faa59537a53c8c8f835e1a001e6c5663c878d274100ebb2701bd0e9c')
+  expect(result.strategyProtocolHash).toBe('bbf18055a5feab8c4529f7dd0a6eebeb5659e5cdc7c4bc67ec427bcb0d5933d9')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {

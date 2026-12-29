@@ -484,8 +484,8 @@ const buildV60QuestionsUncached = (
     type: 'noul',
     instructions: {
       question: `Do recent completed bars in ${chart} show severe gaps in trading activity?`,
-      inspect: [chart, observed, tape],
-      focus: `Use bar coverage in ${observed} with ${tape}, excluding the session boundary, ignoring warming indicators.`,
+      inspect: [chart, observed],
+      focus: `Use minute coverage in ${observed}, excluding the session boundary, ignoring warming indicators.`,
     },
     criteria: {
       true: 'Repeated empty intervals separate isolated price jumps with sparse prints',
