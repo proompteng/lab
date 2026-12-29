@@ -21,28 +21,44 @@ import {
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { canonicalHashV1Result } from '../hash'
 import { v56PortfolioRiskPolicy, v60PortfolioRiskPolicy } from '../jev/v47-equity-policy'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { BrokerMode, evaluate, type State as RiskState } from '../risk'
+import { withProviderSessions } from '../testing/market-calendar-fixture'
 import {
   BrokerAccess,
+  CapitalAuthorityKind,
   grantedCapitalAuthority,
   makeCapitalGrantRecord,
   makeExecutionAuthority,
+  noCapitalAuthority,
   type ExecutionCapitalLimits,
   type ExecutionStrategyIdentity,
 } from './authority'
 import { brokerAssetFixture, cachedBrokerStateFixture, submissionProjectionFixture } from './broker-state-cache.fixture'
 import {
+  AccountStatus as ContractAccountStatus,
+  Authority,
   IntentState,
+  KillState,
   OrderSide,
   OrderType,
+  ReconciliationStatus,
   RiskOutcome,
   TimeInForce,
+  isBracketProtection,
   type Intent,
   type RiskDecision,
 } from './contracts'
 import type { StoredIntent } from './intents/domain'
 import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } from './mutation-authority'
+import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from './risk-policy'
-import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from './runtime-program'
+import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from './runtime-authority'
+import {
+  authorizeFinalBrokerSubmit,
+  makeExecutionProgram,
+  type ExecutionProgramDependencies,
+} from './runtime-program'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
 const authorityGenerationHash = '1'.repeat(64)
@@ -1679,5 +1695,980 @@ describe('v60 triple-risk final broker submit fence', () => {
       expect(posts).toBe(0)
       expect(setup.riskContextCalls).toEqual([undefined])
     })
+  })
+})
+
+describe('v60 PAPER research close-only authority end-to-end', () => {
+  const closeObservedAt = '2026-12-29T17:19:00.000Z'
+  const closeExpiresAt = '2026-12-29T21:00:00.000Z'
+  const entryDecisionHash = 'd'.repeat(64)
+  const v60Strategy = makeStrategy('bayn.jev.protocol.v60')
+  const sandboxIdentity = Result.getOrThrow(
+    makeBrokerIdentity({
+      schemaVersion: 'bayn.broker-identity.v2',
+      provider: BrokerProvider.Alpaca,
+      environment: BrokerEnvironment.Sandbox,
+      accountId,
+    }),
+  )
+
+  const makeIsCloseOnlyIntent =
+    (closureIntentIds: ReadonlySet<string> = new Set()): NonNullable<ExecutionProgramDependencies['isCloseOnlyIntent']> =>
+    (intentId, knownIntent) =>
+      Effect.succeed(
+        (knownIntent?.protection !== undefined && !isBracketProtection(knownIntent.protection)) ||
+          closureIntentIds.has(intentId),
+      )
+
+  const resolveDeployedPaperAuthority = async () => {
+    const policy = Result.getOrThrow(
+      resolvePreparedExecutionPolicy({
+        configured: {
+          brokerIdentity: sandboxIdentity,
+          brokerAccess: BrokerAccess.ReadOnly,
+          capitalAuthority: noCapitalAuthority,
+        },
+        brokerIdentity: sandboxIdentity,
+        preparedGenerationHash: authorityGenerationHash,
+      }),
+    )
+    const resolved = await Effect.runPromise(
+      resolvePreparedExecutionAuthority({
+        executionPolicy: policy,
+        brokerIdentity: sandboxIdentity,
+        strategy: v60Strategy,
+        observedAt: activeAt,
+        readPersistedCapitalGrant: () => Effect.die('research PAPER mandate must not read persisted grant'),
+      }),
+    )
+    if (resolved.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected mutation authority')
+    expect(resolved.capitalAuthority.persistedGrant).toBeUndefined()
+    return resolved
+  }
+
+  const resolveGrantedSandboxAuthority = async (
+    limits: ExecutionCapitalLimits,
+    readGrantCalls: string[],
+  ) => {
+    const grant = Result.getOrThrow(
+      makeCapitalGrantRecord({
+        schemaVersion: 'bayn.capital-grant.v2',
+        brokerIdentity: sandboxIdentity,
+        authorityGenerationHash,
+        strategy: v60Strategy,
+        limits,
+        validFrom: '2026-12-29T14:00:00.000Z',
+        validUntil: '2026-12-29T21:00:00.000Z',
+        issuedAt: '2026-12-29T13:00:00.000Z',
+        issuedBy: 'operator:test',
+      }),
+    )
+    const policy = Result.getOrThrow(
+      resolvePreparedExecutionPolicy({
+        configured: {
+          brokerIdentity: sandboxIdentity,
+          brokerAccess: BrokerAccess.Mutation,
+          capitalAuthority: {
+            _tag: CapitalAuthorityKind.Granted,
+            authorityGenerationHash,
+            persistedGrantHash: grant.grantHash,
+          },
+        },
+        brokerIdentity: sandboxIdentity,
+        preparedGenerationHash: authorityGenerationHash,
+      }),
+    )
+    const resolved = await Effect.runPromise(
+      resolvePreparedExecutionAuthority({
+        executionPolicy: policy,
+        brokerIdentity: sandboxIdentity,
+        strategy: v60Strategy,
+        observedAt: activeAt,
+        readPersistedCapitalGrant: (grantHash) => {
+          readGrantCalls.push(grantHash)
+          return Effect.succeed(grantedCapitalAuthority(grant))
+        },
+      }),
+    )
+    if (resolved.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected mutation authority')
+    expect(resolved.capitalAuthority.persistedGrant?.grant.grantHash).toBe(grant.grantHash)
+    return { authority: resolved, grant }
+  }
+
+  const makeCloseOnlyRiskState = (input: {
+    readonly symbol: string
+    readonly shares: bigint // signed: negative for short
+    readonly marketPriceMicros: bigint
+    readonly referencePriceMicros: bigint
+    readonly expectedExecutionPriceMicros: bigint
+    readonly equityMicros?: bigint
+    readonly lastEquityMicros?: bigint
+    readonly peakEquityMicros?: bigint
+    readonly buyingPowerMicros?: bigint
+    readonly effectiveAuthority?: Authority
+    readonly killState?: KillState
+    readonly orders?: readonly RiskState['orders'][number][]
+  }): RiskState => {
+    const equityMicros = input.equityMicros ?? 100_000_000_000n
+    const peakEquityMicros = input.peakEquityMicros ?? equityMicros
+    const marketValueMicros = input.shares * input.marketPriceMicros
+    const account: RiskState['account'] = {
+      schemaVersion: 'bayn.paper-account-snapshot.v2',
+      cryptoFeeTier: null,
+      accountId,
+      status: ContractAccountStatus.Active,
+      currency: 'USD',
+      cashMicros: equityMicros.toString(),
+      equityMicros: equityMicros.toString(),
+      buyingPowerMicros: (input.buyingPowerMicros ?? 0n).toString(),
+      observedAt: closeObservedAt,
+    }
+    const positions: RiskState['positions'] = [
+      {
+        schemaVersion: 'bayn.position.v2',
+        accountId,
+        symbol: input.symbol,
+        quantityAtoms: (input.shares * 1_000_000_000n).toString(),
+        averageEntryPriceMicros: input.marketPriceMicros.toString(),
+        costBasisMicros: marketValueMicros.toString(),
+        marketPriceMicros: input.marketPriceMicros.toString(),
+        marketValueMicros: marketValueMicros.toString(),
+        unrealizedPnlMicros: '0',
+        observedAt: closeObservedAt,
+      },
+    ]
+    const orders = input.orders ?? []
+    const accountingHash = '5'.repeat(64)
+    const stateHash = Result.getOrThrow(
+      reconciledStateHash({
+        account,
+        positions,
+        positionsObservedAt: closeObservedAt,
+        orders,
+        ordersObservedAt: closeObservedAt,
+        accountingHash,
+      }),
+    )
+    const calendar = withProviderSessions({
+      schemaVersion: 'bayn.alpaca-market-calendar-observation.v2' as const,
+      source: 'alpaca-v2-calendar' as const,
+      requestedRange: { start: '2026-12-29' as const, end: '2026-12-29' as const },
+      timeZone: 'UTC' as const,
+      sessions: [
+        {
+          date: '2026-12-29' as const,
+          openAt: '2026-12-29T14:30:00.000Z',
+          closeAt: '2026-12-29T21:00:00.000Z',
+        },
+      ],
+    })
+    const sessionMaterial = {
+      schemaVersion: 'bayn.execution-session-binding.v3' as const,
+      planningBrokerState: { observedAt: closeObservedAt, contentHash: stateHash },
+      calendar: { ...calendar, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(calendar)) },
+      executionSession: calendar.sessions[0],
+      submissionOpenAt: closeObservedAt,
+      submissionCutoffAt: '2026-12-29T20:30:00.000Z',
+      decisionAfterOpenMs: 0,
+      submissionCutoffAfterOpenMs: 6 * 60 * 60_000,
+    }
+    return {
+      schemaVersion: 'bayn.paper-risk-state.v2',
+      brokerMode: BrokerMode.Execution,
+      account,
+      positions,
+      positionsObservedAt: closeObservedAt,
+      orders,
+      ordersObservedAt: closeObservedAt,
+      reconciliation: {
+        schemaVersion: 'bayn.paper-reconciliation.v1',
+        reconciliationId: '7'.repeat(64),
+        accountId,
+        expectedHash: stateHash,
+        observedHash: stateHash,
+        contentHash: '8'.repeat(64),
+        status: ReconciliationStatus.Exact,
+        discrepancies: [],
+        reconciledAt: closeObservedAt,
+      },
+      authority: {
+        schemaVersion: 'bayn.paper-authority.v1',
+        generationHash: authorityGenerationHash,
+        maximum: Authority.Execution,
+        effective: input.effectiveAuthority ?? Authority.Execution,
+        kill: input.killState ?? KillState.Clear,
+        ...(input.killState === KillState.Active ? { reason: 'emergency gap-loss de-risking' } : {}),
+        version: 1,
+        updatedAt: closeObservedAt,
+      },
+      authorityObservedAt: closeObservedAt,
+      unknownMutationCount: 0,
+      dailyTradedNotionalMicros: '0',
+      dayStartEquityMicros: (input.lastEquityMicros ?? equityMicros).toString(),
+      peakEquityMicros: peakEquityMicros.toString(),
+      accountingHash,
+      marketDataSymbol: input.symbol,
+      marketDataHash: '9'.repeat(64),
+      executionMarketDataHash: '9'.repeat(64),
+      referencePriceMicros: input.referencePriceMicros.toString(),
+      expectedExecutionPriceMicros: input.expectedExecutionPriceMicros.toString(),
+      marketDataObservedAt: closeObservedAt,
+      executionSession: {
+        ...sessionMaterial,
+        bindingHash: Result.getOrThrow(canonicalHashV1Result(sessionMaterial)),
+      },
+      reservedBuyingPowerMicros: '0',
+      evaluatedAt: activeAt,
+      closeOnly: true,
+      closeOnlyExpiresAt: closeExpiresAt,
+    }
+  }
+
+  const makeCloseDeps = (input: {
+    readonly intent: Intent
+    readonly account: Account
+    readonly positions: readonly Position[]
+    readonly openOrders?: readonly Order[]
+    readonly peakEquityMicros?: string
+    readonly closureIntentIds?: ReadonlySet<string>
+    readonly lockGrant?: () => Effect.Effect<ReturnType<typeof grantedCapitalAuthority>>
+    readonly protectionProof?: typeof VerifiedProtectionReleaseSchema.Type
+  }) => {
+    const openOrders = input.openOrders ?? []
+    const riskContextCalls: (string | undefined)[] = []
+    let grantLocks = 0
+    let startedRequestHash = ''
+    const storedIntent: Intent = { ...input.intent, state: IntentState.IoStarted }
+    const decision: RiskDecision = {
+      schemaVersion: 'bayn.paper-risk-decision.v1',
+      decisionId: storedIntent.riskDecisionId ?? '6'.repeat(64),
+      inputHash: '7'.repeat(64),
+      intentId: storedIntent.intentId,
+      policyHash: storedIntent.policyHash,
+      outcome: RiskOutcome.Approved,
+      reasonCodes: [],
+      decidedAt: activeAt,
+      expiresAt: '2026-12-29T18:00:00.000Z',
+    }
+    const stored: StoredIntent = {
+      intent: storedIntent,
+      decision,
+      stateVersion: 1,
+      updatedAt: activeAt,
+    }
+    const brokerRead: BrokerReadShape = submissionProjectionFixture({
+      account: Effect.succeed(readResult(input.account)),
+      accountConfiguration: Effect.die('unused'),
+      assetBySymbol: (symbol) => Effect.succeed(readResult(brokerAssetFixture(symbol, activeAt))),
+      positions: Effect.succeed(readResult(input.positions)),
+      orders: () => Effect.succeed(readResult(openOrders)),
+      orderById: () => Effect.die('unused'),
+      orderByClientId: () => Effect.die('unused'),
+      feeActivities: () => Effect.die('unused'),
+      fillActivities: () => Effect.die('unused'),
+      marketCalendar: () => Effect.die('unused'),
+    })
+    const deps: ExecutionProgramDependencies = {
+      brokerStateCache: {
+        record: () => Effect.void,
+        invalidate: Effect.void,
+        take: () => Effect.succeed(cachedBrokerStateFixture(input.account, input.positions, openOrders)),
+      },
+      verifyBrokerStateVersion: () => Effect.succeed(null),
+      brokerRead,
+      brokerMutation: {
+        submit: () => Effect.die('replaced by execution program'),
+        cancel: () => Effect.die('unused'),
+      },
+      intentStore: {
+        read: () => Effect.succeed(Option.some(stored)),
+      } as unknown as ExecutionProgramDependencies['intentStore'],
+      mutationStore: {
+        authorizeSubmit: () => Effect.void,
+        beginSubmit: (intentId: string, requestHash: string, consistencyDelayMs: number, occurredAt: string) => {
+          startedRequestHash = requestHash
+          return Effect.succeed({
+            started: true,
+            event: {
+              schemaVersion: 'bayn.paper-mutation-event.v1' as const,
+              eventId: 'e'.repeat(64),
+              mutationId: 'f'.repeat(64),
+              intentId,
+              sequence: 1,
+              operation: 'SUBMIT' as const,
+              eventType: 'SUBMIT_STARTED' as const,
+              requestHash,
+              consistencyDelayMs,
+              occurredAt,
+            },
+          })
+        },
+        submitAccepted: (intentId: string, requestHash: string, order: unknown, evidence: unknown) =>
+          Effect.succeed({
+            schemaVersion: 'bayn.paper-mutation-event.v1' as const,
+            eventId: '1'.repeat(64),
+            mutationId: 'f'.repeat(64),
+            intentId,
+            sequence: 2,
+            operation: 'SUBMIT' as const,
+            eventType: 'SUBMIT_ACCEPTED' as const,
+            requestHash,
+            consistencyDelayMs: 0,
+            brokerOrderId: (order as { readonly brokerOrderId: string }).brokerOrderId,
+            evidence,
+            occurredAt: activeAt,
+          }),
+        submitDenied: () => Effect.die('unexpected submitDenied'),
+        submitRejected: () => Effect.die('unexpected submitRejected'),
+        submitUnknown: () => Effect.die('unexpected submitUnknown'),
+      } as unknown as ExecutionProgramDependencies['mutationStore'],
+      writerFence: { check: Effect.void, transaction: (effect) => effect },
+      riskPolicy: v8Policy,
+      readFinalExecutionRiskContext: (_observedAt, committedTripleRiskIntentId) => {
+        riskContextCalls.push(committedTripleRiskIntentId)
+        return Effect.succeed({
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: input.account.lastEquityMicros,
+          peakEquityMicros: input.peakEquityMicros ?? input.account.lastEquityMicros,
+          committedXenonTripleRisk: false,
+        })
+      },
+      persistedCapitalGrants: {
+        lockForSubmit: () => {
+          grantLocks += 1
+          if (input.lockGrant === undefined) {
+            return Effect.die('research PAPER mandate must not lock a persisted grant')
+          }
+          return input.lockGrant()
+        },
+        read: () => Effect.die('unused'),
+      },
+      currentUtcInstant: Effect.succeed(activeAt),
+      entrySubmitExpiresAt: '2026-12-29T18:00:00.000Z',
+      closeSubmitExpiresAt: '2026-12-29T18:00:00.000Z',
+      isCloseOnlyIntent: makeIsCloseOnlyIntent(input.closureIntentIds),
+      ...(input.protectionProof === undefined
+        ? {}
+        : { readProtectionSubmit: () => Effect.succeed(input.protectionProof) }),
+    }
+    return {
+      deps,
+      riskContextCalls,
+      getGrantLocks: () => grantLocks,
+      getStartedRequestHash: () => startedRequestHash,
+    }
+  }
+
+  const asPlanned = ({ riskDecisionId: _omitted, ...intent }: Intent): Intent => ({
+    ...intent,
+    state: IntentState.Planned,
+  })
+
+  const makeLongOcoIntent = (shares: bigint, profitPriceMicros = 115_000_000n, intentId = 'a'.repeat(64)): Intent => ({
+    schemaVersion: 'bayn.execution-intent.v5',
+    intentId,
+    authorityGenerationHash,
+    riskDecisionId: '6'.repeat(64),
+    strategyName: 'jev',
+    cycleId,
+    decisionHash,
+    policyHash: v8PolicyHash,
+    accountId,
+    clientOrderId: `v60-oco-long-${shares}`,
+    symbol: 'NVDA',
+    side: OrderSide.Sell,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: (shares * 1_000_000_000n).toString(),
+    limitPriceMicros: profitPriceMicros.toString(),
+    notionalLimitMicros: (shares * profitPriceMicros).toString(),
+    protection: {
+      _tag: 'Oco',
+      stopPriceMicros: '97000000',
+      stopLimitPriceMicros: '96500000',
+      profitLimitPriceMicros: profitPriceMicros.toString(),
+      entryDecisionHash,
+    },
+    state: IntentState.Approved,
+    createdAt: activeAt,
+  })
+
+  const makeShortOcoIntent = (shares: bigint, intentId = '2'.repeat(64)): Intent => ({
+    schemaVersion: 'bayn.execution-intent.v5',
+    intentId,
+    authorityGenerationHash,
+    riskDecisionId: '6'.repeat(64),
+    strategyName: 'jev',
+    cycleId,
+    decisionHash,
+    policyHash: v8PolicyHash,
+    accountId,
+    clientOrderId: `v60-oco-short-${shares}`,
+    symbol: 'AMD',
+    side: OrderSide.Buy,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: (shares * 1_000_000_000n).toString(),
+    limitPriceMicros: '85000000',
+    notionalLimitMicros: (shares * 85_000_000n).toString(),
+    protection: {
+      _tag: 'EquityShortOco',
+      stopPriceMicros: '114500000',
+      stopLimitPriceMicros: '115000000',
+      profitLimitPriceMicros: '85000000',
+      entryDecisionHash,
+    },
+    state: IntentState.Approved,
+    createdAt: activeAt,
+  })
+
+  const nvda135k = makePosition({
+    symbol: 'NVDA',
+    side: PositionSide.Long,
+    quantityAtoms: '1350000000000', // 1,350 shares @ $100 = $135,000
+    averageEntryPriceMicros: '100000000',
+    costBasisMicros: '135000000000',
+    marketPriceMicros: '100000000',
+    marketValueMicros: '135000000000',
+  })
+  const amdShort135k = makePosition({
+    symbol: 'AMD',
+    side: PositionSide.Short,
+    quantityAtoms: '-1350000000000', // -1,350 shares @ $100 = -$135,000
+    averageEntryPriceMicros: '100000000',
+    costBasisMicros: '-135000000000',
+    marketPriceMicros: '100000000',
+    marketValueMicros: '-135000000000',
+  })
+
+  test('full +15% OCO safety TP ($155,250 > $139,358) passes risk/evaluate and authorizeFinalBrokerSubmit without persistedGrant', async () => {
+    const auth = await resolveDeployedPaperAuthority()
+    const longOco = makeLongOcoIntent(1350n) // 1,350 * $115 = $155,250
+    const shortOco = makeShortOcoIntent(1350n) // stop-limit 1,350 * $115 = $155,250
+
+    const longRisk = evaluate({
+      intent: asPlanned(longOco),
+      state: makeCloseOnlyRiskState({
+        symbol: 'NVDA',
+        shares: 1350n,
+        marketPriceMicros: 100_000_000n,
+        referencePriceMicros: 115_000_000n,
+        expectedExecutionPriceMicros: 115_000_000n,
+      }),
+      policy: v8Policy,
+    })
+    expect(Result.isSuccess(longRisk)).toBe(true)
+    if (Result.isSuccess(longRisk)) {
+      expect(longRisk.success.decision.outcome).toBe(RiskOutcome.Approved)
+      expect(longRisk.success.decision.reasonCodes).toEqual([])
+    }
+
+    const shortRisk = evaluate({
+      intent: asPlanned(shortOco),
+      state: makeCloseOnlyRiskState({
+        symbol: 'AMD',
+        shares: -1350n,
+        marketPriceMicros: 100_000_000n,
+        referencePriceMicros: 85_000_000n,
+        expectedExecutionPriceMicros: 85_000_000n,
+      }),
+      policy: v8Policy,
+    })
+    expect(Result.isSuccess(shortRisk)).toBe(true)
+    if (Result.isSuccess(shortRisk)) {
+      expect(shortRisk.success.decision.outcome).toBe(RiskOutcome.Approved)
+      expect(shortRisk.success.decision.reasonCodes).toEqual([])
+    }
+
+    for (const [intent, positions] of [
+      [longOco, [nvda135k]],
+      [shortOco, [amdShort135k]],
+    ] as const) {
+      const setup = makeCloseDeps({
+        intent,
+        account: makeAccount({ buyingPowerMicros: '0' }),
+        positions,
+      })
+      let posts = 0
+      const exit = await Effect.runPromiseExit(
+        authorizeFinalBrokerSubmit(
+          auth,
+          { ...intent, state: IntentState.Approved },
+          Effect.sync(() => {
+            posts += 1
+          }),
+          setup.deps,
+        ),
+      )
+      expect(Exit.isSuccess(exit), intent.protection?._tag).toBe(true)
+      expect(posts).toBe(1)
+      expect(setup.riskContextCalls).toEqual([undefined])
+      expect(setup.getGrantLocks()).toBe(0)
+    }
+  })
+
+  test('orphaned close-only OCO rejects while orphan leg is open and admits once cleared even with another symbol held', async () => {
+    const auth = await resolveDeployedPaperAuthority()
+    const replacementOco = makeLongOcoIntent(1350n)
+    const orphanStop = makeOrder({
+      brokerOrderId: 'nvda-orphan-stop',
+      clientOrderId: 'nvda-orphan-stop-c',
+      symbol: 'NVDA',
+      side: BrokerOrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: BrokerOrderType.StopLimit,
+      status: OrderStatus.New,
+      quantityAtoms: '1350000000000',
+      stopPriceMicros: '97000000',
+      limitPriceMicros: '96500000',
+    })
+
+    const blockedSetup = makeCloseDeps({
+      intent: replacementOco,
+      account: makeAccount({ buyingPowerMicros: '0' }),
+      positions: [nvda135k],
+      openOrders: [orphanStop],
+    })
+    let blockedPosts = 0
+    const blockedExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        auth,
+        { ...replacementOco, state: IntentState.Approved },
+        Effect.sync(() => {
+          blockedPosts += 1
+        }),
+        blockedSetup.deps,
+      ),
+    )
+    expect(failureTag(blockedExit)).toBe('CloseOnlyOrderNotReducing')
+    expect(blockedPosts).toBe(0)
+
+    const otherSymbolHeld = makeHeldBracketPair({
+      symbol: 'AMD',
+      shares: 1350n,
+      marketPriceMicros: 100_000_000n,
+      stopLimitMicros: 96_500_000n,
+      profitLimitMicros: 115_000_000n,
+    })
+    const clearedSetup = makeCloseDeps({
+      intent: replacementOco,
+      account: makeAccount({ buyingPowerMicros: '0' }),
+      positions: [nvda135k, otherSymbolHeld.position],
+      openOrders: otherSymbolHeld.openOrders,
+    })
+    let clearedPosts = 0
+    const clearedExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        auth,
+        { ...replacementOco, state: IntentState.Approved },
+        Effect.sync(() => {
+          clearedPosts += 1
+        }),
+        clearedSetup.deps,
+      ),
+    )
+    expect(Exit.isSuccess(clearedExit)).toBe(true)
+    expect(clearedPosts).toBe(1)
+    expect(clearedSetup.riskContextCalls).toEqual([undefined])
+    expect(clearedSetup.getGrantLocks()).toBe(0)
+  })
+
+  test('partial +15% close-only OCO admits 1,250 shares alone or alongside 100-share OCO pair and rejects 1,251 shares', async () => {
+    const auth = await resolveDeployedPaperAuthority()
+    const partial1250 = makeLongOcoIntent(1250n) // 1,250 * $115 = $143,750 > $139,358
+    const overClose1251 = makeLongOcoIntent(1251n)
+    const open100Pair = makeHeldBracketPair({
+      symbol: 'NVDA',
+      shares: 100n,
+      marketPriceMicros: 100_000_000n,
+      stopLimitMicros: 96_500_000n,
+      profitLimitMicros: 115_000_000n,
+      parentId: 'nvda-partial-parent',
+    }).openOrders.map((order) => ({ ...order, orderClass: OrderClass.OneCancelsOther, status: OrderStatus.New }))
+
+    const aloneSetup = makeCloseDeps({
+      intent: partial1250,
+      account: makeAccount({ buyingPowerMicros: '0' }),
+      positions: [nvda135k],
+    })
+    let alonePosts = 0
+    const aloneExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        auth,
+        { ...partial1250, state: IntentState.Approved },
+        Effect.sync(() => {
+          alonePosts += 1
+        }),
+        aloneSetup.deps,
+      ),
+    )
+    expect(Exit.isSuccess(aloneExit)).toBe(true)
+    expect(alonePosts).toBe(1)
+
+    const pairedSetup = makeCloseDeps({
+      intent: partial1250,
+      account: makeAccount({ buyingPowerMicros: '0' }),
+      positions: [nvda135k],
+      openOrders: open100Pair,
+    })
+    let pairedPosts = 0
+    const pairedExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        auth,
+        { ...partial1250, state: IntentState.Approved },
+        Effect.sync(() => {
+          pairedPosts += 1
+        }),
+        pairedSetup.deps,
+      ),
+    )
+    expect(Exit.isSuccess(pairedExit)).toBe(true)
+    expect(pairedPosts).toBe(1)
+
+    const overSetup = makeCloseDeps({
+      intent: overClose1251,
+      account: makeAccount({ buyingPowerMicros: '0' }),
+      positions: [nvda135k],
+      openOrders: open100Pair,
+    })
+    let overPosts = 0
+    const overExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        auth,
+        { ...overClose1251, state: IntentState.Approved },
+        Effect.sync(() => {
+          overPosts += 1
+        }),
+        overSetup.deps,
+      ),
+    )
+    expect(failureTag(overExit)).toBe('CloseOnlyOrderNotReducing')
+    expect(overPosts).toBe(0)
+  })
+
+  test('emergency de-risking after >$12k gap loss and >$16,867.37 drawdown succeeds with OBSERVE+ACTIVE and via submitProtectionClose', async () => {
+    const auth = await resolveDeployedPaperAuthority()
+    const distressedAccount = makeAccount({
+      lastEquityMicros: '100000000000', // $100,000
+      equityMicros: '82000000000', // $82,000 -> $18,000 daily loss > $12,000 V8 cap
+      buyingPowerMicros: '0',
+    })
+    const peakEquityMicros = '100080975000' // $18,080.975 drawdown > $16,867.37 V8 cap
+
+    const longFlatten: Intent = {
+      schemaVersion: 'bayn.execution-intent.v5',
+      intentId: '4'.repeat(64),
+      authorityGenerationHash,
+      riskDecisionId: '6'.repeat(64),
+      strategyName: 'jev',
+      cycleId,
+      decisionHash,
+      policyHash: v8PolicyHash,
+      accountId,
+      clientOrderId: 'v60-emergency-long',
+      symbol: 'NVDA',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1350000000000',
+      limitPriceMicros: '104000000',
+      notionalLimitMicros: '140400000000', // $140,400 > $139,358
+      state: IntentState.Approved,
+      createdAt: activeAt,
+    }
+    const shortCover: Intent = {
+      schemaVersion: 'bayn.execution-intent.v5',
+      intentId: '5'.repeat(64),
+      authorityGenerationHash,
+      riskDecisionId: '6'.repeat(64),
+      strategyName: 'jev',
+      cycleId,
+      decisionHash,
+      policyHash: v8PolicyHash,
+      accountId,
+      clientOrderId: 'v60-emergency-short',
+      symbol: 'AMD',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1350000000000',
+      limitPriceMicros: '115000000',
+      notionalLimitMicros: '155250000000', // $155,250 > $139,358
+      state: IntentState.Approved,
+      createdAt: activeAt,
+    }
+
+    for (const [intent, shares, price] of [
+      [longFlatten, 1350n, 104_000_000n],
+      [shortCover, -1350n, 115_000_000n],
+    ] as const) {
+      const riskResult = evaluate({
+        intent: asPlanned(intent),
+        state: makeCloseOnlyRiskState({
+          symbol: intent.symbol,
+          shares,
+          marketPriceMicros: 100_000_000n,
+          referencePriceMicros: price,
+          expectedExecutionPriceMicros: price,
+          equityMicros: 82_000_000_000n,
+          lastEquityMicros: 100_000_000_000n,
+          peakEquityMicros: 100_080_975_000n,
+          buyingPowerMicros: 0n,
+          effectiveAuthority: Authority.Observe,
+          killState: KillState.Active,
+        }),
+        policy: v8Policy,
+      })
+      expect(Result.isSuccess(riskResult), intent.clientOrderId).toBe(true)
+      if (Result.isSuccess(riskResult)) {
+        expect(riskResult.success.decision.outcome).toBe(RiskOutcome.Approved)
+        expect(riskResult.success.decision.reasonCodes).toEqual([])
+      }
+    }
+
+    const closureIntentIds = new Set([longFlatten.intentId, shortCover.intentId])
+    for (const [intent, positions] of [
+      [longFlatten, [nvda135k]],
+      [shortCover, [amdShort135k]],
+    ] as const) {
+      const setup = makeCloseDeps({
+        intent,
+        account: distressedAccount,
+        positions,
+        peakEquityMicros,
+        closureIntentIds,
+      })
+      let posts = 0
+      const exit = await Effect.runPromiseExit(
+        authorizeFinalBrokerSubmit(
+          auth,
+          { ...intent, state: IntentState.Approved },
+          Effect.sync(() => {
+            posts += 1
+          }),
+          setup.deps,
+        ),
+      )
+      expect(Exit.isSuccess(exit), intent.clientOrderId).toBe(true)
+      expect(posts).toBe(1)
+      expect(setup.riskContextCalls).toEqual([undefined])
+      expect(setup.getGrantLocks()).toBe(0)
+    }
+
+    const proofId = '9'.repeat(64)
+    const proofReadResult = <A>(value: A) => ({
+      value,
+      evidence: {
+        requestId: 'v60-triple-risk-fence-test',
+        status: 200,
+        contentHash: '4'.repeat(64),
+        observedAt: activeAt,
+      },
+    })
+    const protectionProof = {
+      _tag: 'VerifiedProtectionRelease' as const,
+      command: {
+        intentId: longFlatten.intentId,
+        accountId,
+        brokerOrderId: 'released-order-1',
+        requestedAt: closeObservedAt,
+      },
+      acceptedAt: closeObservedAt,
+      checkedAt: activeAt,
+      root: proofReadResult(makeOrder({ symbol: 'NVDA', status: OrderStatus.Canceled })),
+      account: proofReadResult(distressedAccount),
+      openOrders: proofReadResult([] as readonly Order[]),
+      positions: proofReadResult([nvda135k]),
+    } satisfies typeof VerifiedProtectionReleaseSchema.Type
+    const pcSetup = makeCloseDeps({
+      intent: longFlatten,
+      account: distressedAccount,
+      positions: [nvda135k],
+      peakEquityMicros,
+      closureIntentIds,
+      protectionProof,
+    })
+    let brokerPosts = 0
+    const program = Result.getOrThrow(
+      makeExecutionProgram(auth, {
+        ...pcSetup.deps,
+        brokerMutation: {
+          cancel: () => Effect.die('unused'),
+          submit: (submitted) => {
+            brokerPosts += 1
+            return Effect.succeed({
+              requestHash: pcSetup.getStartedRequestHash(),
+              brokerOrderId: 'accepted-close-1',
+              order: makeOrder({
+                brokerOrderId: 'accepted-close-1',
+                clientOrderId: submitted.clientOrderId,
+                symbol: submitted.symbol,
+                side: BrokerOrderSide.Sell,
+                orderClass: OrderClass.Simple,
+                orderType: BrokerOrderType.Limit,
+                timeInForce: BrokerTimeInForce.Day,
+                status: OrderStatus.New,
+                extendedHours: true,
+                quantityAtoms: submitted.quantityAtoms,
+                filledQuantityAtoms: '0',
+                limitPriceMicros: submitted.limitPriceMicros,
+                observedAt: activeAt,
+              }),
+              evidence: {
+                requestId: 'pc-submit-test',
+                status: 200,
+                contentHash: 'b'.repeat(64),
+                observedAt: activeAt,
+              },
+            })
+          },
+        },
+      }),
+    )
+    const pcExit = await Effect.runPromiseExit(
+      program.submitProtectionClose(
+        {
+          proofId,
+          submitExpiresAt: '2026-12-29T18:00:00.000Z',
+          bind: Effect.void,
+          intent: { ...longFlatten, state: IntentState.Approved },
+          riskDecisionId: '6'.repeat(64),
+          approvedAt: activeAt,
+        },
+        0,
+      ),
+    )
+    expect(Exit.isSuccess(pcExit)).toBe(true)
+    expect(brokerPosts).toBe(1)
+    expect(pcSetup.riskContextCalls).toEqual([undefined])
+    expect(pcSetup.getGrantLocks()).toBe(0)
+  })
+
+  test('explicit persistedGrant preserves hardCloseLimits on v60 for both order notional and daily loss caps', async () => {
+    const readGrantCalls: string[] = []
+    const { authority, grant } = await resolveGrantedSandboxAuthority(
+      {
+        ...v8Limits,
+        maxOrderNotionalMicros: '139358000000', // $139,358
+        maxDailyLossMicros: '12000000000', // $12,000
+      },
+      readGrantCalls,
+    )
+    expect(readGrantCalls).toEqual([grant.grantHash])
+
+    // 1. +15% OCO safety TP ($155,250) exceeds grant maxOrderNotionalMicros ($139,358) -> denied
+    const oco155k = makeLongOcoIntent(1350n)
+    const ocoSetup = makeCloseDeps({
+      intent: oco155k,
+      account: makeAccount({ buyingPowerMicros: '0' }),
+      positions: [nvda135k],
+      lockGrant: () => Effect.succeed(grantedCapitalAuthority(grant)),
+    })
+    let ocoPosts = 0
+    const ocoExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        authority,
+        { ...oco155k, state: IntentState.Approved },
+        Effect.sync(() => {
+          ocoPosts += 1
+        }),
+        ocoSetup.deps,
+      ),
+    )
+    expect(failureTag(ocoExit)).toBe('OrderNotionalLimitExceeded')
+    expect(ocoPosts).toBe(0)
+    expect(ocoSetup.getGrantLocks()).toBe(1)
+
+    // 2. Emergency de-risking after $18,000 gap loss (> $12,000 grant cap) even with $50k notional -> denied
+    const smallClose: Intent = {
+      schemaVersion: 'bayn.execution-intent.v5',
+      intentId: '7'.repeat(64),
+      authorityGenerationHash,
+      riskDecisionId: '6'.repeat(64),
+      strategyName: 'jev',
+      cycleId,
+      decisionHash,
+      policyHash: v8PolicyHash,
+      accountId,
+      clientOrderId: 'v60-grant-loss-close',
+      symbol: 'NVDA',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '500000000000', // 500 shares @ $100 = $50,000
+      limitPriceMicros: '100000000',
+      notionalLimitMicros: '50000000000',
+      state: IntentState.Approved,
+      createdAt: activeAt,
+    }
+    const lossSetup = makeCloseDeps({
+      intent: smallClose,
+      account: makeAccount({
+        lastEquityMicros: '100000000000',
+        equityMicros: '82000000000', // $18,000 daily loss > $12,000
+        buyingPowerMicros: '0',
+      }),
+      positions: [nvda135k],
+      closureIntentIds: new Set([smallClose.intentId]),
+      lockGrant: () => Effect.succeed(grantedCapitalAuthority(grant)),
+    })
+    let lossPosts = 0
+    const lossExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        authority,
+        smallClose,
+        Effect.sync(() => {
+          lossPosts += 1
+        }),
+        lossSetup.deps,
+      ),
+    )
+    expect(failureTag(lossExit)).toBe('DailyLossLimitExceeded')
+    expect(lossPosts).toBe(0)
+    expect(lossSetup.getGrantLocks()).toBe(1)
+
+    // 3. Exact boundary: $139,358 notional and exact $12,000 daily loss -> admitted
+    const exactClose: Intent = {
+      ...smallClose,
+      intentId: '8'.repeat(64),
+      clientOrderId: 'v60-grant-exact-boundary',
+      quantityAtoms: '1393580000000',
+      limitPriceMicros: '100000000',
+      notionalLimitMicros: '139358000000', // exact $139,358
+    }
+    const exactPos = makePosition({
+      symbol: 'NVDA',
+      side: PositionSide.Long,
+      quantityAtoms: '1393580000000',
+      averageEntryPriceMicros: '100000000',
+      costBasisMicros: '139358000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '139358000000',
+    })
+    const exactSetup = makeCloseDeps({
+      intent: exactClose,
+      account: makeAccount({
+        lastEquityMicros: '100000000000',
+        equityMicros: '88000000000', // exact $12,000 daily loss
+        buyingPowerMicros: '0',
+      }),
+      positions: [exactPos],
+      closureIntentIds: new Set([exactClose.intentId]),
+      lockGrant: () => Effect.succeed(grantedCapitalAuthority(grant)),
+    })
+    let exactPosts = 0
+    const exactExit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        authority,
+        exactClose,
+        Effect.sync(() => {
+          exactPosts += 1
+        }),
+        exactSetup.deps,
+      ),
+    )
+    expect(Exit.isSuccess(exactExit)).toBe(true)
+    expect(exactPosts).toBe(1)
+    expect(exactSetup.getGrantLocks()).toBe(1)
   })
 })
