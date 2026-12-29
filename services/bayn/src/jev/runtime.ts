@@ -14,6 +14,7 @@ import {
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
+  usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
@@ -511,7 +512,10 @@ export const loadNativeEntryObservation = <E, R>(
               shortSymbolSet.add(symbol)
             }
           }
-          if (needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers) {
+          if (
+            usesXenonJevSystemOneFilter(input.protocol) &&
+            (needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
+          ) {
             const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
