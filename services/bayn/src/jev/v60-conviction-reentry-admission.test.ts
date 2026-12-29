@@ -902,6 +902,37 @@ describe('V60 upstream stopped and reentry suppression', () => {
     }
   })
 
+  test('an unfinished close cannot look like a first entry, even when the final fill lands at the observation cut', async () => {
+    const fixture = makeFixture({ minute: 90, shortAllowed: false })
+    const planned = Result.getOrThrow(xenonEntryOrdersWithFeatures(fixture.owned.verified, { graceMinutes: 2 }))
+    const { symbol, side } = planned[0]!.order
+    const [open, close] = makeGrossWinNetLossFills({
+      symbol,
+      side,
+      accountId: fixture.accountId,
+      openedAt: minuteIso(20),
+      closedAt: minuteIso(90),
+    })
+    const partial = { ...close!, quantityAtoms: (99n * quantityScale).toString() }
+    const last = { ...close!, fillId: 'last', quantityAtoms: quantityScale.toString(), occurredAt: fixture.observedAt }
+    for (const sessionFills of [
+      [open!, partial],
+      [last, partial, open!],
+    ]) {
+      const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)), { sessionFills })
+      expect(batch.calledSymbols).not.toContain(symbol)
+      expect(batch.calledSymbols).toContain(planned[1]!.order.symbol)
+      const target = Result.getOrThrow(decideJevEntry(batch.evidence, { sessionFills }))
+      expect(target.selectedSymbols).not.toContain(symbol)
+      expect(target.selectedSymbols).toHaveLength(1)
+      expect(
+        Result.isSuccess(
+          Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(target))),
+        ),
+      ).toBe(true)
+    }
+  })
+
   test('winning own side unaffected, opposite side blocked after win, 3rd entry blocked after 2 wins', async () => {
     const longProbe = makeFixture({ minute: 90, shortAllowed: false })
     const longPlanned = Result.getOrThrow(xenonEntryOrdersWithFeatures(longProbe.owned.verified, { graceMinutes: 2 }))
