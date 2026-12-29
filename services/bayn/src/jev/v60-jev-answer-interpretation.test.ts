@@ -573,7 +573,12 @@ describe('executable funding, receipt, hedge, and no-bypass validations', () => 
       }),
     )
     expect(hedgeVetoTarget.selectedSymbols).toEqual([])
-    expect(hedgeVetoTarget.entryPlanRejections[hedgeSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+    for (const candidate of hedgeVeto.plan.candidates) {
+      if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+      expect(hedgeVetoTarget.entryPlanRejections[candidate.symbol]).toBe(
+        candidate.symbol === hedgeSym ? 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' : 'NO_FUNDED_CANDIDATES',
+      )
+    }
 
     const dirSym = strong.plan.candidates.find(
       (c) => c.status === JevCandidatePlanStatus.Requested && c.symbol !== hedgeSym,
