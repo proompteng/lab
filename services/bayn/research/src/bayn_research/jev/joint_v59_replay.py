@@ -81,7 +81,7 @@ from bayn_research.jev.xenon_unseen_regime import (
     load_sip_1m_pre2026_sessions,
 )
 
-SCHEMA_VERSION = "bayn.joint-v59-replay.v1"
+SCHEMA_VERSION = "bayn.joint-v59-replay.v2"
 REFERENCE_EQUITY_USD = 93_005.28
 ESTIMATED_JEV_BILL_4D_USD = 0.012993
 ESTIMATED_JEV_COST_PER_SESSION_USD = ESTIMATED_JEV_BILL_4D_USD / 4.0
@@ -373,7 +373,7 @@ def builtin_contenders() -> list[ContenderSpec]:
         # Baseline (production parity: 4x Reg-T DTBP capped by v56/V7/#17765)
         ContenderSpec(
             id="B0_V59_LIVE",
-            description="Current live v59 parity: rolling P2, clamped touch, base exits, seq 1-ord/m grace=2, 4x DTBP",
+            description="Frozen v59: rolling P2, clamped touch, base exits, seq 1-ord/m grace=2, 4x DTBP",
             rolling_gate="current",
             entry_execution="clamped_touch",
             exit_policy="base",
@@ -630,12 +630,27 @@ def load_contenders(path_arg: str | None) -> list[ContenderSpec]:
             specs.append(ContenderSpec.from_dict(raw))
     else:
         raise FileNotFoundError(f"Contenders path not found: {p}")
+    _validate_contenders(specs)
+    return specs
+
+
+def _validate_contenders(specs: Sequence[ContenderSpec]) -> None:
+    if not specs:
+        raise ValueError("At least one contender is required")
+    pinned = {c.id: c for c in builtin_contenders()}
     seen: set[str] = set()
     for spec in specs:
         if spec.id in seen:
             raise ValueError(f"Duplicate ContenderSpec id: {spec.id!r}")
         seen.add(spec.id)
-    return specs
+        reference = pinned.get(spec.id)
+        if reference and spec != replace(reference, description=spec.description, source=spec.source):
+            raise ValueError(f"Cannot change the policy of pinned contender {spec.id!r}")
+
+
+def _validate_hft_latency(latency_ms: int) -> None:
+    if isinstance(latency_ms, bool) or not isinstance(latency_ms, int) or latency_ms < 0:
+        raise ValueError("HFT latency must be a non-negative integer in milliseconds")
 
 
 # ---------------------------------------------------------------------------
@@ -1486,6 +1501,7 @@ def replay_joint_1m(
     hft_latency_ms: int = rxe.HFT_LATENCY_MS,
 ) -> JointReplayResult:
     """Strictly causal inline chronological joint replay on 1m (+ optional 5s HFT) panels."""
+    _validate_hft_latency(hft_latency_ms)
     rxe._validate_strictly_increasing_sessions(sessions)
     if (q_panels is None) != (t_panels is None):
         raise ValueError("HFT replay requires both quote and trade panels")
@@ -2310,8 +2326,7 @@ def summarize_result(
     hmap = _daily_net_series(res, headline_bps)
     arr = np.array([hmap[d] for d in complete_dates], dtype=float) if complete_dates else np.zeros(0)
     worst_day = float(arr.min()) if len(arr) else 0.0
-    ex3 = float(np.sort(arr)[:-3].mean()) if len(arr) > 3 else (float(arr.mean()) if len(arr) else 0.0)
-    ex5 = float(np.sort(arr)[:-5].mean()) if len(arr) > 5 else (float(arr.mean()) if len(arr) else 0.0)
+    by_return = np.sort(arr)
     dd = rxe.max_drawdown_usd(arr.tolist()) if len(arr) else 0.0
     traded_days = sum(1 for d in complete_dates if res.daily_trades[d] > 0)
     mean_turn = float(np.mean([res.daily_turnover[d] for d in complete_dates])) if complete_dates else 0.0
@@ -2373,7 +2388,7 @@ def summarize_result(
             "multipleVsBase": round(cand_mean / base_mean, 3) if base_mean > 0.0 else None,
         }
 
-    return {
+    coverage = {
         "contenderId": res.contender_id,
         "panel": res.panel,
         "openingFillPolicy": res.opening_fill_policy,
@@ -2382,20 +2397,23 @@ def summarize_result(
         "eligibleSessions": n_elig,
         "completeSessions": n_comp,
         "incompleteSessions": len(res.incomplete_sessions),
-        "tradedSessions": traded_days,
-        "trades": len(res.trades),
         "entryAttempts": res.entry_attempts,
         "entryFills": res.entry_fills,
         "fillRate": round(res.entry_fills / res.entry_attempts, 4) if res.entry_attempts > 0 else None,
         "unpricedExits": res.unpriced_exits,
+        "bindingCounts": res.binding_counts,
+    }
+    economics = {
+        "tradedSessions": traded_days,
+        "trades": len(res.trades),
         "meanGrossPerDayUsd": round(mean_gross, 2),
         "meanFeesPerDayUsd": round(mean_fees, 2),
         "meanTurnoverPerDayUsd": round(mean_turn, 2),
         "costGrid": cost_stats,
         "maxDrawdownUsdAt3bp": round(dd, 2),
         "worstDayUsdAt3bp": round(worst_day, 2),
-        "exBest3PerDayUsdAt3bp": round(ex3, 2),
-        "exBest5PerDayUsdAt3bp": round(ex5, 2),
+        "exBest3PerDayUsdAt3bp": round(float(by_return[:-3].mean()), 2) if n_comp > 3 else None,
+        "exBest5PerDayUsdAt3bp": round(float(by_return[:-5].mean()), 2) if n_comp > 5 else None,
         "topSymbol": top_sym,
         "topSymbolUsdAt3bp": round(top_sym_usd, 2),
         "losoMinPerDayUsdAt3bp": round(loso_min, 2),
@@ -2416,9 +2434,10 @@ def summarize_result(
             k: {"trades": int(dir_cnt[k]), "netPerDayUsd": round(dir_pnl[k] / max(n_comp, 1), 2)}
             for k in sorted(dir_pnl)
         },
-        "bindingCounts": res.binding_counts,
         "pairedDeltaAt3bp": paired_delta,
     }
+    # An unpriceable session is neither an idle day nor a breakeven observation.
+    return coverage | (economics if n_comp else dict.fromkeys(economics))
 
 
 def compute_interaction_deltas(
@@ -2754,7 +2773,12 @@ def eval_bayn_confirmed_diagnostic(confirmed_dir: Path) -> dict[str, Any]:
             )
     n_days = len(control_rows)
     total_net = sum(r["netUsd"] for r in control_rows)
-    avg_net = total_net / n_days if n_days else 0.0
+    expected = {f"2026-12-{day}" for day in (21, 22, 23, 24, 28)}
+    if n_days != len(expected) or {r["date"] for r in control_rows} != expected:
+        raise ValueError("Confirmed ledger must cover each of Dec 21-24 and 28 exactly once")
+    if not all(math.isfinite(r["netUsd"]) for r in control_rows):
+        raise ValueError("Confirmed ledger contains non-finite net returns")
+    avg_net = total_net / n_days
     curr_rows = [r for r in control_rows if r["protocol"] == "f6b0f64f3302"]
     curr_total = sum(r["netUsd"] for r in curr_rows)
     curr_avg = curr_total / len(curr_rows) if curr_rows else None
@@ -2867,31 +2891,36 @@ def verify_causality_invariance(
 
 
 def render_joint_markdown(report: Mapping[str, Any]) -> str:
+    check = report.get("causalityCheck", {})
+    if check.get("skipped", not check):
+        status = "SKIPPED"
+    elif check.get("passed") is False:
+        status = "FAIL"
+    elif check.get("passed") is not True or not check.get("earlyEntriesCount"):
+        status = "INCONCLUSIVE"
+    else:
+        status = "PASS"
     lines: list[str] = [
         "# Bayn Jev/Xenon v59 Joint Replay & Falsification Control Sheet",
         "",
-        f"- **Schema**: `{report['schemaVersion']}` | **Generated**: `{report['generatedAt']}`",
+        f"- **Schema**: `{report['schemaVersion']}`",
         (
-            "- **Capital & Risk Envelope (UNCHANGED)**: `$93,005.28`, `1.0x` long cash, "
+            "- **Replay assumptions**: `$93,005.28`, per-contender buying power, "
             "`1.5x` short collateral, `v56PortfolioRiskPolicy` (`4` pos, `2.5x` gross, `1.667x` net, "
             "`375bp` open risk, `2`/cluster/dir, `400bp` DD halt), `bayn.execution-risk-policy.v7` + "
             "`#17765` bracket-risk fence (`$232,264` gross, `$154,873` net, `$139,358` order, "
             "`$4,000` daily loss, `$10,000` DD)."
         ),
-        (
-            "- **Verified 5-Date Control Ledger (diagnostic only, NOT unseen)**: Dec 21,22,23,24,28 total "
-            "**`$608.874998083`** (`$121.775/d` mixed-version avg, 3x reference **`$365.3249988498/d`**). "
-            "Current protocol `f6b0f64f3302` (Dec 24 & 28 only): **`-$30.12147/d`** "
-            "(ratio invalid on nonpositive base; use paired same-policy `B0` net delta)."
-        ),
-        f"- **Causality Self-Test**: `{'PASS' if report.get('causalityCheck', {}).get('passed') else 'FAIL'}`",
+        f"- **Causality Self-Test** (DEV reference only) `{status}` "
+        f"(`{check.get('checkedDate', 'unavailable')}`, "
+        f"early entries `{check.get('earlyEntriesCount', 'unavailable')}`)",
         "",
         "## 1. Contender Interface & Controls (Drop-In Ready)",
         "",
         "Feed contenders as JSON file(s) matching `ContenderSpec` to `/tmp/bayn-contenders/` and rerun:",
         "",
         "```bash",
-        "cd /workspace/lab/services/bayn/research && PYTHONPATH=src python3 -m bayn_research.jev.joint_v59_replay \\",
+        "cd services/bayn/research && PYTHONPATH=src python3 -m bayn_research.jev.joint_v59_replay \\",
         "  --contenders /tmp/bayn-contenders \\",
         "  --panels DEV_SIP_1M_2024_2025,CHRON_SIP_1M_2026,CHRON_HFT_5S_2026 \\",
         "  --out-json /tmp/joint-metrics.json --out-md /tmp/joint.md --out-per-date /tmp/joint-per-date.tsv",
@@ -2921,11 +2950,12 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
         "",
         "Frozen controls & falsification gates:",
         (
-            "- `B0_V59_LIVE`: exact live v59 parity control (sequential 1-order/min, grace=2, "
+            "- `B0_V59_LIVE` is the frozen v59 control before grace confirmation (sequential 1-order/min, grace=2, "
             "25bp anti-chase, clamped touch, base exits, `#17765` bracket-risk)."
         ),
         (
-            "- All comparisons are paired on identical complete eligible dates (including idle/loss days), "
+            "- Each return uses that contender's complete dates. Paired deltas use common complete dates "
+            "(including idle and loss days), "
             "after effective-dated SEC/CAT/TAF fees + Jev bill + `0/2/3/5/10 bp/side` cost grid."
         ),
         (
@@ -2941,13 +2971,15 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
     ]
 
     # Diagnostics section
-    if "diagnostics" in report:
+    if report.get("unavailablePanels"):
+        lines.extend(["Requested panels without input data: " + ", ".join(report["unavailablePanels"]), ""])
+    if report.get("diagnostics"):
         lines.append("## 2. Live PAPER Reconciliation & Diagnostics (NOT Promotion Evidence)")
         lines.append("")
         d21 = report["diagnostics"].get("DIAG_DEC21_24_1S")
         if d21:
             lines.append(
-                f"- **Dec 21-24 (`/tmp/bayn-current`)**: `{d21['roundTrips']}` RTs across 4 eligible dates, "
+                f"- **Dec 21-24**: `{d21['roundTrips']}` trips across {d21['eligibleSessions']} eligible dates, "
                 f"`{d21['validJevAnswers']}` Jev answers, `{d21['intentCount']}` intents, "
                 f"orders `{d21['orderOutcomes']}`. Actual gross `${d21['actualGrossUsd']:.2f}`, "
                 f"fees `${d21['postedFeesUsd']:.2f}`, inference `${d21['inferenceUsd']:.6f}` -> "
@@ -2958,7 +2990,7 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
         d28 = report["diagnostics"].get("DIAG_DEC28_1S")
         if d28:
             lines.append(
-                f"- **Dec 28 (`/tmp/bayn-session`)**: `{d28['flatStatus']}`, `{d28['fillsCount']}` fills, 6 trades. "
+                f"- **Dec 28**: `{d28['flatStatus']}`, `{d28['fillsCount']}` fills, `{len(d28['trades'])}` trades. "
                 f"Actual gross **`${d28['actualGrossUsd']:.2f}`** (flat.psv `${d28['flatReportedGrossUsd']:.2f}`). "
                 f"Stop-to-flat risk gap: **`{d28['minStopToFlatSec']:.2f}s`-`{d28['maxStopToFlatSec']:.2f}s`**. "
                 f"EPL50 quote trace delta gross: **`${d28['epl50DeltaGrossUsd']:+.2f}`**."
@@ -2970,10 +3002,10 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             cur_avg = dc["currentProtocolAvgNetPerDayUsd"]
             cur_avg_str = f"${cur_avg:.5f}/d" if cur_avg is not None else "unavailable"
             lines.append(
-                f"- **Verified 5-Date Ledger & Dec 28 Bound Answers (`/tmp/bayn-confirmed`)**: "
+                f"- **5-Date Ledger & Dec 28 Bound Answers**: "
                 f"`{dc['eligibleSessions']}` sessions net **`${dc['total5dNetUsd']:.9f}`** "
                 f"(`${dc['avg5dNetPerDayUsd']:.3f}/d`, 3x ref `{ref_3x_str}`), "
-                f"current `{dc['currentProtocol']}` (`{dc['currentProtocolSessions']}`d): "
+                f"Dec 28 protocol `{dc['currentProtocol']}` (`{dc['currentProtocolSessions']}`d): "
                 f"**`{cur_avg_str}`** "
                 f"(multiple valid: `{dc['currentProtocolMultipleValid']}`). "
                 f"Dec 28 Jev answers: `{dc['dec28JevAnswersTotal']}` (`{dc['dec28JevBoundCount']}` bound, "
@@ -2985,7 +3017,7 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
         lines.append("")
 
     # Main panels
-    lines.append("## 3. Joint Replay Matrix Across Panels (Paired Net USD/Session @ 3bp/side)")
+    lines.append("## 3. Joint Replay Matrix Across Panels (Net USD/Session)")
     lines.append("")
     for pname, pdata in report.get("panels", {}).items():
         if pname == "DEV_SIP_5M_2016_2023":
@@ -2993,7 +3025,10 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             lines.append("| Variant | Complete/Total | Trades | Gross $/d | Net@3bp $/d | SR@3bp | Pos Years |")
             lines.append("|---|---:|---:|---:|---:|---:|---:|")
             for vid, v in pdata.items():
-                comp = max(v["completeSessions"], 1)
+                comp = v["completeSessions"]
+                if not comp:
+                    lines.append(f"| `{vid}` | 0/{v['sessions']} | No complete sessions |" + " — |" * 4)
+                    continue
                 g_d = v["grossUsd"] / comp
                 n_d = v["netUsdAt3bp"] / comp
                 lines.append(
@@ -3024,18 +3059,25 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
                 cid_label += " [grace confirmed]"
             if s.get("sizingPolicy") == "rolling_signal_strength":
                 cid_label += " [signal sized]"
+            if not s["completeSessions"]:
+                lines.append(
+                    f"| `{cid_label}` | 0/{s['eligibleSessions']} | No complete sessions | {f_str} |" + " — |" * 12
+                )
+                continue
+            ex3 = s["exBest3PerDayUsdAt3bp"]
+            ex3_str = f"{ex3:+.2f}" if ex3 is not None else "—"
             lines.append(
                 f"| `{cid_label}` | {s['completeSessions']}/{s['eligibleSessions']} | {s['trades']} | {f_str} | "
                 f"{cg['0']['meanPerDayUsd']:+.2f} | {cg['2']['meanPerDayUsd']:+.2f} | "
                 f"**{cg['3']['meanPerDayUsd']:+.2f}** | {cg['5']['meanPerDayUsd']:+.2f} | "
                 f"{d_str} | {p_str} | {cg['3']['sharpe']:+.2f} | {s['maxDrawdownUsdAt3bp']:.0f} | "
-                f"{s['exBest3PerDayUsdAt3bp']:+.2f} | {s['losoMinPerDayUsdAt3bp']:+.2f} | "
+                f"{ex3_str} | {s['losoMinPerDayUsdAt3bp']:+.2f} | "
                 f"{s['p95BpUtil'] * 100:.1f}% | {s['p95RiskUtilBps']:.0f} |"
             )
         lines.append("")
         # Binding constraints & sleeve breakdown for B0
         b0 = summaries.get("B0_V59_LIVE")
-        if b0:
+        if b0 and b0["completeSessions"]:
             lines.append(f"**B0_V59_LIVE Binding Constraints (`{pname}`)**: `{b0['bindingCounts']}`")
             lines.append(
                 f"**B0_V59_LIVE Sleeves @3bp**: `{b0['sleeveBreakdownAt3bp']}` | "
@@ -3086,7 +3128,9 @@ def _write_per_date_tsv(results: Sequence[JointReplayResult], out_path: Path) ->
         for res in results:
             inc = set(res.incomplete_sessions)
             for d in res.dates:
-                ok = d not in inc
+                if d in inc:
+                    w.writerow([res.panel, res.contender_id, d, "0", *([""] * 10)])
+                    continue
                 g = res.daily_gross[d]
                 f = res.daily_fees[d]
                 t = res.daily_turnover[d]
@@ -3095,14 +3139,14 @@ def _write_per_date_tsv(results: Sequence[JointReplayResult], out_path: Path) ->
                         res.panel,
                         res.contender_id,
                         d,
-                        "1" if ok else "0",
+                        "1",
                         res.daily_trades[d],
                         f"{g:.4f}",
                         f"{f:.4f}",
                         f"{t:.4f}",
-                        f"{g - f - t * 0.0002 - ESTIMATED_JEV_COST_PER_SESSION_USD:.4f}" if ok else "",
-                        f"{g - f - t * 0.0003 - ESTIMATED_JEV_COST_PER_SESSION_USD:.4f}" if ok else "",
-                        f"{g - f - t * 0.0005 - ESTIMATED_JEV_COST_PER_SESSION_USD:.4f}" if ok else "",
+                        f"{g - f - t * 0.0002 - ESTIMATED_JEV_COST_PER_SESSION_USD:.4f}",
+                        f"{g - f - t * 0.0003 - ESTIMATED_JEV_COST_PER_SESSION_USD:.4f}",
+                        f"{g - f - t * 0.0005 - ESTIMATED_JEV_COST_PER_SESSION_USD:.4f}",
                         f"{res.daily_peak_gross_util[d]:.4f}",
                         f"{res.daily_peak_bp_util[d]:.4f}",
                         f"{res.daily_peak_risk_util[d]:.2f}",
@@ -3178,13 +3222,16 @@ def run_joint_study(
     confirmed_dir: Path = DEFAULT_CONFIRMED_DIR,
     hft_latency_ms: int = rxe.HFT_LATENCY_MS,
 ) -> tuple[dict[str, Any], list[JointReplayResult]]:
+    want = set(panels)
+    if not want or len(want) != len(panels) or want.difference(ALL_PANELS):
+        raise ValueError(f"Select one or more distinct known panels from {ALL_PANELS}, got {panels}")
+    _validate_contenders(contenders)
+    _validate_hft_latency(hft_latency_ms)
     digests = rxe.verify_vaults(compound_vault, hft_vault)
     panel_outputs: dict[str, Any] = {}
     all_results: list[JointReplayResult] = []
     diagnostics: dict[str, Any] = {}
-    causality: dict[str, Any] = {"passed": True, "skipped": True}
-
-    want = set(panels)
+    causality: dict[str, Any] = {"passed": None, "skipped": True}
 
     # Diagnostic live-PAPER panels
     if "DIAG_DEC21_24_1S" in want and current_dir.is_dir():
@@ -3316,7 +3363,7 @@ def run_joint_study(
 
     report: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
-        "generatedAt": "2026-12-29T00:00:00Z",  # Fixed for byte determinism across reruns
+        "unavailablePanels": sorted(want - panel_outputs.keys() - diagnostics.keys()),
         "referenceEquityUsd": REFERENCE_EQUITY_USD,
         "headlineCostBps": HEADLINE_COST_BPS,
         "hftLatencyMs": hft_latency_ms,
@@ -3349,7 +3396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     contenders = load_contenders(args.contenders)
-    panels = [p.strip() for p in args.panels.split(",") if p.strip()]
+    panels = [p.strip() for p in args.panels.split(",")]
     report, results = run_joint_study(
         contenders=contenders,
         panels=panels,
@@ -3360,7 +3407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         confirmed_dir=args.confirmed_dir,
         hft_latency_ms=args.hft_latency_ms,
     )
-    json_bytes = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    json_bytes = (json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_bytes(json_bytes)
     args.out_md.parent.mkdir(parents=True, exist_ok=True)
