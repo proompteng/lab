@@ -599,6 +599,7 @@ export const compileObserveStrategyDecision = <R>(
         resolveCausalSessionClosedRoundTrips({
           sessionDate: refreshedSessionDate,
           cutoffAt: pricingAt,
+          feeModel: protocol.executionModel,
           ...(reconciliation.sessionFills === undefined ? {} : { sessionFills: reconciliation.sessionFills }),
           ...(reconciliation.sessionClosedRoundTrips === undefined
             ? {}

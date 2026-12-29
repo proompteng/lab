@@ -1,9 +1,12 @@
 import { Result, Schema } from 'effect'
 
+import { cryptoMaximumTakerFeeBps, type CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { compareCodePoint } from '../compare'
 import { type Fill, OrderSide } from '../execution/contracts'
+import type { ExecutionModel } from '../execution-model-contract'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import {
@@ -13,9 +16,13 @@ import {
   SymbolSchema,
   UtcSourceTimestampSchema,
 } from '../schemas'
+import { calculateSessionFees, type FeeInput } from '../strategy/execution-model/fees'
+import { intradayExecutionModel } from '../strategy/intraday-market'
 import { accountTradingDate } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
 import { jevProtocolDescriptor } from './protocol-registry'
+
+export type SessionReentryFeeModel = Pick<ExecutionModel, 'fees'>
 
 export const SESSION_REENTRY_POLICY_SCHEMA_VERSION = 'bayn.jev-session-reentry-policy.v1' as const
 
@@ -155,21 +162,74 @@ const parseBigIntStrict = (value: string): bigint | null => {
 const fail = (message: string): Result.Result<never, SessionReentryError> =>
   Result.fail({ _tag: 'SessionReentryError', message })
 
+interface RoundTripFeeLeg {
+  readonly brokerOrderId: string
+  readonly symbol: string
+  readonly side: 'buy' | 'sell'
+  readonly quantityAtoms: bigint
+  readonly notionalMicros: bigint
+}
+
+const buildRoundTripFeeInputs = (legs: readonly RoundTripFeeLeg[]): readonly FeeInput[] => {
+  const equityByOrderSide = new Map<
+    string,
+    { symbol: string; side: 'buy' | 'sell'; quantityAtoms: bigint; notionalMicros: bigint }
+  >()
+  const feeInputs: FeeInput[] = []
+  for (const leg of legs) {
+    if (instrumentMarket(leg.symbol) === MarketKind.Equity) {
+      const key = `${leg.brokerOrderId}\0${leg.side}`
+      const existing = equityByOrderSide.get(key)
+      if (existing === undefined) {
+        equityByOrderSide.set(key, {
+          symbol: leg.symbol,
+          side: leg.side,
+          quantityAtoms: leg.quantityAtoms,
+          notionalMicros: leg.notionalMicros,
+        })
+      } else {
+        existing.quantityAtoms += leg.quantityAtoms
+        existing.notionalMicros += leg.notionalMicros
+      }
+    } else {
+      feeInputs.push({
+        symbol: leg.symbol,
+        side: leg.side,
+        quantityAtoms: leg.quantityAtoms,
+        notionalMicros: leg.notionalMicros,
+      })
+    }
+  }
+  for (const aggregated of equityByOrderSide.values()) {
+    feeInputs.push(aggregated)
+  }
+  return feeInputs
+}
+
 /**
  * Derive completed flat-to-flat round trips per symbol from reconciled broker fills
  * during `sessionDate` (optionally capped strictly before `asOf` for causal evaluation).
  *
  * Each fill's notional is rounded half-up to micros before summing signed cashflows
- * (matching `accounting/domain.ts` and `tools/multi-account-daily-sleeves/reentry.ts`).
- * Partial fills accumulate until net position returns strictly to `0n`; still-open
- * positions and zero-quantity records are not emitted. A fill sequence that flips
- * directly across zero or repeats a `fillId` fails closed.
+ * (matching `accounting/domain.ts`). Because broker `FILL` observations carry
+ * `feeMicros: '0'` and equity `FEE` activities post session-aggregated next morning,
+ * each closed round trip applies the repository-approved effective-dated execution fee
+ * model (`calculateSessionFees`) with `max(explicitFeeMicros, modeledFeeMicros)`.
+ * Equity partial fills sharing `(brokerOrderId, side)` are aggregated before fee
+ * calculation so per-order TAF caps are applied once per order. Missing or unsupported
+ * fee evidence fails closed. Partial fills accumulate until net position returns
+ * strictly to `0n`; still-open positions and zero-quantity records are not emitted.
+ * A fill sequence that flips directly across zero or repeats a `fillId` fails closed.
  */
 export const deriveSessionClosedRoundTrips = (input: {
   readonly fills: readonly Fill[]
   readonly sessionDate: string
   readonly asOf?: string
+  readonly feeModel?: SessionReentryFeeModel
+  readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
 }): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
+  const feeModel = input.feeModel ?? intradayExecutionModel
+  const takerFeeBps = input.cryptoTakerFeeBps ?? cryptoMaximumTakerFeeBps
   const seenFillIds = new Set<string>()
   const fillsBySymbol = new Map<string, Fill[]>()
 
@@ -178,6 +238,10 @@ export const deriveSessionClosedRoundTrips = (input: {
       return fail(`Duplicate fillId in session round-trip derivation: ${fill.fillId}`)
     }
     seenFillIds.add(fill.fillId)
+
+    if (fill.brokerOrderId.trim().length === 0) {
+      return fail(`Missing brokerOrderId for fillId: ${fill.fillId}`)
+    }
 
     const qty = parseBigIntStrict(fill.quantityAtoms)
     const price = parseBigIntStrict(fill.priceAtoms)
@@ -206,7 +270,9 @@ export const deriveSessionClosedRoundTrips = (input: {
 
     let positionAtoms = 0n
     let openingSide: SessionReentrySide | null = null
-    let netCashMicros = 0n
+    let grossCashMicros = 0n
+    let explicitFeeMicros = 0n
+    let roundTripLegs: RoundTripFeeLeg[] = []
 
     for (const fill of symbolFills) {
       const qty = BigInt(fill.quantityAtoms)
@@ -218,12 +284,21 @@ export const deriveSessionClosedRoundTrips = (input: {
       }
       const isBuy = fill.side === OrderSide.Buy
       const signedQty = isBuy ? qty : -qty
-      const signedCash = (isBuy ? -notional.success : notional.success) - fee
+      const signedGrossCash = isBuy ? -notional.success : notional.success
+      const feeLeg: RoundTripFeeLeg = {
+        brokerOrderId: fill.brokerOrderId,
+        symbol,
+        side: isBuy ? 'buy' : 'sell',
+        quantityAtoms: qty,
+        notionalMicros: notional.success,
+      }
 
       if (positionAtoms === 0n) {
         openingSide = isBuy ? 'LONG' : 'SHORT'
         positionAtoms = signedQty
-        netCashMicros = signedCash
+        grossCashMicros = signedGrossCash
+        explicitFeeMicros = fee
+        roundTripLegs = [feeLeg]
         continue
       }
 
@@ -233,20 +308,39 @@ export const deriveSessionClosedRoundTrips = (input: {
       }
 
       positionAtoms = nextPosition
-      netCashMicros += signedCash
+      grossCashMicros += signedGrossCash
+      explicitFeeMicros += fee
+      roundTripLegs.push(feeLeg)
 
       if (positionAtoms === 0n) {
         if (openingSide === null) {
           return fail(`Missing opening side when closing position for ${symbol}`)
         }
+        const modeled = calculateSessionFees(
+          buildRoundTripFeeInputs(roundTripLegs),
+          feeModel,
+          1_000_000n,
+          takerFeeBps,
+          input.sessionDate,
+        )
+        if (Result.isFailure(modeled)) {
+          return fail(`Failed to calculate session trading fees for ${symbol}: ${modeled.failure._tag}`)
+        }
+        const modeledFeeMicros = modeled.success.totalMicros
+        if (explicitFeeMicros === 0n && modeledFeeMicros <= 0n) {
+          return fail(`Missing trading fee evidence for closed round trip on ${symbol}`)
+        }
+        const effectiveFeeMicros = explicitFeeMicros > modeledFeeMicros ? explicitFeeMicros : modeledFeeMicros
         closedTrips.push({
           symbol,
           side: openingSide,
-          netPnlMicros: netCashMicros.toString(),
+          netPnlMicros: (grossCashMicros - effectiveFeeMicros).toString(),
           closedAt: fill.occurredAt,
         })
         openingSide = null
-        netCashMicros = 0n
+        grossCashMicros = 0n
+        explicitFeeMicros = 0n
+        roundTripLegs = []
       }
     }
   }
@@ -272,6 +366,8 @@ export const resolveCausalSessionClosedRoundTrips = (input: {
   readonly sessionFills?: readonly Fill[]
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly feeModel?: SessionReentryFeeModel
+  readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
 }): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
   if (input.sessionClosedRoundTripsError !== undefined) {
     return Result.fail(input.sessionClosedRoundTripsError)
@@ -281,6 +377,8 @@ export const resolveCausalSessionClosedRoundTrips = (input: {
       fills: input.sessionFills,
       sessionDate: input.sessionDate,
       ...(input.cutoffAt === undefined ? {} : { asOf: input.cutoffAt }),
+      ...(input.feeModel === undefined ? {} : { feeModel: input.feeModel }),
+      ...(input.cryptoTakerFeeBps === undefined ? {} : { cryptoTakerFeeBps: input.cryptoTakerFeeBps }),
     }).pipe(Result.map(canonicalizeSessionClosedRoundTrips))
   }
   if (input.sessionClosedRoundTrips !== undefined) {
