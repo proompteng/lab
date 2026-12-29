@@ -1953,9 +1953,11 @@ const reproduceXenonCompatibleBatch = (
 ) =>
   Result.gen(function* () {
     const { expiresAt, schemaVersion, batchId: expectedBatchId, sessionReentry } = plan
+    // Journal and study readers have only the saved cut. Explicit admission inputs
+    // must still prove their closes rather than borrowing them from a different cut.
     const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live', {
       ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
-      ...options,
+      ...(options ?? sessionReentry),
     })
     if (live.plan.batchId === expectedBatchId) return live
     if (isJevProtocolV59(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {

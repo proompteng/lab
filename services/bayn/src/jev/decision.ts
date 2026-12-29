@@ -1277,7 +1277,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
     const history = source.plan.sessionReentry
     if (isXenonSessionReentryGateProtocol(source.observation.protocol)) {
       const resolved = yield* resolveCausalSessionReentry({
-        ...history,
+        ...(history === undefined ? {} : { sessionIncompleteSymbols: history.sessionIncompleteSymbols }),
         ...pickSessionReentrySourceOptions(options),
         brokerOrders: source.observation.portfolio.brokerState.orders,
         sessionDate: source.observation.snapshot.manifest.sessionDate,

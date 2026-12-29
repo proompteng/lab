@@ -48,6 +48,7 @@ import {
   candidateJevProtocolV60Document,
 } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
+import { reproduceJevStudyBatchEvidence } from './study-evidence'
 import { prepareJevTradingSignalBatch, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
@@ -524,6 +525,12 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
       }),
     )
     expect(replayBatch.plan.batchId).toBe(coldTarget.evidence.batchPlan.batchId)
+
+    const { observation, batchPlan } = coldTarget.evidence
+    const study = Result.getOrThrow(reproduceJevStudyBatchEvidence(observation, batchPlan))
+    expect(study.plan.batchId).toBe(batchPlan.batchId)
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(observation, batchPlan)).plan).toEqual(batchPlan)
+    expect(Result.isFailure(decideJevEntry(coldTarget.evidence))).toBe(true)
 
     const replayedTarget = Result.getOrThrow(
       decideJevEntry(coldTarget.evidence, {
