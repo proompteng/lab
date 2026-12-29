@@ -1995,6 +1995,7 @@ describe('execution with the native reconciliation cache', () => {
       message: 'broker disconnected after reconciliation',
     })
     let posts = 0
+    const disconnectedAssetBySymbol = () => Effect.fail(disconnected)
     const exit = await Effect.runPromiseExit(
       authorizeCachedFinalBrokerSubmit(
         fixture.authority,
@@ -2002,7 +2003,24 @@ describe('execution with the native reconciliation cache', () => {
         Effect.sync(() => {
           posts += 1
         }),
-        { ...deps, brokerRead: { ...deps.brokerRead, assetBySymbol: () => Effect.fail(disconnected) } },
+        {
+          ...deps,
+          brokerRead: {
+            ...deps.brokerRead,
+            assetBySymbol: disconnectedAssetBySymbol,
+            ...(deps.brokerRead.projection === undefined
+              ? {}
+              : {
+                  projection: {
+                    ...deps.brokerRead.projection,
+                    fresh: {
+                      ...deps.brokerRead.projection.fresh,
+                      assetBySymbol: disconnectedAssetBySymbol,
+                    },
+                  },
+                }),
+          },
+        },
       ),
     )
     expect(finalAuthorizationFailureTag(exit)).toBe('BrokerReadError')

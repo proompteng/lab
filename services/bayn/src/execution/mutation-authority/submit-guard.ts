@@ -71,7 +71,7 @@ export const confirmExecutionBrokerState = (
     const fresh = brokerRead.projection.fresh
     const { asset, confirmedAccount, shortConfiguration } = yield* Effect.all(
       {
-        asset: (openingShort ? fresh : brokerRead)
+        asset: fresh
           .assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
           .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause))),
         // The canonical account cut can outlive the shorter borrow eligibility window.
