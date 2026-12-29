@@ -19,7 +19,7 @@ import {
 } from '../schemas'
 import { sessionFeeBounds, type SessionEquityFee, type SessionFeeLeg } from './session-reentry-fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
-import { newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
+import { accountTradingDate, newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
@@ -286,19 +286,27 @@ const extractValidatedFills = (
   const seenFillIds = new Set<string>()
   let seenSessionAccountId: string | undefined
   const selected: ExtractedFillEntry[] = []
+  // ET midnight falls on a UTC hour boundary. Share the timezone conversion within this scan only.
+  const dateByHour = new Map<string, string>()
 
   for (const fill of input.fills) {
     if (fill.accountId.trim().length === 0) return fail('Missing accountId for session fill')
     if (input.accountId !== undefined && fill.accountId !== input.accountId) continue
-    const parsedOccurred = parseCausalInstant(fill.occurredAt)
-    if (parsedOccurred === null) return fail(`Invalid occurredAt UTC timestamp for fillId: ${fill.fillId}`)
-    if (parsedOccurred.tradingDate > input.sessionDate) continue
-    if (input.asOf !== undefined) {
+    if (!isUtcSourceTimestamp(fill.occurredAt))
+      return fail(`Invalid occurredAt UTC timestamp for fillId: ${fill.fillId}`)
+    const hour = fill.occurredAt.slice(0, 13)
+    let tradingDate = dateByHour.get(hour)
+    if (tradingDate === undefined) {
+      tradingDate = accountTradingDate(fill.occurredAt)
+      dateByHour.set(hour, tradingDate)
+    }
+    if (tradingDate > input.sessionDate) continue
+    if (input.asOf !== undefined && tradingDate === input.sessionDate) {
       const cmp = compareIntradayInstants(fill.occurredAt, input.asOf)
       if (input.asOfInclusive === true ? cmp > 0 : cmp >= 0) continue
     }
     if (fill.availableAt !== undefined) {
-      if (parseCausalInstant(fill.availableAt) === null) return fail('Invalid fill availability timestamp')
+      if (!isUtcSourceTimestamp(fill.availableAt)) return fail('Invalid fill availability timestamp')
       if (input.asOf !== undefined && compareIntradayInstants(fill.availableAt, input.asOf) > 0) continue
     }
     if (fill.fillId.trim().length === 0) return fail('Missing fillId in session fill extraction')
@@ -317,7 +325,7 @@ const extractValidatedFills = (
       return fail(`Mixed accountIds in session fills without explicit accountId: ${fill.fillId}`)
     }
 
-    selected.push({ fill, tradingDate: parsedOccurred.tradingDate })
+    selected.push({ fill, tradingDate })
   }
 
   selected.sort((left, right) => compareFillsCanonical(left.fill, right.fill))
