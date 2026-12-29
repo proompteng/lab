@@ -144,6 +144,7 @@ describe('session protective stop intent reader', () => {
     expect(compiled).toContain('native_protection_cancel_commands')
     expect(compiled).toContain('PROTECTIVE_STOP')
     expect(compiled).toContain('PROTECTION_RELEASED')
+    expect(compiled).toContain("NOT IN ('PROTECTIVE_STOP', 'PROTECTION_RELEASED')")
     expect(compiled).not.toContain('FROM intents AS intent')
     expect(params).toEqual([accountId, intentA])
   })

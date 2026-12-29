@@ -92,7 +92,7 @@ export const buildSessionProtectiveStopIntentQuery = (
             AND pi.symbol = ci.symbol
             AND NOT c.reanchor
             AND c.exit_target ->> 'reason' IS NOT NULL
-            AND c.exit_target ->> 'reason' <> 'PROTECTIVE_STOP'
+            AND c.exit_target ->> 'reason' NOT IN ('PROTECTIVE_STOP', 'PROTECTION_RELEASED')
         )
       )
     )
