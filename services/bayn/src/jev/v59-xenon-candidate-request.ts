@@ -12,7 +12,8 @@ import {
 import type { VisualBar } from './chart-evidence'
 import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
+import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
@@ -36,6 +37,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
     Schema.isMaxLength(120),
   ),
   featureInputs: Schema.Struct({
+    observedMarket: Schema.optionalKey(ObservedMarketSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -90,6 +92,12 @@ const extractXenonChartParameters = (
         (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
       ),
     )
+    if (
+      context.featureInputs.observedMarket !== undefined &&
+      (!isJevProtocolV60(input.protocol) || !context.tag.startsWith('P2_MID'))
+    ) {
+      return yield* Result.fail(new JevContractError({ message: 'Observed market facts require a v60 rolling entry' }))
+    }
     const bars = input.chartSource.bars
     if (bars.length < 1 || bars.length > 120) {
       return yield* Result.fail(

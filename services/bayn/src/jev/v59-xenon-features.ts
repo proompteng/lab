@@ -5,6 +5,7 @@ import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '..
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { ObservedMarketSchema } from './xenon-observed-market'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -231,6 +232,7 @@ const TAG_SEMANTICS: Readonly<
 })
 
 export interface XenonFeatureInputs {
+  readonly observedMarket?: typeof ObservedMarketSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -320,6 +322,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     liquidityTier: Schema.Literals(['DEEP_MEGA_CAP', 'STANDARD_LIQUID', 'THIN_SPARSE']),
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
+    observedMarket: Schema.optionalKey(ObservedMarketSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -370,6 +373,7 @@ export const buildXenonCandidateState = (
         liquidityTier: bucketXenonLiquidityTier(input.symbol, input.dvol10Usd, input.tobUsd),
         spreadCondition: bucketXenonSpreadCondition(input.spreadBps, input.wideRecovered),
         stopWidthBucket: bucketXenonStopWidth(input.stopBps),
+        ...(input.observedMarket === undefined ? {} : { observedMarket: input.observedMarket }),
       },
     }
     return yield* Schema.decodeUnknownResult(

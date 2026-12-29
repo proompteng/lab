@@ -20,6 +20,7 @@ import {
 } from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
+import { observedMarketForCandidate } from './xenon-observed-market'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
@@ -1137,6 +1138,21 @@ const buildXenonV59CandidateContext = (
     const lookbackStartMinute = Math.max(ctx.signalLookbackStartMinute, windowStartMinute)
     const entryPriceMicros = ctx.originatingBarCloseMicros
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros
+    const latestMinute = orderedMinutes.at(-1)!
+    const observedMarket =
+      ctx.observedRanking === true
+        ? observedMarketForCandidate({
+            technical: index.technicalBySymbol.get(ctx.order.symbol)?.value,
+            symbol: ctx.order.symbol,
+            windowEndMs: index.rangeEndMs,
+            observedAtMs: Date.parse(snapshot.manifest.observedAt),
+            lastBarAtMs: openMs + latestMinute * 60_000,
+            lastCloseMicros: yield* signalPriceMicros(byMinute.get(latestMinute)!.close, 'observed close').pipe(
+              Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
+            ),
+            hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
+          })
+        : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
       return yield* unavailable(`Xenon v59 candidate ${ctx.order.symbol} lacks positive entry/stop prices`)
     const context: XenonV59CandidateNumericalContext = {
@@ -1153,6 +1169,7 @@ const buildXenonV59CandidateContext = (
       originatingBarCloseMicros: ctx.originatingBarCloseMicros.toString(),
       visibleSessionVwap: visibleVwap,
       featureInputs: {
+        ...(observedMarket === undefined ? {} : { observedMarket }),
         symbol: ctx.order.symbol,
         tag: ctx.order.tag as XenonOrderTag,
         side: ctx.order.side,

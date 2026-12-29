@@ -118,6 +118,7 @@ export interface XenonSignalOptions {
 }
 
 export interface XenonCandidateFeatureContext {
+  readonly observedRanking?: true
   readonly order: XenonPlannedEnterOrder
   readonly mac: number | null
   readonly bar0Sc: number | null

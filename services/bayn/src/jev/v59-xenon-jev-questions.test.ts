@@ -1065,3 +1065,34 @@ test('applyV59BasketHedgePolicy enforces SINGLE_LEG_PER_WINDOW on P2_MID without
     }),
   )
 })
+
+test('PAPER rolling evidence changes the actual Jev request while leaving the chart and question set frozen', () => {
+  const features = makeFeatures('P2_MID_SEMI')
+  const baseline = Result.getOrThrow(buildV59XenonJevRequest({ features, pngBase64: samplePngBase64 }))
+  const observedMarket = {
+    minuteBars: 'GAPS',
+    closeVsFiveMinuteVwap: 'BELOW',
+    closeVsBollingerBands: 'INSIDE',
+    fastVsSlowEma: 'UNAVAILABLE',
+    macdVsSignal: 'UNAVAILABLE',
+  } as const
+  const observed = Result.getOrThrow(
+    buildV59XenonJevRequest({
+      features: { ...features, observedMarket },
+      pngBase64: samplePngBase64,
+    }),
+  )
+  expect(observed.requestHash).not.toBe(baseline.requestHash)
+  expect(observed.request.state.candidate.observedMarket).toEqual(observedMarket)
+  expect(observed.request.questions).toEqual(baseline.request.questions)
+  expect(observed.request.assets).toEqual(baseline.request.assets)
+  expect(lintV59XenonJevRequest(observed.request)).toEqual([])
+  const changed = Result.getOrThrow(
+    buildV59XenonJevRequest({
+      features: { ...features, observedMarket: { ...observedMarket, closeVsFiveMinuteVwap: 'ABOVE' } },
+      pngBase64: samplePngBase64,
+    }),
+  )
+  expect(changed.requestHash).not.toBe(observed.requestHash)
+  expect(baseline.request.state.candidate).not.toHaveProperty('observedMarket')
+})
