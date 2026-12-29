@@ -950,15 +950,39 @@ const stripPendingRetry = (state: ExecutionControllerState): ExecutionController
   return rest
 }
 
+const preservedPendingRetry = (
+  state: ExecutionControllerState,
+  tick: ExecutionControllerTick,
+  nextAttempt: number,
+  currentInvocationId: string,
+): ExecutionControllerState['pendingRetry'] => {
+  if (tick.sourceCatchUpRevision !== undefined) return undefined
+  const pendingRetry = state.pendingRetry
+  if (
+    pendingRetry === undefined ||
+    pendingRetry.sequence !== state.nextSequence ||
+    pendingRetry.invocationId === currentInvocationId
+  ) {
+    return undefined
+  }
+  const sameLineage = pendingRetry.retryWindowHash === tick.retryWindowHash
+  const ownedByExistingRetry = sameLineage
+    ? pendingRetry.attempt >= nextAttempt
+    : tick.retryWindowHash === undefined && pendingRetry.retryWindowHash !== undefined
+  return ownedByExistingRetry ? pendingRetry : undefined
+}
+
 const transitionTickRetry = async (
   ctx: restate.ObjectContext<ControllerObjectState>,
   event: ControllerTickRetryEvent,
+  currentState?: ExecutionControllerState | null,
 ): Promise<ControllerTickRetrySnapshot> => {
   const before = await readTickRetrySnapshot(ctx)
   const after = getNextSnapshot(controllerTickRetryMachine, before, event)
   applyTickRetryTransition(ctx, before, after)
   if (event.type === 'RETIRE_ALL') {
     await clearRecoveryWaiting(ctx)
+    cancelPendingRetry(ctx, currentState ?? null)
   }
   return after
 }
@@ -980,6 +1004,22 @@ export const executionControllerSourceCatchUpTickIdempotencyKey = (
   sourceRevision: string,
 ): string => `bayn-execution-controller-${epoch}-${sequence}-source-${sourceRevision}-${attempt}`
 
+const executionControllerScheduledTickIdempotencyKey = (
+  epoch: number,
+  sequence: number,
+  attempt: number,
+  sourceCatchUpRevision?: string,
+  retryWindowHash?: string,
+): string => {
+  if (retryWindowHash !== undefined) {
+    return executionControllerRecoveryTickIdempotencyKey(epoch, sequence, attempt, retryWindowHash)
+  }
+  if (sourceCatchUpRevision !== undefined) {
+    return executionControllerSourceCatchUpTickIdempotencyKey(epoch, sequence, attempt, sourceCatchUpRevision)
+  }
+  return executionControllerTickIdempotencyKey(epoch, sequence, attempt)
+}
+
 const makeTickScheduler =
   (servicePrefix: string | undefined) =>
   (
@@ -992,24 +1032,13 @@ const makeTickScheduler =
     retryWindowHash?: string,
     recoveryWindow?: number,
   ): restate.InvocationHandle => {
-    let idempotencyKey: string
-    if (retryWindowHash !== undefined) {
-      idempotencyKey = executionControllerRecoveryTickIdempotencyKey(
-        state.epoch,
-        state.nextSequence,
-        attempt,
-        retryWindowHash,
-      )
-    } else if (sourceCatchUpRevision !== undefined) {
-      idempotencyKey = executionControllerSourceCatchUpTickIdempotencyKey(
-        state.epoch,
-        state.nextSequence,
-        attempt,
-        sourceCatchUpRevision,
-      )
-    } else {
-      idempotencyKey = executionControllerTickIdempotencyKey(state.epoch, state.nextSequence, attempt)
-    }
+    const idempotencyKey = executionControllerScheduledTickIdempotencyKey(
+      state.epoch,
+      state.nextSequence,
+      attempt,
+      sourceCatchUpRevision,
+      retryWindowHash,
+    )
     const tick: ExecutionControllerTick = {
       schemaVersion: 'bayn.execution-controller-tick.v1',
       epoch: state.epoch,
@@ -1106,8 +1135,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
-            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' })
-            cancelPendingRetry(ctx, currentState)
+            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' }, currentState)
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -1182,8 +1210,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
-            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' })
-            cancelPendingRetry(ctx, currentState)
+            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' }, currentState)
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -1348,6 +1375,24 @@ export const makeBaynExecutionController = (
               state !== null && state.lastCompletion === undefined && state.nextSequence === state.initialSequence
             const maximumAttempts = executionControllerAdvanceMaximumAttempts(replacementFirstPass)
             if (attempt + 1 < maximumAttempts && state !== null) {
+              const nextAttempt = attempt + 1
+              const existingRetry = preservedPendingRetry(state, tick, nextAttempt, ctx.request().id)
+              if (existingRetry !== undefined) {
+                await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller advance will retry', {
+                  controllerKey: ctx.key,
+                  epoch: state.epoch,
+                  ...failure,
+                  invocationId: ctx.request().id,
+                  nextAttempt: existingRetry.attempt,
+                  preservedPendingRetry: true,
+                  ...(existingRetry.recoveryWindow === undefined
+                    ? {}
+                    : { recoveryWindow: existingRetry.recoveryWindow }),
+                  sequence: state.nextSequence,
+                  sourceRevision: state.sourceRevision,
+                })
+                return
+              }
               const deadlineTickId =
                 tick.sourceCatchUpRevision === undefined && state.nextDueAt !== undefined
                   ? await readDeadlineTickId(ctx)
@@ -1364,7 +1409,6 @@ export const makeBaynExecutionController = (
                 },
               )
               if (fastRetryDecision.context.action === 'RetryAttempt') {
-                const nextAttempt = attempt + 1
                 const defaultRetryDelayMs = Math.min(1_000 * 2 ** attempt, 30_000)
                 // Preserve an earlier pending domain deadline when no separate deadline timer remains armed
                 // (for example, while retrying inside a recovery or preempted-recovery window).
@@ -1920,8 +1964,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Deactivated') {
-            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' })
-            cancelPendingRetry(ctx, currentState)
+            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' }, currentState)
             ctx.set(stateKey, decision.state)
             await writeRuntimeLog(ctx, runtime, 'info', 'Bayn execution controller deactivated', {
               controllerKey: ctx.key,
