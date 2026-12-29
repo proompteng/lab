@@ -91,9 +91,9 @@ describe('v59-shadow-context', () => {
   test('preserves all golden production v59 hashes and leaves control requestHash untouched', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
-    expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
+    expect(v59EquityPolicyHash).toBe('de7da99651195abc23c0108a78b036fc306bce837d13e2fac7f49249847b690d')
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+      '86ba609503aa7e5badc27384e144fa85ee118e91f0b7ccb83879bcfb5cedfcd1',
     )
     expect(v59ShadowContextPolicy.schemaVersion).toBe(V59_SHADOW_CONTEXT_POLICY_SCHEMA_VERSION)
     expect(v59ShadowContextPolicy.mode).toBe('SHADOW_ONLY')

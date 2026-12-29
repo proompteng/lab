@@ -31,6 +31,7 @@ import {
   hashCompositeQuestions,
   longShortQuestionPolicyHash,
   morningV59EquityPolicyHash,
+  retainedReconciledV59EquityPolicyHash,
   retainedRollingV59EquityPolicyHash,
   retainedVetoV59EquityPolicyHash,
   retainedVerifiedStopQuestionPolicyHash,
@@ -116,6 +117,7 @@ export {
   RegisteredJevProtocolSchema,
   compositeQuestionPolicyHash,
   jevProtocolSchemaForQuestionPolicy,
+  retainedReconciledV59EquityPolicyHash,
   symmetricQuestionPolicyHash,
   v58EquityPolicyHash,
   v59EquityPolicy,
@@ -350,6 +352,10 @@ export const retainedVetoV59Document = Object.freeze({
   ...sessionV59,
   equityPolicyHash: retainedVetoV59EquityPolicyHash,
 })
+export const retainedReconciledV59Document = Object.freeze({
+  ...sessionV59,
+  equityPolicyHash: retainedReconciledV59EquityPolicyHash,
+} as const)
 export const candidateJevProtocolV59Document = Object.freeze({
   ...sessionV59,
   equityPolicyHash: v59EquityPolicyHash,
@@ -407,6 +413,7 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === morningV59EquityPolicyHash) return retainedMorningV59Document
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
+    if (protocol.equityPolicyHash === retainedReconciledV59EquityPolicyHash) return retainedReconciledV59Document
   }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }

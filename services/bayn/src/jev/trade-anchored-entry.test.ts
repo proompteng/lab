@@ -21,7 +21,11 @@ import {
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
 } from './trade-anchored-entry'
-import { v52TradeAnchoredEntryPolicy, v59MarketableTightTradeAnchoredEntryPolicy } from './v47-equity-policy'
+import {
+  retainedV59XenonTradeAnchoredEntryPolicy,
+  v52TradeAnchoredEntryPolicy,
+  v59XenonTradeAnchoredEntryPolicy,
+} from './v47-equity-policy'
 
 const OBSERVED_AT = '2026-12-11T15:29:00.000000000Z'
 const QUOTE_EVENT_AT = '2026-12-11T15:28:59.500000000Z'
@@ -831,9 +835,12 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
     })
   })
 
-  describe('tight-quote marketable limit opt-in (clampTightQuoteToDisplayedTouch: false)', () => {
-    it('keeps defaultTradeAnchoredEntryPolicyV2 unchanged and preserves touch clamping when omitted', () => {
+  describe('promoted Xenon v59 marketable entry policy (clampTightQuoteToDisplayedTouch: false, wideSpreadEntryLimitOffsetBps: 20)', () => {
+    it('keeps defaultTradeAnchoredEntryPolicyV2 and retained v59 policy unchanged with touch clamping', () => {
       expect(defaultTradeAnchoredEntryPolicyV2.clampTightQuoteToDisplayedTouch).toBeUndefined()
+      expect(defaultTradeAnchoredEntryPolicyV2.wideSpreadEntryLimitOffsetBps).toBeUndefined()
+      expect(retainedV59XenonTradeAnchoredEntryPolicy.clampTightQuoteToDisplayedTouch).toBeUndefined()
+      expect(retainedV59XenonTradeAnchoredEntryPolicy.wideSpreadEntryLimitOffsetBps).toBeUndefined()
       const tightLong = makeNvdaWideLongObservation({
         quote: {
           bidPriceMicros: '139950000',
@@ -858,6 +865,14 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
       expect(clamped.recoveredFromWideIexSpread).toBe(false)
       expect(clamped.clampedToDisplayedQuote).toBe(true)
       expect(clamped.entryLimitPriceMicros).toBe('139970000')
+      const retainedWide = decodeDecision(
+        evaluateTradeAnchoredEntryPrice({
+          observation: makeNvdaWideLongObservation(),
+          policy: retainedV59XenonTradeAnchoredEntryPolicy,
+        }),
+      )
+      expect(retainedWide.admitted).toBe(true)
+      expect(retainedWide.entryLimitPriceMicros).toBe('185210000')
     })
 
     it('preserves full 10bp marketable offset on tight spreads in both evaluate and prepare paths (LONG & SHORT)', () => {
@@ -878,12 +893,11 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
         takeProfitPriceMicros: '160950000',
       })
       const longDecision = decodeDecision(
-        evaluateTradeAnchoredEntryPrice({ observation: tightLong, policy: v59MarketableTightTradeAnchoredEntryPolicy }),
+        evaluateTradeAnchoredEntryPrice({ observation: tightLong, policy: v59XenonTradeAnchoredEntryPolicy }),
       )
       expect(longDecision.admitted).toBe(true)
       expect(longDecision.recoveredFromWideIexSpread).toBe(false)
       expect(longDecision.clampedToDisplayedQuote).toBe(false)
-      // 139.97 * 1.0010 = 140.10997 -> penny DOWN => 140.10
       expect(longDecision.entryLimitPriceMicros).toBe('140100000')
       const longPrep = prepareTradeAnchoredBracketEvaluator({
         observation: {
@@ -895,7 +909,7 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
           completedBarClosePriceMicros: tightLong.completedBarClosePriceMicros,
         },
         side: TradeAnchoredEntrySide.Long,
-        policy: v59MarketableTightTradeAnchoredEntryPolicy,
+        policy: v59XenonTradeAnchoredEntryPolicy,
       })(137_860_000n, 160_950_000n)
       expect(longPrep.admitted).toBe(true)
       expect(longPrep.entryLimitPriceMicros).toBe('140100000')
@@ -920,25 +934,93 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
       const shortDecision = decodeDecision(
         evaluateTradeAnchoredEntryPrice({
           observation: tightShort,
-          policy: v59MarketableTightTradeAnchoredEntryPolicy,
+          policy: v59XenonTradeAnchoredEntryPolicy,
         }),
       )
       expect(shortDecision.admitted).toBe(true)
       expect(shortDecision.clampedToDisplayedQuote).toBe(false)
-      // 139.95 * 0.9990 = 139.81005 -> penny UP => 139.82
       expect(shortDecision.entryLimitPriceMicros).toBe('139820000')
     })
 
-    it('never crosses wide single-venue IEX stub quotes even when clampTightQuoteToDisplayedTouch is false', () => {
-      const wideLong = makeNvdaWideLongObservation()
+    it('applies 20bp wide-spread offset anchored to fresh trade while clamping to displayed wide IEX stub quotes', () => {
+      const wideLong = makeNvdaWideLongObservation({
+        quote: {
+          bidPriceMicros: '184000000',
+          askPriceMicros: '186000000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+      })
       const decision = decodeDecision(
-        evaluateTradeAnchoredEntryPrice({ observation: wideLong, policy: v59MarketableTightTradeAnchoredEntryPolicy }),
+        evaluateTradeAnchoredEntryPrice({ observation: wideLong, policy: v59XenonTradeAnchoredEntryPolicy }),
       )
       expect(decision.admitted).toBe(true)
       expect(decision.recoveredFromWideIexSpread).toBe(true)
-      // Must remain trade-anchored ($185.02 + 10bp = $185.21), never crossing stub ask $185.30.
-      expect(BigInt(decision.entryLimitPriceMicros!)).toBeLessThan(185_300_000n)
-      expect(decision.entryLimitPriceMicros).toBe('185210000')
+      expect(decision.clampedToDisplayedQuote).toBe(false)
+      // 185.02 * 1.0020 = 185.39004 -> penny UP => 185.40
+      expect(decision.entryLimitPriceMicros).toBe('185400000')
+
+      const wideStubLong = makeNvdaWideLongObservation()
+      const stubDecision = decodeDecision(
+        evaluateTradeAnchoredEntryPrice({ observation: wideStubLong, policy: v59XenonTradeAnchoredEntryPolicy }),
+      )
+      expect(stubDecision.admitted).toBe(true)
+      expect(stubDecision.recoveredFromWideIexSpread).toBe(true)
+      expect(stubDecision.clampedToDisplayedQuote).toBe(true)
+      // Clamped inside displayed wide ask $185.30
+      expect(stubDecision.entryLimitPriceMicros).toBe('185300000')
+
+      const wideShort = makeNvdaWideLongObservation({
+        side: TradeAnchoredEntrySide.Short,
+        quote: {
+          bidPriceMicros: '184000000',
+          askPriceMicros: '186000000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+        stopPriceMicros: '188000000',
+        takeProfitPriceMicros: '160000000',
+      })
+      const shortDecision = decodeDecision(
+        evaluateTradeAnchoredEntryPrice({ observation: wideShort, policy: v59XenonTradeAnchoredEntryPolicy }),
+      )
+      expect(shortDecision.admitted).toBe(true)
+      expect(shortDecision.recoveredFromWideIexSpread).toBe(true)
+      // 185.02 * 0.9980 = 184.64996 -> penny DOWN => 184.64
+      expect(shortDecision.entryLimitPriceMicros).toBe('184640000')
+    })
+
+    it('property: wide-spread entry limit is monotonic in wideSpreadEntryLimitOffsetBps', () => {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 1, max: 30 }),
+          fc.integer({ min: 1, max: 30 }),
+          (a, b) => {
+            const smallOffset = Math.min(a, b)
+            const largeOffset = Math.max(a, b)
+            const obs = makeNvdaWideLongObservation({
+              quote: {
+                bidPriceMicros: '180000000',
+                askPriceMicros: '188000000',
+                eventAt: QUOTE_EVENT_AT,
+                ingestedAt: QUOTE_INGESTED_AT,
+              },
+            })
+            const small = evaluateTradeAnchoredEntryPrice({
+              observation: obs,
+              policy: { ...v59XenonTradeAnchoredEntryPolicy, wideSpreadEntryLimitOffsetBps: smallOffset },
+            })
+            const large = evaluateTradeAnchoredEntryPrice({
+              observation: obs,
+              policy: { ...v59XenonTradeAnchoredEntryPolicy, wideSpreadEntryLimitOffsetBps: largeOffset },
+            })
+            if (small.admitted && large.admitted) {
+              expect(BigInt(large.entryLimitPriceMicros!)).toBeGreaterThanOrEqual(BigInt(small.entryLimitPriceMicros!))
+            }
+          },
+        ),
+        { numRuns: 50 },
+      )
     })
   })
 })

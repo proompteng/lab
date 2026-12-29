@@ -121,6 +121,7 @@ export const TradeAnchoredEntryPolicyV2Schema = Schema.Struct({
   maximumEntryLimitOffsetBps: OffsetBpsSchema,
   minimumEffectiveStopDistanceBps: MinimumStopDistanceBpsSchema,
   clampTightQuoteToDisplayedTouch: Schema.optionalKey(Schema.Boolean),
+  wideSpreadEntryLimitOffsetBps: Schema.optionalKey(OffsetBpsSchema),
 }).check(
   Schema.makeFilter((policy) => {
     const issues: Schema.FilterIssue[] = []
@@ -643,7 +644,11 @@ const computeTradeAnchoredEntryLimit = (
   policy: AnyTradeAnchoredEntryPolicy,
   wideIexSpread: boolean,
 ): { readonly entryLimit: bigint; readonly clampedToDisplayedQuote: boolean } => {
-  const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
+  const offsetBps = BigInt(
+    wideIexSpread && isTradeAnchoredEntryPolicyV2(policy) && policy.wideSpreadEntryLimitOffsetBps !== undefined
+      ? policy.wideSpreadEntryLimitOffsetBps
+      : policy.maximumEntryLimitOffsetBps,
+  )
   if (isTradeAnchoredEntryPolicyV2(policy) && policy.clampTightQuoteToDisplayedTouch === false && !wideIexSpread) {
     if (side === TradeAnchoredEntrySide.Long) {
       return {

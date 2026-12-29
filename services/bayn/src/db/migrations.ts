@@ -8,6 +8,7 @@ import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baske
 import nativeArrivalToastVacuum from '../../migrations/0266_native_arrival_toast_vacuum'
 import bracketRiskDenialReasons from '../../migrations/0267_bracket_risk_denial_reasons'
 import queueUnwitnessedEvidence from '../../migrations/0268_queue_unwitnessed_evidence'
+import xenonMarketableEntryExecution from '../../migrations/0269_xenon_marketable_entry_execution'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -284,6 +285,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '266_native_arrival_toast_vacuum': nativeArrivalToastVacuum,
   '267_bracket_risk_denial_reasons': bracketRiskDenialReasons,
   '268_queue_unwitnessed_evidence': queueUnwitnessedEvidence,
+  '269_xenon_marketable_entry_execution': xenonMarketableEntryExecution,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

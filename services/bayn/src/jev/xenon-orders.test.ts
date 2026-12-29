@@ -16,12 +16,12 @@ import { ShortLiquidityGateMode } from './short-liquidity-gate'
 import { TradeAnchoredEntrySide } from './trade-anchored-entry'
 import { xenonEntryFixture } from './xenon-entry.test-support'
 import {
-  compareXenonEntryExecutionShadow,
   evaluateXenonGraceAntiChaseGuard,
   fundXenonEntry,
-  v59MarketableTightEntryShadowCandidate,
-  v59MarketableTightTradeAnchoredEntryPolicy,
+  retainedV59XenonTradeAnchoredEntryPolicy,
+  v59XenonTradeAnchoredEntryPolicy,
 } from './xenon-orders'
+import { retainedReconciledV59Document } from './protocol'
 import { xenonEntryOrders } from './xenon-signals'
 
 const fixture = (shortAllowed: boolean, minute = 1, bidSize = 1_000) => {
@@ -358,7 +358,7 @@ test('v59 L2 anchors to fresh trade +/- 10bp with 250bp wide-IEX bypass for mega
     },
   })
 
-  // 120bp wide IEX spread (<= 250bp) on mega-cap recovers anchored to freshTrade 100.20 + 10bp = 100.3002 (rounded UP to 100.31)
+  // 120bp wide IEX spread (<= 250bp) on mega-cap recovers anchored to freshTrade 100.20 + 20bp = 100.4004 (rounded UP to 100.41)
   const wide120 = Result.getOrThrow(
     fundXenonEntry(withSpread(symbol, 99.6, 100.8), longOrder, plentyOfShares, {
       executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
@@ -366,11 +366,17 @@ test('v59 L2 anchors to fresh trade +/- 10bp with 250bp wide-IEX bypass for mega
   )
   expect(wide120).not.toBeNull()
   expect(wide120!.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread).toBe(true)
-  expect(wide120!.tradeAnchoredEntryDecision?.entryLimitPriceMicros).toBe('100310000')
+  expect(wide120!.tradeAnchoredEntryDecision?.entryLimitPriceMicros).toBe('100410000')
   expect(wide120!.exitPlan.levels.schemaVersion).toBe('bayn.jev-strategy-exit-plan.v4')
   if (wide120!.exitPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4') {
-    expect(wide120!.exitPlan.levels.maximumEntryPriceMicros).toBe('100310000')
+    expect(wide120!.exitPlan.levels.maximumEntryPriceMicros).toBe('100410000')
   }
+  const retainedWide120 = Result.getOrThrow(
+    fundXenonEntry({ ...withSpread(symbol, 99.6, 100.8), protocol: retainedReconciledV59Document }, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }),
+  )
+  expect(retainedWide120!.tradeAnchoredEntryDecision?.entryLimitPriceMicros).toBe('100310000')
 
   // > 250bp wide IEX spread rejects even for mega-cap
   expect(
@@ -547,54 +553,42 @@ test('paired shadow comparator exposes unclamped tight-quote headroom without mu
     ),
   }
   const tightObservation = { ...fundingObservation, snapshot: tightSnapshot }
-  const first = Result.getOrThrow(
-    compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
-      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-    }),
-  )
-  const second = Result.getOrThrow(
-    compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
-      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-    }),
-  )
-  expect(first.comparison.contentHash).toBe(second.comparison.contentHash)
-  expect(first.comparison.grantsLiveCapitalAuthority).toBe(false)
-  expect(first.comparison.mode).toBe('shadow')
-  expect(first.comparison.candidatePolicyHash).toBe(v59MarketableTightEntryShadowCandidate.policyHash)
-  expect(first.comparison.controlAdmitted).toBe(true)
-  expect(first.comparison.candidateAdmitted).toBe(true)
-  // Control clamps 100.19 + 10bp down to pre-Jev ask 100.20; candidate preserves 100.20 + 10bp = 100.30.
-  expect(first.comparison.controlClampedToDisplayedQuote).toBe(true)
-  expect(first.comparison.candidateClampedToDisplayedQuote).toBe(false)
-  expect(first.comparison.controlEntryLimitMicros).toBe('100200000')
-  expect(first.comparison.candidateEntryLimitMicros).toBe('100300000')
-  expect(first.comparison.diverged).toBe(true)
-  expect(BigInt(first.comparison.limitHeadroomGainBpsMicros!)).toBeGreaterThan(9_000_000n)
-
-  // Standalone control fundXenonEntry must match comparison.control byte-for-byte.
-  const controlOnly = Result.getOrThrow(
+  const promoted = Result.getOrThrow(
     fundXenonEntry(tightObservation, longOrder, plentyOfShares, {
       executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     }),
   )
-  expect(first.control).toEqual(controlOnly)
-  expect(v59MarketableTightTradeAnchoredEntryPolicy.clampTightQuoteToDisplayedTouch).toBe(false)
-
-  // Omitting options defaults to v59_bundle_l1_l2t10_l3_g2 and yields the identical comparison hash.
-  const omittedMode = Result.getOrThrow(compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares))
-  expect(omittedMode.comparison).toEqual(first.comparison)
-
-  // Explicitly passing v58_legacy fails closed instead of silently skipping the candidate policy.
-  const legacyMode = compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
-    executionParityMode: 'v58_legacy',
-  })
-  expect(Result.isFailure(legacyMode)).toBe(true)
-  if (Result.isFailure(legacyMode)) {
-    expect(legacyMode.failure.message).toContain('v59_bundle_l1_l2t10_l3_g2')
-  }
+  const retained = Result.getOrThrow(
+    fundXenonEntry(
+      { ...tightObservation, protocol: retainedReconciledV59Document },
+      longOrder,
+      plentyOfShares,
+      {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      },
+    ),
+  )
+  expect(promoted).not.toBeNull()
+  expect(retained).not.toBeNull()
+  expect(retained!.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(true)
+  expect(promoted!.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
+  expect(
+    'maximumEntryPriceMicros' in retained!.exitPlan.levels
+      ? retained!.exitPlan.levels.maximumEntryPriceMicros
+      : undefined,
+  ).toBe('100200000')
+  expect(
+    'maximumEntryPriceMicros' in promoted!.exitPlan.levels
+      ? promoted!.exitPlan.levels.maximumEntryPriceMicros
+      : undefined,
+  ).toBe('100300000')
+  expect(v59XenonTradeAnchoredEntryPolicy.clampTightQuoteToDisplayedTouch).toBe(false)
+  expect(v59XenonTradeAnchoredEntryPolicy.wideSpreadEntryLimitOffsetBps).toBe(20)
+  expect(retainedV59XenonTradeAnchoredEntryPolicy.clampTightQuoteToDisplayedTouch).toBeUndefined()
+  expect(retainedV59XenonTradeAnchoredEntryPolicy.wideSpreadEntryLimitOffsetBps).toBeUndefined()
 })
 
-test('unclamped tight-quote candidate applies grace anti-chase guard to displayed touch reference', () => {
+test('unclamped tight-quote policy applies grace anti-chase guard to displayed touch reference', () => {
   const { fundingObservation, signalObservation } = fixtureFunding(true, 1, 1000)
   const longOrder = Result.getOrThrow(xenonEntryOrders(signalObservation)).find((o) => o.side === 'LONG')!
   const symbol = longOrder.symbol
@@ -618,40 +612,38 @@ test('unclamped tight-quote candidate applies grace anti-chase guard to displaye
       refPriceMicros: 100_000_000n,
       stopBps: longOrder.bracketMicros.stopDistanceBps,
       stopLimitSlippageBps: 20,
-      entryLimitSlippageBps: v59MarketableTightTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps,
+      entryLimitSlippageBps: v59XenonTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps,
     })!,
   }
-  // Same snapshot is admitted outside the grace window (proving rejection is specifically grace anti-chase).
   const nonGraceCandidate = Result.getOrThrow(
     fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
       executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
       minute: 1,
       originatingMinute: 1,
       originatingBarCloseMicros: 100_000_000n,
-      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
+      tradeAnchoredEntryPolicy: v59XenonTradeAnchoredEntryPolicy,
     }),
   )
   expect(nonGraceCandidate).not.toBeNull()
 
-  // Control anchors anti-chase to the $100.20 trade (+20bp <= 25bp) and admits clamped at $100.30.
   const controlGrace = Result.getOrThrow(
     fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
       executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
       minute: 2,
       originatingMinute: 1,
       originatingBarCloseMicros: 100_000_000n,
+      tradeAnchoredEntryPolicy: retainedV59XenonTradeAnchoredEntryPolicy,
     }),
   )
   expect(controlGrace).not.toBeNull()
 
-  // Candidate prices off the $100.30 displayed ask (+30bp > 25bp) and must fail closed on grace anti-chase.
   const candidateGrace = Result.getOrThrow(
     fundXenonEntry(graceObservation, graceOrder, plentyOfShares, {
       executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
       minute: 2,
       originatingMinute: 1,
       originatingBarCloseMicros: 100_000_000n,
-      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
+      tradeAnchoredEntryPolicy: v59XenonTradeAnchoredEntryPolicy,
     }),
   )
   expect(candidateGrace).toBeNull()

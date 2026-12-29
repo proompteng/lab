@@ -200,21 +200,25 @@ const v57ExecutionRiskParityMode: EntrySizingMode = Object.freeze({
 
 export const XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS = 25 as const
 export const XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS = 10 as const
+export const XENON_V59_WIDE_SPREAD_ENTRY_OFFSET_BPS = 20 as const
 
-export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
+export const retainedV59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
   ...defaultTradeAnchoredEntryPolicyV2,
   maximumEntryLimitOffsetBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 })
 
-/**
- * Opt-in shadow policy for Xenon v59 entry execution: preserves strict trade-anchored pricing on
- * wide single-venue IEX spreads (> 5bp), while avoiding pre-Jev touch clamping on tight spreads
- * (<= 5bp) so the configured 10bp entry limit offset remains intact across Jev/dispatch latency.
- */
-export const v59MarketableTightTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
-  ...v59XenonTradeAnchoredEntryPolicy,
+export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
+  ...retainedV59XenonTradeAnchoredEntryPolicy,
   clampTightQuoteToDisplayedTouch: false,
+  wideSpreadEntryLimitOffsetBps: XENON_V59_WIDE_SPREAD_ENTRY_OFFSET_BPS,
 })
+
+const retainedClampedV59EquityPolicyHashes: ReadonlySet<string> = new Set([
+  '642be0d56a5c8a2080d7dc3482a95297c0c725b92270c21075a59bfcf67a9790',
+  '68d44dd4c3f38217fc4bd53dc9fef30493e2230242a890ce3018a070f955f33d',
+  'a1bd657e426ec3752d5575b1e3360bd29722c9c5c53278c4cdeb97eaf82f17a8',
+  '4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89',
+])
 
 const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, PortfolioRiskPolicy>> = Object.freeze({
   v52: v52PortfolioRiskPolicy,
@@ -367,8 +371,18 @@ const tradeAnchoredEntryPoliciesByProfile: Readonly<Record<JevTradeAnchoredProfi
 
 export const tradeAnchoredEntryPolicyForProtocol = (protocol: {
   readonly schemaVersion: string
-}): AnyTradeAnchoredEntryPolicy =>
-  tradeAnchoredEntryPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.tradeAnchored ?? 'default']
+  readonly equityPolicyHash?: string
+}): AnyTradeAnchoredEntryPolicy => {
+  const profile = jevProtocolDescriptor(protocol)?.policyProfiles.tradeAnchored ?? 'default'
+  if (
+    profile === 'v59' &&
+    protocol.equityPolicyHash !== undefined &&
+    retainedClampedV59EquityPolicyHashes.has(protocol.equityPolicyHash)
+  ) {
+    return retainedV59XenonTradeAnchoredEntryPolicy
+  }
+  return tradeAnchoredEntryPoliciesByProfile[profile]
+}
 
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,

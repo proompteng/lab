@@ -33,6 +33,7 @@ import {
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import {
   evaluateTradeAnchoredEntryPrice,
+  isTradeAnchoredEntryPolicyV2,
   TradeAnchoredEntrySide,
   type TradeAnchoredEntryDecision,
   type TradeAnchoredEntryPolicyV2,
@@ -40,61 +41,24 @@ import {
 import { trailing5sTradeBucketForSymbol } from './trading-signals'
 import {
   protectiveStopLimitSlippageBps,
+  retainedV59XenonTradeAnchoredEntryPolicy,
+  tradeAnchoredEntryPolicyForProtocol,
   v58SafetyTakeProfitBps,
-  v59MarketableTightTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+  XENON_V59_WIDE_SPREAD_ENTRY_OFFSET_BPS,
 } from './v47-equity-policy'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
 
 export {
-  v59MarketableTightTradeAnchoredEntryPolicy,
+  retainedV59XenonTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
-}
-
-export const XENON_ENTRY_EXECUTION_SHADOW_CANDIDATE_SCHEMA_VERSION =
-  'bayn.xenon-entry-execution-shadow-candidate.v1' as const
-export const XENON_ENTRY_EXECUTION_SHADOW_COMPARISON_SCHEMA_VERSION =
-  'bayn.xenon-entry-execution-shadow-comparison.v1' as const
-
-const v59MarketableTightTradeAnchoredEntryPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result(v59MarketableTightTradeAnchoredEntryPolicy),
-)
-const v59MarketableTightEntryShadowSpec = Object.freeze({
-  schemaVersion: XENON_ENTRY_EXECUTION_SHADOW_CANDIDATE_SCHEMA_VERSION,
-  candidateId: 'xenon-v59-marketable-tight-10bp.v1' as const,
-  mode: 'shadow' as const,
-  grantsLiveCapitalAuthority: false as const,
-  tradeAnchoredEntryPolicyHash: v59MarketableTightTradeAnchoredEntryPolicyHash,
-})
-
-export const v59MarketableTightEntryShadowCandidate = Object.freeze({
-  ...v59MarketableTightEntryShadowSpec,
-  policyHash: Result.getOrThrow(canonicalHashV1Result(v59MarketableTightEntryShadowSpec)),
-})
-
-export interface XenonEntryExecutionShadowComparison {
-  readonly schemaVersion: typeof XENON_ENTRY_EXECUTION_SHADOW_COMPARISON_SCHEMA_VERSION
-  readonly mode: 'shadow'
-  readonly grantsLiveCapitalAuthority: false
-  readonly candidateId: typeof v59MarketableTightEntryShadowCandidate.candidateId
-  readonly candidatePolicyHash: string
-  readonly symbol: string
-  readonly side: XenonPlannedEnterOrder['side']
-  readonly controlAdmitted: boolean
-  readonly candidateAdmitted: boolean
-  readonly controlEntryLimitMicros: string | null
-  readonly candidateEntryLimitMicros: string | null
-  readonly controlClampedToDisplayedQuote: boolean | null
-  readonly candidateClampedToDisplayedQuote: boolean | null
-  readonly limitHeadroomGainBpsMicros: string | null
-  readonly diverged: boolean
-  readonly contentHash: string
+  XENON_V59_WIDE_SPREAD_ENTRY_OFFSET_BPS,
 }
 
 export interface XenonGraceAntiChaseDecision {
@@ -330,7 +294,12 @@ export const fundXenonEntry = (
       }
 
       const shortLiquidityGatePolicy = options?.shortLiquidityGatePolicy ?? defaultShortLiquidityGatePolicyV2
-      const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
+      const defaultTradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
+      const tradeAnchoredPolicy =
+        options?.tradeAnchoredEntryPolicy ??
+        (isTradeAnchoredEntryPolicyV2(defaultTradeAnchoredPolicy)
+          ? defaultTradeAnchoredPolicy
+          : v59XenonTradeAnchoredEntryPolicy)
 
       const bracket = planXenonProtectiveBracket({
         symbol,
@@ -600,88 +569,3 @@ export const fundXenonEntry = (
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Could not fund Xenon protective bracket', cause })),
   )
-
-const fundedEntryLimitMicros = (entry: FundedXenonEntry | null): string | null => {
-  if (entry === null) return null
-  const levels = entry.exitPlan.levels
-  return 'minimumEntryPriceMicros' in levels ? levels.minimumEntryPriceMicros : levels.maximumEntryPriceMicros
-}
-
-/**
- * Paired shadow-only comparison running unmodified `fundXenonEntry` (control) alongside the
- * opt-in `v59MarketableTightTradeAnchoredEntryPolicy` candidate. Never mutates control output.
- */
-export const compareXenonEntryExecutionShadow = (
-  observation: XenonFundingObservation,
-  order: XenonPlannedEnterOrder,
-  availableSharesFor: (
-    side: XenonPlannedEnterOrder['side'],
-    entryPriceMicros: bigint,
-    stopLimitPriceMicros: bigint,
-  ) => bigint,
-  options?: XenonFundingOptions,
-): Result.Result<
-  {
-    readonly control: FundedXenonEntry | null
-    readonly candidate: FundedXenonEntry | null
-    readonly comparison: XenonEntryExecutionShadowComparison
-  },
-  JevContractError
-> =>
-  Result.gen(function* () {
-    if (options?.executionParityMode !== undefined && options.executionParityMode !== 'v59_bundle_l1_l2t10_l3_g2') {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `Xenon entry execution shadow comparison requires v59_bundle_l1_l2t10_l3_g2, got ${options.executionParityMode}`,
-        }),
-      )
-    }
-    const v59Options: XenonFundingOptions = {
-      ...options,
-      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-    }
-    const control = yield* fundXenonEntry(observation, order, availableSharesFor, v59Options)
-    const candidate = yield* fundXenonEntry(observation, order, availableSharesFor, {
-      ...v59Options,
-      tradeAnchoredEntryPolicy: v59MarketableTightTradeAnchoredEntryPolicy,
-    })
-    const controlEntryLimitMicros = fundedEntryLimitMicros(control)
-    const candidateEntryLimitMicros = fundedEntryLimitMicros(candidate)
-    const controlClamped = control?.tradeAnchoredEntryDecision?.clampedToDisplayedQuote ?? null
-    const candidateClamped = candidate?.tradeAnchoredEntryDecision?.clampedToDisplayedQuote ?? null
-    let limitHeadroomGainBpsMicros: string | null = null
-    if (controlEntryLimitMicros !== null && candidateEntryLimitMicros !== null) {
-      const ctrl = BigInt(controlEntryLimitMicros)
-      const cand = BigInt(candidateEntryLimitMicros)
-      if (ctrl > 0n) {
-        const gain = order.side === 'LONG' ? cand - ctrl : ctrl - cand
-        limitHeadroomGainBpsMicros = ((gain * 10_000n * 1_000_000n) / ctrl).toString()
-      }
-    }
-    const material = {
-      schemaVersion: XENON_ENTRY_EXECUTION_SHADOW_COMPARISON_SCHEMA_VERSION,
-      mode: 'shadow' as const,
-      grantsLiveCapitalAuthority: false as const,
-      candidateId: v59MarketableTightEntryShadowCandidate.candidateId,
-      candidatePolicyHash: v59MarketableTightEntryShadowCandidate.policyHash,
-      symbol: order.symbol,
-      side: order.side,
-      controlAdmitted: control !== null,
-      candidateAdmitted: candidate !== null,
-      controlEntryLimitMicros,
-      candidateEntryLimitMicros,
-      controlClampedToDisplayedQuote: controlClamped,
-      candidateClampedToDisplayedQuote: candidateClamped,
-      limitHeadroomGainBpsMicros,
-      diverged:
-        (control !== null) !== (candidate !== null) ||
-        controlEntryLimitMicros !== candidateEntryLimitMicros ||
-        controlClamped !== candidateClamped,
-    }
-    const contentHash = yield* canonicalHashV1Result(material).pipe(
-      Result.mapError(
-        (cause) => new JevContractError({ message: 'Could not hash Xenon entry execution shadow comparison', cause }),
-      ),
-    )
-    return { control, candidate, comparison: { ...material, contentHash } }
-  })

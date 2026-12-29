@@ -55,6 +55,7 @@ import {
   decodeJevProtocol,
   jevBehaviorHash,
   retainedVetoV59Document,
+  retainedReconciledV59EquityPolicyHash,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
 } from './protocol'
@@ -490,12 +491,12 @@ describe('offline F1 hedge research', () => {
     const [hedge, ...directions] = all.baseline
     const total = directions.reduce((sum, o) => sum + o.notionalUsd, 0)
     const ratio = (total - directions[0].notionalUsd) / total
-    // The short entry is clamped to the fixture's $100.19 displayed bid.
+    // Marketable tight SHORT entry uses 100.19 * 0.9990 rounded UP to $100.09 (unclamped).
     expect(BigInt(all.selected!.maximumQuantityAtoms)).toBe(
-      BigInt(Math.floor(hedge.notionalUsd / 100.19)) * 1_000_000_000n,
+      BigInt(Math.floor(hedge.notionalUsd / 100.09)) * 1_000_000_000n,
     )
     expect(BigInt(reduced.selected!.maximumQuantityAtoms)).toBe(
-      BigInt(Math.floor((hedge.notionalUsd * ratio) / 100.19)) * 1_000_000_000n,
+      BigInt(Math.floor((hedge.notionalUsd * ratio) / 100.09)) * 1_000_000_000n,
     )
     const veto = run('AMZN')
     expect(veto.selected).toBeNull()
@@ -679,12 +680,15 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV58Document))).toBe(true)
 
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
-    expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
+    expect(retainedReconciledV59EquityPolicyHash).toBe(
+      '4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89',
+    )
+    expect(v59EquityPolicyHash).toBe('de7da99651195abc23c0108a78b036fc306bce837d13e2fac7f49249847b690d')
     expect(candidateJevProtocolV59Identity.parameterHash).toBe(
-      'e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72',
+      '51c720893392ed56ef77bc1270d8a4f28b4944b826104727b8bf6880b306c87e',
     )
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+      '86ba609503aa7e5badc27384e144fa85ee118e91f0b7ccb83879bcfb5cedfcd1',
     )
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV59Document))).toBe(true)
     expect(candidateJevProtocolV59Document.maximumEntryQuoteDriftBps).toBe(10)
