@@ -87,6 +87,7 @@ export const fundV59Order = (
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
   const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const isV60 = isV60PaperXenonProtocol(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -99,6 +100,12 @@ export const fundV59Order = (
     ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
     ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy } : {}),
     ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...(isV60
+      ? {
+          remainingOpenRiskMicros: capacity.remainingOpenRiskMicros,
+          buyingPowerMicros: capacity.buyingPowerMicros,
+        }
+      : {}),
   })
 }
 
@@ -202,6 +209,7 @@ export const selectFundedXenonBasket = (
     // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
     // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
     // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
+    const isV60 = isV60PaperXenonProtocol(observation.protocol)
     const isV60TripleRisk =
       effectiveXenonRiskMultiplier(observation.protocol, options?.featureFlags) === XENON_TRIPLE_RISK_MULTIPLIER
     const heldPositionBySymbol = new Map<
@@ -210,7 +218,7 @@ export const selectFundedXenonBasket = (
     >()
     let heldGrossMicros = 0n
     let heldNetMicros = 0n
-    if (isV60TripleRisk) {
+    if (isV60) {
       for (const position of observation.portfolio?.brokerState.positions ?? []) {
         const qty = BigInt(position.quantityAtoms)
         if (qty === 0n) continue
@@ -241,7 +249,7 @@ export const selectFundedXenonBasket = (
     const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
     let finalBasket = basket
     for (let iteration = 0; iteration <= orders.length; iteration++) {
-      if (!isV60TripleRisk) {
+      if (!isV60) {
         let changed = false
         for (const order of finalBasket.admittedOrders) {
           if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
@@ -392,11 +400,15 @@ export const selectFundedXenonBasket = (
             const entryPriceMicros = fundedEntryPriceMicros(funded)
             const shares = BigInt(funded.exitPlan.maximumQuantityAtoms) / quantityScale
             const requestedShares = entryPriceMicros > 0n ? scaledNotionalMicros / entryPriceMicros : 0n
-            if (unfilledBasketOrders.length > 1 && shares < requestedShares) {
+            const expectedLegShares = funded.perOrderMaxShares ?? requestedShares
+            if (unfilledBasketOrders.length > 1 && shares < expectedLegShares) {
               anyDisproportionatelyClipped = true
             }
             const quoteRefMicros = quoteExposureReferenceMicros(observation, order, entryPriceMicros)
-            const exposurePriceMicros = maxBigInt(entryPriceMicros, quoteRefMicros)
+            const exposurePriceMicros =
+              funded.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
+                ? entryPriceMicros
+                : maxBigInt(entryPriceMicros, quoteRefMicros)
             const legEntryNotionalMicros = shares * entryPriceMicros
             const legExposureMicros = shares * exposurePriceMicros
             if (legExposureMicros > effectiveMaxPerSymbolMicros) {
@@ -420,6 +432,12 @@ export const selectFundedXenonBasket = (
               legOpenRiskMicros = clampNonNegative(
                 BigInt(funded.exitPlan.acquisitionCostMicros) - BigInt(funded.exitPlan.estimatedStopNetMicros),
               )
+            }
+            if (
+              capacity.perOrderRiskBudgetMicros !== undefined &&
+              legOpenRiskMicros > capacity.perOrderRiskBudgetMicros
+            ) {
+              fitsPerSymbol = false
             }
 
             sumExposure += legExposureMicros
