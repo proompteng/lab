@@ -1,3 +1,4 @@
+import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { Effect, Result } from 'effect'
 
 import type { BrokerRead } from '../../broker/alpaca/model'
@@ -287,6 +288,17 @@ export function buildCompiledCycleDecision<R>(
       ({ symbol, quantityAtoms }) => BigInt(quantityAtoms) !== 0n && !allowedSymbols.has(symbol),
     )
     const entryDecision = compiled.decision
+    const entryLimits =
+      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' && isProtectedEntryTarget(entryDecision)
+        ? xenonPaperEntryLimits(
+            BigInt(facts.reconciliation.brokerState.account.equityMicros),
+            committedTripleRisk(entryDecision),
+          )
+        : undefined
+    const entryLimit = (
+      key: 'maxOrderNotionalMicros' | 'maxSymbolExposureMicros' | 'maxGrossExposureMicros' | 'maxNetExposureMicros',
+    ) =>
+      entryLimits === undefined ? BigInt(input.policy[key]) : cappedMicros(BigInt(input.policy[key]), entryLimits[key])
     const allTradeAnchored =
       isProtectedEntryTarget(entryDecision) &&
       entryDecision.selectedSymbols.length > 0 &&
@@ -314,8 +326,8 @@ export function buildCompiledCycleDecision<R>(
       const mandateFacts: ExecutionMandateAllocationFacts = {
         accountEquityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
         dailyTradedNotionalMicros: BigInt(facts.reconciliation.riskContext.dailyTradedNotionalMicros),
-        maxGrossExposureMicros: BigInt(input.policy.maxGrossExposureMicros),
-        maxNetExposureMicros: BigInt(input.policy.maxNetExposureMicros),
+        maxGrossExposureMicros: entryLimit('maxGrossExposureMicros'),
+        maxNetExposureMicros: entryLimit('maxNetExposureMicros'),
         maxDailyTradedNotionalMicros:
           input.policy.maxDailyTradedNotionalMicros === null ? null : BigInt(input.policy.maxDailyTradedNotionalMicros),
         maxAdverseSlippageBps: BigInt(entryLimitSlippageBps),
@@ -347,8 +359,8 @@ export function buildCompiledCycleDecision<R>(
                   return isQuoteBoundExecutionModel(input.executionModel)
                     ? constrainExecutionTargetAllocationCapitalMicros({
                         allocationCapitalMicros: capitalMicros,
-                        maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
-                        maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
+                        maxOrderNotionalMicros: entryLimit('maxOrderNotionalMicros'),
+                        maxSymbolExposureMicros: entryLimit('maxSymbolExposureMicros'),
                         maxAdverseSlippageBps: BigInt(entryLimitSlippageBps),
                         targetWeights: allocationTargetWeights,
                       })
@@ -456,8 +468,8 @@ export function buildCompiledCycleDecision<R>(
           ? {}
           : {
               capitalLimits: {
-                maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
-                maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
+                maxOrderNotionalMicros: entryLimit('maxOrderNotionalMicros'),
+                maxSymbolExposureMicros: entryLimit('maxSymbolExposureMicros'),
                 grossHeadroomMicros: exposureEnvelope.grossHeadroomMicros,
                 longNetHeadroomMicros: exposureEnvelope.longNetHeadroomMicros,
                 shortNetHeadroomMicros: exposureEnvelope.shortNetHeadroomMicros,

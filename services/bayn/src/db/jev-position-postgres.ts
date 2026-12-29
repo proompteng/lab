@@ -9,7 +9,7 @@ import { readOnlyOpeningEntry } from './xenon-opening'
 
 import { operationalError } from '../errors'
 import { FillSchema } from '../execution/contracts'
-import { usesReconciledXenonBaskets, v59EquityPolicyHash } from '../jev/protocol-schema'
+import { reconciledXenonEquityPolicyHashes, usesReconciledXenonBaskets } from '../jev/protocol-schema'
 import { isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
@@ -143,7 +143,7 @@ const verifyJevPortfolioSourcesWithOptions = (
         AND td.strategy_decision ->> 'schemaVersion' IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         AND td.strategy_decision -> 'exitPolicy' = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
         AND (${portfolio.xenonOpeningEntryOnly !== true} OR
-             td.strategy_decision #>> '{evidence,observation,protocol,equityPolicyHash}' = ${v59EquityPolicyHash})
+             td.strategy_decision #>> '{evidence,observation,protocol,equityPolicyHash}' = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
         AND td.strategy_decision #> '{evidence,observation,xenonHistory}'
             IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
         AND NOT EXISTS (

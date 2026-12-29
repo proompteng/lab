@@ -52,6 +52,7 @@ const jevSleeves = {
   'bayn.jev.protocol.v57': 'JEV_V57',
   'bayn.jev.protocol.v58': 'JEV_V58',
   'bayn.jev.protocol.v59': 'JEV_V59',
+  'bayn.jev.protocol.v60': 'JEV_V60',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))

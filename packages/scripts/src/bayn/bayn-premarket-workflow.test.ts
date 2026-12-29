@@ -742,3 +742,17 @@ test('changed files do not introduce new bayn-build-push release triggers', () =
     expect(matchesPaths(path, pushPaths), path).toBe(false)
   }
 })
+
+test('bayn-readiness.mjs stays self-contained for sparse-checkout without retired shadow hooks', () => {
+  const readinessSource = readFileSync(join(repoRoot, 'services/bayn/scripts/bayn-readiness.mjs'), 'utf8')
+  const specifiers = [...readinessSource.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+['"]([^'"]+)['"]/gm)].map(
+    (match) => match[1] ?? '',
+  )
+  expect(specifiers.length).toBeGreaterThan(0)
+  for (const specifier of specifiers) {
+    expect(specifier.startsWith('node:'), specifier).toBe(true)
+  }
+  expect(preflight.steps[0]?.with?.['sparse-checkout']).toBe('services/bayn/scripts')
+  expect(workflowRaw).not.toContain('--shadows')
+  expect(readinessSource).not.toContain('--shadows')
+})

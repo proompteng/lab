@@ -58,6 +58,7 @@ export const jsonbInteger = (column: string, path: JsonbPathSegments): Statement
 /** Canonical JSONB paths inside `autonomous_cycle_shadow_decisions.document`. */
 export const DecisionDocumentPaths = {
   mode: ['mode'],
+  dispatchable: ['dispatchable'],
   createdAt: ['createdAt'],
   orderedIntentIds: ['orderedIntentIds'],
   entryDecisionHash: ['entryDecisionHash'],
@@ -65,8 +66,12 @@ export const DecisionDocumentPaths = {
   bindingsAuthorityGenerationHash: ['bindings', 'authorityGenerationHash'],
   bindingsQualificationRunId: ['bindings', 'qualificationRunId'],
   bindingsStrategyDecisionHash: ['bindings', 'strategyDecisionHash'],
+  bindingsPolicyHash: ['bindings', 'policyHash'],
+  riskPolicySchemaVersion: ['riskPolicy', 'schemaVersion'],
   strategySchemaVersion: ['strategyDecision', 'schemaVersion'],
   strategyPolicySchemaVersion: ['strategyDecision', 'policy', 'schemaVersion'],
+  strategyFeatureFlagsVersion: ['strategyDecision', 'featureFlags', 'schemaVersion'],
+  strategyFeatureFlagsXenonTripleRisk: ['strategyDecision', 'featureFlags', 'xenonTripleRisk'],
   strategyPhase: ['strategyDecision', 'phase'],
   strategyExitPolicy: ['strategyDecision', 'exitPolicy'],
   strategySelectedSymbols: ['strategyDecision', 'selectedSymbols'],

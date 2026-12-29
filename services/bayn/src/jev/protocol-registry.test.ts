@@ -7,6 +7,8 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60Identity,
   decodeJevProtocol,
   jevDocumentsByVersion,
   matchesQualifyingJevProtocolIdentity,
@@ -41,7 +43,10 @@ import {
   isJevProtocolV57OrNewer,
   isJevProtocolV58,
   isJevProtocolV59,
+  isJevProtocolV59OrNewer,
+  isJevProtocolV60,
   isXenonProtocol,
+  supportsXenonTripleRiskSizing,
   usesJev116,
   usesRetainedObstructionNoul,
   usesRollingXenon,
@@ -53,6 +58,7 @@ import {
   JEV_PROTOCOL_VERSIONS,
   isRegisteredJevProtocolVersion,
   jevProtocolDescriptor,
+  jevProtocolExecutionRiskEnvelope,
   jevProtocolRegistry,
   jevProtocolSessionSchedule,
   jevProtocolVersionsWithCapability,
@@ -66,6 +72,7 @@ import {
   usesXenonVetoes,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
+  v60EquityPolicyHash,
   verifiedStopQuestionPolicyHash,
 } from './protocol-schema'
 import {
@@ -99,6 +106,18 @@ describe('jevProtocolRegistry', () => {
     expect(jevProtocolDescriptor({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBeUndefined()
   })
 
+  test('classifies executionRiskEnvelope explicitly across standard, V7, and v60 V8 protocols', () => {
+    for (const version of JEV_PROTOCOL_VERSIONS) {
+      const descriptor = jevProtocolRegistry[version]
+      const expected = descriptor.versionNumber === 60 ? 'v8' : descriptor.versionNumber >= 56 ? 'v7' : 'standard'
+      expect(descriptor.executionRiskEnvelope).toBe(expected)
+      expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: version })).toBe(expected)
+    }
+    expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.v60' })).toBe('v8')
+    expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe('standard')
+    expect(jevProtocolExecutionRiskEnvelope(undefined)).toBe('standard')
+  })
+
   test('preserves all golden v47..v59 policy and protocol hashes bit-for-bit', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
@@ -126,6 +145,13 @@ describe('jevProtocolRegistry', () => {
     )
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
       'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+    )
+    expect(v60EquityPolicyHash).toBe('4a313bc3ce9fc20a14111cf2e08cc01f1f95cd90fc1b7fac4d203cd71b6e8219')
+    expect(candidateJevProtocolV60Identity.parameterHash).toBe(
+      'a263eae5fde3efbaac8e7f430013747a5594512afc00fa6a71af1979beaaf38d',
+    )
+    expect(candidateJevProtocolV60Identity.protocolHash).toBe(
+      '93603e93db7f3eaa3051d75dce18c05d0476555c32348508d4a5f7bc3f159fa8',
     )
   })
 
@@ -176,12 +202,15 @@ describe('jevProtocolRegistry', () => {
       expect(isJevProtocolV57(p)).toBe(v === 57)
       expect(isJevProtocolV58(p)).toBe(v === 58)
       expect(isJevProtocolV59(p)).toBe(v === 59)
+      expect(isJevProtocolV60(p)).toBe(v === 60)
 
-      expect(isXenonProtocol(p)).toBe(v === 58 || v === 59)
-      expect(usesXenonJevSystemOneFilter(p)).toBe(v === 59)
-      expect(usesXenonExecutionParityV2(p)).toBe(v === 59)
-      expect(usesRollingXenon(p)).toBe(v === 59)
+      expect(isXenonProtocol(p)).toBe(v === 58 || v === 59 || v === 60)
+      expect(usesXenonJevSystemOneFilter(p)).toBe(v === 59 || v === 60)
+      expect(usesXenonExecutionParityV2(p)).toBe(v === 59 || v === 60)
+      expect(supportsXenonTripleRiskSizing(p)).toBe(v === 60)
+      expect(usesRollingXenon(p)).toBe(v === 59 || v === 60)
 
+      expect(isJevProtocolV59OrNewer(p)).toBe(known && v >= 59)
       expect(isJevProtocolV57OrNewer(p)).toBe(known && v >= 57)
       expect(isJevProtocolV56OrNewer(p)).toBe(known && v >= 56)
       expect(isJevProtocolV55OrNewer(p)).toBe(known && v >= 55)
@@ -234,6 +263,10 @@ describe('jevProtocolRegistry', () => {
     expect(usesReconciledXenonBaskets(candidateJevProtocolV59Document)).toBe(true)
     const decodedV59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
     expect(matchesQualifyingJevProtocolIdentity(decodedV59, candidateJevProtocolV59Identity.protocolHash)).toBe(true)
+    expect(usesXenonVetoes(candidateJevProtocolV60Document)).toBe(true)
+    expect(usesReconciledXenonBaskets(candidateJevProtocolV60Document)).toBe(true)
+    const decodedV60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
+    expect(matchesQualifyingJevProtocolIdentity(decodedV60, candidateJevProtocolV60Identity.protocolHash)).toBe(true)
 
     expect(qualifyingJevProtocolVersions).toEqual([
       'bayn.jev.protocol.v50',
@@ -245,8 +278,13 @@ describe('jevProtocolRegistry', () => {
       'bayn.jev.protocol.v57',
       'bayn.jev.protocol.v58',
       'bayn.jev.protocol.v59',
+      'bayn.jev.protocol.v60',
     ])
-    expect(jevProtocolVersionsWithCapability('xenon')).toEqual(['bayn.jev.protocol.v58', 'bayn.jev.protocol.v59'])
+    expect(jevProtocolVersionsWithCapability('xenon')).toEqual([
+      'bayn.jev.protocol.v58',
+      'bayn.jev.protocol.v59',
+      'bayn.jev.protocol.v60',
+    ])
     expect(jevProtocolVersionsWithCapability('breakevenRatchet')).toEqual([
       'bayn.jev.protocol.v47',
       'bayn.jev.protocol.v49',

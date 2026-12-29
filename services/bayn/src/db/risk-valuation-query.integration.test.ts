@@ -1,9 +1,37 @@
+import { defaultBaynFeatureFlags, entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, ManagedRuntime, Redacted, Schema } from 'effect'
+import { Cause, Effect, Exit, ManagedRuntime, Option, Redacted, Result, Schema } from 'effect'
 import { SqlClient } from 'effect/sql'
 
 import riskValuationIndexes from '../../migrations/0117_risk_valuation_indexes'
+import {
+  AccountStatus,
+  AssetClass,
+  AssetExchange,
+  OrderClass,
+  OrderSide as BrokerOrderSide,
+  OrderStatus,
+  OrderType as BrokerOrderType,
+  PositionSide,
+  TimeInForce as BrokerTimeInForce,
+  type Account,
+  type Order,
+  type Position,
+  type ReadEvidence,
+} from '../broker/alpaca/model'
+import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
+import {
+  brokerAssetFixture,
+  cachedBrokerStateFixture,
+  submissionProjectionFixture,
+} from '../execution/broker-state-cache.fixture'
+import { IntentState, OrderSide, OrderType, RiskOutcome, TimeInForce, type Intent } from '../execution/contracts'
+import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '../execution/runtime-program'
+import { canonicalHashV1Result } from '../hash'
+import { v60EquityPolicyHash } from '../jev/protocol-schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { postedOpeningCashFees } from './fee-posting'
 import { readFinalExecutionRiskContext } from './reconciliation/risk-context'
@@ -192,6 +220,503 @@ describePostgres('native risk valuation index coverage', () => {
             expect(yield* firstSessionEquityQuery(sql, 'dst-account', '2026-11-02T04:59:59Z')).toEqual([
               { equity_micros: '600' },
             ])
+          }),
+        )
+      }),
+    )
+  })
+
+  test('verifies committed Xenon v60 triple-risk binding against immutable decision rows and drives authorizeFinalBrokerSubmit', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE valuations (
+              valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
+              equity_micros numeric NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE accounting_transactions (
+              account_id text NOT NULL, occurred_at timestamptz NOT NULL, notional_micros numeric NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE intents (
+              intent_id text PRIMARY KEY,
+              account_id text NOT NULL,
+              cycle_id text NOT NULL,
+              authority_generation_hash text NOT NULL,
+              decision_hash text NOT NULL,
+              policy_hash text NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE autonomous_cycles (
+              cycle_id text PRIMARY KEY,
+              account_id text NOT NULL,
+              decision_hash text NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text NOT NULL,
+              decision_hash text NOT NULL,
+              document jsonb NOT NULL,
+              PRIMARY KEY (cycle_id, decision_hash)
+            ) ON COMMIT DROP`
+            yield* sql`SET LOCAL search_path TO pg_temp, public`
+
+            const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+            const observedAt = '2026-12-29T17:20:00.000Z'
+            const intentId = 'a'.repeat(64)
+            const cycleId = 'b'.repeat(64)
+            const cycleDecisionHash = 'c'.repeat(64)
+            const strategyDecisionHash = 'd'.repeat(64)
+            const authorityGenerationHash = '1'.repeat(64)
+            const v8Policy = Result.getOrThrow(
+              makeV8PaperExecutionRiskPolicy(accountId, ['AAPL', 'AMD', 'META', 'MU', 'NVDA', 'QQQ']),
+            )
+            const v8PolicyHash = Result.getOrThrow(canonicalHashV1Result(v8Policy))
+
+            yield* sql`INSERT INTO valuations VALUES ('v1', ${accountId}, ${observedAt}::timestamptz, 100000000000)`
+            yield* sql`INSERT INTO intents VALUES (
+              ${intentId}, ${accountId}, ${cycleId}, ${authorityGenerationHash}, ${strategyDecisionHash}, ${v8PolicyHash}
+            )`
+            yield* sql`INSERT INTO autonomous_cycles VALUES (${cycleId}, ${accountId}, ${cycleDecisionHash})`
+
+            interface TestDecisionDocument {
+              mode: string
+              dispatchable: boolean
+              orderedIntentIds: string[]
+              bindings: {
+                accountId: string
+                authorityGenerationHash: string
+                strategyDecisionHash: string
+                policyHash: string
+              }
+              riskPolicy: {
+                schemaVersion: string
+              }
+              strategyDecision: {
+                schemaVersion: string
+                featureFlags?: { schemaVersion?: string; xenonTripleRisk: boolean | string }
+                evidence: {
+                  observation: {
+                    protocol: {
+                      schemaVersion: string
+                      equityPolicyHash: string
+                    }
+                  }
+                }
+              }
+            }
+
+            const validDocument = (): TestDecisionDocument => ({
+              mode: 'PAPER',
+              dispatchable: true,
+              orderedIntentIds: [intentId],
+              bindings: {
+                accountId,
+                authorityGenerationHash,
+                strategyDecisionHash,
+                policyHash: v8PolicyHash,
+              },
+              riskPolicy: {
+                schemaVersion: 'bayn.execution-risk-policy.v8',
+              },
+              strategyDecision: {
+                schemaVersion: 'bayn.jev-entry-target.v7',
+                featureFlags: {
+                  ...defaultBaynFeatureFlags,
+                  schemaVersion: entryFeatureFlagsVersion,
+                  xenonTripleRisk: true,
+                },
+                evidence: {
+                  observation: {
+                    protocol: {
+                      schemaVersion: 'bayn.jev.protocol.v60',
+                      equityPolicyHash: v60EquityPolicyHash,
+                    },
+                  },
+                },
+              },
+            })
+
+            const setDocument = (doc: TestDecisionDocument) =>
+              sql`DELETE FROM autonomous_cycle_shadow_decisions`.pipe(
+                Effect.andThen(
+                  sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES (
+                    ${cycleId}, ${cycleDecisionHash}, ${sql.json(doc)}
+                  )`,
+                ),
+              )
+
+            const readFlag = (id: string | undefined = intentId) =>
+              readFinalExecutionRiskContext(sql, accountId, observedAt, undefined, id)
+
+            // Valid committed ON decision returns true.
+            yield* setDocument(validDocument())
+            expect(yield* readFlag()).toEqual({
+              dayStartEquityMicros: '100000000000',
+              peakEquityMicros: '100000000000',
+              dailyTradedNotionalMicros: '0',
+              committedXenonTripleRisk: true,
+            })
+
+            // Omitting intentId omits committedXenonTripleRisk entirely.
+            expect(yield* readFinalExecutionRiskContext(sql, accountId, observedAt, undefined, undefined)).toEqual({
+              dayStartEquityMicros: '100000000000',
+              peakEquityMicros: '100000000000',
+              dailyTradedNotionalMicros: '0',
+            })
+
+            // Missing intents row returns false.
+            expect((yield* readFlag('0'.repeat(64))).committedXenonTripleRisk).toBe(false)
+
+            // Every negative predicate must fail closed to false.
+            const mutations: readonly [string, (doc: TestDecisionDocument) => void][] = [
+              [
+                'featureFlags omitted',
+                (doc) => {
+                  delete doc.strategyDecision.featureFlags
+                },
+              ],
+              [
+                'unversioned flag cannot grant extra risk',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = { xenonTripleRisk: true }
+                },
+              ],
+              [
+                'unknown persisted snapshot version',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: 'unknown',
+                    xenonTripleRisk: true,
+                  }
+                },
+              ],
+              [
+                'featureFlags.xenonTripleRisk false',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: false,
+                  }
+                },
+              ],
+              [
+                'featureFlags.xenonTripleRisk string "true"',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: 'true',
+                  }
+                },
+              ],
+              [
+                'mode OBSERVE',
+                (doc) => {
+                  doc.mode = 'OBSERVE'
+                },
+              ],
+              [
+                'dispatchable false',
+                (doc) => {
+                  doc.dispatchable = false
+                },
+              ],
+              [
+                'riskPolicy v7',
+                (doc) => {
+                  doc.riskPolicy = { schemaVersion: 'bayn.execution-risk-policy.v7' }
+                },
+              ],
+              [
+                'protocol v59',
+                (doc) => {
+                  doc.strategyDecision.evidence.observation.protocol.schemaVersion = 'bayn.jev.protocol.v59'
+                },
+              ],
+              [
+                'wrong equityPolicyHash',
+                (doc) => {
+                  doc.strategyDecision.evidence.observation.protocol.equityPolicyHash = 'f'.repeat(64)
+                },
+              ],
+              [
+                'intentId absent from orderedIntentIds',
+                (doc) => {
+                  doc.orderedIntentIds = ['9'.repeat(64)]
+                },
+              ],
+              [
+                'mismatched bindings.accountId',
+                (doc) => {
+                  doc.bindings.accountId = 'other-account'
+                },
+              ],
+              [
+                'mismatched bindings.authorityGenerationHash',
+                (doc) => {
+                  doc.bindings.authorityGenerationHash = '8'.repeat(64)
+                },
+              ],
+              [
+                'mismatched bindings.strategyDecisionHash',
+                (doc) => {
+                  doc.bindings.strategyDecisionHash = '7'.repeat(64)
+                },
+              ],
+              [
+                'mismatched bindings.policyHash',
+                (doc) => {
+                  doc.bindings.policyHash = '6'.repeat(64)
+                },
+              ],
+            ]
+
+            for (const [label, mutate] of mutations) {
+              const doc = validDocument()
+              mutate(doc)
+              yield* setDocument(doc)
+              expect((yield* readFlag()).committedXenonTripleRisk, label).toBe(false)
+            }
+
+            // End-to-end: wire real readFinalExecutionRiskContext into authorizeFinalBrokerSubmit.
+            const strategy = {
+              name: 'jev',
+              behaviorHash: '2'.repeat(64),
+              parameterHash: '3'.repeat(64),
+              parameterSchemaVersion: 'bayn.jev.protocol.v60',
+            }
+            const brokerIdentity = Result.getOrThrow(
+              makeBrokerIdentity({
+                schemaVersion: 'bayn.broker-identity.v2',
+                provider: BrokerProvider.Alpaca,
+                environment: BrokerEnvironment.Sandbox,
+                accountId,
+              }),
+            )
+            const authority = Result.getOrThrow(
+              makeExecutionAuthority({
+                brokerIdentity,
+                brokerAccess: BrokerAccess.Mutation,
+                capitalAuthority: grantedCapitalAuthority(authorityGenerationHash),
+                strategy,
+                observedAt,
+              }),
+            )
+            if (authority.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected mutation authority')
+
+            const account: Account = {
+              cryptoStatus: null,
+              cryptoFeeTier: null,
+              cashReportingQuantumMicros: '1',
+              nonMarginableBuyingPowerMicros: '400000000000',
+              shortingEnabled: true,
+              id: accountId,
+              status: AccountStatus.Active,
+              currency: 'USD',
+              cashMicros: '100000000000',
+              equityMicros: '100000000000',
+              lastEquityMicros: '100000000000',
+              buyingPowerMicros: '400000000000',
+              accountBlocked: false,
+              tradingBlocked: false,
+              tradeSuspendedByUser: false,
+              observedAt,
+            }
+            const heldPosition: Position = {
+              accountId,
+              assetId: 'asset-nvda',
+              symbol: 'NVDA',
+              exchange: AssetExchange.Nasdaq,
+              assetClass: AssetClass.UsEquity,
+              side: PositionSide.Long,
+              quantityAtoms: '1000000000000',
+              averageEntryPriceMicros: '100000000',
+              costBasisMicros: '100000000000',
+              marketPriceMicros: '100000000',
+              marketValueMicros: '100000000000',
+              unrealizedPnlMicros: '0',
+              observedAt,
+            }
+            const heldOrders: Order[] = [
+              {
+                accountId,
+                brokerOrderId: 'stop-nvda',
+                parentBrokerOrderId: 'parent-nvda',
+                clientOrderId: 'stop-nvda-c',
+                createdAt: observedAt,
+                submittedAt: observedAt,
+                assetId: 'asset-nvda',
+                symbol: 'NVDA',
+                assetClass: AssetClass.UsEquity,
+                quantityAtoms: '1000000000000',
+                filledQuantityAtoms: '0',
+                orderClass: OrderClass.Bracket,
+                orderType: BrokerOrderType.StopLimit,
+                side: BrokerOrderSide.Sell,
+                timeInForce: BrokerTimeInForce.Day,
+                status: OrderStatus.Held,
+                extendedHours: false,
+                stopPriceMicros: '95100000',
+                limitPriceMicros: '95000000', // $5,000 open risk == 500bp (> 375bp V7, < 1125bp V8)
+                observedAt,
+              },
+              {
+                accountId,
+                brokerOrderId: 'tp-nvda',
+                parentBrokerOrderId: 'parent-nvda',
+                clientOrderId: 'tp-nvda-c',
+                createdAt: observedAt,
+                submittedAt: observedAt,
+                assetId: 'asset-nvda',
+                symbol: 'NVDA',
+                assetClass: AssetClass.UsEquity,
+                quantityAtoms: '1000000000000',
+                filledQuantityAtoms: '0',
+                orderClass: OrderClass.Bracket,
+                orderType: BrokerOrderType.Limit,
+                side: BrokerOrderSide.Sell,
+                timeInForce: BrokerTimeInForce.Day,
+                status: OrderStatus.New,
+                extendedHours: false,
+                limitPriceMicros: '115000000',
+                observedAt,
+              },
+            ]
+            const intent: Intent = {
+              schemaVersion: 'bayn.execution-intent.v5',
+              intentId,
+              authorityGenerationHash,
+              riskDecisionId: '6'.repeat(64),
+              strategyName: 'jev',
+              cycleId,
+              decisionHash: strategyDecisionHash,
+              policyHash: v8PolicyHash,
+              accountId,
+              clientOrderId: 'v60-pg-e2e',
+              symbol: 'MU',
+              side: OrderSide.Buy,
+              orderType: OrderType.Limit,
+              timeInForce: TimeInForce.Day,
+              quantityAtoms: '1000000000',
+              limitPriceMicros: '100000000',
+              notionalLimitMicros: '100000000',
+              state: IntentState.Approved,
+              createdAt: observedAt,
+              protection: {
+                _tag: 'Bracket',
+                profitLimitPriceMicros: '115000000',
+                stopPriceMicros: '99500000',
+                stopLimitPriceMicros: '99000000',
+              },
+            }
+            const readEvidence: ReadEvidence = {
+              requestId: 'pg-e2e',
+              status: 200,
+              contentHash: '4'.repeat(64),
+              observedAt,
+            }
+            const deps: ExecutionProgramDependencies = {
+              brokerStateCache: {
+                record: () => Effect.void,
+                invalidate: Effect.void,
+                take: () => Effect.succeed(cachedBrokerStateFixture(account, [heldPosition], heldOrders)),
+              },
+              verifyBrokerStateVersion: () => Effect.succeed(null),
+              brokerRead: submissionProjectionFixture({
+                account: Effect.succeed({ value: account, evidence: readEvidence }),
+                accountConfiguration: Effect.die('unused'),
+                assetBySymbol: (symbol) =>
+                  Effect.succeed({
+                    value: {
+                      ...brokerAssetFixture(symbol, observedAt),
+                      equityShort: { marginable: true, shortable: true, easyToBorrow: true },
+                    },
+                    evidence: readEvidence,
+                  }),
+                positions: Effect.succeed({ value: [heldPosition], evidence: readEvidence }),
+                orders: () => Effect.succeed({ value: heldOrders, evidence: readEvidence }),
+                orderById: () => Effect.die('unused'),
+                orderByClientId: () => Effect.die('unused'),
+                feeActivities: () => Effect.die('unused'),
+                fillActivities: () => Effect.die('unused'),
+                marketCalendar: () => Effect.die('unused'),
+              }),
+              brokerMutation: {
+                submit: () => Effect.die('unused'),
+                cancel: () => Effect.die('unused'),
+              },
+              intentStore: {
+                read: () =>
+                  Effect.succeed(
+                    Option.some({
+                      intent: { ...intent, state: IntentState.IoStarted },
+                      decision: {
+                        schemaVersion: 'bayn.paper-risk-decision.v1',
+                        decisionId: '6'.repeat(64),
+                        inputHash: '7'.repeat(64),
+                        intentId,
+                        policyHash: v8PolicyHash,
+                        outcome: RiskOutcome.Approved,
+                        reasonCodes: [],
+                        decidedAt: observedAt,
+                        expiresAt: '2026-12-29T18:00:00.000Z',
+                      },
+                      stateVersion: 1,
+                      updatedAt: observedAt,
+                    }),
+                  ),
+              } as unknown as ExecutionProgramDependencies['intentStore'],
+              mutationStore: {
+                authorizeSubmit: () => Effect.void,
+              } as unknown as ExecutionProgramDependencies['mutationStore'],
+              writerFence: { check: Effect.void, transaction: (effect) => effect },
+              riskPolicy: v8Policy,
+              readFinalExecutionRiskContext: (at, committedTripleRiskIntentId) =>
+                readFinalExecutionRiskContext(sql, accountId, at, undefined, committedTripleRiskIntentId),
+              persistedCapitalGrants: {
+                lockForSubmit: () => Effect.die('unused'),
+                read: () => Effect.die('unused'),
+              },
+              currentUtcInstant: Effect.succeed(observedAt),
+              entrySubmitExpiresAt: '2026-12-29T18:00:00.000Z',
+              closeSubmitExpiresAt: '2026-12-29T18:00:00.000Z',
+            }
+
+            // ON decision admits the 500bp entry.
+            yield* setDocument(validDocument())
+            let onPosts = 0
+            const onExit = yield* authorizeFinalBrokerSubmit(
+              authority,
+              intent,
+              Effect.sync(() => {
+                onPosts += 1
+              }),
+              deps,
+            ).pipe(Effect.exit)
+            expect(Exit.isSuccess(onExit)).toBe(true)
+            expect(onPosts).toBe(1)
+
+            // OFF decision rejects the exact same entry at 375bp baseline.
+            const offDoc = validDocument()
+            delete offDoc.strategyDecision.featureFlags
+            yield* setDocument(offDoc)
+            let offPosts = 0
+            const offExit = yield* authorizeFinalBrokerSubmit(
+              authority,
+              intent,
+              Effect.sync(() => {
+                offPosts += 1
+              }),
+              deps,
+            ).pipe(Effect.exit)
+            expect(Exit.isFailure(offExit)).toBe(true)
+            if (Exit.isFailure(offExit)) {
+              const squashed = Cause.squash(offExit.cause)
+              expect(squashed).toMatchObject({ _tag: 'ProjectedEntryRiskExceeded', budget: 'open' })
+            }
+            expect(offPosts).toBe(0)
           }),
         )
       }),
