@@ -1037,9 +1037,7 @@ describe('Xenon v60 3x proportional basket funding', () => {
     )
   })
 
-  test(
-    '1x realized leg 1 caps follow-on leg via heldCapPpb, while sequential actual 3x fills scale all 3 P2 LONG legs with negative margin cash',
-    async () => {
+  test('1x realized leg 1 caps follow-on leg via heldCapPpb, while sequential actual 3x fills scale all 3 P2 LONG legs with negative margin cash', async () => {
     const baseOpts: ScaleFixtureOptions = { minute: 180, shortAllowed: false, barVolume: 50_000 }
     // Baseline 1x sequential run for exact reference share counts.
     const run1x = await executeBasketSequentially({
@@ -1204,7 +1202,10 @@ describe('Xenon v60 3x proportional basket funding', () => {
     for (const leg of shortRun.executed) {
       const p = shortPlanned.find((o) => o.symbol === leg.symbol)!
       expect(
-        ratioDiff(Number(leg.notionalMicros) / Number(shortTotalGross), Number(p.notionalMicros) / Number(shortPlannedTotal)),
+        ratioDiff(
+          Number(leg.notionalMicros) / Number(shortTotalGross),
+          Number(p.notionalMicros) / Number(shortPlannedTotal),
+        ),
       ).toBeLessThan(0.015)
     }
   }, 20_000)
@@ -1300,9 +1301,7 @@ describe('Xenon v60 3x proportional basket funding', () => {
     const totalDirMicros = dirs.reduce((s, o) => s + o.notionalMicros, 0n)
     const remainingDirMicros = remainingDirs.reduce((s, o) => s + o.notionalMicros, 0n)
     const actualHedge = executed.find((l) => l.symbol === hedge.symbol)!
-    const actualDirTotal = executed
-      .filter((l) => l.symbol !== hedge.symbol)
-      .reduce((s, l) => s + l.notionalMicros, 0n)
+    const actualDirTotal = executed.filter((l) => l.symbol !== hedge.symbol).reduce((s, l) => s + l.notionalMicros, 0n)
     const expectedHedgeRatio =
       Number((hedge.notionalMicros * remainingDirMicros) / totalDirMicros) / Number(remainingDirMicros)
     expect(ratioDiff(Number(actualHedge.notionalMicros) / Number(actualDirTotal), expectedHedgeRatio)).toBeLessThan(
@@ -1331,9 +1330,7 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(executed[0]!.filledShares).toBe(executed[0]!.shares / 2n)
 
     const realizedHedgeNotional = executed[0]!.filledNotionalMicros
-    const realizedDirNotional = executed
-      .slice(1)
-      .reduce((s, l) => s + l.filledNotionalMicros, 0n)
+    const realizedDirNotional = executed.slice(1).reduce((s, l) => s + l.filledNotionalMicros, 0n)
     expect(ratioDiff(Number(realizedHedgeNotional) / Number(realizedDirNotional), plannedHedgeRatio)).toBeLessThan(0.01)
 
     const totalRealizedGross = realizedHedgeNotional + realizedDirNotional
@@ -1383,9 +1380,9 @@ describe('Xenon v60 3x proportional basket funding', () => {
     })
     expect(run.executed).toHaveLength(2)
     const leg2 = run.executed[1]!
-    expect(
-      leg2.target.schemaVersion === 'bayn.jev-entry-target.v7' && leg2.target.featureFlags?.xenonTripleRisk,
-    ).toBe(true)
+    expect(leg2.target.schemaVersion === 'bayn.jev-entry-target.v7' && leg2.target.featureFlags?.xenonTripleRisk).toBe(
+      true,
+    )
 
     // Rebuilding fresh fixture matching leg 2's observed observation to test stale 1x compileJevEntry rejection.
     const leg1 = run.executed[0]!
