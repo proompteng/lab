@@ -55,7 +55,7 @@ import {
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
-import { intradayInstantNanos } from '../market-data/intraday/time'
+import { compareIntradayInstants, intradayAgeNanos, intradayInstantNanos } from '../market-data/intraday/time'
 import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
 import { marketHistoryMinutes } from '../market-data/history'
@@ -74,7 +74,6 @@ import {
   usesWindowTradeEvidence,
   usesOptionalTradeEvidence,
 } from '../market-data/intraday/model'
-import { intradayAgeNanos } from '../market-data/intraday/time'
 import { canonicalHashV1Result } from '../hash'
 import { quantityFromNumber } from '../quantity'
 import { strictParseOptions } from '../schemas'
@@ -262,7 +261,7 @@ const indexedLatestTrades = (
   const latestTradeBySymbol = new Map<string, SnapshotTrade>()
   for (const trade of snapshot.trades) {
     const current = latestTradeBySymbol.get(trade.symbol)
-    if (current === undefined || current.eventAt <= trade.eventAt) {
+    if (current === undefined || compareIntradayInstants(current.eventAt, trade.eventAt) <= 0) {
       latestTradeBySymbol.set(trade.symbol, trade)
     }
   }
