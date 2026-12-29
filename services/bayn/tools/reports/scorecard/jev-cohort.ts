@@ -11,7 +11,7 @@ import {
 } from '@/src/jev/protocol'
 import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
 import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
-import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+import { auditAwaitingFeePosting, type AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
 const xenonF3W1bHoldMinutes = Math.min(90, xenonPreNoonHoldMinutes - 28)
@@ -259,6 +259,7 @@ export const summarizeJevProtocolCohorts = (
       const allFeesKnown = cohortAudits.every(
         (audit) =>
           audit.evidence.pendingFees === 0 &&
+          !auditAwaitingFeePosting(audit) &&
           audit.evidence.missingFillEvents === 0 &&
           audit.evidence.unresolvedFills === 0,
       )

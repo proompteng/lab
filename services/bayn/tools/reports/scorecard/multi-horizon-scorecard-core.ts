@@ -20,6 +20,7 @@ import {
 } from '@/tools/reports/scorecard/jev-cohort'
 import {
   AuditAlert,
+  auditAwaitingFeePosting,
   AuditReceipt,
   type AuditSession,
   ExecutionQualityInput,
@@ -103,7 +104,16 @@ const b0Slippage = (samples: readonly number[]) => {
   }
 }
 
-export const intradayLedger = ({ calendar, asOf, evidence, positions }: AuditSession) => {
+const dollars = (micros: string | null) => {
+  if (micros === null) return '—'
+  const value = BigInt(micros)
+  const absolute = value < 0n ? -value : value
+  const cents = (absolute + 5_000n) / microsInCent
+  return `${value < 0n ? '-' : ''}$${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
+}
+
+export const intradayLedger = (audit: AuditSession) => {
+  const { calendar, asOf, evidence, positions } = audit
   const exactPostClose =
     calendar !== null &&
     compareAt(asOf, calendar.closeAt) >= 0 &&
@@ -121,6 +131,7 @@ export const intradayLedger = ({ calendar, asOf, evidence, positions }: AuditSes
     exactPostClose &&
     evidence.brokerPositionCount === 0 &&
     evidence.pendingFees === 0 &&
+    !auditAwaitingFeePosting(audit) &&
     evidence.unresolvedOrders === 0 &&
     evidence.missingFillEvents === 0 &&
     evidence.unresolvedFills === 0 &&
@@ -208,6 +219,21 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, je
     ['Unverified decisions', evidence.unverifiedDecisions],
   ] as const)
     if (count > 0) missing.push(`${label}: ${count}`)
+  if (auditAwaitingFeePosting(audit)) {
+    const modeled =
+      evidence.modeledSessionDateFeesMicros ?? audit.xenonAttribution?.fees.modeledSessionDateFeesMicros ?? null
+    missing.push(
+      modeled !== null
+        ? `Session-dated broker fees are awaiting posting (modeled estimate: ${dollars(modeled)})`
+        : 'Session-dated broker fees are awaiting posting',
+    )
+  }
+  if (
+    evidence.feeSettlementStatus !== undefined &&
+    audit.xenonAttribution !== undefined &&
+    evidence.feeSettlementStatus !== audit.xenonAttribution.fees.feeSettlementStatus
+  )
+    critical.push('Fee settlement status conflicts between evidence and Xenon attribution')
   if (audit.entries.some((row) => nonzero(row.filledQuantityAtoms) && row.holdMinutes === null))
     missing.push('Filled entry is missing its holding deadline')
   if (
@@ -380,7 +406,10 @@ const aggregateExecutionQualityGroup = (
   }
 }
 
-const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => {
+const summarizeExecutionQuality = (
+  input: ExecutionQualityInput | undefined,
+  audits?: ReadonlyMap<string, AuditSession>,
+) => {
   if (input === undefined) return null
   const executionDates = [
     ...new Set([
@@ -474,9 +503,25 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
       const count = instrumentMarket(symbol) === MarketKind.Crypto ? fillCount : 0
       cryptoFills.set(sessionDate, (cryptoFills.get(sessionDate) ?? 0) + count)
     }
-    unverifiedFeeDateCount =
-      input.postedFees.filter((row) => row.cryptoFeeCount !== cryptoFills.get(row.sessionDate)).length +
-      [...cryptoFills].filter(([date, count]) => count > 0 && !feeDates.has(date)).length
+    const postedFeeByDate = new Map(input.postedFees.map((row) => [row.sessionDate, row]))
+    const unverifiedFeeDates = new Set<string>()
+    for (const row of input.postedFees) {
+      if (row.cryptoFeeCount !== cryptoFills.get(row.sessionDate)) unverifiedFeeDates.add(row.sessionDate)
+    }
+    for (const [date, count] of cryptoFills) {
+      if (count > 0 && !feeDates.has(date)) unverifiedFeeDates.add(date)
+    }
+    if (audits !== undefined) {
+      for (const date of executionDates) {
+        const audit = audits.get(date)
+        if (audit === undefined || !auditAwaitingFeePosting(audit)) continue
+        const postedRow = postedFeeByDate.get(date)
+        if (postedRow === undefined || (postedRow.postedFeeDebitMicros === '0' && postedRow.pendingFeeCount === 0)) {
+          unverifiedFeeDates.add(date)
+        }
+      }
+    }
+    unverifiedFeeDateCount = unverifiedFeeDates.size
     // The audit role sees statement cash and posted coin inventory, but not unmatched
     // crypto cash accruals. Even matching activity counts can conceal a partial charge.
     cryptoCashAccrualsUnverified =
@@ -981,7 +1026,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         noAdmissibleCutCount: count('noAdmissibleCutCount'),
         eodStrandedCount: count('eodStrandedCount'),
       },
-      executionQuality: summarizeExecutionQuality(receipts.executionQuality),
+      executionQuality: summarizeExecutionQuality(receipts.executionQuality, audits),
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
       ...(protocolCohorts === undefined ? {} : { protocolCohorts }),
       sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
@@ -1001,13 +1046,6 @@ type Scorecard = Result.Result.Success<ReturnType<typeof buildScorecard>>
 export const renderScorecardJson = (scorecard: Scorecard) =>
   canonicalJsonV1Result(scorecard).pipe(Result.mapError((cause) => scorecardError('Cannot serialize scorecard', cause)))
 
-const dollars = (micros: string | null) => {
-  if (micros === null) return '—'
-  const value = BigInt(micros)
-  const absolute = value < 0n ? -value : value
-  const cents = (absolute + 5_000n) / microsInCent
-  return `${value < 0n ? '-' : ''}$${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
-}
 const breakeven = (below: boolean | null) => (below === null ? 'unmeasured' : below ? 'below' : 'at or above')
 const bp = (value: number | null) => (value === null ? '—' : value.toFixed(4))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(2)}%`)
