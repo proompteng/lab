@@ -1072,6 +1072,22 @@ describe('V60 upstream stopped and reentry suppression', () => {
       heldQuantityAtoms: (10n * quantityScale).toString(),
       heldPriceMicros: '100200000',
       xenonFilledSymbols: [leg1.order.symbol],
+      extraOrders: [
+        {
+          ...makeOrder({
+            brokerOrderId: 'continuation-protective-stop',
+            accountId: probe.accountId,
+            symbol: leg1.order.symbol,
+            side: OrderSide.Sell,
+            orderType: OrderType.StopLimit,
+            shares: '10',
+            filledShares: '0',
+            status: OrderStatus.New,
+            observedAt: minuteIso(92, 1_000),
+          }),
+          intentId: 'c'.repeat(64),
+        },
+      ],
     })
     const contBatch = await runBatch(contFixture, (_s, req) => Effect.succeed(makeV59Response(req)), {
       featureFlags: tripleRiskFlags,
