@@ -33,6 +33,7 @@ import {
   v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
+  v56PortfolioRiskPolicy,
   v60PortfolioRiskPolicy,
 } from './jev/v47-equity-policy'
 import { regularEquitySessions } from './market-hours'
@@ -104,7 +105,9 @@ describe('active strategy composition', () => {
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV58Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV57Identity.protocolHash)).toBe(false)
     expect(v58SafetyTakeProfitBps).toBe(1500)
-    expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v60PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v56PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(protocol, false)).toEqual(v56PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(protocol, true)).toEqual(v60PortfolioRiskPolicy)
     expect(protocol.entryMaxMinutesFromOpen).toBeUndefined()
     expect(protocol).toMatchObject({
       maximumPositions: 4,
