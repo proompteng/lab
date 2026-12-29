@@ -135,6 +135,27 @@ Check your profile and Codex connection, choose how Enter sends messages and tog
 These chat preferences stay in this browser. **Back to app** returns to the draft and tools.
 Use the desktop’s **System Settings** for workspace power, storage and other OS preferences.
 
+### Verify a release
+
+Open **Settings → Versions** in chat. This reads the current workspace through the authorized controller.
+It does not wake the guest, extend its idle timer or start an update. **Check again** requests a fresh observation.
+
+- **Desktop** compares the commit that served this tab to the one serving the check. Save drafts before reloading.
+- **Controller** compares the responding controller with the served desktop. The two can differ during a rollout.
+- **Guest** compares the assigned Nanoagent image digest to the controller’s default for new workspaces.
+  An unconfirmed runtime is labeled **Assigned guest**. Running status requires the controller to have observed
+  readiness for the current generation, runtime epoch and slot Pod.
+
+The comparison uses full identifiers. A match describes the observed release and cannot prove a particular PR
+shipped. Use **Copy report** to compare the full identifiers with the [promoted release](../release-automation.md).
+**Draft in chat** appends a question and the report to your current draft. You decide when to send it.
+The report omits workspace and account identifiers, file contents, prompts and drafts.
+
+The panel flags known active work and unsaved changes in this desktop. Check other sessions, terminal processes
+and pending work before an interruption. A guest keeps its image through sleep and wake. Changing a claimed
+image requires an operator and the [retained-home procedure](operations.md#replacing-a-claimed-guest-while-retaining-its-home).
+After maintenance, recheck the versions, reopen the conversation and verify retained files.
+
 ### Use the right pane
 
 Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
@@ -212,6 +233,10 @@ The special route and these conversations exist only in this development mode. T
 first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
 The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
 `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
+
+Open `localhost:4173/examples/versions` to rehearse a guest image mismatch. The release identifiers in this
+example are synthetic. Try **Draft in chat** to inspect the report without sending anything. Use the outer
+desktop’s **Settings → Versions** to check your own workspace.
 
 ## Interactive responses
 

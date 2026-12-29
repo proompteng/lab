@@ -306,4 +306,42 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
       }),
     )
   })
+
+  test('property: plannedF1DirNotionalMicros bounds F1 hedge scaling even when directional legs are omitted from orders', () => {
+    checkProperty(
+      'xenon-basket-f1-planned-dir-scaling-bound',
+      fc.property(
+        fc.integer({ min: 5_000, max: 40_000 }),
+        fc.integer({ min: 5_000, max: 40_000 }),
+        fc.integer({ min: 5_000, max: 40_000 }),
+        fc.integer({ min: 5_000, max: 40_000 }),
+        (filledDirUsd, omittedDir1Usd, omittedDir2Usd, hedgeUsd) => {
+          const filledDir = makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', filledDirUsd)
+          const hedge = makeOrder('AAPL', 'SHORT', 'F1_MEGA_HEDGE', hedgeUsd)
+          const plannedTotalMicros =
+            usdToNotionalMicros(filledDirUsd) +
+            usdToNotionalMicros(omittedDir1Usd) +
+            usdToNotionalMicros(omittedDir2Usd)
+          const res = applyV59BasketHedgePolicy({
+            orders: [filledDir, hedge],
+            decisionsBySymbol: { AAPL: makeFilterDecision(true) },
+            reconciledFills: new Set(['NVDA']),
+            plannedF1DirNotionalMicros: plannedTotalMicros,
+            equityUsd: 100_000,
+            minOrderNotionalUsd: 3_000,
+            mode: 'STRICT_HEDGE_PRESERVING',
+          })
+          const admittedHedge = res.admittedOrders.find((o) => o.tag === 'F1_MEGA_HEDGE')
+          if (admittedHedge !== undefined) {
+            const expectedExact = (hedge.notionalMicros * filledDir.notionalMicros) / plannedTotalMicros
+            // Half-to-even rounding to cents adds at most 1 cent (10_000n micros).
+            expect(admittedHedge.notionalMicros <= expectedExact + 10_000n).toBe(true)
+            expect(admittedHedge.notionalMicros < hedge.notionalMicros).toBe(true)
+          } else {
+            expect(res.admittedOrders).toEqual([])
+          }
+        },
+      ),
+    )
+  })
 })

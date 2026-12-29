@@ -12,6 +12,45 @@ import {
 import { strictParseOptions } from '../../schemas'
 
 export const xenonIntradayCoreStrategyName = 'xenon-intraday-core' as const
+export const XENON_BASE_RISK_MULTIPLIER = 1 as const
+export const XENON_TRIPLE_RISK_MULTIPLIER = 3 as const
+export type XenonRiskMultiplier = typeof XENON_BASE_RISK_MULTIPLIER | typeof XENON_TRIPLE_RISK_MULTIPLIER
+
+export interface XenonEffectiveSizingLimits {
+  readonly riskMultiplier: XenonRiskMultiplier
+  readonly riskBudgetBps: number
+  readonly f1EquityCapUsd: number
+  readonly p2EquityCapUsd: number
+  readonly f3EquityCapUsd: number
+  readonly etfCapUsd: number
+  readonly f1NetBudgetEquityFraction: number
+  readonly f1GrossBudgetEquityFraction: number
+  readonly f3W1bGrossBudgetEquityFraction: number
+  readonly f3W1bNetBudgetEquityFraction: number
+  readonly p2NetBudgetEquityFraction: number
+}
+
+/**
+ * Resolves non-compounding runtime sizing limits once from an immutable base policy.
+ * Historical policy objects, schemas, and hashes remain unchanged.
+ */
+export const resolveXenonEffectiveSizingLimits = (
+  policy: XenonIntradayCorePolicy,
+  riskMultiplier: XenonRiskMultiplier = XENON_BASE_RISK_MULTIPLIER,
+): XenonEffectiveSizingLimits =>
+  Object.freeze({
+    riskMultiplier,
+    riskBudgetBps: policy.riskBudgetBps * riskMultiplier,
+    f1EquityCapUsd: policy.f1EquityCapUsd * riskMultiplier,
+    p2EquityCapUsd: policy.p2EquityCapUsd * riskMultiplier,
+    f3EquityCapUsd: policy.f3EquityCapUsd * riskMultiplier,
+    etfCapUsd: policy.etfCapUsd * riskMultiplier,
+    f1NetBudgetEquityFraction: 0.96 * riskMultiplier,
+    f1GrossBudgetEquityFraction: 1.75 * riskMultiplier,
+    f3W1bGrossBudgetEquityFraction: 1.75 * riskMultiplier,
+    f3W1bNetBudgetEquityFraction: 0.95 * riskMultiplier,
+    p2NetBudgetEquityFraction: 0.96 * riskMultiplier,
+  })
 export const rollingXenonSchedule = Object.freeze({
   firstMinute: 45,
   intervalMinutes: 15,

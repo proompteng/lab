@@ -73,18 +73,21 @@ describe('PostgreSQL CI shard planner and worker scheduler', () => {
     const sampleFiles = [
       'src/db/audit-reader-grants.integration.test.ts',
       'src/db/research-writer-role.integration.test.ts',
+      'src/execution/dispatch-latency.integration.test.ts',
       'src/system-assessment/postgres.integration.test.ts',
       'src/db/broker-observations.integration.test.ts',
     ]
     const shardOne = buildShardTasks(sampleFiles, 0, {
       'src/db/audit-reader-grants.integration.test.ts': 2500,
       'src/db/research-writer-role.integration.test.ts': 4200,
+      'src/execution/dispatch-latency.integration.test.ts': 6954,
       'src/system-assessment/postgres.integration.test.ts': 95000,
       'src/db/broker-observations.integration.test.ts': 33000,
       [shadowDecisionsFile]: 10000,
     })
 
     expect(shardOne.exclusive.map((task) => task.file)).toEqual([
+      'src/execution/dispatch-latency.integration.test.ts',
       'src/db/research-writer-role.integration.test.ts',
       'src/db/audit-reader-grants.integration.test.ts',
     ])

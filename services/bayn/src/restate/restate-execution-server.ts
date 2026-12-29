@@ -56,11 +56,13 @@ export const restateExecutionServerConfig = Config.all({
 
 export const marketHintDeferredMaxPaceMs = 250
 export const marketHintSuppressedPaceMs = 1_000
+const displacedPublisherRetryMs = 2_000
 
 export type MarketHintKind = 'Control' | 'Data'
 
 export interface MarketHintPacerContext {
   readonly generation: number
+  readonly registration: 'Unconfirmed' | 'Registered' | 'Displaced'
   readonly sendingKind: MarketHintKind | undefined
   readonly wakeAtMs: number
   readonly pendingEvent: MarketChangedWakeup | undefined
@@ -89,8 +91,7 @@ export type MarketHintPacerEvent =
       readonly type: 'DATA_FAILED'
       readonly generation: number
       readonly event: MarketChangedWakeup
-      readonly retryable: boolean
-      readonly retryDelayMs: number
+      readonly failure: 'Permanent' | 'Retryable' | 'SourceMismatch'
       readonly nowMs: number
     }
 
@@ -110,7 +111,7 @@ export const marketHintPacerMachine = setup({
         event.type === 'DATA_FAILED') &&
       event.generation !== context.generation,
     hasPaceDelay: ({ event }) => event.type === 'DATA_ACK' && event.paceDelayMs > 0,
-    isRetryableFailure: ({ event }) => event.type === 'DATA_FAILED' && event.retryable,
+    isRetryableFailure: ({ event }) => event.type === 'DATA_FAILED' && event.failure !== 'Permanent',
   },
   actions: {
     beginControlSend: assign(({ event }) =>
@@ -144,6 +145,7 @@ export const marketHintPacerMachine = setup({
         : {},
     ),
     queuePendingEvent: assign(({ event }) => (event.type === 'SEND_DATA' ? { pendingEvent: event.event } : {})),
+    markRegistered: assign({ registration: () => 'Registered' as const }),
     armPacingFromAck: assign(({ event }) =>
       event.type === 'DATA_ACK'
         ? {
@@ -153,15 +155,19 @@ export const marketHintPacerMachine = setup({
           }
         : {},
     ),
-    armRetryBackoff: assign(({ event }) =>
-      event.type === 'DATA_FAILED'
-        ? {
-            sendingKind: undefined,
-            wakeAtMs: event.nowMs + event.retryDelayMs,
-            pendingEvent: event.event,
-          }
-        : {},
-    ),
+    armRetryBackoff: assign(({ context, event }) => {
+      if (event.type !== 'DATA_FAILED') return {}
+      const mismatch = event.failure === 'SourceMismatch'
+      const repeatedMismatch = mismatch && context.registration === 'Displaced'
+      let registration = context.registration
+      if (registration !== 'Unconfirmed') registration = mismatch ? 'Displaced' : 'Registered'
+      return {
+        registration,
+        sendingKind: undefined,
+        wakeAtMs: event.nowMs + (repeatedMismatch ? displacedPublisherRetryMs : marketHintDeferredMaxPaceMs),
+        pendingEvent: event.event,
+      }
+    }),
     resetPacing: assign({
       sendingKind: () => undefined,
       wakeAtMs: () => 0,
@@ -173,6 +179,7 @@ export const marketHintPacerMachine = setup({
   initial: 'Idle',
   context: {
     generation: 0,
+    registration: 'Unconfirmed',
     sendingKind: undefined,
     wakeAtMs: 0,
     pendingEvent: undefined,
@@ -190,7 +197,7 @@ export const marketHintPacerMachine = setup({
         SEND_DATA: { target: 'Sending', actions: 'beginDataSend' },
         CONTROL_SUCCEEDED: [
           { guard: 'staleGeneration', target: 'Sending' },
-          { target: 'Idle', actions: 'resetPacing' },
+          { target: 'Idle', actions: ['markRegistered', 'resetPacing'] },
         ],
         CONTROL_FAILED: [
           { guard: 'staleGeneration', target: 'Sending' },
@@ -198,8 +205,8 @@ export const marketHintPacerMachine = setup({
         ],
         DATA_ACK: [
           { guard: 'staleGeneration', target: 'Sending' },
-          { guard: 'hasPaceDelay', target: 'PacedWaiting', actions: 'armPacingFromAck' },
-          { target: 'Idle', actions: 'resetPacing' },
+          { guard: 'hasPaceDelay', target: 'PacedWaiting', actions: ['markRegistered', 'armPacingFromAck'] },
+          { target: 'Idle', actions: ['markRegistered', 'resetPacing'] },
         ],
         DATA_FAILED: [
           { guard: 'staleGeneration', target: 'Sending' },
@@ -247,6 +254,9 @@ export const marketHintPacingDelayMs = (ack: MarketChangedAck | undefined, nowMs
   return Math.min(marketHintDeferredMaxPaceMs, remainingMs)
 }
 
+const marketHintFailure = (failure: KafkaMarketFailure) =>
+  failure.retryable === false ? 'Permanent' : failure.httpStatus === 412 ? 'SourceMismatch' : 'Retryable'
+
 const sendMarketChange = (
   ingressOrigin: string,
   config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
@@ -284,6 +294,7 @@ const sendMarketChange = (
           throw new KafkaMarketFailure({
             operation: 'read',
             message: `market change registration returned HTTP ${response.status}`,
+            httpStatus: response.status,
             ...(response.status >= 400 &&
             response.status < 500 &&
             response.status !== 404 &&
@@ -369,8 +380,7 @@ export const makeMarketChangePublisher = (
                   type: 'DATA_FAILED',
                   generation: flushGen,
                   event: pending,
-                  retryable: result.failure.retryable !== false,
-                  retryDelayMs: marketHintDeferredMaxPaceMs,
+                  failure: marketHintFailure(result.failure),
                   nowMs: doneNowMs,
                 })
                 continue
@@ -424,8 +434,7 @@ export const makeMarketChangePublisher = (
             type: 'DATA_FAILED',
             generation: sendGeneration,
             event,
-            retryable: result.failure.retryable !== false,
-            retryDelayMs: marketHintDeferredMaxPaceMs,
+            failure: marketHintFailure(result.failure),
             nowMs: doneNowMs,
           })
           if (

@@ -3,6 +3,8 @@ import type { StreamingVerifiedSnapshotReference } from '../../market-data/strea
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Match } from 'effect'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
+import { canonicalJsonEqualV1 } from '../../hash'
+import { isChartEntryTarget } from '../../strategy/runtime-decision'
 
 import type { CycleDecisionDocument } from '../../shadow-decision-contract'
 import { CycleState } from '../model'
@@ -30,18 +32,51 @@ export const makeCycleBindingPrograms = (
   queries: CycleQueries,
   mutations: CycleMutationPrimitives,
 ): CycleBindingPrograms => {
+  const recheckIntradaySnapshotReference = (
+    reference: StreamingVerifiedSnapshotReference | SimulatedSnapshotReference,
+    manifestJson: string,
+  ): Effect.Effect<void, CycleStoreInternalError> => {
+    const manifest = reference.manifest
+    const table =
+      reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
+        ? 'simulated_snapshot_references'
+        : 'streaming_snapshot_references'
+    return sql<{ matches: boolean }>`
+      SELECT EXISTS (
+        SELECT 1
+        FROM ${sql(table)} AS reference
+        WHERE reference.snapshot_id = ${manifest.snapshotId}
+          AND reference.schema_version = ${reference.schemaVersion}
+          AND reference.content_hash = ${manifest.contentHash}
+          AND reference.observed_at = ${manifest.observedAt}::timestamptz
+          AND reference.manifest = ${manifestJson}::jsonb
+      ) AS matches
+    `.pipe(
+      Effect.flatMap(([recheck]) =>
+        recheck?.matches === true
+          ? Effect.void
+          : failCycleStore(
+              'bind-decision',
+              'conflict',
+              'stored intraday snapshot reference diverged from the verified market manifest',
+            ),
+      ),
+    )
+  }
+
   const persistIntradaySnapshotReference = (
     reference: StreamingVerifiedSnapshotReference | SimulatedSnapshotReference,
   ): Effect.Effect<void, CycleStoreInternalError> =>
     Effect.gen(function* () {
       const manifest = reference.manifest
+      const manifestJson = JSON.stringify(manifest)
       const table =
         reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
           ? 'simulated_snapshot_references'
           : 'streaming_snapshot_references'
-      const [match] = yield* sql<{ inserted: boolean; matches: boolean }>`
+      const [match] = yield* sql<{ matched: boolean }>`
         WITH candidate AS MATERIALIZED (
-          SELECT ${sql.json(manifest)}::jsonb AS manifest
+          SELECT ${manifestJson}::jsonb AS manifest
         ), inserted AS (
           INSERT INTO ${sql(table)} (
             snapshot_id, schema_version, content_hash, observed_at, manifest
@@ -54,40 +89,25 @@ export const makeCycleBindingPrograms = (
           RETURNING snapshot_id
         )
         SELECT
-          EXISTS (SELECT 1 FROM inserted WHERE snapshot_id = ${manifest.snapshotId}) AS inserted,
-          EXISTS (
-            SELECT 1
-            FROM ${sql(table)} AS reference
-            CROSS JOIN candidate
-            WHERE reference.snapshot_id = ${manifest.snapshotId}
-              AND reference.schema_version = ${reference.schemaVersion}
-              AND reference.content_hash = ${manifest.contentHash}
-              AND reference.observed_at = ${manifest.observedAt}::timestamptz
-              AND reference.manifest = candidate.manifest
-          ) AS matches
+          CASE
+            WHEN EXISTS (SELECT 1 FROM inserted WHERE snapshot_id = ${manifest.snapshotId}) THEN true
+            ELSE EXISTS (
+              SELECT 1
+              FROM ${sql(table)} AS reference
+              CROSS JOIN candidate
+              WHERE reference.snapshot_id = ${manifest.snapshotId}
+                AND reference.schema_version = ${reference.schemaVersion}
+                AND reference.content_hash = ${manifest.contentHash}
+                AND reference.observed_at = ${manifest.observedAt}::timestamptz
+                AND reference.manifest = candidate.manifest
+            )
+          END AS matched
       `
-      if (match?.inserted === true || match?.matches === true) return
+      if (match?.matched === true) return
       // Under READ COMMITTED, ON CONFLICT DO NOTHING can wait for a concurrent insert to commit
       // and return no row while the sibling SELECT still sees the pre-commit statement snapshot.
       // Re-check with a fresh statement snapshot before rejecting as divergent.
-      const [recheck] = yield* sql<{ matches: boolean }>`
-        SELECT EXISTS (
-          SELECT 1
-          FROM ${sql(table)} AS reference
-          WHERE reference.snapshot_id = ${manifest.snapshotId}
-            AND reference.schema_version = ${reference.schemaVersion}
-            AND reference.content_hash = ${manifest.contentHash}
-            AND reference.observed_at = ${manifest.observedAt}::timestamptz
-            AND reference.manifest = ${sql.json(manifest)}::jsonb
-        ) AS matches
-      `
-      if (recheck?.matches !== true) {
-        return yield* failCycleStore(
-          'bind-decision',
-          'conflict',
-          'stored intraday snapshot reference diverged from the verified market manifest',
-        )
-      }
+      yield* recheckIntradaySnapshotReference(reference, manifestJson)
     })
 
   const persistDecisionEvidence = (
@@ -226,9 +246,22 @@ export const makeCycleBindingPrograms = (
     observedAt: string,
     decision: Extract<DecisionBindingDecision, { readonly _tag: 'Persist' }>,
     combinedPersister: NonNullable<ReturnType<typeof getCombinedDecisionPersister>>,
+    foldedStreamingSnapshotReference?: StreamingVerifiedSnapshotReference,
   ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
     Effect.gen(function* () {
-      const inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document)
+      let inserted = yield* combinedPersister(
+        decision.cycle.identity.cycleId,
+        decision.document,
+        foldedStreamingSnapshotReference === undefined ? undefined : { foldedStreamingSnapshotReference },
+      )
+      if (inserted.foldedSnapshotReferenceDiverged === true && foldedStreamingSnapshotReference !== undefined) {
+        // Re-check with a fresh statement snapshot to distinguish READ COMMITTED conflict wait from true divergence.
+        yield* recheckIntradaySnapshotReference(
+          foldedStreamingSnapshotReference,
+          JSON.stringify(foldedStreamingSnapshotReference.manifest),
+        )
+        inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document)
+      }
       if (inserted.mismatch !== null) {
         return yield* rejectDecisionEvidence(decision.document, inserted.mismatch)
       }
@@ -247,6 +280,19 @@ export const makeCycleBindingPrograms = (
       })
     })
 
+  const findFoldableStreamingSnapshotReference = (
+    document: CycleDecisionDocument,
+    evidence: CycleDecisionBindingEvidence | undefined,
+  ): StreamingVerifiedSnapshotReference | undefined => {
+    const refs = evidence?.streamingSnapshotReferences
+    if (refs === undefined || refs.length === 0) return undefined
+    if (document.mode !== legacyExecutionAuthorityToken || !isChartEntryTarget(document.strategyDecision)) {
+      return undefined
+    }
+    const observationManifest = document.strategyDecision.evidence.observation.manifest
+    return refs.find((ref) => canonicalJsonEqualV1(ref.manifest, observationManifest))
+  }
+
   const interpretDecisionBinding = (
     observedAt: string,
     decision: DecisionBindingDecision,
@@ -262,12 +308,30 @@ export const makeCycleBindingPrograms = (
           ),
         Persist: (persist) => {
           const combinedPersister = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)
-          return persistDecisionEvidence(evidence).pipe(
-            Effect.andThen(
-              combinedPersister !== undefined
-                ? persistDecisionBindingWithEvidence(observedAt, persist, combinedPersister)
-                : requireDecisionEvidence(document).pipe(Effect.andThen(persistDecisionBinding(observedAt, persist))),
-            ),
+          if (combinedPersister === undefined) {
+            return persistDecisionEvidence(evidence).pipe(
+              Effect.andThen(requireDecisionEvidence(document)),
+              Effect.andThen(persistDecisionBinding(observedAt, persist)),
+            )
+          }
+          const folded = findFoldableStreamingSnapshotReference(document, evidence)
+          const remainingStreamingRefs =
+            folded === undefined || evidence?.streamingSnapshotReferences === undefined
+              ? undefined
+              : evidence.streamingSnapshotReferences.filter((ref) => ref !== folded)
+          const remainingEvidence: CycleDecisionBindingEvidence | undefined =
+            folded === undefined || evidence === undefined
+              ? evidence
+              : {
+                  ...(evidence.simulatedSnapshotReferences === undefined
+                    ? {}
+                    : { simulatedSnapshotReferences: evidence.simulatedSnapshotReferences }),
+                  ...(remainingStreamingRefs === undefined
+                    ? {}
+                    : { streamingSnapshotReferences: remainingStreamingRefs }),
+                }
+          return persistDecisionEvidence(remainingEvidence).pipe(
+            Effect.andThen(persistDecisionBindingWithEvidence(observedAt, persist, combinedPersister, folded)),
           )
         },
         Block: ({ cycle, reason }) => mutations.blockCycle('bind-decision', cycle, reason, observedAt),

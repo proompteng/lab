@@ -251,7 +251,7 @@ test('excludes only a candidate missing minute 2 during opening grace minute 3 i
   const excludedTarget = plan.candidates.find((c) => c.symbol === target.order.symbol)
   expect(excludedTarget).toMatchObject({
     status: JevCandidatePlanStatus.Excluded,
-    reason: JevEntryExclusion.IncompleteObstructionWindow,
+    reason: JevEntryExclusion.DeterministicSignal,
   })
   expect(plan.candidates.some((c) => c.status === JevCandidatePlanStatus.Requested)).toBeTrue()
 })
@@ -308,9 +308,10 @@ test('excludes only the symbol missing closingBars at minute 1 while keeping oth
   )
   expect(plan.candidates.find((c) => c.symbol === droppedSymbol)).toMatchObject({
     status: JevCandidatePlanStatus.Excluded,
-    reason: JevEntryExclusion.IncompleteObstructionWindow,
+    reason: JevEntryExclusion.DeterministicSignal,
   })
   const requested = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
   expect(requested.length).toBeGreaterThanOrEqual(1)
   expect(requested.every((c) => c.symbol !== droppedSymbol)).toBeTrue()
+  expect(requested.some((c) => c.symbol === 'AMZN')).toBeTrue()
 })

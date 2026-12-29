@@ -156,18 +156,19 @@ const reviewResponse = (
   },
 })
 
-const isGcForegroundDeletionRemoval = (req: AdmissionReviewRequest): boolean => {
-  if (req.operation !== 'UPDATE' || req.userInfo?.username !== KUBE_GC_SA) return false
+const JOB_TRACKING_FINALIZER = 'batch.kubernetes.io/job-tracking'
+
+const isFinalizerOnlyRemoval = (req: AdmissionReviewRequest, finalizer: string, requireDeleting: boolean): boolean => {
   const object = asRecord(req.object)
   const oldObject = asRecord(req.oldObject)
   if (!object || !oldObject) return false
   const oldMeta = asRecord(oldObject.metadata) ?? {}
   const newMeta = asRecord(object.metadata) ?? {}
-  if (!asString(oldMeta.deletionTimestamp)) return false
+  if (requireDeleting && !asString(oldMeta.deletionTimestamp)) return false
   const oldFinalizers = Array.isArray(oldMeta.finalizers) ? oldMeta.finalizers.map(String) : []
-  if (!oldFinalizers.includes('foregroundDeletion')) return false
+  if (!oldFinalizers.includes(finalizer)) return false
   const newFinalizers = Array.isArray(newMeta.finalizers) ? newMeta.finalizers.map(String) : []
-  const expectedFinalizers = oldFinalizers.filter((entry) => entry !== 'foregroundDeletion')
+  const expectedFinalizers = oldFinalizers.filter((entry) => entry !== finalizer)
   if (!isDeepStrictEqual(newFinalizers, expectedFinalizers)) return false
   if (!isDeepStrictEqual(object.spec ?? null, oldObject.spec ?? null)) return false
   if (!isDeepStrictEqual(asRecord(newMeta.labels) ?? {}, asRecord(oldMeta.labels) ?? {})) return false
@@ -176,6 +177,19 @@ const isGcForegroundDeletionRemoval = (req: AdmissionReviewRequest): boolean => 
   const oldOwners = Array.isArray(oldMeta.ownerReferences) ? oldMeta.ownerReferences : []
   return isDeepStrictEqual(newOwners, oldOwners)
 }
+
+const isGcForegroundDeletionRemoval = (req: AdmissionReviewRequest): boolean =>
+  req.operation === 'UPDATE' &&
+  req.userInfo?.username === KUBE_GC_SA &&
+  isFinalizerOnlyRemoval(req, 'foregroundDeletion', true)
+
+const isJobTrackingFinalizerRemoval = (req: AdmissionReviewRequest): boolean =>
+  req.operation === 'UPDATE' &&
+  (req.resource?.group ?? '') === '' &&
+  req.resource?.resource === 'pods' &&
+  !req.subResource &&
+  KUBE_JOB_CONTROLLERS.has(req.userInfo?.username ?? '') &&
+  isFinalizerOnlyRemoval(req, JOB_TRACKING_FINALIZER, false)
 
 const ownerRefs = (resource: Record<string, unknown> | null | undefined): Record<string, unknown>[] => {
   const raw = readNested(resource, ['metadata', 'ownerReferences'])
@@ -1462,7 +1476,7 @@ export const evaluateProviderAdmissionReview = async (
     if (deps.managedNamespaces && !deps.managedNamespaces.has('*') && !deps.managedNamespaces.has(namespace)) {
       return reviewResponse(req.uid, true)
     }
-    if (isGcForegroundDeletionRemoval(req)) {
+    if (isGcForegroundDeletionRemoval(req) || isJobTrackingFinalizerRemoval(req)) {
       return reviewResponse(req.uid, true)
     }
 

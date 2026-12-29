@@ -51,6 +51,10 @@ omnictl cluster template sync \
   --verbose
 ```
 
+If the dry run adds `pcie_ports=compat` to Turin, **stop before live sync**. Follow the
+[Turin installer and reboot prerequisites](../../turin/docs/micron-hotplug.md#before-rebooting-turin).
+Omni can drain and reboot Turin for a schematic change even when the Talos version stays the same.
+
 During the original Image Factory handoff, the first sync applied only `image-factory-registry.yaml` and removed the
 three stale installer-image overrides. For a future staged extension change, wait
 for those configuration updates to finish before adding any `systemExtensions` list. Then add the custom extension to

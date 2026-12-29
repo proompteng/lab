@@ -295,6 +295,7 @@ const step = (s: State, event: Event): State => {
             maxNetExposureMicros: limits.maxGrossNotionalMicros,
             currentDailyTradedNotionalMicros: '0',
             maxDailyTradedNotionalMicros: limits.maxGrossNotionalMicros,
+            dayStartEquityMicros: account.equityMicros,
             peakEquityMicros: account.equityMicros,
             maxDrawdownMicros: '100000000',
           }),

@@ -7,6 +7,7 @@ import { isPlatformAuthConfigured } from '@/lib/platform/auth'
 import { shouldRenderTengriDesktop } from '@/lib/tengri/desktop-gate'
 import { isTengriControlPlaneConfigured } from '@/lib/tengri/grpc'
 import { TENGRI_PRODUCT_IDENTITY } from '@/lib/tengri/product-identity'
+import { sourceRevision } from '@/lib/tengri/workspace-versions'
 
 export const dynamic = 'force-dynamic'
 
@@ -47,7 +48,9 @@ const tengriMetadata: Metadata = {
 export function generateMetadata(): Metadata {
   if (isAdminPortal())
     return { title: 'Workspace administration | Proompteng', robots: { index: false, follow: false } }
-  return tengriAvailable() ? tengriMetadata : publicMetadata
+  if (!tengriAvailable()) return publicMetadata
+  const revision = sourceRevision(process.env.APP_SOURCE_REVISION)
+  return revision ? { ...tengriMetadata, other: { 'tengri-desktop-revision': revision } } : tengriMetadata
 }
 
 export default function Home() {

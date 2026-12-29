@@ -423,7 +423,9 @@ test('Ceph scrubs retain calibrated capacity without ineffective scrub or recove
   expect(config.osd.osd_scrub_begin_hour).toBe('0')
   expect(config.osd.osd_scrub_end_hour).toBe('0')
   expect(config.osd.osd_max_scrubs).toBe('2')
-  expect(config.osd.osd_memory_target).toBe('51539607552')
+  expect(config.osd.osd_memory_target).toBeUndefined()
+  expect(config['osd/class:hdd'].osd_memory_target).toBe('51539607552')
+  expect(config['osd/class:ssd'].osd_memory_target).toBe('8589934592')
   expect(config.rgw.rgw_enable_usage_log).toBe('false')
   expect(config.global.rbd_default_map_options).toBe('ms_mode=prefer-crc,read_from_replica=balance')
   expect([0, 1, 2, 3, 4, 5].map((id) => config[`osd.${id}`].osd_mclock_max_capacity_iops_hdd)).toEqual([

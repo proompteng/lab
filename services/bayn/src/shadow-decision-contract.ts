@@ -65,6 +65,7 @@ import {
   recordedJevProtocolIdentityMatches,
 } from './shadow-decision-contract/jev-verification'
 import {
+  isOwnedExecutionMarketDataBinding,
   isSnapshotExecutionMarketDataBinding,
   reconciledPositionLiquidationBindingSchemaVersion,
   sameStrings,
@@ -650,11 +651,13 @@ const executionMaterialIssues = (
     // Rehydrate before evaluate() runs the full StateSchema checks and reproduces every approval hash.
     if (
       risk.facts?.state.orders === 'PLANNER' &&
-      (!requiresDurableRiskFacts || !isProtectedEntryTarget(document.strategyDecision) || plannerInput === undefined)
+      (!requiresDurableRiskFacts ||
+        (!isProtectedEntryTarget(document.strategyDecision) && !isFlatExecutionTarget(document.strategyDecision)) ||
+        plannerInput === undefined)
     ) {
       issues.push({
         path: ['deltaRisk', index, 'facts', 'state', 'orders'],
-        issue: 'requires the verified entry planner order history',
+        issue: 'requires the verified planner order history',
       })
       continue
     }
@@ -1039,6 +1042,18 @@ const decodeExecutionDecisionMaterialWithVerifiedTarget = Schema.decodeUnknownRe
   ExecutionDecisionMaterialWithVerifiedTargetSchema,
   strictParseOptions,
 )
+const ExecutionDecisionMaterialWithVerifiedTargetAndBindingSchema = Schema.Struct({
+  ...ExecutionDecisionMaterialSchema.fields,
+  bindings: Schema.Struct({
+    ...ExecutionDecisionMaterialSchema.fields.bindings.fields,
+    decisionMarketData: Schema.optionalKey(Schema.Unknown),
+  }),
+  strategyDecision: Schema.optionalKey(Schema.Unknown),
+})
+const decodeExecutionDecisionMaterialWithVerifiedTargetAndBinding = Schema.decodeUnknownResult(
+  ExecutionDecisionMaterialWithVerifiedTargetAndBindingSchema,
+  strictParseOptions,
+)
 
 export const makeObserveShadowDecisionDocument = (
   material: unknown,
@@ -1086,8 +1101,16 @@ export const makeExecutionDecisionDocument = (
       const detached = detachCanonicalValue(material) as Record<string, unknown>
       const detachedTarget = detached['strategyDecision']
       if (detachedTarget !== undefined && verifiedJevEntryTargetHash(detachedTarget) !== undefined) {
+        const detachedBindings = detached['bindings']
+        const ownedDecisionMarketData =
+          typeof detachedBindings === 'object' &&
+          detachedBindings !== null &&
+          isOwnedExecutionMarketDataBinding((detachedBindings as Record<string, unknown>)['decisionMarketData'])
+        const decodeResult = ownedDecisionMarketData
+          ? decodeExecutionDecisionMaterialWithVerifiedTargetAndBinding(detached)
+          : decodeExecutionDecisionMaterialWithVerifiedTarget(detached)
         return Result.flatMap(
-          Result.mapError(decodeExecutionDecisionMaterialWithVerifiedTarget(detached), (cause) =>
+          Result.mapError(decodeResult, (cause) =>
             makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
           ),
           (decoded) => {

@@ -13,7 +13,11 @@ import {
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { DecisionReadinessReason } from '../cycle/runner/readiness'
+import { TargetPlanStatus } from '../target-planner/index'
 import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
+import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
+import { currentEquityMarketProfile as market } from '../jev/markets'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import {
   AuthorityGenerationStore,
@@ -699,6 +703,18 @@ describe('Jev timed-exit outage recovery and signaling', () => {
           delayMs: 1_000,
           observedAt: currentAt,
           protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+          protectionExitOrigin: {
+            strategyProtocolHash: f.baseCycle.identity.strategyProtocolHash,
+            entryDecisionHash: f.entryDecisionHash,
+            entryId: f.entryIntent.intentId,
+            parentId: f.entryOrder.brokerOrderId,
+            brokerOrderId: f.targetOrder.brokerOrderId,
+            symbol: f.entryOrder.symbol,
+            reason: JevExitReason.MaximumHold,
+            observedAt: currentAt,
+            requestedAt: currentAt,
+            acceptedAt: currentAt,
+          },
           logContext: {
             cycleId: f.baseCycle.identity.cycleId,
             intentId: f.protectionIntent.intentId,
@@ -793,6 +809,8 @@ describe('Jev timed-exit outage recovery and signaling', () => {
           expect(recovered.observation).toMatchObject({
             result: 'SUCCESS',
             waitReason: 'POST_MUTATION_RECONCILIATION',
+            protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+            protectionExitOrigin: { reason: JevExitReason.MaximumHold, requestedAt: currentAt, acceptedAt: currentAt },
           })
           expect(passCalls).toBe(2)
           expect(cancels).toBe(1)
@@ -844,20 +862,19 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(windowMisses[0]?.level).toBe('Warn')
     expect(windowMisses[0]?.annotations).toMatchObject({
       cycleId: f.baseCycle.identity.cycleId,
       maximumHoldExitAt: f.maximumHoldExitAt,
       maximumHoldDueAt: f.maximumHoldDueAt,
+      fillTiming: 'UNVERIFIED',
       reason: 'NO_ADMISSIBLE_CUT',
       remainingBudgetMs: Date.parse(f.maximumHoldDueAt) - Date.parse(f.maximumHoldExitAt),
     })
@@ -1013,20 +1030,19 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(deadlineMisses).toHaveLength(1)
     expect(deadlineMisses[0]?.level).toBe('Error')
     expect(deadlineMisses[0]?.annotations).toMatchObject({
       cycleId: f.baseCycle.identity.cycleId,
       reason: 'NO_ADMISSIBLE_CUT',
+      fillTiming: 'UNVERIFIED',
       deadlineOverrunMs: 1_000,
     })
     expect(recoveries).toHaveLength(1)
@@ -1165,7 +1181,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       }
 
       const windowMisses = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+        (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
       )
       expect(windowMisses).toHaveLength(1)
       expect(windowMisses[0]?.annotations).toMatchObject({
@@ -2228,13 +2244,9 @@ describe('Jev timed-exit outage recovery and signaling', () => {
             waitReason: 'POST_MUTATION_RECONCILIATION',
           })
           expect(
-            logs.entries.filter(
-              (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
-            ),
+            logs.entries.filter((e) => e.message === 'Jev timed exit broker evidence missing in exit window'),
           ).toHaveLength(0)
-          expect(
-            logs.entries.filter((e) => e.message === 'Jev timed exit observation recovered after missed window'),
-          ).toHaveLength(0)
+          expect(logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')).toHaveLength(0)
 
           // Pass 3: broker fails with NO_ADMISSIBLE_CUT while settling cancellation
           unavailable = true
@@ -2328,14 +2340,12 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(windowMisses[0]?.level).toBe('Warn')
     expect(windowMisses[0]?.annotations).toMatchObject({
@@ -2527,14 +2537,12 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(windowMisses[0]?.level).toBe('Warn')
     expect(windowMisses[0]?.annotations).toMatchObject({
@@ -2580,6 +2588,48 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       let unavailable = false
       const dueMs = Date.parse(f.maximumHoldDueAt)
       let currentAt = utcInstantFromEpochMillis(exitWindowMs - 5_000)
+      const siblingHold = (cycleId: string, side: OrderSide) => {
+        if (baseNative.portfolio.purpose !== JevPurpose.Manage) throw Error('missing fixture portfolio')
+        const symbol = side === OrderSide.Buy ? 'NVDA' : 'QQQ'
+        const quote = {
+          provider: 'alpaca',
+          feed: market.feed,
+          delay_class: market.delayClass,
+          universe_id: market.universeId,
+          universe_symbol_hash: market.universeSymbolHash,
+          schema_version: 1,
+          symbol,
+          source_partition: 0,
+          source_topic: market.sourceTopics.quotes,
+          source_offset: '23',
+          market_session: 'regular',
+          event_at: currentAt,
+          ingested_at: currentAt,
+          bid_price: 100.0999999,
+          ask_price: 100.1000001,
+          bid_size: 100,
+          ask_size: 300,
+        }
+        return {
+          schemaVersion: 'bayn.jev-position-hold.v1' as const,
+          entryDecisionHash: baseNative.portfolio.entryDecisionHash,
+          validUntil: f.maximumHoldDueAt,
+          evidence: {
+            cycleId,
+            protocol: Result.getOrThrow(decodeJevProtocol(protocol)),
+            authorityGenerationHash: generationHash,
+            symbol,
+            sessionDate: f.baseCycle.identity.executionSessionDate,
+            observedAt: currentAt,
+            portfolio: {
+              ...baseNative.portfolio,
+              entryFills: [{ ...baseNative.portfolio.entryFills[0]!, symbol, side, intentId: cycleId }],
+              entryIntentIds: [cycleId],
+            },
+            source: { manifest: {}, rows: { bars: [], quotes: [quote], trades: [] } },
+          },
+        }
+      }
       const scans: string[] = []
       const scanSpy = spyOn(boundExecution, 'executeBoundExecutionCycle').mockImplementation(
         (_input, _preparation, _policy, cycle) =>
@@ -2607,6 +2657,14 @@ describe('Jev timed-exit outage recovery and signaling', () => {
               _tag: 'Wait' as const,
               waitReason: stale ? ('JEV_POSITION_AWAITING_RECONCILIATION' as const) : ('JEV_POSITION_HELD' as const),
               observedAt: currentAt,
+              ...(!stale && (offset === 1_000 || offset === 2_000)
+                ? {
+                    positionHold: siblingHold(
+                      cycle.identity.cycleId,
+                      offset === 1_000 ? OrderSide.Buy : OrderSide.Sell,
+                    ),
+                  }
+                : {}),
               maximumHoldDueAt: utcInstantFromEpochMillis(dueMs + offset),
               maximumHoldExitAt: utcInstantFromEpochMillis(exitWindowMs + offset),
               maximumHoldEvaluatedAt: currentAt,
@@ -2633,6 +2691,34 @@ describe('Jev timed-exit outage recovery and signaling', () => {
             const first = yield* driver.advance
             expect(first.nextWakeAt).toBe(f.maximumHoldExitAt)
             expect(first.result).toMatchObject({ cycle: { identity: { cycleId: ids[0] } } })
+            const timing = { observedAt: currentAt, eventAt: currentAt, ingestedAt: currentAt }
+            const marks = [
+              {
+                ...timing,
+                entryId: ids[1],
+                symbol: 'NVDA',
+                side: 'BUY',
+                priceMicros: '100099999',
+                oppositePriceMicros: '100100001',
+                displayedShares: 100,
+              },
+              {
+                ...timing,
+                entryId: ids[2],
+                symbol: 'QQQ',
+                side: 'SELL',
+                priceMicros: '100100001',
+                oppositePriceMicros: '100099999',
+                displayedShares: 300,
+              },
+            ] as const
+            expect(first.observation.result === 'SUCCESS' && first.observation.positionMarks).toEqual(marks)
+            expect(
+              yield* Schema.decodeUnknownEffect(
+                RetainedAutonomousCyclePassObservationSchema,
+                strictParseOptions,
+              )(first.observation),
+            ).toEqual(first.observation)
             currentAt = utcInstantFromEpochMillis(exitWindowMs - 4_000)
             yield* TestClock.setTime(Date.parse(currentAt))
             yield* driver.advance
@@ -2679,6 +2765,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
               yield* TestClock.setTime(Date.parse(currentAt))
               const pending = yield* driver.advance
               expect(pending.observation).toMatchObject({ result: 'SUCCESS', waitReason: 'BROKER_OBSERVATION_PENDING' })
+              expect(pending.observation).not.toHaveProperty('positionMarks')
               expect(pending.nextDelayMs).toBe(1_000)
             }
           }).pipe(
@@ -2740,15 +2827,11 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       }
 
       expect(scans).toEqual([...ids, ...ids, ...ids, ...ids])
-      const deadlines = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
-      )
+      const deadlines = logs.entries.filter((e) => e.message === 'Jev timed exit broker evidence missing at deadline')
       const windowMisses = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+        (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
       )
-      const recoveries = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit observation recovered after missed window',
-      )
+      const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
       const due = unresolved ? [] : scenario === 'borrowed' ? ids.slice(1) : ids
       for (const [signals, expected] of [
         [deadlines, due],
@@ -2761,6 +2844,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       for (const id of due) {
         const index = ids.indexOf(id)
         expect(deadlines.find((e) => e.annotations['cycleId'] === id)?.annotations).toMatchObject({
+          fillTiming: 'UNVERIFIED',
           reason:
             scenario === 'outage' || scenario === 'pending' || (scenario === 'mixed pending' && index === 0)
               ? 'BROKER_OBSERVATION_PENDING'
@@ -2771,4 +2855,503 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       expect(restrictions).toEqual([])
     },
   )
+
+  test('cold-restarted driver with an active bound cycle retries NO_ADMISSIBLE_CUT in 1s and exits on first fresh cut', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const exitWindowMs = Date.parse(f.maximumHoldExitAt)
+    let unavailable = true
+    let currentAt = utcInstantFromEpochMillis(exitWindowMs + 2_000)
+    let passCalls = 0
+    let cancels = 0
+
+    const passSpy = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+      Effect.sync(() => {
+        passCalls += 1
+        cancels += 1
+        return {
+          _tag: 'PostMutationReconciliation' as const,
+          cycle: f.baseCycle,
+          delayMs: 1_000,
+          observedAt: currentAt,
+          protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+          logContext: {
+            cycleId: f.baseCycle.identity.cycleId,
+            intentId: f.protectionIntent.intentId,
+            mutationAction: 'CANCEL' as const,
+            mutationPhase: 'CLOSE' as const,
+          },
+        }
+      }),
+    )
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const restartedDriver = yield* Effect.fromResult(
+            makeRecoveryFirstCycleDriver(
+              makeDriverInput(noMarketData),
+              { cycleBindingId: generationHash, recordPass: () => Effect.void },
+              makePreparation(),
+              policy,
+              { _tag: 'Mutation', executionProgram: makeTestProgram() },
+              () => Effect.die(new Error('unexpected buildDecision')),
+              'mutation autonomous cycle loop',
+            ),
+          ).pipe(Effect.flatten)
+
+          const failed = yield* restartedDriver.advance
+          expect(failed.observation).toMatchObject({
+            result: 'FAILURE',
+            operation: 'reconcile',
+            brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+          })
+          expect(failed.nextDelayMs).toBe(1_000)
+          expect(passCalls).toBe(0)
+
+          unavailable = false
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 3_000)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const recovered = yield* restartedDriver.advance
+          expect(recovered.observation).toMatchObject({
+            result: 'SUCCESS',
+            waitReason: 'POST_MUTATION_RECONCILIATION',
+          })
+          expect(passCalls).toBe(1)
+          expect(cancels).toBe(1)
+        }).pipe(
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => currentAt,
+              (at) =>
+                unavailable
+                  ? Effect.fail(
+                      new BrokerReadError({
+                        operation: 'preflight',
+                        kind: BrokerReadErrorKind.Timeout,
+                        retryable: true,
+                        observationFailure: 'NO_ADMISSIBLE_CUT',
+                        message: 'no admissible cut after restart',
+                      }),
+                    )
+                  : Effect.succeed({
+                      value: makeBrokerAccount(at),
+                      evidence: { requestId: 'acct', status: 200, contentHash: '1'.repeat(64), observedAt: at },
+                    }),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [f.baseCycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              (at) => Effect.succeed(makeReconciliationAt(at)),
+              () => undefined,
+            )(() => currentAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          withFixtureIntentStore({}),
+          withFixtureMutationStore({}),
+          Effect.provideService(JevPositionStore, {
+            read: () => Effect.die(new Error('unexpected JevPositionStore.read')),
+          }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+    } finally {
+      passSpy.mockRestore()
+    }
+  })
+
+  test('inner ReconciliationPassTimeoutError does not return a stale cached failure for 30s on subsequent wake', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const exitWindowMs = Date.parse(f.maximumHoldExitAt)
+    let currentAt = utcInstantFromEpochMillis(exitWindowMs)
+    let mode: 'timeout' | 'healthy' = 'timeout'
+    let reconAttempts = 0
+    let passCalls = 0
+    const restrictions: string[] = []
+
+    const passSpy = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+      Effect.sync(() => {
+        passCalls += 1
+        return {
+          _tag: 'PostMutationReconciliation' as const,
+          cycle: f.baseCycle,
+          delayMs: 1_000,
+          observedAt: currentAt,
+          protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+          logContext: {
+            cycleId: f.baseCycle.identity.cycleId,
+            intentId: f.protectionIntent.intentId,
+            mutationAction: 'CANCEL' as const,
+            mutationPhase: 'CLOSE' as const,
+          },
+        }
+      }),
+    )
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const driver = yield* Effect.fromResult(
+            makeRecoveryFirstCycleDriver(
+              {
+                ...makeDriverInput(noMarketData),
+                reconciliationIntervalMs: 30_000,
+                reconciliationPassTimeoutMs: 500,
+              },
+              { cycleBindingId: generationHash, recordPass: () => Effect.void },
+              makePreparation(),
+              policy,
+              { _tag: 'Mutation', executionProgram: makeTestProgram() },
+              () => Effect.die(new Error('unexpected buildDecision')),
+              'mutation autonomous cycle loop',
+            ),
+          ).pipe(Effect.flatten)
+
+          // Pass 1 fails with an inner ReconciliationPassTimeoutError (slow persistence).
+          const timedOut = yield* driver.advance.pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.yieldNow
+          yield* TestClock.adjust(500)
+          const first = yield* Fiber.join(timedOut)
+          expect(first.observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
+          expect(reconAttempts).toBe(1)
+          expect(passCalls).toBe(0)
+          expect(restrictions).toEqual([])
+
+          // Fresh broker cut arrives 1s later (well inside the 30s reconciliationIntervalMs).
+          mode = 'healthy'
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 1_500)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const recovered = yield* driver.advance
+          expect(recovered.observation).toMatchObject({
+            result: 'SUCCESS',
+            waitReason: 'POST_MUTATION_RECONCILIATION',
+          })
+          expect(reconAttempts).toBe(2)
+          expect(passCalls).toBe(1)
+          expect(restrictions).toEqual([])
+        }).pipe(
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => currentAt,
+              (at) =>
+                Effect.succeed({
+                  value: makeBrokerAccount(at),
+                  evidence: { requestId: 'acct', status: 200, contentHash: '1'.repeat(64), observedAt: at },
+                }),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [f.baseCycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              (at) =>
+                Effect.suspend(() => {
+                  reconAttempts += 1
+                  if (mode === 'timeout')
+                    return Effect.sleep(1_000).pipe(Effect.andThen(Effect.succeed(makeReconciliationAt(at))))
+                  return Effect.succeed(makeReconciliationAt(at))
+                }),
+              (reason) => restrictions.push(reason),
+            )(() => currentAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          withFixtureIntentStore({}),
+          withFixtureMutationStore({}),
+          Effect.provideService(JevPositionStore, {
+            read: () => Effect.die(new Error('unexpected JevPositionStore.read')),
+          }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+    } finally {
+      passSpy.mockRestore()
+    }
+  })
+
+  test('merged held and admission wait without positionMarks strips entry availableAt from observation while keeping hold wake', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const exitWindowMs = Date.parse(f.maximumHoldExitAt)
+    const currentAt = utcInstantFromEpochMillis(exitWindowMs - 10_000)
+    const entryAvailableAt = utcInstantFromEpochMillis(exitWindowMs + 600_000)
+    const admissionCycle: AutonomousCycle = {
+      ...f.baseCycle,
+      identity: { ...f.baseCycle.identity, cycleId: '3'.repeat(64) },
+      bindings: {},
+      createdAt: currentAt,
+      updatedAt: currentAt,
+    }
+
+    const passSpy = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+      Effect.sync(() =>
+        mergeEarliestHeldTiming(
+          {
+            outcome: 'RECOVERED' as const,
+            action: 'WAITING' as const,
+            observedAt: currentAt,
+            cycle: admissionCycle,
+            readiness: {
+              reason: DecisionReadinessReason.SignalWindowObserved,
+              message: 'Next entry window is 10m away',
+              availableAt: entryAvailableAt,
+            },
+          },
+          {
+            outcome: 'RECOVERED' as const,
+            action: 'WAITING' as const,
+            waitReason: 'JEV_POSITION_HELD' as const,
+            observedAt: currentAt,
+            cycle: f.baseCycle,
+            maximumHoldDueAt: f.maximumHoldDueAt,
+            ...(f.schedule.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: f.schedule.maximumHoldExitAt }),
+            maximumHoldEvaluatedAt: currentAt,
+          },
+        ),
+      ),
+    )
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const driver = yield* Effect.fromResult(
+            makeRecoveryFirstCycleDriver(
+              makeDriverInput(noMarketData),
+              { cycleBindingId: generationHash, recordPass: () => Effect.void },
+              makePreparation(),
+              policy,
+              { _tag: 'Mutation', executionProgram: makeTestProgram() },
+              () => Effect.die(new Error('unexpected buildDecision')),
+              'mutation autonomous cycle loop',
+            ),
+          ).pipe(Effect.flatten)
+
+          const advanced = yield* driver.advance
+          expect(advanced.observation.result).toBe('SUCCESS')
+          if (advanced.observation.result === 'SUCCESS') {
+            expect(advanced.observation.positionMarks).toBeUndefined()
+            expect(advanced.observation.readiness?.availableAt).toBeUndefined()
+          }
+          expect(advanced.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(currentAt) + 5_000))
+          const schedule = Result.getOrThrow(
+            executionControllerSuccessorSchedule(
+              {},
+              {
+                completedAt: currentAt,
+                observation: advanced.observation,
+                outcome: {
+                  _tag: ExecutionControllerOutcome.Waiting,
+                  ...(advanced.nextWakeAt === undefined ? {} : { nextWakeAt: advanced.nextWakeAt }),
+                },
+              },
+            ),
+          )
+          expect(schedule.marketEligibleAt).toBeUndefined()
+          expect(schedule.nextDueAt).toBe(advanced.nextWakeAt)
+        }).pipe(
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => currentAt,
+              (at) =>
+                Effect.succeed({
+                  value: makeBrokerAccount(at),
+                  evidence: { requestId: 'acct', status: 200, contentHash: '1'.repeat(64), observedAt: at },
+                }),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [f.baseCycle, admissionCycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              (at) => Effect.succeed(makeReconciliationAt(at)),
+              () => undefined,
+            )(() => currentAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          withFixtureIntentStore({}),
+          withFixtureMutationStore({}),
+          Effect.provideService(JevPositionStore, {
+            read: () => Effect.die(new Error('unexpected JevPositionStore.read')),
+          }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+    } finally {
+      passSpy.mockRestore()
+    }
+  })
+
+  test('executeBoundExecutionCycle refreshes a stale preflight once at maximumHoldExitAt instead of waiting 5s', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const nowAt = f.maximumHoldExitAt
+    const staleAt = utcInstantFromEpochMillis(Date.parse(nowAt) - 65_000)
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const staleRecon = makeReconciliationAt(staleAt, {
+      positions: [makePosition(staleAt)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: staleAt })),
+    })
+    const freshRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosition(nowAt)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+    })
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle: f.baseCycle,
+        executionSessionDate: f.baseCycle.identity.executionSessionDate,
+        calendar: f.native.snapshot.manifest.calendar,
+        executionModel: f.native.protocol.executionModel,
+        planningBrokerState: {
+          observedAt: entryFillAt,
+          contentHash: freshRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const doc = {
+      ...(f.document as Record<string, unknown>),
+      mode: Authority.Execution,
+      dispatchable: true,
+      createdAt: entryFillAt,
+      submissionCutoffAt: f.baseCycle.window.submissionCutoffAt,
+      expiresAt: f.baseCycle.window.submissionCutoffAt,
+      targetPlan: {
+        status: TargetPlanStatus.Planned,
+        targets: [],
+        intentTargets: [],
+      },
+      bindings: {
+        accountId,
+        cycleId: f.baseCycle.identity.cycleId,
+        qualificationRunId: f.baseCycle.identity.qualificationRunId,
+        snapshotId: f.baseCycle.bindings.snapshotId,
+        snapshotContentHash: 'c'.repeat(64),
+        snapshotFinalizedAt: entryFillAt,
+        authorityGenerationHash: generationHash,
+        strategyProtocolHash: f.baseCycle.identity.strategyProtocolHash,
+        strategyDecisionHash: f.entryDecisionHash,
+        policyHash,
+      },
+      executionSession,
+    } as never
+
+    const runScenario = async (refreshReturnsStale: boolean) => {
+      let refreshes = 0
+      let cancelCalls = 0
+      const program = makeTestProgram({
+        cancelProtectionOrder: () =>
+          Effect.sync(() => {
+            cancelCalls += 1
+            return {
+              _tag: 'Accepted' as const,
+              phase: 'Fresh' as const,
+              receipt: {
+                command: {
+                  intentId: f.protectionIntent.intentId,
+                  accountId,
+                  brokerOrderId: f.targetOrder.brokerOrderId,
+                  requestedAt: nowAt,
+                },
+                requestHash: 'a'.repeat(64),
+                evidence: {
+                  requestId: 'fresh-cancel',
+                  status: 204,
+                  contentHash: 'b'.repeat(64),
+                  observedAt: nowAt,
+                },
+              },
+            }
+          }),
+      })
+      const outcome = await Effect.runPromise(
+        TestClock.setTime(Date.parse(nowAt)).pipe(
+          Effect.andThen(
+            boundExecution.executeBoundExecutionCycle(
+              makeDriverInput(noMarketData),
+              makePreparation(),
+              policy,
+              f.baseCycle,
+              doc,
+              {
+                read: Effect.succeed(staleRecon),
+                refresh: Effect.sync(() => {
+                  refreshes += 1
+                  return refreshReturnsStale ? staleRecon : freshRecon
+                }),
+              },
+              { _tag: 'Mutation', executionProgram: program },
+            ),
+          ),
+          withFixtureIntentStore({
+            read: (id) =>
+              Effect.succeed(Option.some(id === f.protectionIntent.intentId ? f.storedProtection : f.storedEntry)),
+            protectionForCycle: () => Effect.succeed([f.storedProtection]),
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === f.entryIntent.intentId
+                    ? { ...f.submitEvent, intentId: f.entryIntent.intentId, brokerOrderId: f.entryOrder.brokerOrderId }
+                    : f.submitEvent
+                  : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, {
+            read: ({ brokerState }) =>
+              Effect.succeed(
+                f.makePortfolio(brokerState.reconciliation.reconciledAt === nowAt ? freshRecon : staleRecon, {
+                  armed: true,
+                }),
+              ),
+          }),
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => nowAt,
+              () => Effect.die(new Error('unexpected BrokerRead')),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [f.baseCycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              () => Effect.die(new Error('unexpected reconcile')),
+              () => undefined,
+            )(() => nowAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      return { outcome, refreshes, cancelCalls }
+    }
+
+    const recovered = await runScenario(false)
+    expect(recovered.refreshes).toBe(1)
+    expect(recovered.cancelCalls).toBe(1)
+    expect(recovered.outcome).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+    })
+
+    const stillStale = await runScenario(true)
+    expect(stillStale.refreshes).toBe(1)
+    expect(stillStale.cancelCalls).toBe(0)
+    expect(stillStale.outcome).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
+    })
+  })
 })

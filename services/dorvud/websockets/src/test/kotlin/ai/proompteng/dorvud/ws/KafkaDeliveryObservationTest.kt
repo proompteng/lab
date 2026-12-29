@@ -22,7 +22,7 @@ class KafkaDeliveryObservationTest {
   @Test
   fun `retains only delivery metadata for websocket records`() {
     assertEquals(
-      KafkaDeliveryObservation(channel = "quotes", symbol = "NVDA"),
+      KafkaDeliveryObservation(channel = "quotes", symbol = "NVDA", eventAt = envelope.eventTs),
       kafkaDeliveryObservation(envelope, "quotes"),
     )
   }

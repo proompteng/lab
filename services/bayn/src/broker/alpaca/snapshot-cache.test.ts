@@ -24,11 +24,13 @@ import { statusFacts } from '../../http'
 import { readStableBrokerSnapshot } from '../../reconciliation/broker-history'
 import { normalizeSnapshot } from '../../reconciliation/broker-normalization'
 import { currentUtcInstant } from '../../time'
+import { brokerAssetFixture } from '../../execution/broker-state-cache.fixture'
 import { unusedAssetBySymbol, unusedMarketCalendar } from '../alpaca-test-support'
 import { decodeFeeActivityWitness } from './activity-fees'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from './failures'
 import {
   AccountStatus,
+  AssetReadPurpose,
   OrderClass,
   OrderCollection,
   OrderSide,
@@ -1535,6 +1537,122 @@ describe('complete open broker order capture', () => {
     )
   })
 
+  test('retains both working brackets when a flat profit order has nanosecond precision', async () => {
+    const f = protectionFixture(OrderStatus.Held)
+    const observedAt = at
+    const nested = {
+      createdAt: '2026-11-13T15:33:13.903082Z',
+      updatedAt: '2026-11-13T15:33:14.316345Z',
+      submittedAt: '2026-11-13T15:33:14.315825Z',
+    }
+    const precise = {
+      createdAt: '2026-11-13T15:33:13.903082453Z',
+      updatedAt: '2026-11-13T15:33:14.316344546Z',
+      submittedAt: '2026-11-13T15:33:14.315825334Z',
+    }
+    const template = observedBrokerSnapshotFixture(accountId, observedAt, nested.createdAt).snapshot.history
+    const parents = ['QQQ', 'SMH'].map((symbol) => ({
+      ...f.parent,
+      symbol,
+      assetId: symbol,
+      observedAt,
+      brokerOrderId: symbol,
+      clientOrderId: symbol,
+      createdAt: nested.createdAt,
+      submittedAt: nested.createdAt,
+      updatedAt: nested.submittedAt,
+      filledAt: nested.submittedAt,
+      legs: [f.profit, f.stop].map((leg) => ({
+        ...leg,
+        ...nested,
+        symbol,
+        assetId: symbol,
+        observedAt,
+        brokerOrderId: symbol + leg.brokerOrderId,
+        clientOrderId: symbol + leg.clientOrderId,
+        parentBrokerOrderId: symbol,
+      })),
+    }))
+    const legs = parents.flatMap((parent) => parent.legs)
+    const poll = (qqq: Partial<Order>) => {
+      const source = fixture({
+        orders: parents,
+        fills: parents.map(({ symbol }) => ({
+          ...template.fills[0]!.value,
+          symbol,
+          brokerOrderId: symbol,
+          activityId: symbol,
+          transactionTime: nested.submittedAt,
+        })),
+        openOrders: parents.map(({ symbol, legs }) => ({
+          ...f.standalone(legs[0]!),
+          ...(symbol === 'QQQ' ? qqq : {}),
+        })),
+        orderById: (id) => f.standalone(legs.find((leg) => leg.brokerOrderId === id)!),
+      })
+      return run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(observedAt))
+          const capture = yield* makeBrokerObservationCapture()
+          return yield* capture(source.read, { generation: 1, startedAt: observedAt }, 15_000).pipe(Effect.result)
+        }),
+      )
+    }
+    const value = Result.getOrThrow(await poll(precise))
+    expect(value.snapshot.history.orders.rows.map(({ value }) => value)).toEqual(parents)
+    expect(value.openOrders.value).toEqual([
+      { ...parents[0]!.legs[0]!, ...precise },
+      parents[1]!.legs[0]!,
+      parents[0]!.legs[1]!,
+      parents[1]!.legs[1]!,
+    ])
+    expect(Result.isSuccess(decodeObservedBrokerSnapshot(value))).toBe(true)
+    for (const change of [
+      { updatedAt: '2026-11-13T15:33:14.316344499Z' },
+      { parentBrokerOrderId: 'SMH' },
+      { limitPriceMicros: '202010000' },
+      { status: OrderStatus.Canceled },
+      { filledQuantityAtoms: '1' },
+    ]) {
+      const result = await poll({ ...precise, ...change })
+      if (Result.isSuccess(result)) throw new Error('Accepted conflicting protection evidence')
+      expect(result.failure).toMatchObject({
+        operation: 'preflight',
+        kind: BrokerReadErrorKind.Timeout,
+        retryable: true,
+      })
+      expect(brokerPollFailureAnnotations(result.failure)).toEqual({
+        'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+        'broker.snapshot_failure_reason':
+          'updatedAt' in change ? 'OpenProtectionChildTimeMismatch' : 'OpenProtectionChildConflict',
+      })
+    }
+  })
+
+  test('requires exact timestamps on unrelated orders, nested legs and duplicate aliases', async () => {
+    const f = protectionFixture()
+    const updatedAt = '2026-11-13T17:59:00.000000123Z'
+    const flatProfit = { ...f.standalone(f.profit), updatedAt }
+    for (const [orders, reason] of [
+      [[f.parent, { ...f.pending, updatedAt }], 'OpenOrderHistoryRejected'],
+      [[{ ...f.parent, legs: [{ ...f.profit, updatedAt }, f.stop] }, f.pending], 'OpenProtectionChildTimeMismatch'],
+      [[f.parent, flatProfit, f.pending], 'OpenOrderHistoryRejected'],
+    ] as const) {
+      f.setOpen(orders)
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(f.read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
+          expect(brokerPollFailureAnnotations(failure)).toEqual({
+            'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+            'broker.snapshot_failure_reason': reason,
+          })
+        }),
+      )
+    }
+  })
+
   test('retains a held bracket stop omitted from the open list only after an exact individual readback', async () => {
     const f = protectionFixture(OrderStatus.Held)
     f.setOpen([f.standalone(f.profit), f.pending])
@@ -2493,6 +2611,8 @@ describe('complete history reuse between broker captures', () => {
 
   test('reads PAPER fee identities and coin prices once per streamed change and rejects a fee gap', async () => {
     const fees: FeeActivity[] = []
+    let activityRead = 0
+    let changing = false
     let feeCounts: ReadonlyMap<string, number> = new Map()
     const source = fixture({ fees })
     const read: BrokerReadShape = {
@@ -2500,7 +2620,7 @@ describe('complete history reuse between broker captures', () => {
       fillActivities: () => Effect.die('unexpected REST fill read'),
       accountActivity: currentUtcInstant.pipe(
         Effect.map((observedAt) => ({
-          version: JSON.stringify([...feeCounts]),
+          version: changing ? String(++activityRead) : JSON.stringify([...feeCounts]),
           feeVersion: JSON.stringify([...feeCounts]),
           fills: [],
           feeCounts,
@@ -2542,6 +2662,10 @@ describe('complete history reuse between broker captures', () => {
         feeCounts = new Map([[publishedFee.key, 1]])
         const missing = yield* observe(3).pipe(Effect.flip)
         expect(missing.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(missing)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeAuthorityMismatch',
+        })
         fees.push({ ...confirmed, coinDebit: { ...confirmed.coinDebit, quantityAtoms: '100000' } })
         const incorrect = yield* observe(4).pipe(Effect.flip)
         expect(incorrect.message).toBe(missing.message)
@@ -2551,6 +2675,12 @@ describe('complete history reuse between broker captures', () => {
         expect(source.calls.filter((call) => call === 'fees')).toHaveLength(4)
         yield* observe(6)
         expect(source.calls.filter((call) => call === 'fees')).toHaveLength(4)
+        changing = true
+        const changed = yield* observe(8).pipe(Effect.flip)
+        expect(brokerPollFailureAnnotations(changed)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'ActivityVersionChanged',
+        })
       }),
     )
   })
@@ -2627,10 +2757,15 @@ describe('complete history reuse between broker captures', () => {
           [key, 2],
           [key.replace('2026-11-19', '2026-11-22'), 1],
         ])
-        expect(yield* observeAfterRestart(8).pipe(Effect.result)).toMatchObject({
-          _tag: 'Failure',
-          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        yield* TestClock.setTime(Date.parse('2026-11-21T23:59:59.999Z'))
+        const future = yield* observeAfterRestart(8).pipe(Effect.flip)
+        expect(future.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(future)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeAuthorityMismatch',
         })
+        yield* TestClock.adjust(1)
+        expect((yield* observeAfterRestart(9)).pendingCashFeeCount).toBe(1)
       }),
     )
   })
@@ -2736,9 +2871,11 @@ describe('complete history reuse between broker captures', () => {
         feeCounts = new Map([[cashFeeKey, 2]])
         feeVersion = 'v4-drift'
         driftOnRead = true
-        expect(yield* observe(7).pipe(Effect.result)).toMatchObject({
-          _tag: 'Failure',
-          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        const drifted = yield* observe(7).pipe(Effect.flip)
+        expect(drifted.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(drifted)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeWitnessVersionChanged',
         })
         driftOnRead = false
         failWitnessRead = true
@@ -3145,7 +3282,8 @@ test('retains order pagination hints through pending fees and session replacemen
       expect(calls.filter((call) => call.startsWith('orders:') && call.includes('"all"'))).toHaveLength(8)
       expect(calls.filter((call) => call === 'fees')).toHaveLength(2)
       expect(calls.filter((call) => call.startsWith('fills:'))).toHaveLength(2)
-      expect(Date.parse(recovered.completedAt) - startedAt).toBe(150)
+      // Both `before` and `after` overlap page 0 with the retained hints (50ms + 50ms = 100ms).
+      expect(Date.parse(recovered.completedAt) - startedAt).toBe(100)
 
       // A new head moves every boundary. The old hints must not skip a row or admit stale evidence.
       const inserted = {
@@ -3160,6 +3298,38 @@ test('retains order pagination hints through pending fees and session replacemen
       const rows = next.snapshot.history.orders.rows
       expect(rows.map((row) => row.value.brokerOrderId)).toEqual(orders.map((order) => order.brokerOrderId))
       expect(Result.isSuccess(decodeObservedBrokerSnapshot(next))).toBe(true)
+
+      // A transport failure follows three validated pages after a second head shift.
+      orders.unshift({
+        ...inserted,
+        brokerOrderId: 'latest-head',
+        clientOrderId: 'latest-head-client',
+        submittedAt: '2026-11-12T18:00:02.000Z',
+      })
+      let requests = 0
+      const unavailable = new BrokerReadError({
+        operation: 'orders',
+        kind: BrokerReadErrorKind.Transport,
+        retryable: true,
+        message: 'fourth page unavailable',
+      })
+      const failure = yield* runCapture(6, nextCapture, {
+        ...replacement,
+        orders: (query) =>
+          query?.status === OrderCollection.All && ++requests === 4 ? Effect.fail(unavailable) : read.orders(query),
+      }).pipe(Effect.result)
+      expect(failure).toMatchObject({ _tag: 'Failure', failure: unavailable })
+
+      const restart = yield* makeBrokerObservationCapture(pages)
+      const resumedAt = yield* Clock.currentTimeMillis
+      allOrdersCalls = 0
+      const complete = yield* runCapture(7, restart, replacement)
+      const fresh = complete.snapshot.history.orders.rows
+      expect(fresh.map((row) => row.value.brokerOrderId)).toEqual(orders.map((row) => row.brokerOrderId))
+      expect(fresh.every((row) => Date.parse(row.evidence.observedAt) >= resumedAt)).toBe(true)
+      expect(allOrdersCalls).toBe(8)
+      // Even after a shifted head + transport failure + restart, stable anchors keep both sweeps at 50ms each.
+      expect(Date.parse(complete.completedAt) - resumedAt).toBe(100)
     }),
   )
 })
@@ -4179,6 +4349,454 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
           failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
         })
       }),
+    )
+  })
+
+  test('slides bracket once on fresh HistoryChanged when unfenced and fails closed otherwise', async () => {
+    const baseTemplate = observedBrokerSnapshotFixture(
+      accountId,
+      '2026-12-28T20:01:27.000Z',
+      '2026-12-28T20:01:25.000Z',
+    ).snapshot.history
+    const baseOrder = baseTemplate.orders.rows[0]!.value
+    const baseFill = baseTemplate.fills[0]!.value
+    const convergedOrder: Order = {
+      ...baseOrder,
+      brokerOrderId: 'trade-42-sell',
+      clientOrderId: 'trade-42-sell-client',
+      submittedAt: '2026-12-28T20:01:24.592Z',
+      updatedAt: '2026-12-28T20:01:26.475Z',
+      filledAt: '2026-12-28T20:01:26.474Z',
+    }
+    const convergedFill: FillActivity = {
+      ...baseFill,
+      activityId: 'trade-42-fill',
+      brokerOrderId: 'trade-42-sell',
+      transactionTime: '2026-12-28T20:01:26.474Z',
+    }
+    const runScenario = (opts: {
+      readonly sequence: readonly (readonly Order[])[]
+      readonly fills: readonly FillActivity[]
+      readonly canSlide: boolean
+      readonly primePrevious?: boolean
+      readonly withActivityFees?: boolean
+    }) => {
+      let orders: Order[] = [...opts.sequence[0]!]
+      let fills: FillActivity[] = [...opts.fills]
+      let allHistoryReads = 0
+      let priming = false
+      let canSlideChecks = 0
+      const canSlideEstimates: number[] = []
+      let feeCalls = 0
+      const fees: FeeActivity[] = opts.withActivityFees
+        ? [{ accountId, activityId: 'fee-1', date: '2026-12-28', netAmountMicros: '-10000' }]
+        : []
+      const feeKey = Result.getOrThrow(
+        decodeFeeActivityWitness({
+          activity_type: 'FEE',
+          ref_id: 'streamed-fee-slide',
+          status: 'executed',
+          currency: 'USD',
+          net_amount: '-0.01',
+          details: { system_date: '2026-12-28' },
+        }),
+      ).key
+      const feeCounts = opts.withActivityFees ? new Map([[feeKey, 1]]) : new Map<string, number>()
+      const source = fixture({ orders, fills, fees })
+      const read: BrokerReadShape = {
+        ...source.read,
+        ...(opts.withActivityFees
+          ? {
+              accountActivity: currentUtcInstant.pipe(
+                Effect.map((observedAt) => ({
+                  version: 'act-v1',
+                  feeVersion: 'fee-v1',
+                  sessionEvidence: 'stable-session',
+                  fills: fills.map((value) => ({
+                    value,
+                    evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                  })),
+                  feeCounts,
+                  evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                })),
+              ),
+            }
+          : {}),
+        feeActivities: (query) => {
+          feeCalls += 1
+          return source.read.feeActivities(query)
+        },
+        orders: (query) => {
+          if (query?.status === OrderCollection.All && query.until !== undefined && !priming) {
+            const idx = Math.min(allHistoryReads, opts.sequence.length - 1)
+            orders.length = 0
+            orders.push(...opts.sequence[idx]!)
+            allHistoryReads += 1
+          }
+          return source.read.orders(query)
+        },
+      }
+      return run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-12-28T20:01:27.000Z'))
+          const capture = yield* makeBrokerObservationCapture()
+          if (opts.primePrevious) {
+            const primingOrders = [...opts.sequence[0]!]
+            priming = true
+            orders.length = 0
+            orders.push(...opts.sequence[1]!)
+            const primed = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+            expect(primed.snapshot.history.orders.rows.map((r) => r.value.brokerOrderId)).toEqual(['trade-42-sell'])
+            priming = false
+            orders.length = 0
+            orders.push(...primingOrders)
+            allHistoryReads = 0
+            feeCalls = 0
+            yield* TestClock.adjust(1_000)
+          }
+          const result = yield* capture(
+            read,
+            { generation: opts.primePrevious ? 2 : 1, startedAt: yield* currentUtcInstant },
+            15_000,
+            {
+              canSlideHistory: (estimatedAdditionalReads) =>
+                Effect.sync(() => {
+                  canSlideChecks += 1
+                  canSlideEstimates.push(estimatedAdditionalReads)
+                  return opts.canSlide
+                }),
+            },
+          ).pipe(Effect.result)
+          return {
+            result,
+            allHistoryReads,
+            canSlideChecks,
+            canSlideEstimates,
+            feeCalls,
+            accountCalls: source.calls.filter((c) => c === 'account').length,
+          }
+        }),
+      )
+    }
+
+    // 1. Fresh post-mutation cut sees pre-convergence before, converged after; slides once & reuses fees.
+    const slid = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder]],
+      fills: [convergedFill],
+      canSlide: true,
+      withActivityFees: true,
+    })
+    expect(Result.isSuccess(slid.result)).toBe(true)
+    if (Result.isSuccess(slid.result)) {
+      expect(slid.result.success.snapshot.history.orders.rows.map((r) => r.value.brokerOrderId)).toEqual([
+        'trade-42-sell',
+      ])
+    }
+    expect(slid.canSlideChecks).toBe(1)
+    expect(slid.canSlideEstimates).toEqual([4])
+    expect(slid.allHistoryReads).toBe(3)
+    expect(slid.accountCalls).toBe(2)
+    expect(slid.feeCalls).toBe(1)
+
+    // 2. Negative control: fenced ticket / insufficient budget refuses slide and fails with HistoryChanged.
+    // Without a ready activity stream, estimate includes fill + fee page reads (3 + 1 + 1 + 1 = 6).
+    const fenced = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder]],
+      fills: [convergedFill],
+      canSlide: false,
+    })
+    expect(fenced.canSlideChecks).toBe(1)
+    expect(fenced.canSlideEstimates).toEqual([6])
+    expect(fenced.allHistoryReads).toBe(2)
+    expect(fenced.result).toMatchObject({
+      _tag: 'Failure',
+      failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+    })
+
+    // 3. Negative control: continuous cached generation NEVER slides even when canSlide is true.
+    const cachedDrift = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder]],
+      fills: [convergedFill],
+      canSlide: true,
+      primePrevious: true,
+    })
+    expect(cachedDrift.canSlideChecks).toBe(0)
+    expect(cachedDrift.allHistoryReads).toBe(1)
+    expect(cachedDrift.result).toMatchObject({
+      _tag: 'Failure',
+      failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+    })
+
+    // 4. Negative control: repeated change on the slid after-read fails closed after strictly 1 slide.
+    const secondOrder: Order = { ...convergedOrder, brokerOrderId: 'trade-42-second', clientOrderId: 'second-client' }
+    const stillChanging = await runScenario({
+      sequence: [[], [convergedOrder], [convergedOrder, secondOrder]],
+      fills: [convergedFill],
+      canSlide: true,
+    })
+    expect(stillChanging.canSlideChecks).toBe(1)
+    expect(stillChanging.allHistoryReads).toBe(3)
+    expect(stillChanging.result).toMatchObject({
+      _tag: 'Failure',
+      failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+    })
+  })
+
+  test('includes replaced-stop orderById reads and exact fill page reads in bracket-slide quota estimate', async () => {
+    const baseTemplate = observedBrokerSnapshotFixture(
+      accountId,
+      '2026-12-28T20:01:27.000Z',
+      '2026-12-28T20:01:25.000Z',
+    ).snapshot.history
+    const baseOrder = baseTemplate.orders.rows[0]!.value
+    const baseFill = baseTemplate.fills[0]!.value
+    const parentId = 'slide-bracket-parent'
+    const fillQuantityAtoms = baseOrder.filledQuantityAtoms
+    const {
+      filledAt: _ignoredFilledAt,
+      filledAveragePriceMicros: _ignoredFillPrice,
+      ...orderWithoutFillMeta
+    } = baseOrder
+    const profitLeg: Order = {
+      ...orderWithoutFillMeta,
+      brokerOrderId: 'slide-profit-1',
+      clientOrderId: 'slide-profit-1-client',
+      parentBrokerOrderId: parentId,
+      orderClass: OrderClass.Bracket,
+      orderType: OrderType.Limit,
+      side: OrderSide.Sell,
+      status: OrderStatus.Canceled,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: fillQuantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: '205000000',
+      submittedAt: '2026-12-28T20:01:25.000Z',
+      updatedAt: '2026-12-28T20:01:26.000Z',
+    }
+    const stopLeg: Order = {
+      ...profitLeg,
+      brokerOrderId: 'slide-stop-1',
+      clientOrderId: 'slide-stop-1-client',
+      orderType: OrderType.StopLimit,
+      replaces: 'slide-stop-0',
+      stopPriceMicros: '199000000',
+      limitPriceMicros: '198800000',
+    }
+    const { parentBrokerOrderId: _ignoredParent, replaces: _ignoredReplaces, ...priorStopBase } = stopLeg
+    const priorStop: Order = {
+      ...priorStopBase,
+      brokerOrderId: 'slide-stop-0',
+      clientOrderId: 'slide-stop-0-client',
+      status: OrderStatus.Replaced,
+      replacedBy: stopLeg.brokerOrderId,
+      replacedAt: '2026-12-28T20:01:25.000Z',
+      stopPriceMicros: '198000000',
+      limitPriceMicros: '197800000',
+    }
+    const bracketParent: Order = {
+      ...baseOrder,
+      brokerOrderId: parentId,
+      clientOrderId: 'slide-bracket-parent-client',
+      orderClass: OrderClass.Bracket,
+      timeInForce: TimeInForce.Day,
+      submittedAt: '2026-12-28T20:01:24.592Z',
+      updatedAt: '2026-12-28T20:01:26.475Z',
+      filledAt: '2026-12-28T20:01:26.474Z',
+      legs: [profitLeg, stopLeg],
+    }
+    const fill1: FillActivity = {
+      ...baseFill,
+      activityId: 'slide-fill-1',
+      brokerOrderId: parentId,
+      quantityAtoms: (BigInt(fillQuantityAtoms) / 2n).toString(),
+      transactionTime: '2026-12-28T20:01:26.470Z',
+    }
+    const fill2: FillActivity = {
+      ...baseFill,
+      activityId: 'slide-fill-2',
+      brokerOrderId: parentId,
+      quantityAtoms: (BigInt(fillQuantityAtoms) - BigInt(fill1.quantityAtoms)).toString(),
+      transactionTime: '2026-12-28T20:01:26.474Z',
+    }
+    const feeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'streamed-fee-stop-slide',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-12-28' },
+      }),
+    ).key
+    const fees: FeeActivity[] = [{ accountId, activityId: 'fee-1', date: '2026-12-28', netAmountMicros: '-10000' }]
+    const feeCounts = new Map([[feeKey, 1]])
+
+    const runScenario = (opts: {
+      readonly withActivityFees?: boolean
+      readonly splitFillPages?: boolean
+      readonly canSlide: boolean
+    }) => {
+      const orders: Order[] = []
+      const fills: readonly FillActivity[] = opts.splitFillPages
+        ? [fill1, fill2]
+        : [{ ...fill1, quantityAtoms: fillQuantityAtoms }]
+      let allHistoryReads = 0
+      const canSlideEstimates: number[] = []
+      const source = fixture({
+        orders,
+        openOrders: [],
+        fills,
+        fees: opts.withActivityFees ? fees : [],
+        orderById: (id) => {
+          if (id === priorStop.brokerOrderId) return priorStop
+          throw new Error(`unexpected order lookup: ${id}`)
+        },
+      })
+      const read: BrokerReadShape = {
+        ...source.read,
+        ...(opts.withActivityFees
+          ? {
+              accountActivity: currentUtcInstant.pipe(
+                Effect.map((observedAt) => ({
+                  version: 'act-v1',
+                  feeVersion: 'fee-v1',
+                  sessionEvidence: 'stable-session',
+                  fills: fills.map((value) => ({
+                    value,
+                    evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                  })),
+                  feeCounts,
+                  evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                })),
+              ),
+            }
+          : {}),
+        ...(opts.splitFillPages
+          ? {
+              fillActivities: (query) =>
+                currentUtcInstant.pipe(
+                  Effect.map((observedAt) => {
+                    const page =
+                      query?.pageToken === undefined
+                        ? { items: [fill1], nextPageToken: fill1.activityId }
+                        : { items: [fill2] }
+                    return {
+                      value: page,
+                      evidence: {
+                        requestId: `fills-${query?.pageToken ?? 'head'}`,
+                        status: 200,
+                        contentHash: Result.getOrThrow(canonicalHashV1Result(page)),
+                        observedAt,
+                      },
+                    }
+                  }),
+                ),
+            }
+          : {}),
+        orders: (query) => {
+          if (query?.status === OrderCollection.All && query.until !== undefined) {
+            orders.length = 0
+            if (allHistoryReads > 0) orders.push(bracketParent)
+            allHistoryReads += 1
+          }
+          return source.read.orders(query)
+        },
+      }
+      return run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-12-28T20:01:27.000Z'))
+          const capture = yield* makeBrokerObservationCapture()
+          const result = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000, {
+            canSlideHistory: (estimatedAdditionalReads) =>
+              Effect.sync(() => {
+                canSlideEstimates.push(estimatedAdditionalReads)
+                return opts.canSlide
+              }),
+          }).pipe(Effect.result)
+          return {
+            result,
+            canSlideEstimates,
+            allHistoryReads,
+            orderByIdCalls: source.calls.filter((c) => c === `order:${priorStop.brokerOrderId}`).length,
+          }
+        }),
+      )
+    }
+
+    // With ready activity stream: 3 bracket + 1 order page + 1 replaced-stop orderById = 5.
+    const withStream = await runScenario({ withActivityFees: true, canSlide: true })
+    expect(withStream.result).toMatchObject({ _tag: 'Success' })
+    expect(withStream.canSlideEstimates).toEqual([5])
+    expect(withStream.orderByIdCalls).toBe(2)
+
+    // Without ready activity stream: 3 bracket + 1 order page + 1 orderById + 1 fill page + 1 fee page = 7.
+    const withoutStream = await runScenario({ canSlide: false })
+    expect(withoutStream.canSlideEstimates).toEqual([7])
+    expect(withoutStream.orderByIdCalls).toBe(1)
+
+    // With two short fill pages: uses exact fill page count (2) rather than floor(2 / 100) + 1 (1) => 8.
+    const twoFillPages = await runScenario({ splitFillPages: true, canSlide: true })
+    expect(twoFillPages.result).toMatchObject({ _tag: 'Success' })
+    expect(twoFillPages.canSlideEstimates).toEqual([8])
+    expect(twoFillPages.allHistoryReads).toBe(3)
+    expect(twoFillPages.orderByIdCalls).toBe(2)
+  })
+
+  test('makeProjectedBrokerRead always delegates assetBySymbol live without caching stale authorization', async () => {
+    const source = fixture()
+    let freshCalls = 0
+    let tradable = true
+    const authPurposes: AssetReadPurpose[] = []
+    const observedAt = '2026-12-28T18:32:00.000Z'
+    const baseRead: BrokerReadShape = {
+      ...source.read,
+      assetBySymbol: (symbol, purpose) =>
+        Effect.sync(() => {
+          freshCalls += 1
+          authPurposes.push(purpose)
+          const asset = { ...brokerAssetFixture(symbol, observedAt), tradable }
+          return {
+            value: asset,
+            evidence: {
+              requestId: `req-asset-${freshCalls}`,
+              status: 200,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(asset)),
+              observedAt,
+            },
+          }
+        }),
+    }
+    const fakeObservations: BrokerObservations['Service'] = {
+      readState: Effect.die('unused'),
+      readForReconciliation: Effect.die('unused'),
+      readForSubmit: () => Effect.die('unused'),
+      invalidate: Effect.void,
+      health: Effect.die('unused'),
+    } as unknown as BrokerObservations['Service']
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(observedAt))
+        const projected = yield* makeProjectedBrokerRead(baseRead)
+
+        const first = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(first.value.tradable).toBe(true)
+
+        tradable = false
+        const second = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(second.value.tradable).toBe(false)
+        expect(second.evidence.requestId).not.toBe(first.evidence.requestId)
+
+        yield* projected.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+        yield* projected.projection!.fresh.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(freshCalls).toBe(4)
+        expect(authPurposes).toEqual([
+          AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.EntryEligibility,
+          AssetReadPurpose.ExecutionAuthorization,
+        ])
+      }).pipe(Effect.provideService(BrokerObservations, fakeObservations), Effect.provide(TestClock.layer())),
     )
   })
 })
