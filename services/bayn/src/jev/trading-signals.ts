@@ -988,7 +988,7 @@ const withResolvedSessionRoundTrips = (
 })
 
 export const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
-  if (!isV60PaperXenonProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
+  if (!isXenonV60LineagePaperProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
     return false
   const window = xenonDecisionWindow(observation.snapshot.manifest, observation.protocol, 2)
   return (
