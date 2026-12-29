@@ -372,9 +372,14 @@ test('v59 L2 anchors to fresh trade +/- 10bp with 250bp wide-IEX bypass for mega
     expect(wide120!.exitPlan.levels.maximumEntryPriceMicros).toBe('100410000')
   }
   const retainedWide120 = Result.getOrThrow(
-    fundXenonEntry({ ...withSpread(symbol, 99.6, 100.8), protocol: retainedReconciledV59Document }, longOrder, plentyOfShares, {
-      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-    }),
+    fundXenonEntry(
+      { ...withSpread(symbol, 99.6, 100.8), protocol: retainedReconciledV59Document },
+      longOrder,
+      plentyOfShares,
+      {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      },
+    ),
   )
   expect(retainedWide120!.tradeAnchoredEntryDecision?.entryLimitPriceMicros).toBe('100310000')
 
@@ -559,14 +564,9 @@ test('paired shadow comparator exposes unclamped tight-quote headroom without mu
     }),
   )
   const retained = Result.getOrThrow(
-    fundXenonEntry(
-      { ...tightObservation, protocol: retainedReconciledV59Document },
-      longOrder,
-      plentyOfShares,
-      {
-        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-      },
-    ),
+    fundXenonEntry({ ...tightObservation, protocol: retainedReconciledV59Document }, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    }),
   )
   expect(promoted).not.toBeNull()
   expect(retained).not.toBeNull()

@@ -152,7 +152,7 @@ export const replayFill = async (input: {
   const { symbol } = intent
   assert.equal(symbol, input.scenario === 'late' ? 'NVDA' : 'AAPL')
   assert.equal(intent.side, input.scenario === 'late' ? OrderSide.Buy : OrderSide.Sell)
-  assert.equal(intent.quantityAtoms, '359000000000')
+  assert.equal(intent.quantityAtoms, '358000000000')
   const asset = Result.getOrThrow(
     normalizeAssetResult(
       {

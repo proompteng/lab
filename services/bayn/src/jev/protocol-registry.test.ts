@@ -239,7 +239,10 @@ describe('jevProtocolRegistry', () => {
     expect(usesXenonVetoes(reconciled)).toBe(true)
     expect(usesReconciledXenonBaskets(reconciled)).toBe(true)
     expect(
-      recordedJevProtocolIdentityMatches(reconciled, 'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452'),
+      recordedJevProtocolIdentityMatches(
+        reconciled,
+        'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+      ),
     ).toBe(true)
     expect(usesXenonVetoes(candidateJevProtocolV59Document)).toBe(true)
     expect(usesReconciledXenonBaskets(candidateJevProtocolV59Document)).toBe(true)

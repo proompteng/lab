@@ -992,33 +992,29 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
 
     it('property: wide-spread entry limit is monotonic in wideSpreadEntryLimitOffsetBps', () => {
       fc.assert(
-        fc.property(
-          fc.integer({ min: 1, max: 30 }),
-          fc.integer({ min: 1, max: 30 }),
-          (a, b) => {
-            const smallOffset = Math.min(a, b)
-            const largeOffset = Math.max(a, b)
-            const obs = makeNvdaWideLongObservation({
-              quote: {
-                bidPriceMicros: '180000000',
-                askPriceMicros: '188000000',
-                eventAt: QUOTE_EVENT_AT,
-                ingestedAt: QUOTE_INGESTED_AT,
-              },
-            })
-            const small = evaluateTradeAnchoredEntryPrice({
-              observation: obs,
-              policy: { ...v59XenonTradeAnchoredEntryPolicy, wideSpreadEntryLimitOffsetBps: smallOffset },
-            })
-            const large = evaluateTradeAnchoredEntryPrice({
-              observation: obs,
-              policy: { ...v59XenonTradeAnchoredEntryPolicy, wideSpreadEntryLimitOffsetBps: largeOffset },
-            })
-            if (small.admitted && large.admitted) {
-              expect(BigInt(large.entryLimitPriceMicros!)).toBeGreaterThanOrEqual(BigInt(small.entryLimitPriceMicros!))
-            }
-          },
-        ),
+        fc.property(fc.integer({ min: 1, max: 30 }), fc.integer({ min: 1, max: 30 }), (a, b) => {
+          const smallOffset = Math.min(a, b)
+          const largeOffset = Math.max(a, b)
+          const obs = makeNvdaWideLongObservation({
+            quote: {
+              bidPriceMicros: '180000000',
+              askPriceMicros: '188000000',
+              eventAt: QUOTE_EVENT_AT,
+              ingestedAt: QUOTE_INGESTED_AT,
+            },
+          })
+          const small = evaluateTradeAnchoredEntryPrice({
+            observation: obs,
+            policy: { ...v59XenonTradeAnchoredEntryPolicy, wideSpreadEntryLimitOffsetBps: smallOffset },
+          })
+          const large = evaluateTradeAnchoredEntryPrice({
+            observation: obs,
+            policy: { ...v59XenonTradeAnchoredEntryPolicy, wideSpreadEntryLimitOffsetBps: largeOffset },
+          })
+          if (small.admitted && large.admitted) {
+            expect(BigInt(large.entryLimitPriceMicros!)).toBeGreaterThanOrEqual(BigInt(small.entryLimitPriceMicros!))
+          }
+        }),
         { numRuns: 50 },
       )
     })
