@@ -1173,12 +1173,18 @@ const xenonV59RequestForSymbol = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   symbol: string,
   mode: XenonV59PlanningMode = 'live',
+  options?: JevTradingSignalOptions,
 ) =>
   (mode === 'legacy'
     ? Result.succeed<XenonSignalOptions>({ graceMinutes: 2 })
     : resolveXenonV59LiveSignalOptions(observation)
   ).pipe(
-    Result.flatMap((xenonOptions) => xenonEntryOrdersWithFeatures(observation, xenonOptions)),
+    Result.flatMap((xenonOptions) =>
+      xenonEntryOrdersWithFeatures(observation, {
+        ...xenonOptions,
+        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+      }),
+    ),
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
@@ -1186,24 +1192,29 @@ const xenonV59RequestForSymbol = (
     }),
   )
 
-export const makeJevTradingSignalRequest = (input: unknown, symbol: string) =>
+export const makeJevTradingSignalRequest = (input: unknown, symbol: string, options?: JevTradingSignalOptions) =>
   reproduceJevCandidateObservation(input).pipe(
     Result.flatMap((observation) => {
       if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-        return xenonV59RequestForSymbol(observation, symbol)
+        return xenonV59RequestForSymbol(observation, symbol, 'live', options)
       }
       return requestFromSnapshot(observation.snapshot, symbol, observation, null)
     }),
   )
 
-export const reproduceJevRequestFromObservation = (request: JevEvaluationRequest, input: unknown) =>
+export const reproduceJevRequestFromObservation = (
+  request: JevEvaluationRequest,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) =>
   reproduceJevCandidateObservation(input).pipe(
-    Result.flatMap((observation) => reproduceJevRequestFromVerifiedObservation(request, observation)),
+    Result.flatMap((observation) => reproduceJevRequestFromVerifiedObservation(request, observation, options)),
   )
 
 export const reproduceJevRequestFromVerifiedObservation = (
   request: JevEvaluationRequest,
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     if (
@@ -1217,9 +1228,9 @@ export const reproduceJevRequestFromVerifiedObservation = (
     const isXenonEntry =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
     if (isXenonEntry) {
-      const live = xenonV59RequestForSymbol(observation, request.symbol, 'live')
+      const live = xenonV59RequestForSymbol(observation, request.symbol, 'live', options)
       if (Result.isSuccess(live) && live.success.requestHash === request.requestHash) return live.success
-      const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy')
+      const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy', options)
       if (Result.isSuccess(legacy) && legacy.success.requestHash === request.requestHash) return legacy.success
       return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
     }
