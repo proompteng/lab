@@ -22,7 +22,12 @@ import {
 import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { observedMarketForCandidate } from './xenon-observed-market'
+import {
+  computeObservedMarketBarContext,
+  observedMarketForCandidate,
+  type ObservedMarketQuoteInput,
+} from './xenon-observed-market'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
@@ -1137,6 +1142,7 @@ export const xenonV59RequestFromObservation = (
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex = signalIndexFor(observation.snapshot),
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     const { symbol } = ctx.order
@@ -1148,7 +1154,33 @@ export const xenonV59RequestFromObservation = (
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
         : 0
-    const built = yield* buildXenonV59CandidateContext(snapshot, index, ctx, wideRecovered, spreadBps)
+    const includeObservedMarket =
+      isV60PaperXenonProtocol(observation.protocol) &&
+      (ctx.observedRanking === true || options?.featureFlags?.xenonObservedRanking === true)
+    const quoteAgeMs = pricingAgeMs(snapshot, quote.eventAt)
+    const ingestedAgeMs = quote.ingestedAt === undefined ? undefined : pricingAgeMs(snapshot, quote.ingestedAt)
+    const observedQuote: ObservedMarketQuoteInput | undefined = includeObservedMarket
+      ? {
+          symbol: quote.symbol ?? symbol,
+          bidPrice: quote.bidPrice,
+          askPrice: quote.askPrice,
+          bidSize: quote.bidSize,
+          askSize: quote.askSize,
+          ageMs: quoteAgeMs,
+          maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+          ...(ingestedAgeMs === undefined ? {} : { ingestedAgeMs }),
+          excluded: index.exclusionsBySymbol.has(symbol),
+        }
+      : undefined
+    const built = yield* buildXenonV59CandidateContext(
+      snapshot,
+      index,
+      ctx,
+      wideRecovered,
+      spreadBps,
+      includeObservedMarket,
+      observedQuote,
+    )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
       return yield* unavailable('Missing history or price discontinuity at the Xenon open for ' + symbol)
@@ -1173,6 +1205,8 @@ const buildXenonV59CandidateContext = (
   ctx: XenonCandidateFeatureContext,
   wideRecovered: boolean,
   spreadBps: number,
+  includeObservedMarket: boolean,
+  observedQuote: ObservedMarketQuoteInput | undefined,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -1230,20 +1264,30 @@ const buildXenonV59CandidateContext = (
     const entryPriceMicros = ctx.originatingBarCloseMicros
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros
     const latestMinute = orderedMinutes.at(-1)!
-    const observedMarket =
-      ctx.observedRanking === true
-        ? observedMarketForCandidate({
-            technical: index.technicalBySymbol.get(ctx.order.symbol)?.value,
-            symbol: ctx.order.symbol,
-            windowEndMs: index.rangeEndMs,
-            observedAtMs: Date.parse(snapshot.manifest.observedAt),
-            lastBarAtMs: openMs + latestMinute * 60_000,
-            lastCloseMicros: yield* signalPriceMicros(byMinute.get(latestMinute)!.close, 'observed close').pipe(
-              Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
-            ),
-            hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
-          })
-        : undefined
+    const totalSessionMinutes = (Date.parse(regularSession.closeAt) - openMs) / 60_000
+    const observedMarket = includeObservedMarket
+      ? observedMarketForCandidate({
+          technical: index.technicalBySymbol.get(ctx.order.symbol)?.value,
+          symbol: ctx.order.symbol,
+          sessionDate: snapshot.manifest.sessionDate,
+          windowEndMs: index.rangeEndMs,
+          observedAtMs: index.observedMs,
+          lastBarAtMs: openMs + latestMinute * 60_000,
+          lastCloseMicros: yield* signalPriceMicros(byMinute.get(latestMinute)!.close, 'observed close').pipe(
+            Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
+          ),
+          hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
+          side: ctx.order.side,
+          ...(observedQuote === undefined ? {} : { quote: observedQuote }),
+          barContext: computeObservedMarketBarContext({
+            barsByMinute: byMinute,
+            signalMinute: ctx.signalMinute,
+            lookbackStartMinute: ctx.signalLookbackStartMinute,
+            totalSessionMinutes,
+            dvol10Usd: ctx.dvol10Usd,
+          }),
+        })
+      : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
       return yield* unavailable(`Xenon v59 candidate ${ctx.order.symbol} lacks positive entry/stop prices`)
     const context: XenonV59CandidateNumericalContext = {
@@ -1311,7 +1355,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return xenonV59RequestFromObservation(observation, ctx)
+      return xenonV59RequestFromObservation(observation, ctx, undefined, undefined, options)
     }),
   )
 
@@ -1615,7 +1659,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index, openingHistory)
+          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index, openingHistory, options)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({

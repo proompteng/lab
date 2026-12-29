@@ -12,7 +12,8 @@ import {
 import type { VisualBar } from './chart-evidence'
 import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
@@ -92,11 +93,10 @@ const extractXenonChartParameters = (
         (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
       ),
     )
-    if (
-      context.featureInputs.observedMarket !== undefined &&
-      (!isJevProtocolV60(input.protocol) || !context.tag.startsWith('P2_MID'))
-    ) {
-      return yield* Result.fail(new JevContractError({ message: 'Observed market facts require a v60 rolling entry' }))
+    if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
+      )
     }
     if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))

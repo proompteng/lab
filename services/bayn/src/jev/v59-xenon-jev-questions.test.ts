@@ -924,10 +924,33 @@ test('PAPER rolling evidence changes the actual Jev request while leaving the ch
   const baseline = Result.getOrThrow(buildV59XenonJevRequest({ features, pngBase64: samplePngBase64 }))
   const observedMarket = {
     minuteBars: 'GAPS',
-    closeVsFiveMinuteVwap: 'BELOW',
-    closeVsBollingerBands: 'INSIDE',
+    technicalAvailability: 'PARTIAL_GAPS',
+    closeVsFastEma: 'ABOVE',
+    closeVsSlowEma: 'FAR_ABOVE',
     fastVsSlowEma: 'UNAVAILABLE',
+    macdLevel: 'POSITIVE',
     macdVsSignal: 'UNAVAILABLE',
+    macdHistogram: 'SLIGHTLY_POSITIVE',
+    rsiRegime: 'FIRM',
+    closeVsBollingerMiddle: 'ABOVE',
+    closeVsBollingerBands: 'UPPER_HALF',
+    bollingerBandwidth: 'NORMAL',
+    closeVsFiveMinuteVwap: 'BELOW',
+    closeVsSessionVwap: 'SLIGHTLY_ABOVE',
+    fiveMinuteVsSessionVwap: 'BELOW',
+    closeVsFiveMinuteWeightedClose: 'SLIGHTLY_BELOW',
+    closeVsSessionWeightedClose: 'AT',
+    realizedVolatility: 'LOW',
+    recentFiveMinuteReturn: 'SLIGHTLY_UP',
+    lookbackReturn: 'UP',
+    lookbackPathEfficiency: 'ORDERLY',
+    sessionRangeLocation: 'UPPER_THIRD',
+    observedSpread: 'TIGHT',
+    executionSideDepth: 'MODERATE',
+    quoteDepthBalance: 'BALANCED',
+    quoteVsLastClose: 'AT',
+    recentVolumeVsPrior: 'NORMAL',
+    sessionRelativeVolume: 'ELEVATED',
   } as const
   const observed = Result.getOrThrow(
     buildV59XenonJevRequest({
@@ -940,12 +963,20 @@ test('PAPER rolling evidence changes the actual Jev request while leaving the ch
   expect(observed.request.questions).toEqual(baseline.request.questions)
   expect(observed.request.assets).toEqual(baseline.request.assets)
   expect(lintV59XenonJevRequest(observed.request)).toEqual([])
-  const changed = Result.getOrThrow(
-    buildV59XenonJevRequest({
-      features: { ...features, observedMarket: { ...observedMarket, closeVsFiveMinuteVwap: 'ABOVE' } },
-      pngBase64: samplePngBase64,
-    }),
-  )
-  expect(changed.requestHash).not.toBe(observed.requestHash)
+  for (const mutation of [
+    { closeVsFiveMinuteVwap: 'ABOVE' as const },
+    { rsiRegime: 'OVERBOUGHT' as const },
+    { observedSpread: 'WIDE' as const },
+    { sessionRelativeVolume: 'SURGE' as const },
+  ]) {
+    const changed = Result.getOrThrow(
+      buildV59XenonJevRequest({
+        features: { ...features, observedMarket: { ...observedMarket, ...mutation } },
+        pngBase64: samplePngBase64,
+      }),
+    )
+    expect(changed.requestHash).not.toBe(observed.requestHash)
+    expect(lintV59XenonJevRequest(changed.request)).toEqual([])
+  }
   expect(baseline.request.state.candidate).not.toHaveProperty('observedMarket')
 })
