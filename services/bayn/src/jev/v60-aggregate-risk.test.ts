@@ -105,12 +105,12 @@ describe('V60 held and reserved orders', () => {
       protocolDocument: candidateJevProtocolV59Document,
       heldPositions: [held(false)],
     })
-    expect(
-      entryCapacity({
-        protocol,
-        portfolio: { ...portfolio, brokerState: { ...portfolio.brokerState, orders: [] } },
-      })?.heldOpenRiskMicros,
-    ).toBe(1_545_548_594n)
+    const capacity = entryCapacity({
+      protocol,
+      portfolio: { ...portfolio, brokerState: { ...portfolio.brokerState, orders: [] } },
+    })
+    expect(capacity?.heldOpenRiskMicros).toBe(1_545_548_594n)
+    expect(capacity?.perOrderRiskBudgetMicros).toBe(647_834_740n)
   })
 })
 

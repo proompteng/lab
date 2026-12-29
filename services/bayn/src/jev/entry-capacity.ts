@@ -20,8 +20,10 @@ export const entryCapacity = (
 ) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
   const isV60 = isJevProtocolV60(observation.protocol)
-  const riskScale = resolveXenonRiskScaleSelection(observation.protocol, options?.featureFlags?.xenonTripleRisk)
-  const tripleRisk = riskScale.flagEnabled
+  const tripleRisk = resolveXenonRiskScaleSelection(
+    observation.protocol,
+    options?.featureFlags?.xenonTripleRisk,
+  ).flagEnabled
   const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, tripleRisk)
   const state =
     v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry ? observation.portfolio.brokerState : undefined
@@ -33,8 +35,8 @@ export const entryCapacity = (
   }
   const equityMicros = BigInt(state?.account.equityMicros ?? 0)
   const buyingPowerMicros = BigInt(state?.account.buyingPowerMicros ?? 0)
-  const paperLimits = isV60 ? xenonPaperEntryLimits(equityMicros, tripleRisk) : undefined
-  const perOrderRiskBudgetMicros = paperLimits?.maxOrderRiskMicros ?? 0n
+  const paperLimits = xenonPaperEntryLimits(equityMicros, tripleRisk)
+  const perOrderRiskBudgetMicros = paperLimits.maxOrderRiskMicros
   let heldGrossMicros = 0n
   let heldNetMicros = 0n
   let heldOpenRiskMicros = 0n
@@ -129,39 +131,24 @@ export const entryCapacity = (
       heldOpenRiskMicros += remainingCoveredRiskMicros + uncoveredRiskMicros
     }
   }
-  const maxAggregateOpenRiskMicros =
-    v52Concurrent && equityMicros > 0n
-      ? (equityMicros * BigInt(portfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
-      : 0n
+  const weightLimit = (bps: number) => (equityMicros > 0n ? (equityMicros * BigInt(bps)) / 10_000n : 0n)
+  const maxAggregateOpenRiskMicros = weightLimit(portfolioRiskPolicy.maxAggregateOpenRiskBps)
   const remainingOpenRiskMicros =
-    v52Concurrent && equityMicros > 0n
-      ? maxAggregateOpenRiskMicros > heldOpenRiskMicros
-        ? maxAggregateOpenRiskMicros - heldOpenRiskMicros
-        : 0n
-      : 0n
+    maxAggregateOpenRiskMicros > heldOpenRiskMicros ? maxAggregateOpenRiskMicros - heldOpenRiskMicros : 0n
   if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
     return null
   }
-  const maxSymbolExposureMicros =
-    paperLimits === undefined
-      ? undefined
-      : cappedMicros(paperLimits.maxOrderNotionalMicros, paperLimits.maxSymbolExposureMicros)
-  const maxPortfolioGrossMicros =
-    paperLimits?.maxGrossExposureMicros ??
-    (v52Concurrent && equityMicros > 0n
-      ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
-      : 0n)
-  const maxPortfolioNetMicros =
-    paperLimits?.maxNetExposureMicros ??
-    (v52Concurrent && equityMicros > 0n
-      ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
-      : 0n)
+  const maxSymbolExposureMicros = isV60
+    ? cappedMicros(paperLimits.maxOrderNotionalMicros, paperLimits.maxSymbolExposureMicros)
+    : undefined
+  const maxPortfolioGrossMicros = isV60
+    ? paperLimits.maxGrossExposureMicros
+    : weightLimit(portfolioRiskPolicy.maxPortfolioGrossWeightBps)
+  const maxPortfolioNetMicros = isV60
+    ? paperLimits.maxNetExposureMicros
+    : weightLimit(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)
   const remainingGrossMicros =
-    v52Concurrent && equityMicros > 0n
-      ? maxPortfolioGrossMicros > heldGrossMicros
-        ? maxPortfolioGrossMicros - heldGrossMicros
-        : 0n
-      : 0n
+    maxPortfolioGrossMicros > heldGrossMicros ? maxPortfolioGrossMicros - heldGrossMicros : 0n
   const availableSharesFor = (
     direction: 'LONG' | 'SHORT',
     entryPriceMicros: bigint,
