@@ -378,8 +378,8 @@ describe('all 12 keys positive/negative pair sensitivity under V60 PAPER', () =>
     expect(ignoredAdverse.admitted).toBe(true)
 
     const borderlineBase = {
-      catalyst: 0.7,
-      excursion: 0.7,
+      catalyst: 0.74,
+      excursion: 0.74,
       // Neutral scores put the composite just below the 0.65 threshold without identifiable VWAP.
       scoreProbs: { '0': 0, '1': 0.1, '2': 0.8, '3': 0.1, '4': 0 },
       scoreConf: 0.9,
