@@ -233,7 +233,47 @@ describe('Bayn feature flags client and service', () => {
     expect(snapshot).toEqual({ xenonTripleRisk: true, xenonObservedRanking: false })
   })
 
-  test('degrades per key independently across all 8 failure modes without short-circuiting the healthy flag', async () => {
+  test('returns healthy explicit mixed settings independently across all four boolean combinations', async () => {
+    const combinations: ReadonlyArray<readonly [boolean, boolean]> = [
+      [false, false],
+      [true, false],
+      [false, true],
+      [true, true],
+    ]
+    for (const [tripleEnabled, rankingEnabled] of combinations) {
+      const capture = makeWarningCapture()
+      const transport: FliptFetch = async (_input, init) => {
+        const parsed = JSON.parse(String(init.body)) as { readonly flagKey: BaynFeatureFlagKey }
+        const enabled = parsed.flagKey === TRIPLE_RISK_FLAG ? tripleEnabled : rankingEnabled
+        return jsonResponse({
+          enabled,
+          flagKey: parsed.flagKey,
+          reason: enabled ? 'DEFAULT_EVALUATION_REASON' : 'FLAG_DISABLED_EVALUATION_REASON',
+        })
+      }
+
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const client = yield* makeBaynFeatureFlagsService(enabledConfig({ cacheTtlMs: 0 }), transport)
+          const snapshot = yield* client.snapshot
+          const triple = yield* client.evaluateBoolean(TRIPLE_RISK_FLAG)
+          const ranking = yield* client.evaluateBoolean(OBSERVED_RANKING_FLAG)
+          return { snapshot, triple, ranking }
+        }).pipe(Effect.provide(capture.layer)),
+      )
+
+      const label = `triple=${tripleEnabled},ranking=${rankingEnabled}`
+      expect(result.snapshot, label).toEqual({
+        xenonTripleRisk: tripleEnabled,
+        xenonObservedRanking: rankingEnabled,
+      })
+      expect(result.triple, label).toBe(tripleEnabled)
+      expect(result.ranking, label).toBe(rankingEnabled)
+      expect(capture.warnings, label).toEqual([])
+    }
+  })
+
+  test('fails the entire two-key snapshot closed to defaults across all 8 failure modes for either key', async () => {
     const failureCases: ReadonlyArray<{
       readonly label: string
       readonly responder: () => Response
@@ -292,37 +332,78 @@ describe('Bayn feature flags client and service', () => {
       },
     ]
 
-    for (const failure of failureCases) {
-      const capture = makeWarningCapture()
-      const transport: FliptFetch = async (_input, init) => {
-        const parsed = JSON.parse(String(init.body)) as { readonly flagKey: BaynFeatureFlagKey }
-        if (parsed.flagKey === TRIPLE_RISK_FLAG) {
-          return failure.responder()
+    for (const failingFlag of [TRIPLE_RISK_FLAG, OBSERVED_RANKING_FLAG] as const) {
+      for (const failure of failureCases) {
+        const capture = makeWarningCapture()
+        const requestedKeys: string[] = []
+        const transport: FliptFetch = async (_input, init) => {
+          const parsed = JSON.parse(String(init.body)) as { readonly flagKey: BaynFeatureFlagKey }
+          requestedKeys.push(parsed.flagKey)
+          if (parsed.flagKey === failingFlag) {
+            return failure.responder()
+          }
+          return jsonResponse({ enabled: true, flagKey: parsed.flagKey, reason: 'DEFAULT_EVALUATION_REASON' }, 200)
         }
+
+        const result = await Effect.runPromise(
+          Effect.gen(function* () {
+            const client = yield* makeBaynFeatureFlagsService(enabledConfig({ cacheTtlMs: 0 }), transport)
+            const snapshot = yield* client.snapshot
+            const triple = yield* client.evaluateBoolean(TRIPLE_RISK_FLAG)
+            return { snapshot, triple }
+          }).pipe(Effect.provide(capture.layer)),
+        )
+
+        const label = `${failingFlag}:${failure.label}`
+        expect(new Set(requestedKeys.slice(0, 2)), label).toEqual(new Set([TRIPLE_RISK_FLAG, OBSERVED_RANKING_FLAG]))
+        expect(result.snapshot, label).toEqual(defaultBaynFeatureFlags)
+        expect(result.triple, label).toBe(false)
+        expect(capture.warnings, label).toHaveLength(2)
+        expect(capture.warnings[0]?.annotations).toMatchObject({
+          event: 'bayn.feature-flags.evaluate-fallback',
+          flagKey: failingFlag,
+          reason: failure.expectedReason,
+          namespaceKey: 'default',
+          entityId: 'bayn',
+          ...(failure.expectedStatus === undefined ? {} : { httpStatus: failure.expectedStatus }),
+        })
+      }
+    }
+  })
+
+  test('a single-key timeout fails the entire two-key snapshot closed without enabling the healthy key', async () => {
+    const capture = makeWarningCapture()
+    const transport: FliptFetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init.body)) as { readonly flagKey: BaynFeatureFlagKey }
+      if (parsed.flagKey === TRIPLE_RISK_FLAG) {
         return jsonResponse({ enabled: true, flagKey: parsed.flagKey, reason: 'DEFAULT_EVALUATION_REASON' }, 200)
       }
-
-      const snapshot = await Effect.runPromise(
-        Effect.gen(function* () {
-          const client = yield* makeBaynFeatureFlagsService(enabledConfig({ cacheTtlMs: 0 }), transport)
-          return yield* client.snapshot
-        }).pipe(Effect.provide(capture.layer)),
-      )
-
-      expect(snapshot, failure.label).toEqual({
-        xenonTripleRisk: false,
-        xenonObservedRanking: true,
-      })
-      expect(capture.warnings, failure.label).toHaveLength(1)
-      expect(capture.warnings[0]?.annotations).toMatchObject({
-        event: 'bayn.feature-flags.evaluate-fallback',
-        flagKey: TRIPLE_RISK_FLAG,
-        reason: failure.expectedReason,
-        namespaceKey: 'default',
-        entityId: 'bayn',
-        ...(failure.expectedStatus === undefined ? {} : { httpStatus: failure.expectedStatus }),
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          reject(new DOMException('aborted', 'AbortError'))
+        })
       })
     }
+
+    const snapshot = await Effect.runPromise(
+      provideTestLayer(
+        Effect.gen(function* () {
+          const client = yield* makeBaynFeatureFlagsService(enabledConfig({ timeoutMs: 250, cacheTtlMs: 0 }), transport)
+          const fiber = yield* Effect.forkChild(client.snapshot)
+          yield* TestClock.adjust(250)
+          return yield* Fiber.join(fiber)
+        }),
+        Layer.merge(TestClock.layer(), capture.layer),
+      ),
+    )
+
+    expect(snapshot).toEqual(defaultBaynFeatureFlags)
+    expect(capture.warnings).toHaveLength(1)
+    expect(capture.warnings[0]?.annotations).toMatchObject({
+      event: 'bayn.feature-flags.evaluate-fallback',
+      flagKey: OBSERVED_RANKING_FLAG,
+      reason: 'timeout',
+    })
   })
 
   test('when both flags are absent (HTTP 404), performs one parallel wave, fails closed, and caches for cacheTtlMs', async () => {

@@ -1,4 +1,3 @@
-import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
@@ -30,6 +29,7 @@ import {
 } from './xenon-signals'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 
 export const resolveV59XenonAdmissionMode = (input: {

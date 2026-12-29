@@ -482,6 +482,7 @@ export const readProtectionRelease = (
     const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
       type: 'CHECK_ACCOUNT',
       fresh: [
+        acceptedAt,
         root.evidence.observedAt,
         ...retainedRoots.map((row) => row.evidence.observedAt),
         ...directObservedAt,

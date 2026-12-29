@@ -1,12 +1,11 @@
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import { parseUtcMillis } from '../time'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
-import { compareCodePoint } from '../compare'
-import { OrderSide, type Fill, type Order } from '../execution/contracts'
+import type { Fill, Order } from '../execution/contracts'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
-import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
@@ -18,7 +17,6 @@ import {
   XENON_BASE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
-import { accountTradingDate, parseUtcMillis } from '../time'
 import { usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
@@ -191,27 +189,6 @@ const rawSignalValueForOrder = (
 }
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
-
-type SessionRollingOrder = Pick<
-  Order,
-  | 'brokerOrderId'
-  | 'clientOrderId'
-  | 'intentId'
-  | 'accountId'
-  | 'symbol'
-  | 'side'
-  | 'parentBrokerOrderId'
-  | 'filledQuantityAtoms'
->
-
-const parseFillAtoms = (value: string): bigint | null => {
-  if (!/^(?:0|[1-9][0-9]*)$/.test(value)) return null
-  try {
-    return BigInt(value)
-  } catch {
-    return null
-  }
-}
 
 const extractObservedQuote = (
   symbol: string,

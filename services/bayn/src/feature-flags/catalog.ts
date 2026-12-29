@@ -29,47 +29,19 @@ const snapshotFields = Object.fromEntries(
 export const BaynFeatureFlagsSchema = Schema.Struct(snapshotFields)
 export type BaynFeatureFlags = typeof BaynFeatureFlagsSchema.Type
 
-// Pin persisted schemas independently of the mutable Flipt catalog.
-// Historical v2 receipts validate the exact 10-field shape with retired switches pinned to false.
-// New v3 decisions persist only the two active runtime switches.
-export const entryFeatureFlagsV2Version = 'bayn.jev-entry-feature-flags.v2' as const
+// Pin persisted schema independently of the mutable Flipt catalog.
+// Decisions with active V60 PAPER switches persist exact two-field v3 only.
 export const entryFeatureFlagsVersion = 'bayn.jev-entry-feature-flags.v3' as const
-export const supportedEntryFeatureFlagsVersions = Object.freeze([
-  entryFeatureFlagsV2Version,
-  entryFeatureFlagsVersion,
-] as const)
-export type EntryFeatureFlagsVersion = (typeof supportedEntryFeatureFlagsVersions)[number]
-
-export const RecordedEntryFeatureFlagsV2Schema = Schema.Struct({
-  schemaVersion: Schema.Literal(entryFeatureFlagsV2Version),
-  xenonTripleRisk: Schema.Boolean,
-  xenonTightQuoteUnclampedEntry: Schema.Literal(false),
-  xenonP2SingleLegPerWindow: Schema.Literal(false),
-  xenonStrongRollingGate: Schema.Literal(false),
-  xenonRetireRollingEntries: Schema.Literal(false),
-  xenonRollingConvictionMode: Schema.Literal(false),
-  jevEntryEvidenceDriftGuard: Schema.Literal(false),
-  xenonSessionReentryGate: Schema.Literal(false),
-  xenonWinnerHoldExtension: Schema.Literal(false),
-  xenonMatureGivebackExit: Schema.Literal(false),
-})
-export type RecordedEntryFeatureFlagsV2 = typeof RecordedEntryFeatureFlagsV2Schema.Type
 
 const recordedEntryV3Fields = {
   xenonTripleRisk: Schema.Boolean,
   xenonObservedRanking: Schema.Boolean,
 } satisfies Record<BaynFeatureFlagField, typeof Schema.Boolean>
 
-export const RecordedEntryFeatureFlagsV3Schema = Schema.Struct({
+export const RecordedEntryFeatureFlagsSchema = Schema.Struct({
   schemaVersion: Schema.Literal(entryFeatureFlagsVersion),
   ...recordedEntryV3Fields,
 })
-export type RecordedEntryFeatureFlagsV3 = typeof RecordedEntryFeatureFlagsV3Schema.Type
-
-export const RecordedEntryFeatureFlagsSchema = Schema.Union([
-  RecordedEntryFeatureFlagsV2Schema,
-  RecordedEntryFeatureFlagsV3Schema,
-])
 export type RecordedEntryFeatureFlags = typeof RecordedEntryFeatureFlagsSchema.Type
 
 const fieldByFlagKey = new Map<BaynFeatureFlagKey, BaynFeatureFlagField>(
@@ -109,33 +81,14 @@ export const hasEnabledBaynFeatureFlag = (flags: BaynFeatureFlags | undefined): 
 }
 
 export const recordedEntryFeatureFlagsToSnapshot = (recorded: RecordedEntryFeatureFlags): BaynFeatureFlags =>
-  recorded.schemaVersion === entryFeatureFlagsV2Version
-    ? resolveBaynFeatureFlagsOverride({ xenonTripleRisk: recorded.xenonTripleRisk })
-    : resolveBaynFeatureFlagsOverride({
-        xenonTripleRisk: recorded.xenonTripleRisk,
-        xenonObservedRanking: recorded.xenonObservedRanking,
-      })
+  resolveBaynFeatureFlagsOverride({
+    xenonTripleRisk: recorded.xenonTripleRisk,
+    xenonObservedRanking: recorded.xenonObservedRanking,
+  })
 
-export const formatRecordedEntryFeatureFlags = (
-  flags: BaynFeatureFlags,
-  version: EntryFeatureFlagsVersion = entryFeatureFlagsVersion,
-): RecordedEntryFeatureFlags =>
-  version === entryFeatureFlagsV2Version
-    ? Object.freeze({
-        schemaVersion: entryFeatureFlagsV2Version,
-        xenonTripleRisk: flags.xenonTripleRisk === true,
-        xenonTightQuoteUnclampedEntry: false as const,
-        xenonP2SingleLegPerWindow: false as const,
-        xenonStrongRollingGate: false as const,
-        xenonRetireRollingEntries: false as const,
-        xenonRollingConvictionMode: false as const,
-        jevEntryEvidenceDriftGuard: false as const,
-        xenonSessionReentryGate: false as const,
-        xenonWinnerHoldExtension: false as const,
-        xenonMatureGivebackExit: false as const,
-      })
-    : Object.freeze({
-        schemaVersion: entryFeatureFlagsVersion,
-        xenonTripleRisk: flags.xenonTripleRisk === true,
-        xenonObservedRanking: flags.xenonObservedRanking === true,
-      })
+export const formatRecordedEntryFeatureFlags = (flags: BaynFeatureFlags): RecordedEntryFeatureFlags =>
+  Object.freeze({
+    schemaVersion: entryFeatureFlagsVersion,
+    xenonTripleRisk: flags.xenonTripleRisk === true,
+    xenonObservedRanking: flags.xenonObservedRanking === true,
+  })
