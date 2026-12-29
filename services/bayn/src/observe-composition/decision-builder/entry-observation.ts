@@ -18,7 +18,6 @@ import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/por
 import {
   defaultSessionReentryPolicy,
   evaluateSessionReentryGate,
-  isXenonSessionReentryGateEnabled,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
 } from '../../jev/session-reentry-policy'
@@ -368,9 +367,9 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
-// The execution policy is bound to the sandbox strategy at startup. A switch alone
-// cannot grant extra risk to an older protocol or a different execution policy.
-const admitsTripleRisk = (protocolVersion: string, policyVersion: string): boolean =>
+// The execution policy is bound to the sandbox strategy at startup. Runtime switches
+// cannot grant V60 PAPER capabilities to an older protocol or a different execution policy.
+const admitsV60PaperFlags = (protocolVersion: string, policyVersion: string): boolean =>
   protocolVersion === 'bayn.jev.protocol.v60' && policyVersion === 'bayn.execution-risk-policy.v8'
 
 export const compileObserveStrategyDecision = <R>(
@@ -426,14 +425,14 @@ export const compileObserveStrategyDecision = <R>(
         ),
       )
     const requestedFlags = yield* readBaynFeatureFlagsSnapshot
+    const v60FlagsAdmitted = admitsV60PaperFlags(protocol.schemaVersion, input.policy.schemaVersion)
     const featureFlags =
-      requestedFlags.xenonTripleRisk && !admitsTripleRisk(protocol.schemaVersion, input.policy.schemaVersion)
-        ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false })
+      !v60FlagsAdmitted && (requestedFlags.xenonTripleRisk || requestedFlags.xenonObservedRanking)
+        ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false, xenonObservedRanking: false })
         : requestedFlags
-    const reentryGateEnabled = isXenonSessionReentryGateEnabled(featureFlags)
-    const reentryGateActive = reentryGateEnabled && isXenonSessionReentryGateProtocol(protocol)
+    const reentryGateActive = isXenonSessionReentryGateProtocol(protocol)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
-    yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_session_reentry_gate', reentryGateEnabled)
+    yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_observed_ranking', featureFlags.xenonObservedRanking)
     if (reentryGateActive && initialFacts.reconciliation.sessionClosedRoundTripsError !== undefined) {
       return yield* operationalError({
         component: 'strategy',

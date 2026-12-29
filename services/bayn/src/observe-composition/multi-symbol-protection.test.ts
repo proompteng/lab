@@ -709,7 +709,6 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
     expect(liquidationReasonUrgency(JevExitReason.OppositeBandExit)).toBe(3)
     expect(liquidationReasonUrgency(JevExitReason.RegimeFlipExit)).toBe(4)
     expect(liquidationReasonUrgency(JevExitReason.ProfitTarget)).toBe(5)
-    expect(liquidationReasonUrgency(JevExitReason.XenonMatureGiveback)).toBe(6)
     expect(liquidationReasonUrgency(JevExitReason.XenonPhaseClose)).toBe(6)
     expect(liquidationReasonUrgency(JevExitReason.XenonUnmatchedOpening)).toBe(6)
     expect(liquidationReasonUrgency(JevExitReason.XenonRebalance)).toBe(7)

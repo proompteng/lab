@@ -41,7 +41,6 @@ export type XenonStopWidthBucket = 'MODERATE' | 'WIDE'
 export type V59NoulBand = 'NO' | 'UNCERTAIN' | 'YES'
 export type V59ConvictionTier = 'HIGH_CONVICTION' | 'STANDARD_CONVICTION' | 'CAUTIOUS_STANDARD'
 export type V59BasketHedgeMode = 'INDEPENDENT_PER_LEG' | 'STRICT_HEDGE_PRESERVING' | 'NET_CAPPED_HEDGE_PRESERVING'
-export type V59P2ConcentrationPolicy = 'UNBOUNDED' | 'SINGLE_LEG_PER_WINDOW'
 
 export type V59RejectionReason =
   | 'FAIL_CLOSED_API_ERROR'

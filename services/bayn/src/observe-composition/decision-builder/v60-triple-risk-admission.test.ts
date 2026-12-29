@@ -15,8 +15,10 @@ import { legacyAuthorityStateSchemaVersion } from '../../execution/legacy-wire'
 import { makeV7PaperExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../../execution/risk-policy'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
+  BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
   BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
   defaultBaynFeatureFlags,
+  entryFeatureFlagsVersion,
 } from '../../feature-flags/catalog'
 import { BaynFeatureFlagsLive, BaynFeatureFlagsService } from '../../feature-flags/service'
 import type { FliptFetch } from '../../feature-flags/client'
@@ -79,12 +81,19 @@ interface ControlledFliptTransport {
   readonly transport: FliptFetch
   readonly calls: string[]
   setTripleRisk: (enabled: boolean) => void
+  setObservedRanking: (enabled: boolean) => void
   setHttpStatus: (status: number | undefined) => void
+  setMalformedFlag: (flagKey: string | undefined) => void
 }
 
-const makeControlledFliptTransport = (initialTripleRisk: boolean): ControlledFliptTransport => {
+const makeControlledFliptTransport = (
+  initialTripleRisk: boolean,
+  initialObservedRanking = false,
+): ControlledFliptTransport => {
   let tripleRisk = initialTripleRisk
+  let observedRanking = initialObservedRanking
   let forcedStatus: number | undefined
+  let malformedFlag: string | undefined
   const calls: string[] = []
   const transport: FliptFetch = async (input, init) => {
     expect(input).toBe(FLIPT_ENDPOINT)
@@ -101,7 +110,18 @@ const makeControlledFliptTransport = (initialTripleRisk: boolean): ControlledFli
     if (forcedStatus !== undefined) {
       return new Response('flipt error', { status: forcedStatus })
     }
-    const enabled = body.flagKey === BAYN_XENON_TRIPLE_RISK_FLAG_KEY ? tripleRisk : false
+    if (malformedFlag !== undefined && body.flagKey === malformedFlag) {
+      return new Response(JSON.stringify({ enabled: 'yes', flagKey: body.flagKey }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const enabled =
+      body.flagKey === BAYN_XENON_TRIPLE_RISK_FLAG_KEY
+        ? tripleRisk
+        : body.flagKey === BAYN_XENON_OBSERVED_RANKING_FLAG_KEY
+          ? observedRanking
+          : false
     return new Response(
       JSON.stringify({
         enabled,
@@ -120,8 +140,14 @@ const makeControlledFliptTransport = (initialTripleRisk: boolean): ControlledFli
     setTripleRisk: (enabled) => {
       tripleRisk = enabled
     },
+    setObservedRanking: (enabled) => {
+      observedRanking = enabled
+    },
     setHttpStatus: (status) => {
       forcedStatus = status
+    },
+    setMalformedFlag: (flagKey) => {
+      malformedFlag = flagKey
     },
   }
 }
@@ -845,5 +871,97 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     expect(resumed.document.dispatchable).toBe(true)
     expect(plannedShares(resumed.document)).toBe(baseline1x)
     verifyColdReplay(resumed.document, fixture.protocol)
+  })
+
+  test('xenonObservedRanking is clamped on v59/V7, bound as minimal 2-field v3 on v60/V8, and fails closed on Flipt faults', async () => {
+    const v59Fixture = makeAdmissionFixture(candidateJevProtocolV59Document)
+    const v59Policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(v59Fixture.accountId, v59Fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    const v59Flipt = makeControlledFliptTransport(false, true)
+    const v59Run = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v59Fixture,
+        policy: v59Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, v59Flipt.transport),
+      }),
+    )
+    expect(v59Flipt.calls).toHaveLength(2)
+    expect(v59Run.compiled.featureFlags?.xenonObservedRanking).toBe(false)
+    if (v59Run.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(v59Run.document.strategyDecision.featureFlags).toBeUndefined()
+    }
+    verifyColdReplay(v59Run.document, v59Fixture.protocol)
+
+    const v60Fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
+    const v60Policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(v60Fixture.accountId, v60Fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    const v60OnFlipt = makeControlledFliptTransport(false, true)
+    const v60OnRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v60Fixture,
+        policy: v60Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, v60OnFlipt.transport),
+      }),
+    )
+    expect(v60OnFlipt.calls).toHaveLength(2)
+    expect(v60OnRun.compiled.featureFlags?.xenonObservedRanking).toBe(true)
+    if (v60OnRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(v60OnRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: false,
+        xenonObservedRanking: true,
+      })
+    }
+    const wire = verifyColdReplay(v60OnRun.document, v60Fixture.protocol)
+    const tampered = JSON.parse(JSON.stringify(wire)) as {
+      strategyDecision: { featureFlags: { xenonObservedRanking: boolean } }
+    }
+    tampered.strategyDecision.featureFlags.xenonObservedRanking = false
+    expect(Result.isFailure(decodeRegisteredJevExecutionDecisionDocument(tampered, v60Fixture.protocol))).toBe(true)
+
+    const errFlipt = makeControlledFliptTransport(false, true)
+    errFlipt.setHttpStatus(500)
+    const errRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v60Fixture,
+        policy: v60Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, errFlipt.transport),
+      }),
+    )
+    expect(errRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
+    if (errRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(errRun.document.strategyDecision.featureFlags).toBeUndefined()
+    }
+    verifyColdReplay(errRun.document, v60Fixture.protocol)
+
+    const malformedFlipt = makeControlledFliptTransport(false, true)
+    malformedFlipt.setMalformedFlag(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY)
+    const malformedRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v60Fixture,
+        policy: v60Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, malformedFlipt.transport),
+      }),
+    )
+    expect(malformedRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
+    if (malformedRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(malformedRun.document.strategyDecision.featureFlags).toBeUndefined()
+    }
+    verifyColdReplay(malformedRun.document, v60Fixture.protocol)
+
+    const missingRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v60Fixture,
+        policy: v60Policy,
+        featureFlagsLayer: Layer.empty as unknown as Layer.Layer<BaynFeatureFlagsService>,
+      }),
+    )
+    expect(missingRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
+    if (missingRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(missingRun.document.strategyDecision.featureFlags).toBeUndefined()
+    }
+    verifyColdReplay(missingRun.document, v60Fixture.protocol)
   })
 })

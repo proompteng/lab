@@ -33,7 +33,6 @@ import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
   defaultSessionReentryPolicy,
   evaluateSessionReentryGate,
-  isXenonSessionReentryGateEnabled,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
   type SessionClosedRoundTrip,
@@ -41,12 +40,7 @@ import {
   type SessionReentryFeeModel,
 } from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
-import {
-  evaluateV59RollingOpportunityGate,
-  strongRollingV59OpportunityGatePolicy,
-} from './v59-rolling-opportunity-gate'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
-import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
   const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
@@ -210,109 +204,6 @@ const parseFillAtoms = (value: string): bigint | null => {
   }
 }
 
-/**
- * Counts prior rolling P2 entry baskets strictly before `asOf` from reconciled session fills.
- * Never falls back to polling-time `order.observedAt`. Excludes opening entries (`< firstMinute`),
- * closing exits, child protective orders (`parentBrokerOrderId !== undefined`), zero-fill orders,
- * prior-day fills, and fills at or after `asOf`.
- */
-export const countPriorRollingP2Baskets = (input: {
-  readonly fills: readonly Fill[]
-  readonly orders?: readonly SessionRollingOrder[]
-  readonly session: { readonly date: string; readonly openAt: string }
-  readonly currentOriginatingMinute: number
-  readonly asOf: string
-}): Result.Result<number, JevContractError> => {
-  const openMs = parseUtcMillis(input.session.openAt)
-  const asOfMs = parseUtcMillis(input.asOf)
-  if (openMs === undefined || asOfMs === undefined) {
-    return invalid('Invalid session open or cutoff timestamp for rolling P2 basket count')
-  }
-  const ordersById = new Map<string, SessionRollingOrder>()
-  for (const order of input.orders ?? []) {
-    if (ordersById.has(order.brokerOrderId)) {
-      return invalid(`Duplicate brokerOrderId in rolling P2 basket count: ${order.brokerOrderId}`)
-    }
-    ordersById.set(order.brokerOrderId, order)
-  }
-
-  const seenFillIds = new Set<string>()
-  const fillsBySymbol = new Map<string, Fill[]>()
-  for (const fill of input.fills) {
-    if (seenFillIds.has(fill.fillId)) {
-      return invalid(`Duplicate fillId in rolling P2 basket count: ${fill.fillId}`)
-    }
-    seenFillIds.add(fill.fillId)
-    const qty = parseFillAtoms(fill.quantityAtoms)
-    if (qty === null) {
-      return invalid(`Invalid quantityAtoms in rolling P2 basket count for fillId: ${fill.fillId}`)
-    }
-    if (qty === 0n) continue
-    if (accountTradingDate(fill.occurredAt) !== input.session.date) continue
-    if (compareIntradayInstants(fill.occurredAt, input.asOf) >= 0) continue
-
-    const order = ordersById.get(fill.brokerOrderId)
-    if (
-      order !== undefined &&
-      (order.clientOrderId !== fill.clientOrderId ||
-        order.intentId !== fill.intentId ||
-        order.accountId !== fill.accountId ||
-        order.symbol !== fill.symbol ||
-        order.side !== fill.side)
-    ) {
-      return invalid(`Session fill identity mismatch against order: ${fill.brokerOrderId}`)
-    }
-
-    const list = fillsBySymbol.get(fill.symbol)
-    if (list === undefined) fillsBySymbol.set(fill.symbol, [fill])
-    else list.push(fill)
-  }
-
-  const interval = rollingXenonSchedule.intervalMinutes
-  const buckets = new Set<number>()
-  for (const [symbol, symbolFills] of fillsBySymbol) {
-    symbolFills.sort((left, right) => {
-      const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
-      return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
-    })
-    let positionAtoms = 0n
-    for (const fill of symbolFills) {
-      const qty = parseFillAtoms(fill.quantityAtoms)!
-      const signedQty = fill.side === OrderSide.Buy ? qty : -qty
-      const order = ordersById.get(fill.brokerOrderId)
-      const isChildExit = order?.parentBrokerOrderId !== undefined
-      if (isChildExit) {
-        if (positionAtoms !== 0n) {
-          const nextPosition = positionAtoms + signedQty
-          if ((positionAtoms > 0n && nextPosition < 0n) || (positionAtoms < 0n && nextPosition > 0n)) {
-            return invalid(`Child exit fill flips position across zero for ${symbol} at fillId: ${fill.fillId}`)
-          }
-          positionAtoms = nextPosition
-        }
-        continue
-      }
-      if (positionAtoms === 0n) {
-        const fillMs = parseUtcMillis(fill.occurredAt)
-        if (fillMs === undefined) {
-          return invalid(`Invalid fill occurredAt timestamp for fillId: ${fill.fillId}`)
-        }
-        const fillMinute = Math.floor((fillMs - openMs) / 60_000)
-        if (Number.isSafeInteger(fillMinute) && fillMinute >= rollingXenonSchedule.firstMinute) {
-          buckets.add(Math.floor(fillMinute / interval))
-        }
-        positionAtoms = signedQty
-      } else {
-        const nextPosition = positionAtoms + signedQty
-        if ((positionAtoms > 0n && nextPosition < 0n) || (positionAtoms < 0n && nextPosition > 0n)) {
-          return invalid(`Session fill flips position across zero for ${symbol} at fillId: ${fill.fillId}`)
-        }
-        positionAtoms = nextPosition
-      }
-    }
-  }
-  return Result.succeed(buckets.size)
-}
-
 const evaluateXenonPlan = (
   { snapshot: { manifest, bars }, portfolio, xenonHistory, xenonFilledSymbols = [], protocol }: XenonObservation,
   options?: XenonSignalOptions,
@@ -434,7 +325,6 @@ const evaluateXenonPlan = (
 
   const rollingEntry =
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
-  const paperRollingFlags = isPaperRollingXenonProtocol(protocol) ? options?.featureFlags : undefined
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
   const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
@@ -458,57 +348,6 @@ const evaluateXenonPlan = (
       rollingEntry,
       ...executionEligibility,
     })
-    if (rollingEntry && paperRollingFlags?.xenonRetireRollingEntries === true) {
-      fullOriginatingOrders = fullOriginatingOrders.filter(
-        (order) => !(order.action === 'ENTER' && order.tag.startsWith('P2_MID')),
-      )
-    } else if (
-      rollingEntry &&
-      positions.length === 0 &&
-      xenonFilledSymbols.length === 0 &&
-      fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_MID'))
-    ) {
-      if (paperRollingFlags?.xenonStrongRollingGate === true) {
-        let completedP2Baskets: number
-        if (options?.sessionFills !== undefined) {
-          const counted = countPriorRollingP2Baskets({
-            fills: options.sessionFills,
-            ...(portfolio.brokerState.orders === undefined ? {} : { orders: portfolio.brokerState.orders }),
-            session,
-            currentOriginatingMinute: originatingMinute,
-            asOf: manifest.rangeEndAt,
-          })
-          if (Result.isFailure(counted)) {
-            return invalid(counted.failure.message)
-          }
-          completedP2Baskets = counted.success
-        } else if (
-          (portfolio.brokerState.orders ?? []).some((order) => {
-            const filled = parseFillAtoms(order.filledQuantityAtoms)
-            return filled === null || filled > 0n
-          })
-        ) {
-          return invalid(
-            'xenonStrongRollingGate requires verified session fills when reconciled broker orders contain fills',
-          )
-        } else {
-          completedP2Baskets = 0
-        }
-        const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
-        const gateDecision = evaluateV59RollingOpportunityGate(
-          {
-            completedP2Baskets,
-            rqBps,
-            benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
-            signalMinute: originatingMinute,
-          },
-          strongRollingV59OpportunityGatePolicy,
-        )
-        if (!gateDecision.admitted) {
-          fullOriginatingOrders = []
-        }
-      }
-    }
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
   } else {
     const opening = {
@@ -608,11 +447,7 @@ const evaluateXenonPlan = (
     }
   }
 
-  if (
-    isXenonSessionReentryGateEnabled(options?.featureFlags) &&
-    isXenonSessionReentryGateProtocol(protocol) &&
-    orders.some((order) => order.action === 'ENTER')
-  ) {
+  if (isXenonSessionReentryGateProtocol(protocol) && orders.some((order) => order.action === 'ENTER')) {
     const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
     const resolved = resolveCausalSessionClosedRoundTrips({
       sessionDate,

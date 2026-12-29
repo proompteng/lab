@@ -56,7 +56,8 @@ import {
   latestFreshTradeMicros,
   v59EvidenceDriftP2ReversalPolicy,
 } from './entry-invalidation'
-import { isXenonPaperParityV2Protocol, resolveXenonTradeAnchoredEntryPolicy } from './xenon-orders'
+import { isXenonPaperParityV2Protocol } from './xenon-orders'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -73,9 +74,7 @@ import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
 import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
-import { BrokerEnvironment } from '../broker/identity'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
-import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
+import { recordedEntryFeatureFlagsToSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -134,24 +133,16 @@ import { JevAvailabilityReason, jevAvailabilityMessage } from './evidence'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './decision'
 import {
   decideJevExit,
-  evaluateXenonWinnerHoldFromSnapshot,
-  isXenonPaperFlagEligibleProtocol,
   jevBasketExitReason,
   xenonExitCheckpoint,
-  xenonMatureGivebackCrossed,
-  xenonWinnerHoldWindow,
   jevBrokerEvidenceFreshUntilMs,
   jevMaximumHoldSchedule,
   jevProtectiveQuoteIsFresh,
   jevProtectiveStopCrossed,
   JevExitReason,
-  resolveEffectiveExitFeatureFlags,
-  type RecordedExitFeatureFlags,
   type JevExitEvidence,
   type JevExitTarget,
-  type XenonWinnerHoldExtensionEvidence,
 } from './exit'
-import { isXenonDirectionalWinnerHoldTag, xenonMatureGivebackPolicy } from './exit-economics'
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
@@ -926,11 +917,15 @@ export const compileJevEntry = (
   options?: CompileJevEntryOptions,
 ) =>
   Result.gen(function* () {
-    const committed = decision.schemaVersion === 'bayn.jev-entry-target.v7' ? decision.featureFlags : undefined
+    const committed =
+      decision.schemaVersion === 'bayn.jev-entry-target.v7' && decision.featureFlags !== undefined
+        ? recordedEntryFeatureFlagsToSnapshot(decision.featureFlags)
+        : undefined
     const featureFlags = options?.featureFlags ?? committed
     if (
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      Boolean(committed?.xenonTripleRisk) !== Boolean(featureFlags?.xenonTripleRisk)
+      (Boolean(committed?.xenonTripleRisk) !== Boolean(featureFlags?.xenonTripleRisk) ||
+        Boolean(committed?.xenonObservedRanking) !== Boolean(featureFlags?.xenonObservedRanking))
     ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),
@@ -1058,10 +1053,7 @@ export const compileJevEntry = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-        const basePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
-        const policy = isTradeAnchoredEntryPolicyV2(basePolicy)
-          ? resolveXenonTradeAnchoredEntryPolicy(basePolicy, protocol, featureFlags)
-          : basePolicy
+        const policy = tradeAnchoredEntryPolicyForProtocol(protocol)
         const useV2 = isTradeAnchoredEntryPolicyV2(policy)
         const trailing5sTradeBucket = useV2 ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol) : undefined
         const anchored = yield* Result.try({
@@ -1406,16 +1398,9 @@ export const compileJevEntry = (
         maximumAgeMs,
       }
     }
-    if (
-      featureFlags?.jevEntryEvidenceDriftGuard === true &&
-      !isIntradayAlpha &&
-      isXenonPaperParityV2Protocol(protocol)
-    ) {
+    if (!isIntradayAlpha && isV60PaperXenonProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)) {
       const driftPolicy = v59EvidenceDriftP2ReversalPolicy
-      const baseTradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
-      const tradePolicy = isTradeAnchoredEntryPolicyV2(baseTradePolicy)
-        ? resolveXenonTradeAnchoredEntryPolicy(baseTradePolicy, protocol, featureFlags)
-        : baseTradePolicy
+      const tradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
       for (const symbol of symbols) {
         const plan = decision.exitPolicy.plans[symbol]
         const originalQuote = decisionSnapshot.latestQuotes[symbol]
@@ -1601,8 +1586,6 @@ export const evaluateJevPositionManagement = (input: {
   readonly brokerState: ReconciledBrokerState
   readonly marketData: IntradayMarketDataService
   readonly symbol?: string
-  readonly featureFlags?: RecordedExitFeatureFlags
-  readonly brokerEnvironment?: BrokerEnvironment
 }) =>
   Effect.gen(function* () {
     const store = yield* JevPositionStore
@@ -1641,97 +1624,10 @@ export const evaluateJevPositionManagement = (input: {
     if (firstFill === undefined || position === undefined)
       return yield* new JevContractError({ message: 'Managed position is missing its validated fill or cost basis' })
     const exitPlan = yield* Effect.fromResult(jevManagedExitPlan(portfolio, position.symbol))
-    const baseSchedule = jevMaximumHoldSchedule(firstFill.occurredAt, exitPlan, input.protocol)
+    const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, exitPlan, input.protocol)
     const freshUntil = jevBrokerEvidenceFreshUntilMs(portfolio.brokerState)
-    const directionalXenonPaperEligible =
-      input.brokerEnvironment === BrokerEnvironment.Sandbox &&
-      isXenonPaperFlagEligibleProtocol(input.protocol) &&
-      'setup' in exitPlan.levels.source &&
-      exitPlan.levels.source.setup === 'XENON_V2D' &&
-      isXenonDirectionalWinnerHoldTag(exitPlan.levels.source.tag)
-    let cachedExitFlags: ReturnType<typeof resolveEffectiveExitFeatureFlags> | undefined
-    const loadExitFeatureFlags = Effect.suspend(() => {
-      if (!directionalXenonPaperEligible) {
-        return Effect.succeed(
-          resolveEffectiveExitFeatureFlags(undefined, {
-            protocol: input.protocol,
-            ...(input.brokerEnvironment === undefined ? {} : { brokerEnvironment: input.brokerEnvironment }),
-          }),
-        )
-      }
-      if (cachedExitFlags !== undefined) return Effect.succeed(cachedExitFlags)
-      const rawFlags: Effect.Effect<RecordedExitFeatureFlags> =
-        input.featureFlags !== undefined ? Effect.succeed(input.featureFlags) : readBaynFeatureFlagsSnapshot
-      return rawFlags.pipe(
-        Effect.map((flags) => {
-          cachedExitFlags = resolveEffectiveExitFeatureFlags(flags, {
-            protocol: input.protocol,
-            ...(input.brokerEnvironment === undefined ? {} : { brokerEnvironment: input.brokerEnvironment }),
-          })
-          return cachedExitFlags
-        }),
-      )
-    })
-    const winnerWindow = directionalXenonPaperEligible
-      ? xenonWinnerHoldWindow(input.protocol, exitPlan, firstFill.occurredAt, input.calendar, evidence.sessionDate)
-      : undefined
-    let schedule: { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string } = baseSchedule
-    let winnerHoldExtension: XenonWinnerHoldExtensionEvidence | undefined
-    let activeEvidence: Omit<JevExitEvidence, 'trigger'> = evidence
+    const activeEvidence: Omit<JevExitEvidence, 'trigger'> = evidence
     const observedMs = Date.parse(observedAt)
-    if (
-      winnerWindow !== undefined &&
-      observedMs >= winnerWindow.nominalDeadlineMs &&
-      observedMs < winnerWindow.flattenDueMs
-    ) {
-      const exitFlags = yield* loadExitFeatureFlags
-      const extensionBudgetMs = Math.max(
-        0,
-        Math.min(input.protocol.maximumQuoteAgeMs, freshUntil - observedMs - 1, winnerWindow.flattenDueMs - observedMs),
-      )
-      if (exitFlags.xenonWinnerHoldExtension && extensionBudgetMs > 0) {
-        const verifiedExtension = yield* Effect.gen(function* () {
-          const barsQuery = yield* Effect.fromResult(
-            jevSymbolBarsQuery(input.cycle, input.protocol, input.calendar, observedAt, position.symbol),
-          )
-          const barsSnapshot = yield* loadIntradaySnapshot(input.marketData, barsQuery)
-          const check = yield* Effect.fromResult(
-            evaluateXenonWinnerHoldFromSnapshot({
-              protocol: input.protocol,
-              plan: exitPlan,
-              symbol: position.symbol,
-              entryPriceMicros: BigInt(position.averageEntryPriceMicros),
-              firstFillOccurredAt: firstFill.occurredAt,
-              sessionDate: evidence.sessionDate,
-              observedAt,
-              snapshot: barsSnapshot,
-            }),
-          )
-          if (!check.extended) return undefined
-          const rows = yield* Effect.fromResult(persistIntradayRecordRows(barsSnapshot))
-          const manifest: XenonWinnerHoldExtensionEvidence['manifest'] = { ...barsSnapshot.manifest }
-          return {
-            alreadyExtended: true as const,
-            extendedMaximumHoldDueAt: check.window.flattenDueAt,
-            manifest,
-            rows,
-          } satisfies XenonWinnerHoldExtensionEvidence
-        }).pipe(
-          Effect.timeoutOption(Duration.millis(extensionBudgetMs)),
-          Effect.map((result) => (Option.isSome(result) ? result.value : undefined)),
-          Effect.catchCause(() => Effect.void),
-        )
-        if (verifiedExtension !== undefined) {
-          winnerHoldExtension = verifiedExtension
-          schedule = winnerWindow.extendedSchedule
-          activeEvidence = {
-            ...evidence,
-            exitFeatureFlags: exitFlags,
-            winnerHoldExtension,
-          }
-        }
-      }
-    }
     const timing = { ...schedule, maximumHoldEvaluatedAt: evidence.observedAt }
     const exitAt = schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt
 
@@ -1791,7 +1687,6 @@ export const evaluateJevPositionManagement = (input: {
         evidence.sessionDate,
         observedAt,
         portfolio,
-        winnerHoldExtension !== undefined ? { winnerHoldExtended: true } : undefined,
       )
       const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
       const tryBasketExit = (allowRegimeFlip: boolean) =>
@@ -1903,56 +1798,6 @@ export const evaluateJevPositionManagement = (input: {
         const basketExit = yield* tryBasketExit(true)
         if (basketExit !== undefined) {
           return { kind: 'Exit', target: basketExit } satisfies EvaluationOutcome
-        }
-        const completedHoldMinutes = Math.floor(
-          (Math.floor(Date.parse(observedAt) / 60_000) * 60_000 - Date.parse(firstFill.occurredAt)) / 60_000,
-        )
-        if (
-          directionalXenonPaperEligible &&
-          !isContinuousMarket(input.calendar) &&
-          completedHoldMinutes >= xenonMatureGivebackPolicy.minimumHoldMinutes
-        ) {
-          const exitFlags = yield* loadExitFeatureFlags
-          if (exitFlags.xenonMatureGivebackExit) {
-            const givebackSnapshot = yield* Effect.gen(function* () {
-              const breadthQuery = yield* Effect.fromResult(
-                jevBreadthRegimeQuery(input.cycle, input.protocol, input.calendar, observedAt),
-              )
-              return yield* loadIntradaySnapshot(input.marketData, breadthQuery)
-            }).pipe(
-              Effect.catch((cause) =>
-                cause instanceof JevAwaitingEvidence || cause._tag === 'OperationalError'
-                  ? Effect.void
-                  : Effect.fail(cause),
-              ),
-            )
-            if (givebackSnapshot !== undefined) {
-              const givebackCrossed = yield* Effect.fromResult(
-                xenonMatureGivebackCrossed({
-                  protocol: input.protocol,
-                  plan: exitPlan,
-                  portfolio,
-                  snapshot: givebackSnapshot,
-                  observedAt,
-                  featureFlags: exitFlags,
-                }),
-              )
-              if (givebackCrossed) {
-                const givebackTarget = yield* Effect.fromResult(
-                  decideJevExit({
-                    ...activeEvidence,
-                    exitFeatureFlags: exitFlags,
-                    trigger: {
-                      reason: JevExitReason.XenonMatureGiveback,
-                      manifest: givebackSnapshot.manifest,
-                      rows: yield* Effect.fromResult(persistIntradayRecordRows(givebackSnapshot)),
-                    },
-                  }),
-                )
-                return { kind: 'Exit', target: givebackTarget } satisfies EvaluationOutcome
-              }
-            }
-          }
         }
         const positionHold = yield* Effect.fromResult(
           decideJevPositionHold({

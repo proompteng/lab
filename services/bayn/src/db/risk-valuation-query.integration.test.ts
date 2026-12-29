@@ -1,4 +1,10 @@
-import { defaultBaynFeatureFlags, entryFeatureFlagsVersion } from '../feature-flags/catalog'
+import {
+  defaultBaynFeatureFlags,
+  entryFeatureFlagsV2Version,
+  entryFeatureFlagsVersion,
+  formatRecordedEntryFeatureFlags,
+  resolveBaynFeatureFlagsOverride,
+} from '../feature-flags/catalog'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Effect, Exit, ManagedRuntime, Option, Redacted, Result, Schema } from 'effect'
@@ -348,8 +354,22 @@ describePostgres('native risk valuation index coverage', () => {
             const readFlag = (id: string | undefined = intentId) =>
               readFinalExecutionRiskContext(sql, accountId, observedAt, undefined, id)
 
-            // Valid committed ON decision returns true.
+            // Valid committed v3 (2-field) ON decision returns true.
             yield* setDocument(validDocument())
+            expect(yield* readFlag()).toEqual({
+              dayStartEquityMicros: '100000000000',
+              peakEquityMicros: '100000000000',
+              dailyTradedNotionalMicros: '0',
+              committedXenonTripleRisk: true,
+            })
+
+            // Valid historical committed v2 (10-field, retired flags false) ON decision also returns true.
+            const v2Doc = validDocument()
+            v2Doc.strategyDecision.featureFlags = formatRecordedEntryFeatureFlags(
+              resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }),
+              entryFeatureFlagsV2Version,
+            )
+            yield* setDocument(v2Doc)
             expect(yield* readFlag()).toEqual({
               dayStartEquityMicros: '100000000000',
               peakEquityMicros: '100000000000',
@@ -379,6 +399,26 @@ describePostgres('native risk valuation index coverage', () => {
                 'unversioned flag cannot grant extra risk',
                 (doc) => {
                   doc.strategyDecision.featureFlags = { xenonTripleRisk: true }
+                },
+              ],
+              [
+                'v1 persisted snapshot version',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: 'bayn.jev-entry-feature-flags.v1',
+                    xenonTripleRisk: true,
+                  }
+                },
+              ],
+              [
+                'v4 persisted snapshot version',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: 'bayn.jev-entry-feature-flags.v4',
+                    xenonTripleRisk: true,
+                  }
                 },
               ],
               [
