@@ -156,6 +156,55 @@ const existingOpenOrderExposure = (facts: ExecutionMandateAllocationFacts) => {
   return Result.succeed({ buyMicros, sellMicros, openingGrossMicros })
 }
 
+export interface ExecutionMandateExposureEnvelope {
+  readonly currentReferenceGrossExposureMicros: bigint
+  readonly grossHeadroomMicros: bigint
+  readonly longNetHeadroomMicros: bigint
+  readonly shortNetHeadroomMicros: bigint
+  readonly remainingDailyTradedNotionalMicros: bigint | null
+  readonly pendingEnvelope: {
+    readonly buyMicros: bigint
+    readonly sellMicros: bigint
+    readonly openingGrossMicros: bigint
+  }
+}
+
+export const executionMandateExposureEnvelope = (
+  facts: ExecutionMandateAllocationFacts,
+): Result.Result<ExecutionMandateExposureEnvelope, ExecutionMandateAllocationFailure> =>
+  Result.flatMap(currentReferenceGrossExposureMicros(facts), (currentReferenceGrossExposure) => {
+    const pending = existingOpenOrderExposure(facts)
+    if (Result.isFailure(pending)) return Result.fail(pending.failure)
+    const pendingEnvelope = pending.success
+    const grossHeadroomMicros =
+      facts.disjointEntry === true
+        ? nonNegative(
+            facts.maxGrossExposureMicros - currentReferenceGrossExposure - pendingEnvelope.openingGrossMicros,
+          )
+        : nonNegative(facts.maxGrossExposureMicros)
+    const currentNet = currentSignedNetExposureMicros(facts)
+    const longNetHeadroomMicros =
+      facts.disjointEntry === true
+        ? nonNegative(facts.maxNetExposureMicros - (currentNet + pendingEnvelope.buyMicros))
+        : nonNegative(facts.maxNetExposureMicros)
+    const shortNetHeadroomMicros =
+      facts.disjointEntry === true
+        ? nonNegative(facts.maxNetExposureMicros - (-currentNet + pendingEnvelope.sellMicros))
+        : nonNegative(facts.maxNetExposureMicros)
+    const remainingDailyTradedNotionalMicros =
+      facts.maxDailyTradedNotionalMicros === null
+        ? null
+        : nonNegative(facts.maxDailyTradedNotionalMicros - facts.dailyTradedNotionalMicros)
+    return Result.succeed({
+      currentReferenceGrossExposureMicros: currentReferenceGrossExposure,
+      grossHeadroomMicros,
+      longNetHeadroomMicros,
+      shortNetHeadroomMicros,
+      remainingDailyTradedNotionalMicros,
+      pendingEnvelope,
+    })
+  })
+
 /**
  * Bounds entry target construction by a sell-plus-buy turnover upper bound. Current reference gross exposure plus
  * weighted target capital bounds every absolute target delta, including rotations; an infeasible current portfolio is
@@ -218,15 +267,9 @@ export const executionMandateAllocationCapitalMicros = (
       if (grossTargetWeight === 0n) return Result.succeed(0n)
       const capitalForNotional = (notional: bigint): bigint =>
         (nonNegative(notional) * WEIGHT_SCALE) / grossTargetWeight
-      const pending = existingOpenOrderExposure(facts)
-      if (Result.isFailure(pending)) return Result.fail(pending.failure)
-      const pendingEnvelope = pending.success
-      const grossHeadroom =
-        facts.disjointEntry === true
-          ? nonNegative(
-              facts.maxGrossExposureMicros - currentReferenceGrossExposure - pendingEnvelope.openingGrossMicros,
-            )
-          : facts.maxGrossExposureMicros
+      const envelope = executionMandateExposureEnvelope(facts)
+      if (Result.isFailure(envelope)) return Result.fail(envelope.failure)
+      const { grossHeadroomMicros, longNetHeadroomMicros, shortNetHeadroomMicros } = envelope.success
       const netCapitalCap = (() => {
         if (signedTargetWeights === undefined) {
           return capitalForNotional(facts.maxNetExposureMicros)
@@ -240,16 +283,12 @@ export const executionMandateAllocationCapitalMicros = (
           else if (weight < 0) shortWeightUnits += scaled
         }
         const currentNet = currentSignedNetExposureMicros(facts)
-        const worstPositiveNet = currentNet + pendingEnvelope.buyMicros
-        const worstNegativeNet = -currentNet + pendingEnvelope.sellMicros
         const caps: bigint[] = []
         if (longWeightUnits > 0n) {
-          const longHeadroom = nonNegative(facts.maxNetExposureMicros - worstPositiveNet)
-          caps.push((longHeadroom * WEIGHT_SCALE) / longWeightUnits)
+          caps.push((longNetHeadroomMicros * WEIGHT_SCALE) / longWeightUnits)
         }
         if (shortWeightUnits > 0n) {
-          const shortHeadroom = nonNegative(facts.maxNetExposureMicros - worstNegativeNet)
-          caps.push((shortHeadroom * WEIGHT_SCALE) / shortWeightUnits)
+          caps.push((shortNetHeadroomMicros * WEIGHT_SCALE) / shortWeightUnits)
         }
         if (caps.length === 0) {
           return absolute(currentNet) <= facts.maxNetExposureMicros ? facts.accountEquityMicros : 0n
@@ -259,7 +298,7 @@ export const executionMandateAllocationCapitalMicros = (
       return Result.succeed(
         [
           facts.accountEquityMicros,
-          capitalForNotional(grossHeadroom),
+          capitalForNotional(grossHeadroomMicros),
           netCapitalCap,
           ...(remainingReferenceTurnover === null
             ? []

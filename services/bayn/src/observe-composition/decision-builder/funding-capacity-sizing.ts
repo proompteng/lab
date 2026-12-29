@@ -7,6 +7,15 @@ import { MarketKind, instrumentMarket } from '../../instruments'
 import { quantityScale } from '../../quantity'
 import { desiredQuantityAtoms } from '../../strategy/execution-model/fixed-point'
 
+export interface FundingCapacityCapitalLimits {
+  readonly maxOrderNotionalMicros?: bigint
+  readonly maxSymbolExposureMicros?: bigint
+  readonly grossHeadroomMicros?: bigint
+  readonly longNetHeadroomMicros?: bigint
+  readonly shortNetHeadroomMicros?: bigint
+  readonly remainingDailyTradedNotionalMicros?: bigint | null
+}
+
 export interface FundingCapacityAllocationInput {
   readonly allocationCapitalMicros: bigint
   readonly availableBuyingPowerMicros: bigint
@@ -19,6 +28,7 @@ export interface FundingCapacityAllocationInput {
   readonly entryLimitSlippageBps: number
   readonly buyCeilings?: Readonly<Record<string, bigint>>
   readonly sellFloors?: Readonly<Record<string, bigint>>
+  readonly capitalLimits?: FundingCapacityCapitalLimits
   readonly precision: {
     readonly quantityIncrementAtoms: string
     readonly priceIncrementMicros: string
@@ -151,12 +161,20 @@ export const constrainAllocationCapitalByBuyingPower = (
   const maxWeightOption =
     input.maximumSymbolWeight === undefined ? undefined : { maximumWeight: input.maximumSymbolWeight }
 
+  const enforceCapitalLimits = input.capitalLimits !== undefined && legs.every((leg) => leg.currentQuantityAtoms === 0n)
+
   const evaluateCapital = (capital: bigint) => {
     let totalOpeningAtoms = 0n
     let refBuyNotional = 0n
     let limitBuyNotional = 0n
     let refShortCollateral = 0n
     let limitShortCollateral = 0n
+    let maxLegOrderNotional = 0n
+    let maxLegSymbolExposure = 0n
+    let addedGross = 0n
+    let addedLongNet = 0n
+    let addedShortNet = 0n
+    let totalLimitOrderNotional = 0n
     let meetsMinBuy = true
     let hasZeroShortLeg = false
 
@@ -205,7 +223,14 @@ export const constrainAllocationCapitalByBuyingPower = (
         const refNotional = ceilDiv(delta * leg.askPriceMicros, quantityScale)
         if (refNotional < minimumBuyNotionalMicros) meetsMinBuy = false
         refBuyNotional += refNotional
-        limitBuyNotional += ceilDiv(delta * buyLimit, quantityScale)
+        const limitNotional = ceilDiv(delta * buyLimit, quantityScale)
+        limitBuyNotional += limitNotional
+        const legExposure = refNotional >= limitNotional ? refNotional : limitNotional
+        if (limitNotional > maxLegOrderNotional) maxLegOrderNotional = limitNotional
+        if (leg.currentQuantityAtoms === 0n && legExposure > maxLegSymbolExposure) maxLegSymbolExposure = legExposure
+        addedGross += legExposure
+        addedLongNet += legExposure
+        totalLimitOrderNotional += limitNotional
       }
 
       if (targetQty < 0n && leg.currentQuantityAtoms > targetQty) {
@@ -217,6 +242,12 @@ export const constrainAllocationCapitalByBuyingPower = (
         refShortCollateral += shortCollateralForNotional(refNotional)
         const limitNotional = ceilDiv(increase * sellLimit, quantityScale)
         limitShortCollateral += shortCollateralForNotional(limitNotional)
+        const legExposure = refNotional >= limitNotional ? refNotional : limitNotional
+        if (limitNotional > maxLegOrderNotional) maxLegOrderNotional = limitNotional
+        if (leg.currentQuantityAtoms === 0n && legExposure > maxLegSymbolExposure) maxLegSymbolExposure = legExposure
+        addedGross += legExposure
+        addedShortNet += legExposure
+        totalLimitOrderNotional += limitNotional
       }
     }
 
@@ -225,44 +256,102 @@ export const constrainAllocationCapitalByBuyingPower = (
     return {
       totalOpeningAtoms,
       requiredFunding: refTotal >= limitTotal ? refTotal : limitTotal,
+      maxLegOrderNotional,
+      maxLegSymbolExposure,
+      addedGross,
+      addedLongNet,
+      addedShortNet,
+      totalLimitOrderNotional,
       meetsMinBuy,
       hasZeroShortLeg,
     }
   }
 
+  type EvaluatedCapital = NonNullable<ReturnType<typeof evaluateCapital>>
+  const fitsBuyingPower = (candidate: EvaluatedCapital): boolean =>
+    input.availableBuyingPowerMicros > 0n && candidate.requiredFunding <= input.availableBuyingPowerMicros
+  const fitsCapitalLimits = (candidate: EvaluatedCapital): boolean => {
+    if (!enforceCapitalLimits || input.capitalLimits === undefined) return true
+    const limits = input.capitalLimits
+    if (limits.maxOrderNotionalMicros !== undefined && candidate.maxLegOrderNotional > limits.maxOrderNotionalMicros) {
+      return false
+    }
+    if (
+      limits.maxSymbolExposureMicros !== undefined &&
+      candidate.maxLegSymbolExposure > limits.maxSymbolExposureMicros
+    ) {
+      return false
+    }
+    if (limits.grossHeadroomMicros !== undefined && candidate.addedGross > limits.grossHeadroomMicros) {
+      return false
+    }
+    if (limits.longNetHeadroomMicros !== undefined && candidate.addedLongNet > limits.longNetHeadroomMicros) {
+      return false
+    }
+    if (limits.shortNetHeadroomMicros !== undefined && candidate.addedShortNet > limits.shortNetHeadroomMicros) {
+      return false
+    }
+    if (
+      limits.remainingDailyTradedNotionalMicros !== null &&
+      limits.remainingDailyTradedNotionalMicros !== undefined &&
+      candidate.totalLimitOrderNotional > limits.remainingDailyTradedNotionalMicros
+    ) {
+      return false
+    }
+    return true
+  }
+  const fits = (candidate: EvaluatedCapital): boolean => fitsBuyingPower(candidate) && fitsCapitalLimits(candidate)
+
+  const maxFittingCapital = (predicate: (candidate: EvaluatedCapital) => boolean): Result.Result<bigint, string> => {
+    let low = 0n
+    let high = input.allocationCapitalMicros
+    while (low < high) {
+      const mid = (low + high + 1n) / 2n
+      const candidate = evaluateCapital(mid)
+      if (pricingError !== undefined) {
+        return Result.fail(pricingError)
+      }
+      if (candidate !== null && predicate(candidate)) {
+        low = mid
+      } else {
+        high = mid - 1n
+      }
+    }
+    return Result.succeed(low)
+  }
+
+  const isViable = (capital: bigint, candidate: EvaluatedCapital | null): boolean =>
+    capital > 0n &&
+    candidate !== null &&
+    candidate.totalOpeningAtoms > 0n &&
+    candidate.meetsMinBuy &&
+    !candidate.hasZeroShortLeg
+
   const initial = evaluateCapital(input.allocationCapitalMicros)
   if (initial === null) {
     return Result.fail(pricingError ?? 'Unable to compute pre-commit buying-power requirement for target allocation')
   }
-  if (
-    initial.totalOpeningAtoms === 0n ||
-    (input.availableBuyingPowerMicros > 0n && initial.requiredFunding <= input.availableBuyingPowerMicros)
-  ) {
+  if (initial.totalOpeningAtoms === 0n || fits(initial)) {
     return Result.succeed(input.allocationCapitalMicros)
   }
   if (input.availableBuyingPowerMicros <= 0n) {
     return Result.fail('Available buying power cannot fund a minimum whole-share entry')
   }
 
-  let low = 0n
-  let high = input.allocationCapitalMicros
-  while (low < high) {
-    const mid = (low + high + 1n) / 2n
-    const candidate = evaluateCapital(mid)
-    if (pricingError !== undefined) {
-      return Result.fail(pricingError)
-    }
-    if (candidate !== null && candidate.requiredFunding <= input.availableBuyingPowerMicros) {
-      low = mid
-    } else {
-      high = mid - 1n
-    }
-  }
+  const lowResult = maxFittingCapital(fits)
+  if (Result.isFailure(lowResult)) return lowResult
+  const low = lowResult.success
   const sized = evaluateCapital(low)
   if (pricingError !== undefined) {
     return Result.fail(pricingError)
   }
-  if (low === 0n || sized === null || sized.totalOpeningAtoms === 0n || !sized.meetsMinBuy || sized.hasZeroShortLeg) {
+  if (!isViable(low, sized)) {
+    if (enforceCapitalLimits) {
+      const bpOnlyLow = maxFittingCapital(fitsBuyingPower)
+      if (Result.isSuccess(bpOnlyLow) && isViable(bpOnlyLow.success, evaluateCapital(bpOnlyLow.success))) {
+        return Result.fail('Execution capital limits cannot fund a minimum whole-share entry')
+      }
+    }
     return Result.fail('Available buying power cannot fund a minimum whole-share entry')
   }
   return Result.succeed(low)
