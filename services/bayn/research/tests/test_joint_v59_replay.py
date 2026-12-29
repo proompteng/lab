@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from bayn_research.jev.hft_ofi_microstructure import HftQuoteBucket5s, HftTradeBucket5s
 from bayn_research.jev.jev_metalabel_calibration import MinuteBar
@@ -12,6 +15,7 @@ from bayn_research.jev.joint_v59_replay import (
     ContenderSpec,
     _alloc_edge_qp_notionals,
     _check_portfolio_and_bracket_risk,
+    _confirms_grace_move,
     _hft_execute_order,
     _hft_pre_submission_anchor,
     builtin_contenders,
@@ -1127,3 +1131,73 @@ def test_compute_interaction_deltas_uses_shared_complete_date_intersection() -> 
         ),
     }
     assert "J1_STRONG_UNCLAMP" not in compute_interaction_deltas(empty_results)
+
+
+def test_stress_settings_require_distinct_labels_and_valid_values(tmp_path: Path) -> None:
+    path = tmp_path / "contenders.json"
+    stress = {"id": "stress", "openingFillPolicy": "no_opening_fills", "rolling_confirmation": "grace_move"}
+    path.write_text(json.dumps([stress]))
+    (spec,) = load_contenders(str(path))
+    assert spec.opening_fill_policy == "no_opening_fills"
+    assert spec.rolling_confirmation == "grace_move"
+    for bad in (
+        [{"id": "a", "openingFillPolicy": "typo"}],
+        [{"id": "a", "rollingConfirmation": False}],
+        [{**stress, "rollingConfirmation": "none"}],
+        [{**stress, "id": "B0_V59_LIVE"}],
+        [stress, stress],
+    ):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            load_contenders(str(path))
+
+
+def test_opening_orders_can_expire_without_inventory_or_phantom_pnl() -> None:
+    sessions = _make_synthetic_sessions(14)
+    scored = frozenset([sessions[-1].date])
+    spec = ContenderSpec(id="stress", description="miss all opening fills", opening_fill_policy="no_opening_fills")
+    control = replay_joint_1m(sessions, builtin_contenders()[0], panel_name="SYNTH", scored_dates=scored)
+    stress = replay_joint_1m(sessions, spec, panel_name="SYNTH", scored_dates=scored)
+    assert any(t.sleeve == "OPENING" for t in control.trades)
+    assert stress.binding_counts["opening_fill_suppressed"] > 0
+    assert all(t.sleeve == "P2_ROLLING" for t in stress.trades)
+    assert min(t.signal_minute for t in stress.trades) < min(
+        t.signal_minute for t in control.trades if t.sleeve == "P2_ROLLING"
+    )
+    flat = replay_joint_1m(sessions, replace(spec, rolling_gate="retire_off"), panel_name="SYNTH", scored_dates=scored)
+    assert flat.entry_attempts == flat.binding_counts["opening_fill_suppressed"] > 0
+    assert not flat.incomplete_sessions and not flat.trades and flat.entry_fills == 0
+    for ledger in (
+        flat.daily_gross,
+        flat.daily_fees,
+        flat.daily_turnover,
+        flat.daily_peak_gross_util,
+        flat.daily_peak_risk_util,
+    ):
+        assert ledger == {sessions[-1].date: 0.0}
+
+
+def test_grace_move_uses_original_anchor_and_inclusive_directional_threshold() -> None:
+    assert _confirms_grace_move(100, 100.03, "LONG", 3)
+    assert not _confirms_grace_move(100, 100.029999, "LONG", 3)
+    assert _confirms_grace_move(100, 99.97, "SHORT", 3)
+    assert not _confirms_grace_move(100, 99.970001, "SHORT", 3)
+    sessions = _make_synthetic_sessions(14)
+    last = sessions[-1]
+    spec = ContenderSpec(id="delayed", description="early rolling", opening_fill_policy="no_opening_fills")
+    opts = {"panel_name": "SYNTH", "scored_dates": frozenset([last.date])}
+    base = replay_joint_1m(sessions, spec, **opts)
+    delayed = next(t for t in base.trades if t.signal_minute == 46)
+    assert delayed.side == "SHORT"
+    bars = last.bars_by_sym[delayed.symbol]
+    # A flat move relative to minute 15 invalidates a queued leg at minute 46.
+    # Keep the future open at the same price to make the unguarded limit fill.
+    price = bars[15].close
+    for minute in (46, 47):
+        bars[minute] = MinuteBar(open=price, high=price, low=price, close=price, vwap=price, volume=50_000)
+    before = replay_joint_1m(sessions, spec, **opts)
+    after = replay_joint_1m(sessions, replace(spec, rolling_confirmation="grace_move"), **opts)
+    assert any(t.symbol == delayed.symbol and t.signal_minute == 46 for t in before.trades)
+    assert not any(t.symbol == delayed.symbol and t.signal_minute == 46 for t in after.trades)
+    assert after.binding_counts["grace_move_unconfirmed"] > 0
+    assert not before.incomplete_sessions and not after.incomplete_sessions

@@ -26,6 +26,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any, Literal
@@ -167,9 +168,25 @@ class ContenderSpec:
     bp_multiplier: float = 4.0
     # Custom source reference (e.g. main, PR #17769, #17782, operator)
     source: str = "builtin"
+    opening_fill_policy: Literal["normal", "no_opening_fills"] = "normal"
+    rolling_confirmation: Literal["none", "grace_move"] = "none"
+
+    def __post_init__(self) -> None:
+        if self.opening_fill_policy not in ("normal", "no_opening_fills"):
+            raise ValueError(f"Invalid opening_fill_policy: {self.opening_fill_policy!r}")
+        if self.rolling_confirmation not in ("none", "grace_move"):
+            raise ValueError(f"Invalid rolling_confirmation: {self.rolling_confirmation!r}")
+        if (self.opening_fill_policy != "normal" or self.rolling_confirmation != "none") and self.id in BUILTIN_IDS:
+            raise ValueError(f"Use a distinct contender id for stress scenarios: {self.id!r}")
 
     @staticmethod
     def from_dict(data: Mapping[str, Any]) -> ContenderSpec:
+        for snake, camel in (
+            ("opening_fill_policy", "openingFillPolicy"),
+            ("rolling_confirmation", "rollingConfirmation"),
+        ):
+            if snake in data and camel in data and data[snake] != data[camel]:
+                raise ValueError(f"Conflicting {snake} and {camel}")
         return ContenderSpec(
             id=str(data["id"]),
             description=str(data.get("description", data["id"])),
@@ -188,6 +205,8 @@ class ContenderSpec:
             p2_single_leg=bool(data.get("p2_single_leg", False)),
             bp_multiplier=float(data.get("bp_multiplier", data.get("bpMultiplier", 4.0))),
             source=str(data.get("source", "external")),
+            opening_fill_policy=data.get("opening_fill_policy", data.get("openingFillPolicy", "normal")),
+            rolling_confirmation=data.get("rolling_confirmation", data.get("rollingConfirmation", "none")),
         )
 
 
@@ -431,6 +450,9 @@ def builtin_contenders() -> list[ContenderSpec]:
     ]
 
 
+BUILTIN_IDS = frozenset(spec.id for spec in builtin_contenders())
+
+
 def load_contenders(path_arg: str | None) -> list[ContenderSpec]:
     if path_arg is None:
         return builtin_contenders()
@@ -451,6 +473,8 @@ def load_contenders(path_arg: str | None) -> list[ContenderSpec]:
             specs.append(ContenderSpec.from_dict(raw))
     else:
         raise FileNotFoundError(f"Contenders path not found: {p}")
+    if len({s.id for s in specs}) != len(specs):
+        raise ValueError("Duplicate contender id")
     return specs
 
 
@@ -1233,6 +1257,13 @@ def _finalize_position_exit(
     return g, fees, turn
 
 
+def _confirms_grace_move(start: float, end: float, side: str, minimum_bps: float) -> bool:
+    """Match rolling-entry-confirmation.ts at the exact policy boundary."""
+    base, current = Decimal(str(start)), Decimal(str(end))
+    move = current - base if side == "LONG" else base - current
+    return move * 10_000 >= base * Decimal(str(minimum_bps))
+
+
 def replay_joint_1m(
     sessions: Sequence[XenonSessionData],
     spec: ContenderSpec,
@@ -1781,6 +1812,17 @@ def replay_joint_1m(
                         session_incomplete = True
                     continue
 
+                if slv == "P2_ROLLING" and m > orig_m and spec.rolling_confirmation == "grace_move":
+                    start = sess.bars_by_sym[o.symbol].get(orig_m - rxe.ROLLING_LOOKBACK_MINUTES)
+                    if not rxe._is_valid_minute_bar(start):
+                        if is_scored:
+                            binding["grace_missing_lookback"] += 1
+                        continue
+                    if not _confirms_grace_move(start.close, sig_b.close, o.side, pol.p2_mid_min_return_bps):
+                        if is_scored:
+                            binding["grace_move_unconfirmed"] += 1
+                        continue
+
                 # Grace anti-chase guard (25bp drift from originating bar close)
                 side_s = 1.0 if o.side == "LONG" else -1.0
                 if m > orig_m and orig_close is not None and orig_close > 0.0:
@@ -1856,6 +1898,13 @@ def replay_joint_1m(
                 requested = clamped_shares
 
                 submitted_this_min += 1
+                # Preserve the attempted order's dispatch slot and all upstream risk checks.
+                if slv == "OPENING" and spec.opening_fill_policy == "no_opening_fills":
+                    if is_scored:
+                        if not use_hft:
+                            entry_attempts += 1
+                        binding["opening_fill_suppressed"] += 1
+                    continue
                 nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
                 if not rxe._is_valid_minute_bar(nb):
                     session_incomplete = True
