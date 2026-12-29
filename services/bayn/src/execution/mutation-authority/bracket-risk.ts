@@ -90,12 +90,21 @@ export const bracketEntryRisk = (
   protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>,
 ): Result.Result<bigint, Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'EntryProtectionUnverified' }>> => {
   const sign = protection._tag === 'Bracket' ? 1n : -1n
+  const quantity = BigInt(intent.quantityAtoms)
+  const entryLimit = BigInt(intent.limitPriceMicros)
   const trigger = BigInt(protection.stopPriceMicros)
   const limit = BigInt(protection.stopLimitPriceMicros)
-  const distance = sign * (BigInt(intent.limitPriceMicros) - limit)
-  if (trigger <= 0n || limit <= 0n || sign * (trigger - limit) < 0n || distance <= 0n)
+  const distance = sign * (entryLimit - limit)
+  if (
+    quantity <= 0n ||
+    entryLimit <= 0n ||
+    trigger <= 0n ||
+    limit <= 0n ||
+    sign * (trigger - limit) < 0n ||
+    distance <= 0n
+  )
     return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-  return Result.succeed(divideUp(BigInt(intent.quantityAtoms) * distance, quantityScale))
+  return Result.succeed(divideUp(quantity * distance, quantityScale))
 }
 
 export const heldBracketRisk = (

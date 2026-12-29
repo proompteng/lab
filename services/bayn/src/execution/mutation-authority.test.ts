@@ -42,6 +42,7 @@ import {
   type ExecutionCapitalLimits,
   type MutationExecutionAuthority,
 } from './authority'
+import { bracketEntryRisk } from './mutation-authority/bracket-risk'
 import {
   isPersistedGrantExecutionAuthority,
   makeAuthorityGuardedBrokerMutation,
@@ -2758,5 +2759,84 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       _tag: 'Failure',
       failure: { _tag: 'CloseOnlyOrderNotReducing', symbol: 'NVDA' },
     })
+  })
+
+  test('bracketEntryRisk rejects non-positive quantity or entry limit micros and closeOnly allows ungrouped covered exit', () => {
+    const validProtection = {
+      _tag: 'Bracket' as const,
+      stopPriceMicros: '99000000',
+      stopLimitPriceMicros: '98000000',
+      profitLimitPriceMicros: '115000000',
+    }
+    for (const bad of [
+      { symbol: 'MU', quantityAtoms: '0', limitPriceMicros: '100000000' },
+      { symbol: 'MU', quantityAtoms: '-1', limitPriceMicros: '100000000' },
+      { symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '0' },
+      { symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '-1000000' },
+    ]) {
+      expect(bracketEntryRisk(bad, validProtection)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'MU' },
+      })
+    }
+    expect(
+      bracketEntryRisk({ symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '100000000' }, validProtection),
+    ).toEqual(Result.succeed(2_000_000n))
+
+    const shortProtection = {
+      _tag: 'EquityShortBracket' as const,
+      stopPriceMicros: '101000000',
+      stopLimitPriceMicros: '102000000',
+      profitLimitPriceMicros: '85000000',
+    }
+    expect(
+      bracketEntryRisk({ symbol: 'MU', quantityAtoms: '0', limitPriceMicros: '100000000' }, shortProtection),
+    ).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: 'MU' },
+    })
+    expect(
+      bracketEntryRisk({ symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '100000000' }, shortProtection),
+    ).toEqual(Result.succeed(2_000_000n))
+
+    // closeOnly flatten on NVDA succeeds alongside an ungrouped covered simple SELL on AMD with Accepted status.
+    const heldNvda = position({
+      symbol: 'NVDA',
+      side: PositionSide.Long,
+      quantityAtoms: '1000000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+    })
+    const heldAmd = position({
+      symbol: 'AMD',
+      side: PositionSide.Long,
+      quantityAtoms: '1000000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+    })
+    const acceptedSimpleSell = order(
+      {
+        brokerOrderId: 'amd-simple-sell',
+        symbol: 'AMD',
+        side: BrokerOrderSide.Sell,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Simple,
+        status: OrderStatus.Accepted,
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '110000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    const flattenNvda = intent({
+      symbol: 'NVDA',
+      strategyName: jev.name,
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000000',
+      limitPriceMicros: '99000000',
+      notionalLimitMicros: '99000000',
+    })
+    expect(
+      Result.isSuccess(check([heldNvda, heldAmd], [acceptedSimpleSell], {}, '1000000000', flattenNvda, true)),
+    ).toBe(true)
   })
 })
