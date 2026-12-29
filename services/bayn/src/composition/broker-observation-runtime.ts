@@ -578,6 +578,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
             { signal },
           ),
+        isMutationRefreshCovered: (signal, snapshotHash) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isMutationRefreshCovered(snapshotHash)),
+            { signal },
+          ),
         isActivityEventCovered: (signal, snapshotHash, eventId, activityEvidence) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
