@@ -567,7 +567,12 @@ describe('scorePaperDay', () => {
       ['0', 0, 'AWAITING_POSTING'],
       ['10000', 1, 'PENDING'],
     ] as const) {
-      const day = makeV59Day({ postedFeeDebitMicros, pendingFees, overnightCashMicros: null })
+      // Even a cash snapshot matching the booked result so far cannot prove fees have all posted.
+      const day = makeV59Day({
+        postedFeeDebitMicros,
+        pendingFees,
+        overnightCashMicros: (100002000000n - BigInt(postedFeeDebitMicros)).toString(),
+      })
       const source = day.input.sessions[0]!
       const input = {
         ...day.input,

@@ -461,10 +461,12 @@ export const AuditReceipt = Schema.Struct({
 export type AuditSession = typeof AuditSession.Type
 
 export const auditFeeStatus = ({ evidence, metrics, xenonAttribution }: AuditSession): FeeSettlementStatus => {
-  if (evidence.pendingFees > 0) return 'PENDING'
   const fees = xenonAttribution?.fees
-  const status = evidence.feeSettlementStatus ?? fees?.feeSettlementStatus
-  if (status !== undefined && !feesSettled(status)) return status
+  if (evidence.pendingFees > 0 || (fees?.pendingFees ?? 0) > 0) return 'PENDING'
+  // A provisional receipt in either view rules out a final net in both daily and weekly reports.
+  for (const status of [evidence.feeSettlementStatus, fees?.feeSettlementStatus]) {
+    if (status !== undefined && !feesSettled(status)) return status
+  }
   if (BigInt(metrics.directFeesMicros) !== 0n || BigInt(metrics.unallocatedPostedFeesMicros) !== 0n)
     return 'SETTLED_POSTED_FEES'
   // Older receipts did not distinguish a missing estimate or an unposted fee from a verified zero.

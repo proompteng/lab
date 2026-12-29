@@ -296,6 +296,17 @@ test('weekly attribution isolates distinct v59 protocol hashes within one week w
   })
   const uniformReport = Result.getOrThrow(buildWeeklyAttributionReport({ audit: d28Audit }))
   expect(uniformReport.accounts.intraday.netPnlMicros).toBe('509380000')
+  // A retained receipt can disagree with the top-level status. Never credit a still-pending debit.
+  const conflicting = structuredClone(d28Audit)
+  const fees = conflicting.sessions[0]!.xenonAttribution!.fees
+  fees.feeSettlementStatus = 'PENDING'
+  fees.pendingFees = 1
+  const conflictedCard = Result.getOrThrow(buildScorecard({ intraday: [conflicting] }))
+  const conflictedWeek = Result.getOrThrow(buildWeeklyAttributionReport({ audit: conflicting }))
+  expect(conflictedCard.sessions[0]?.netMicros).toBeNull()
+  expect(conflictedWeek.accounts.intraday.netPnlMicros).toBeNull()
+  expect(conflictedWeek.accounts.intraday.protocolCohorts?.[0]?.settledSessions).toBe(0)
+  expect(conflictedWeek.accounts.intraday.protocolCohorts).toEqual(conflictedCard.protocolCohorts)
   expect(uniformReport.accounts.intraday.protocolCohorts).toHaveLength(1)
   expect(uniformReport.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
     strategyProtocol: currentHash,
