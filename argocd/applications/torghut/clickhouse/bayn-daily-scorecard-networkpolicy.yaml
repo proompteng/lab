@@ -1,7 +1,7 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: torghut-clickhouse-bayn-intraday-shadow-ingress
+  name: torghut-clickhouse-bayn-daily-scorecard-ingress
 spec:
   podSelector:
     matchLabels:
@@ -15,7 +15,7 @@ spec:
               kubernetes.io/metadata.name: bayn
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: bayn-intraday-shadow
+              app.kubernetes.io/name: bayn-daily-scorecard
       ports:
         - port: 8123
           protocol: TCP

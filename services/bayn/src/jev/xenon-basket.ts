@@ -1,4 +1,3 @@
-import { Result } from 'effect'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -10,6 +9,8 @@ import {
   scaleNotionalMicrosHalfToEvenToCents,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
+import { Result } from 'effect'
+import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
@@ -24,7 +25,12 @@ import {
   type evaluateXenonPlanWithFullBasket,
   type XenonCandidateFeatureContext,
 } from './xenon-signals'
-import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import {
+  fundXenonEntry,
+  resolveXenonTradeAnchoredEntryPolicy,
+  type FundedXenonEntry,
+  type XenonFundingObservation,
+} from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -76,7 +82,10 @@ export const fundV59Order = (
   )
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
-  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const baseTradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const tradeAnchoredPolicy = isTradeAnchoredEntryPolicyV2(baseTradeAnchoredPolicy)
+    ? resolveXenonTradeAnchoredEntryPolicy(baseTradeAnchoredPolicy, observation.protocol, options?.featureFlags)
+    : baseTradeAnchoredPolicy
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -104,6 +113,7 @@ export const selectFundedXenonBasket = (
   },
 ) =>
   Result.gen(function* () {
+    const paperRollingFlags = isPaperRollingXenonProtocol(observation.protocol) ? options?.featureFlags : undefined
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
@@ -152,12 +162,15 @@ export const selectFundedXenonBasket = (
         symbol,
         tag,
         side: order.side,
+        ...(paperRollingFlags === undefined ? {} : { featureFlags: paperRollingFlags }),
       })
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
-    const p2ConcentrationPolicy = options?.p2ConcentrationPolicy
+    const p2ConcentrationPolicy =
+      options?.p2ConcentrationPolicy ??
+      (paperRollingFlags?.xenonP2SingleLegPerWindow === true ? 'SINGLE_LEG_PER_WINDOW' : undefined)
     const hasP2Mid = orders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_'))
     const p2OccupiedFills =
       !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid

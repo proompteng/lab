@@ -66,9 +66,6 @@ jobs:
       - name: Fail when readiness or provider transport is unverified
         if: steps.verify.outputs.failed == 'true'
         run: exit 1
-      - name: Report shadow calendar faults independently
-        if: always()
-        run: bun services/bayn/scripts/bayn-readiness.mjs --shadows | tee -a "$GITHUB_STEP_SUMMARY"
 
   replay-session:
     needs: preflight

@@ -12,7 +12,7 @@ resources:
   - torghut-audit-ro-clickhouse-sealedsecret.yaml
   - clickhouse-service.yaml
   - auto-ontology-networkpolicy.yaml
-  - bayn-intraday-shadow-networkpolicy.yaml
+  - bayn-daily-scorecard-networkpolicy.yaml
   - ta-replicated-table-migration-job.yaml
   - signal-schema-job.yaml
   - bayn-universe-v2-configmap.yaml

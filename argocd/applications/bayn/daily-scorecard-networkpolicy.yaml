@@ -1,11 +1,11 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: bayn-intraday-shadow
+  name: bayn-daily-scorecard
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: bayn-intraday-shadow
+      app.kubernetes.io/name: bayn-daily-scorecard
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
@@ -30,13 +30,6 @@ spec:
         - port: 53
           protocol: UDP
         - port: 53
-          protocol: TCP
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: bayn-egress-proxy
-      ports:
-        - port: 3128
           protocol: TCP
     - to:
         - podSelector:
@@ -84,4 +77,23 @@ spec:
               app.kubernetes.io/component: web
       ports:
         - port: 8000
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bayn-db-daily-scorecard-ingress
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: bayn-db
+      cnpg.io/instanceRole: replica
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bayn-daily-scorecard
+      ports:
+        - port: 5432
           protocol: TCP
