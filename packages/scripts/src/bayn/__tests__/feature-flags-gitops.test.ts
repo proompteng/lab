@@ -102,8 +102,75 @@ const EXPECTED_BAYN_FLAGS = [
     name: 'Bayn Xenon Triple Risk Enabled',
     description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
     type: 'BOOLEAN_FLAG_TYPE',
-    enabled: false,
   },
+  {
+    key: 'bayn_xenon_tight_quote_unclamped_entry_enabled',
+    name: 'Bayn Xenon Tight Quote Unclamped Entry',
+    description:
+      'Preserves full 10bp entry limit offset and touch-anchored grace anti-chase on tight IEX spreads (<= 5bp) in Xenon v59.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_p2_single_leg_per_window_enabled',
+    name: 'Bayn Xenon P2 Single Leg Per Window',
+    description: 'Caps rolling P2_MID Xenon windows to at most one unhedged leg per window (SINGLE_LEG_PER_WINDOW).',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_strong_rolling_gate_enabled',
+    name: 'Bayn Xenon Strong Rolling Gate',
+    description:
+      'Gates rolling P2_MID Xenon entries to at most 1 basket/session, signal minute <= 240, and |rqBps| >= max(30, 0.25 * benchmarkAtr10Bps).',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_retire_rolling_entries_enabled',
+    name: 'Bayn Xenon Retire Rolling Entries',
+    description:
+      'Disables all rolling P2_MID Xenon entries (maxP2BasketsPerSession: 0) while preserving opening F1/F3 sleeves.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_rolling_conviction_mode_enabled',
+    name: 'Bayn Xenon Rolling Conviction Mode',
+    description: 'Evaluates rolling P2_MID Xenon legs in CONVICTION Jev admission mode instead of VETO_ONLY.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_jev_entry_evidence_drift_guard_enabled',
+    name: 'Bayn Jev Entry Evidence Drift Guard',
+    description:
+      'Enforces spread-immune <= 10bp chase drift and P2_MID post-observation and signal-bar reversal invalidation in compileJevEntry.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_session_reentry_gate_enabled',
+    name: 'Bayn Xenon Session Reentry Gate',
+    description:
+      'Enforces POST_WIN_SAME_ONLY_AND_MAX_2 post-exit session re-entry gating on same-day symbol re-entries.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_winner_hold_extension_enabled',
+    name: 'Bayn Xenon Winner Hold Extension',
+    description:
+      'Extends profitable directional Xenon positions (F1_DIR, P2_MID) past nominal max-hold to session flatten while keeping protective stops.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+  {
+    key: 'bayn_xenon_mature_giveback_exit_enabled',
+    name: 'Bayn Xenon Mature Giveback Exit',
+    description:
+      'Exits mature directional Xenon positions (hold >= 75m, peak bar close >= 50bp) when completed-bar close gives back >= 50% of peak gain.',
+    type: 'BOOLEAN_FLAG_TYPE',
+  },
+] as const
+
+const RETIRED_BAYN_FLAG_KEYS = [
+  'bayn_xenon_executable_profit_lock_enabled',
+  'bayn_xenon_v59_context_chart_v2_enabled',
+  'bayn_xenon_rolling_cost_hurdle_gate_enabled',
+  'bayn_xenon_rolling_first_intent_per_cluster_enabled',
 ] as const
 
 const parseEnvMap = (manifestPath: string): Map<string, string | undefined> => {
@@ -190,7 +257,7 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
     }
   })
 
-  test('Flipt GitOps catalog registers bayn_xenon_triple_risk_enabled as the sole bayn_* flag disabled by default', () => {
+  test('Flipt GitOps catalog registers the exact 10 retained bayn_* boolean flags with valid explicit boolean states', () => {
     const catalog = FeaturesCatalogSchema.parse(
       YAML.parse(
         readFileSync(resolve(repoRoot, 'argocd/applications/feature-flags/gitops/default/features.yaml'), 'utf8'),
@@ -201,8 +268,22 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
     const allKeys = catalog.flags.map((flag) => flag.key)
     expect(new Set(allKeys).size).toBe(allKeys.length)
 
+    for (const retiredKey of RETIRED_BAYN_FLAG_KEYS) {
+      expect(allKeys).not.toContain(retiredKey)
+    }
+
     const baynFlags = catalog.flags.filter((flag) => flag.key.startsWith('bayn_'))
-    expect(baynFlags).toHaveLength(1)
-    expect(baynFlags).toEqual([...EXPECTED_BAYN_FLAGS])
+    expect(baynFlags).toHaveLength(10)
+    expect(
+      baynFlags.map(({ key, name, description, type }) => ({
+        key,
+        name,
+        description,
+        type,
+      })),
+    ).toEqual([...EXPECTED_BAYN_FLAGS])
+    for (const flag of baynFlags) {
+      expect(typeof flag.enabled, `${flag.key} must declare an explicit boolean enabled state`).toBe('boolean')
+    }
   })
 })
