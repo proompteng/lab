@@ -1,4 +1,5 @@
 import { Result } from 'effect'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
@@ -22,6 +23,7 @@ export const fundV59Order = (
   capacity: Capacity,
   order: XenonCandidateFeatureContext['order'],
   ctx?: XenonCandidateFeatureContext,
+  options?: { readonly featureFlags?: BaynFeatureFlags },
 ) => {
   const cluster = portfolioRiskClusterForSymbol(order.symbol)
   if (
@@ -43,6 +45,7 @@ export const fundV59Order = (
         }),
     ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
     ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy } : {}),
+    ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
   })
 }
 
@@ -54,6 +57,7 @@ export const selectFundedXenonBasket = (
   options?: {
     readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
     readonly plannedF1DirNotionalMicros?: bigint
+    readonly featureFlags?: BaynFeatureFlags
   },
 ) =>
   Result.gen(function* () {
@@ -173,7 +177,16 @@ export const selectFundedXenonBasket = (
         const prior = fundedBySymbol.get(order.symbol)
         if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
         const ctx = contextBySymbol.get(order.symbol)
-        const funded = ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx)
+        const funded =
+          ctx === undefined
+            ? null
+            : yield* fundV59Order(
+                observation,
+                capacity,
+                order,
+                ctx,
+                options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+              )
         if (funded === null) {
           changed = true
           fundedBySymbol.delete(order.symbol)

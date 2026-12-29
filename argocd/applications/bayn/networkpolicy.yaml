@@ -75,6 +75,17 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
+              kubernetes.io/metadata.name: feature-flags
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: feature-flags
+              app.kubernetes.io/name: flipt-v2
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
               kubernetes.io/metadata.name: observability
           podSelector:
             matchLabels:
