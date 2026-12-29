@@ -1477,7 +1477,9 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       positions: [],
     })
     expect(
-      Result.getOrThrow(xenonEntryOrdersWithFeatures(flatFilledObs, { graceMinutes: 2, featureFlags: observedOnFlags })),
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(flatFilledObs, { graceMinutes: 2, featureFlags: observedOnFlags }),
+      ),
     ).toEqual([])
 
     // 3. End-to-end same-window early stop-out (flat positions, AMD stopped LONG at 180:30) -> excludes AMD and promotes NVDA

@@ -1752,9 +1752,7 @@ test('rejects retired shadow fields in AuditInput and AuditReceipt under strictP
     },
   ]
   for (const field of retiredEntryFields) {
-    expect(
-      Result.isFailure(decodeAuditInput(wrap({ ...session, entries: [{ ...baseEntry, ...field }] }))),
-    ).toBe(true)
+    expect(Result.isFailure(decodeAuditInput(wrap({ ...session, entries: [{ ...baseEntry, ...field }] })))).toBe(true)
   }
 
   const baseEval = {
@@ -1779,9 +1777,9 @@ test('rejects retired shadow fields in AuditInput and AuditReceipt under strictP
     { p2SingleLegShadowPolicyHash: 'a'.repeat(64) },
     { p2SingleLegShadowRevisitedFilledWindow: false },
   ]) {
-    expect(
-      Result.isFailure(decodeAuditInput(wrap({ ...session, jevEvaluations: [{ ...baseEval, ...field }] }))),
-    ).toBe(true)
+    expect(Result.isFailure(decodeAuditInput(wrap({ ...session, jevEvaluations: [{ ...baseEval, ...field }] })))).toBe(
+      true,
+    )
   }
 
   const decodedInput = Result.getOrThrow(decodeAuditInput(wrap({ ...session, entries: [baseEntry] })))
@@ -1811,7 +1809,9 @@ test('rejects retired shadow fields in AuditInput and AuditReceipt under strictP
     Result.isFailure(
       decodeReceipt({
         ...report,
-        sessions: [{ ...report.sessions[0]!, evidenceDriftShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' } }],
+        sessions: [
+          { ...report.sessions[0]!, evidenceDriftShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' } },
+        ],
       }),
     ),
   ).toBe(true)
