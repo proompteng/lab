@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright'
+import { agentMessage, codexHistory, completedTurn } from './codex.fixture'
 import { expect, test, type Page } from '@playwright/test'
 import {
   composerInput,
@@ -24,8 +25,8 @@ const release = {
   activeRunPin: false,
 }
 
-async function desktop(page: Page, tab = revision) {
-  const mock = await mockTengri(page)
+async function desktop(page: Page, tab = revision, existing?: Awaited<ReturnType<typeof mockTengri>>) {
+  const mock = existing ?? (await mockTengri(page))
   await page.goto('/')
   const win = desktopWindow(page, 'Tengri')
   const draft = composerInput(win)
@@ -226,4 +227,115 @@ test('a partial version response cannot hang the panel or replace a successful r
   expect(await page.locator('body').getAttribute('data-report')).toContain('sha256:' + digest)
   await page.clock.fastForward(9000)
   await expect(settings.getByText('Versions match')).toBeVisible()
+})
+
+test('checks a saved chat only after a new session restores it on the planned guest and home', async ({ page }) => {
+  const original = agentMessage('message-from-before', 'A private conversation')
+  const later = agentMessage('different-message', 'A later conversation item')
+  const history = (...items: ReturnType<typeof agentMessage>[]) => codexHistory([completedTurn('turn-original', items)])
+  const options = {
+    savedThread: 'original-chat',
+    resumeThreadRawJson: history(original),
+    preserveDraftStorageOnReload: true,
+  }
+  const mock = await mockTengri(page, options)
+  const check = {
+    ...release,
+    assignedGuestSha256: 'd'.repeat(64),
+    homeBindingSha256: 'e'.repeat(64),
+    runtimeEpoch: readyAgent.runtimeEpoch,
+    activeRunPin: true,
+  }
+  await routeTengriAction(page, 'workspace-versions', async (_action, route) => replyWithResult(route, check))
+  async function open() {
+    const { win, settings } = await desktop(page, revision, mock)
+    await exactButton(win, 'Tengri settings').click()
+    await exactButton(settings, 'Versions').click()
+    await expect(settings.getByRole('table')).toBeVisible()
+    return settings
+  }
+  const settings = await open()
+  const save = exactButton(settings, 'Save recovery check')
+  const refresh = exactButton(settings, 'Check again')
+  const passed = settings.getByText('Recovery check passed', { exact: false })
+  await expect(save).toBeDisabled()
+  check.activeRunPin = false
+  await refresh.click()
+  await save.click()
+  await expect(settings.getByText(/Still on the previous guest/)).toBeVisible()
+  const read = () =>
+    page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('tengri-recovery-v1:')))
+  const stored = await read()
+  expect(stored).toHaveLength(1)
+  for (const value of [original.id, original.text, options.savedThread, readyAgent.runtimeEpoch])
+    expect(stored[0][1]).not.toContain(value)
+  // A new image on an unchanged session, and a tab with pre-update history,
+  // cannot stand in for a fresh chat read after a cold boot.
+  check.assignedGuestSha256 = digest
+  await refresh.click()
+  await expect(settings.getByText(/original session is still open/)).toBeVisible()
+  check.runtimeEpoch = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+  await refresh.click()
+  await expect(settings.getByText(/Open the same saved conversation/)).toBeVisible()
+  await expect(passed).toHaveCount(0)
+  mock.setAgent({ ...readyAgent, runtimeEpoch: check.runtimeEpoch })
+  // Waking the same retained guest can also change the runtime epoch.
+  check.assignedGuestSha256 = 'd'.repeat(64)
+  await open()
+  await expect(settings.getByText(/Still on the previous guest/)).toBeVisible()
+  await expect(passed).toHaveCount(0)
+  check.assignedGuestSha256 = digest
+  options.resumeThreadRawJson = history(later)
+  await open()
+  await expect(settings.getByText(/Open the same saved conversation/)).toBeVisible()
+  await expect(passed).toHaveCount(0)
+  options.resumeThreadRawJson = history(original, later)
+  check.homeBindingSha256 = 'f'.repeat(64)
+  await open()
+  await expect(settings.getByText(/home volume changed/)).toBeVisible()
+  await expect(settings.getByText('Recovery unconfirmed')).toBeVisible()
+  await expect(passed).toHaveCount(0)
+  check.homeBindingSha256 = ''
+  await refresh.click()
+  await expect(settings.getByText(/confirm the guest and its home/)).toBeVisible()
+  await expect(passed).toHaveCount(0)
+  check.homeBindingSha256 = 'e'.repeat(64)
+  check.defaultGuestSha256 = 'c'.repeat(64)
+  await refresh.click()
+  await expect(settings.getByText(/release target changed/)).toBeVisible()
+  check.defaultGuestSha256 = digest
+  await refresh.click()
+  await expect(passed).toBeVisible()
+  await exactButton(settings, 'Clear check').click()
+  await expect(passed).toHaveCount(0)
+  expect(await read()).toHaveLength(0)
+  expect(mock.calls('sleep-agent')).toHaveLength(0)
+  expect(mock.calls('resume-agent')).toHaveLength(0)
+  expect(mock.calls('send-turn')).toHaveLength(0)
+})
+
+test('unavailable storage and an empty chat cannot produce a recovery record', async ({ page }) => {
+  const { win, settings } = await desktop(page)
+  await routeTengriAction(page, 'workspace-versions', async (_action, route) =>
+    replyWithResult(route, {
+      ...release,
+      assignedGuestSha256: 'c'.repeat(64),
+      homeBindingSha256: 'd'.repeat(64),
+      runtimeEpoch: readyAgent.runtimeEpoch,
+    }),
+  )
+  await exactButton(win, 'Tengri settings').click()
+  await exactButton(settings, 'Versions').click()
+  await expect(exactButton(settings, 'Save recovery check')).toBeDisabled()
+  await expect(settings.getByText(/Reopen a conversation/)).toBeVisible()
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        throw new DOMException('Storage denied', 'SecurityError')
+      },
+    })
+  })
+  await exactButton(settings, 'Check again').click()
+  await expect(settings.getByText(/could not access the recovery check/)).toBeVisible()
+  await expect(exactButton(settings, 'Save recovery check')).toHaveCount(0)
 })

@@ -1,7 +1,17 @@
-import { Effect, Schema } from 'effect'
+import { Clock, Effect, Schema } from 'effect'
 
-import { entryAssetCooldownFor } from '../broker/alpaca/http'
-import { BrokerRead, AssetClass, AssetReadPurpose, AssetStatus } from '../broker/alpaca/model'
+import { BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
+import { entryAssetCooldownFor, entryEligibilityCacheFor } from '../broker/alpaca/http'
+import {
+  BrokerRead,
+  AssetClass,
+  AssetReadPurpose,
+  AssetStatus,
+  type Account,
+  type AccountConfigurationObservation,
+  type AssetObservation,
+  type ReadResult,
+} from '../broker/alpaca/model'
 import { alpacaAccountStatusToContract } from '../broker/alpaca/wire-adapters'
 import { AccountStatus } from './contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -59,42 +69,123 @@ export const equityShortIsEligible = (
 
 export const equityShortAssetReadConcurrency = 32
 
+const isFatalShortEligibilityError = (error: BrokerReadError): boolean => {
+  switch (error.kind) {
+    case BrokerReadErrorKind.RateLimited:
+    case BrokerReadErrorKind.Authentication:
+    case BrokerReadErrorKind.Forbidden:
+    case BrokerReadErrorKind.AccountMismatch:
+    case BrokerReadErrorKind.Configuration:
+    case BrokerReadErrorKind.InvalidRequest:
+      return true
+    default:
+      return false
+  }
+}
+
+type AssetReadOutcome =
+  | { readonly _tag: 'Succeeded'; readonly asset: ReadResult<AssetObservation> }
+  | { readonly _tag: 'Failed'; readonly symbol: string; readonly error: BrokerReadError }
+
 /** Fresh broker reads; never reuse a historical asset observation as a locate or future borrow guarantee. */
 export const readEquityShortEligibility = (symbols: readonly string[]) =>
   Effect.gen(function* () {
+    const uniqueSymbols = [...new Set(symbols)]
+    if (uniqueSymbols.length === 0) return {}
+
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
-    const readAssets = Effect.forEach(
-      symbols,
-      (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
-      {
-        concurrency: equityShortAssetReadConcurrency,
-      },
-    )
     const cooldown = entryAssetCooldownFor(read)
-    const { assets, account, configuration } =
-      symbols.length > 0 && cooldown !== undefined
-        ? yield* cooldown.pipe(
-            Effect.andThen(
-              Effect.all(
-                {
-                  assets: readAssets,
-                  account: fresh.account,
-                  configuration: fresh.accountConfiguration,
-                },
-                { concurrency: 3 },
-              ),
-            ),
-          )
-        : yield* Effect.gen(function* () {
-            // An asset cooldown should stop entry eligibility before it spends the shared account quota.
-            const assets = yield* readAssets
-            const common = yield* Effect.all(
-              { account: fresh.account, configuration: fresh.accountConfiguration },
-              { concurrency: 2 },
-            )
-            return { assets, account: common.account, configuration: common.configuration }
-          })
+    const cache = entryEligibilityCacheFor(read)
+
+    const readAsset = (symbol: string): Effect.Effect<AssetReadOutcome, BrokerReadError> =>
+      (cache !== undefined ? cache.asset(symbol) : fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.map((asset): AssetReadOutcome => ({ _tag: 'Succeeded', asset })),
+        Effect.catch((error) =>
+          isFatalShortEligibilityError(error)
+            ? Effect.fail(error)
+            : Effect.logWarning('Equity short eligibility asset read failed; omitting symbol fail-closed', {
+                symbol,
+                errorKind: error.kind,
+                operation: error.operation,
+              }).pipe(Effect.as<AssetReadOutcome>({ _tag: 'Failed', symbol, error })),
+        ),
+      )
+
+    const readAssets = Effect.forEach(uniqueSymbols, readAsset, {
+      concurrency: equityShortAssetReadConcurrency,
+    })
+    const readAccount = cache !== undefined ? cache.account : fresh.account
+    const readConfiguration = cache !== undefined ? cache.accountConfiguration : fresh.accountConfiguration
+
+    let assetOutcomes: readonly AssetReadOutcome[]
+    let account: ReadResult<Account>
+    let configuration: ReadResult<AccountConfigurationObservation>
+    if (cooldown !== undefined) {
+      yield* cooldown
+      const batch = yield* Effect.all(
+        {
+          assets: readAssets,
+          account: readAccount,
+          configuration: readConfiguration,
+        },
+        { concurrency: 3 },
+      )
+      assetOutcomes = batch.assets
+      account = batch.account
+      configuration = batch.configuration
+    } else {
+      // An asset cooldown should stop entry eligibility before it spends the shared account quota.
+      assetOutcomes = yield* readAssets
+      const firstSucceeded = assetOutcomes.find((outcome) => outcome._tag === 'Succeeded')
+      if (firstSucceeded === undefined) {
+        const firstFailure = assetOutcomes.find((outcome) => outcome._tag === 'Failed')
+        if (firstFailure !== undefined) return yield* firstFailure.error
+        return {}
+      }
+      const common = yield* Effect.all({ account: readAccount, configuration: readConfiguration }, { concurrency: 2 })
+      account = common.account
+      configuration = common.configuration
+    }
+
+    const assets: ReadResult<AssetObservation>[] = []
+    let firstFailure: BrokerReadError | undefined
+    for (const outcome of assetOutcomes) {
+      if (outcome._tag === 'Succeeded') {
+        assets.push(outcome.asset)
+      } else if (firstFailure === undefined) {
+        firstFailure = outcome.error
+      }
+    }
+    if (assets.length === 0) {
+      if (firstFailure !== undefined) return yield* firstFailure
+      return {}
+    }
+
+    if (cache !== undefined) {
+      const nowMs = yield* Clock.currentTimeMillis
+      const accountObservedAtMs = parseUtcMillis(account.value.observedAt)
+      const configurationObservedAtMs = parseUtcMillis(configuration.value.observedAt)
+      const accountStale =
+        accountObservedAtMs === undefined || nowMs < accountObservedAtMs || nowMs - accountObservedAtMs >= cache.ttlMs
+      const configurationStale =
+        configurationObservedAtMs === undefined ||
+        nowMs < configurationObservedAtMs ||
+        nowMs - configurationObservedAtMs >= cache.ttlMs
+      if (accountStale || configurationStale) {
+        if (cooldown !== undefined) yield* cooldown
+        const refreshed = yield* Effect.all(
+          {
+            account: accountStale ? cache.account : Effect.succeed(account),
+            configuration: configurationStale ? cache.accountConfiguration : Effect.succeed(configuration),
+          },
+          { concurrency: 2 },
+        )
+        account = refreshed.account
+        configuration = refreshed.configuration
+      }
+    }
+
     const common = { account, configuration }
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(
