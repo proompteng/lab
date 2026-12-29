@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
+import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY } from '../feature-flags/catalog'
+import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
+import { defaultSessionReentryPolicy } from './session-reentry-policy'
+import { ObservedMarketSchema } from './xenon-observed-market'
 
 import {
   AccountStatus,
@@ -217,6 +221,22 @@ const makeEquityCalendar = (date: typeof IsoDateSchema.Type, close = '16:00') =>
   )
 
 describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
+  test('the signed v60 identity binds admission, drift, session reentry and observed selection', () => {
+    expect(v60EquityPolicy.admission).toEqual({ opening: 'VETO_ONLY', rolling: 'CONVICTION' })
+    expect(v60EquityPolicy.entryDrift).toMatchObject({
+      maximumChaseDriftBps: 10,
+      maximumReversalDriftBps: 10,
+      reversalScope: 'xenon_p2_midday_only',
+    })
+    expect(v60EquityPolicy.sessionReentry).toBe(defaultSessionReentryPolicy)
+    expect(v60EquityPolicy.observedRanking).toEqual({
+      flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
+      defaultFlagEnabled: false,
+      selection: OBSERVED_P2_RANKING_CONFIG,
+      marketFacts: Object.keys(ObservedMarketSchema.fields).sort(),
+    })
+  })
+
   test('decodes v60 with exact leveraged Xenon limits and rejects invalid mutations', () => {
     const decoded = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
     expect(decoded).toEqual(candidateJevProtocolV60Document)

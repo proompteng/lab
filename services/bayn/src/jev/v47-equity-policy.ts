@@ -231,6 +231,14 @@ export const v60RiskParityPolicy = Object.freeze({
   riskBudgetBps: 210,
   maximumWeightBps: 15_000,
 })
+export const v60EntryDriftPolicy = Object.freeze({
+  maximumTightQuoteSpreadBps: 15,
+  maximumChaseDriftBps: 10,
+  maximumReversalDriftBps: 10,
+  reversalScope: 'xenon_p2_midday_only',
+  enforceOriginatingSignalBarReversal: true,
+} as const)
+
 const v60ExecutionRiskParityMode: EntrySizingMode = Object.freeze({
   mode: 'risk-parity' as const,
   policy: v60RiskParityPolicy,

@@ -1,5 +1,6 @@
 import { committedTripleRisk } from './xenon-capital'
 import {
+  v60EntryDriftPolicy,
   executionRiskParityMode,
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
@@ -54,7 +55,6 @@ import {
   evaluateJevEntryEvidenceDrift,
   isXenonMiddayContinuationPlan,
   latestFreshTradeMicros,
-  v59EvidenceDriftP2ReversalPolicy,
 } from './entry-invalidation'
 import { isXenonPaperParityV2Protocol } from './xenon-orders'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
@@ -1399,7 +1399,7 @@ export const compileJevEntry = (
       }
     }
     if (!isIntradayAlpha && isV60PaperXenonProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)) {
-      const driftPolicy = v59EvidenceDriftP2ReversalPolicy
+      const driftPolicy = v60EntryDriftPolicy
       const tradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
       for (const symbol of symbols) {
         const plan = decision.exitPolicy.plans[symbol]
@@ -1464,7 +1464,7 @@ export const compileJevEntry = (
             : undefined
         const evaluation = yield* evaluateJevEntryEvidenceDrift({
           short,
-          maximumChaseDriftBps: driftPolicy.enforceSpreadImmuneChase ? driftPolicy.maximumChaseDriftBps : null,
+          maximumChaseDriftBps: driftPolicy.maximumChaseDriftBps,
           maximumReversalDriftBps: isP2Mid ? driftPolicy.maximumReversalDriftBps : null,
           observationQuote: originalQuote,
           pricingQuote: quote,

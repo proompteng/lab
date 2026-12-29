@@ -1,3 +1,7 @@
+import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY } from '../feature-flags/catalog'
+import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
+import { defaultSessionReentryPolicy } from './session-reentry-policy'
+import { ObservedMarketSchema } from './xenon-observed-market'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
@@ -68,6 +72,7 @@ import {
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
   v60PortfolioRiskPolicy,
+  v60EntryDriftPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
@@ -179,7 +184,7 @@ export const v59EquityPolicy = Object.freeze({
 })
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
 
-export const XENON_TRIPLE_RISK_FLAG_KEY = 'bayn_xenon_triple_risk_enabled' as const
+export const XENON_TRIPLE_RISK_FLAG_KEY = BAYN_XENON_TRIPLE_RISK_FLAG_KEY
 export const XENON_V60_BASELINE_RISK_MULTIPLIER = 1 as const
 export const XENON_V60_TRIPLE_RISK_MULTIPLIER = 3 as const
 export const XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS = 70 as const
@@ -233,6 +238,15 @@ export const v60EquityPolicy = Object.freeze({
   schemaVersion: 'bayn.v60-equity-policy.v1' as const,
   portfolioRisk: v60PortfolioRiskPolicy,
   scaledSizing: v60XenonScaledSizingPolicy,
+  admission: Object.freeze({ opening: 'VETO_ONLY', rolling: 'CONVICTION' } as const),
+  entryDrift: v60EntryDriftPolicy,
+  sessionReentry: defaultSessionReentryPolicy,
+  observedRanking: Object.freeze({
+    flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
+    defaultFlagEnabled: false,
+    selection: OBSERVED_P2_RANKING_CONFIG,
+    marketFacts: Object.freeze(Object.keys(ObservedMarketSchema.fields).sort()),
+  }),
 })
 export const v60EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy))
 

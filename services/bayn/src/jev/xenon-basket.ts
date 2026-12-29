@@ -13,7 +13,7 @@ import {
 } from '../strategy/xenon-intraday-core/signals'
 import { Result } from 'effect'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonVetoes, v60EquityPolicy } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
@@ -36,7 +36,9 @@ export const resolveV59XenonAdmissionMode = (input: {
   readonly protocol: Parameters<typeof usesXenonVetoes>[0]
   readonly tag: XenonOrderTag
 }): V59XenonAdmissionMode => {
-  if (input.tag.startsWith('P2_MID') && isV60PaperXenonProtocol(input.protocol)) return 'CONVICTION'
+  if (isV60PaperXenonProtocol(input.protocol)) {
+    return input.tag.startsWith('P2_MID') ? v60EquityPolicy.admission.rolling : v60EquityPolicy.admission.opening
+  }
   return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
 }
 

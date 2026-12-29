@@ -1,3 +1,4 @@
+import { v60EntryDriftPolicy } from './v47-equity-policy'
 import { describe, expect, test } from 'bun:test'
 import { Effect, Layer, Result } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -16,11 +17,7 @@ import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, 
 import { decideJevEntry } from './decision'
 import { entryCapacity } from './entry-capacity'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
-import {
-  isXenonMiddayContinuationPlan,
-  JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
-  v59EvidenceDriftP2ReversalPolicy,
-} from './entry-invalidation'
+import { isXenonMiddayContinuationPlan } from './entry-invalidation'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import {
   nativeJevBatchResult,
@@ -290,13 +287,10 @@ const entryLimitOf = (entry: NonNullable<Result.Result.Success<ReturnType<typeof
 }
 
 describe('v59/v60 PAPER entry feature flags', () => {
-  test('v59EvidenceDriftP2ReversalPolicy exposes the exact frozen contract values', () => {
-    expect(Object.isFrozen(v59EvidenceDriftP2ReversalPolicy)).toBe(true)
-    expect(v59EvidenceDriftP2ReversalPolicy).toEqual({
-      policyId: 'jev-v59-evidence-drift-p2-reversal.v1',
-      targetScope: 'v59_xenon',
-      maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
-      enforceSpreadImmuneChase: true,
+  test('v60EntryDriftPolicy exposes the exact frozen contract values', () => {
+    expect(Object.isFrozen(v60EntryDriftPolicy)).toBe(true)
+    expect(v60EntryDriftPolicy).toEqual({
+      maximumTightQuoteSpreadBps: 15,
       maximumChaseDriftBps: 10,
       reversalScope: 'xenon_p2_midday_only',
       maximumReversalDriftBps: 10,
