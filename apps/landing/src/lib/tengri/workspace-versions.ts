@@ -20,6 +20,8 @@ export function sourceRevision(value: unknown) {
 
 export const workspaceVersionsSchema = z.object({
   desktopRevision: revision,
+  runtimeEpoch: z.uuid().nullable().catch(null),
+  homeBindingSha256: digest,
   controllerRevision: revision,
   assignedGuestSha256: digest,
   defaultGuestSha256: digest,
@@ -29,9 +31,15 @@ export const workspaceVersionsSchema = z.object({
 
 export type WorkspaceVersions = z.infer<typeof workspaceVersionsSchema>
 
-export function readWorkspaceVersions(desktopRevision: unknown, versions?: Record<string, unknown> | null) {
+export function readWorkspaceVersions(
+  desktopRevision: unknown,
+  versions?: Record<string, unknown> | null,
+  runtimeEpoch?: string,
+) {
   return workspaceVersionsSchema.parse({
     desktopRevision,
+    runtimeEpoch,
+    homeBindingSha256: versions?.homeBindingSha256,
     controllerRevision: versions?.controllerRevision,
     assignedGuestSha256: versions?.assignedGuestSha256,
     defaultGuestSha256: versions?.defaultGuestSha256,

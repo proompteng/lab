@@ -279,8 +279,7 @@
   opacity: 1;
 }
 .void {
-  border-left: var(--gutter) solid #1d1e21;
-  background: repeating-linear-gradient(-45deg, transparent 0 4px, #252629 4px 5.5px), var(--cell);
+  background: #141416;
 }
 .cell[data-op] {
   --separator: #101012;

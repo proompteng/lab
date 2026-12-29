@@ -35,7 +35,12 @@ export const alpacaEntryProtectionMethod = (
 export type ProtectionOrderState =
   | { readonly _tag: 'Absent' }
   | { readonly _tag: 'Overlapping' }
-  | { readonly _tag: 'Orphaned'; readonly intentId: string; readonly bracketOwner: boolean }
+  | {
+      readonly _tag: 'Orphaned'
+      readonly intentId: string
+      readonly bracketOwner: boolean
+      readonly stopPartiallyFilled?: boolean
+    }
   | { readonly _tag: 'Unknown'; readonly intentId: string }
   | { readonly _tag: 'Canceling'; readonly intentId: string }
   | {
@@ -46,6 +51,7 @@ export type ProtectionOrderState =
       readonly stopPriceMicros: bigint
       readonly stopLimitPriceMicros: bigint
       readonly profitLimitPriceMicros: bigint | null
+      readonly stopPartiallyFilled?: boolean
     }
 
 export type ProtectedEntryState = { readonly _tag: 'Working'; readonly intentId: string } | { readonly _tag: 'Settled' }
@@ -91,11 +97,13 @@ export interface PositionProtectionObservation {
 /**
  * Single-exchange IEX quotes frequently widen one side past stop while Alpaca's already-armed consolidated
  * STOP_LIMIT/OCO/BRACKET remains valid. Only cancel healthy native broker protection for ProtectiveStop when
- * non-IEX evidence or the opposite side of the quote also crosses stop (indicating a genuine market break/gap).
+ * non-IEX evidence, the opposite side of the quote crossing stop, or a dual-source gap-through strictly past
+ * stopLimitPriceMicros (confirmed by BOTH fresh IEX executable side and broker consolidated mark) is observed.
  */
 export const armedNativeProtectionRequiresStopCancellation = (
   target: JevExitTarget,
   plan: FundedEntryExitPlan,
+  armedStopLimitPriceMicros?: bigint,
 ): boolean => {
   if (target.reason !== JevExitReason.ProtectiveStop) return true
   const trigger = target.evidence.trigger
@@ -111,19 +119,43 @@ export const armedNativeProtectionRequiresStopCancellation = (
     if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
   }
   const short = isShortExitPlan(plan)
-  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
-  if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return false
-  const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
-  const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
   const { portfolio } = target.evidence
-  return (
-    Result.isSuccess(oppositeMicros) &&
-    jevProtectiveStopCrossed(
-      oppositeMicros.success,
-      plan.levels,
-      portfolio.purpose === JevPurpose.Manage ? portfolio : undefined,
-    )
-  )
+  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
+  if (Number.isFinite(oppositeSize) && oppositeSize > 0) {
+    const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
+    const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
+    if (
+      Result.isSuccess(oppositeMicros) &&
+      jevProtectiveStopCrossed(
+        oppositeMicros.success,
+        plan.levels,
+        portfolio.purpose === JevPurpose.Manage ? portfolio : undefined,
+      )
+    ) {
+      return true
+    }
+  }
+  const stopLimitMicros =
+    armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
+      ? armedStopLimitPriceMicros
+      : BigInt(
+          portfolio.purpose === JevPurpose.Manage && portfolio.be30Command !== undefined
+            ? portfolio.be30Command.stopLimitPriceMicros
+            : plan.levels.stopLimitPriceMicros,
+        )
+  if (stopLimitMicros <= 0n) return false
+  const execSize = Number(short ? latest.ask_size : latest.bid_size)
+  if (!Number.isFinite(execSize) || execSize <= 0) return false
+  const execPrice = Number(short ? latest.ask_price : latest.bid_price)
+  const execMicros = priceNumberToMicros(execPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN')
+  if (Result.isFailure(execMicros)) return false
+  if (!(short ? execMicros.success > stopLimitMicros : execMicros.success < stopLimitMicros)) return false
+  const position = portfolio.brokerState.positions.find((entry) => entry.symbol === plan.levels.symbol)
+  if (position === undefined) return false
+  const qty = BigInt(position.quantityAtoms)
+  if (!(short ? qty < 0n : qty > 0n)) return false
+  const markMicros = BigInt(position.marketPriceMicros)
+  return markMicros > 0n && (short ? markMicros > stopLimitMicros : markMicros < stopLimitMicros)
 }
 
 type ProtectionEvent =
@@ -161,7 +193,11 @@ const nonViableProtection = (facts: PositionProtectionObservation, exposure: big
 const unconfirmedIexStop = (facts: PositionProtectionObservation): boolean =>
   !facts.exitDue &&
   facts.exitTarget !== undefined &&
-  !armedNativeProtectionRequiresStopCancellation(facts.exitTarget, facts.plan)
+  !armedNativeProtectionRequiresStopCancellation(
+    facts.exitTarget,
+    facts.plan,
+    facts.protection._tag === 'Armed' ? facts.protection.stopLimitPriceMicros : undefined,
+  )
 
 const coverageMatches = ({
   facts,
@@ -169,7 +205,7 @@ const coverageMatches = ({
   method,
 }: Extract<ProtectionEvent, { readonly type: 'OBSERVE' }>): boolean => {
   const { protection, plan, prices = plan.levels, verifiedRatchet } = facts
-  if (protection._tag !== 'Armed') return false
+  if (protection._tag !== 'Armed' || protection.stopPartiallyFilled === true) return false
   // A native group can retain fractional inventory after a partial fill even if new orders cannot use it.
   const methodMatches =
     protection.method === 'STOP_LIMIT'
@@ -226,6 +262,11 @@ export const positionProtectionMachine = setup({
     reanchorBracket: ({ event }) => {
       if (event.type !== 'OBSERVE') return false
       const { facts, exposure } = event
+      if (
+        (facts.protection._tag === 'Orphaned' || facts.protection._tag === 'Armed') &&
+        facts.protection.stopPartiallyFilled === true
+      )
+        return false
       return (
         facts.fillAnchored === true &&
         !exitRequested(facts) &&
@@ -364,8 +405,10 @@ export const selectProtectionCancelOrder = (open: readonly Order[], intentId: st
     const partial = BigInt(order.filledQuantityAtoms) > 0n || order.status === OrderStatus.PartiallyFilled
     const isStop = order.orderType === OrderType.StopLimit
     if (partial) return isStop ? 0 : 1
-    // When neither leg is partially filled, cancel the primary working LIMIT leg before a held STOP_LIMIT.
-    return isStop ? 3 : 2
+    // Prefer active working legs over Pending (e.g. PendingCancel/Held), then LIMIT before STOP_LIMIT.
+    const pending = order.status === OrderStatus.Pending
+    if (!pending) return isStop ? 3 : 2
+    return isStop ? 5 : 4
   }
   return candidates.reduce((best, candidate) => {
     const bestRank = rank(best)

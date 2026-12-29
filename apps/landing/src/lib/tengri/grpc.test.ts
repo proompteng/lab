@@ -1788,6 +1788,7 @@ describe('Tengri gRPC BFF transport', () => {
       assignedGuestSha256: 'b'.repeat(64),
       defaultGuestSha256: 'c'.repeat(64),
       guestReady: true,
+      homeBindingSha256: 'd'.repeat(64),
       activeRunPin: false,
     }
     const original = process.env.APP_SOURCE_REVISION
@@ -1795,15 +1796,18 @@ describe('Tengri gRPC BFF transport', () => {
     const reads = agentReads
     try {
       process.env.APP_SOURCE_REVISION = 'd'.repeat(40)
-      staleAgents.push({ ...runtimeAgent(agentId), nodeName: 'private node', versions })
+      const checkedEpoch = randomUUID()
+      staleAgents.push({ ...runtimeAgent(agentId), runtimeEpoch: checkedEpoch, nodeName: 'private node', versions })
       expect(await client.getWorkspaceVersions(identity, agentId, workspaceUid, signal)).toEqual({
         desktopRevision: 'd'.repeat(40),
+        runtimeEpoch: checkedEpoch,
         ...versions,
       })
       expect(agentReads).toBe(reads + 1)
       await expectFailure(client.getWorkspaceVersions(identity, agentId, randomUUID(), signal), { status: 409 })
       expect(await client.getWorkspaceVersions(identity, agentId, workspaceUid, signal)).toMatchObject({
         guestReady: null,
+        homeBindingSha256: null,
         activeRunPin: null,
       })
     } finally {

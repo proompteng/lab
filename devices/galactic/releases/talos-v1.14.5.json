@@ -1,5 +1,6 @@
 {
   "factory": "http://100.100.244.148:8081",
+  "factorySigningKeyDigest": "sha256:3124e9e3e2263c7e8267ceee136cfee612bd4bc1dfdf5ad9edcc1e16a0749dab",
   "signingIdentity": "https://github.com/proompteng/lab/.github/workflows/kata-firecracker-extension.yaml@refs/heads/main",
   "talosVersion": "v1.14.5",
   "catalog": "ghcr.io/proompteng/talos-extensions@sha256:81911bfda439ce07510ffb762f333e61a6c775154c11d6b25a78f73981eb9b77",
@@ -23,10 +24,10 @@
     "turin": {
       "talosAddress": "100.100.244.190",
       "architecture": "amd64",
-      "schematic": "cf3a3e88087d1ccb35a6aa3ebc4404bc7b66cd90f836bf66f42cea5b2854f0ca",
-      "indexDigest": "sha256:6c40806a54954f8f4683935f08a4c2809442ba464bffacca71224552afa5e1ff",
-      "platformDigest": "sha256:eb025319203d0b6e5a2fdeca687f84fc55f9ea14257aa465f671e5517fb0f5ca",
-      "factoryRequestId": "26fc7d9e-949a-4970-8718-03cc375575a9",
+      "schematic": "61b1dc4d116228679bc0ad06c347d1234c1f2f51e49c3d4917830f582dde9346",
+      "indexDigest": "sha256:5b25f6f8c5b8cd63f1362e57d05868632912efa462638f49e8d6e80565bbc570",
+      "platformDigest": "sha256:9dca1d390a21937a9cd6f9f5f103d4ab16e98496c97688e86cfbb63777a677c8",
+      "factoryRequestId": "99624aa2-b749-428d-99e9-f5095067df5d",
       "extensionDigests": [
         "sha256:95fda2db699ae61dd1ff2fe86c9e4aea83eb2a980047cab919a8194b2a277151",
         "sha256:ee78d32033545f84e199a22be50c774c58ca83feb7e6ff662d709742e5a97a99",
