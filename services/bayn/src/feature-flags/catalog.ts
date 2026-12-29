@@ -74,68 +74,34 @@ export type BaynFeatureFlagCatalogEntry = (typeof BAYN_FEATURE_FLAG_CATALOG)[num
 export type BaynFeatureFlagKey = BaynFeatureFlagCatalogEntry['flagKey']
 export type BaynFeatureFlagField = BaynFeatureFlagCatalogEntry['field']
 
-export type BaynFeatureFlagsSnapshot = {
-  readonly [K in BaynFeatureFlagField]: boolean
-}
+const snapshotFields = Object.fromEntries(
+  BAYN_FEATURE_FLAG_CATALOG.map(({ field }) => [field, Schema.Boolean]),
+) as Record<BaynFeatureFlagField, typeof Schema.Boolean>
 
-const optionalBoolean = Schema.optionalKey(Schema.Boolean)
-
-type BaynFeatureFlagsSchemaFields = {
-  readonly [K in BaynFeatureFlagField]: K extends 'xenonTripleRisk' ? typeof Schema.Boolean : typeof optionalBoolean
-}
-
-const buildSchemaFields = (): BaynFeatureFlagsSchemaFields => {
-  const fields: Record<string, typeof Schema.Boolean | typeof optionalBoolean> = {}
-  for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
-    fields[entry.field] = entry.field === 'xenonTripleRisk' ? Schema.Boolean : optionalBoolean
-  }
-  return fields as BaynFeatureFlagsSchemaFields
-}
-
-const ADDITIONAL_FLAG_COUNT = BAYN_FEATURE_FLAG_CATALOG.length - 1
-
-export const BaynFeatureFlagsSchema = Schema.Struct(buildSchemaFields()).check(
-  Schema.makeFilter(
-    (flags) => {
-      let presentAdditional = 0
-      for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
-        if (entry.field === 'xenonTripleRisk') continue
-        if (Object.hasOwn(flags, entry.field)) {
-          presentAdditional += 1
-        }
-      }
-      return presentAdditional === 0 || presentAdditional === ADDITIONAL_FLAG_COUNT
-    },
-    {
-      expected: 'either { xenonTripleRisk } or the complete 10-flag BaynFeatureFlags snapshot',
-    },
-  ),
-)
-
+export const BaynFeatureFlagsSchema = Schema.Struct(snapshotFields)
 export type BaynFeatureFlags = typeof BaynFeatureFlagsSchema.Type
 
 const fieldByFlagKey = new Map<BaynFeatureFlagKey, BaynFeatureFlagField>(
   BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.flagKey, entry.field]),
 )
 
-const buildSnapshot = (read: (entry: BaynFeatureFlagCatalogEntry) => boolean): BaynFeatureFlagsSnapshot => {
+const buildSnapshot = (read: (entry: BaynFeatureFlagCatalogEntry) => boolean): BaynFeatureFlags => {
   const snapshot: Partial<Record<BaynFeatureFlagField, boolean>> = {}
   for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
     snapshot[entry.field] = read(entry)
   }
-  return Object.freeze(snapshot as BaynFeatureFlagsSnapshot)
+  return Object.freeze(snapshot as BaynFeatureFlags)
 }
 
-export const defaultBaynFeatureFlags: BaynFeatureFlagsSnapshot = buildSnapshot((entry) => entry.defaultValue)
+export const defaultBaynFeatureFlags: BaynFeatureFlags = buildSnapshot((entry) => entry.defaultValue)
 
-export const resolveBaynFeatureFlagsOverride = (partial?: Partial<BaynFeatureFlags>): BaynFeatureFlagsSnapshot => {
+export const resolveBaynFeatureFlagsOverride = (partial?: Partial<BaynFeatureFlags>): BaynFeatureFlags => {
   if (partial === undefined) return defaultBaynFeatureFlags
   return buildSnapshot((entry) => partial[entry.field] ?? entry.defaultValue)
 }
 
-export const baynFeatureFlagsFromEvaluations = (
-  values: ReadonlyMap<BaynFeatureFlagKey, boolean>,
-): BaynFeatureFlagsSnapshot => buildSnapshot((entry) => values.get(entry.flagKey) ?? entry.defaultValue)
+export const baynFeatureFlagsFromEvaluations = (values: ReadonlyMap<BaynFeatureFlagKey, boolean>): BaynFeatureFlags =>
+  buildSnapshot((entry) => values.get(entry.flagKey) ?? entry.defaultValue)
 
 export const featureFlagValueFromSnapshot = (flags: BaynFeatureFlags, flagKey: BaynFeatureFlagKey): boolean => {
   const field = fieldByFlagKey.get(flagKey)

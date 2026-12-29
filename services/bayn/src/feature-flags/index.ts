@@ -10,7 +10,6 @@ export {
   type BaynFeatureFlagField,
   type BaynFeatureFlagKey,
   type BaynFeatureFlags,
-  type BaynFeatureFlagsSnapshot,
 } from './catalog'
 export {
   FliptEvaluationError,

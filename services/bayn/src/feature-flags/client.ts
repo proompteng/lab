@@ -8,7 +8,6 @@ import {
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlagKey,
   type BaynFeatureFlags,
-  type BaynFeatureFlagsSnapshot,
 } from './catalog'
 
 export type FliptFetch = (input: string, init: RequestInit) => Promise<Response>
@@ -30,11 +29,11 @@ export class FliptEvaluationError extends Data.TaggedError('FliptEvaluationError
 
 export interface FeatureFlagsClient {
   readonly evaluateBoolean: (flagKey: BaynFeatureFlagKey) => Effect.Effect<boolean>
-  readonly snapshot: Effect.Effect<BaynFeatureFlagsSnapshot>
+  readonly snapshot: Effect.Effect<BaynFeatureFlags>
 }
 
 interface CachedFeatureFlagsSnapshot {
-  readonly flags: BaynFeatureFlagsSnapshot
+  readonly flags: BaynFeatureFlags
   readonly expiresAtMs: number
 }
 
@@ -224,7 +223,7 @@ export const makeBaynFeatureFlagsService = (
       { concurrency: FLIPT_EVALUATION_CONCURRENCY },
     ).pipe(Effect.map((entries) => baynFeatureFlagsFromEvaluations(new Map(entries))))
 
-    const snapshot: Effect.Effect<BaynFeatureFlagsSnapshot> = Effect.gen(function* () {
+    const snapshot: Effect.Effect<BaynFeatureFlags> = Effect.gen(function* () {
       if (config.cacheTtlMs <= 0) {
         return yield* evaluateAll
       }

@@ -484,8 +484,8 @@ describe('Bayn feature flags client and service', () => {
     const absent = await Effect.runPromise(readBaynFeatureFlagsSnapshot)
     expect(absent).toEqual(defaultBaynFeatureFlags)
 
-    const legacyOverride: BaynFeatureFlags = { xenonTripleRisk: false }
-    expect(resolveBaynFeatureFlagsOverride(legacyOverride)).toEqual(defaultBaynFeatureFlags)
+    const disabledOverride: Partial<BaynFeatureFlags> = { xenonTripleRisk: false }
+    expect(resolveBaynFeatureFlagsOverride(disabledOverride)).toEqual(defaultBaynFeatureFlags)
 
     const overrides: Partial<BaynFeatureFlags> = { xenonTripleRisk: true, xenonWinnerHoldExtension: true }
     const staticResult = await Effect.runPromise(

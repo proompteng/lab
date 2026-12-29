@@ -12,7 +12,6 @@ import {
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlagField,
   type BaynFeatureFlagKey,
-  type BaynFeatureFlags,
 } from './catalog'
 
 const FliptFlagSchema = Schema.Struct({
@@ -66,7 +65,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
   test('catalog defines the exact 10 fail-closed flags matching BaynFeatureFlags schema and excludes 4 retired flags', () => {
     expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(10)
     expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, entry.flagKey] as const)).toEqual(
-      EXPECTED_CATALOG_PAIRS,
+      [...EXPECTED_CATALOG_PAIRS],
     )
 
     const fields: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.field)
@@ -94,7 +93,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     expect(Schema.is(BaynFeatureFlagsSchema)(defaultBaynFeatureFlags)).toBe(true)
   })
 
-  test('BaynFeatureFlagsSchema strictly decodes full 10-key and legacy #17811 1-key snapshots without injecting keys', () => {
+  test('requires one complete, typed snapshot when any flag is recorded', () => {
     const fullOff = decodeFlagsStrict(defaultBaynFeatureFlags)
     expect(Result.isSuccess(fullOff)).toBe(true)
     if (Result.isSuccess(fullOff)) {
@@ -113,16 +112,9 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       expect(fullMixed.success).toEqual(mixedSnapshot)
     }
 
-    for (const legacyValue of [false, true] as const) {
-      const legacy = decodeFlagsStrict({ xenonTripleRisk: legacyValue })
-      expect(Result.isSuccess(legacy)).toBe(true)
-      if (Result.isSuccess(legacy)) {
-        expect(Object.keys(legacy.success)).toEqual(['xenonTripleRisk'])
-        expect(legacy.success).toEqual({ xenonTripleRisk: legacyValue })
-      }
-    }
-
     const invalidShapes: ReadonlyArray<unknown> = [
+      { xenonTripleRisk: false },
+      { xenonTripleRisk: true },
       {},
       { xenonWinnerHoldExtension: true },
       { xenonTripleRisk: false, xenonWinnerHoldExtension: true },
@@ -140,20 +132,12 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     }
   })
 
-  test('hasEnabledBaynFeatureFlag and featureFlagValueFromSnapshot support full 10-key and legacy #17811 callsites', () => {
-    const legacyOff: BaynFeatureFlags = { xenonTripleRisk: false }
-    const legacyOn: BaynFeatureFlags = { xenonTripleRisk: true }
-
+  test('isolates the value of each evaluated flag', () => {
     expect(hasEnabledBaynFeatureFlag(undefined)).toBe(false)
-    expect(hasEnabledBaynFeatureFlag(legacyOff)).toBe(false)
-    expect(hasEnabledBaynFeatureFlag(legacyOn)).toBe(true)
     expect(hasEnabledBaynFeatureFlag(defaultBaynFeatureFlags)).toBe(false)
 
     for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
-      const expectedLegacy = entry.field === 'xenonTripleRisk'
-      expect(featureFlagValueFromSnapshot(legacyOff, entry.flagKey)).toBe(false)
-      expect(featureFlagValueFromSnapshot(legacyOn, entry.flagKey)).toBe(expectedLegacy)
-
+      expect(featureFlagValueFromSnapshot(defaultBaynFeatureFlags, entry.flagKey)).toBe(false)
       const onlyThisEnabled = resolveBaynFeatureFlagsOverride({ [entry.field]: true })
       expect(hasEnabledBaynFeatureFlag(onlyThisEnabled)).toBe(true)
       expect(featureFlagValueFromSnapshot(onlyThisEnabled, entry.flagKey)).toBe(true)
