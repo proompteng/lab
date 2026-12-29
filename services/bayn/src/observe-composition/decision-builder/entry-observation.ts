@@ -6,6 +6,7 @@ import { marketCalendarQueryFromSession } from '../../cycle/runner/calendar-deci
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
 import { OperationalError, operationalError } from '../../errors'
 import { Authority } from '../../execution/contracts'
+import { equityShortIsEligible } from '../../execution/equity-short'
 import {
   bindCycleExecutionSession,
   type ExecutionSessionBinding,
@@ -42,7 +43,7 @@ import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy }
 import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
-import { protectedEntryExpiresAtMs } from '../../strategy/runtime-decision'
+import { protectedEntryExpiresAtMs, protectedEntryShortEligibility } from '../../strategy/runtime-decision'
 import { accountTradingDate, currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { CandidateObservationStore } from '../candidate-observation'
 import type { EntryObservation } from '../entry-observation'
@@ -661,7 +662,10 @@ export const compileObserveStrategyDecision = <R>(
             ),
           )
     const evaluatedAt = yield* currentUtcInstant
-    if (Date.parse(evaluatedAt) >= Math.min(sourceExpiresAt, admissionExpiresAt))
+    if (
+      Date.parse(evaluatedAt) >= Math.min(sourceExpiresAt, admissionExpiresAt) ||
+      brokerHeadroomExhaustedAt(Date.parse(evaluatedAt))
+    )
       return yield* new JevAwaitingEvidence({
         message: 'Jev evidence or entry admission expired before fresh reconciliation and pricing completed',
         readiness:
@@ -675,14 +679,37 @@ export const compileObserveStrategyDecision = <R>(
     if (pricingQuery !== undefined) {
       const evaluatedAtMs = Date.parse(evaluatedAt)
       for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
-        if (entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS) continue
         const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - evaluatedAtMs
-        if (remainingQuoteTtlMs < MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS) {
+        const requiredHeadroomMs =
+          entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
+            ? 1
+            : MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
+        if (remainingQuoteTtlMs < requiredHeadroomMs) {
           return yield* new JevAwaitingEvidence({
-            message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS}ms)`,
+            message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${requiredHeadroomMs}ms)`,
             readiness: DecisionReadinessReason.SnapshotStale,
           })
         }
+      }
+    }
+    const maxShortEligibilityAgeMs = Math.min(15_000, input.policy.maxBrokerStateAgeMs, input.policy.maxMarketDataAgeMs)
+    const shortEligibilityBySymbol = protectedEntryShortEligibility(decision)
+    for (const symbol of decision.selectedSymbols) {
+      const plan = decision.exitPolicy.plans[symbol]
+      if (plan === undefined || !isShortExitPlan(plan)) continue
+      if (
+        !equityShortIsEligible(
+          shortEligibilityBySymbol[symbol],
+          reconciliation.brokerState.account.accountId,
+          symbol,
+          evaluatedAt,
+          maxShortEligibilityAgeMs,
+        )
+      ) {
+        return yield* new JevAwaitingEvidence({
+          message: `Jev short target ${symbol} eligibility expired before execution pricing completed`,
+          readiness: DecisionReadinessReason.InferenceExpired,
+        })
       }
     }
     return {
