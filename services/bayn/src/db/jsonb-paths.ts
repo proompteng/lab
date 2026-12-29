@@ -129,6 +129,7 @@ export const ClosureDocumentPaths = {
   strategyProtocolMaximumQuoteAgeMs: ['document', 'strategyDecision', 'evidence', 'protocol', 'maximumQuoteAgeMs'],
   strategyDecisionHash: ['document', 'bindings', 'strategyDecisionHash'],
   firstDeltaRiskDecisionId: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'decisionId'],
+  firstDeltaRiskDecisionExpiresAt: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'expiresAt'],
   maximumInputAgeMs: ['document', 'plannerInput', 'maximumInputAgeMs'],
   protectionClose: ['document', 'plannerInput', 'protectionClose'],
   protectionCloseProofId: ['document', 'plannerInput', 'protectionClose', 'proofId'],

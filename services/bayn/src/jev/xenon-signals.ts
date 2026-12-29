@@ -317,6 +317,27 @@ export const countPriorRollingP2Baskets = (input: {
   return Result.succeed(buckets.size)
 }
 
+export const xenonDecisionWindow = (
+  manifest: XenonObservation['snapshot']['manifest'],
+  protocol: XenonObservation['protocol'],
+  graceMinutes: XenonGraceMinutes,
+) => {
+  const { calendar, sessionDate } = manifest
+  const session = isContinuousMarket(calendar)
+    ? undefined
+    : regularEquitySessions(calendar).find((day) => day.date === sessionDate)
+  if (session === undefined || session.openAt !== manifest.rangeStartAt)
+    return invalid('Xenon requires the regular equity session from open')
+
+  const open = Date.parse(session.openAt)
+  const totalMinutes = (Date.parse(session.closeAt) - open) / 60_000
+  const minute = (Date.parse(manifest.rangeEndAt) - open) / 60_000 - 1
+  if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
+    return invalid('Invalid Xenon completed minute')
+  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
+  return Result.succeed({ session, open, totalMinutes, minute, originatingMinute })
+}
+
 const evaluateXenonPlan = (
   { snapshot: { manifest, bars }, portfolio, xenonHistory, xenonFilledSymbols = [], protocol }: XenonObservation,
   options?: XenonSignalOptions,
@@ -331,19 +352,10 @@ const evaluateXenonPlan = (
   JevContractError
 > => {
   const graceMinutes: XenonGraceMinutes = options?.graceMinutes ?? 0
-  const { calendar, sessionDate } = manifest
-  const session = isContinuousMarket(calendar)
-    ? undefined
-    : regularEquitySessions(calendar).find((day) => day.date === sessionDate)
-  if (session === undefined || session.openAt !== manifest.rangeStartAt)
-    return invalid('Xenon requires the regular equity session from open')
-
-  const open = Date.parse(session.openAt)
-  const totalMinutes = (Date.parse(session.closeAt) - open) / 60_000
-  const minute = (Date.parse(manifest.rangeEndAt) - open) / 60_000 - 1
-  if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
-    return invalid('Invalid Xenon completed minute')
-  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
+  const { sessionDate } = manifest
+  const window = xenonDecisionWindow(manifest, protocol, graceMinutes)
+  if (Result.isFailure(window)) return Result.fail(window.failure)
+  const { session, open, totalMinutes, minute, originatingMinute } = window.success
   if (originatingMinute === null)
     return Result.succeed({
       orders: [],

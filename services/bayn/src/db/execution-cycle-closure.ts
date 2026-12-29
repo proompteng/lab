@@ -62,6 +62,10 @@ export interface ExecutionCycleClosureStoreShape {
   readonly stageProtectionClose?: (
     closure: ExecutionCycleClosure,
   ) => Effect.Effect<boolean, ExecutionCycleClosureStoreError>
+  readonly readStagedProtectionClose?: (
+    proofId: string,
+    cycleId: string,
+  ) => Effect.Effect<Option.Option<ExecutionCycleClosure>, ExecutionCycleClosureStoreError>
   readonly bind: (
     closure: ExecutionCycleClosure,
   ) => Effect.Effect<ExecutionCycleClosure, ExecutionCycleClosureStoreError>
