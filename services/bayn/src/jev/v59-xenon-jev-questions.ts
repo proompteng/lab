@@ -91,3 +91,5 @@ export {
   type V59XenonAdmissionMode,
   type V59XenonFilterDecision,
 } from './v59-xenon-filter'
+
+export { PeerContextSchema, type XenonPeerContext } from './xenon-peer-context'

@@ -20,6 +20,7 @@ import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { PeerContextSchema } from './xenon-peer-context'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
 import {
   buildV59XenonJevRequestCompact,
@@ -48,6 +49,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
     marketContext: Schema.optionalKey(MarketContextSchema),
     tapeContext: Schema.optionalKey(TapeContextSchema),
+    peerContext: Schema.optionalKey(PeerContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -124,7 +126,11 @@ const extractXenonChartParameters = (
     if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
     }
-    if (context.featureInputs.marketContext !== undefined || context.featureInputs.tapeContext !== undefined) {
+    if (
+      context.featureInputs.marketContext !== undefined ||
+      context.featureInputs.tapeContext !== undefined ||
+      context.featureInputs.peerContext !== undefined
+    ) {
       if (context.featureInputs.observedMarket === undefined)
         return yield* Result.fail(
           new JevContractError({ message: 'Market context requires an observed V60 PAPER entry' }),

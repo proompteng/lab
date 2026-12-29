@@ -8,6 +8,7 @@ import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { MarketContextSchema } from './xenon-market-context'
 import { TapeContextSchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
+import { PeerContextSchema } from './xenon-peer-context'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -241,6 +242,7 @@ export interface XenonFeatureInputs {
   readonly observedMarket?: typeof ObservedMarketSchema.Type
   readonly marketContext?: typeof MarketContextSchema.Type
   readonly tapeContext?: typeof TapeContextSchema.Type
+  readonly peerContext?: typeof PeerContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -333,6 +335,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
     marketContext: Schema.optionalKey(MarketContextSchema),
     tapeContext: Schema.optionalKey(TapeContextSchema),
+    peerContext: Schema.optionalKey(PeerContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -386,6 +389,7 @@ export const buildXenonCandidateState = (
         ...(input.observedMarket === undefined ? {} : { observedMarket: input.observedMarket }),
         ...(input.marketContext === undefined ? {} : { marketContext: input.marketContext }),
         ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
+        ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
       },
     }
     return yield* Schema.decodeUnknownResult(
