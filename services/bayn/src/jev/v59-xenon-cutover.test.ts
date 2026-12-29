@@ -34,9 +34,8 @@ import {
 } from './batch'
 import { JevClient } from './client'
 import { JevFailure } from './contract'
-import { decideJevEntry, isOwnedJevEntryTarget, selectJevEntryCandidates } from './decision'
+import { decideJevEntry, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
-import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, makeOwnedJevObservation, ownJevObservation } from './observation'
@@ -47,6 +46,7 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV60Document,
   decodeJevProtocol,
   jevBehaviorHash,
   retainedVetoV59Document,
@@ -80,7 +80,7 @@ import { JevBatchPlanVersion } from './batch'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 
 const makeV59Fixture = (options?: {
-  readonly protocolDocument?: typeof candidateJevProtocolV59Document
+  readonly protocolDocument?: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document
   readonly blockedOpening?: boolean
   readonly staleQuote?: string
   readonly missingQuote?: string
@@ -1448,95 +1448,25 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(originatingXenonDecisionMinute(180, 2, candidateJevProtocolV59Document, 390)).toBe(180)
   })
 
-  test('SINGLE_LEG_PER_WINDOW promotes next Jev-admitted P2_MID leg on veto/unfunded and blocks stacking after fill', async () => {
-    const flat = makeV59Fixture({ minute: 45, previousBucket: true })
-    const flatBatch = await runV59BatchWithStubClient(flat, (_, request) => Effect.succeed(makeV59Response(request)))
-    const evidence = {
-      observation: flat.observation.payload,
-      batchPlan: JSON.parse(JSON.stringify(flatBatch.plan)) as typeof flatBatch.plan,
-      batchResult: flatBatch.batchResult,
-      decidedAt: flatBatch.decidedAt,
-    }
-    const control = Result.getOrThrow(decideJevEntry(evidence))
-    const featureFlags = resolveBaynFeatureFlagsOverride({ xenonP2SingleLegPerWindow: true })
-    const singleLeg = Result.getOrThrow(decideJevEntry(evidence, { featureFlags }))
-    expect(control.selectedSymbols).toHaveLength(1)
-    const firstSym = control.selectedSymbols[0]!
-    expect(singleLeg.schemaVersion).toBe('bayn.jev-entry-target.v7')
-    expect(singleLeg).toMatchObject({ featureFlags })
-    expect(singleLeg.selectedSymbols).toEqual([firstSym])
-    expect(isOwnedJevEntryTarget(control)).toBe(true)
-    expect(isOwnedJevEntryTarget(singleLeg)).toBe(true)
-
-    // Vetoing the first P2_MID leg promotes the next Jev-admitted leg (consequential Jev decision)
-    const vetoBatch = await runV59BatchWithStubClient(flat, (symbol, request) =>
-      Effect.succeed(makeV59Response(request, symbol === firstSym ? { chartIdentifiable: 0.05 } : undefined)),
+  test('v59 keeps baseline default admission while v60 enforces drift and P2_MID reversals without a flag', async () => {
+    const p2V59Fixture = makeV59Fixture({ minute: 180, shortAllowed: false, previousBucket: true })
+    const p2V59Batch = await runV59BatchWithStubClient(p2V59Fixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
     )
-    const vetoSingleLeg = Result.getOrThrow(
-      decideJevEntry(
-        {
-          observation: flat.observation.payload,
-          batchPlan: JSON.parse(JSON.stringify(vetoBatch.plan)) as typeof vetoBatch.plan,
-          batchResult: vetoBatch.batchResult,
-          decidedAt: vetoBatch.decidedAt,
-        },
-        { featureFlags },
-      ),
+    const p2V59Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2V59Fixture.observation.payload,
+        batchPlan: p2V59Batch.plan,
+        batchResult: p2V59Batch.batchResult,
+        decidedAt: p2V59Batch.decidedAt,
+      }),
     )
-    expect(vetoSingleLeg.selectedSymbols).toHaveLength(1)
-    expect(vetoSingleLeg.selectedSymbols[0]).not.toBe(firstSym)
-    expect(vetoSingleLeg.entryPlanRejections[firstSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
-
-    // When the first P2_MID leg fails quote/funding, fixed-point loop promotes the next Jev-admitted funded leg
-    const unfunded = makeV59Fixture({ minute: 45, previousBucket: true, missingQuote: firstSym })
-    const unfundedBatch = await runV59BatchWithStubClient(unfunded, (_, request) =>
-      Effect.succeed(makeV59Response(request)),
-    )
-    const unfundedSingleLeg = Result.getOrThrow(
-      decideJevEntry(
-        {
-          observation: unfunded.observation.payload,
-          batchPlan: JSON.parse(JSON.stringify(unfundedBatch.plan)) as typeof unfundedBatch.plan,
-          batchResult: unfundedBatch.batchResult,
-          decidedAt: unfundedBatch.decidedAt,
-        },
-        { featureFlags },
-      ),
-    )
-    expect(unfundedSingleLeg.selectedSymbols).toHaveLength(1)
-    expect(unfundedSingleLeg.selectedSymbols[0]).not.toBe(firstSym)
-
-    // Once the first P2_MID leg is filled (minute 46 grace tick), active v59 stacks the next leg while
-    // SINGLE_LEG_PER_WINDOW blocks stacking without altering active v59 identity.
-    const stacked = makeV59Fixture({
-      minute: 46,
+    const p2Fixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      minute: 180,
+      shortAllowed: false,
       previousBucket: true,
-      filledSymbol: firstSym,
-      filledSide: 'LONG',
     })
-    const stackedBatch = await runV59BatchWithStubClient(stacked, (_, request) =>
-      Effect.succeed(makeV59Response(request)),
-    )
-    const stackedEvidence = {
-      observation: stacked.observation.payload,
-      batchPlan: JSON.parse(JSON.stringify(stackedBatch.plan)) as typeof stackedBatch.plan,
-      batchResult: stackedBatch.batchResult,
-      decidedAt: stackedBatch.decidedAt,
-    }
-    const stackedControl = Result.getOrThrow(decideJevEntry(stackedEvidence))
-    const stackedSingleLeg = Result.getOrThrow(decideJevEntry(stackedEvidence, { featureFlags }))
-    expect(stackedControl.selectedSymbols).toHaveLength(1)
-    expect(stackedControl.selectedSymbols[0]).not.toBe(firstSym)
-    expect(stackedSingleLeg.selectedSymbols).toEqual([])
-    expect(stackedSingleLeg.entryPlanRejections[stackedControl.selectedSymbols[0]!]).toBe(
-      'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
-    )
-    expect(isOwnedJevEntryTarget(stackedSingleLeg)).toBe(true)
-  })
-
-  test('v59 keeps baseline default admission while jevEntryEvidenceDriftGuard flag enforces drift and P2_MID reversals', async () => {
-    const driftFlags = resolveBaynFeatureFlagsOverride({ jevEntryEvidenceDriftGuard: true })
-    const p2Fixture = makeV59Fixture({ minute: 180, shortAllowed: false, previousBucket: true })
     const p2Batch = await runV59BatchWithStubClient(p2Fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
     const p2Target = Result.getOrThrow(
       decideJevEntry({
@@ -1547,10 +1477,11 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       }),
     )
     const p2Sym = p2Target.selectedSymbols[0]!
+    expect(p2V59Target.selectedSymbols[0]).toBe(p2Sym)
     expect(p2Target.exitPolicy.plans[p2Sym]?.levels.source).toMatchObject({ setup: 'XENON_V2D' })
     const p2BaseQuote = p2Fixture.snapshot.latestQuotes[p2Sym]!
 
-    // 1. P2_MID post-observation tight-quote reversal (-11.2bp on ~8.5bp spread): default admits, flag rejects.
+    // 1. P2_MID post-observation tight-quote reversal (-11.2bp on ~8.5bp spread): v59 admits, v60 rejects by default.
     const p2ObsSnapshot = {
       ...p2Fixture.snapshot,
       latestQuotes: {
@@ -1568,8 +1499,8 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         trade.symbol === p2Sym ? { ...trade, price: 100.0875 } : trade,
       ),
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, p2ObsSnapshot, p2ReversedPricing))).toBe(true)
-    const revGuarded = compileJevEntry(p2Target, p2ObsSnapshot, p2ReversedPricing, { featureFlags: driftFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, p2ObsSnapshot, p2ReversedPricing))).toBe(true)
+    const revGuarded = compileJevEntry(p2Target, p2ObsSnapshot, p2ReversedPricing)
     expect(Result.isFailure(revGuarded)).toBe(true)
     if (Result.isFailure(revGuarded)) {
       expect(revGuarded.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -1579,7 +1510,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       }
     }
 
-    // 2. P2_MID delayed-observation signal-bar reversal (0bp obs->pricing drift, -12.0bp below bar close): default admits, flag rejects.
+    // 2. P2_MID delayed-observation signal-bar reversal (0bp obs->pricing drift, -12.0bp below bar close): v59 admits, v60 rejects.
     const p2DelayedSnapshot = {
       ...p2Fixture.snapshot,
       latestQuotes: {
@@ -1588,8 +1519,8 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       },
       trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.08 } : trade)),
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, p2DelayedSnapshot, p2DelayedSnapshot))).toBe(true)
-    const barRevGuarded = compileJevEntry(p2Target, p2DelayedSnapshot, p2DelayedSnapshot, { featureFlags: driftFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, p2DelayedSnapshot, p2DelayedSnapshot))).toBe(true)
+    const barRevGuarded = compileJevEntry(p2Target, p2DelayedSnapshot, p2DelayedSnapshot)
     expect(Result.isFailure(barRevGuarded)).toBe(true)
     if (Result.isFailure(barRevGuarded)) {
       expect(barRevGuarded.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -1599,7 +1530,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       }
     }
 
-    // 3. Wide-spread trade-anchored chase (+12bp): default admits, flag rejects.
+    // 3. Wide-spread trade-anchored chase (+12bp): v59 admits, v60 rejects.
     const wideChaseObs = {
       ...p2Fixture.snapshot,
       latestQuotes: {
@@ -1616,8 +1547,8 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       },
       trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.32 } : trade)), // +12.0bp chase
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, wideChaseObs, wideChasePricing))).toBe(true)
-    const wideChaseGuarded = compileJevEntry(p2Target, wideChaseObs, wideChasePricing, { featureFlags: driftFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, wideChaseObs, wideChasePricing))).toBe(true)
+    const wideChaseGuarded = compileJevEntry(p2Target, wideChaseObs, wideChasePricing)
     expect(Result.isFailure(wideChaseGuarded)).toBe(true)
     if (Result.isFailure(wideChaseGuarded)) {
       expect(wideChaseGuarded.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -1627,18 +1558,33 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       }
     }
 
-    // 4. Wide-IEX trade-anchored entry with small fresh-trade drift (+3.4bp): admitted by both.
+    // 4. Wide-IEX trade-anchored entry with small fresh-trade drift (+3.4bp): admitted by both v59 and v60.
     const wideOkPricing = {
       ...wideChaseObs,
       trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.234 } : trade)),
     }
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, wideChaseObs, wideOkPricing))).toBe(true)
     expect(Result.isSuccess(compileJevEntry(p2Target, wideChaseObs, wideOkPricing))).toBe(true)
-    expect(Result.isSuccess(compileJevEntry(p2Target, wideChaseObs, wideOkPricing, { featureFlags: driftFlags }))).toBe(
-      true,
-    )
 
-    // 5. Opening sleeve (F1/F3 at minute 1) pullback (-15bp reversal): admitted by both.
-    const openFixture = makeV59Fixture({ minute: 1, shortAllowed: false, previousBucket: true })
+    // 5. Opening sleeve (F1/F3 at minute 1) pullback (-15bp reversal): admitted by both v59 and v60.
+    const openV59Fixture = makeV59Fixture({ minute: 1, shortAllowed: false, previousBucket: true })
+    const openV59Batch = await runV59BatchWithStubClient(openV59Fixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const openV59Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: openV59Fixture.observation.payload,
+        batchPlan: openV59Batch.plan,
+        batchResult: openV59Batch.batchResult,
+        decidedAt: openV59Batch.decidedAt,
+      }),
+    )
+    const openFixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      minute: 1,
+      shortAllowed: false,
+      previousBucket: true,
+    })
     const openBatch = await runV59BatchWithStubClient(openFixture, (_symbol, req) =>
       Effect.succeed(makeV59Response(req)),
     )
@@ -1669,12 +1615,10 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         trade.symbol === openSym ? { ...trade, price: 100.05 } : trade,
       ),
     }
+    expect(Result.isSuccess(compileJevEntry(openV59Target, openObs, openPullback))).toBe(true)
     expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback))).toBe(true)
-    expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback, { featureFlags: driftFlags }))).toBe(
-      true,
-    )
 
-    // 6. Tight-quote adverse chase (+12bp ask chase): rejected by both default and flag.
+    // 6. Tight-quote adverse chase (+12bp ask chase): rejected by both v59 and v60.
     const tightChasePricing = {
       ...p2ObsSnapshot,
       latestQuotes: {
@@ -1682,18 +1626,16 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         [p2Sym]: { ...p2BaseQuote, bidPrice: 100.31, askPrice: 100.33 }, // ~2bp spread, +12bp ask chase
       },
     }
-    const tightChaseControl = compileJevEntry(p2Target, p2ObsSnapshot, tightChasePricing)
+    const tightChaseControl = compileJevEntry(p2V59Target, p2ObsSnapshot, tightChasePricing)
     expect(Result.isFailure(tightChaseControl)).toBe(true)
     if (Result.isFailure(tightChaseControl)) {
       expect(tightChaseControl.failure).toMatchObject({
         message: expect.stringContaining('Xenon entry quote drift'),
       })
     }
-    expect(
-      Result.isFailure(compileJevEntry(p2Target, p2ObsSnapshot, tightChasePricing, { featureFlags: driftFlags })),
-    ).toBe(true)
+    expect(Result.isFailure(compileJevEntry(p2Target, p2ObsSnapshot, tightChasePricing))).toBe(true)
 
-    // 7. Protective stop crossed on v59: rejected by both default and flag.
+    // 7. Protective stop crossed: rejected by both v59 and v60.
     const p2Plan = p2Target.exitPolicy.plans[p2Sym]!
     const stopPrice = Number(p2Plan.levels.stopPriceMicros) / 1_000_000
     const stopCrossedPricing = {
@@ -1703,27 +1645,37 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         [p2Sym]: { ...p2BaseQuote, bidPrice: stopPrice - 0.02, askPrice: stopPrice },
       },
     }
+    expect(Result.isFailure(compileJevEntry(p2V59Target, p2ObsSnapshot, stopCrossedPricing))).toBe(true)
     expect(Result.isFailure(compileJevEntry(p2Target, p2ObsSnapshot, stopCrossedPricing))).toBe(true)
-    expect(
-      Result.isFailure(compileJevEntry(p2Target, p2ObsSnapshot, stopCrossedPricing, { featureFlags: driftFlags })),
-    ).toBe(true)
 
-    // 8. Wide-spread trade-anchored entry with missing fresh trade: rejected by both default and flag.
+    // 8. Wide-spread trade-anchored entry with missing fresh trade: rejected by both v59 and v60.
     const missingTradeSnapshot = {
       ...wideChaseObs,
       trades: wideChaseObs.trades.filter((trade) => trade.symbol !== p2Sym),
     }
+    expect(Result.isFailure(compileJevEntry(p2V59Target, missingTradeSnapshot, missingTradeSnapshot))).toBe(true)
     expect(Result.isFailure(compileJevEntry(p2Target, missingTradeSnapshot, missingTradeSnapshot))).toBe(true)
-    expect(
-      Result.isFailure(
-        compileJevEntry(p2Target, missingTradeSnapshot, missingTradeSnapshot, { featureFlags: driftFlags }),
-      ),
-    ).toBe(true)
   })
 
-  test('jevEntryEvidenceDriftGuard anchors P2_MID grace-window signal-bar reversal checks to the originating decision minute', async () => {
-    const driftFlags = resolveBaynFeatureFlagsOverride({ jevEntryEvidenceDriftGuard: true })
-    const p2GraceFixture = makeV59Fixture({ minute: 181, shortAllowed: false, previousBucket: true })
+  test('v60 anchors P2_MID grace-window signal-bar reversal checks to the originating decision minute by default', async () => {
+    const p2V59GraceFixture = makeV59Fixture({ minute: 181, shortAllowed: false, previousBucket: true })
+    const p2V59GraceBatch = await runV59BatchWithStubClient(p2V59GraceFixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const p2V59GraceTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2V59GraceFixture.observation.payload,
+        batchPlan: p2V59GraceBatch.plan,
+        batchResult: p2V59GraceBatch.batchResult,
+        decidedAt: p2V59GraceBatch.decidedAt,
+      }),
+    )
+    const p2GraceFixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      minute: 181,
+      shortAllowed: false,
+      previousBucket: true,
+    })
     const p2GraceBatch = await runV59BatchWithStubClient(p2GraceFixture, (_symbol, req) =>
       Effect.succeed(makeV59Response(req)),
     )
@@ -1756,8 +1708,8 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         trade.symbol === p2GraceSym ? { ...trade, price: 100.0 } : trade,
       ),
     }
-    expect(Result.isSuccess(compileJevEntry(p2GraceTarget, p2GraceSnapshot, p2GraceSnapshot))).toBe(true)
-    const graceGuarded = compileJevEntry(p2GraceTarget, p2GraceSnapshot, p2GraceSnapshot, { featureFlags: driftFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59GraceTarget, p2GraceSnapshot, p2GraceSnapshot))).toBe(true)
+    const graceGuarded = compileJevEntry(p2GraceTarget, p2GraceSnapshot, p2GraceSnapshot)
     expect(Result.isFailure(graceGuarded)).toBe(true)
     if (Result.isFailure(graceGuarded)) {
       expect(graceGuarded.failure).toBeInstanceOf(JevAwaitingEvidence)

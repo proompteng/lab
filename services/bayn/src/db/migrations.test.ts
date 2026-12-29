@@ -90,7 +90,8 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [267, 'bracket_risk_denial_reasons'],
     [268, 'queue_unwitnessed_evidence'],
     [269, 'stage_paper_cycle_completion_checks'],
-    [270, 'v60_protocol_cutover'],
+    [270, 'protection_release_commit_deadline'],
+    [271, 'v60_protocol_cutover'],
   ])
 })
 
