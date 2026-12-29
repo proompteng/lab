@@ -204,6 +204,7 @@ export interface JevProtocolCohortSummary {
   readonly sessions: number
   readonly zeroFillSessions: number
   readonly settledSessions: number
+  readonly settledNetMicros: string | null
   readonly fills: number
   readonly grossRealizedMicros: string | null
   readonly feesMicros: string | null
@@ -253,8 +254,10 @@ export const summarizeJevProtocolCohorts = (
       const tradedNotionalMicros = cohortAudits
         .reduce((sum, audit) => sum + BigInt(audit.metrics.tradedNotionalMicros), 0n)
         .toString()
-      const settledValues = cohortAudits.map((audit) => settledNetByDate.get(audit.date) ?? null)
-      const settledSessions = settledValues.filter((value) => value !== null).length
+      const settledValues = cohortAudits.flatMap((audit) => settledNetByDate.get(audit.date) ?? [])
+      const settledSessions = settledValues.length
+      const settledNetMicros =
+        settledSessions === 0 ? null : settledValues.reduce((sum, value) => sum + value, 0n).toString()
       const allGrossKnown = cohortAudits.every(
         (audit) =>
           audit.metrics.realizedMicros !== null &&
@@ -265,7 +268,7 @@ export const summarizeJevProtocolCohorts = (
         (audit) =>
           !auditFeesUnverified(audit) && audit.evidence.missingFillEvents === 0 && audit.evidence.unresolvedFills === 0,
       )
-      const allSettled = settledValues.length > 0 && settledValues.every((value) => value !== null)
+      const allSettled = settledSessions === cohortAudits.length
       const grossRealizedMicros = allGrossKnown
         ? cohortAudits.reduce((sum, audit) => sum + BigInt(audit.metrics.realizedMicros!), 0n).toString()
         : null
@@ -277,9 +280,6 @@ export const summarizeJevProtocolCohorts = (
               0n,
             )
             .toString()
-        : null
-      const netRealizedMicros = allSettled
-        ? settledValues.reduce<bigint>((sum, value) => sum + (value ?? 0n), 0n).toString()
         : null
       const groupProgram =
         group.strategyProtocol !== null
@@ -297,10 +297,11 @@ export const summarizeJevProtocolCohorts = (
         sessions: cohortAudits.length,
         zeroFillSessions,
         settledSessions,
+        settledNetMicros,
         fills,
         grossRealizedMicros,
         feesMicros,
-        netRealizedMicros,
+        netRealizedMicros: allSettled ? settledNetMicros : null,
         tradedNotionalMicros,
         slippage,
       }
@@ -308,11 +309,13 @@ export const summarizeJevProtocolCohorts = (
 }
 
 export const inJevScope = (
-  { entries, bySleeve, bySymbol, metrics, slippageGate: b0 }: AuditSession,
-  { protocol, cohort }: JevProgram,
+  { entries, bySleeve, bySymbol, metrics, strategyProtocolHashes, slippageGate: b0 }: AuditSession,
+  { protocol, cohort, strategyProtocol }: JevProgram,
 ) => {
   const candidate = (symbol: string) => protocol.candidateSymbols.some((s) => symbol === s)
   return (
+    (strategyProtocolHashes === undefined ||
+      (strategyProtocolHashes.length === 1 && strategyProtocolHashes[0] === strategyProtocol)) &&
     b0.samples === 0 &&
     b0.unmatchedFilledEntries === 0 &&
     b0.unmeasuredRoundTrips === 0 &&

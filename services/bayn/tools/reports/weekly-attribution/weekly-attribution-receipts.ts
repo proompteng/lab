@@ -14,6 +14,7 @@ import {
   AccountId,
   AuditReceipt,
   Micros,
+  SessionTrading,
   UnsignedMicros,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
@@ -90,20 +91,24 @@ const XenonDiagnosticsStageSummary = Schema.Struct({
   maxP95Ms: LatencyMs,
   meanP95Ms: LatencyMs,
 })
+const tagDiagnostics = {
+  tag: Text,
+  sessions: Count,
+  entries: Count,
+  fills: Count,
+  tradedNotionalMicros: UnsignedMicros,
+  directFeesMicros: UnsignedMicros,
+  collarMissRate: FiniteOrNull,
+  avgEntryVsSignalMedianBps: FiniteOrNull,
+  avgRoundTripMedianBps: FiniteOrNull,
+}
 const XenonDiagnosticsScorecardSummary = Schema.Struct({
   byTag: Schema.Array(
-    Schema.Struct({
-      tag: Text,
-      sessions: Count,
-      entries: Count,
-      fills: Count,
-      netRealizedMicros: Money,
-      tradedNotionalMicros: UnsignedMicros,
-      directFeesMicros: UnsignedMicros,
-      collarMissRate: FiniteOrNull,
-      avgEntryVsSignalMedianBps: FiniteOrNull,
-      avgRoundTripMedianBps: FiniteOrNull,
-    }),
+    Schema.Union([
+      Schema.Struct({ ...tagDiagnostics, afterDirectFeesMicros: Money }),
+      // Retained v1 scorecards named tag contributions "net". Weekly net comes only from the bound audit.
+      Schema.Struct({ ...tagDiagnostics, netRealizedMicros: Money }),
+    ]),
   ),
   skips: Schema.Struct({
     totalSkipped: Count,
@@ -176,6 +181,7 @@ const ProtocolCohortSummary = Schema.Struct({
   sessions: Count,
   zeroFillSessions: Count,
   settledSessions: Count,
+  settledNetMicros: Schema.optionalKey(Money),
   fills: Count,
   grossRealizedMicros: Money,
   feesMicros: Money,
@@ -235,6 +241,7 @@ export const ScorecardReceipt = Schema.Struct({
       auditSessionSha256: Schema.NullOr(Sha256Schema),
       paperProofSha256: Schema.NullOr(Sha256Schema),
       strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
+      trading: Schema.optionalKey(SessionTrading),
       critical: Schema.Array(Text),
       missing: Schema.Array(Text),
       intradayPeakGrossMicros: Money,

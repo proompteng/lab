@@ -281,6 +281,37 @@ const forbiddenIntradayKeys = [
 ] as const
 
 describe('scorePaperDay', () => {
+  test('keeps the evening PAPER result provisional before fee activities arrive and while any are pending', async () => {
+    for (const [postedFeeDebitMicros, pendingFees, feeSettlementStatus] of [
+      ['0', 0, 'AWAITING_POSTING'],
+      ['10000', 1, 'PENDING'],
+    ] as const) {
+      const day = makeV59Day({ postedFeeDebitMicros, pendingFees, overnightCashMicros: null })
+      const source = day.input.sessions[0]!
+      const input = {...day.input, sessions: [{...source, fills: source.fills.map((fill) => ({...fill, feeMicros:'0'}))}]}
+      const { scorecard, intraday } = await Effect.runPromise(
+        scorePaperDay({ sessionDate }, {...day, input}, { gainQuotes: () => Effect.succeed([]) }).pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die('unexpected request')),
+          ),
+        ),
+      )
+      expect(intraday.netRealizedMicros).toBeNull()
+      expect(intraday).toMatchObject({
+        realizedMicros: '2000000',
+        directFeesMicros: '0',
+        unallocatedPostedFeesMicros: postedFeeDebitMicros,
+        feeSettlementStatus,
+        strategyProtocolHashes: [strategyProtocol],
+        extraCostSensitivity: { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null },
+      })
+      expect(scorecard.sessions[0]).toMatchObject({ netMicros: null, trading: { feeSettlementStatus } })
+      expect(scorecard.intraday.cumulativeNetMicros).toBeNull()
+      expect(paperSettlementFailure(intraday)).not.toBeNull()
+    }
+  })
+
   test('scores actual PAPER ledger, fees, positionGains, and exitTiming with zero broker HTTP calls or counterfactual outputs', async () => {
     const receivedEpisodes: string[] = []
     const day = makeV59Day()
@@ -316,6 +347,9 @@ describe('scorePaperDay', () => {
       entries: 1,
       fills: 2,
       realizedMicros: '2000000',
+      directFeesMicros: '100000',
+      feeSettlementStatus: 'SETTLED_POSTED_FEES',
+      strategyProtocolHashes: [strategyProtocol],
       netRealizedMicros: '1875000',
       tradedNotionalMicros: '402000000',
       unallocatedPostedFeesMicros: '25000',
@@ -324,7 +358,9 @@ describe('scorePaperDay', () => {
           sleeve: 'JEV_V59',
           entries: 1,
           fills: 2,
-          netRealizedMicros: '1900000',
+          realizedMicros: '2000000',
+          directFeesMicros: '100000',
+          afterDirectFeesMicros: '1900000',
           tradedNotionalMicros: '402000000',
         },
       ],

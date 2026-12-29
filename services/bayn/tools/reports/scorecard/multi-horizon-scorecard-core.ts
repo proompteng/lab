@@ -6,7 +6,10 @@ import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+import {
+  afterDirectFees,
+  isXenonAuditSleeve,
+} from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeJevCohort,
   inJevScope,
@@ -273,6 +276,16 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, je
     net: validScope && ledger.settled && matchesFees ? net : null,
     // Outstanding debits cannot turn a losing B0 window into a profitable one.
     beforeOutstandingFees: matchesFees && ledger.exactPostClose ? net : null,
+    trading: {
+      entries: metrics.entries,
+      fills: metrics.fills,
+      grossRealizedMicros: metrics.realizedMicros,
+      directFeesMicros: metrics.directFeesMicros,
+      unallocatedPostedFeesMicros: metrics.unallocatedPostedFeesMicros,
+      pendingFees: evidence.pendingFees,
+      lastCashFeePostedAt: evidence.lastCashFeePostedAt ?? null,
+      feeSettlementStatus: feeStatus,
+    },
     samples: samples ?? [],
   }
 }
@@ -574,7 +587,7 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
       sessions: number
       entries: number
       fills: number
-      netRealizedMicros: bigint | null
+      afterDirectFeesMicros: bigint | null
       tradedNotionalMicros: bigint
       directFeesMicros: bigint
       collarMissWeighted: number
@@ -720,7 +733,7 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
         sessions: 0,
         entries: 0,
         fills: 0,
-        netRealizedMicros: 0n,
+        afterDirectFeesMicros: 0n,
         tradedNotionalMicros: 0n,
         directFeesMicros: 0n,
         collarMissWeighted: 0,
@@ -730,10 +743,11 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
       existing.sessions += 1
       existing.entries += row.entries
       existing.fills += row.fills
-      existing.netRealizedMicros =
-        existing.netRealizedMicros === null || row.netRealizedMicros === null
+      const contribution = afterDirectFees(row.realizedMicros, row.directFeesMicros)
+      existing.afterDirectFeesMicros =
+        existing.afterDirectFeesMicros === null || contribution === null
           ? null
-          : existing.netRealizedMicros + BigInt(row.netRealizedMicros)
+          : existing.afterDirectFeesMicros + BigInt(contribution)
       existing.tradedNotionalMicros += BigInt(row.tradedNotionalMicros)
       existing.directFeesMicros += BigInt(row.directFeesMicros)
       if (row.collarMissRate !== null) existing.collarMissWeighted += row.collarMissRate * row.entries
@@ -792,7 +806,7 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
           sessions: row.sessions,
           entries: row.entries,
           fills: row.fills,
-          netRealizedMicros: str(row.netRealizedMicros),
+          afterDirectFeesMicros: str(row.afterDirectFeesMicros),
           tradedNotionalMicros: row.tradedNotionalMicros.toString(),
           directFeesMicros: row.directFeesMicros.toString(),
           collarMissRate: row.entries > 0 ? Number((row.collarMissWeighted / row.entries).toFixed(6)) : null,
@@ -924,13 +938,15 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       if (peak === 0n && audit !== undefined && audit.metrics.fills > 0)
         critical.push('Reported intraday peak gross is zero despite fills')
 
-      const net = intraday?.net ?? null
       const beforeOutstandingFees = intraday?.beforeOutstandingFees ?? null
+      const unbound = jev !== undefined && !boundJev && (daily !== undefined || !audit?.strategyProtocolHashes?.length)
+      const net = unbound ? null : (intraday?.net ?? null)
       return {
         date,
         registered: session !== undefined,
         auditSessionSha256: auditHashes.get(date) ?? null,
         paperProofSha256: proof?.sourceSha256 ?? null,
+        ...(intraday === null ? {} : { trading: intraday.trading }),
         ...(audit?.strategyProtocolHashes === undefined
           ? {}
           : { strategyProtocolHashes: sessionProtocolHashes(audit) }),
@@ -1096,6 +1112,32 @@ const protocolLabel = (cohort: JevProtocolCohortSummary) =>
       ? `MIXED (${cohort.strategyProtocolHashes.map((h) => h.slice(0, 12)).join(', ')})`
       : 'UNVERIFIED'
 
+export const renderProtocolCohorts = (cohorts: readonly JevProtocolCohortSummary[]) => [
+  '| Protocol | Sessions (0-fill) | Fills | Gross | Fees | Trading net | Settled subtotal (sessions) | Traded notional | RT mean bp (n) | Dates |',
+  '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+  ...cohorts.map(
+    (row) =>
+      `| ${protocolLabel(row)} | ${row.sessions} (${row.zeroFillSessions}) | ${row.fills} | ${dollars(row.grossRealizedMicros)} | ${dollars(row.feesMicros)} | ${dollars(row.netRealizedMicros)} | ${dollars(row.settledNetMicros)} (${row.settledSessions}/${row.sessions}) | ${dollars(row.tradedNotionalMicros)} | ${bp(row.slippage.meanBps)} (${row.slippage.samples}) | ${row.dates.join(', ')} |`,
+  ),
+]
+
+const tradingLines = (sessions: Scorecard['sessions']) => [
+  '',
+  '### Session economics',
+  'Trading net deducts direct fill fees and posted cash fees once, by trading date. Subtotals by leg exclude account cash fees. Operating and inference costs are not included.',
+  '',
+  '| Session | Protocol | Entries / fills | Gross | Direct | Posted cash | Pending | Last posting (UTC) | Status | Trading net |',
+  '| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |',
+  ...sessions.flatMap(({ date, strategyProtocolHashes, trading, netMicros }) => {
+    if (trading === undefined) return []
+    const hashes = strategyProtocolHashes?.map((hash) => hash.slice(0, 12)).join(', ') ?? 'UNVERIFIED'
+    const status = `${netMicros === null ? 'provisional: ' : ''}${trading.feeSettlementStatus ?? 'unverified'}`
+    return [
+      `| ${date} | ${hashes} | ${trading.entries} / ${trading.fills} | ${dollars(trading.grossRealizedMicros)} | ${dollars(trading.directFeesMicros)} | ${dollars(trading.unallocatedPostedFeesMicros)} | ${trading.pendingFees} | ${trading.lastCashFeePostedAt ?? '—'} | ${status} | ${dollars(netMicros)} |`,
+    ]
+  }),
+]
+
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
   const { intraday, sessions, executionQuality } = scorecard
   const slips = intraday.slippage
@@ -1113,12 +1155,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
           '',
           '### Protocol cohorts (isolated; trading net excludes operating/inference costs)',
           '',
-          '| Protocol | Sessions (0-fill) | Fills | Gross | Fees | Trading net | Traded notional | RT mean bp (n) | Dates |',
-          '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
-          ...scorecard.protocolCohorts.map(
-            (row) =>
-              `| ${protocolLabel(row)} | ${row.sessions} (${row.zeroFillSessions}) | ${row.fills} | ${dollars(row.grossRealizedMicros)} | ${dollars(row.feesMicros)} | ${dollars(row.netRealizedMicros)} | ${dollars(row.tradedNotionalMicros)} | ${bp(row.slippage.meanBps)} (${row.slippage.samples}) | ${row.dates.join(', ')} |`,
-          ),
+          ...renderProtocolCohorts(scorecard.protocolCohorts),
         ]
       : []
   const xenonDiagLines =
@@ -1130,7 +1167,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
                 `- Xenon v2d per-tag attribution: ${scorecard.xenonDiagnostics.byTag
                   .map(
                     (row) =>
-                      `${row.tag} (n=${row.entries}/${row.fills} fills, net ${dollars(row.netRealizedMicros)}, entry slip ${bp(row.avgEntryVsSignalMedianBps)} bp, RT ${bp(row.avgRoundTripMedianBps)} bp)`,
+                      `${row.tag} (n=${row.entries}/${row.fills} fills, after direct fees ${dollars(row.afterDirectFeesMicros)}, entry slip ${bp(row.avgEntryVsSignalMedianBps)} bp, RT ${bp(row.avgRoundTripMedianBps)} bp)`,
                   )
                   .join('; ')}.`,
               ]),
@@ -1170,6 +1207,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     ...eqLine,
     ...xenonDiagLines,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
+    ...('cohort' in slips ? tradingLines(sessions) : []),
     ...cohortLines,
     '',
     '| Execution session | Intraday net | Cumulative | Rolling 20 | Intraday peak | SIP shadow |',

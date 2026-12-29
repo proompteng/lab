@@ -1863,6 +1863,28 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
   const d23 = tradedDay('2026-12-23', vetoHash, '671520000', '2390000')
   const d24 = tradedDay('2026-12-24', currentHash, '-567890000', '1730000')
   const d28 = tradedDay('2026-12-28', currentHash, '513060000', '3680000')
+  const d29 = tradedDay('2026-12-29', currentHash, '-966840000', '0')
+  const evening = Result.getOrThrow(buildScorecard({ intraday: [d23, d24, d28, d29] }))
+  expect(evening.sessions.map((s) => s.netMicros)).toEqual(['669130000', '-569620000', '509380000', null])
+  expect(evening.sessions.at(-1)).toMatchObject({
+    trading: {
+      grossRealizedMicros: '-966840000',
+      directFeesMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      pendingFees: 0,
+      feeSettlementStatus: 'AWAITING_POSTING',
+    },
+  })
+  expect(evening.protocolCohorts?.[1]).toMatchObject({
+    strategyProtocol: currentHash,
+    grossRealizedMicros: '-1021670000',
+    settledSessions: 2,
+    settledNetMicros: '-60240000',
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+  expect(renderScorecardMarkdown(evening)).toContain('provisional')
+  expect(renderScorecardMarkdown(evening)).toContain('-$966.84')
 
   const fiveDate = Result.getOrThrow(buildScorecard({ intraday: [d21, d22, d23, d24, d28] }))
   expect(fiveDate.QUALIFICATION_GATE).toBe(Gate.Incomplete)
@@ -1946,6 +1968,8 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     ),
   )
   expect(dailyCutover.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyCutover.sessions[0]?.netMicros).toBeNull()
+  expect(dailyCutover.protocolCohorts?.[0]?.netRealizedMicros).toBeNull()
   expect(dailyCutover.intraday.cumulativeNetMicros).toBeNull()
   expect(dailyCutover.protocolCohorts?.[0]?.strategyProtocolHashes).toEqual([morningHash, currentHash])
 
@@ -1956,6 +1980,7 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     ),
   )
   expect(dailyMismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyMismatch.sessions[0]?.netMicros).toBeNull()
   expect(dailyMismatch.sessions[0]?.critical.some((c) => c.includes('strategy protocol'))).toBe(true)
 
   // Cross-cohort hash mixing (v58 vs v59) still fails closed with MixedJevProtocols.

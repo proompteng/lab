@@ -34,11 +34,17 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         `## ${session.date} — ${session.verdict}`,
         `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}${protocolSuffix}.`,
         '',
-        '| Scope | Gross $ | Net $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
-        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
+        ...(session.xenonAttribution === undefined
+          ? []
+          : [
+              `Ledger results deduct posted cash once at session level; last cash posting: ${evidence.lastCashFeePostedAt ?? '—'}. Operating and inference costs excluded.`,
+              '',
+            ]),
+        '| Scope | Gross $ | After direct $ | Booked result $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
         ...rows.map(
           (row) =>
-            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
+            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.afterDirectFeesMicros ?? null)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
         ),
         '',
         `- **${gate.cohort}** RT mean / median: ${bps(gate.meanBps)} / ${bps(gate.medianBps)} bp (${gate.samples} measured, ${gate.unmeasuredRoundTrips} unmeasured, ${gate.unmatchedFilledEntries} unmatched filled entries); < ${gate.promotionBps} bp: **${gate.promotion}**; ${gate.fullPeriodBreakevenBps} bp full-period breakeven: **${gate.fullPeriodBreakeven}**; ${gate.recentBreakevenBps} bp recent: **${gate.recentBreakeven}**.`,
@@ -94,11 +100,11 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
               '',
               '### Xenon v2d Per-Tag Attribution',
               '',
-              '| Tag | Gross $ | Net $ | Fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
+              '| Tag | Gross $ | After direct $ | Direct fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
               '| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |',
               ...session.byTag.map(
                 (row) =>
-                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
+                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.afterDirectFeesMicros ?? null)} | ${money(row.directFeesMicros)} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
               ),
             ]
           : []),

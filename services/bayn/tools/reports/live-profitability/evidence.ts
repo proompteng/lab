@@ -72,6 +72,9 @@ export const isXenonAuditSleeve = (sleeve: string): sleeve is XenonAuditSleeve =
 export const XenonEntryTagSchema = Schema.Literals(XENON_ORDER_TAGS)
 export type XenonEntryTag = typeof XenonEntryTagSchema.Type
 
+export const afterDirectFees = (gross: string | null, direct: string) =>
+  gross === null ? null : (BigInt(gross) - BigInt(direct)).toString()
+
 export enum EntrySkipReason {
   ShortBidDepth = 'SHORT_BID_DEPTH',
   ShortIneligible = 'SHORT_INELIGIBLE',
@@ -305,6 +308,7 @@ const Session = Schema.Struct({
   controller: Schema.Array(Controller),
   market: MarketEvidence,
   postedFeeDebitMicros: Signed,
+  lastCashFeePostedAt: Schema.optionalKey(At),
   pendingFees: Count,
   missingFillEvents: Count,
   unverifiedDecisions: Count,

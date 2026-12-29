@@ -1939,14 +1939,19 @@ const readSession = (
     `.pipe(read(ControllerRef))
 
     const [fees] = yield* sql`
-      SELECT coalesce(-sum(net_amount_micros) FILTER (WHERE posted_at IS NOT NULL),0)::text AS "postedFeeDebitMicros",
-        count(*) FILTER (WHERE posted_at IS NULL)::integer AS "pendingFees"
+      SELECT coalesce(-sum(net_amount_micros) FILTER (WHERE posted_at <= transaction_timestamp()),0)::text AS "postedFeeDebitMicros",
+        count(*) FILTER (WHERE posted_at IS NULL OR posted_at > transaction_timestamp())::integer AS "pendingFees",
+        to_char(max(posted_at) FILTER (WHERE posted_at <= transaction_timestamp()) AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "lastCashFeePostedAt"
       FROM broker_fee_accounting WHERE account_id=${account} AND fee_date=${date}::date
+        AND first_observed_at <= transaction_timestamp()
         AND NOT (data ? 'coinDebit') AND data->>'cryptoCashFee' IS DISTINCT FROM 'true'
+      GROUP BY fee_date
     `.pipe(
       read(
         Schema.Struct({
           postedFeeDebitMicros: Session.fields.postedFeeDebitMicros,
+          lastCashFeePostedAt: Schema.NullOr(UtcInstantSchema),
           pendingFees: Session.fields.pendingFees,
         }),
       ),
@@ -2002,6 +2007,7 @@ const readSession = (
       controllerRefs,
       observations: observations.map(({ key }) => key),
       postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
+      ...(fees?.lastCashFeePostedAt == null ? {} : { lastCashFeePostedAt: fees.lastCashFeePostedAt }),
       pendingFees: fees?.pendingFees ?? 0,
       missingFillEvents: missing.count,
       unverifiedDecisions,

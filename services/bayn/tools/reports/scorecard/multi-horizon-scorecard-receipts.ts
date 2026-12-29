@@ -60,11 +60,22 @@ export enum AuditAlert {
 const sleeve = Schema.Union([AuditEntrySleeve, Schema.Literal('UNATTRIBUTED')])
 const distribution = { samples: Count, meanBps: bps, medianBps: bps }
 const Distribution = Schema.Struct(distribution)
+export const SessionTrading = Schema.Struct({
+  entries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  unallocatedPostedFeesMicros: Micros,
+  pendingFees: Count,
+  lastCashFeePostedAt: Schema.NullOr(At),
+  feeSettlementStatus: Schema.NullOr(FeeSettlementStatusSchema),
+})
 const metrics = {
   fills: Count,
   realizedMicros: money,
   eodUnrealizedMicros: money,
   directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: Schema.optionalKey(money),
   unallocatedPostedFeesMicros: Micros,
   netRealizedMicros: money,
   tradedNotionalMicros: UnsignedMicros,
@@ -379,6 +390,7 @@ const AuditSession = Schema.Struct({
   evidence: Schema.Struct({
     openingEquityMicros: price,
     pendingFees: Count,
+    lastCashFeePostedAt: Schema.optionalKey(At),
     feeSettlementStatus: Schema.optionalKey(FeeSettlementStatusSchema),
     modeledSessionDateFeesMicros: Schema.optionalKey(Schema.NullOr(UnsignedMicros)),
     missingFillEvents: Count,

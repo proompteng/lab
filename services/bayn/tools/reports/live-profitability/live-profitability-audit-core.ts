@@ -23,6 +23,7 @@ import {
   type FeeSettlementStatus,
   type XenonEntryTag,
 } from '@/tools/reports/live-profitability/evidence'
+import { xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 const priceScale = 1_000_000_000n
 const promotionBps = 2.5
@@ -691,7 +692,12 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const closeWindowExpired = session.controller.filter((row) => row.closeWindowExpired).length
   const unresolvedOrders = session.orders.filter(working).length
   const unresolvedFills = fills.filter((fill) => boundOrder(fill) === undefined || fill.realizedMicros === null).length
-
+  const priorSessionCarry = positions.filter(({ openingQuantity }) => openingQuantity !== '0')
+  const isXenonSession =
+    entryReports.some((entry) => isXenonAuditSleeve(entry.sleeve)) ||
+    (session.strategyProtocolHashes?.some((hash) => xenonStrategyProtocols.includes(hash)) ?? false) ||
+    (session.jevEvaluations?.length ?? 0) > 0 ||
+    (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
   const metrics = (symbol?: string, sleeve?: string, tag?: XenonEntryTag) => {
     const match = (s: string, e: string, t?: XenonEntryTag) =>
       (symbol === undefined || s === symbol) &&
@@ -709,8 +715,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     const trades = episodes.filter((row) => match(row.symbol, row.sleeve, row.xenonTag))
     const gross = add(executions.map((fill) => BigInt(fill.realizedMicros ?? '0')))
     const directFees = add(executions.map((fill) => BigInt(fill.feeMicros)))
-    const sessionFees =
-      symbol === undefined && sleeve === undefined && tag === undefined ? BigInt(session.postedFeeDebitMicros) : 0n
+    const wholeSession = symbol === undefined && sleeve === undefined && tag === undefined
+    const sessionFees = wholeSession ? BigInt(session.postedFeeDebitMicros) : 0n
     const notional = tradedNotionalMicros(executions)
     const complete = executions.every((fill) => fill.realizedMicros !== null) && session.missingFillEvents === 0
     const unrealized =
@@ -723,7 +729,11 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       eodUnrealizedMicros: unrealized,
       directFeesMicros: directFees.toString(),
       unallocatedPostedFeesMicros: sessionFees.toString(),
-      netRealizedMicros: complete ? (gross - directFees - sessionFees).toString() : null,
+      ...(isXenonSession ? { afterDirectFeesMicros: complete ? (gross - directFees).toString() : null } : {}),
+      netRealizedMicros:
+        complete && (!isXenonSession || wholeSession)
+          ? (gross - directFees - sessionFees).toString()
+          : null,
       tradedNotionalMicros: notional.toString(),
       annualizedTurnoverContribution:
         session.openingEquityMicros === null
@@ -837,7 +847,6 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     ...(brokerInventoryMismatch || reconciliation?.exact === false ? ['RECONCILIATION_DISCREPANCY'] : []),
     ...(closeReached && unresolvedOrders > 0 ? ['WORKING_ORDERS_AT_CUT'] : []),
   ]
-  const priorSessionCarry = positions.filter(({ openingQuantity }) => openingQuantity !== '0')
   const incomplete =
     !eodEvidence ||
     !reconciliation.exact ||
@@ -974,10 +983,6 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       : tag === 'P2_MID_SEMI' || tag === 'P2_MID_MEGA' || tag === 'P2_MID_ETF'
         ? 'rolling'
         : 'openingBasket'
-  const isXenonSession =
-    byTag.length > 0 ||
-    (session.jevEvaluations?.length ?? 0) > 0 ||
-    (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
   const buildXenonAttribution = () => {
     const phaseEntries = {
       openingBasket: [] as (typeof entryReports)[number][],
@@ -1230,6 +1235,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
 
   const evidence = {
     openingEquityMicros: session.openingEquityMicros,
+    ...(session.lastCashFeePostedAt === undefined ? {} : { lastCashFeePostedAt: session.lastCashFeePostedAt }),
     pendingFees: session.pendingFees,
     feeSettlementStatus,
     modeledSessionDateFeesMicros,

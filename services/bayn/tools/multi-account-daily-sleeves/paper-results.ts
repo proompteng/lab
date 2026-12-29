@@ -1,5 +1,6 @@
 import { Effect } from 'effect'
 
+import { afterDirectFees } from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeProfitability,
   type ClosedEpisode,
@@ -36,6 +37,8 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
   const audit = analyzeProfitability(input, (episode) => episodes.push(episode))
   const analyzedSession = audit.sessions[0]!
   const scorecard = yield* Effect.fromResult(buildScorecard({ intraday: [audit], executionQuality }, daily))
+  const scored = scorecard.sessions.find((row) => row.date === session.date)
+  if (scored?.trading === undefined) return yield* scorecardError('Missing scheduled session economics', null)
 
   const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = analyzedSession
   const flatToFlat =
@@ -63,15 +66,21 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     entries: metrics.entries,
     fills: metrics.fills,
     realizedMicros: metrics.realizedMicros,
-    netRealizedMicros: metrics.netRealizedMicros,
+    directFeesMicros: metrics.directFeesMicros,
+    netRealizedMicros: scored.netMicros,
+    strategyProtocolHashes: scored.strategyProtocolHashes ?? [],
+    feeSettlementStatus: scored.trading.feeSettlementStatus,
+    lastCashFeePostedAt: scored.trading.lastCashFeePostedAt,
     tradedNotionalMicros: metrics.tradedNotionalMicros,
     unallocatedPostedFeesMicros: metrics.unallocatedPostedFeesMicros,
     evidence,
-    bySleeve: bySleeve.map(({ sleeve, entries, fills, netRealizedMicros, tradedNotionalMicros }) => ({
+    bySleeve: bySleeve.map(({ sleeve, entries, fills, realizedMicros, directFeesMicros, tradedNotionalMicros }) => ({
       sleeve,
       entries,
       fills,
-      netRealizedMicros,
+      realizedMicros,
+      directFeesMicros,
+      afterDirectFeesMicros: afterDirectFees(realizedMicros, directFeesMicros),
       tradedNotionalMicros,
     })),
     ...(positionGains === undefined ? {} : { positionGains }),

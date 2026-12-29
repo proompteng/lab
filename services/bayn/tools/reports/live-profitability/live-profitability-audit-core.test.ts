@@ -1240,7 +1240,13 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
   expect(missingStart.sessions[0]?.entries.every((entry) => !('riskRemainingAtSubmitStartMs' in entry))).toBe(true)
   expect(session.byTag).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),
+      expect.objectContaining({
+        tag: 'F1_DIR_SEMI',
+        entries: 1,
+        fills: 2,
+        afterDirectFeesMicros: '19500000',
+        netRealizedMicros: null,
+      }),
       expect.objectContaining({ tag: 'F3_W1B_ETF', entries: 1, fills: 0 }),
     ]),
   )
