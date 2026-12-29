@@ -13,6 +13,10 @@ import {
 import {
   AuditEntrySleeve,
   EntrySkipReasonSchema,
+  type FeeSettlementStatus,
+  FeeSettlementStatusSchema,
+  feesSettled,
+  unpostedFeeStatus,
   XenonEntryTagSchema,
 } from '@/tools/reports/live-profitability/evidence'
 
@@ -202,7 +206,7 @@ const XenonAttributionSummary = Schema.Struct({
     unallocatedPostedFeesMicros: Micros,
     pendingFees: Count,
     subScopeNetExcludesUnallocatedFees: Bool,
-    feeSettlementStatus: Schema.Literals(['PENDING', 'UNSETTLED_EOD', 'SETTLED_NO_POSTED_FEES', 'SETTLED_POSTED_FEES']),
+    feeSettlementStatus: FeeSettlementStatusSchema,
     modeledSessionDateFeesMicros: money,
     modeledResumedTaf2027FeesMicros: money,
     grossMinusModeled2027FeesMicros: money,
@@ -375,6 +379,8 @@ const AuditSession = Schema.Struct({
   evidence: Schema.Struct({
     openingEquityMicros: price,
     pendingFees: Count,
+    feeSettlementStatus: Schema.optionalKey(FeeSettlementStatusSchema),
+    modeledSessionDateFeesMicros: Schema.optionalKey(Schema.NullOr(UnsignedMicros)),
     missingFillEvents: Count,
     unresolvedFills: Count,
     unverifiedDecisions: Count,
@@ -395,6 +401,22 @@ export const AuditReceipt = Schema.Struct({
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type
+
+export const auditFeeStatus = ({ evidence, metrics, xenonAttribution }: AuditSession): FeeSettlementStatus => {
+  if (evidence.pendingFees > 0) return 'PENDING'
+  const fees = xenonAttribution?.fees
+  const status = evidence.feeSettlementStatus ?? fees?.feeSettlementStatus
+  if (status !== undefined && !feesSettled(status)) return status
+  if (BigInt(metrics.directFeesMicros) !== 0n || BigInt(metrics.unallocatedPostedFeesMicros) !== 0n)
+    return 'SETTLED_POSTED_FEES'
+  // Older receipts did not distinguish a missing estimate or an unposted fee from a verified zero.
+  return unpostedFeeStatus(
+    metrics.fills,
+    evidence.modeledSessionDateFeesMicros ?? fees?.modeledSessionDateFeesMicros ?? null,
+  )
+}
+
+export const auditFeesUnverified = (audit: AuditSession) => !feesSettled(auditFeeStatus(audit))
 
 const NullableId = Schema.NullOr(Id)
 export const ExecutionQualityFillSlippageRow = Schema.Struct({

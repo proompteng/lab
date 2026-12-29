@@ -51,6 +51,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         `- Passes with NO_ADMISSIBLE_CUT (${session.controller.noAdmissibleCut}), CLOSE_MARKET_DATA_UNAVAILABLE (${session.controller.closeMarketDataUnavailable}) or CLOSE_WINDOW_EXPIRED (${session.controller.closeWindowExpired}).`,
         `- Alerts: ${session.alerts.join(', ') || 'none observed'}.`,
         `- Reconciliation: ${evidence.reconciliationExact === null ? 'unavailable' : evidence.reconciliationExact ? 'exact' : 'discrepancy'} at ${evidence.reconciliationAt ?? 'unknown'}; broker positions: ${evidence.brokerPositionCount ?? 'unknown'} at ${evidence.positionsAt ?? 'unknown'}; fresh EOD position evidence: ${evidence.eodEvidence ? 'yes' : 'no'}; pending fees: ${evidence.pendingFees}; working orders: ${evidence.unresolvedOrders}; unverified decisions / missing fill events / unresolved fills: ${evidence.unverifiedDecisions} / ${evidence.missingFillEvents} / ${evidence.unresolvedFills}.`,
+        `- Session fee settlement is ${evidence.feeSettlementStatus}. ${evidence.modeledSessionDateFeesMicros == null ? 'No fee estimate is available.' : `The modeled session fee estimate is $${money(evidence.modeledSessionDateFeesMicros)}.`} Ledger totals use recorded debits only.`,
         ...session.positions
           .filter(
             (row) =>
@@ -130,7 +131,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 concentration.topSymbol === null
                   ? 'unavailable'
                   : `${concentration.topSymbol} $${money(concentration.topSymbolGrossMicros)} (${pct(concentration.topSymbolShareOfGross)} of gross); ex-${concentration.topSymbol} gross $${money(concentration.grossExcludingTopSymbolMicros)}`
-              const feeText = `direct $${money(fees.directFeesMicros)}, unallocated posted $${money(fees.unallocatedPostedFeesMicros)}, pending ${fees.pendingFees} (${fees.feeSettlementStatus}); modeled session fees $${money(fees.modeledSessionDateFeesMicros)}, 2027 resumed-TAF fees $${money(fees.modeledResumedTaf2027FeesMicros)}, gross minus 2027 fees $${money(fees.grossMinusModeled2027FeesMicros)}${fees.subScopeNetExcludesUnallocatedFees ? ' — note: symbol/tag/phase rows exclude unallocated posted/pending fees' : ''}`
+              const feeText = `direct $${money(fees.directFeesMicros)}, unallocated posted $${money(fees.unallocatedPostedFeesMicros)}, pending ${fees.pendingFees} (${fees.feeSettlementStatus}); modeled session fee estimate $${money(fees.modeledSessionDateFeesMicros)}, 2027 resumed-TAF fee estimate $${money(fees.modeledResumedTaf2027FeesMicros)}, gross minus 2027 fee estimate $${money(fees.grossMinusModeled2027FeesMicros)}${fees.subScopeNetExcludesUnallocatedFees ? ' — note: symbol/tag/phase rows exclude unallocated posted/pending fees' : ''}`
               const cancelText = `${cancellations.submittedEntryOrders} submitted, ${cancellations.filledEntryOrders} filled, ${cancellations.canceledZeroFillEntryOrders} canceled zero-fill, ${cancellations.expiredZeroFillEntryOrders} expired, ${cancellations.rejectedEntryOrders} rejected${
                 cancellations.bySymbol.length === 0
                   ? ''
