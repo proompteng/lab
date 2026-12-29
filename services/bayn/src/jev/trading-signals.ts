@@ -23,6 +23,7 @@ import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { observedMarketForCandidate } from './xenon-observed-market'
+import { peerContextForCandidate } from './xenon-peer-context'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
@@ -1244,6 +1245,21 @@ const buildXenonV59CandidateContext = (
             hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
           })
         : undefined
+    const peerContext =
+      ctx.observedRanking === true
+        ? peerContextForCandidate({
+            candidateSymbol: ctx.order.symbol,
+            side: ctx.order.side,
+            sessionOpenAt: regularSession.openAt,
+            windowEndMs: index.rangeEndMs,
+            observedAtMs: index.observedMs,
+            startMinute: ctx.signalLookbackStartMinute,
+            endMinute: ctx.signalMinute,
+            eligibleSymbols: snapshot.manifest.symbols,
+            excludedSymbols: new Set(index.exclusionsBySymbol.keys()),
+            bars: snapshot.bars,
+          })
+        : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
       return yield* unavailable(`Xenon v59 candidate ${ctx.order.symbol} lacks positive entry/stop prices`)
     const context: XenonV59CandidateNumericalContext = {
@@ -1261,6 +1277,7 @@ const buildXenonV59CandidateContext = (
       visibleSessionVwap: visibleVwap,
       featureInputs: {
         ...(observedMarket === undefined ? {} : { observedMarket }),
+        ...(peerContext === undefined ? {} : { peerContext }),
         symbol: ctx.order.symbol,
         tag: ctx.order.tag as XenonOrderTag,
         side: ctx.order.side,
