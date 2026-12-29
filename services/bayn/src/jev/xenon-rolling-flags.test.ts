@@ -1,3 +1,4 @@
+import { resolveV59XenonAdmissionMode } from './xenon-basket'
 import { describe, expect, test } from 'bun:test'
 import { Clock, Effect, Layer, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -44,13 +45,13 @@ import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } f
 import { makeJevObservation, ownJevObservation } from './observation'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'
 import { candidateJevProtocolV58Document, candidateJevProtocolV59Document, decodeJevProtocol } from './protocol'
+import { jevProtocolRegistry } from './protocol-registry'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { canonicalHashV1Result } from '../hash'
 import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './trading-signals'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
-  resolveV59XenonAdmissionMode,
   type V59XenonJevRequest,
   type V59XenonJevResponse,
 } from './v59-xenon-jev-questions'
@@ -58,6 +59,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import {
   canonicalSessionFills,
+  isPaperRollingXenonDescriptor,
   isPaperRollingXenonProtocol,
   verifySessionFillsForObservation,
 } from './xenon-rolling-flags'
@@ -949,16 +951,6 @@ describe('PAPER Rolling Xenon 4 feature flags', () => {
 
   test('xenonRollingConvictionMode switches only P2_MID to CONVICTION and stays orthogonal with xenonP2SingleLegPerWindow', async () => {
     const convFlags = rollingFlags({ xenonRollingConvictionMode: true })
-    expect(
-      resolveV59XenonAdmissionMode({ baseAdmission: 'VETO_ONLY', tag: 'P2_MID_SEMI', featureFlags: convFlags }),
-    ).toBe('CONVICTION')
-    expect(
-      resolveV59XenonAdmissionMode({ baseAdmission: 'VETO_ONLY', tag: 'F1_DIR_SEMI', featureFlags: convFlags }),
-    ).toBe('VETO_ONLY')
-    expect(
-      resolveV59XenonAdmissionMode({ baseAdmission: 'VETO_ONLY', tag: 'F3_W1B_ETF', featureFlags: convFlags }),
-    ).toBe('VETO_ONLY')
-
     const rolling = makeV59RollingFixture({ minute: 90 })
     const ctx = Result.getOrThrow(xenonEntryOrdersWithFeatures(rolling.owned.verified, { graceMinutes: 2 }))[0]!
     const weakOverrides = {
@@ -979,24 +971,30 @@ describe('PAPER Rolling Xenon 4 feature flags', () => {
     const weakResp = makeV59Response(built.jevRequest as V59XenonJevRequest, weakOverrides)
     expect(
       evaluateV59XenonJevFilter({
-        admission: 'VETO_ONLY',
+        admission: resolveV59XenonAdmissionMode({
+          protocol: rolling.owned.verified.protocol,
+          tag: ctx.order.tag,
+          featureFlags: defaultBaynFeatureFlags,
+        }),
         request: built.jevRequest as V59XenonJevRequest,
         rawResponse: weakResp,
         symbol: ctx.order.symbol,
         tag: ctx.order.tag,
         side: ctx.order.side,
-        featureFlags: defaultBaynFeatureFlags,
       }).admitted,
     ).toBe(true)
     expect(
       evaluateV59XenonJevFilter({
-        admission: 'VETO_ONLY',
+        admission: resolveV59XenonAdmissionMode({
+          protocol: rolling.owned.verified.protocol,
+          tag: ctx.order.tag,
+          featureFlags: convFlags,
+        }),
         request: built.jevRequest as V59XenonJevRequest,
         rawResponse: weakResp,
         symbol: ctx.order.symbol,
         tag: ctx.order.tag,
         side: ctx.order.side,
-        featureFlags: convFlags,
       }).admitted,
     ).toBe(false)
 
@@ -1018,6 +1016,66 @@ describe('PAPER Rolling Xenon 4 feature flags', () => {
     const v59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
     expect(isPaperRollingXenonProtocol(v58)).toBe(false)
     expect(isPaperRollingXenonProtocol(v59)).toBe(true)
+
+    const v59Descriptor = jevProtocolRegistry['bayn.jev.protocol.v59']
+    expect(
+      isPaperRollingXenonDescriptor({
+        sandboxOnly: true,
+        capabilities: { ...v59Descriptor.capabilities, xenonJevSystemOneFilter: true },
+      }),
+    ).toBe(true)
+    expect(
+      isPaperRollingXenonDescriptor({
+        sandboxOnly: false,
+        capabilities: { ...v59Descriptor.capabilities, xenonJevSystemOneFilter: true },
+      }),
+    ).toBe(false)
+    expect(isPaperRollingXenonDescriptor(jevProtocolRegistry['bayn.jev.protocol.v58'])).toBe(false)
+    expect(isPaperRollingXenonDescriptor(undefined)).toBe(false)
+
+    const convFlags = rollingFlags({ xenonRollingConvictionMode: true })
+    expect(resolveV59XenonAdmissionMode({ protocol: v59, tag: 'P2_MID_SEMI', featureFlags: convFlags })).toBe(
+      'CONVICTION',
+    )
+    expect(resolveV59XenonAdmissionMode({ protocol: v59, tag: 'F1_DIR_SEMI', featureFlags: convFlags })).toBe(
+      'VETO_ONLY',
+    )
+    expect(resolveV59XenonAdmissionMode({ protocol: v59, tag: 'F3_W1B_ETF', featureFlags: convFlags })).toBe(
+      'VETO_ONLY',
+    )
+    expect(
+      resolveV59XenonAdmissionMode({
+        protocol: v59,
+        tag: 'P2_MID_SEMI',
+        featureFlags: defaultBaynFeatureFlags,
+      }),
+    ).toBe('VETO_ONLY')
+    expect(resolveV59XenonAdmissionMode({ protocol: v59, tag: 'P2_MID_SEMI' })).toBe('VETO_ONLY')
+    expect(
+      resolveV59XenonAdmissionMode({
+        protocol: v59,
+        tag: 'P2_MID_SEMI',
+        featureFlags: { ...convFlags, schemaVersion: 'bayn.jev-entry-feature-flags.v2' } as typeof convFlags,
+      }),
+    ).toBe('CONVICTION')
+    expect(
+      resolveV59XenonAdmissionMode({
+        protocol: v59,
+        tag: 'P2_MID_SEMI',
+        featureFlags: { xenonRollingConvictionMode: 'true' as unknown as boolean },
+      }),
+    ).toBe('VETO_ONLY')
+    expect(
+      resolveV59XenonAdmissionMode({
+        protocol: v59,
+        tag: 'P2_MID_SEMI',
+        featureFlags: null as unknown as typeof convFlags,
+      }),
+    ).toBe('VETO_ONLY')
+    for (const protocol of [v58, { schemaVersion: 'bayn.jev.protocol.unknown' }]) {
+      const baseline = resolveV59XenonAdmissionMode({ protocol, tag: 'P2_MID_SEMI' })
+      expect(resolveV59XenonAdmissionMode({ protocol, tag: 'P2_MID_SEMI', featureFlags: convFlags })).toBe(baseline)
+    }
 
     const allOn = rollingFlags({
       xenonP2SingleLegPerWindow: true,

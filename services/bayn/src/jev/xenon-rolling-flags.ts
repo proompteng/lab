@@ -5,17 +5,23 @@ import type { Fill, Order } from '../execution/contracts'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { accountTradingDate } from '../time'
 import { JevContractError } from './contract'
-import { jevProtocolDescriptor } from './protocol-registry'
+import { jevProtocolDescriptor, type JevProtocolDescriptor } from './protocol-registry'
 
 /**
- * Restricts rolling Xenon feature flags strictly to PAPER (`sandboxOnly`) protocols
- * that enable the v59+ Xenon Jev System-1 filter (v59 PAPER and upcoming v60 PAPER).
+ * Restricts rolling Xenon feature flags strictly to PAPER (`sandboxOnly`) protocol
+ * descriptors that enable the v59+ Xenon Jev System-1 filter (v59 PAPER and upcoming v60 PAPER).
  * Never applies to v58, v57 or older, or any non-sandbox LIVE protocol.
  */
+export const isPaperRollingXenonDescriptor = (
+  descriptor: Pick<JevProtocolDescriptor, 'sandboxOnly' | 'capabilities'> | undefined,
+): boolean =>
+  descriptor !== undefined &&
+  descriptor.sandboxOnly === true &&
+  descriptor.capabilities.xenonJevSystemOneFilter === true
+
 export const isPaperRollingXenonProtocol = (protocol: { readonly schemaVersion: string } | undefined): boolean => {
   if (protocol === undefined) return false
-  const descriptor = jevProtocolDescriptor(protocol)
-  return descriptor !== undefined && descriptor.sandboxOnly === true && descriptor.capabilities.xenonJevSystemOneFilter
+  return isPaperRollingXenonDescriptor(jevProtocolDescriptor(protocol))
 }
 
 const parseAtoms = (value: string): bigint | null => {

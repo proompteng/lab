@@ -16,6 +16,8 @@ import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
+  type V59XenonAdmissionMode,
+  type XenonOrderTag,
   type V59P2ConcentrationPolicy,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
@@ -35,6 +37,20 @@ import {
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+
+export const resolveV59XenonAdmissionMode = (input: {
+  readonly protocol: Parameters<typeof usesXenonVetoes>[0]
+  readonly tag: XenonOrderTag
+  readonly featureFlags?: { readonly xenonRollingConvictionMode: boolean } | undefined
+}): V59XenonAdmissionMode => {
+  if (
+    input.featureFlags?.xenonRollingConvictionMode === true &&
+    input.tag.startsWith('P2_MID') &&
+    isPaperRollingXenonProtocol(input.protocol)
+  )
+    return 'CONVICTION'
+  return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
+}
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
@@ -122,7 +138,6 @@ export const selectFundedXenonBasket = (
       if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
     }
     const reconciled = usesReconciledXenonBaskets(observation.protocol)
-    const admission = usesXenonVetoes(observation.protocol) ? 'VETO_ONLY' : 'CONVICTION'
     const decisionsBySymbol: Record<string, BasketLegDecision> = {}
     // A leg excluded by the planner before inference has no Jev verdict to reject.
     const orders = reconciled
@@ -154,13 +169,16 @@ export const selectFundedXenonBasket = (
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({
-        admission,
+        admission: resolveV59XenonAdmissionMode({
+          protocol: observation.protocol,
+          tag,
+          featureFlags: options?.featureFlags,
+        }),
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol,
         tag,
         side: order.side,
-        ...(paperRollingFlags === undefined ? {} : { featureFlags: paperRollingFlags }),
       })
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'

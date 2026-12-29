@@ -77,8 +77,8 @@ export {
   computeV59RegimeQualityMicros,
   computeV59VwapQualityMicros,
   evaluateV59XenonJevFilter,
-  resolveV59XenonAdmissionMode,
   shrinkV59ScoreToMicros,
   type V59BasketFilterResult,
+  type V59XenonAdmissionMode,
   type V59XenonFilterDecision,
 } from './v59-xenon-filter'

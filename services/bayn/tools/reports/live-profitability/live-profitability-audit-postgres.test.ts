@@ -1962,3 +1962,390 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
     message: `Retained decisions disappeared during audit for ${date}`,
   })
 })
+
+test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to persisted featureFlags', async () => {
+  const { makeV59Response, v59SessionFixture } = await import('@/src/jev/v59-xenon-cutover.test-support')
+  const { buildV59XenonJevRequestFromEntryInput } = await import('@/src/jev/v59-xenon-candidate-request')
+  const { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } =
+    await import('@/src/jev/batch')
+  const { prepareJevTradingSignalBatch } = await import('@/src/jev/trading-signals')
+  const { makeJevEvaluationReceipt, JevOutcome } = await import('@/src/jev/evidence')
+  const { makeJevResolution, JevResolutionStatus } = await import('@/src/jev/resolution')
+  const { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } =
+    await import('@/src/jev/native.test-support')
+  const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
+  const { JevPurpose } = await import('@/src/jev/portfolio')
+  const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
+  const { entryFeatureFlagsVersion, resolveBaynFeatureFlagsOverride } = await import('@/src/feature-flags/catalog')
+  const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
+  const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
+  const { canonicalHashV1Result } = await import('@/src/hash')
+  const { decideJevEntry } = await import('@/src/jev/decision')
+  const { matchedCommittedTargetFixture } = await import('@/src/intraday-replay/matched-entry.test-support')
+  const { regularEquitySessions } = await import('@/src/market-hours')
+  const { jevPricingQuery } = await import('@/src/jev/runtime')
+  const { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } = await import('@/src/jev/xenon-signals')
+
+  const { calendar, sessionDate: date } = streamingFixtureRequest()
+  const openMs = Date.parse(regularEquitySessions(calendar).find((entry) => entry.date === date)!.openAt)
+  // Accepted by VETO_ONLY (unimodal middle score peak, no red flags), rejected by CONVICTION (BOTH_CORE_UNCERTAIN).
+  const weakOverrides = {
+    catalyst: 0.4,
+    excursion: 0.45,
+    scoreProbs: { '0': 0.05, '1': 0.1, '2': 0.45, '3': 0.25, '4': 0.15 },
+  }
+  const convFlags = resolveBaynFeatureFlagsOverride({ xenonRollingConvictionMode: true })
+  const unrelatedFlags = resolveBaynFeatureFlagsOverride({ xenonP2SingleLegPerWindow: true })
+
+  const makeRow = async (options: {
+    readonly minute: number
+    readonly seedHex: string
+    readonly featureFlags?: typeof convFlags
+    readonly sparseFirst?: boolean
+  }) => {
+    const proto = candidateJevProtocolV59Document
+    const origin = originatingXenonDecisionMinute(options.minute, 2, proto) ?? options.minute
+    const observedAt = new Date(openMs + (options.minute + 1) * 60_000 + 1_000).toISOString()
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const account = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, proto)
+    const values = (n: number) => Object.fromEntries(query.candidateSymbols.map((s) => [s, n]))
+    const raw = makeIntradayMomentumTestSnapshot(protocol, query, values(0.002), 100, values(1_000))
+    const endClose = 100.5
+    const { snapshot } = streamingFixtureFromRaw(
+      {
+        ...raw,
+        trades: [
+          ...raw.trades.map((trade) => ({
+            ...trade,
+            price: endClose,
+            eventAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+            ingestedAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+          })),
+          ...raw.trades.map((trade) => ({
+            ...trade,
+            price: endClose,
+            sourceOffset: String(Number(trade.sourceOffset) + raw.trades.length),
+          })),
+        ],
+        quotes: raw.quotes.map((quote) => ({
+          ...quote,
+          bidPrice: 100.49,
+          askPrice: 100.51,
+        })),
+        bars: raw.bars.map((bar) => ({
+          ...bar,
+          close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : endClose,
+        })),
+      },
+      query,
+    )
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      account,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const draft = nativeJevCycleDraft(protocol, calendar, account, options.seedHex.repeat(64))
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(obs.payload))
+    const orderContexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2 }))
+    const weakSymbol = orderContexts[0]!.order.symbol
+    const sparseSymbol = options.sparseFirst === true ? orderContexts[1]?.order.symbol : undefined
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+    const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const candidates = prepared.plan.candidates.map((candidate) => {
+      if (candidate.status === JevCandidatePlanStatus.Excluded) {
+        return { status: JevCandidateResultStatus.Excluded, symbol: candidate.symbol }
+      }
+      const req = candidate.request
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+      const v59Req = built.jevRequest as Parameters<typeof makeV59Response>[0]
+      const startedAt = new Date(Date.parse(observedAt) + 10).toISOString()
+      const completedAt = new Date(Date.parse(observedAt) + 100).toISOString()
+      const handoffMaterial = {
+        schemaVersion: 'bayn.entry-handoff.v6' as const,
+        requestId: req.requestId,
+        inputHash: req.requestHash,
+        visualRequestHash: built.chartHash,
+        recordedAt: startedAt,
+        disposition: { status: 'READY' as const, jevRequest: v59Req, jevRequestHash: built.jevRequestHash },
+      }
+      const handoff = { ...handoffMaterial, handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)) }
+      const v59Resp =
+        candidate.symbol === sparseSymbol
+          ? makeV59Response(v59Req, { chartIdentifiable: 0.2 })
+          : candidate.symbol === weakSymbol
+            ? makeV59Response(v59Req, weakOverrides)
+            : makeV59Response(v59Req)
+      const jev = {
+        status: 'RECEIVED' as const,
+        inference: {
+          requestHash: built.jevRequestHash,
+          responseHash: Result.getOrThrow(canonicalHashV1Result(v59Resp)),
+          startedAt,
+          completedAt,
+          response: v59Resp,
+        },
+      }
+      const receipt = Result.getOrThrow(
+        makeJevEvaluationReceipt(req, {
+          schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+          requestId: req.requestId,
+          startedAt,
+          completedAt,
+          outcome: { status: JevOutcome.Completed, completion: { handoff, completedAt, jev } },
+        }),
+      )
+      const resolution = Result.getOrThrow(
+        makeJevResolution(req, receipt, {
+          schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+          requestId: req.requestId,
+          status: JevResolutionStatus.Recorded,
+          receiptHash: receipt.receiptHash,
+        }),
+      )
+      return {
+        status: JevCandidateResultStatus.Resolved,
+        symbol: candidate.symbol,
+        requestId: req.requestId,
+        receipt,
+        resolution,
+      }
+    })
+    const decidedAt = new Date(Date.parse(observedAt) + 200).toISOString()
+    const batchResult = Result.getOrThrow(
+      makeJevBatchResult(prepared.plan, {
+        schemaVersion: 'bayn.jev-batch-result.v1',
+        batchId: prepared.plan.batchId,
+        completedAt: decidedAt,
+        candidates,
+      }),
+    )
+    const evidenceObj = { observation: obs.payload, batchPlan: prepared.plan, batchResult, decidedAt }
+    const target = Result.getOrThrow(
+      decideJevEntry(
+        evidenceObj,
+        options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+      ),
+    )
+    const pricing =
+      target.selectedSymbols.length > 0
+        ? streamingFixtureFromRaw(
+            snapshot,
+            Result.getOrThrow(jevPricingQuery(draft, protocol, calendar, decidedAt, target.selectedSymbols)),
+          ).snapshot
+        : snapshot
+    const committed = await Effect.runPromise(
+      matchedCommittedTargetFixture(
+        { observation: obs, snapshot, portfolio, protocol, draft },
+        target,
+        '100000000000',
+        pricing,
+        6,
+        1,
+      ),
+    )
+    return {
+      account,
+      weakSymbol,
+      sparseSymbol,
+      doc: committed,
+      row: {
+        source: 'entry' as const,
+        key: committed.bindings.cycleId,
+        cycle_id: committed.bindings.cycleId,
+        decision_hash: committed.contentHash,
+        created_at: new Date(committed.createdAt),
+        document_json: JSON.stringify(committed),
+      },
+    }
+  }
+
+  const runReport = async (account: string, rows: readonly Awaited<ReturnType<typeof makeRow>>['row'][]) => {
+    const refs = rows.map(({ document_json: _json, ...ref }) => ref)
+    const sql = postgresQueryFixture(
+      Object.assign(
+        (parts: TemplateStringsArray, entryKeys?: unknown) => {
+          const q = parts.join('?').trimStart()
+          if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+          if (q.startsWith('WITH bounds'))
+            return Effect.succeed([
+              { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+            ])
+          if (q.startsWith('WITH cycles')) return Effect.succeed(refs)
+          if (q.includes('AS document_json') && Array.isArray(entryKeys))
+            return Effect.succeed(rows.filter(({ key }) => entryKeys.includes(key)))
+          if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+          return Effect.succeed([])
+        },
+        { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+      ),
+    )
+    const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+    const decoded = Result.getOrThrow(decodeAuditInput(input))
+    return { session: decoded.sessions[0]!, report: analyzeProfitability(decoded).sessions[0]! }
+  }
+
+  const p2On = await makeRow({ minute: 90, seedHex: '1', featureFlags: convFlags })
+  const p2Sparse = await makeRow({ minute: 105, seedHex: '2', featureFlags: convFlags, sparseFirst: true })
+  const p2Off = await makeRow({ minute: 90, seedHex: '3' })
+  const p2UnrelatedFlag = await makeRow({ minute: 90, seedHex: '4', featureFlags: unrelatedFlags })
+  const f1On = await makeRow({ minute: 1, seedHex: '5', featureFlags: convFlags })
+  const account = p2On.account
+
+  // 1) P2_MID ON: weak response rejected under CONVICTION, strong leg admitted.
+  const p2OnProj = projectAuditDecisionRow(p2On.row, account, date)
+  expect(p2OnProj.verified).toBe(true)
+  expect(p2OnProj.jevEvaluations.length).toBeGreaterThanOrEqual(2)
+  expect(
+    p2OnProj.jevEvaluations.every((e) => e.xenonTag.startsWith('P2_MID') && e.admissionMode === 'CONVICTION'),
+  ).toBe(true)
+  const weakOnEval = p2OnProj.jevEvaluations.find((e) => e.symbol === p2On.weakSymbol)!
+  expect(weakOnEval).toMatchObject({
+    admissionMode: 'CONVICTION',
+    usable: true,
+    activeAdmitted: false,
+    activeReason: 'BOTH_CORE_UNCERTAIN',
+    convictionAdmitted: false,
+    convictionReason: 'BOTH_CORE_UNCERTAIN',
+  })
+  const strongOnEval = p2OnProj.jevEvaluations.find((e) => e.symbol !== p2On.weakSymbol)!
+  expect(strongOnEval).toMatchObject({
+    admissionMode: 'CONVICTION',
+    usable: true,
+    activeAdmitted: true,
+    activeReason: null,
+    convictionAdmitted: true,
+    convictionReason: null,
+  })
+  expect(p2OnProj.skippedEntries.find((s) => s.symbol === p2On.weakSymbol)).toMatchObject({
+    reason: EntrySkipReason.JevVeto,
+    detail: 'BOTH_CORE_UNCERTAIN',
+  })
+  const p2OnReport = await runReport(account, [p2On.row])
+  expect(p2OnReport.report.xenonAttribution?.jevFilter).toMatchObject({
+    activePolicy: 'CONVICTION',
+    activeAdmitted: p2OnProj.jevEvaluations.filter((e) => e.activeAdmitted).length,
+    activeRejected: 1,
+    activeRejectionsByReason: { BOTH_CORE_UNCERTAIN: 1 },
+    counterfactualConvictionAdmitted: p2OnProj.jevEvaluations.filter((e) => e.convictionAdmitted).length,
+    counterfactualConvictionRejected: 1,
+  })
+
+  // 2) Sparse evidence on P2_MID ON: unreadable chart rejects and keeps CONVICTION admissionMode.
+  expect(p2Sparse.sparseSymbol).toBeDefined()
+  const p2SparseProj = projectAuditDecisionRow(p2Sparse.row, account, date)
+  expect(p2SparseProj.verified).toBe(true)
+  expect(p2SparseProj.jevEvaluations.find((e) => e.symbol === p2Sparse.sparseSymbol)).toMatchObject({
+    admissionMode: 'CONVICTION',
+    usable: true,
+    activeAdmitted: false,
+    activeReason: 'UNREADABLE_CHART',
+    convictionReason: 'UNREADABLE_CHART',
+  })
+  const p2SparseReport = await runReport(account, [p2Sparse.row])
+  expect(p2SparseReport.report.xenonAttribution?.jevFilter).toMatchObject({
+    activePolicy: 'CONVICTION',
+    activeRejected: 2,
+  })
+  expect(p2SparseReport.report.xenonAttribution?.jevFilter?.activeRejectionsByReason).toMatchObject({
+    BOTH_CORE_UNCERTAIN: 1,
+    UNREADABLE_CHART: 1,
+  })
+
+  // 3) P2_MID OFF (omitted or unrelated flag ON with conviction OFF): weak response admitted under VETO_ONLY.
+  for (const offRow of [p2Off, p2UnrelatedFlag]) {
+    const offProj = projectAuditDecisionRow(offRow.row, account, date)
+    expect(offProj.verified).toBe(true)
+    expect(offProj.jevEvaluations.every((e) => e.admissionMode === 'VETO_ONLY')).toBe(true)
+    expect(offProj.jevEvaluations.find((e) => e.symbol === offRow.weakSymbol)).toMatchObject({
+      admissionMode: 'VETO_ONLY',
+      usable: true,
+      activeAdmitted: true,
+      activeReason: null,
+      convictionAdmitted: false,
+      convictionReason: 'BOTH_CORE_UNCERTAIN',
+    })
+    const offReport = await runReport(account, [offRow.row])
+    expect(offReport.report.xenonAttribution?.jevFilter).toMatchObject({
+      activePolicy: 'VETO_ONLY',
+      activeAdmitted: offProj.jevEvaluations.length,
+      activeRejected: 0,
+      counterfactualConvictionRejected: 1,
+    })
+  }
+
+  // 4) Unrelated F1 opening decision with conviction flag ON stays VETO_ONLY; mixed session reports MIXED.
+  const f1OnProj = projectAuditDecisionRow(f1On.row, account, date)
+  expect(f1OnProj.verified).toBe(true)
+  expect(f1OnProj.jevEvaluations.length).toBeGreaterThanOrEqual(2)
+  expect(f1OnProj.jevEvaluations.every((e) => e.xenonTag.startsWith('F1_') && e.admissionMode === 'VETO_ONLY')).toBe(
+    true,
+  )
+  expect(f1OnProj.jevEvaluations.find((e) => e.symbol === f1On.weakSymbol)).toMatchObject({
+    admissionMode: 'VETO_ONLY',
+    usable: true,
+    activeAdmitted: true,
+    activeReason: null,
+    convictionAdmitted: false,
+  })
+  const f1OnlyReport = await runReport(account, [f1On.row])
+  expect(f1OnlyReport.report.xenonAttribution?.jevFilter?.activePolicy).toBe('VETO_ONLY')
+
+  const mixedReport = await runReport(account, [f1On.row, p2On.row])
+  const allMixedEvals = [...f1OnProj.jevEvaluations, ...p2OnProj.jevEvaluations]
+  expect(mixedReport.report.xenonAttribution?.jevFilter).toMatchObject({
+    activePolicy: 'MIXED',
+    activeAdmitted: allMixedEvals.filter((e) => e.activeAdmitted).length,
+    activeRejected: allMixedEvals.filter((e) => !e.activeAdmitted).length,
+    activeRejectionsByReason: { BOTH_CORE_UNCERTAIN: 1 },
+    counterfactualConvictionAdmitted: allMixedEvals.filter((e) => e.convictionAdmitted).length,
+    counterfactualConvictionRejected: allMixedEvals.filter((e) => !e.convictionAdmitted).length,
+  })
+
+  // 5) Malformed rows (tampered flag or non-boolean flag) fail closed.
+  const tamperedFlagRow = {
+    ...p2Off.row,
+    document_json: JSON.stringify({
+      ...p2Off.doc,
+      strategyDecision: {
+        ...p2Off.doc.strategyDecision,
+        featureFlags: { ...convFlags, schemaVersion: entryFeatureFlagsVersion },
+      },
+    }),
+  }
+  const nonBoolFlagRow = {
+    ...p2On.row,
+    document_json: JSON.stringify({
+      ...p2On.doc,
+      strategyDecision: {
+        ...p2On.doc.strategyDecision,
+        featureFlags: { ...convFlags, schemaVersion: entryFeatureFlagsVersion, xenonRollingConvictionMode: 'true' },
+      },
+    }),
+  }
+  for (const badRow of [tamperedFlagRow, nonBoolFlagRow]) {
+    expect(projectAuditDecisionRow(badRow, account, date)).toMatchObject({
+      verified: false,
+      jevEvaluations: [],
+      entries: [],
+      skippedEntries: [],
+    })
+  }
+  const badReport = await runReport(account, [tamperedFlagRow, nonBoolFlagRow])
+  expect(badReport.session.unverifiedDecisions).toBe(2)
+  expect(badReport.session.jevEvaluations ?? []).toEqual([])
+}, 30_000)

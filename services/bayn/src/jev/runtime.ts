@@ -74,7 +74,7 @@ import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
 import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
 import { BrokerEnvironment } from '../broker/identity'
-import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
 import type { AutonomousCycle } from '../cycle/model'
 import {
@@ -1661,9 +1661,7 @@ export const evaluateJevPositionManagement = (input: {
       }
       if (cachedExitFlags !== undefined) return Effect.succeed(cachedExitFlags)
       const rawFlags: Effect.Effect<RecordedExitFeatureFlags> =
-        input.featureFlags !== undefined
-          ? Effect.succeed(input.featureFlags)
-          : readBaynFeatureFlagsSnapshot.pipe(Effect.catchCause(() => Effect.succeed(defaultBaynFeatureFlags)))
+        input.featureFlags !== undefined ? Effect.succeed(input.featureFlags) : readBaynFeatureFlagsSnapshot
       return rawFlags.pipe(
         Effect.map((flags) => {
           cachedExitFlags = resolveEffectiveExitFeatureFlags(flags, {

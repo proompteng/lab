@@ -1,6 +1,5 @@
 import { Result } from 'effect'
 
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   notionalMicrosToUsd,
@@ -125,18 +124,10 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
   return a + b >= limit && c + d >= limit && middle < (a > b ? a : b) && middle < (c > d ? c : d)
 }
 
-export const resolveV59XenonAdmissionMode = (input: {
-  readonly baseAdmission: 'VETO_ONLY' | 'CONVICTION'
-  readonly tag: XenonOrderTag
-  readonly featureFlags?: BaynFeatureFlags
-}): 'VETO_ONLY' | 'CONVICTION' =>
-  input.featureFlags?.xenonRollingConvictionMode === true && input.tag.startsWith('P2_MID')
-    ? 'CONVICTION'
-    : input.baseAdmission
+export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
 
 export const evaluateV59XenonJevFilter = (input: {
-  readonly admission?: 'VETO_ONLY' | 'CONVICTION'
-  readonly featureFlags?: BaynFeatureFlags
+  readonly admission?: V59XenonAdmissionMode
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
@@ -264,12 +255,7 @@ export const evaluateV59XenonJevFilter = (input: {
   ) {
     return reject('REGIME_EXHAUSTION')
   }
-  const effectiveAdmission = resolveV59XenonAdmissionMode({
-    baseAdmission: input.admission ?? 'CONVICTION',
-    tag: input.tag,
-    ...(input.featureFlags === undefined ? {} : { featureFlags: input.featureFlags }),
-  })
-  if (effectiveAdmission === 'VETO_ONLY') {
+  if (input.admission === 'VETO_ONLY') {
     if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
       return reject('BIMODAL_SCORE_RISK')
     }
