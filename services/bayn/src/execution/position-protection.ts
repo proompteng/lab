@@ -5,7 +5,7 @@ import { compareCodePoint } from '../compare'
 import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import { JevPurpose } from '../jev/portfolio'
-import { be30CommandSymbol, JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
+import { activeBe30CommandForSymbol, JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -135,16 +135,12 @@ export const armedNativeProtectionRequiresStopCancellation = (
       return true
     }
   }
+  const activeBe30 =
+    portfolio.purpose === JevPurpose.Manage ? activeBe30CommandForSymbol(portfolio, plan.levels.symbol) : undefined
   const stopLimitMicros =
     armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
       ? armedStopLimitPriceMicros
-      : BigInt(
-          portfolio.purpose === JevPurpose.Manage &&
-            portfolio.be30Command !== undefined &&
-            be30CommandSymbol(portfolio.be30Command) === plan.levels.symbol
-            ? portfolio.be30Command.stopLimitPriceMicros
-            : plan.levels.stopLimitPriceMicros,
-        )
+      : BigInt(activeBe30?.stopLimitPriceMicros ?? plan.levels.stopLimitPriceMicros)
   if (stopLimitMicros <= 0n) return false
   const execSize = Number(short ? latest.ask_size : latest.bid_size)
   if (!Number.isFinite(execSize) || execSize <= 0) return false

@@ -296,13 +296,12 @@ const validateQuery = (
   const maximumWindowMinutes =
     request.feed === 'us'
       ? marketHistoryMinutes[MarketKind.Crypto]
-      : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion
-        ? 45
-        : request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
-            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars ||
-            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
-          ? equitySessionHistoryMinutes
-          : marketHistoryMinutes[MarketKind.Equity]
+      : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion ||
+          request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+          request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars ||
+          request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
+        ? equitySessionHistoryMinutes
+        : marketHistoryMinutes[MarketKind.Equity]
   const duration = end - start
   if (
     duration <= 0 ||

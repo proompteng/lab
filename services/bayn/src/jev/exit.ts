@@ -5,6 +5,8 @@ import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
 import { usesReconciledXenonBaskets } from './protocol-schema'
+import { type Be30Command } from '../execution/be30'
+import { recordedBe30Orders } from '../execution/be30-order-evidence'
 import { OrderStatus, OrderType } from '../execution/contracts'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -121,6 +123,20 @@ export const be30CommandSymbol = (command: { readonly snapshot: unknown }): stri
     ? command.snapshot.symbol
     : undefined
 
+export const activeBe30CommandForSymbol = (
+  portfolio: JevManagedPortfolio | undefined,
+  symbol: string | undefined,
+): Be30Command | undefined => {
+  const command = portfolio?.be30Command
+  if (command === undefined || symbol === undefined || portfolio === undefined) return undefined
+  if (be30CommandSymbol(command) !== symbol) return undefined
+  if (command.entryDecisionHash !== portfolio.entryDecisionHash) return undefined
+  if (!portfolio.protectionIntentIds.includes(command.intentId)) return undefined
+  const recorded = recordedBe30Orders(command, portfolio.brokerState.orders)
+  if (recorded === undefined || recorded.snapshot.symbol !== symbol) return undefined
+  return command
+}
+
 export const jevProtectiveStopCrossed = (
   bidMicros: bigint,
   plan: Pick<JevStrategyExitPlan, 'stopPriceMicros'> & {
@@ -129,11 +145,7 @@ export const jevProtectiveStopCrossed = (
   },
   portfolio?: JevManagedPortfolio,
 ): boolean => {
-  const command =
-    portfolio?.be30Command !== undefined &&
-    (plan.symbol === undefined || be30CommandSymbol(portfolio.be30Command) === plan.symbol)
-      ? portfolio.be30Command
-      : undefined
+  const command = activeBe30CommandForSymbol(portfolio, plan.symbol)
   const stop = BigInt(command?.stopPriceMicros ?? plan.stopPriceMicros)
   return plan.positionSide === 'SHORT' ? bidMicros >= stop : bidMicros <= stop
 }

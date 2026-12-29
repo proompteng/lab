@@ -21,7 +21,7 @@ import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycl
 import { canonicalHashV1Result } from '../hash'
 import { verifyReplayReplacement } from '../intraday-replay/be30-broker'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
-import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
+import { JevExitReason, activeBe30CommandForSymbol, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decideJevPositionHold } from '../jev/hold'
 import { nativeJevCycleDraft } from '../jev/native.test-support'
 import { jevBehaviorHash } from '../jev/protocol'
@@ -58,7 +58,11 @@ import type { FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { planXenonProtectiveBracket } from '../strategy/xenon-intraday-core/signals'
 import { resolveExecutionOrderTerms } from '../system-assessment/execution-order-terms'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { persistIntradayRecordRows } from '../market-data/intraday/verification'
+import {
+  persistIntradayRecordRows,
+  verifyIntradaySnapshotQuery,
+  verifyIntradaySnapshotRequest,
+} from '../market-data/intraday/verification'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import {
@@ -251,14 +255,20 @@ const buildEndToEndFixture = (input: {
   readonly partialFill?: boolean
   readonly exitRequestedAt?: string | null
   readonly observedAtOverride?: string
+  readonly filledAtOverride?: string
+  readonly tagOverride?: 'F1_DIR_SEMI' | 'P2_MID_SEMI'
+  readonly captureExcursionQuery?: (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) => void
 }) => {
   const { protocol, side } = input
   const short = side === 'SHORT'
   const symbol = 'NVDA'
   const calendar = makeCalendar()
+  const entryFilledAt = input.filledAtOverride ?? filledAt
   const observedAt = input.observedAtOverride ?? asOf
   const quoteEventAt = input.quoteEventAt ?? observedAt
   const protectionObservedAt = input.protectionObservedAt ?? observedAt
+  const tag = input.tagOverride ?? 'F1_DIR_SEMI'
+  const maximumHoldingMinutes = tag === 'P2_MID_SEMI' ? 149 : 119
   const bracket = planXenonProtectiveBracket({
     symbol,
     side,
@@ -286,13 +296,13 @@ const buildEndToEndFixture = (input: {
           proposalId: '5'.repeat(64),
           source: {
             setup: 'XENON_V2D' as const,
-            tag: 'F1_DIR_SEMI' as const,
+            tag,
             targetBasis: 'PROTECTIVE_BRACKET' as const,
           },
           symbol,
           sourceStartAt: '2026-12-29T14:30:00.000Z',
           sourceEndAt: '2026-12-29T15:00:00.000Z',
-          maximumHoldingMinutes: 119,
+          maximumHoldingMinutes,
           minimumEntryPriceMicros: maxEntryPrice,
           stopPriceMicros,
           stopLimitPriceMicros,
@@ -312,13 +322,13 @@ const buildEndToEndFixture = (input: {
           proposalId: '5'.repeat(64),
           source: {
             setup: 'XENON_V2D' as const,
-            tag: 'F1_DIR_SEMI' as const,
+            tag,
             targetBasis: 'PROTECTIVE_BRACKET' as const,
           },
           symbol,
           sourceStartAt: '2026-12-29T14:30:00.000Z',
           sourceEndAt: '2026-12-29T15:00:00.000Z',
-          maximumHoldingMinutes: 119,
+          maximumHoldingMinutes,
           maximumEntryPriceMicros: maxEntryPrice,
           stopPriceMicros,
           stopLimitPriceMicros,
@@ -343,7 +353,7 @@ const buildEndToEndFixture = (input: {
     },
     state: CycleState.Active,
     stateVersion: 1,
-    createdAt: filledAt,
+    createdAt: entryFilledAt,
     updatedAt: observedAt,
   })
   const entryFilledQty = input.partialFill ? (50n * quantityScale).toString() : quantityAtoms
@@ -427,7 +437,7 @@ const buildEndToEndFixture = (input: {
       quantityAtoms: entryFilledQty,
       priceAtoms: (entry * 1_000n).toString(),
       feeMicros: '0',
-      occurredAt: filledAt,
+      occurredAt: entryFilledAt,
     },
   ]
   const orders: readonly Order[] = [parentOrder, profitOrder, stopOrder]
@@ -525,8 +535,8 @@ const buildEndToEndFixture = (input: {
     assetId: '30000000-0000-4000-8000-000000000099',
     symbol,
     quantityAtoms,
-    createdAt: filledAt,
-    submittedAt: filledAt,
+    createdAt: entryFilledAt,
+    submittedAt: entryFilledAt,
     updatedAt: protectionObservedAt,
     observedAt: protectionObservedAt,
     extendedHours: false,
@@ -589,6 +599,7 @@ const buildEndToEndFixture = (input: {
     check: Effect.void,
     verifyReference: () => Effect.die('unused'),
     loadSnapshot: (query) => {
+      input.captureExcursionQuery?.(query)
       const raw = makeIntradayMomentumTestSnapshot(protocol, { ...query, archiveWatermarks: [] }, {})
       const symBars = raw.bars.filter((bar) => bar.symbol === symbol)
       const bars = barSpecRows.map((spec, idx) => {
@@ -770,18 +781,100 @@ describe('CLOSE_TRAIL_BPS net-of-costs floor and cross-symbol command scoping', 
       }
     })
 
-    test(`${side} jevProtectiveStopCrossed ignores a be30Command belonging to a different symbol`, () => {
-      const aaplCommand = Result.getOrThrow(makeBe30Command(be30Basis, be30Snapshot(side)))
+    test(`${side} activeBe30CommandForSymbol and jevProtectiveStopCrossed scope by symbol, decision, intent, and replacement lineage`, () => {
+      const aaplSnap = be30Snapshot(side)
+      const aaplCommand = Result.getOrThrow(makeBe30Command(be30Basis, aaplSnap))
       expect(aaplCommand).not.toBeNull()
-      const portfolio = { be30Command: aaplCommand } as unknown as JevManagedPortfolio
+      if (aaplCommand === null) throw new Error('Expected AAPL command')
+      const closeSide = side === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
+      const qtyStr = aaplSnap.entry.filledQuantityAtoms.toString()
+      const profitOrder: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: aaplCommand.accountId,
+        brokerOrderId: aaplCommand.profitBrokerOrderId,
+        clientOrderId: aaplCommand.profitClientOrderId,
+        intentId: aaplCommand.intentId,
+        parentBrokerOrderId: aaplCommand.parentBrokerOrderId,
+        symbol: 'AAPL',
+        side: closeSide,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qtyStr,
+        filledQuantityAtoms: '0',
+        limitPriceMicros: aaplSnap.protection.takeProfit!.priceMicros.toString(),
+        status: OrderStatus.New,
+        observedAt: aaplSnap.asOf,
+      }
+      const priorOrder: Order = {
+        ...profitOrder,
+        brokerOrderId: aaplSnap.protection.identity!.brokerOrderId,
+        clientOrderId: aaplSnap.protection.identity!.currentClientOrderId,
+        orderType: OrderType.StopLimit,
+        stopPriceMicros: aaplSnap.protection.stopPriceMicros.toString(),
+        limitPriceMicros: aaplSnap.protection.stopLimitPriceMicros.toString(),
+        status: OrderStatus.Replaced,
+      }
+      const successorOrder: Order = {
+        ...priorOrder,
+        brokerOrderId: 'successor-broker-id',
+        clientOrderId: aaplCommand.replacementClientOrderId,
+        stopPriceMicros: aaplCommand.stopPriceMicros,
+        limitPriceMicros: aaplCommand.stopLimitPriceMicros,
+        status: OrderStatus.New,
+      }
+      const makePortfolio = (overrides?: {
+        readonly entryDecisionHash?: string
+        readonly protectionIntentIds?: readonly string[]
+        readonly orders?: readonly Order[]
+      }) =>
+        ({
+          purpose: JevPurpose.Manage,
+          entryDecisionHash: overrides?.entryDecisionHash ?? aaplCommand.entryDecisionHash,
+          protectionIntentIds: overrides?.protectionIntentIds ?? [aaplCommand.intentId],
+          be30Command: aaplCommand,
+          brokerState: {
+            orders: overrides?.orders ?? [profitOrder, priorOrder, successorOrder],
+          },
+        }) as unknown as JevManagedPortfolio
+
       const nvdaPlan = {
         symbol: 'NVDA',
         stopPriceMicros: (entry - dir * initialStopDist).toString(),
         ...(side === 'SHORT' ? { positionSide: 'SHORT' as const } : {}),
       }
-      expect(jevProtectiveStopCrossed(entry, nvdaPlan, portfolio)).toBe(false)
       const aaplPlan = { ...nvdaPlan, symbol: 'AAPL' }
-      expect(jevProtectiveStopCrossed(entry, aaplPlan, portfolio)).toBe(true)
+      const noSymbolPlan = {
+        stopPriceMicros: (entry - dir * initialStopDist).toString(),
+        ...(side === 'SHORT' ? { positionSide: 'SHORT' as const } : {}),
+      }
+      const validPortfolio = makePortfolio()
+      // Matching symbol with verified 3-order lineage uses ratcheted stop.
+      expect(activeBe30CommandForSymbol(validPortfolio, 'AAPL')).toBe(aaplCommand)
+      expect(jevProtectiveStopCrossed(entry, aaplPlan, validPortfolio)).toBe(true)
+      // Wrong symbol ignores be30Command and falls back to initial stop.
+      expect(activeBe30CommandForSymbol(validPortfolio, 'NVDA')).toBeUndefined()
+      expect(jevProtectiveStopCrossed(entry, nvdaPlan, validPortfolio)).toBe(false)
+      // Missing symbol fails safe to initial stop instead of reusing another symbol's command.
+      expect(activeBe30CommandForSymbol(validPortfolio, undefined)).toBeUndefined()
+      expect(jevProtectiveStopCrossed(entry, noSymbolPlan, validPortfolio)).toBe(false)
+      // Stale entryDecisionHash or foreign intentId ignores be30Command.
+      const staleDecision = makePortfolio({ entryDecisionHash: 'f'.repeat(64) })
+      expect(activeBe30CommandForSymbol(staleDecision, 'AAPL')).toBeUndefined()
+      expect(jevProtectiveStopCrossed(entry, aaplPlan, staleDecision)).toBe(false)
+      const foreignIntent = makePortfolio({ protectionIntentIds: ['e'.repeat(64)] })
+      expect(activeBe30CommandForSymbol(foreignIntent, 'AAPL')).toBeUndefined()
+      expect(jevProtectiveStopCrossed(entry, aaplPlan, foreignIntent)).toBe(false)
+      // Broken replacement lineage (prior not Replaced, missing successor, wrong clientOrderId/stopPriceMicros) fails safe.
+      for (const badOrders of [
+        [profitOrder, { ...priorOrder, status: OrderStatus.New }, successorOrder],
+        [profitOrder, priorOrder],
+        [profitOrder, priorOrder, { ...successorOrder, clientOrderId: 'wrong-client-id' }],
+        [profitOrder, priorOrder, { ...successorOrder, stopPriceMicros: '1' }],
+      ]) {
+        const broken = makePortfolio({ orders: badOrders })
+        expect(activeBe30CommandForSymbol(broken, 'AAPL')).toBeUndefined()
+        expect(jevProtectiveStopCrossed(entry, aaplPlan, broken)).toBe(false)
+      }
     })
   }
 })
@@ -798,6 +891,8 @@ describe('bayn.jev.protocol.v61 identity preserves v59/v60 immutability', () => 
     )
     expect(v61EquityPolicyHash).not.toBe(v60EquityPolicyHash)
     expect(v61EquityPolicy.profitLock.policyHash).toBe(closeTrail50SessionHoldDynamicExitPolicyHash)
+    expect(v61EquityPolicy.profitLock.maxReplacementsPerIntent).toBe(1)
+    expect(v61CloseTrail50Config.maxReplacementsPerIntent).toBe(1)
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV61Document))).toBe(true)
     expect(
       matchesQualifyingJevProtocolIdentity(
@@ -1253,14 +1348,33 @@ describe('adverse cases and fail-closed safety invariants', () => {
       }
       expect(Result.isSuccess(decodeIntradayQuoteRows([quoteRow]))).toBe(true)
 
-      const makeTarget = (brokerMarkMicros: bigint): JevExitTarget =>
-        ({
+      const makeTarget = (brokerMarkMicros: bigint, ordersOverride?: readonly Order[]): JevExitTarget => {
+        const baseOrders = fix.portfolio.brokerState.orders
+        const closeSide = short ? OrderSide.Buy : OrderSide.Sell
+        const profitOrder = baseOrders.find((order) => order.brokerOrderId === profitBrokerOrderId)!
+        const priorOrder: Order = {
+          ...baseOrders.find((order) => order.brokerOrderId === stopBrokerOrderId)!,
+          status: OrderStatus.Replaced,
+        }
+        const successorOrder: Order = {
+          ...priorOrder,
+          brokerOrderId: replacementStopBrokerOrderId,
+          clientOrderId: command!.replacementClientOrderId,
+          side: closeSide,
+          stopPriceMicros: command!.stopPriceMicros,
+          limitPriceMicros: command!.stopLimitPriceMicros,
+          status: OrderStatus.New,
+        }
+        return {
           reason: JevExitReason.ProtectiveStop,
           evidence: {
             portfolio: {
               purpose: JevPurpose.Manage,
+              entryDecisionHash,
+              protectionIntentIds: [intentId],
               be30Command: command,
               brokerState: {
+                orders: ordersOverride ?? [profitOrder, priorOrder, successorOrder],
                 positions: [
                   {
                     symbol: 'NVDA',
@@ -1278,7 +1392,8 @@ describe('adverse cases and fail-closed safety invariants', () => {
               },
             },
           },
-        }) as unknown as JevExitTarget
+        } as unknown as JevExitTarget
+      }
 
       // Single-sided IEX stub quote while broker mark remains safely inside ratcheted stop -> HOLD native protection.
       expect(
@@ -1289,6 +1404,8 @@ describe('adverse cases and fail-closed safety invariants', () => {
       ).toBe(false)
       // Dual-source gap-through (IEX quote + broker mark strictly past ratcheted stop-limit) -> CANCEL native protection.
       expect(armedNativeProtectionRequiresStopCancellation(makeTarget(gapPriceMicros), fix.exitPlan)).toBe(true)
+      // Broken replacement lineage ignores be30Command and falls back to initial stop-limit (no cancel at gapPrice).
+      expect(armedNativeProtectionRequiresStopCancellation(makeTarget(gapPriceMicros, []), fix.exitPlan)).toBe(false)
     })
 
     test(`${side}: intra-minute retrace through target stop before PATCH preserves existing stop`, async () => {
@@ -1664,4 +1781,392 @@ describe('adverse cases and fail-closed safety invariants', () => {
       })
     }
   })
+})
+
+describe('ProtectionExcursion full-session windows (46m, 79m, 149m) and resumed-hold one-shot semantics', () => {
+  for (const side of ['LONG', 'SHORT'] as const) {
+    const short = side === 'SHORT'
+    const dir = short ? -1n : 1n
+    const expectedNewStop = short ? 99_500_000n : 100_490_000n
+    const expectedNewLimit = short ? 99_690_000n : 100_290_000n
+
+    test(`${side}: advanceBe30 verifies and ratchets untruncated 46m, 79m, and P2_MID 148m hold windows`, async () => {
+      const cases = [
+        {
+          label: '46m',
+          tag: 'F1_DIR_SEMI' as const,
+          filledAt: '2026-12-29T15:00:05.000Z',
+          observedAt: '2026-12-29T15:47:05.000Z',
+          windowMinutes: 46,
+          qualifyOffset: 45,
+        },
+        {
+          label: '79m',
+          tag: 'F1_DIR_SEMI' as const,
+          filledAt: '2026-12-29T15:00:30.000Z',
+          observedAt: '2026-12-29T16:20:05.000Z',
+          windowMinutes: 79,
+          qualifyOffset: 78,
+        },
+        {
+          label: '148m-p2-mid',
+          tag: 'P2_MID_SEMI' as const,
+          filledAt: '2026-12-29T15:00:05.000Z',
+          observedAt: '2026-12-29T17:29:02.000Z',
+          windowMinutes: 148,
+          qualifyOffset: 147,
+        },
+      ] as const
+
+      for (const tc of cases) {
+        const captured: Parameters<IntradayMarketDataService['loadSnapshot']>[0][] = []
+        const fix = buildEndToEndFixture({
+          protocol: candidateJevProtocolV61Document,
+          side,
+          tagOverride: tc.tag,
+          filledAtOverride: tc.filledAt,
+          observedAtOverride: tc.observedAt,
+          barsSpec: [
+            {
+              minuteOffset: 0,
+              high: short ? 100.1 : 100.2,
+              low: short ? 99.8 : 99.9,
+              close: short ? 99.9 : 100.1,
+            },
+            {
+              minuteOffset: tc.qualifyOffset,
+              high: short ? 100.05 : 101.05,
+              low: short ? 98.95 : 99.95,
+              close: short ? 99.0 : 101.0,
+            },
+          ],
+          quotePriceDollars: short ? 99.1 : 100.9,
+          captureExcursionQuery: (query) => captured.push(query),
+        })
+        const outcome = await runAtObservedTime(
+          advanceBe30({
+            openSymbolStopOrderCount: 1,
+            cycle: fix.cycle,
+            calendar: fix.calendar,
+            hold: fix.hold,
+            group: fix.group,
+            marketData: fix.marketData,
+            replace: fix.program.ratchetProtectionStopOrder!,
+          }),
+          tc.observedAt,
+        )
+        expect(outcome._tag).toBe('Triggered')
+        expect(fix.patches).toHaveLength(1)
+        expect(captured).toHaveLength(1)
+        const query = captured[0]!
+        expect(query.purpose).toBe(IntradaySnapshotPurpose.ProtectionExcursion)
+        expect(query.rangeStartAt).toBe('2026-12-29T15:01:00.000Z')
+        expect((Date.parse(query.rangeEndAt) - Date.parse(query.rangeStartAt)) / 60_000).toBe(tc.windowMinutes)
+        expect(Result.isSuccess(verifyIntradaySnapshotQuery(query))).toBe(true)
+        const archiveWatermarks = Object.values(query.sourceTopics)
+          .toSorted()
+          .map((sourceTopic) => ({ sourceTopic, sourcePartition: 0, inclusiveLastOffset: '1000' }))
+        expect(Result.isSuccess(verifyIntradaySnapshotRequest({ ...query, archiveWatermarks }))).toBe(true)
+        expect(BigInt(fix.patches[0]!.command.stopPriceMicros)).toBe(expectedNewStop)
+        expect(BigInt(fix.patches[0]!.command.stopLimitPriceMicros)).toBe(expectedNewLimit)
+      }
+    })
+
+    test(`${side}: exact 149m ProtectionExcursion snapshot verifies untruncated through streaming fixture`, () => {
+      const calendar = makeCalendar()
+      const protocol = candidateJevProtocolV61Document
+      const draft = nativeJevCycleDraft(protocol, calendar, accountId, '3'.repeat(64))
+      const rangeStartAt = '2026-12-29T15:01:00.000Z'
+      const rangeEndAt = '2026-12-29T17:30:00.000Z'
+      const observedAt = '2026-12-29T17:30:05.000Z'
+      const baseQuery = Result.getOrThrow(
+        jevPricingQuery(draft, protocol, calendar, observedAt, ['NVDA'], IntradaySnapshotPurpose.ProtectionExcursion),
+      )
+      const query = {
+        ...baseQuery,
+        rangeStartAt,
+        rangeEndAt,
+        allowSparseExcursionBars: true as const,
+      }
+      expect((Date.parse(query.rangeEndAt) - Date.parse(query.rangeStartAt)) / 60_000).toBe(149)
+      expect(Result.isSuccess(verifyIntradaySnapshotQuery(query))).toBe(true)
+      const archiveWatermarks = Object.values(query.sourceTopics)
+        .toSorted()
+        .map((sourceTopic) => ({ sourceTopic, sourcePartition: 0, inclusiveLastOffset: '1000' }))
+      expect(Result.isSuccess(verifyIntradaySnapshotRequest({ ...query, archiveWatermarks }))).toBe(true)
+      const raw = makeIntradayMomentumTestSnapshot(protocol, { ...query, archiveWatermarks: [] }, {})
+      const symBars = raw.bars.filter((bar) => bar.symbol === 'NVDA')
+      const bars = [0, 148].map((offset, idx) => ({
+        ...(symBars[idx] ?? symBars[0]!),
+        symbol: 'NVDA',
+        eventAt: new Date(Date.parse(rangeStartAt) + offset * 60_000).toISOString(),
+        ingestedAt: new Date(Date.parse(rangeStartAt) + (offset + 1) * 60_000 + 500).toISOString(),
+        open: 100,
+        high: short ? 100.05 : 101.05,
+        low: short ? 98.95 : 99.95,
+        close: short ? 99.0 : 101.0,
+        volume: 10_000,
+        tradeCount: '100',
+        vwap: short ? 99.0 : 101.0,
+        final: true,
+        feed: 'iex' as const,
+      }))
+      const snap = streamingFixtureFromRaw(
+        {
+          bars,
+          trades: raw.trades.filter((trade) => trade.symbol === 'NVDA'),
+          quotes: raw.quotes.filter((quote) => quote.symbol === 'NVDA'),
+        },
+        query,
+      ).snapshot
+      expect(snap.manifest.rangeStartAt).toBe(rangeStartAt)
+      expect(snap.manifest.rangeEndAt).toBe(rangeEndAt)
+      expect(snap.bars).toHaveLength(2)
+    })
+
+    test(`${side}: resumed hold after first ratchet is explicit, safe, non-blocking, and skips excursion loads`, async () => {
+      const firstFix = buildEndToEndFixture({
+        protocol: candidateJevProtocolV61Document,
+        side,
+        barsSpec: [
+          {
+            minuteOffset: 0,
+            high: short ? 100.05 : 101.05,
+            low: short ? 98.95 : 99.95,
+            close: short ? 99.0 : 101.0,
+          },
+        ],
+        quotePriceDollars: short ? 99.1 : 100.9,
+      })
+      const firstOutcome = await runAtObservedTime(
+        advanceBe30({
+          openSymbolStopOrderCount: 1,
+          cycle: firstFix.cycle,
+          calendar: firstFix.calendar,
+          hold: firstFix.hold,
+          group: firstFix.group,
+          marketData: firstFix.marketData,
+          replace: firstFix.program.ratchetProtectionStopOrder!,
+        }),
+      )
+      expect(firstOutcome._tag).toBe('Triggered')
+      const { command, priorStop, replacementStop } = firstFix.patches[0]!
+      const afterParent: BrokerOrder = {
+        ...firstFix.parentBrokerOrder,
+        legs: [firstFix.takeProfitBrokerLeg, replacementStop],
+      }
+      const reconciled = Result.getOrThrow(reconcileBe30(afterParent, firstFix.group, command, [{ value: priorStop }]))
+      expect(reconciled?.verifiedRatchet).toBeDefined()
+
+      // Re-decode managed portfolio with verified post-PATCH orders and be30Command at a later minute.
+      const resumedAt = '2026-12-29T15:06:02.000Z'
+      const baseOrders = firstFix.portfolio.brokerState.orders
+      const parentOrder = baseOrders.find((order) => order.brokerOrderId === parentBrokerOrderId)!
+      const profitOrder = baseOrders.find((order) => order.brokerOrderId === profitBrokerOrderId)!
+      const priorOrder: Order = {
+        ...baseOrders.find((order) => order.brokerOrderId === stopBrokerOrderId)!,
+        status: OrderStatus.Replaced,
+        observedAt: resumedAt,
+      }
+      const successorOrder: Order = {
+        ...priorOrder,
+        brokerOrderId: replacementStopBrokerOrderId,
+        clientOrderId: command.replacementClientOrderId,
+        stopPriceMicros: command.stopPriceMicros,
+        limitPriceMicros: command.stopLimitPriceMicros,
+        status: OrderStatus.New,
+        observedAt: resumedAt,
+      }
+      const rawResumedState = {
+        ...firstFix.portfolio.brokerState,
+        account: { ...firstFix.portfolio.brokerState.account, observedAt: resumedAt },
+        positions: firstFix.portfolio.brokerState.positions.map((pos) => ({ ...pos, observedAt: resumedAt })),
+        positionsObservedAt: resumedAt,
+        orders: [
+          { ...parentOrder, observedAt: resumedAt },
+          { ...profitOrder, observedAt: resumedAt },
+          priorOrder,
+          successorOrder,
+        ],
+        ordersObservedAt: resumedAt,
+      }
+      const resumedHash = Result.getOrThrow(reconciledStateHash(rawResumedState))
+      const resumedPortfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Manage,
+          concurrentDisjointPositions: true,
+          brokerState: {
+            ...rawResumedState,
+            reconciliation: {
+              ...rawResumedState.reconciliation,
+              reconciliationId: resumedHash,
+              expectedHash: resumedHash,
+              observedHash: resumedHash,
+              contentHash: resumedHash,
+              reconciledAt: resumedAt,
+            },
+          },
+          entryDecisionHash,
+          exitPolicy: firstFix.portfolio.exitPolicy,
+          be30Command: command,
+          protectionIntentIds: [intentId],
+          exitRequestedAt: null,
+          profitExitRequested: false,
+          entryIntentIds: [intentId],
+          entryFills: firstFix.portfolio.entryFills,
+          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+          protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+        }),
+      ) as JevManagedPortfolio
+      const liqQuery = Result.getOrThrow(
+        jevPricingQuery(
+          firstFix.cycle,
+          candidateJevProtocolV61Document,
+          firstFix.calendar,
+          resumedAt,
+          ['NVDA'],
+          IntradaySnapshotPurpose.Liquidation,
+        ),
+      )
+      const rawLiq = makeIntradayMomentumTestSnapshot(
+        candidateJevProtocolV61Document,
+        { ...liqQuery, archiveWatermarks: [] },
+        {},
+      )
+      const quotePrice = short ? 98.5 : 101.5
+      const lastQuote = rawLiq.quotes.findLast((q) => q.symbol === 'NVDA') ?? rawLiq.quotes[0]!
+      const liqSnap = streamingFixtureFromRaw(
+        {
+          bars: rawLiq.bars.filter((bar) => bar.symbol === 'NVDA'),
+          trades: rawLiq.trades.filter((trade) => trade.symbol === 'NVDA'),
+          quotes: [
+            {
+              ...lastQuote,
+              symbol: 'NVDA',
+              bidPrice: quotePrice,
+              askPrice: Number((quotePrice + 0.01).toFixed(2)),
+              bidSize: 500,
+              askSize: 500,
+              eventAt: resumedAt,
+              ingestedAt: resumedAt,
+              feed: 'iex' as const,
+            },
+          ],
+        },
+        liqQuery,
+      ).snapshot
+      const resumedHold = Result.getOrThrow(
+        decideJevPositionHold({
+          cycleId: firstFix.cycle.identity.cycleId,
+          sessionDate: '2026-12-29',
+          protocol: candidateJevProtocolV61Document,
+          portfolio: resumedPortfolio,
+          observedAt: resumedAt,
+          symbol: 'NVDA',
+          authorityGenerationHash: generationHash,
+          source: { manifest: liqSnap.manifest, rows: Result.getOrThrow(persistIntradayRecordRows(liqSnap)) },
+        }),
+      )
+
+      // Position protection remains PROTECTED (non-blocking).
+      expect(
+        decidePositionProtection({
+          plan: firstFix.exitPlan,
+          entry: { _tag: 'Settled' },
+          quantityAtoms: dir * BigInt(quantityAtoms),
+          protection: {
+            _tag: 'Armed',
+            intentId,
+            method: 'BRACKET',
+            quantityAtoms: BigInt(quantityAtoms),
+            stopPriceMicros: expectedNewStop,
+            stopLimitPriceMicros: expectedNewLimit,
+            profitLimitPriceMicros: firstFix.bracket.safetyTakeProfitPriceMicros!,
+          },
+          exitDue: false,
+          observedAt: resumedAt,
+          regularCloseAt: '2026-12-29T21:00:00.000Z',
+          verifiedRatchet: reconciled!.verifiedRatchet!,
+        }),
+      ).toEqual({ _tag: 'Wait', reason: 'PROTECTED' })
+
+      let excursionLoads = 0
+      const failOnLoadMarket: IntradayMarketDataService = {
+        check: Effect.void,
+        verifyReference: () => Effect.die('unused'),
+        loadSnapshot: () => {
+          excursionLoads += 1
+          return Effect.die('excursion must not be loaded when already ratcheted')
+        },
+      }
+      const verifiedGroup: ReconciledProtectionGroup = {
+        ...firstFix.group,
+        parent: { value: afterParent, evidence: { ...firstFix.group.parent.evidence, observedAt: resumedAt } },
+        be30: {
+          _tag: 'Verified',
+          stopPriceMicros: command.stopPriceMicros,
+          stopLimitPriceMicros: command.stopLimitPriceMicros,
+        },
+        verifiedRatchet: reconciled!.verifiedRatchet!,
+      }
+      expect(
+        await runAtObservedTime(
+          advanceBe30({
+            openSymbolStopOrderCount: 1,
+            cycle: firstFix.cycle,
+            calendar: firstFix.calendar,
+            hold: resumedHold,
+            group: verifiedGroup,
+            marketData: failOnLoadMarket,
+            replace: () => Effect.die('second PATCH forbidden'),
+          }),
+          resumedAt,
+        ),
+      ).toEqual({ _tag: 'NotTriggered', reason: 'already-ratcheted' })
+
+      // Reserved be30 and already-replaced stop leg also return already-ratcheted without loading excursion.
+      const reservedGroup: ReconciledProtectionGroup = {
+        ...firstFix.group,
+        be30: { _tag: 'Reserved' },
+      }
+      expect(
+        await runAtObservedTime(
+          advanceBe30({
+            openSymbolStopOrderCount: 1,
+            cycle: firstFix.cycle,
+            calendar: firstFix.calendar,
+            hold: firstFix.hold,
+            group: reservedGroup,
+            marketData: failOnLoadMarket,
+            replace: () => Effect.die('second PATCH forbidden'),
+          }),
+        ),
+      ).toEqual({ _tag: 'NotTriggered', reason: 'already-ratcheted' })
+
+      const replacedLegGroup: ReconciledProtectionGroup = {
+        ...firstFix.group,
+        parent: {
+          ...firstFix.group.parent,
+          value: {
+            ...firstFix.parentBrokerOrder,
+            legs: [firstFix.takeProfitBrokerLeg, { ...firstFix.stopBrokerLeg, replaces: 'prior-stop-id' }],
+          },
+        },
+      }
+      expect(
+        await runAtObservedTime(
+          advanceBe30({
+            openSymbolStopOrderCount: 1,
+            cycle: firstFix.cycle,
+            calendar: firstFix.calendar,
+            hold: firstFix.hold,
+            group: replacedLegGroup,
+            marketData: failOnLoadMarket,
+            replace: () => Effect.die('second PATCH forbidden'),
+          }),
+        ),
+      ).toEqual({ _tag: 'NotTriggered', reason: 'already-ratcheted' })
+      expect(excursionLoads).toBe(0)
+    })
+  }
 })

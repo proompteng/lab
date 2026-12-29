@@ -285,6 +285,7 @@ export const v61EquityPolicy = Object.freeze({
     basis: 'completed-bar-close-net-of-stop-limit-and-costs.v1' as const,
     bufferBps: be30BufferBps,
     limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
+    maxReplacementsPerIntent: 1 as const,
   }),
 })
 export const v61EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v61EquityPolicy))

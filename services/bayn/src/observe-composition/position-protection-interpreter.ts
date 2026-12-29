@@ -1205,10 +1205,13 @@ export const advancePositionProtection = (request: {
         capability._tag === 'Mutation' &&
         group !== undefined &&
         group.be30 === undefined &&
+        group.verifiedRatchet === undefined &&
         action._tag === 'Wait' &&
         action.reason === 'PROTECTED' &&
         management._tag === 'Wait' &&
         management.details.positionHold !== undefined &&
+        management.details.positionHold.evidence.portfolio.purpose === JevPurpose.Manage &&
+        management.details.positionHold.evidence.portfolio.be30Command?.intentId !== group.intentId &&
         input.intradayMarketData !== undefined &&
         document.executionSession !== undefined &&
         capability.executionProgram.ratchetProtectionStopOrder !== undefined &&

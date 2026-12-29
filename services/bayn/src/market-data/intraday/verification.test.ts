@@ -22,6 +22,7 @@ import {
   normalizeTrade,
   reverifyIntradayMarketSnapshot,
   verifyIntradaySnapshot,
+  verifyIntradaySnapshotQuery,
   verifyIntradaySnapshotRequest,
 } from './verification'
 
@@ -1799,5 +1800,35 @@ describe('immutable intraday market snapshot', () => {
         expect(Math.sign(compareRecords(left, right))).toBe(expected)
       }
     }
+  })
+
+  test('accepts ProtectionExcursion windows up to the full equity session (46m and 149m) and rejects 391m', () => {
+    const makeExcursionRequest = (minutes: number): IntradaySnapshotRequest => {
+      const startMs = Date.parse('2026-08-18T13:30:00.000Z')
+      const endMs = startMs + minutes * 60_000
+      return {
+        ...request,
+        symbols: ['NVDA'],
+        purpose: IntradaySnapshotPurpose.ProtectionExcursion,
+        allowSparseExcursionBars: true,
+        feed: 'iex',
+        delayClass: 'real_time_exchange_only',
+        rangeStartAt: new Date(startMs).toISOString(),
+        rangeEndAt: new Date(endMs).toISOString(),
+        observedAt: new Date(endMs + 5_000).toISOString(),
+        minimumWatermarkLagMs: 0,
+        maximumQuoteAgeMs: 10_000,
+      }
+    }
+
+    for (const minutes of [46, 149]) {
+      const excursionRequest = makeExcursionRequest(minutes)
+      expect(Result.isSuccess(verifyIntradaySnapshotQuery(excursionRequest))).toBe(true)
+      expect(Result.isSuccess(verifyIntradaySnapshotRequest(excursionRequest))).toBe(true)
+    }
+
+    const overSessionRequest = makeExcursionRequest(391)
+    expect(Result.isFailure(verifyIntradaySnapshotQuery(overSessionRequest))).toBe(true)
+    expect(Result.isFailure(verifyIntradaySnapshotRequest(overSessionRequest))).toBe(true)
   })
 })

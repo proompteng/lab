@@ -9,7 +9,7 @@ import {
   isAlpacaWorkingLegStatus,
 } from '../broker/alpaca/wire-adapters'
 import type { AutonomousCycle } from '../cycle/model'
-import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
+import { be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
 import {
   isBracketProtection,
@@ -37,7 +37,12 @@ import type { PostMutationReconciliation } from './model'
 export type Be30EvaluationOutcome =
   | {
       readonly _tag: 'NotTriggered'
-      readonly reason: 'ineligible-group' | 'ineligible-orders' | 'window-not-ready' | 'below-threshold'
+      readonly reason:
+        | 'already-ratcheted'
+        | 'ineligible-group'
+        | 'ineligible-orders'
+        | 'window-not-ready'
+        | 'below-threshold'
     }
   | {
       readonly _tag: 'StaleQuote'
@@ -74,9 +79,18 @@ export const advanceBe30 = (input: {
     const { portfolio, protocol, observedAt } = hold.evidence
     const { symbol, protection, intentId } = group
     const parent = group.parent.value
+    const stop = parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
+    if (
+      group.be30 !== undefined ||
+      group.verifiedRatchet !== undefined ||
+      (portfolio.purpose === JevPurpose.Manage && portfolio.be30Command?.intentId === intentId) ||
+      stop?.replaces !== undefined ||
+      stop?.replacedBy !== undefined
+    ) {
+      return { _tag: 'NotTriggered', reason: 'already-ratcheted' } as const
+    }
     if (
       input.openSymbolStopOrderCount !== 1 ||
-      group.be30 !== undefined ||
       !hasBreakevenRatchetProtocol(protocol) ||
       portfolio.purpose !== JevPurpose.Manage ||
       portfolio.exitRequestedAt !== null ||
@@ -90,7 +104,6 @@ export const advanceBe30 = (input: {
     const profit = isBracketProtection(protection)
       ? parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
       : parent
-    const stop = parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
     const state = portfolio.brokerState
     const position = state.positions.find((p) => p.symbol === symbol)
     const fills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
@@ -103,8 +116,6 @@ export const advanceBe30 = (input: {
       profit === undefined ||
       ![stop, profit].every((leg) => isAlpacaWorkingLegStatus(leg.status)) ||
       profit.replaces !== undefined ||
-      stop.replaces !== undefined ||
-      stop.replacedBy !== undefined ||
       profit.replacedBy !== undefined ||
       stop.quantityAtoms !== group.quantityAtoms ||
       profit.quantityAtoms !== group.quantityAtoms ||
@@ -137,8 +148,9 @@ export const advanceBe30 = (input: {
         IntradaySnapshotPurpose.ProtectionExcursion,
       ),
     )
+    const config = be30ConfigForProtocol(protocol)
     const asOf = intradayInstantNanos(observedAt)
-    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
+    const earliest = asOf - BigInt(config.maxQuoteAgeMs) * 1_000_000n
     const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
     if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) {
       return { _tag: 'StaleQuote', reason: 'stale-protection-observation' } as const
@@ -184,7 +196,6 @@ export const advanceBe30 = (input: {
       return { _tag: 'StaleQuote', reason: 'excursion-unavailable' } as const
     }
 
-    const config = be30ConfigForProtocol(protocol)
     const isCloseTrail = config.policy.trailingStop.mode === 'peak_favorable'
     const price = BigInt(position.averageEntryPriceMicros)
     const bars = yield* Effect.forEach(excursion.bars, (bar) =>
@@ -229,7 +240,7 @@ export const advanceBe30 = (input: {
       Math.min(
         Date.parse(hold.validUntil),
         end + 60_000,
-        Date.parse(group.parent.evidence.observedAt) + be30Config.maxQuoteAgeMs,
+        Date.parse(group.parent.evidence.observedAt) + config.maxQuoteAgeMs,
       ),
     )
     if ((yield* currentUtcInstant) >= validUntil) {

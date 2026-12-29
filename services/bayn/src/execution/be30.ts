@@ -64,6 +64,7 @@ export const v52Be20Config = Object.freeze({
 
 export const v61CloseTrail50Config = Object.freeze({
   enabled: true,
+  maxReplacementsPerIntent: 1 as const,
   policy: {
     breakevenRatchet: { mode: 'disabled' as const },
     trailingStop: {
