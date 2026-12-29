@@ -11,6 +11,7 @@ import {
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
@@ -1149,7 +1150,14 @@ export const xenonV59RequestFromObservation = (
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
         : 0
-    const built = yield* buildXenonV59CandidateContext(snapshot, index, ctx, wideRecovered, spreadBps)
+    const built = yield* buildXenonV59CandidateContext(
+      snapshot,
+      index,
+      ctx,
+      wideRecovered,
+      spreadBps,
+      isV60PaperXenonProtocol(observation.protocol),
+    )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
       return yield* unavailable('Missing history or price discontinuity at the Xenon open for ' + symbol)
@@ -1174,6 +1182,7 @@ const buildXenonV59CandidateContext = (
   ctx: XenonCandidateFeatureContext,
   wideRecovered: boolean,
   spreadBps: number,
+  preserveRealTimestamps = false,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -1233,15 +1242,44 @@ const buildXenonV59CandidateContext = (
       }
     })
     const fullVwap = computeCausalSessionVwap(fullAscending)
-    const visibleStart = Math.max(0, fullAscending.length - 120)
-    const visibleRaw = fullAscending.slice(visibleStart)
-    const visibleVwap = fullVwap.slice(visibleStart)
-    const visibleBars = visibleRaw.map((b, i) => ({
-      ...b,
-      minuteBeforeWindowEnd: visibleRaw.length - i,
-    }))
+    let visibleBars: {
+      readonly minuteBeforeWindowEnd: number
+      readonly open: number
+      readonly high: number
+      readonly low: number
+      readonly close: number
+      readonly volume: number
+    }[]
+    let visibleVwap: number[]
+    let windowStartMinute: number
+    if (preserveRealTimestamps) {
+      windowStartMinute = Math.max(0, ctx.signalMinute - 119)
+      visibleBars = []
+      visibleVwap = []
+      for (let i = 0; i < orderedMinutes.length; i++) {
+        const m = orderedMinutes[i]!
+        if (m < windowStartMinute) continue
+        const raw = fullAscending[i]!
+        visibleBars.push({
+          ...raw,
+          minuteBeforeWindowEnd: ctx.signalMinute - m + 1,
+        })
+        visibleVwap.push(fullVwap[i]!)
+      }
+      if (visibleBars.length === 0) {
+        return yield* unavailable(`Xenon v60 lacks causal session bars in chart window for ${ctx.order.symbol}`)
+      }
+    } else {
+      const visibleStart = Math.max(0, fullAscending.length - 120)
+      const visibleRaw = fullAscending.slice(visibleStart)
+      visibleVwap = fullVwap.slice(visibleStart)
+      visibleBars = visibleRaw.map((b, i) => ({
+        ...b,
+        minuteBeforeWindowEnd: visibleRaw.length - i,
+      }))
+      windowStartMinute = ctx.signalMinute - visibleBars.length + 1
+    }
     const lookbackEndMinute = ctx.signalMinute
-    const windowStartMinute = ctx.signalMinute - visibleBars.length + 1
     const lookbackStartMinute = Math.max(ctx.signalLookbackStartMinute, windowStartMinute)
     const entryPriceMicros = ctx.originatingBarCloseMicros
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros

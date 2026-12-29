@@ -91,8 +91,9 @@ export type XenonV60EvidenceMode = (typeof XENON_V60_EVIDENCE_MODES)[number]
 export const XENON_V60_QUESTION_SET_SCHEMA_VERSION = 'bayn.xenon-jev-v60-questions.v1' as const
 const OBSERVED_MARKET_STATE_PATH = '`candidate.observedMarket`'
 
-export const resolveXenonQuestionSetVersion = (protocol?: { readonly schemaVersion: string }): XenonQuestionSetVersion =>
-  protocol?.schemaVersion === 'bayn.jev.protocol.v60' ? 'v60' : 'v59'
+export const resolveXenonQuestionSetVersion = (protocol?: {
+  readonly schemaVersion: string
+}): XenonQuestionSetVersion => (protocol?.schemaVersion === 'bayn.jev.protocol.v60' ? 'v60' : 'v59')
 
 export const resolveXenonV60EvidenceMode = (candidate: { readonly observedMarket?: unknown }): XenonV60EvidenceMode =>
   candidate.observedMarket !== undefined ? 'CHART_WITH_OBSERVED_MARKET' : 'CHART_ONLY'
@@ -534,7 +535,8 @@ const buildV60QuestionsUncached = (
       },
       criteria: {
         true: `Recent completed bars print solid ${favBar} bodies backed by active confirming volume bars in the lower pane`,
-        false: 'Recent completed bars stall flat, shrink into tiny bodies with weak volume, or print opposing rejection tails',
+        false:
+          'Recent completed bars stall flat, shrink into tiny bodies with weak volume, or print opposing rejection tails',
       },
     },
     [V59_XENON_QUESTION_NAMES.favorableExcursion]: hasObserved
@@ -547,7 +549,8 @@ const buildV60QuestionsUncached = (
           },
           criteria: {
             true: `All observed market readings show intact complete bars with readings aligned strictly with the ${dirWord} arrow`,
-            false: 'Observed market readings show opposing readings, mixed signals, missing unavailable entries, or minute gaps',
+            false:
+              'Observed market readings show opposing readings, mixed signals, missing unavailable entries, or minute gaps',
           },
         }
       : {
