@@ -51,7 +51,10 @@ export const selectFundedXenonBasket = (
   capacity: Capacity,
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
   lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
-  options?: { readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy },
+  options?: {
+    readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
+    readonly plannedF1DirNotionalMicros?: bigint
+  },
 ) =>
   Result.gen(function* () {
     const { equityMicros, heldSymbols } = capacity
@@ -124,11 +127,18 @@ export const selectFundedXenonBasket = (
         : undefined
     const fullOriginatingEnters = plan.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
     const isF1Plan = fullOriginatingEnters.some((order) => order.tag.startsWith('F1_'))
-    const plannedF1DirNotionalMicros = isF1Plan
+    const filteredF1DirNotionalMicros = isF1Plan
       ? fullOriginatingEnters
           .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
           .reduce((sum, order) => sum + order.notionalMicros, 0n)
       : undefined
+    const suppliedF1DirNotionalMicros = options?.plannedF1DirNotionalMicros
+    const plannedF1DirNotionalMicros =
+      filteredF1DirNotionalMicros !== undefined
+        ? suppliedF1DirNotionalMicros !== undefined && suppliedF1DirNotionalMicros > filteredF1DirNotionalMicros
+          ? suppliedF1DirNotionalMicros
+          : filteredF1DirNotionalMicros
+        : undefined
     const selectBasket = () =>
       applyV59BasketHedgePolicy({
         orders,

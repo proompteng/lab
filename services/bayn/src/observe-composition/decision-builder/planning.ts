@@ -11,6 +11,9 @@ import { Authority, OrderType } from '../../execution/contracts'
 import {
   constrainExecutionTargetAllocationCapitalMicros,
   executionMandateAllocationCapitalMicros,
+  executionMandateExposureEnvelope,
+  type ExecutionMandateAllocationFacts,
+  type ExecutionMandateExposureEnvelope,
 } from '../../execution/mandate'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
@@ -305,43 +308,53 @@ export function buildCompiledCycleDecision<R>(
               : input.policy.maxAdverseSlippageBps
         : 0
     let allocationCapitalMicros: bigint | undefined
+    let exposureEnvelope: ExecutionMandateExposureEnvelope | undefined
     if (requirements.authorityRequirement === Authority.Execution) {
       const disjointEntry = supportsConcurrentDisjointPositions(input.strategy)
+      const mandateFacts: ExecutionMandateAllocationFacts = {
+        accountEquityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
+        dailyTradedNotionalMicros: BigInt(facts.reconciliation.riskContext.dailyTradedNotionalMicros),
+        maxGrossExposureMicros: BigInt(input.policy.maxGrossExposureMicros),
+        maxNetExposureMicros: BigInt(input.policy.maxNetExposureMicros),
+        maxDailyTradedNotionalMicros:
+          input.policy.maxDailyTradedNotionalMicros === null ? null : BigInt(input.policy.maxDailyTradedNotionalMicros),
+        maxAdverseSlippageBps: BigInt(entryLimitSlippageBps),
+        targetWeights: allocationTargetWeights,
+        ...(disjointEntry
+          ? {
+              disjointEntry: true,
+              signedTargetWeights: planningTargetWeights,
+              openOrders: facts.reconciliation.brokerState.orders,
+            }
+          : {}),
+        positions: facts.reconciliation.brokerState.positions,
+        referencePriceMicros: compiled.priceMicros,
+      }
       allocationCapitalMicros = hasExternalPosition
         ? 0n
         : yield* Effect.fromResult(
-            Result.flatMap(
-              executionMandateAllocationCapitalMicros({
-                accountEquityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
-                dailyTradedNotionalMicros: BigInt(facts.reconciliation.riskContext.dailyTradedNotionalMicros),
-                maxGrossExposureMicros: BigInt(input.policy.maxGrossExposureMicros),
-                maxNetExposureMicros: BigInt(input.policy.maxNetExposureMicros),
-                maxDailyTradedNotionalMicros:
-                  input.policy.maxDailyTradedNotionalMicros === null
-                    ? null
-                    : BigInt(input.policy.maxDailyTradedNotionalMicros),
-                maxAdverseSlippageBps: BigInt(input.policy.maxAdverseSlippageBps),
-                targetWeights: allocationTargetWeights,
-                ...(disjointEntry
-                  ? {
-                      disjointEntry: true,
-                      signedTargetWeights: planningTargetWeights,
-                      openOrders: facts.reconciliation.brokerState.orders,
-                    }
-                  : {}),
-                positions: facts.reconciliation.brokerState.positions,
-                referencePriceMicros: compiled.priceMicros,
-              }),
-              (capitalMicros) =>
-                isQuoteBoundExecutionModel(input.executionModel)
-                  ? constrainExecutionTargetAllocationCapitalMicros({
-                      allocationCapitalMicros: capitalMicros,
-                      maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
-                      maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
-                      maxAdverseSlippageBps: BigInt(entryLimitSlippageBps),
-                      targetWeights: allocationTargetWeights,
-                    })
-                  : Result.succeed(capitalMicros),
+            Result.flatMap(executionMandateAllocationCapitalMicros(mandateFacts), (capitalMicros) =>
+              Result.flatMap(
+                capitalMicros > 0n &&
+                  (disjointEntry ||
+                    facts.reconciliation.brokerState.positions.every(
+                      (position) => BigInt(position.quantityAtoms) === 0n,
+                    ))
+                  ? executionMandateExposureEnvelope(mandateFacts)
+                  : Result.succeed(undefined),
+                (envelope) => {
+                  exposureEnvelope = envelope
+                  return isQuoteBoundExecutionModel(input.executionModel)
+                    ? constrainExecutionTargetAllocationCapitalMicros({
+                        allocationCapitalMicros: capitalMicros,
+                        maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
+                        maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
+                        maxAdverseSlippageBps: BigInt(entryLimitSlippageBps),
+                        targetWeights: allocationTargetWeights,
+                      })
+                    : Result.succeed(capitalMicros)
+                },
+              ),
             ),
           ).pipe(
             Effect.mapError((cause) =>
@@ -439,6 +452,18 @@ export function buildCompiledCycleDecision<R>(
               sellFloors: protectedEntrySellPriceFloors(entryDecision),
             }
           : {}),
+        ...(exposureEnvelope === undefined
+          ? {}
+          : {
+              capitalLimits: {
+                maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
+                maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
+                grossHeadroomMicros: exposureEnvelope.grossHeadroomMicros,
+                longNetHeadroomMicros: exposureEnvelope.longNetHeadroomMicros,
+                shortNetHeadroomMicros: exposureEnvelope.shortNetHeadroomMicros,
+                remainingDailyTradedNotionalMicros: exposureEnvelope.remainingDailyTradedNotionalMicros,
+              },
+            }),
         precision: {
           quantityIncrementAtoms: input.executionModel.precision.quantityIncrementAtoms,
           priceIncrementMicros: input.executionModel.precision.priceIncrementMicros,

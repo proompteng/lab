@@ -44,11 +44,13 @@ import { JevPurpose, type JevPortfolio } from './portfolio'
 import { hasPostStopCooldownProtocol, type JevProtocol, type JevProtocolMaterial } from './protocol'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import {
+  isLegacyXenonBatchPlan,
   isPreparedJevBatch,
   jevEntryQuoteExclusion,
   jevTradeAnchoredQuoteExclusion,
   reproduceDecodedJevTradingSignalBatchEvidence,
   reproduceJevTradingSignalBatchEvidence,
+  resolveXenonV59LiveSignalOptions,
   signalPriceMicros,
   type PreparedJevBatch,
 } from './trading-signals'
@@ -655,7 +657,7 @@ export const selectJevEntryCandidates = (
     readonly status: JevCandidatePlanStatus
     readonly reason?: string
   }[],
-  options?: { readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy },
+  options?: { readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy; readonly legacyXenonPlan?: boolean },
 ) =>
   Result.gen(function* () {
     const xenon = isJevProtocolV58(observation.protocol)
@@ -843,8 +845,33 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
-      const plan = yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+      const xenonOptions =
+        options?.legacyXenonPlan === true
+          ? { graceMinutes: 2 as const }
+          : yield* resolveXenonV59LiveSignalOptions(observation)
+      const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
+      const isLiveF1Plan =
+        options?.legacyXenonPlan !== true &&
+        plan.fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('F1_'))
+      const plannedF1DirNotionalMicros = isLiveF1Plan
+        ? (yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })).fullOriginatingOrders.reduce(
+            (sum, order) =>
+              order.action === 'ENTER' && order.tag.startsWith('F1_') && order.tag !== 'F1_MEGA_HEDGE'
+                ? sum + order.notionalMicros
+                : sum,
+            0n,
+          )
+        : undefined
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+      const basketOptions =
+        options?.v59P2ConcentrationPolicy === undefined && plannedF1DirNotionalMicros === undefined
+          ? undefined
+          : {
+              ...(options?.v59P2ConcentrationPolicy === undefined
+                ? {}
+                : { p2ConcentrationPolicy: options.v59P2ConcentrationPolicy }),
+              ...(plannedF1DirNotionalMicros === undefined ? {} : { plannedF1DirNotionalMicros }),
+            }
       return yield* selectFundedXenonBasket(
         observation,
         capacity,
@@ -858,9 +885,7 @@ export const selectJevEntryCandidates = (
             rawResponse: inf.jev.inference.response,
           }
         },
-        options?.v59P2ConcentrationPolicy === undefined
-          ? undefined
-          : { p2ConcentrationPolicy: options.v59P2ConcentrationPolicy },
+        basketOptions,
       )
     }
     if (xenon) {
@@ -1208,6 +1233,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence) =>
           candidate.status === JevCandidatePlanStatus.Requested ||
           candidate.reason === JevEntryExclusion.DeterministicSignal,
       ),
+      isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : undefined,
     )
     const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
@@ -1239,7 +1265,10 @@ export const decideJevEntryWithPostInferencePolicyFromSource = (
           candidate.status === JevCandidatePlanStatus.Requested ||
           candidate.reason === JevEntryExclusion.DeterministicSignal,
       ),
-      { v59P2ConcentrationPolicy: options.v59P2ConcentrationPolicy },
+      {
+        v59P2ConcentrationPolicy: options.v59P2ConcentrationPolicy,
+        ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
+      },
     )
     const target = {
       schemaVersion: 'bayn.jev-entry-shadow-decision.v1' as const,
