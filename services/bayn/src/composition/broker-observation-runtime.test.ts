@@ -1,6 +1,9 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
+import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
+import { runSourceEventProjectionWithFenceRetry } from './broker-observation-runtime'
+
 interface RecoveryPayload {
   readonly first: string
   readonly recovered?: string
@@ -821,4 +824,96 @@ test('probeProtection reports HTTP 429 rate-limit backoff to shared broker obser
   expect(result.capturesBeforeBackoffEnds).toBe(0)
   expect(result.capturesAfterBackoff).toBe(1)
   expect(result.pollTag).toBe('Published')
+})
+
+test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {
+  let txCalls = 0
+  let workCalls = 0
+  const fence: WriterFenceService = {
+    check: Effect.void,
+    transaction: (effect) => {
+      txCalls += 1
+      if (txCalls < 3) {
+        return Effect.fail(
+          new WriterFenceError({
+            failure: 'busy',
+            operation: 'transaction',
+            message: 'another PostgreSQL transaction owns the execution writer fence',
+          }),
+        )
+      }
+      return effect
+    },
+  }
+  const result = await Effect.runPromise(
+    runSourceEventProjectionWithFenceRetry(
+      fence,
+      Effect.sync(() => {
+        workCalls += 1
+        return 'projected'
+      }),
+    ),
+  )
+  expect(result).toBe('projected')
+  expect(txCalls).toBe(3)
+  expect(workCalls).toBe(1)
+})
+
+test('runSourceEventProjectionWithFenceRetry fails closed without retry on non-contention or post-entry errors', async () => {
+  const cases: readonly { readonly label: string; readonly failure: WriterFenceError; readonly enterWork: boolean }[] =
+    [
+      {
+        label: 'unavailable',
+        failure: new WriterFenceError({ failure: 'unavailable', operation: 'transaction', message: 'db down' }),
+        enterWork: false,
+      },
+      {
+        label: 'decode',
+        failure: new WriterFenceError({ failure: 'decode', operation: 'transaction', message: 'bad row' }),
+        enterWork: false,
+      },
+      {
+        label: 'busy-after-entry',
+        failure: new WriterFenceError({ failure: 'busy', operation: 'transaction', message: 'late busy' }),
+        enterWork: true,
+      },
+    ]
+  for (const item of cases) {
+    let txCalls = 0
+    const fence: WriterFenceService = {
+      check: Effect.void,
+      transaction: (effect) => {
+        txCalls += 1
+        return item.enterWork ? effect.pipe(Effect.andThen(Effect.fail(item.failure))) : Effect.fail(item.failure)
+      },
+    }
+    const result = await Effect.runPromise(
+      Effect.result(runSourceEventProjectionWithFenceRetry(fence, Effect.succeed('ok'))),
+    )
+    expect(Result.isFailure(result), item.label).toBe(true)
+    expect(txCalls, item.label).toBe(1)
+  }
+})
+
+test('runSourceEventProjectionWithFenceRetry fails closed after exhausting all 5 contention retries', async () => {
+  let txCalls = 0
+  const fence: WriterFenceService = {
+    check: Effect.void,
+    transaction: () => {
+      txCalls += 1
+      return Effect.fail(
+        new WriterFenceError({
+          failure: 'busy',
+          operation: 'transaction',
+          message: 'another PostgreSQL transaction owns the execution writer fence',
+        }),
+      )
+    },
+  }
+  const result = await Effect.runPromise(
+    Effect.result(runSourceEventProjectionWithFenceRetry(fence, Effect.succeed('ok'))),
+  )
+  expect(Result.isFailure(result)).toBe(true)
+  expect(Result.isFailure(result) && result.failure._tag).toBe('WriterFenceError')
+  expect(txCalls).toBe(6)
 })
