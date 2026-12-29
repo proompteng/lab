@@ -89,6 +89,16 @@ COST_TIERS_BPS: tuple[float, ...] = (0.0, 2.0, 3.0, 5.0, 10.0)
 HEADLINE_COST_BPS = 3.0
 SHORT_COLLATERAL_RATIO = 1.5
 DIRECTIONAL_TAGS: frozenset[str] = frozenset({"F1_DIR_SEMI", "F1_DIR_ETF", "P2_MID_SEMI", "P2_MID_ETF"})
+OPENING_F1_F3_TAGS: frozenset[str] = frozenset(
+    {
+        "F1_MEGA_HEDGE",
+        "F1_DIR_SEMI",
+        "F1_DIR_ETF",
+        "F3_W1A_L",
+        "F3_W1A_S",
+        "F3_W1B_ETF",
+    }
+)
 META_TICKER_CUTOFF_DATE = "2022-06-09"
 LOSO_SYMBOLS: tuple[str, ...] = ("NVDA", "SMH", "QQQ", "INTC", "AVGO")
 
@@ -140,6 +150,61 @@ ReentryPolicyKind = Literal["off", "post_win_same_max2"]
 SizingPolicyKind = Literal["xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp"]
 ExtraSleeveKind = Literal["none", "ovid_a2"]
 RiskAccountingKind = Literal["current_17765", "fixed_17776"]
+OpeningFillPolicyKind = Literal["normal", "no_opening_fills"]
+
+VALID_ROLLING_GATES: frozenset[str] = frozenset(
+    {"current", "retire_off", "strong_1x", "fixed_m180", "p2_single_leg", "custom"}
+)
+VALID_ENTRY_EXECUTIONS: frozenset[str] = frozenset({"clamped_touch", "unclamped_10bp", "unclamped_10bp_wide_20bp"})
+VALID_EXIT_POLICIES: frozenset[str] = frozenset(
+    {"base", "wh_0bp", "mg_50_75_50", "wh_mg_50_75_50", "epl_50_75_50", "wh_epl_50_75_50"}
+)
+VALID_REENTRY_POLICIES: frozenset[str] = frozenset({"off", "post_win_same_max2"})
+VALID_SIZING_POLICIES: frozenset[str] = frozenset({"xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp"})
+VALID_EXTRA_SLEEVES: frozenset[str] = frozenset({"none", "ovid_a2"})
+VALID_RISK_ACCOUNTING_FIXES: frozenset[str] = frozenset({"current_17765", "fixed_17776"})
+VALID_OPENING_FILL_POLICIES: frozenset[str] = frozenset({"normal", "no_opening_fills"})
+_CONTENDER_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "description",
+        "rolling_gate",
+        "rollingGate",
+        "entry_execution",
+        "entryExecution",
+        "exit_policy",
+        "exitPolicy",
+        "reentry_policy",
+        "reentryPolicy",
+        "sizing_policy",
+        "sizingPolicy",
+        "extra_sleeves",
+        "extraSleeves",
+        "risk_accounting_fix",
+        "riskAccountingFix",
+        "opening_fill_policy",
+        "openingFillPolicy",
+        "custom_max_p2_baskets",
+        "customMaxP2Baskets",
+        "custom_min_rq_bps",
+        "customMinRqBps",
+        "custom_min_vol_ratio",
+        "customMinVolRatio",
+        "custom_max_signal_minute",
+        "customMaxSignalMinute",
+        "simultaneous_batch",
+        "simultaneousBatch",
+        "p2_single_leg",
+        "p2SingleLeg",
+        "bp_multiplier",
+        "bpMultiplier",
+        "source",
+    }
+)
+
+
+def _is_opening_f1_f3_entry(sleeve: str, tag: str) -> bool:
+    return sleeve == "OPENING" and (tag in OPENING_F1_F3_TAGS or tag.startswith(("F1_", "F3_")))
 
 
 @dataclass(frozen=True)
@@ -167,27 +232,128 @@ class ContenderSpec:
     bp_multiplier: float = 4.0
     # Custom source reference (e.g. main, PR #17769, #17782, operator)
     source: str = "builtin"
+    # Explicit opt-in stress policy suppressing F1/F3 OPENING fills only
+    opening_fill_policy: OpeningFillPolicyKind = "normal"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip() or self.id != self.id.strip():
+            raise ValueError(f"Invalid ContenderSpec id={self.id!r}; expected non-empty stripped string")
+        if not isinstance(self.description, str):
+            raise ValueError(f"Invalid description={self.description!r}; expected str")
+        if not isinstance(self.source, str):
+            raise ValueError(f"Invalid source={self.source!r}; expected str")
+
+        for field_name, value, valid in (
+            ("rolling_gate", self.rolling_gate, VALID_ROLLING_GATES),
+            ("entry_execution", self.entry_execution, VALID_ENTRY_EXECUTIONS),
+            ("exit_policy", self.exit_policy, VALID_EXIT_POLICIES),
+            ("reentry_policy", self.reentry_policy, VALID_REENTRY_POLICIES),
+            ("sizing_policy", self.sizing_policy, VALID_SIZING_POLICIES),
+            ("extra_sleeves", self.extra_sleeves, VALID_EXTRA_SLEEVES),
+            ("risk_accounting_fix", self.risk_accounting_fix, VALID_RISK_ACCOUNTING_FIXES),
+            ("opening_fill_policy", self.opening_fill_policy, VALID_OPENING_FILL_POLICIES),
+        ):
+            if not isinstance(value, str) or value not in valid:
+                raise ValueError(f"Invalid {field_name}={value!r}; expected one of {sorted(valid)}")
+
+        if not isinstance(self.simultaneous_batch, bool):
+            raise ValueError(f"Invalid simultaneous_batch={self.simultaneous_batch!r}; expected bool")
+        if not isinstance(self.p2_single_leg, bool):
+            raise ValueError(f"Invalid p2_single_leg={self.p2_single_leg!r}; expected bool")
+        if (
+            isinstance(self.bp_multiplier, bool)
+            or not isinstance(self.bp_multiplier, (int, float))
+            or not math.isfinite(self.bp_multiplier)
+            or self.bp_multiplier <= 0.0
+        ):
+            raise ValueError(f"Invalid bp_multiplier={self.bp_multiplier!r}; expected finite number > 0")
+
+        for int_field, int_val in (
+            ("custom_max_p2_baskets", self.custom_max_p2_baskets),
+            ("custom_max_signal_minute", self.custom_max_signal_minute),
+        ):
+            if int_val is not None and (isinstance(int_val, bool) or not isinstance(int_val, int) or int_val < 0):
+                raise ValueError(f"Invalid {int_field}={int_val!r}; expected non-negative int or None")
+
+        for num_field, num_val in (
+            ("custom_min_rq_bps", self.custom_min_rq_bps),
+            ("custom_min_vol_ratio", self.custom_min_vol_ratio),
+        ):
+            if num_val is not None and (
+                isinstance(num_val, bool)
+                or not isinstance(num_val, (int, float))
+                or not math.isfinite(num_val)
+                or num_val < 0.0
+            ):
+                raise ValueError(f"Invalid {num_field}={num_val!r}; expected finite non-negative number or None")
+
+        if self.opening_fill_policy != "normal" and self.id in PINNED_BUILTIN_CONTENDER_IDS:
+            raise ValueError(
+                f"Contender id {self.id!r} is reserved for pinned builtin contenders and cannot use "
+                f"opening_fill_policy={self.opening_fill_policy!r}"
+            )
 
     @staticmethod
     def from_dict(data: Mapping[str, Any]) -> ContenderSpec:
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Expected Mapping for ContenderSpec, got {type(data).__name__}")
+        unknown = sorted(k for k in data if k not in _CONTENDER_SPEC_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown ContenderSpec keys: {unknown}")
+
+        def _get_field(snake: str, camel: str, default: Any = None) -> Any:
+            has_snake = snake in data
+            has_camel = camel in data
+            if has_snake and has_camel:
+                raise ValueError(f"Conflicting ContenderSpec keys: {snake!r} and {camel!r}")
+            if has_snake:
+                return data[snake]
+            if has_camel:
+                return data[camel]
+            return default
+
+        if "id" not in data:
+            raise ValueError("Missing required ContenderSpec key: 'id'")
+        raw_id = data["id"]
+        if not isinstance(raw_id, str):
+            raise ValueError(f"Invalid ContenderSpec id={raw_id!r}; expected str")
+
+        raw_desc = data.get("description", raw_id)
+        if not isinstance(raw_desc, str):
+            raise ValueError(f"Invalid description={raw_desc!r}; expected str")
+        raw_source = data.get("source", "external")
+        if not isinstance(raw_source, str):
+            raise ValueError(f"Invalid source={raw_source!r}; expected str")
+
+        raw_sim = _get_field("simultaneous_batch", "simultaneousBatch", False)
+        if not isinstance(raw_sim, bool):
+            raise ValueError(f"Invalid simultaneous_batch={raw_sim!r}; expected bool")
+        raw_single = _get_field("p2_single_leg", "p2SingleLeg", False)
+        if not isinstance(raw_single, bool):
+            raise ValueError(f"Invalid p2_single_leg={raw_single!r}; expected bool")
+        raw_bp = _get_field("bp_multiplier", "bpMultiplier", 4.0)
+        if isinstance(raw_bp, bool) or not isinstance(raw_bp, (int, float)):
+            raise ValueError(f"Invalid bp_multiplier={raw_bp!r}; expected finite number > 0")
+
         return ContenderSpec(
-            id=str(data["id"]),
-            description=str(data.get("description", data["id"])),
-            rolling_gate=data.get("rolling_gate", data.get("rollingGate", "current")),
-            entry_execution=data.get("entry_execution", data.get("entryExecution", "clamped_touch")),
-            exit_policy=data.get("exit_policy", data.get("exitPolicy", "base")),
-            reentry_policy=data.get("reentry_policy", data.get("reentryPolicy", "off")),
-            sizing_policy=data.get("sizing_policy", data.get("sizingPolicy", "xenon_waterfall")),
-            extra_sleeves=data.get("extra_sleeves", data.get("extraSleeves", "none")),
-            risk_accounting_fix=data.get("risk_accounting_fix", data.get("riskAccountingFix", "current_17765")),
-            custom_max_p2_baskets=data.get("custom_max_p2_baskets"),
-            custom_min_rq_bps=data.get("custom_min_rq_bps"),
-            custom_min_vol_ratio=data.get("custom_min_vol_ratio"),
-            custom_max_signal_minute=data.get("custom_max_signal_minute"),
-            simultaneous_batch=bool(data.get("simultaneous_batch", False)),
-            p2_single_leg=bool(data.get("p2_single_leg", False)),
-            bp_multiplier=float(data.get("bp_multiplier", data.get("bpMultiplier", 4.0))),
-            source=str(data.get("source", "external")),
+            id=raw_id,
+            description=raw_desc,
+            rolling_gate=_get_field("rolling_gate", "rollingGate", "current"),
+            entry_execution=_get_field("entry_execution", "entryExecution", "clamped_touch"),
+            exit_policy=_get_field("exit_policy", "exitPolicy", "base"),
+            reentry_policy=_get_field("reentry_policy", "reentryPolicy", "off"),
+            sizing_policy=_get_field("sizing_policy", "sizingPolicy", "xenon_waterfall"),
+            extra_sleeves=_get_field("extra_sleeves", "extraSleeves", "none"),
+            risk_accounting_fix=_get_field("risk_accounting_fix", "riskAccountingFix", "current_17765"),
+            custom_max_p2_baskets=_get_field("custom_max_p2_baskets", "customMaxP2Baskets", None),
+            custom_min_rq_bps=_get_field("custom_min_rq_bps", "customMinRqBps", None),
+            custom_min_vol_ratio=_get_field("custom_min_vol_ratio", "customMinVolRatio", None),
+            custom_max_signal_minute=_get_field("custom_max_signal_minute", "customMaxSignalMinute", None),
+            simultaneous_batch=raw_sim,
+            p2_single_leg=raw_single,
+            bp_multiplier=float(raw_bp),
+            source=raw_source,
+            opening_fill_policy=_get_field("opening_fill_policy", "openingFillPolicy", "normal"),
         )
 
 
@@ -431,6 +597,9 @@ def builtin_contenders() -> list[ContenderSpec]:
     ]
 
 
+PINNED_BUILTIN_CONTENDER_IDS: frozenset[str] = frozenset(c.id for c in builtin_contenders())
+
+
 def load_contenders(path_arg: str | None) -> list[ContenderSpec]:
     if path_arg is None:
         return builtin_contenders()
@@ -451,6 +620,11 @@ def load_contenders(path_arg: str | None) -> list[ContenderSpec]:
             specs.append(ContenderSpec.from_dict(raw))
     else:
         raise FileNotFoundError(f"Contenders path not found: {p}")
+    seen: set[str] = set()
+    for spec in specs:
+        if spec.id in seen:
+            raise ValueError(f"Duplicate ContenderSpec id: {spec.id!r}")
+        seen.add(spec.id)
     return specs
 
 
@@ -781,6 +955,7 @@ class JointReplayResult:
     entry_attempts: int
     entry_fills: int
     unpriced_exits: int
+    opening_fill_policy: OpeningFillPolicyKind = "normal"
 
 
 # ---------------------------------------------------------------------------
@@ -1250,6 +1425,12 @@ def replay_joint_1m(
     if (q_panels is None) != (t_panels is None):
         raise ValueError("HFT replay requires both quote and trade panels")
     use_hft = q_panels is not None and t_panels is not None
+    if spec.opening_fill_policy not in VALID_OPENING_FILL_POLICIES:
+        raise ValueError(
+            f"Invalid opening_fill_policy={spec.opening_fill_policy!r}; expected one of "
+            f"{sorted(VALID_OPENING_FILL_POLICIES)}"
+        )
+    suppress_opening_fills = spec.opening_fill_policy == "no_opening_fills"
     scored_set = scored_dates if scored_dates is not None else frozenset(s.date for s in sessions)
 
     pol = PRENOON_XENON_V2C_POLICY if spec.rolling_gate == "retire_off" else DEFAULT_XENON_V2D_POLICY
@@ -1856,6 +2037,12 @@ def replay_joint_1m(
                 requested = clamped_shares
 
                 submitted_this_min += 1
+                if suppress_opening_fills and _is_opening_f1_f3_entry(slv, o.tag):
+                    if not use_hft and is_scored:
+                        entry_attempts += 1
+                    if is_scored:
+                        binding["opening_fill_suppressed"] += 1
+                    continue
                 nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
                 if not rxe._is_valid_minute_bar(nb):
                     session_incomplete = True
@@ -1987,6 +2174,7 @@ def replay_joint_1m(
         entry_attempts=entry_attempts,
         entry_fills=entry_fills,
         unpriced_exits=unpriced_exits,
+        opening_fill_policy=spec.opening_fill_policy,
     )
 
 
@@ -2104,6 +2292,7 @@ def summarize_result(
     return {
         "contenderId": res.contender_id,
         "panel": res.panel,
+        "openingFillPolicy": res.opening_fill_policy,
         "eligibleSessions": n_elig,
         "completeSessions": n_comp,
         "incompleteSessions": len(res.incomplete_sessions),
@@ -2153,7 +2342,7 @@ def compute_interaction_deltas(
 ) -> dict[str, dict[str, Any]]:
     """Compute Interaction = Joint_Net - (Base + sum(Isolated_Deltas)) on shared complete dates."""
     base = panel_results.get("B0_V59_LIVE")
-    if base is None:
+    if base is None or base.opening_fill_policy != "normal":
         return {}
     base_series = _daily_net_series(base, headline_bps)
 
@@ -2537,15 +2726,19 @@ def eval_bayn_confirmed_diagnostic(confirmed_dir: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def verify_causality_invariance(sessions: Sequence[XenonSessionData]) -> dict[str, Any]:
+def verify_causality_invariance(
+    sessions: Sequence[XenonSessionData],
+    *,
+    spec: ContenderSpec | None = None,
+) -> dict[str, Any]:
     """Scramble all bars strictly after minute 120 on one session and verify decisions <= 120 match."""
     if len(sessions) < 25:
         return {"passed": False, "reason": "insufficient sessions"}
     sample = sessions[:26]
-    spec = ContenderSpec(
+    active_spec = spec or ContenderSpec(
         id="CAUSAL_TEST", description="causality", rolling_gate="strong_1x", exit_policy="epl_50_75_50"
     )
-    base_res = replay_joint_1m(sample, spec, panel_name="CAUSALITY")
+    base_res = replay_joint_1m(sample, active_spec, panel_name="CAUSALITY")
     # Perturb last session bars strictly after minute 120
     last = sample[-1]
     perturbed_bars: dict[str, dict[int, rxe.MinuteBar]] = {}
@@ -2568,7 +2761,7 @@ def verify_causality_invariance(sessions: Sequence[XenonSessionData]) -> dict[st
         *sample[:-1],
         XenonSessionData(date=last.date, total_minutes=last.total_minutes, bars_by_sym=perturbed_bars),
     ]
-    pert_res = replay_joint_1m(pert_sessions, spec, panel_name="CAUSALITY")
+    pert_res = replay_joint_1m(pert_sessions, active_spec, panel_name="CAUSALITY")
     b_early = sorted(
         (t.symbol, t.side, t.entry_minute, t.entry_price, t.shares)
         for t in base_res.trades
@@ -2627,6 +2820,7 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
                 "sizing_policy": "xenon_waterfall | alloc_edge_cash_qp | alloc_edge_pure_qp",
                 "extra_sleeves": "none | ovid_a2",
                 "risk_accounting_fix": "current_17765 | fixed_17776",
+                "opening_fill_policy": "normal | no_opening_fills",
                 "source": "PR # or branch",
             },
             indent=2,
@@ -2733,8 +2927,9 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             d_str = f"{pd['deltaMeanPerDayUsd']:+.2f}" if pd else "-"
             p_str = f"{pd['pSignFlip']:.4f}" if pd else "-"
             f_str = f"{s['fillRate'] * 100:.1f}%" if s["fillRate"] is not None else "-"
+            cid_label = f"{cid} [{s['openingFillPolicy']}]" if s.get("openingFillPolicy", "normal") != "normal" else cid
             lines.append(
-                f"| `{cid}` | {s['completeSessions']}/{s['eligibleSessions']} | {s['trades']} | {f_str} | "
+                f"| `{cid_label}` | {s['completeSessions']}/{s['eligibleSessions']} | {s['trades']} | {f_str} | "
                 f"{cg['0']['meanPerDayUsd']:+.2f} | {cg['2']['meanPerDayUsd']:+.2f} | "
                 f"**{cg['3']['meanPerDayUsd']:+.2f}** | {cg['5']['meanPerDayUsd']:+.2f} | "
                 f"{d_str} | {p_str} | {cg['3']['sharpe']:+.2f} | {s['maxDrawdownUsdAt3bp']:.0f} | "
