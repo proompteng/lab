@@ -204,7 +204,11 @@ export const executionMandateAllocationCapitalMicros = (
       grossTargetWeight,
       signedTargetWeights,
     }): Result.Result<bigint, ExecutionMandateAllocationFailure> => {
-      if (remainingReferenceTurnover !== null && currentReferenceGrossExposure > remainingReferenceTurnover) {
+      if (
+        facts.disjointEntry !== true &&
+        remainingReferenceTurnover !== null &&
+        currentReferenceGrossExposure > remainingReferenceTurnover
+      ) {
         return Result.fail({
           _tag: 'CurrentExposureExceedsRemainingTurnover',
           currentReferenceGrossExposureMicros: currentReferenceGrossExposure,
@@ -259,7 +263,13 @@ export const executionMandateAllocationCapitalMicros = (
           netCapitalCap,
           ...(remainingReferenceTurnover === null
             ? []
-            : [capitalForNotional(remainingReferenceTurnover - currentReferenceGrossExposure)]),
+            : [
+                capitalForNotional(
+                  facts.disjointEntry === true
+                    ? remainingReferenceTurnover
+                    : remainingReferenceTurnover - currentReferenceGrossExposure,
+                ),
+              ]),
         ]
           .map(nonNegative)
           .reduce((minimum, value) => (value < minimum ? value : minimum)),
