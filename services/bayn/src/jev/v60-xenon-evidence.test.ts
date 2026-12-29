@@ -1,8 +1,7 @@
-import { describe, expect, test } from 'bun:test'
+import { beforeAll, describe, expect, test } from 'bun:test'
 import { Result, type Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-
 import { freezeEvidence } from '../immutable-evidence'
 import { prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
 import { JevCandidatePlanStatus } from './batch'
@@ -25,8 +24,9 @@ import {
 import { captureXenonWire, xenonDispatches } from './xenon-wire.test-support'
 import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
-const populated = () =>
-  makeObservedEntryFixture({
+let populated: ReturnType<typeof makeObservedEntryFixture>
+beforeAll(() => {
+  populated = makeObservedEntryFixture({
     attachTechnicalSymbol: 'AMD',
     patchCut: withObservedWebullBar({
       symbol: 'AMD',
@@ -37,6 +37,7 @@ const populated = () =>
       volume: '25000',
     }),
   })
+})
 
 const expectRejected = (input: EntryInferenceInput, label: string) => {
   expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(input)), label).toBe(true)
@@ -50,7 +51,7 @@ const record = (value: Schema.Json | undefined) => {
 
 describe('observed V60 entry evidence', () => {
   test('checks the actual IEX minute for both Webull comparisons, including paired absence', () => {
-    const { entryInput, built } = buildObservedCandidateRequest(populated().owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { entryInput, built } = buildObservedCandidateRequest(populated.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
     const { input } = entryInput
     const { featureInputs } = built.context
     expect(featureInputs.marketContext).toMatchObject({
@@ -70,7 +71,7 @@ describe('observed V60 entry evidence', () => {
   })
 
   test('rejects every incorrect tape literal at both direct build and native ingress', () => {
-    const { entryInput, built } = buildObservedCandidateRequest(populated().owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { entryInput, built } = buildObservedCandidateRequest(populated.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
     const { input } = entryInput
     const { featureInputs } = built.context
     const tape = featureInputs.tapeContext!
@@ -83,8 +84,26 @@ describe('observed V60 entry evidence', () => {
     }
   })
 
+  test('detaches mutable sources and reuses only the verified, frozen request', () => {
+    const { entryInput, built } = buildObservedCandidateRequest(populated.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const raw = structuredClone(entryInput.input)
+    const cold = Result.getOrThrow(prepareEntryInferenceInput(raw))
+    expect(cold.body).toBe(entryInput.body)
+    expect(cold.requestHash).toBe(entryInput.requestHash)
+    expect(Result.getOrThrow(prepareEntryInferenceInput(cold.input))).toBe(cold)
+    const warm = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(cold.input))
+    expect(warm.jevRequestHash).toBe(built.jevRequestHash)
+    expect(Object.isFrozen(warm.context.featureInputs.tapeContext)).toBe(true)
+    expect(Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(raw)).jevRequestHash).toBe(warm.jevRequestHash)
+    const featureInputs = record(record(raw.numericalState['xenonCandidate'])['featureInputs'])
+    record(featureInputs['tapeContext'])['latestPrintVsQuote'] = 'UNAVAILABLE'
+    expectRejected(raw, 'same mutable object after a successful verification')
+    expect(Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(cold.input))).toBe(warm)
+    expect(warm.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('INSIDE_SPREAD')
+  })
+
   test('missing fact families do not silently turn into defaults', () => {
-    const { entryInput, built } = buildObservedCandidateRequest(populated().owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { entryInput, built } = buildObservedCandidateRequest(populated.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
     const { input } = entryInput
     for (const field of ['marketContext', 'tapeContext', 'peerContext', 'observedMarket'] as const) {
       const featureInputs = { ...built.context.featureInputs }
@@ -144,7 +163,7 @@ describe('observed V60 entry evidence', () => {
 })
 
 const evaluationFixture = () => {
-  const fixture = populated()
+  const fixture = populated
   const { plan } = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
   const amd = plan.candidates.find((entry) => entry.symbol === 'AMD')
   if (amd?.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected an admitted AMD request')
@@ -158,7 +177,7 @@ const reseal = ({ requestId: _, ...rest }: JevEvaluationRequest) => {
 
 describe('observed V60 evaluation and replay', () => {
   test('stops substituted or copied dispatches before the first HTTP request', async () => {
-    const { prepared } = prepareObservedBatchRequests(populated(), { featureFlags: OBSERVED_ON_FLAGS })
+    const { prepared } = prepareObservedBatchRequests(populated, { featureFlags: OBSERVED_ON_FLAGS })
     const other = prepareObservedBatchRequests(makeObservedEntryFixture({ minute: 45 }), {
       featureFlags: OBSERVED_ON_FLAGS,
     }).prepared
@@ -239,7 +258,7 @@ describe('observed V60 point-in-time sources', () => {
   test('selects IEX prints by nanoseconds rather than the spelling or order of timestamps', () => {
     const {
       owned: { verified },
-    } = populated()
+    } = populated
     const { context, built } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
     const original = verified.snapshot.trades.find((trade) => trade.symbol === 'AMD')!
     const later = original.eventAt.replace('Z', '000001Z')
@@ -264,7 +283,7 @@ describe('observed V60 point-in-time sources', () => {
   test('rejects wrong-symbol and post-cut IEX ticks even when the observed ranking was already built', () => {
     const {
       owned: { verified },
-    } = populated()
+    } = populated
     const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
     const { snapshot } = verified
     const future = verified.observedAt.replace('Z', '000001Z')
@@ -288,7 +307,7 @@ describe('observed V60 point-in-time sources', () => {
   test('rejects shared SPY lookahead in both the benchmark and the peer index on a reused mutable source', () => {
     const {
       owned: { verified },
-    } = populated()
+    } = populated
     const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
     const snapshot = structuredClone(verified.snapshot)
     const spy = snapshot.bars.find((b) => b.symbol === 'SPY' && b.eventAt === xenonTestSession.at(180))!

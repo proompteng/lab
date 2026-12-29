@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
@@ -15,7 +16,7 @@ import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
-import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
+import { canonicalJsonWithHashV1Result } from '../hash'
 import { SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
 import { JevContractError } from './contract'
@@ -136,7 +137,7 @@ export const matchesEntryObservation = (input: EntryInferenceInput, observedAt: 
   )
 }
 
-export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
+const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
   Result.gen(function* () {
     const task = value.numericalState['task']
     if (
@@ -213,8 +214,7 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
       return yield* Result.fail(
         new JevContractError({ message: 'Entry inference source, symbol, funding quote or native protocol differ' }),
       )
-    const barsHash = yield* canonicalHashV1Result(source.bars)
-    if ((yield* canonicalHashV1Result(candidate.bars1m)) !== barsHash)
+    if (!isDeepStrictEqual(candidate.bars1m, source.bars))
       return yield* Result.fail(
         new JevContractError({ message: 'Chart and numerical evidence must contain the same source bars' }),
       )
@@ -242,6 +242,10 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     ) {
       yield* verifyEntryEconomicsAllowances(value.numericalState['entryEconomics'], 0, 0)
     }
+  })
+
+const encodeEntryInferenceSource = (value: EntryInferenceMaterial) =>
+  Result.gen(function* () {
     const { body, hash: requestHash } = yield* canonicalJsonWithHashV1Result(value)
     if (Buffer.byteLength(body) > 128_000)
       return yield* Result.fail(
@@ -249,6 +253,9 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
       )
     return { body, requestHash }
   })
+
+export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
+  Result.flatMap(verifyEntryInferenceBindings(value), () => encodeEntryInferenceSource(value))
 
 const PreparedEntryInferenceInputTypeId: unique symbol = Symbol('PreparedEntryInferenceInput')
 
@@ -291,13 +298,13 @@ const decodeEntryInferenceInput = Schema.decodeUnknownResult(EntryInferenceInput
 export const prepareEntryInferenceInput = (input: unknown) => {
   if (isFrozenEvidence(input)) {
     const existing = preparedEntryInferenceByInputSlot.get(input)
-    if (existing !== undefined && existing.input === input) return Result.succeed(existing)
+    if (isPreparedEntryInferenceInput(existing) && existing.input === input) return Result.succeed(existing)
   }
   return Result.gen(function* () {
     const value = yield* decodeEntryInferenceInput(input)
     if (instrumentMarket(value.chartSource.symbol) === MarketKind.Equity && value.funding.cryptoFeeTier !== null)
       return yield* Result.fail(new JevContractError({ message: 'Equity funding cannot carry a crypto fee tier' }))
-    const prepared = yield* verifyEntryInferenceSource(value)
+    const prepared = yield* encodeEntryInferenceSource(value)
     // `EntryInferenceInputSchema` is pure JSON (no transforms), so reparsing its canonical JSON
     // produces a detached clone structurally identical to the already-validated `value`.
     const detached = yield* Result.try({
@@ -309,9 +316,12 @@ export const prepareEntryInferenceInput = (input: unknown) => {
       input: detached,
       ...prepared,
     }
+    // Verify the detached graph once: the renderer can reuse this exact immutable input
+    // at dispatch. No prepared capability is minted until every binding has passed.
+    preparedEntryInferenceByInputSlot.attach(detached, sealed)
+    yield* verifyEntryInferenceBindings(freezeEvidence(detached))
     preparedEntryInferenceInputFlag.mark(sealed)
     preparedEntryInferenceSourceFlag.mark(sealed)
-    preparedEntryInferenceByInputSlot.attach(detached, sealed)
     return freezeEvidence(sealed)
   }).pipe(
     Result.mapError(
