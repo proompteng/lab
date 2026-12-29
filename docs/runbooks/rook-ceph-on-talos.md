@@ -103,9 +103,49 @@ before planning an approved removal.
 
 ## RBD storage tiers
 
-Use `storageClassName: hdd` for HDD block volumes or omit the field. The `hdd` class and existing
-`rook-ceph-block` claims both use KRBD and `replicapool`. Keep the original class available for explicit
-references and expansion. Do not rename bound claims or recreate volumes. CephFS and RGW stay on HDD.
+| PVC storage class | RBD pool      | Placement              |
+| ----------------- | ------------- | ---------------------- |
+| `hdd` (default)   | `replicapool` | Three HDDs per host    |
+| `ssd` (opt-in)    | `ssd`         | Four SAS SSDs per host |
+
+Omit `storageClassName` to use HDD. Set `spec.storageClassName: ssd` on a **new** claim for SSD.
+Both classes use KRBD and place one replica on each host. Two copies give the SSDs a nominal
+15.36 TB before overhead, reserved space and fullness limits. Use `ceph df detail` for current availability.
+
+Existing `rook-ceph-block` claims still use `replicapool`. Keep their class for explicit references and
+expansion. CephFS and RGW stay on HDD. To move a workload later, use an application-consistent copy
+to a separate claim, verify the data and retain the source through cutover. Renaming a bound PVC's
+class does not move its blocks.
+
+Verify new claims after provisioning. Check the PV's `spec.csi.volumeAttributes.pool` and the active
+and intended replicas. Every SSD placement group must have two OSDs from different hosts. Existing
+pool rules should still take `default~hdd`. Verify a disposable RWO claim by writing a checksummed file
+on one host, removing the writer, mounting it on the other host and comparing the checksum. Remove
+the test claim and verify its PV is deleted. Do not remove the pool or any existing claims.
+
+```bash
+kubectl --context galactic-lan -n rook-ceph get storageclass
+kubectl --context galactic-lan -n rook-ceph get cephblockpool replicapool ssd
+toolbox() { kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph "$@"; }
+toolbox osd crush rule dump ssd
+toolbox osd pool get ssd size
+toolbox osd pool get ssd min_size
+toolbox df detail
+check_replicas() {
+  local pool=$1 class=$2 hosts
+  hosts=$(toolbox osd crush tree --show-shadow -f json | jq -ce --arg suffix "~$class" '
+    [.nodes[] | select(.type == "host" and (.name | endswith($suffix))) | .children]
+    | select(length == 2 and all(.[]; length > 0))') || return 1
+  toolbox pg ls-by-pool "$pool" -f json | jq -e --argjson hosts "$hosts" '
+    def paired:
+      . as $replicas | length == 2 and
+      all($hosts[]; . as $ids | ([$replicas[] | select(. as $o | $ids | index($o))] | length) == 1);
+    .pg_ready and (.pg_stats | length > 0) and
+    all(.pg_stats[]; (.state | startswith("active+")) and (.up | paired) and (.acting | paired))'
+}
+check_replicas replicapool hdd
+check_replicas ssd ssd
+```
 
 ### One-time isolation of the original six HDDs
 
@@ -263,7 +303,7 @@ Current GitOps target in `argocd/applications/rook-ceph/cluster-values.yaml`:
 1. `rbd_default_map_options: "ms_mode=prefer-crc,read_from_replica=balance"` with `csi.readAffinity.enabled: false`
 1. `rgw_enable_usage_log: "false"` with RGW and MDS pinned to 100GbE hosts (`network.proompteng.ai/100g: "true"`)
 1. `replicapool` inline BlueStore compression (`compression_mode: aggressive`, `compression_algorithm: lz4`)
-1. `hdd` and `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
+1. `hdd`, `ssd` and `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
 
 Do not leave recovery-only overrides in the Ceph config store after backfill is
 done. In particular, remove these if they were set for a maintenance window:

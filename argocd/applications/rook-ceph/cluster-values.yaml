@@ -352,7 +352,7 @@ cephClusterSpec:
 
 # Disable chart-managed default block/filesystem classes to avoid duplicates.
 # Canonical classes are managed in storageclasses.yaml as:
-# - hdd (default RWO) and rook-ceph-block (existing RWO claims)
+# - hdd (default RWO), ssd (opt-in RWO) and rook-ceph-block (existing HDD claims)
 # - rook-ceph-block-nbd-canary (RWO, non-default rbd-nbd proof lane)
 # - rook-cephfs (RWX, kernel-capable nodes only)
 # - rook-cephfs-fuse (RWX on Talos-compatible nodes)
