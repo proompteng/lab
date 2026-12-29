@@ -1,4 +1,8 @@
-import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import {
+  isOwnedMarketSnapshot,
+  type StrategyMarketSnapshot,
+  type VerifiedStrategyMarketSnapshot,
+} from '../market-data/streaming/snapshot'
 import { Data, Effect, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -8,6 +12,7 @@ import {
   type ExitPositionSide,
   type GuardedExitPricingPolicy,
 } from '../execution/exit-pricing'
+import { freezeEvidence } from '../immutable-evidence'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/feature-core'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -16,6 +21,7 @@ import { type IntradayMarketDataService, type IntradaySnapshotQuery } from '../m
 import { strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
 import { ExecutionMarketDataBindingSchema, type ExecutionMarketDataBinding } from '../shadow-decision-contract'
+import { markOwnedExecutionMarketDataBinding } from '../shadow-decision-contract/market-data-binding'
 
 export class IntradayMarketDataFailure extends Data.TaggedError('IntradayMarketDataFailure')<{
   readonly operation: 'entry-decision' | 'close-quote-not-ready' | 'prices' | 'binding'
@@ -44,9 +50,28 @@ const decodeExecutionMarketDataBinding = Schema.decodeUnknownResult(
   strictParseOptions,
 )
 
+const ownedExecutionBindingCache = new WeakMap<object, ExecutionMarketDataBinding>()
+
 export const executionMarketDataBinding = (
   snapshot: StrategyMarketSnapshot,
 ): Result.Result<ExecutionMarketDataBinding, IntradayMarketDataFailure> => {
+  if (isOwnedMarketSnapshot(snapshot)) {
+    const cached = ownedExecutionBindingCache.get(snapshot.manifest)
+    if (cached !== undefined) return Result.succeed(cached)
+    const { schemaVersion, ...material } = snapshot.manifest
+    const candidate = {
+      ...material,
+      schemaVersion:
+        schemaVersion === 'bayn.simulated-market-snapshot.v2'
+          ? ('bayn.execution-market-data-binding.v4' as const)
+          : ('bayn.execution-market-data-binding.v3' as const),
+      snapshotSchemaVersion: schemaVersion,
+      streaming: freezeEvidence(material.streaming),
+    } as ExecutionMarketDataBinding
+    const binding = markOwnedExecutionMarketDataBinding(candidate)
+    ownedExecutionBindingCache.set(snapshot.manifest, binding)
+    return Result.succeed(binding)
+  }
   const { schemaVersion, ...material } = snapshot.manifest
   return Result.mapError(
     decodeExecutionMarketDataBinding({

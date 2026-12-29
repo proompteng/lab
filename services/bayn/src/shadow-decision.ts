@@ -29,7 +29,10 @@ import {
 } from './execution/intents/domain'
 import type { ExecutionSessionBinding } from './execution-session'
 import { withObservedStage } from './telemetry'
-import { PersistedIntradaySnapshotRowsSchema } from './shadow-decision-contract/market-data-binding'
+import {
+  isOwnedExecutionMarketDataBinding,
+  PersistedIntradaySnapshotRowsSchema,
+} from './shadow-decision-contract/market-data-binding'
 import {
   PersistedExecutionMarketDataRowsSchema,
   type PersistedExecutionMarketDataRows,
@@ -680,16 +683,20 @@ const decodeShadowDecisionContext = (
   const executionMarketData =
     decoded.success.executionMarketData === undefined
       ? Result.succeed(undefined)
-      : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.executionMarketData), (cause) =>
-          error('contract', 'execution market-data binding is invalid', cause),
-        )
+      : isOwnedExecutionMarketDataBinding(decoded.success.executionMarketData)
+        ? Result.succeed(decoded.success.executionMarketData)
+        : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.executionMarketData), (cause) =>
+            error('contract', 'execution market-data binding is invalid', cause),
+          )
   if (Result.isFailure(executionMarketData)) return Result.fail(executionMarketData.failure)
   const decisionMarketData =
     decoded.success.decisionMarketData === undefined
       ? Result.succeed(undefined)
-      : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.decisionMarketData), (cause) =>
-          error('contract', 'decision market-data binding is invalid', cause),
-        )
+      : isOwnedExecutionMarketDataBinding(decoded.success.decisionMarketData)
+        ? Result.succeed(decoded.success.decisionMarketData)
+        : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.decisionMarketData), (cause) =>
+            error('contract', 'decision market-data binding is invalid', cause),
+          )
   if (Result.isFailure(decisionMarketData)) return Result.fail(decisionMarketData.failure)
   const rawPlannerOrders = decoded.success.plannerInput.brokerState.orders
   const frozenPlannerOrders = internVerifiedFrozenOrders(rawPlannerOrders)
