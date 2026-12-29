@@ -984,5 +984,31 @@ describe('bayn.xenon-intraday-core-policy.v1 — Causality, Continuity, SPY Excl
     const pinned = run(undefined, new Set(['SMH', 'IWM']))
     expect(pinned.rqBps).toBeCloseTo(50, 6)
     expect(pinned.orders.map((o) => o.symbol)).toEqual(['NVDA', 'SMH', 'IWM'])
+
+    // When all semis are excluded with no substitutes remaining, reserve their budget slots so the surviving ETF
+    // matches legacy $24,000 sizing on $100,000 equity instead of expanding to $45,000 on matching batch identities.
+    const noSemisPlanner = new XenonIntradayCorePlanner(policy)
+    noSemisPlanner.onSessionStart({
+      date: '2026-12-29',
+      equityUsd: 100_000,
+      totalMinutes: 390,
+      flattenBeforeCloseMinutes: 5,
+      symbols: SYNTHETIC_SYMBOLS,
+      hasPrevDay: false,
+      prevDay: null,
+    })
+    const noSemisOrders = noSemisPlanner.onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: closes180,
+      vm: vol180,
+      c150: closes150,
+      valM: allValid,
+      val150: allValid,
+      eligibleCandidate: (sym) => sym === 'QQQ',
+    })
+    expect(noSemisOrders.map((o) => o.symbol)).toEqual(['QQQ'])
+    const qqqOrder = noSemisOrders[0]!
+    expect(qqqOrder.action === 'ENTER' ? qqqOrder.notionalUsd : 0).toBe(24_000)
   })
 })

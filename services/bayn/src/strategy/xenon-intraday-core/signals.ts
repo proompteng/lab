@@ -947,29 +947,45 @@ export class XenonIntradayCorePlanner {
         }
         if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
 
-        const semis = selectRankedLegs(this.rankSemis(cm, valM, atr), 2, input.eligibleCandidate, input.pinnedSymbols)
+        const rankedSemis = this.rankSemis(cm, valM, atr)
+        const unfilteredSemiSlots = rankedSemis.slice(0, 2)
+        const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
         const etfs = selectRankedLegs(this.rankEtfs(cm, vm, valM, dv), 1, input.eligibleCandidate, input.pinnedSymbols)
-        const chosen: { readonly sym: string; readonly px: number; readonly isEtf: boolean }[] = semis.map((x) => ({
-          sym: x.sym,
-          px: x.px,
-          isEtf: false,
-        }))
-        const topEtf = etfs[0]
-        if (topEtf !== undefined) chosen.push({ sym: topEtf.sym, px: topEtf.px, isEtf: true })
-
         const budget = 0.96 * this.equityUsd + counter
         let used = 0.0
-        for (const leg of chosen) {
-          const capS = (leg.isEtf ? this.policy.etfCapUsd : this.policy.f1EquityCapUsd) * vsc
+        for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
+          const capS = this.policy.f1EquityCapUsd * vsc
           const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const selected = semis[slot]
+          const leg = selected ?? unfilteredSemiSlots[slot]
+          if (leg === undefined) continue
           const o = this.makeEnterOrder(
             leg.sym,
             dm,
             nU,
             leg.px,
             this.policy.preNoonHoldMinutes,
-            leg.isEtf ? 'F1_DIR_ETF' : 'F1_DIR_SEMI',
-            leg.isEtf ? this.policy.etfStopBps : this.policy.f1StopBps,
+            'F1_DIR_SEMI',
+            this.policy.f1StopBps,
+          )
+          if (o !== null) {
+            // Reserve omitted unfiltered semi slot notional so surviving ETF/batch-colliding plans match legacy sizing.
+            if (selected !== undefined) orders.push(o)
+            used += o.notionalUsd
+          }
+        }
+        const topEtf = etfs[0]
+        if (topEtf !== undefined) {
+          const capS = this.policy.etfCapUsd * vsc
+          const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const o = this.makeEnterOrder(
+            topEtf.sym,
+            dm,
+            nU,
+            topEtf.px,
+            this.policy.preNoonHoldMinutes,
+            'F1_DIR_ETF',
+            this.policy.etfStopBps,
           )
           if (o !== null) {
             orders.push(o)
@@ -1222,12 +1238,17 @@ export class XenonIntradayCorePlanner {
 
       if (Math.abs(rqBps) >= this.policy.p2MidMinReturnBps) {
         const side: 1 | -1 = rqBps > 0.0 ? 1 : -1
-        const semis = selectRankedLegs(this.rankSemis(cm, valM, atr), 2, input.eligibleCandidate, input.pinnedSymbols)
+        const rankedSemis = this.rankSemis(cm, valM, atr)
+        const unfilteredSemiSlots = rankedSemis.slice(0, 2)
+        const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
         const execEtf = selectRankedLegs(etfs, 1, input.eligibleCandidate, input.pinnedSymbols)[0]
         const budget = 0.96 * this.equityUsd
         let used = 0.0
-        for (const s of semis) {
+        for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
           const nU = Math.min(this.policy.p2EquityCapUsd * vsc, budget - used)
+          const selected = semis[slot]
+          const s = selected ?? unfilteredSemiSlots[slot]
+          if (s === undefined) continue
           const o = this.makeEnterOrder(
             s.sym,
             side,
@@ -1238,7 +1259,8 @@ export class XenonIntradayCorePlanner {
             this.policy.p2StopBps,
           )
           if (o !== null) {
-            orders.push(o)
+            // Reserve omitted unfiltered semi slot notional so surviving ETF/batch-colliding plans match legacy sizing.
+            if (selected !== undefined) orders.push(o)
             used += o.notionalUsd
           }
         }
