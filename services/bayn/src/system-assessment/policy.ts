@@ -442,7 +442,13 @@ export const validateSystemRegistration = (input: unknown, version = JevAcceptan
     const tariffFloor = yield* jevAcceptanceInferenceRateFloor(version)
     const riskCeilings = jevAcceptanceExecutionRiskLimits(version)
     for (const policy of registration.policies) {
-      yield* validateRegisteredPolicyIdentity(policy)
+      const policyProtocol =
+        strategyBound && 'strategyBinding' in policy
+          ? { schemaVersion: policy.strategyBinding.strategy.parameterSchemaVersion }
+          : policy.policy === JevResearchPolicy.Candidate || policy.policy === JevResearchPolicy.Incumbent
+            ? registration.obligations.configuration.protocol
+            : undefined
+      yield* validateRegisteredPolicyIdentity(policy, policyProtocol)
       if (strategyBound) {
         if (!('strategyBinding' in policy))
           return yield* invalid('Every engine-bound policy must retain its complete strategy binding')
@@ -601,7 +607,10 @@ export const validateSystemRegistration = (input: unknown, version = JevAcceptan
     return { registration, registrationHash: yield* canonicalHashV1Result(registration), candidatePolicy }
   })
 
-export const validateRegisteredPolicyIdentity = (policy: typeof PolicyDefinitionSchema.Type) =>
+export const validateRegisteredPolicyIdentity = (
+  policy: typeof PolicyDefinitionSchema.Type,
+  protocol?: { readonly schemaVersion: string },
+) =>
   Result.gen(function* () {
     const invalid = (message: string) => Result.fail(new SystemAssessmentError({ message }))
     if (policy.capitalAuthorization !== undefined) {
@@ -625,7 +634,8 @@ export const validateRegisteredPolicyIdentity = (policy: typeof PolicyDefinition
         request.riskPolicyHash !== policy.riskPolicyHash ||
         request.strategy.behaviorHash !== policy.strategyHash ||
         request.strategy.parameterHash !== policy.parametersHash ||
-        request.strategy.protocolHash !== policy.protocolHash
+        request.strategy.protocolHash !== policy.protocolHash ||
+        (protocol !== undefined && request.strategy.parameterSchemaVersion !== protocol.schemaVersion)
       )
         return yield* invalid('Registered physical build must retain its original mandate, strategy and risk identity')
     }
@@ -638,9 +648,15 @@ export const validateRegisteredPolicyIdentity = (policy: typeof PolicyDefinition
         }))
     )
       return yield* invalid('Registered risk policy must bind its exact material and economic account')
+    const effectiveProtocol =
+      protocol ??
+      (policy.capitalAuthorization === undefined
+        ? undefined
+        : { schemaVersion: policy.capitalAuthorization.request.strategy.parameterSchemaVersion })
     const approvedHashes = yield* approvedExecutionRiskPolicyHashes(
       policy.riskPolicy.accountId,
       policy.riskPolicy.allowedSymbols,
+      effectiveProtocol,
     )
     if (!approvedHashes.includes(policy.riskPolicyHash))
       return yield* invalid('Registered risk limits must preserve an existing source-approved execution policy')

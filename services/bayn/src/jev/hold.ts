@@ -7,7 +7,6 @@ import { JevContractError } from './contract'
 import {
   JevPositionEvidenceSchema,
   JevExitReason,
-  type RecordedExitFeatureFlags,
   type JevExitEvidenceMaterial,
   jevBrokerEvidenceFreshUntilMs,
   jevProtectiveStopCrossed,
@@ -32,12 +31,9 @@ type JevPositionHoldEvidenceMaterial = Omit<typeof JevPositionHoldEvidenceSchema
   Pick<JevExitEvidenceMaterial, 'protocol'>
 
 /** Pure reproduction preserves the decoded policy and evidence without supplying current defaults. */
-export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(
-  evidence: Evidence,
-  options?: { readonly featureFlags?: RecordedExitFeatureFlags },
-) =>
+export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
-    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence, options)
+    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
     if (
       portfolio.be30Command !== undefined &&
       portfolio.be30Command.authorityGenerationHash !== evidence.authorityGenerationHash
@@ -83,12 +79,12 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
   })
 
 /** Reproduce a strategy hold from the same owned position and executable quote required for an exit. */
-export const decideJevPositionHold = (input: unknown, options?: { readonly featureFlags?: RecordedExitFeatureFlags }) =>
+export const decideJevPositionHold = (input: unknown) =>
   Schema.decodeUnknownResult(
     JevPositionHoldEvidenceSchema,
     strictParseOptions,
   )(input).pipe(
-    Result.flatMap((evidence) => deriveJevPositionHoldMaterial(evidence, options)),
+    Result.flatMap((evidence) => deriveJevPositionHoldMaterial(evidence)),
     Result.mapError((cause) => new JevContractError({ message: 'Position hold evidence does not reproduce', cause })),
   )
 

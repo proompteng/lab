@@ -10,7 +10,7 @@ import {
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
 import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
-import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+import { isJevAuditSleeve, isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
@@ -21,6 +21,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   if (holdMinutes === null) return false
   if (xenonTag !== undefined) {
     switch (xenonTag) {
+      case 'P2_MID_MEGA':
       case 'P2_MID_SEMI':
       case 'P2_MID_ETF':
         return holdMinutes === rollingXenonHoldMinutes
@@ -43,7 +44,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   )
 }
 
-const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59>(
+const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60>(
   version: V,
   protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const],
 ) => {
@@ -73,20 +74,24 @@ export const jevPrograms = {
   JEV_V57: jevProgram(57),
   JEV_V58: jevProgram(58),
   JEV_V59: jevProgram(59),
+  JEV_V60: jevProgram(60),
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
 // A schedule or basket change creates a separate cohort even when the strategy keeps its name.
 export const morningV59 = jevProgram(59, retainedMorningV59Document)
-const rollingPrograms = [
+const rollingV59Programs = [
   jevProgram(59, retainedRollingV59Document),
   jevProgram(59, retainedVetoV59Document),
   jevPrograms.JEV_V59,
 ]
+const rollingPrograms = [...rollingV59Programs, jevPrograms.JEV_V60]
 export const rollingXenonProgram = (hash: string | null) =>
   rollingPrograms.find((program) => program.strategyProtocol === hash)
-export const xenonV59Protocols = [morningV59, ...rollingPrograms].map((program) => program.strategyProtocol)
-export const xenonStrategyProtocols = [jevPrograms.JEV_V58.strategyProtocol, ...xenonV59Protocols]
+export const xenonV59Protocols = [morningV59, ...rollingV59Programs].map((program) => program.strategyProtocol)
+export const xenonV60Protocols = [jevPrograms.JEV_V60.strategyProtocol]
+export const xenonSystemOneProtocols = [...xenonV59Protocols, ...xenonV60Protocols]
+export const xenonStrategyProtocols = [jevPrograms.JEV_V58.strategyProtocol, ...xenonSystemOneProtocols]
 
 const programs = Object.values(jevPrograms)
 const programsByHash = new Map(
@@ -278,12 +283,16 @@ export const summarizeJevProtocolCohorts = (
       const netRealizedMicros = allSettled
         ? settledValues.reduce<bigint>((sum, value) => sum + (value ?? 0n), 0n).toString()
         : null
+      const groupProgram =
+        group.strategyProtocol !== null
+          ? (jevProgramForHash(group.strategyProtocol) ?? fallbackProgram)
+          : fallbackProgram
       const slippage =
         group.strategyProtocol !== null
-          ? jevSlippage(cohortAudits, jevProgramForHash(group.strategyProtocol) ?? fallbackProgram)
+          ? jevSlippage(cohortAudits, groupProgram)
           : { samples: 0, meanBps: null, medianBps: null }
       return {
-        cohort: fallbackProgram.cohort,
+        cohort: groupProgram.cohort,
         strategyProtocol: group.strategyProtocol,
         strategyProtocolHashes: group.strategyProtocolHashes,
         dates,
@@ -316,7 +325,7 @@ export const inJevScope = (
       (entry) =>
         entry.sleeve === cohort &&
         candidate(entry.symbol) &&
-        (cohort === 'JEV_V58' || cohort === 'JEV_V59'
+        (isXenonAuditSleeve(cohort)
           ? validXenonV58HoldMinutes(entry.holdMinutes, entry.xenonTag)
           : entry.holdMinutes === protocol.maximumHoldingMinutes) &&
         BigInt(entry.filledQuantityAtoms) <= BigInt(entry.quantityAtoms),

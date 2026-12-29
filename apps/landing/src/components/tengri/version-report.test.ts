@@ -14,6 +14,8 @@ const image = 'b'.repeat(64)
 const check: VersionCheck = {
   tabRevision: commit,
   desktopRevision: commit,
+  homeBindingSha256: 'f'.repeat(64),
+  runtimeEpoch: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   controllerRevision: commit,
   assignedGuestSha256: image,
   defaultGuestSha256: image,
@@ -82,6 +84,8 @@ describe('workspace release comparison', () => {
     })
     const report = versionDraft({ ...check, ...versions }, { ...work, chatDraft: true })
     expect(report).not.toContain('private')
+    expect(versionReport(check, work)).not.toContain(String(check.runtimeEpoch))
+    expect(versionDraft(check, work)).not.toContain(String(check.homeBindingSha256))
     expect(report).toContain(image)
     expect(report).toContain('unknown')
     expect(report).toContain('Wait for active work')

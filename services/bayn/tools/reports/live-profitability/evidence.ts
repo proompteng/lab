@@ -2,6 +2,7 @@ import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
+import { jevProtocolVersionsWithCapability } from '@/src/jev/protocol-registry'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
@@ -14,6 +15,7 @@ import {
   UtcSourceTimestampSchema,
   strictParseOptions,
 } from '@/src/schemas'
+import { XENON_ORDER_TAGS } from '@/src/strategy/xenon-intraday-core/signals'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 
 export const before = (left: string, right: string) => compareIntradayInstants(left, right) < 0
@@ -52,22 +54,22 @@ const jevSleeves = {
   'bayn.jev.protocol.v57': 'JEV_V57',
   'bayn.jev.protocol.v58': 'JEV_V58',
   'bayn.jev.protocol.v59': 'JEV_V59',
+  'bayn.jev.protocol.v60': 'JEV_V60',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
+export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+const xenonAuditSleeveSet = new Set<string>(
+  jevProtocolVersionsWithCapability('xenon').flatMap((version) => {
+    const sleeve = jevAuditSleeve(version)
+    return sleeve === undefined ? [] : [sleeve]
+  }),
+)
+export const isXenonAuditSleeve = (sleeve: string): sleeve is XenonAuditSleeve => xenonAuditSleeveSet.has(sleeve)
 
-export const XenonEntryTagSchema = Schema.Literals([
-  'F1_MEGA_HEDGE',
-  'F1_DIR_ETF',
-  'F1_DIR_SEMI',
-  'F3_W1A_L',
-  'F3_W1A_S',
-  'F3_W1B_ETF',
-  'P2_MID_SEMI',
-  'P2_MID_ETF',
-])
+export const XenonEntryTagSchema = Schema.Literals(XENON_ORDER_TAGS)
 export type XenonEntryTag = typeof XenonEntryTagSchema.Type
 
 export enum EntrySkipReason {
@@ -111,34 +113,7 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
-  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
-  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
-
-export const EvidenceDriftShadowCandidateIdSchema = Schema.Literals([
-  'jev-v59-evidence-drift-p2-reversal.v1',
-  'jev-composite-reversal-drift.v1',
-])
-export const EvidenceDriftRejectionKindSchema = Schema.Literals([
-  'POST_OBSERVATION_CHASE',
-  'POST_OBSERVATION_REVERSAL',
-  'SIGNAL_BAR_REVERSAL',
-])
-export const EvidenceDriftAnchorKindSchema = Schema.Literals(['tight-quote-midpoint', 'fresh-trade'])
-export const EntryEvidenceDriftShadowSchema = Schema.Struct({
-  candidateId: EvidenceDriftShadowCandidateIdSchema,
-  policyHash: Id,
-  comparisonHash: Id,
-  admitted: Schema.Boolean,
-  rejectionKind: Schema.NullOr(EvidenceDriftRejectionKindSchema),
-  rejectedSymbol: Schema.NullOr(SymbolSchema),
-  observationAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
-  pricingAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
-  originatingSignalMinute: Schema.NullOr(Count),
-})
-export type EntryEvidenceDriftShadow = typeof EntryEvidenceDriftShadowSchema.Type
 
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
@@ -157,13 +132,8 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
-  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
-  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
   riskExpiresAt: Schema.optionalKey(At),
-  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,

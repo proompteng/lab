@@ -515,8 +515,14 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             mutationStore,
             writerFence: fence,
             persistedCapitalGrants,
-            readFinalExecutionRiskContext: (observedAt) =>
-              readFinalExecutionRiskContext(sql, identity.accountId, observedAt, input.openingRisk),
+            readFinalExecutionRiskContext: (observedAt, committedTripleRiskIntentId) =>
+              readFinalExecutionRiskContext(
+                sql,
+                identity.accountId,
+                observedAt,
+                input.openingRisk,
+                committedTripleRiskIntentId,
+              ),
             readProtectionSubmit: (intentId, proofId) =>
               readProtectionSubmit(intentId, proofId, 'transmission').pipe(
                 Effect.provideService(PgClient.PgClient, sql),

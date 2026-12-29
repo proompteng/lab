@@ -65,6 +65,33 @@ function Highlight({ line, lang, query }: { line: Line; lang: string; query: str
 }
 
 type Selection = { side: Side; line: number }
+// Only the active comment needs review actions. Subscribing every row group
+// would rebuild thousands of unchanged lines when chat or review state updates.
+function LineComment({
+  file,
+  selected,
+  select,
+}: {
+  file: ReviewFile
+  selected: Selection
+  select: (selection?: Selection) => void
+}) {
+  const {
+    submit,
+    overview: { pull },
+  } = useReview()
+  return (
+    <CommentBox
+      key={selected.side}
+      draftKey={JSON.stringify([pull.head.sha, file.filename, selected.side, selected.line])}
+      focus
+      placeholder={`Comment on line ${selected.line}`}
+      close={() => select()}
+      send={(body) => submit({ kind: 'inline', body, path: file.filename, side: selected.side, line: selected.line })}
+    />
+  )
+}
+
 export const Rows = memo(function Rows({
   pairs,
   file,
@@ -86,10 +113,6 @@ export const Rows = memo(function Rows({
   selected?: Selection
   context?: boolean
 }) {
-  const {
-    submit,
-    overview: { pull },
-  } = useReview()
   const lang = language(file.filename)
   return (
     <>
@@ -162,16 +185,7 @@ export const Rows = memo(function Rows({
             ))}
             {asking && selected && select && (
               <div className={s.thread}>
-                <CommentBox
-                  key={selected.side}
-                  draftKey={JSON.stringify([pull.head.sha, file.filename, selected.side, selected.line])}
-                  focus
-                  placeholder={`Comment on line ${selected.line}`}
-                  close={() => select()}
-                  send={(body) =>
-                    submit({ kind: 'inline', body, path: file.filename, side: selected.side, line: selected.line })
-                  }
-                />
+                <LineComment file={file} selected={selected} select={select} />
               </div>
             )}
           </div>

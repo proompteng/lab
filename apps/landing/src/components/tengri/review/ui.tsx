@@ -106,12 +106,14 @@ export function Menu({
   icon: Icon = Ellipsis,
   items,
   trigger,
+  align = 'end',
   active = false,
 }: {
   label: string
   icon?: LucideIcon
   items: MenuItem[]
   trigger?: ReactNode
+  align?: 'start' | 'end'
   active?: boolean
 }) {
   return (
@@ -126,7 +128,7 @@ export function Menu({
         {trigger ?? <Icon aria-hidden />}
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content className={s.menu} align="end" sideOffset={5} collisionPadding={10}>
+        <DropdownMenu.Content className={s.menu} align={align} sideOffset={5} collisionPadding={10}>
           {items.map(({ label, icon: Icon, select, checked, disabled }) => (
             <DropdownMenu.Item key={label} onSelect={select} disabled={disabled}>
               {Icon && <Icon aria-hidden />}

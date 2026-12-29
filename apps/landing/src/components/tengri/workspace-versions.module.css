@@ -84,7 +84,7 @@
 }
 .versions th,
 .versions td {
-  padding: 14px 4px 14px 0;
+  padding: 12px 4px 12px 0;
   border-bottom: 1px solid #ffffff15;
   font-weight: 400;
 }
@@ -118,11 +118,29 @@
   margin-top: 16px;
 }
 .work {
-  padding: 21px 0;
+  padding: 16px 0;
 }
 .work p {
   margin-top: 5px;
   font-size: 13px;
+}
+.recovery {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 15px 0;
+  border-top: 1px solid #ffffff15;
+}
+.recovery > div {
+  flex: 1 1 270px;
+}
+.recovery p {
+  margin-top: 5px;
+  font-size: 13px;
+}
+.recovery button:disabled {
+  opacity: 0.6;
 }
 .actions {
   flex-wrap: wrap;

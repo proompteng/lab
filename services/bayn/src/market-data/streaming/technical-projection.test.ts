@@ -7,7 +7,7 @@ import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
 import { decodeTechnicalMarketFeature } from '../features/technical-contract'
 import { decodeRollingMarketFeature } from '../features/contract'
 import { canonicalHashV1Result } from '../../hash'
-import type { IntradayBar, IntradaySnapshotQuery } from '../intraday/model'
+import { IntradayCandidateEvidencePolicy, type IntradayBar, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import {
   emptyStreamingProjection,
@@ -464,4 +464,27 @@ test('live and simulated snapshots reproduce technical payload and provenance, r
       ),
     ),
   ).toBe(true)
+})
+
+test('selectStreamingInputs rejects a technical feature whose inputs include a bar missing from the snapshot window', () => {
+  const base = initial()
+  const ready = incorporateMarketRecord(base, record(), universe, end + 2200)
+  expect(select(ready).technical?.features).toHaveLength(1)
+
+  // Drop the opening bar inside [rangeStartAt, rangeEndAt) while keeping the technical feature
+  // that was computed over all 30 bars in that window.
+  const missingFirstBar = (ready.bars.get('AAPL') ?? []).filter((entry) => Date.parse(entry.value.eventAt) !== start)
+  const sparseState: StreamingProjection = {
+    ...ready,
+    bars: new Map(ready.bars).set('AAPL', missingFirstBar),
+  }
+  const selected = Result.getOrThrow(
+    selectStreamingInputs(sparseState, {
+      ...query,
+      candidateSymbols: ['AAPL'],
+      candidateEvidencePolicy: IntradayCandidateEvidencePolicy.MarketQuotesV2,
+    }),
+  )
+  expect(selected.technical?.features).toHaveLength(0)
+  expect(selected.technical?.unavailableSymbols).toEqual(['AAPL'])
 })
