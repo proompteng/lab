@@ -2,7 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { Effect, Exit, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
-import { restoreJevObservation, verifiedObservationSnapshot } from '../../jev/observation'
+import { prepareJevDecisionEvidence } from '../../jev/decision'
+import { makeOwnedJevObservation, restoreJevObservation, verifiedObservationSnapshot } from '../../jev/observation'
+import { prepareJevTradingSignalBatch } from '../../jev/trading-signals'
+import { JevBatchPlanVersion } from '../../jev/batch'
+import { xenonEntryFixture } from '../../jev/xenon-entry.test-support'
+import { isOwnedMarketSnapshot } from '../../market-data/streaming/snapshot'
+import { candidateJevProtocolV59Document } from '../../jev/protocol'
+import { makePersistenceDocumentFixture } from '../../system-assessment/decision-persistence.test-support'
 import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
 import { fixtureStreamingReference } from '../../testing/streaming-market-fixture'
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
@@ -123,6 +130,45 @@ describe('verifyDecisionBindingEvidence identity parity', () => {
       expect(exit.cause.reasons[0].error.failure).toBe('contract')
     }
     expect(capture.seenSnapshots).toHaveLength(0)
+  })
+
+  test('prepareJevDecisionEvidence preserves owned snapshot identity for verifyDecisionBindingEvidence', async () => {
+    const doc = await Effect.runPromise(
+      makePersistenceDocumentFixture('jev-native-test', 1, false, candidateJevProtocolV59Document),
+    )
+    if (doc.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7') {
+      throw new Error('Expected Jev entry target')
+    }
+    const native = xenonEntryFixture(false, 1, 1000, 'jev-native-test')
+    const ownedObs = Result.getOrThrow(
+      makeOwnedJevObservation({
+        cycleId: native.draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        protocol: native.protocol,
+        portfolio: native.portfolio,
+        snapshot: native.snapshot,
+        ...(native.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: native.observation.payload.xenonHistory }),
+        ...(native.observation.payload.equityShortEligibility === undefined
+          ? {}
+          : { equityShortEligibility: native.observation.payload.equityShortEligibility }),
+      }),
+    )
+    const expiresAt = new Date(
+      Date.parse(ownedObs.payload.observedAt) + native.protocol.inferenceValidityMs,
+    ).toISOString()
+    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(ownedObs, expiresAt, JevBatchPlanVersion.V8))
+    const evidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(
+        batch,
+        doc.strategyDecision.evidence.batchResult,
+        doc.strategyDecision.evidence.decidedAt,
+      ),
+    )
+    const retainedSnapshot = verifiedObservationSnapshot(evidence.observation)
+    expect(retainedSnapshot).toBe(native.snapshot)
+    expect(retainedSnapshot !== undefined && isOwnedMarketSnapshot(retainedSnapshot)).toBe(true)
   })
 })
 

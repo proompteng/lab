@@ -280,6 +280,7 @@ describe('architecture DAG and layering invariants', () => {
       'jev/trading-signals.ts',
       'jev/v59-xenon-candidate-request.ts',
       'market-data/intraday/verification.ts',
+      'observe-composition/intraday-market-data.ts',
       'reconciliation/algebra.ts',
       'reconciliation/broker-model.ts',
       'reconciliation/broker-normalization.ts',

@@ -510,6 +510,7 @@ export interface BrokerReadProjection {
     version: BrokerStateVersion,
   ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>
+  readonly prefetchAsset?: (symbol: string) => Effect.Effect<void>
   readonly fresh: BrokerReadShape
   readonly invalidate: Effect.Effect<void>
   readonly withMutation: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
