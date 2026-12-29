@@ -154,13 +154,6 @@ a later quote or change a decision. The review includes estimates
 with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
 These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
 
-`positionGains` also records shadow-only `profitLock` (`xenon-executable-profit-lock.v1`) traces for both archive
-quotes and controller `HOLD` marks using optional `oppositePriceMicros` spread visibility. It rejects wide
-two-sided quotes (> 15 bps), requires a sustained 15-second peak >= 50 bps at or after 75 minutes, and simulates
-a monotonic resting stop-limit ratchet (50% of sustained peak, >= 10 bps and >= $0.01 market separation, adverse
-gap-through fills) while reporting `fullSizeConfirmed` transparently on shallow tight quotes. It confers no live
-capital or order authority.
-
 `rollingClusterShadow.convictionOnly` compares the selected rolling entries with the same entries filtered
 by their recorded Jev conviction judgments. It leaves opening trades, unfilled attempts and posted session
 costs in place. Excluding a trade removes its fills and direct fees without assuming a replacement.
