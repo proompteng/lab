@@ -70,6 +70,7 @@ import {
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -327,6 +328,7 @@ export type JevEntrySessionContext = {
 
 export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
   readonly sessionContext?: JevEntrySessionContext
+  readonly featureFlags?: BaynFeatureFlags
 }
 
 export type JevEntryEligibilityLoader<E, R> =
@@ -341,6 +343,7 @@ export const loadNativeEntryObservation = <E, R>(
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   loadEligibility?: JevEntryEligibilityLoader<E, R>,
   sessionContext?: JevEntrySessionContext,
+  featureFlags?: BaynFeatureFlags,
 ) =>
   Effect.gen(function* () {
     const store = yield* CandidateObservationStore
@@ -465,6 +468,7 @@ export const loadNativeEntryObservation = <E, R>(
             },
             {
               graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
+              ...(featureFlags === undefined ? {} : { featureFlags }),
               eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
             },
           )
@@ -721,6 +725,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         loadSnapshot,
         loadEligibility,
         options.sessionContext,
+        options.featureFlags,
       )
       if (
         options.admissionDeadlineAt !== undefined &&
@@ -741,7 +746,12 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
       }
       const batch = yield* Effect.suspend(() =>
         Effect.fromResult(
-          prepareJevTradingSignalBatch(source, utcInstantFromEpochMillis(inferenceExpiresAt), planVersion),
+          prepareJevTradingSignalBatch(
+            source,
+            utcInstantFromEpochMillis(inferenceExpiresAt),
+            planVersion,
+            options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+          ),
         ),
       ).pipe(
         Effect.tap(({ plan }) =>
@@ -892,6 +902,7 @@ export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
+  _options?: { readonly featureFlags?: BaynFeatureFlags },
 ) =>
   Result.gen(function* () {
     if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
