@@ -248,6 +248,21 @@ const makeBracketIntent = (
   return base
 }
 
+const makeSingleShareBracket = (
+  priceMicros: bigint | string,
+  profitLimitPriceMicros: string,
+  stopPriceMicros: string,
+  stopLimitPriceMicros: string,
+): Intent => {
+  const micros = typeof priceMicros === 'bigint' ? priceMicros.toString() : priceMicros
+  return makeBracketIntent({
+    quantityAtoms: '1000000000',
+    limitPriceMicros: micros,
+    notionalLimitMicros: micros,
+    protection: { _tag: 'Bracket', profitLimitPriceMicros, stopPriceMicros, stopLimitPriceMicros },
+  })
+}
+
 type ContextOverrides = Omit<
   Partial<ExecutionCapitalLimitContext>,
   'riskPolicySchemaVersion' | 'committedXenonTripleRisk'
@@ -586,31 +601,11 @@ describe('v60 triple-risk final broker submit fence', () => {
         label: 'gross $278,717',
         okInput: {
           held: [heldA, heldB],
-          intent: makeBracketIntent({
-            quantityAtoms: '1000000000',
-            limitPriceMicros: exactGrossRemaining.toString(),
-            notionalLimitMicros: exactGrossRemaining.toString(),
-            protection: {
-              _tag: 'Bracket',
-              profitLimitPriceMicros: '130000000',
-              stopPriceMicros: '116500000',
-              stopLimitPriceMicros: '116000000',
-            },
-          }),
+          intent: makeSingleShareBracket(exactGrossRemaining, '130000000', '116500000', '116000000'),
         },
         overInput: {
           held: [heldA, heldB],
-          intent: makeBracketIntent({
-            quantityAtoms: '1000000000',
-            limitPriceMicros: (exactGrossRemaining + 1n).toString(),
-            notionalLimitMicros: (exactGrossRemaining + 1n).toString(),
-            protection: {
-              _tag: 'Bracket',
-              profitLimitPriceMicros: '130000000',
-              stopPriceMicros: '116500000',
-              stopLimitPriceMicros: '116000000',
-            },
-          }),
+          intent: makeSingleShareBracket(exactGrossRemaining + 1n, '130000000', '116500000', '116000000'),
         },
         expectedFailure: {
           _tag: 'GrossNotionalLimitExceeded',
@@ -621,30 +616,10 @@ describe('v60 triple-risk final broker submit fence', () => {
       {
         label: 'order/symbol $139,358',
         okInput: {
-          intent: makeBracketIntent({
-            quantityAtoms: '1000000000',
-            limitPriceMicros: '139358000000',
-            notionalLimitMicros: '139358000000',
-            protection: {
-              _tag: 'Bracket',
-              profitLimitPriceMicros: '150000000000',
-              stopPriceMicros: '139000000000',
-              stopLimitPriceMicros: '138900000000',
-            },
-          }),
+          intent: makeSingleShareBracket('139358000000', '150000000000', '139000000000', '138900000000'),
         },
         overInput: {
-          intent: makeBracketIntent({
-            quantityAtoms: '1000000000',
-            limitPriceMicros: '139358000001',
-            notionalLimitMicros: '139358000001',
-            protection: {
-              _tag: 'Bracket',
-              profitLimitPriceMicros: '150000000000',
-              stopPriceMicros: '139000000000',
-              stopLimitPriceMicros: '138900000000',
-            },
-          }),
+          intent: makeSingleShareBracket('139358000001', '150000000000', '139000000000', '138900000000'),
         },
         expectedFailure: {
           _tag: 'OrderNotionalLimitExceeded',
@@ -700,17 +675,7 @@ describe('v60 triple-risk final broker submit fence', () => {
     const netOver = checkCapitalLimits({
       limits: { ...v8Limits, maxGrossNotionalMicros: '400000000000' },
       held: [heldA, heldB],
-      intent: makeBracketIntent({
-        quantityAtoms: '1000000000',
-        limitPriceMicros: (exactGrossRemaining + 1n).toString(),
-        notionalLimitMicros: (exactGrossRemaining + 1n).toString(),
-        protection: {
-          _tag: 'Bracket',
-          profitLimitPriceMicros: '130000000',
-          stopPriceMicros: '116500000',
-          stopLimitPriceMicros: '116000000',
-        },
-      }),
+      intent: makeSingleShareBracket(exactGrossRemaining + 1n, '130000000', '116500000', '116000000'),
       ctx: baseContext({ maxNetExposureMicros: '400000000000' }),
     })
     expect(netOver).toMatchObject({
@@ -816,17 +781,7 @@ describe('v60 triple-risk final broker submit fence', () => {
         label: 'aggregate open risk > 375bp',
         input: (ctx) => ({
           held: [heldRisk],
-          intent: makeBracketIntent({
-            quantityAtoms: '1000000000',
-            limitPriceMicros: '100000000',
-            notionalLimitMicros: '100000000',
-            protection: {
-              _tag: 'Bracket',
-              profitLimitPriceMicros: '115000000',
-              stopPriceMicros: '99999999',
-              stopLimitPriceMicros: '99999999', // 1 micro entry risk -> $3,750.000001 total
-            },
-          }),
+          intent: makeSingleShareBracket('100000000', '115000000', '99999999', '99999999'), // 1 micro entry risk -> $3,750.000001 total
           ctx,
         }),
         expectedFailure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'open', remainingMicros: '3750000000' },
@@ -916,18 +871,7 @@ describe('v60 triple-risk final broker submit fence', () => {
     })
 
     // ON @ $80k equity: 150% symbol = $120,000 (< V8 $139,358).
-    const symIntent = (micros: string) =>
-      makeBracketIntent({
-        quantityAtoms: '1000000000',
-        limitPriceMicros: micros,
-        notionalLimitMicros: micros,
-        protection: {
-          _tag: 'Bracket',
-          profitLimitPriceMicros: '130000000000',
-          stopPriceMicros: '119500000000',
-          stopLimitPriceMicros: '119400000000',
-        },
-      })
+    const symIntent = (micros: string) => makeSingleShareBracket(micros, '130000000000', '119500000000', '119400000000')
     expect(
       Result.isSuccess(checkCapitalLimits({ intent: symIntent('120000000000'), account: equity80k, ctx: ctx80kOn })),
     ).toBe(true)
@@ -944,17 +888,7 @@ describe('v60 triple-risk final broker submit fence', () => {
     const heldA = makeHeldBracketPair({ symbol: 'NVDA', shares: 1200n })
     const heldB = makeHeldBracketPair({ symbol: 'AMD', shares: 1100n })
     const grossDeltaIntent = (micros: string) =>
-      makeBracketIntent({
-        quantityAtoms: '1000000000',
-        limitPriceMicros: micros,
-        notionalLimitMicros: micros,
-        protection: {
-          _tag: 'Bracket',
-          profitLimitPriceMicros: '11000000000',
-          stopPriceMicros: '9950000000',
-          stopLimitPriceMicros: '9940000000',
-        },
-      })
+      makeSingleShareBracket(micros, '11000000000', '9950000000', '9940000000')
     expect(
       Result.isSuccess(
         checkCapitalLimits({
@@ -986,17 +920,7 @@ describe('v60 triple-risk final broker submit fence', () => {
     expect(
       checkCapitalLimits({
         held: [heldOff],
-        intent: makeBracketIntent({
-          quantityAtoms: '1000000000',
-          limitPriceMicros: '33360000001',
-          notionalLimitMicros: '33360000001',
-          protection: {
-            _tag: 'Bracket',
-            profitLimitPriceMicros: '40000000000',
-            stopPriceMicros: '33300000000',
-            stopLimitPriceMicros: '33290000000',
-          },
-        }),
+        intent: makeSingleShareBracket('33360000001', '40000000000', '33300000000', '33290000000'),
         account: equity80k,
         ctx: ctx80kOff,
       }),
@@ -1030,17 +954,7 @@ describe('v60 triple-risk final broker submit fence', () => {
     expect(
       Result.isFailure(
         checkCapitalLimits({
-          intent: makeBracketIntent({
-            quantityAtoms: '1000000000',
-            limitPriceMicros: '1000000',
-            notionalLimitMicros: '1000000',
-            protection: {
-              _tag: 'Bracket',
-              profitLimitPriceMicros: '2000000',
-              stopPriceMicros: '900000',
-              stopLimitPriceMicros: '850000',
-            },
-          }),
+          intent: makeSingleShareBracket('1000000', '2000000', '900000', '850000'),
           account: makeAccount({ equityMicros: '0', lastEquityMicros: '0' }),
           ctx: baseContext({ dayStartEquityMicros: '0', peakEquityMicros: '0' }),
         }),
@@ -1058,17 +972,7 @@ describe('v60 triple-risk final broker submit fence', () => {
       checkCapitalLimits({
         auth: makeAuthority(BrokerEnvironment.Sandbox, 'bayn.jev.protocol.v60', tightLimits, true),
         limits: tightLimits,
-        intent: makeBracketIntent({
-          quantityAtoms: '1000000000',
-          limitPriceMicros: '50000000001',
-          notionalLimitMicros: '50000000001',
-          protection: {
-            _tag: 'Bracket',
-            profitLimitPriceMicros: '60000000000',
-            stopPriceMicros: '49500000000',
-            stopLimitPriceMicros: '49400000000',
-          },
-        }),
+        intent: makeSingleShareBracket('50000000001', '60000000000', '49500000000', '49400000000'),
       }),
     ).toMatchObject({
       _tag: 'Failure',
@@ -1314,15 +1218,13 @@ describe('v60 triple-risk final broker submit fence', () => {
         notionalLimitMicros: '10000000000',
       })
       const v59Setup = makeEntryRuntimeSetup({ policy: v7Policy, intent: v59Intent, account: makeAccount() })
-      const v59Exit = await Effect.runPromiseExit(
-        authorizeFinalBrokerSubmit(
-          makeAuthority(BrokerEnvironment.Sandbox, 'bayn.jev.protocol.v59'),
-          v59Intent,
-          Effect.void,
-          v59Setup.deps,
-        ),
+      const v59Res = await runFinalSubmit(
+        makeAuthority(BrokerEnvironment.Sandbox, 'bayn.jev.protocol.v59'),
+        v59Intent,
+        v59Setup.deps,
       )
-      expect(Exit.isSuccess(v59Exit)).toBe(true)
+      expect(Exit.isSuccess(v59Res.exit)).toBe(true)
+      expect(v59Res.posts).toBe(1)
       expect(v59Setup.riskContextCalls).toEqual([undefined])
     })
 
@@ -1404,14 +1306,13 @@ describe('v60 PAPER research close-only authority end-to-end', () => {
       isCloseOnlyIntent: makeIsCloseOnlyIntent(input.closureIntentIds),
     })
 
-  const resolveDeployedPaperAuthority = async () => {
+  const resolveSandboxAuthority = async (
+    configured: Parameters<typeof resolvePreparedExecutionPolicy>[0]['configured'],
+    readPersistedCapitalGrant: Parameters<typeof resolvePreparedExecutionAuthority>[0]['readPersistedCapitalGrant'],
+  ) => {
     const policy = Result.getOrThrow(
       resolvePreparedExecutionPolicy({
-        configured: {
-          brokerIdentity: sandboxIdentity,
-          brokerAccess: BrokerAccess.ReadOnly,
-          capitalAuthority: noCapitalAuthority,
-        },
+        configured,
         brokerIdentity: sandboxIdentity,
         preparedGenerationHash: authorityGenerationHash,
       }),
@@ -1422,44 +1323,43 @@ describe('v60 PAPER research close-only authority end-to-end', () => {
         brokerIdentity: sandboxIdentity,
         strategy: v60Strategy,
         observedAt: activeAt,
-        readPersistedCapitalGrant: () => Effect.die('research PAPER mandate must not read persisted grant'),
+        readPersistedCapitalGrant,
       }),
     )
     if (resolved.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected mutation authority')
+    return resolved
+  }
+
+  const resolveDeployedPaperAuthority = async () => {
+    const resolved = await resolveSandboxAuthority(
+      {
+        brokerIdentity: sandboxIdentity,
+        brokerAccess: BrokerAccess.ReadOnly,
+        capitalAuthority: noCapitalAuthority,
+      },
+      () => Effect.die('research PAPER mandate must not read persisted grant'),
+    )
     expect(resolved.capitalAuthority.persistedGrant).toBeUndefined()
     return resolved
   }
 
   const resolveGrantedSandboxAuthority = async (limits: ExecutionCapitalLimits, readGrantCalls: string[]) => {
     const grant = makeGrantRecord(sandboxIdentity, v60Strategy, limits)
-    const policy = Result.getOrThrow(
-      resolvePreparedExecutionPolicy({
-        configured: {
-          brokerIdentity: sandboxIdentity,
-          brokerAccess: BrokerAccess.Mutation,
-          capitalAuthority: {
-            _tag: CapitalAuthorityKind.Granted,
-            authorityGenerationHash,
-            persistedGrantHash: grant.grantHash,
-          },
-        },
+    const resolved = await resolveSandboxAuthority(
+      {
         brokerIdentity: sandboxIdentity,
-        preparedGenerationHash: authorityGenerationHash,
-      }),
-    )
-    const resolved = await Effect.runPromise(
-      resolvePreparedExecutionAuthority({
-        executionPolicy: policy,
-        brokerIdentity: sandboxIdentity,
-        strategy: v60Strategy,
-        observedAt: activeAt,
-        readPersistedCapitalGrant: (grantHash) => {
-          readGrantCalls.push(grantHash)
-          return Effect.succeed(grantedCapitalAuthority(grant))
+        brokerAccess: BrokerAccess.Mutation,
+        capitalAuthority: {
+          _tag: CapitalAuthorityKind.Granted,
+          authorityGenerationHash,
+          persistedGrantHash: grant.grantHash,
         },
-      }),
+      },
+      (grantHash) => {
+        readGrantCalls.push(grantHash)
+        return Effect.succeed(grantedCapitalAuthority(grant))
+      },
     )
-    if (resolved.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected mutation authority')
     expect(resolved.capitalAuthority.persistedGrant?.grant.grantHash).toBe(grant.grantHash)
     return { authority: resolved, grant }
   }
@@ -1895,15 +1795,9 @@ describe('v60 PAPER research close-only authority end-to-end', () => {
                 clientOrderId: submitted.clientOrderId,
                 symbol: submitted.symbol,
                 side: BrokerOrderSide.Sell,
-                orderClass: OrderClass.Simple,
-                orderType: BrokerOrderType.Limit,
-                timeInForce: BrokerTimeInForce.Day,
-                status: OrderStatus.New,
                 extendedHours: true,
                 quantityAtoms: submitted.quantityAtoms,
-                filledQuantityAtoms: '0',
                 limitPriceMicros: submitted.limitPriceMicros,
-                observedAt: activeAt,
               }),
               evidence: {
                 requestId: 'pc-submit-test',
