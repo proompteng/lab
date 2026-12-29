@@ -29,6 +29,7 @@ export const XENON_ORDER_TAGS = Object.freeze([
   'F3_W1A_S',
   'F3_W1B_ETF',
   'P2_MID_SEMI',
+  'P2_MID_MEGA',
   'P2_MID_ETF',
 ] as const)
 export type XenonOrderTag = (typeof XENON_ORDER_TAGS)[number]
@@ -1279,7 +1280,7 @@ export class XenonIntradayCorePlanner {
               nU,
               leg.px,
               this.policy.p2MidHoldMinutes,
-              'P2_MID_SEMI',
+              leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
               this.policy.p2StopBps,
             )
             if (o !== null) {

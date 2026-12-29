@@ -21,7 +21,7 @@ import { calculateSessionFees, type FeeInput } from '../strategy/execution-model
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import { newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
-import { jevProtocolDescriptor } from './protocol-registry'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export type SessionReentryFeeModel = Pick<ExecutionModel, 'fees'>
 
@@ -90,19 +90,8 @@ export const SessionClosedRoundTripSchema = Schema.Struct({
 })
 export type SessionClosedRoundTrip = typeof SessionClosedRoundTripSchema.Type
 
-export const isXenonSessionReentryGateProtocol = (
-  protocol: { readonly schemaVersion: string } | undefined,
-): boolean => {
-  if (protocol === undefined) return false
-  const descriptor = jevProtocolDescriptor(protocol)
-  return (
-    descriptor !== undefined &&
-    descriptor.sandboxOnly === true &&
-    descriptor.capabilities.xenon === true &&
-    descriptor.capabilities.xenonJevSystemOneFilter === true &&
-    descriptor.versionNumber >= 60
-  )
-}
+export const isXenonSessionReentryGateProtocol = (protocol: { readonly schemaVersion: string } | undefined): boolean =>
+  isV60PaperXenonProtocol(protocol)
 
 export const compareSessionClosedRoundTrips = (left: SessionClosedRoundTrip, right: SessionClosedRoundTrip): number => {
   const bySymbol = compareCodePoint(left.symbol, right.symbol)
@@ -724,7 +713,11 @@ export const evaluateResolvedSessionReentryGate = (input: {
   }
   const useEvaluatedAt = hasClosedAt && input.evaluatedAt !== undefined
   const useEvaluatedMinute = !useEvaluatedAt && hasClosedMinute && input.evaluatedMinute !== undefined
-  if ((input.evaluatedAt !== undefined || input.evaluatedMinute !== undefined) && !useEvaluatedAt && !useEvaluatedMinute) {
+  if (
+    (input.evaluatedAt !== undefined || input.evaluatedMinute !== undefined) &&
+    !useEvaluatedAt &&
+    !useEvaluatedMinute
+  ) {
     return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
   }
   return evaluateSessionReentryGate({

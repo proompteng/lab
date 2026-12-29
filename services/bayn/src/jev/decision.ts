@@ -15,12 +15,9 @@ import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import {
   RecordedEntryFeatureFlagsSchema,
-  entryFeatureFlagsV2Version,
-  entryFeatureFlagsVersion,
   formatRecordedEntryFeatureFlags,
   hasEnabledBaynFeatureFlag,
   recordedEntryFeatureFlagsToSnapshot,
-  type EntryFeatureFlagsVersion,
 } from '../feature-flags/catalog'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
@@ -29,6 +26,7 @@ import {
   resolveCausalSessionClosedRoundTrips,
   SessionClosedRoundTripsSchema,
 } from './session-reentry-policy'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { attachVerifiedFrozenCanonicalBytes, canonicalHashV1Result, sha256 } from '../hash'
@@ -954,12 +952,7 @@ export const selectJevEntryCandidates = (
           (heldClusterDirectionCounts.get(`${cluster}:${side}`) ?? 0) >= portfolioRiskPolicy.maxSameDirectionPerCluster
         )
           continue
-        const funded = yield* fundXenonEntry(
-          observation,
-          order,
-          availableSharesFor,
-          options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
-        )
+        const funded = yield* fundXenonEntry(observation, order, availableSharesFor)
         if (funded !== null) return { entryPlanRejections, selected: [funded] }
         entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
       }
@@ -1271,22 +1264,14 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
     }
   })
 
-const deriveEntryTargetFromSource = (
-  source: VerifiedJevDecisionEvidence,
-  options?: JevEntryDecisionOptions,
-  recordedVersion?: EntryFeatureFlagsVersion,
-) =>
+const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, options?: JevEntryDecisionOptions) =>
   Result.gen(function* () {
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
-    const activeFlags = hasEnabledBaynFeatureFlag(options?.featureFlags) ? options.featureFlags : undefined
-    if (
-      activeFlags !== undefined &&
-      recordedVersion === entryFeatureFlagsV2Version &&
-      activeFlags.xenonObservedRanking
-    ) {
-      return yield* unavailable('bayn.jev-entry-feature-flags.v2 cannot encode xenonObservedRanking')
-    }
+    const activeFlags =
+      isV60PaperXenonProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
+        ? options.featureFlags
+        : undefined
     const effectiveSessionFills = options?.sessionFills
     const reentryGateActive = isXenonSessionReentryGateProtocol(source.observation.protocol)
     const resolvedRoundTrips = reentryGateActive
@@ -1343,9 +1328,7 @@ const deriveEntryTargetFromSource = (
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,
       ...(yield* makeChartEntryTargetMaterial(source, selection)),
-      ...(activeFlags === undefined
-        ? {}
-        : { featureFlags: formatRecordedEntryFeatureFlags(activeFlags, recordedVersion ?? entryFeatureFlagsVersion) }),
+      ...(activeFlags === undefined ? {} : { featureFlags: formatRecordedEntryFeatureFlags(activeFlags) }),
       ...(recordedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: recordedRoundTrips }),
     }
     ownedEntryTargetFlag.mark(target)
@@ -1509,9 +1492,7 @@ export const JevEntryTargetSchema = TargetBase.check(
           }
     const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8, replayOptions)
     const reproduced = verifiedSource.pipe(
-      Result.flatMap((source) =>
-        deriveEntryTargetFromSource(source, replayOptions, target.featureFlags?.schemaVersion),
-      ),
+      Result.flatMap((source) => deriveEntryTargetFromSource(source, replayOptions)),
       Result.flatMap(({ evidence: _, ...derived }) => canonicalHashV1Result(derived)),
     )
     const supplied = canonicalHashV1Result(material)

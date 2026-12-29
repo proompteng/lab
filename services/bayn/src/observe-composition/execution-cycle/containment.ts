@@ -10,6 +10,7 @@ import { IntentStore } from '../../execution/intents/domain'
 import { legacyCycleClosureSchemaVersion } from '../../execution/legacy-wire'
 import { executionAuthorityDisposition } from '../../execution/mandate'
 import { MutationStoreError } from '../../execution/mutations/model'
+import { protectionReleaseCommitDeadlineAt } from '../../execution/protection-close-basis'
 import type { Policy } from '../../risk'
 import { strategyTradingProtocol } from '../../strategy'
 import { isBrokerManagedAlphaTarget } from '../../strategy/runtime-decision'
@@ -82,7 +83,9 @@ export const executeProtectionReleaseClose = (
     )
     const observedAt = yield* currentUtcInstant
     const window = yield* closeWindowForCycle(cycle, entryDocument, strategyTradingProtocol(input.strategy), observedAt)
-    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, evidence.trigger.commitDeadlineAt)
+    const commitDeadlineAt = protectionReleaseCommitDeadlineAt(evidence.trigger, evidence.protectionClose.checkedAt)
+    if (commitDeadlineAt === undefined) return undefined
+    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, commitDeadlineAt)
     if (observedAt >= cutoff) return undefined
     const prepared = yield* prepareProtectionClosingExecutionCycleDecision(
       {

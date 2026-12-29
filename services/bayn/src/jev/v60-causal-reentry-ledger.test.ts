@@ -235,10 +235,7 @@ const makeLossRoundTrip = (input: {
   ]
 }
 
-const runBatchAndEvidence = (
-  fixture: ReturnType<typeof makeFixture>,
-  sessionFills?: readonly Fill[],
-) => {
+const runBatchAndEvidence = (fixture: ReturnType<typeof makeFixture>, sessionFills?: readonly Fill[]) => {
   const startedMs = Date.parse(fixture.observedAt)
   const expiresAt = new Date(startedMs + fixture.protocol.inferenceValidityMs).toISOString()
   const signalOptions = sessionFills === undefined ? undefined : { sessionFills }
@@ -395,9 +392,7 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     expect(signalsWithForeign.map((ctx) => ctx.order.symbol)).toContain(candidate.symbol)
 
     const { plan, evidence } = runBatchAndEvidence(fx, foreignFills)
-    const reqSymbols = plan.candidates
-      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
-      .map((c) => c.symbol)
+    const reqSymbols = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol)
     expect(reqSymbols).toContain(candidate.symbol)
 
     const target = Result.getOrThrow(decideJevEntry(evidence, { sessionFills: foreignFills }))
@@ -528,7 +523,8 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
           }),
           Effect.provideService(JevClient, { evaluate: () => Effect.die('unexpected') }),
           Effect.provideService(BaynFeatureFlagsService, {
-            evaluateBoolean: (flagKey) => Effect.succeed(featureFlagValueFromSnapshot(defaultBaynFeatureFlags, flagKey)),
+            evaluateBoolean: (flagKey) =>
+              Effect.succeed(featureFlagValueFromSnapshot(defaultBaynFeatureFlags, flagKey)),
             snapshot: Effect.succeed(defaultBaynFeatureFlags),
           }),
           Effect.provide(TestClock.layer()),
@@ -580,10 +576,7 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
         occurredAt: minuteIso(75),
       }),
     ]
-    const updatedLossFills = [
-      winGrossFills[0]!,
-      { ...winGrossFills[1]!, feeMicros: '1500000' },
-    ]
+    const updatedLossFills = [winGrossFills[0]!, { ...winGrossFills[1]!, feeMicros: '1500000' }]
     const feeUpdateBlock = await runCompile({ initialFills: winGrossFills, refreshedFills: updatedLossFills })
     expect(feeUpdateBlock).toMatchObject({
       _tag: 'Failure',
@@ -653,7 +646,9 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     const { plan, evidence } = runBatchAndEvidence(v60Fx, partialLossFills)
     const target = Result.getOrThrow(decideJevEntry(evidence, { sessionFills: partialLossFills }))
     const coldTarget = JSON.parse(JSON.stringify(target))
-    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(true)
+    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(
+      true,
+    )
     expect(
       Result.isSuccess(
         reproduceJevTradingSignalBatchEvidence(

@@ -98,6 +98,9 @@ const extractXenonChartParameters = (
     ) {
       return yield* Result.fail(new JevContractError({ message: 'Observed market facts require a v60 rolling entry' }))
     }
+    if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
+      return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
+    }
     const bars = input.chartSource.bars
     if (bars.length < 1 || bars.length > 120) {
       return yield* Result.fail(

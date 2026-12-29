@@ -896,9 +896,7 @@ describe('session-reentry-policy', () => {
         symbol: 'NVDA',
         side: 'LONG',
         evaluatedAt: 'not-a-timestamp',
-        closedRoundTrips: [
-          { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-29T15:10:00.000Z' },
-        ],
+        closedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-29T15:10:00.000Z' }],
       }),
     ).toMatchObject({ admitted: false, reason: 'INVALID_REENTRY_INPUT' })
   })
