@@ -50,11 +50,17 @@ import {
   isXenonMiddayContinuationPlan,
   JEV_ENTRY_EVIDENCE_SHADOW_COMPARISON_SCHEMA_VERSION,
   latestFreshTradeMicros,
+  v59EvidenceDriftP2ReversalPolicy,
   verifyJevEntryEvidenceShadowCandidate,
   type JevEntryEvidenceDriftEvaluation,
   type JevEntryEvidenceDriftFailureKind,
   type JevEntryEvidenceShadowCandidate,
 } from './entry-invalidation'
+import {
+  isXenonPaperParityV2Protocol,
+  resolveXenonTradeAnchoredEntryPolicy,
+  type XenonEntryFeatureFlags,
+} from './xenon-orders'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -898,17 +904,29 @@ const isStaleTradeAnchoredRejection = (reason: TradeAnchoredEntryRejectionReason
   reason === TradeAnchoredEntryRejectionReason.StaleTrade ||
   reason === TradeAnchoredEntryRejectionReason.FutureTrade
 
+export interface CompileJevEntryOptions {
+  readonly featureFlags?: XenonEntryFeatureFlags
+}
+
 export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
-  options?: { readonly featureFlags?: BaynFeatureFlags },
+  options?: CompileJevEntryOptions,
 ) =>
   Result.gen(function* () {
+    const featureFlags = options?.featureFlags
+    const decisionFlags =
+      decision.schemaVersion === 'bayn.jev-entry-target.v7'
+        ? (decision.featureFlags as XenonEntryFeatureFlags | undefined)
+        : undefined
     if (
-      options?.featureFlags !== undefined &&
+      featureFlags !== undefined &&
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      Boolean(decision.featureFlags?.xenonTripleRisk) !== options.featureFlags.xenonTripleRisk
+      (Boolean(decisionFlags?.xenonTripleRisk) !== featureFlags.xenonTripleRisk ||
+        (decisionFlags?.xenonTightQuoteUnclampedEntry !== undefined &&
+          featureFlags.xenonTightQuoteUnclampedEntry !== undefined &&
+          decisionFlags.xenonTightQuoteUnclampedEntry !== featureFlags.xenonTightQuoteUnclampedEntry))
     ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),
@@ -1036,7 +1054,10 @@ export const compileJevEntry = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-        const policy = tradeAnchoredEntryPolicyForProtocol(protocol)
+        const basePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
+        const policy = isTradeAnchoredEntryPolicyV2(basePolicy)
+          ? resolveXenonTradeAnchoredEntryPolicy(basePolicy, protocol, featureFlags)
+          : basePolicy
         const useV2 = isTradeAnchoredEntryPolicyV2(policy)
         const trailing5sTradeBucket = useV2 ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol) : undefined
         const anchored = yield* Result.try({
@@ -1358,7 +1379,8 @@ export const compileJevEntry = (
       }
       if (
         ineligibleReason === null &&
-        (isJevProtocolV58(protocol) || (isJevProtocolV59(protocol) && tradeAnchoredDecisions[symbol] === undefined))
+        (isJevProtocolV58(protocol) ||
+          (usesXenonExecutionParityV2(protocol) && tradeAnchoredDecisions[symbol] === undefined))
       ) {
         const original = short
           ? yield* priceNumberToMicros(originalQuote.bidPrice, 'bid', 'DOWN')
@@ -1378,6 +1400,98 @@ export const compileJevEntry = (
       entryQuotes[symbol] = {
         eventAt: quote.eventAt,
         maximumAgeMs,
+      }
+    }
+    if (
+      featureFlags?.jevEntryEvidenceDriftGuard === true &&
+      !isIntradayAlpha &&
+      isXenonPaperParityV2Protocol(protocol)
+    ) {
+      const driftPolicy = v59EvidenceDriftP2ReversalPolicy
+      const baseTradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
+      const tradePolicy = isTradeAnchoredEntryPolicyV2(baseTradePolicy)
+        ? resolveXenonTradeAnchoredEntryPolicy(baseTradePolicy, protocol, featureFlags)
+        : baseTradePolicy
+      for (const symbol of symbols) {
+        const plan = decision.exitPolicy.plans[symbol]
+        const originalQuote = decisionSnapshot.latestQuotes[symbol]
+        const quote = pricingSnapshot.latestQuotes[symbol]
+        if (plan === undefined || originalQuote === undefined || quote === undefined) {
+          return yield* Result.fail(
+            new JevContractError({ message: `Jev entry evidence drift target ${symbol} lacks execution pricing` }),
+          )
+        }
+        const short = isShortExitPlan(plan)
+        const observationTradeMicros = yield* latestFreshTradeMicros(
+          decisionSnapshot.trades,
+          symbol,
+          decisionSnapshot.manifest.observedAt,
+          tradePolicy.maximumTradeAgeMs,
+        )
+        const anchoredMicros = tradeAnchoredDecisions[symbol]?.anchorPriceMicros
+        const pricingAnchorMicros =
+          anchoredMicros !== undefined && anchoredMicros !== null
+            ? BigInt(anchoredMicros)
+            : yield* latestFreshTradeMicros(
+                pricingSnapshot.trades,
+                symbol,
+                pricingSnapshot.manifest.observedAt,
+                tradePolicy.maximumTradeAgeMs,
+              )
+        const isP2Mid = isXenonMiddayContinuationPlan(plan)
+        const signalBar =
+          isP2Mid && driftPolicy.enforceOriginatingSignalBarReversal
+            ? (() => {
+                const startMs = Date.parse(decisionSnapshot.manifest.rangeStartAt)
+                const endMs = Date.parse(decisionSnapshot.manifest.rangeEndAt)
+                const session = isContinuousMarket(decisionSnapshot.manifest.calendar)
+                  ? undefined
+                  : regularEquitySessions(decisionSnapshot.manifest.calendar).find(
+                      (day) => day.date === decisionSnapshot.manifest.sessionDate,
+                    )
+                const openMs = session === undefined ? startMs : Date.parse(session.openAt)
+                const totalMinutes = session === undefined ? undefined : (Date.parse(session.closeAt) - openMs) / 60_000
+                const minute = (endMs - openMs) / 60_000 - 1
+                const originatingMinute = Number.isInteger(minute)
+                  ? originatingXenonDecisionMinute(minute, 2, protocol, totalMinutes)
+                  : null
+                const expectedBarMs = originatingMinute === null ? endMs - 60_000 : openMs + originatingMinute * 60_000
+                return decisionSnapshot.bars.findLast(
+                  (entry) => entry.symbol === symbol && entry.final && Date.parse(entry.eventAt) === expectedBarMs,
+                )
+              })()
+            : undefined
+        const signalBarCloseMicros =
+          signalBar !== undefined && Number.isFinite(signalBar.close) && signalBar.close > 0
+            ? yield* priceNumberToMicros(signalBar.close, `bar close for ${symbol}`, 'NEAREST').pipe(
+                Result.mapError(
+                  (cause) =>
+                    new JevContractError({
+                      message: `Entry drift signal bar close for ${symbol} is invalid`,
+                      cause,
+                    }),
+                ),
+              )
+            : undefined
+        const evaluation = yield* evaluateJevEntryEvidenceDrift({
+          short,
+          maximumChaseDriftBps: driftPolicy.enforceSpreadImmuneChase ? driftPolicy.maximumChaseDriftBps : null,
+          maximumReversalDriftBps: isP2Mid ? driftPolicy.maximumReversalDriftBps : null,
+          observationQuote: originalQuote,
+          pricingQuote: quote,
+          maximumTightQuoteSpreadBps: driftPolicy.maximumTightQuoteSpreadBps,
+          ...(observationTradeMicros === undefined ? {} : { observationTradeMicros }),
+          ...(pricingAnchorMicros === undefined ? {} : { pricingAnchorMicros }),
+          ...(signalBarCloseMicros === undefined ? {} : { signalBarCloseMicros }),
+        })
+        if (!evaluation.valid) {
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: `Jev target ${symbol} rejected by entry evidence drift guard (${evaluation.kind ?? 'DRIFT'}): ${evaluation.reason ?? 'evidence drifted'}`,
+              readiness: DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
+        }
       }
     }
     const dedicated = pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing
