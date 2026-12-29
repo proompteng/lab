@@ -114,6 +114,62 @@ prospective session boundaries, costs, risk, controls and statistical evidence.
 The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
 Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
 expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+For closed V59 trades, `positionGains` compares gross fills with full-size IEX bids for longs and asks for shorts.
+The broker mark, the quotes recorded on each `HOLD` and the archive are reported separately. Only the broker
+mark explains the account display. It has no depth and cannot trigger a reversal. The controller records each
+eligible position independently, including when another position determines the next wake. An absent observation
+stays missing. The archive samples every three seconds between the last entry and first exit fill. Quotes must have arrived
+by the sample and be at most two seconds old. Compare `samples` with `possibleTicks` before interpreting peaks.
+
+`positionGains.jointExposure` starts a separate window whenever the set of held positions changes.
+It measures two or more fully entered positions strictly between fills. `partialFillTicks` counts skipped
+ticks inside partial entries or exits. Each window shows long and short entry notional and the gross
+gain or loss at simultaneous received IEX bids for longs and asks for shorts. `synchronizedTicks` requires
+a fresh quote for every leg at the same grid time. `allLosingTicks` counts when each leg was underwater.
+Shallow prices can measure exposure. Only `fullSizeTicks` had enough displayed shares across all legs,
+and `confirmedTicks` also passed the retrospective exchange check. Neither check changes the risk path.
+Peak and trough stay null without a simultaneous mark. Drawdown needs two marks and measures the largest
+decline from an earlier mark. Gaps can hide larger moves. These marks give no fill or hedge credit.
+
+For a verified original bracket release, `exitTiming` separates the exit request, canceled children, submission,
+first and final fills, observation and ledger availability. The request starts when Bayn records its cancellation
+command. The submit clock records an attempt. It cannot establish when a replacement was working at the broker.
+An unsupported close or missing evidence leaves a reason. The final close plan alone cannot identify a prior
+phase or maximum-hold trigger. A matching controller pass can supply the original decision and cancellation
+acknowledgement. `exitWindows.boundary` identifies the split. It uses `TRIGGER_OBSERVED` when the first trigger
+is verified and `EXIT_REQUESTED` when only the command is verified. `beforeExit` covers confirmed quotes strictly
+before the split. `duringExit` runs from that time until the first fill, exclusive.
+A negative `peakLessActualMicros` means the actual gross close beat the
+best observed gross mark in that window. Missing marks stay null.
+In each window, `sampledFloors` shows the highest minimum gross across consecutive confirmed samples
+spanning 3, 15 and 30 seconds. A 15-second span requires six full-size observations. A missing or
+withdrawn quote breaks the run. Ties keep the earliest run. A null `best` means no complete run.
+The archive cannot establish continuous depth between samples or guarantee a fill.
+
+The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
+75 minutes. It stops forming new triggers at the verified split. It checks later marks at 3, 6, 12, 30 and
+60 seconds with up to 9 seconds of slack. It selects the first received full-size quote in each window.
+If exchange depth had already disappeared at that price, the estimate stays null. A late update cannot select
+a later quote or change a decision. The review includes estimates
+with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
+These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
+
+`positionGains` also records shadow-only `profitLock` (`xenon-executable-profit-lock.v1`) traces for both archive
+quotes and controller `HOLD` marks using optional `oppositePriceMicros` spread visibility. It rejects wide
+two-sided quotes (> 15 bps), requires a sustained 15-second peak >= 50 bps at or after 75 minutes, and simulates
+a monotonic resting stop-limit ratchet (50% of sustained peak, >= 10 bps and >= $0.01 market separation, adverse
+gap-through fills) while reporting `fullSizeConfirmed` transparently on shallow tight quotes. It confers no live
+capital or order authority.
+
+`rollingClusterShadow.convictionOnly` compares the selected rolling entries with the same entries filtered
+by their recorded Jev conviction judgments. It leaves opening trades, unfilled attempts and posted session
+costs in place. Excluding a trade removes its fills and direct fees without assuming a replacement.
+An unverified conviction decision makes the comparison unavailable. The controls overlap, so compare each
+one with the original result independently.
+
+When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
+only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
+leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.
 The Rolling Xenon report groups the first selected order of each of the last 20 complete prior sessions
 by symbol in `priorFirstSelectionsBySymbol`. Only matching account and protocol observations enter the
 15-minute markout. Missing or mixed identities return `UNAVAILABLE`. This estimate has no order authority.
@@ -487,10 +543,19 @@ Open orders and other ordinary reads retain five-second attempts. The original w
 every retry, response body and validation. Every attempt remains quota-accounted.
 Defects and interruption retain their original failure semantics.
 
+For transport diagnosis, query `bayn.alpaca.read` spans by `broker.operation`, `broker.read.retry_policy`
+and `broker.read.outcome`. The operation and `broker.read.failure_kind` are recorded on completion,
+including failures and interruptions. Count each logical read once, even when a retry succeeded.
+
 During a partial bracket entry, the broker can omit dormant children from the open-order list.
 Bayn checks the visible parent against complete history and reads each missing held child by ID.
 Both children must have zero fills and match the parent terms. The existing protection flow can then cancel
 the remaining entry and reconcile the filled quantity before restoring protection.
+
+Alpaca can round a nested protection leg's timestamps to microseconds while a flat open order or
+individual lookup retains nanoseconds. Bayn preserves both observations and accepts the precision
+difference only when the finer timestamp rounds to the nested value. Identity, lineage, status,
+fills, prices and all other order terms must still agree. Duplicate aliases must match exactly.
 
 Failed-capture warnings also emit the fixed `broker.poll_failure_reason`: acquisition deadline,
 poll deadline, snapshot rejected, or unknown. The acquisition deadline covers the outer runtime,
@@ -498,7 +563,13 @@ including lazy acquisition and capture; it does not identify which stage was slo
 includes unstable history; the existing broad `TIMEOUT` kind alone does not establish a network timeout. This diagnostic
 reads only allowlisted data fields from the direct typed reconciliation cause, never messages,
 accessors, payloads or recursively nested causes. Snapshot failures additionally report
-`broker.snapshot_failure_reason`. Fill convergence failures describe only the first rejected
+`broker.snapshot_failure_reason` on the warning and the `bayn.broker.observation.poll` span.
+`ActivityVersionChanged` means a broker event arrived during capture. `FeeWitnessVersionChanged`
+means retained fee evidence changed. `FeeAuthorityMismatch` means the current evidence cannot
+establish the pending cash fee count. All three reject the snapshot until a new capture succeeds.
+For open orders, `OpenProtectionChildTimeMismatch` means only time fields differ after the precision check.
+`OpenProtectionChildConflict` means other child terms differ. `OpenOrderHistoryRejected` covers remaining
+local completeness and lineage rejections. Fill convergence failures describe only the first rejected
 member: no matching fill activities, summed fills below or above the order quantity, order versus
 nested leg, and fixed broker order status. These are mismatch observations, not proof of provider
 lag or a root cause; no identifiers, symbols, amounts or quantities are logged. History-change

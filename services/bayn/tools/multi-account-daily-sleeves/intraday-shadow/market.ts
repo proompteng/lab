@@ -154,12 +154,14 @@ const fetchPagedBars = <Bar>(
   schema: Schema.ConstraintDecoder<AlpacaBarsPageOf<Bar>, never>,
   onBar: (symbol: string, bar: Bar) => Effect.Effect<void, ShadowMarketError>,
   adjustment: AlpacaBarsAdjustment = 'split',
+  sipEmbargoCheck?: { readonly throughMs: number; readonly nowMs: number },
 ): Effect.Effect<void, ShadowMarketError, HttpClient.HttpClient> =>
   fetchAlpacaBarsPages({
     credentials,
     query: { ...query, adjustment },
     schema,
     maxPages,
+    ...(sipEmbargoCheck === undefined ? {} : { sipEmbargoCheck }),
     onBar,
   }).pipe(Effect.mapError((error) => (error instanceof AlpacaRestError ? mapRestError(stage, error) : error)))
 
@@ -288,16 +290,19 @@ const readIncrementalPanel = (
   params: {
     readonly symbols: readonly string[]
     readonly timeframe: '1Min' | '5Min'
+    readonly feed?: 'iex' | 'sip'
     readonly adjustment?: AlpacaBarsAdjustment
     readonly stepMinutes: 1 | 5
     readonly startIndex: number
     readonly endExclusive: number
+    readonly sipEmbargoCheck?: { readonly throughMs: number; readonly nowMs: number }
   },
 ): Effect.Effect<Panel, ShadowMarketError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const count = params.endExclusive - params.startIndex
     if (count === 0) return emptyPanel(params.symbols)
 
+    const feedLabel = (params.feed ?? 'iex').toUpperCase()
     const stepMs = params.stepMinutes * minuteMs
     const firstOpenMs = day.openMs + params.startIndex * stepMs
     const lastOpenMs = day.openMs + (params.endExclusive - 1) * stepMs
@@ -315,6 +320,7 @@ const readIncrementalPanel = (
         timeframe: params.timeframe,
         start: utcInstantFromEpochMillis(firstOpenMs),
         end: utcInstantFromEpochMillis(lastOpenMs),
+        ...(params.feed === undefined ? {} : { feed: params.feed }),
       },
       AlpacaIntradayBarsPageSchema,
       (symbol, bar) => {
@@ -323,29 +329,33 @@ const readIncrementalPanel = (
           bar.l > Math.min(bar.o, bar.c, bar.vw) ||
           bar.h < Math.max(bar.o, bar.c, bar.vw)
         ) {
-          return Effect.fail(failure('bars', `Malformed IEX ${params.timeframe} bar`))
+          return Effect.fail(failure('bars', `Malformed ${feedLabel} ${params.timeframe} bar`))
         }
         const timestampMs = parseUtcEpochMs(bar.t)
         if (timestampMs === null || timestampMs < firstOpenMs || timestampMs > lastOpenMs) {
-          return Effect.fail(failure('bars', `IEX ${params.timeframe} bar is outside the closed incremental interval`))
+          return Effect.fail(
+            failure('bars', `${feedLabel} ${params.timeframe} bar is outside the closed incremental interval`),
+          )
         }
         const offsetMs = timestampMs - firstOpenMs
         if (offsetMs % stepMs !== 0) {
-          return Effect.fail(failure('bars', `IEX ${params.timeframe} bar is not aligned to the native session grid`))
+          return Effect.fail(
+            failure('bars', `${feedLabel} ${params.timeframe} bar is not aligned to the native session grid`),
+          )
         }
         const slot = offsetMs / stepMs
         if (!Number.isInteger(slot) || slot < 0 || slot >= count) {
-          return Effect.fail(failure('bars', `IEX ${params.timeframe} bar index is out of range`))
+          return Effect.fail(failure('bars', `${feedLabel} ${params.timeframe} bar index is out of range`))
         }
         const previousMs = lastTimeBySymbol.get(symbol)
         if (previousMs !== undefined && timestampMs <= previousMs) {
           return Effect.fail(
-            failure('bars', `IEX ${params.timeframe} bars must be strictly ascending without duplicates`),
+            failure('bars', `${feedLabel} ${params.timeframe} bars must be strictly ascending without duplicates`),
           )
         }
         const series = seriesBySymbol.get(symbol)
         if (series === undefined || series[slot] !== null) {
-          return Effect.fail(failure('bars', `Duplicate IEX ${params.timeframe} bar slot`))
+          return Effect.fail(failure('bars', `Duplicate ${feedLabel} ${params.timeframe} bar slot`))
         }
         lastTimeBySymbol.set(symbol, timestampMs)
         series[slot] = {
@@ -359,6 +369,7 @@ const readIncrementalPanel = (
         return Effect.void
       },
       params.adjustment,
+      params.sipEmbargoCheck,
     )
     return Object.fromEntries(seriesBySymbol)
   })
@@ -562,20 +573,64 @@ export const xenonParityOneMinBars = Effect.fn('intraday-shadow.xenonParityOneMi
   }).pipe(Effect.retry(transientShadowRetry))
 })
 
+export const xenonParitySipOneMinBars = Effect.fn('intraday-shadow.xenonParitySipOneMinBars')(function* (
+  day: ShadowSession,
+): Effect.fn.Return<Panel | null, ShadowMarketError, HttpClient.HttpClient> {
+  yield* validateShadowSession(day)
+  const closeMs = day.openMs + day.minutes * minuteMs
+  const now = yield* Clock.currentTimeMillis
+  if (closeMs + alpacaSipEmbargoMs > now) return null
+  const credentials = yield* loadCredentials
+  return yield* readIncrementalPanel(credentials, day, {
+    symbols: [...v52CandidateSymbols],
+    timeframe: '1Min',
+    feed: 'sip',
+    adjustment: 'raw',
+    stepMinutes: 1,
+    startIndex: 0,
+    endExclusive: day.minutes,
+    sipEmbargoCheck: { throughMs: closeMs, nowMs: now },
+  }).pipe(Effect.retry(transientShadowRetry))
+})
+
+export const isClosedWeekdayGap = (date: string, previous: string, next: string) => {
+  const time = Date.parse(date)
+  const { weekDay } = DateTime.toPartsUtc(DateTime.makeUnsafe(time))
+  return (
+    weekDay >= 1 &&
+    weekDay <= 5 &&
+    previous === utcDateFromEpochMillis(time - (weekDay === 1 ? 3 : 1) * 86_400_000) &&
+    next === utcDateFromEpochMillis(time + (weekDay === 5 ? 3 : 1) * 86_400_000)
+  )
+}
+
 // Capture once before the opening observation. A later historical GET cannot establish availability at the cut.
 export const openingHistory = Effect.fn('intraday-shadow.openingHistory')(function* (date: string) {
   if (!isIsoDate(date)) return yield* failure('calendar', 'Invalid opening session date')
   const start = utcDateFromEpochMillis(Date.parse(date) - 14 * 86_400_000)
-  if (!isIsoDate(start)) return yield* failure('calendar', 'Invalid opening calendar range')
+  const end = utcDateFromEpochMillis(Date.parse(date) + 7 * 86_400_000)
+  if (!isIsoDate(start) || !isIsoDate(end)) return yield* failure('calendar', 'Invalid opening calendar range')
   const credentials = yield* loadCredentials
-  const calendar = yield* fetchAlpacaCalendar({ credentials, start, end: date }).pipe(
+  const calendar = yield* fetchAlpacaCalendar({ credentials, start, end }).pipe(
     Effect.mapError((error) => mapRestError('calendar', error)),
   )
-  const today = calendar.providerSessions.at(-1)
-  if (today === undefined) return yield* failure('calendar', 'Empty opening calendar')
-  if (today.date !== date) return null
-  const previous = calendar.providerSessions.at(-2)
-  if (previous === undefined) return yield* failure('calendar', 'Missing previous trading session')
+  // A truncated calendar also ends before today. Require a session on each side
+  // of a single missing weekday before recording an exchange closure.
+  const index = calendar.providerSessions.findIndex((session) => session.date >= date)
+  const today = calendar.providerSessions[index]
+  const previous = calendar.providerSessions[index - 1]
+  if (today === undefined || previous === undefined)
+    return yield* failure('calendar', 'Opening calendar does not cover the requested day')
+  if (today.date !== date) {
+    if (!isClosedWeekdayGap(date, previous.date, today.date))
+      return yield* failure('calendar', 'Ambiguous opening calendar gap')
+    return {
+      status: 'CLOSED' as const,
+      previousSession: previous.date,
+      nextSession: today.date,
+      calendarHash: calendar.normalizedResponseHash,
+    }
+  }
   const openMs = Date.parse(previous.regularOpenAt)
   const closeMs = Date.parse(previous.regularCloseAt)
   const minutes = (closeMs - openMs) / minuteMs
@@ -619,6 +674,8 @@ export const openingHistory = Effect.fn('intraday-shadow.openingHistory')(functi
 })
 
 const xenonHistoryChunkSessions = 5
+const xenonHistoryMaxSymbolOpenGapMinutes = 5
+const xenonHistoryMinOpenBoundarySymbols = Math.ceil(v52CandidateSymbols.length / 2)
 
 export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPriorHistory')(function* (
   sessionDate: string,
@@ -737,6 +794,7 @@ export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPri
     const closes: number[] = []
     const ranges: number[] = []
     const dvols: number[] = []
+    let openBoundaryHits = 0
     for (const symbol of v52CandidateSymbols) {
       const list = barsByKey.get(`${session.session}/${symbol}`)
       if (list === undefined || list.length === 0) {
@@ -744,13 +802,16 @@ export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPri
       }
       const firstBar = list[0]!
       const lastBar = list.at(-1)!
+      // Allow up to a 5m quiet open per symbol (matching src/market-data/intraday/xenon-history.ts)
+      // while keeping the closing bar strictly exact and requiring majority exact-open coverage.
       if (
-        firstBar.minute !== 0 ||
+        firstBar.minute > xenonHistoryMaxSymbolOpenGapMinutes ||
         lastBar.minute !== session.minutes - 1 ||
         list.length * 390 < pureEtfFullSessionMinimumBars * session.minutes
       ) {
         return yield* failure('closes', `Incomplete Xenon parity history for ${symbol} on ${session.session}`)
       }
+      if (firstBar.minute === 0) openBoundaryHits += 1
       let high = firstBar.h
       let low = firstBar.l
       let volume = 0
@@ -762,6 +823,9 @@ export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPri
       closes.push(lastBar.c)
       ranges.push((10_000 * (high - low)) / firstBar.o)
       dvols.push(volume * lastBar.c)
+    }
+    if (openBoundaryHits < xenonHistoryMinOpenBoundarySymbols) {
+      return yield* failure('closes', `Incomplete Xenon parity opening boundary coverage on ${session.session}`)
     }
     histCloses.push(closes)
     histRanges.push(ranges)

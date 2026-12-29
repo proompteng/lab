@@ -153,6 +153,7 @@ export const InferenceWorkPayloadPaths = {
   schemaVersion: ['schemaVersion'],
   observedAt: ['observedAt'],
   expiresAt: ['expiresAt'],
+  snapshotId: ['snapshotId'],
   candidates: ['candidates'],
 } as const satisfies Record<string, JsonbPathSegments>
 

@@ -36,6 +36,7 @@ export type DecisionConstructionJob = {
   readonly id: number
   readonly request: DecisionConstructionRequest
   readonly ownedEntryTarget?: boolean
+  readonly sharedOrderRiskIndices?: readonly number[]
 }
 export type DecisionConstructionReply = {
   readonly id: number
@@ -52,26 +53,96 @@ export type DecisionConstructionShape = {
 
 const failed = (message: string, cause?: unknown) => new ShadowDecisionError({ failure: 'contract', message, cause })
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) && !types.isProxy(value)
+
+const getEnumerableDataProperty = (record: Record<string, unknown>, key: string): unknown => {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key)
+  if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return undefined
+  return descriptor.value
+}
+
+const stripSharedOrderArrays = (
+  request: DecisionConstructionRequest,
+): { readonly request: DecisionConstructionRequest; readonly sharedOrderRiskIndices?: readonly number[] } => {
+  const input: unknown = request.input
+  if (!isPlainRecord(input)) return { request }
+  const plannerInput = getEnumerableDataProperty(input, 'plannerInput')
+  const riskInputs = getEnumerableDataProperty(input, 'riskInputs')
+  if (
+    !isPlainRecord(plannerInput) ||
+    !Array.isArray(riskInputs) ||
+    types.isProxy(riskInputs) ||
+    riskInputs.length === 0
+  )
+    return { request }
+  const brokerState = getEnumerableDataProperty(plannerInput, 'brokerState')
+  if (!isPlainRecord(brokerState)) return { request }
+  const plannerOrders = getEnumerableDataProperty(brokerState, 'orders')
+  if (!Array.isArray(plannerOrders) || types.isProxy(plannerOrders) || plannerOrders.length === 0) return { request }
+
+  const sharedIndices: number[] = []
+  let clonedRiskInputs: (typeof request.input.riskInputs)[number][] | undefined
+  for (let index = 0; index < riskInputs.length; index++) {
+    const riskInput = riskInputs[index]
+    if (!isPlainRecord(riskInput)) continue
+    const state = getEnumerableDataProperty(riskInput, 'state')
+    if (!isPlainRecord(state)) continue
+    const orders = getEnumerableDataProperty(state, 'orders')
+    if (orders !== plannerOrders) continue
+    sharedIndices.push(index)
+    clonedRiskInputs ??= [...request.input.riskInputs]
+    const typed = request.input.riskInputs[index]!
+    clonedRiskInputs[index] = { ...typed, state: { ...typed.state, orders: [] } }
+  }
+  if (clonedRiskInputs === undefined || sharedIndices.length === 0) return { request }
+  const safeRequest: DecisionConstructionRequest =
+    request._tag === 'Observe'
+      ? { _tag: 'Observe', input: { ...request.input, riskInputs: clonedRiskInputs } }
+      : { _tag: 'Execution', input: { ...request.input, riskInputs: clonedRiskInputs } }
+  return { request: safeRequest, sharedOrderRiskIndices: sharedIndices }
+}
+
 const prepareWorkerJob = (
   id: number,
   request: DecisionConstructionRequest,
 ): { readonly job: DecisionConstructionJob; readonly ownedTarget?: JevEntryTarget } => {
   const input: unknown = request.input
-  if (typeof input !== 'object' || input === null || types.isProxy(input)) return { job: { id, request } }
-  const descriptor = Object.getOwnPropertyDescriptor(input, 'compiledDecision')
+  if (!isPlainRecord(input)) return { job: { id, request } }
+  const deduped = stripSharedOrderArrays(request)
+  const descriptor = Object.getOwnPropertyDescriptor(deduped.request.input, 'compiledDecision')
   if (
     descriptor === undefined ||
     descriptor.enumerable !== true ||
     !('value' in descriptor) ||
     !isOwnedJevEntryTarget(descriptor.value)
-  )
-    return { job: { id, request } }
+  ) {
+    return {
+      job: {
+        id,
+        request: deduped.request,
+        ...(deduped.sharedOrderRiskIndices === undefined
+          ? {}
+          : { sharedOrderRiskIndices: deduped.sharedOrderRiskIndices }),
+      },
+    }
+  }
   const compiledDecision = descriptor.value
   const safeRequest: DecisionConstructionRequest =
-    request._tag === 'Observe'
-      ? { _tag: 'Observe', input: { ...request.input, compiledDecision } }
-      : { _tag: 'Execution', input: { ...request.input, compiledDecision } }
-  return { job: { id, request: safeRequest, ownedEntryTarget: true }, ownedTarget: compiledDecision }
+    deduped.request._tag === 'Observe'
+      ? { _tag: 'Observe', input: { ...deduped.request.input, compiledDecision } }
+      : { _tag: 'Execution', input: { ...deduped.request.input, compiledDecision } }
+  return {
+    job: {
+      id,
+      request: safeRequest,
+      ownedEntryTarget: true,
+      ...(deduped.sharedOrderRiskIndices === undefined
+        ? {}
+        : { sharedOrderRiskIndices: deduped.sharedOrderRiskIndices }),
+    },
+    ownedTarget: compiledDecision,
+  }
 }
 
 export const makeDecisionConstruction = (

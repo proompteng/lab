@@ -1,6 +1,7 @@
 import { Effect, Option, Result } from 'effect'
 
 import { BrokerRead } from '../../broker/alpaca/model'
+import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
 import { marketCalendarQueryFromSession } from '../../cycle/runner/calendar-decisions'
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
@@ -12,6 +13,7 @@ import {
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
+import { isJevProtocolV59, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
   compileJevEntry,
@@ -20,13 +22,16 @@ import {
   jevObservationQuery,
   jevPricingQuery,
 } from '../../jev/runtime'
+import { v59MarketableTightTradeAnchoredEntryPolicy } from '../../jev/v47-equity-policy'
 import type { IntradaySnapshotQuery } from '../../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../../market-data/intraday/pending'
 import { continuousMarketHours, type MarketHours } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
-import { accountEntryProtectionReasons, type Policy } from '../../risk'
+import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
+import { priceNumberToMicros } from '../../strategy/execution-model/fixed-point'
+import { isShortExitPlan } from '../../strategy/funded-exit-plan'
 import { protectedEntryExpiresAtMs } from '../../strategy/runtime-decision'
 import { accountTradingDate, currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { CandidateObservationStore } from '../candidate-observation'
@@ -48,6 +53,12 @@ import {
   type ObserveDecisionInput,
   type ObserveDecisionReadPreparation,
 } from './contracts'
+
+/**
+ * Minimum remaining execution-quote TTL required to submit a live entry order without guaranteed
+ * risk-expiry collapse during dispatch/broker RTT (e.g. Dec 24 TSLA #2 entered with 1,002ms left).
+ */
+export const MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS = 2_000 as const
 
 export const prepareObserveDecisionReads = <R>(
   input: ObserveDecisionInput<R>,
@@ -405,15 +416,22 @@ export const compileObserveStrategyDecision = <R>(
     const hasCoHeldPositions =
       supportsConcurrentDisjointPositions(input.strategy) &&
       portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
+      ? undefined
+      : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+    const leaseCoversNextWindow =
+      !isXenonProtocol(protocol) ||
+      nextWindowDueMs === undefined ||
+      nextWindowDueMs + protocol.inferenceValidityMs <= admissionExpiresAt
     // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
+    // A flat Xenon attempt whose lease cannot cover the next signal window finalizes as NO_TRADE instead of
+    // blocking the next completed-bar boundary until unused-entry expiry.
     if (
       decision.selectedSymbols.length === 0 &&
       (hasCoHeldPositions ||
-        admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
+        (leaseCoversNextWindow &&
+          admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)))
     ) {
-      const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
-        ? undefined
-        : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
       // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
       // signal window's inference interval; executionAdvanceDeadline already schedules the
       // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
@@ -440,15 +458,17 @@ export const compileObserveStrategyDecision = <R>(
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
     const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
-    const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
-    yield* Effect.fromResult(
-      decodeJevPortfolio({
-        purpose: JevPurpose.Entry,
-        brokerState: reconciliation.brokerState,
-        ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
-        ...(refreshedStoppedSides.length > 0 ? { sessionStoppedSides: refreshedStoppedSides } : {}),
-      }),
-    )
+    if (reconciliation !== initialFacts.reconciliation) {
+      const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
+      yield* Effect.fromResult(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          brokerState: reconciliation.brokerState,
+          ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+          ...(refreshedStoppedSides.length > 0 ? { sessionStoppedSides: refreshedStoppedSides } : {}),
+        }),
+      )
+    }
     if (reconciliation.riskContext.unknownMutationCount !== 0)
       return yield* operationalError({
         component: 'strategy',
@@ -529,6 +549,70 @@ export const compileObserveStrategyDecision = <R>(
             : DecisionReadinessReason.InferenceUnavailable,
       })
     const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot))
+    if (pricingQuery !== undefined) {
+      const evaluatedAtMs = Date.parse(evaluatedAt)
+      for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
+        if (entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS) continue
+        const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - evaluatedAtMs
+        if (remainingQuoteTtlMs < MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS) {
+          return yield* new JevAwaitingEvidence({
+            message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS}ms)`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          })
+        }
+      }
+      if (isJevProtocolV59(protocol) && decision.selectedSymbols.length > 0) {
+        const flatCapBps = BigInt(v59MarketableTightTradeAnchoredEntryPolicy.baselineFlatSpreadCapBps)
+        const offsetBps = BigInt(v59MarketableTightTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps)
+        for (const symbol of decision.selectedSymbols) {
+          const plan = decision.exitPolicy.plans[symbol]
+          const obsQuote = snapshot.latestQuotes[symbol]
+          const freshQuote = pricingSnapshot.latestQuotes[symbol]
+          if (plan === undefined || obsQuote === undefined || freshQuote === undefined) continue
+          const obsBidRes = priceNumberToMicros(obsQuote.bidPrice, 'bid', 'DOWN')
+          const obsAskRes = priceNumberToMicros(obsQuote.askPrice, 'ask', 'UP')
+          const freshBidRes = priceNumberToMicros(freshQuote.bidPrice, 'bid', 'DOWN')
+          const freshAskRes = priceNumberToMicros(freshQuote.askPrice, 'ask', 'UP')
+          if (
+            Result.isFailure(obsBidRes) ||
+            Result.isFailure(obsAskRes) ||
+            Result.isFailure(freshBidRes) ||
+            Result.isFailure(freshAskRes)
+          )
+            continue
+          const obsBid = obsBidRes.success
+          const obsAsk = obsAskRes.success
+          const freshBid = freshBidRes.success
+          const freshAsk = freshAskRes.success
+          if (obsBid <= 0n || obsAsk < obsBid || freshBid <= 0n || freshAsk < freshBid) continue
+          const isTightObs = (obsAsk - obsBid) * 20_000n <= flatCapBps * (obsAsk + obsBid)
+          if (!isTightObs) continue
+          const short = isShortExitPlan(plan)
+          const controlLimit = BigInt(short ? plan.levels.minimumEntryPriceMicros : plan.levels.maximumEntryPriceMicros)
+          const obsTouch = short
+            ? quantizeInstrumentPriceMicros(symbol, obsBid, 'UP')
+            : quantizeInstrumentPriceMicros(symbol, obsAsk, 'DOWN')
+          if (controlLimit !== obsTouch) continue
+          const candidateLimit = short
+            ? quantizeInstrumentPriceMicros(symbol, (obsBid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
+            : quantizeInstrumentPriceMicros(symbol, (obsAsk * (10_000n + offsetBps)) / 10_000n, 'DOWN')
+          const freshTouch = short ? freshBid : freshAsk
+          const wouldHaveBlockedFreshTouch = short ? freshTouch < controlLimit : freshTouch > controlLimit
+          yield* Effect.logInfo({
+            event: 'bayn.xenon-entry-clamping-shadow.v1',
+            cycleId: input.cycle.identity.cycleId,
+            symbol,
+            side: short ? 'SHORT' : 'LONG',
+            controlLimitMicros: controlLimit.toString(),
+            candidateLimitMicros: candidateLimit.toString(),
+            obsTouchMicros: obsTouch.toString(),
+            freshTouchMicros: freshTouch.toString(),
+            wouldHaveBlockedFreshTouch,
+            candidateCoversFreshTouch: short ? freshTouch >= candidateLimit : freshTouch <= candidateLimit,
+          })
+        }
+      }
+    }
     return {
       compiled: {
         ...compiled,

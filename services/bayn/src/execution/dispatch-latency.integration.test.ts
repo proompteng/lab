@@ -2,14 +2,19 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
+import { CurrentTransformer } from 'effect/sql/Statement'
 
 import {
   AccountStatus,
+  AssetReadPurpose,
   type Account,
   type BrokerReadShape,
   type ReadEvidence,
   type ReadResult,
 } from '../broker/alpaca/model'
+import { BrokerObservations } from '../broker/alpaca/observed-snapshot'
+import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
+import { makeProjectedBrokerRead } from '../broker/alpaca/snapshot-cache'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
@@ -33,9 +38,12 @@ import {
   grantedCapitalAuthority,
   type ExecutionStrategyIdentity,
 } from './authority'
-import { brokerAssetFixture, cachedBrokerStateFixture, submissionProjectionFixture } from './broker-state-cache.fixture'
+import { brokerAssetFixture, cachedBrokerStateFixture } from './broker-state-cache.fixture'
 import {
+  Authority,
   IntentState,
+  intentPlanSchemaVersion,
+  KillState,
   OrderSide,
   OrderType,
   RiskOutcome,
@@ -43,11 +51,14 @@ import {
   type Intent,
   type RiskDecision,
 } from './contracts'
-import type { StoredIntent } from './intents/domain'
+import { IntentStore, planExecutionIntent, type StoredIntent } from './intents/domain'
+import { IntentStoreLive } from './intents/postgres'
 import { MutationEventType } from './mutations/model'
 import { makeMutationEventPostgres } from './mutations/postgres/events'
+import { makeMutationOutcomePostgres } from './mutations/postgres/outcome'
 import { makeMutationStartPostgres } from './mutations/postgres/start'
 import { makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
+import { SubmissionDenialReason } from './submission-denial'
 import { WriterFence, WriterFenceLive } from './writer-fence'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://postgres@127.0.0.1:5432/bayn_test'
@@ -977,27 +988,100 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
     )
   })
 
+  const prepareSubmit = (sql: PgClient.PgClient) =>
+    Effect.gen(function* () {
+      const fixture = yield* seedLargeShadowDecisionFixture(sql, { label: 'rt-once', bigRowCount: 20 })
+      const body = Result.getOrThrow(
+        orderRequestBody({
+          clientOrderId: 'coid-rt-once',
+          symbol: 'AAPL',
+          side: OrderSide.Buy,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: '1000000000',
+          notionalLimitMicros: '200000000',
+          limitPriceMicros: '200000000',
+        }),
+      )
+      return { fixture, reqHash: Result.getOrThrow(canonicalHashV1Result(body)) }
+    })
+
+  test.each([
+    SubmissionDenialReason.ProjectedEntryRiskExceeded,
+    SubmissionDenialReason.EntryProtectionUnverified,
+    SubmissionDenialReason.ExpiredRiskDecision,
+  ])('the migrated ledger admits %s only on SUBMIT_DENIED and replays the exact denial', async (reason) => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const {
+          fixture: { intentId },
+          reqHash,
+        } = yield* prepareSubmit(sql)
+        const events = makeMutationEventPostgres(sql)
+        const at = new Date().toISOString()
+        yield* makeMutationStartPostgres(sql, fence, events).begin(
+          MutationOperation.Submit,
+          intentId,
+          reqHash,
+          1000,
+          at,
+        )
+
+        // Exercise the database constraint independently of the application decoder.
+        for (const [event, denial] of [
+          ['SUBMIT_UNKNOWN', reason],
+          ['SUBMIT_DENIED', reason + '_OTHER'],
+        ] as const) {
+          const rejected = yield* sql`INSERT INTO mutation_events (
+          event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+          request_hash, consistency_delay_ms, occurred_at, denial_reason
+        ) SELECT ${sha256('invalid')}, schema_version, mutation_id, intent_id, 2, operation, ${event},
+          request_hash, consistency_delay_ms, occurred_at, ${denial}
+          FROM mutation_events WHERE intent_id = ${intentId} AND sequence = 1`.pipe(Effect.result)
+          if (Result.isSuccess(rejected) || rejected.failure.reason._tag !== 'ConstraintError')
+            throw new Error('Expected denial reason constraint violation')
+          expect(rejected.failure.reason.cause).toMatchObject({
+            code: '23514',
+            constraint: 'mutation_events_denial_reason_check',
+          })
+        }
+
+        const append = makeMutationOutcomePostgres(sql, fence, events).appendOutcome
+        const deny = () => append({ _tag: 'SubmitDenied' }, intentId, reqHash, at, undefined, undefined, reason)
+        const recorded = yield* deny()
+        expect(recorded).toMatchObject({ eventType: MutationEventType.SubmitDenied, denialReason: reason })
+        const { eventId, ...material } = recorded
+        expect(eventId).toBe(Result.getOrThrow(canonicalHashV1Result(material)))
+        expect(yield* deny()).toEqual(recorded)
+        expect(
+          Result.isFailure(
+            yield* append(
+              { _tag: 'SubmitDenied' },
+              intentId,
+              reqHash,
+              at,
+              undefined,
+              undefined,
+              SubmissionDenialReason.ExecutionWindowExpired,
+            ).pipe(Effect.result),
+          ),
+        ).toBe(true)
+        expect(yield* events.latest(intentId, MutationOperation.Submit)).toEqual(recorded)
+        expect(
+          yield* sql`SELECT state, terminal_outcome, denial_reason, broker_order_id
+        FROM intents JOIN mutation_events USING (intent_id) WHERE intent_id = ${intentId} AND sequence > 1`,
+        ).toEqual([{ state: 'TERMINAL', terminal_outcome: 'REJECTED', denial_reason: reason, broker_order_id: null }])
+      }),
+    )
+  })
+
   test('beginSubmit reads intents once instead of re-querying inside appendEvent', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
-          label: 'rt-once',
-          bigRowCount: 20,
-        })
-        const body = Result.getOrThrow(
-          orderRequestBody({
-            clientOrderId: 'coid-rt-once',
-            symbol: 'AAPL',
-            side: OrderSide.Buy,
-            orderType: OrderType.Limit,
-            timeInForce: TimeInForce.Day,
-            quantityAtoms: '1000000000',
-            notionalLimitMicros: '200000000',
-            limitPriceMicros: '200000000',
-          }),
-        )
-        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+        const { fixture, reqHash } = yield* prepareSubmit(sql)
 
         const intentSelectQueries: string[] = []
         const countingSql = new Proxy(sql, {
@@ -1036,10 +1120,94 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
       }),
     )
   })
+
+  test.each([RiskOutcome.Approved, RiskOutcome.Blocked])(
+    'commit returns the durable %s intent without a follow-up read',
+    async (outcome) => {
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+            label: 'commit-returning',
+            bigRowCount: 20,
+          })
+          const nowMs = Date.now()
+          const createdAt = new Date(nowMs - 500).toISOString()
+          const decidedAt = createdAt
+          const expiresAt = new Date(nowMs + 60_000).toISOString()
+          const planned = yield* planExecutionIntent(
+            {
+              schemaVersion: intentPlanSchemaVersion,
+              strategyName: fixture.strategyName,
+              cycleId: fixture.cycleId,
+              decisionHash: fixture.stratDecHash,
+              policyHash: fixture.policyHash,
+              accountId: fixture.accountId,
+              symbol: 'MSFT',
+              side: OrderSide.Buy,
+              orderType: OrderType.Limit,
+              timeInForce: TimeInForce.Day,
+              quantityAtoms: '1000000000',
+              notionalLimitMicros: '400000000',
+              limitPriceMicros: '400000000',
+              createdAt,
+            },
+            {
+              authority: {
+                schemaVersion: 'bayn.paper-authority.v1',
+                generationHash: fixture.genHash,
+                maximum: Authority.Execution,
+                effective: Authority.Execution,
+                kill: KillState.Clear,
+                version: 2,
+                updatedAt: fixture.now,
+              },
+            },
+          )
+          const material: Omit<RiskDecision, 'decisionId'> = {
+            schemaVersion: 'bayn.paper-risk-decision.v1',
+            inputHash: sha256(`risk-in-returning-${planned.intentId}`),
+            intentId: planned.intentId,
+            policyHash: fixture.policyHash,
+            outcome,
+            reasonCodes: outcome === RiskOutcome.Approved ? [] : ['KILL_ACTIVE'],
+            decidedAt,
+            expiresAt,
+          }
+          const decision = { ...material, decisionId: Result.getOrThrow(canonicalHashV1Result(material)) }
+          const store = yield* IntentStore.pipe(
+            Effect.provide(IntentStoreLive),
+            Effect.provideService(PgClient.PgClient, sql),
+            Effect.provideService(WriterFence, yield* WriterFence),
+          )
+          const statements: string[] = []
+          const receipt = yield* store.commit(planned, decision).pipe(
+            Effect.provideService(CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                statements.push(statement.compile()[0].trim())
+                return statement
+              }),
+            ),
+          )
+          // The conflict check is the only intent SELECT. The risk transition returns the complete record.
+          expect(statements.filter((query) => /^SELECT[\s\S]*\bFROM intents\b/i.test(query))).toHaveLength(1)
+          expect(statements.filter((query) => /^UPDATE intents\b[\s\S]*\bRETURNING\b/i.test(query))).toHaveLength(1)
+          expect(receipt.deduplicated).toBe(false)
+          expect(receipt.record.intent.state).toBe(
+            outcome === RiskOutcome.Approved ? IntentState.Approved : IntentState.Terminal,
+          )
+          expect(receipt.record.updatedAt).toBe(new Date(Date.parse(createdAt) + 1).toISOString())
+          expect(receipt.record.decision).toEqual(decision)
+          expect(yield* store.read(planned.intentId)).toEqual(Option.some(receipt.record))
+          expect(yield* store.commit(planned, decision)).toEqual({ record: receipt.record, deduplicated: true })
+        }),
+      )
+    },
+  )
 })
 
 describe('execution program close-only query deduplication', () => {
-  test('makeExecutionProgram.submit calls isCloseOnlyIntent once while keeping fresh broker reads', async () => {
+  const submitAfterEligibility = async (tradableAtSubmit: boolean) => {
     const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
     const authorityGenerationHash = '1'.repeat(64)
     const nowMs = Date.now()
@@ -1153,7 +1321,8 @@ describe('execution program close-only query deduplication', () => {
     }
     const readResult = <A>(value: A): ReadResult<A> => ({ value, evidence: readEvidence })
     let closeOnlyCalls = 0
-    let assetBySymbolCalls = 0
+    const assetReads: AssetReadPurpose[] = []
+    let tradable = true
     const baseBrokerRead: BrokerReadShape = {
       account: Effect.succeed(readResult(account)),
       accountConfiguration: Effect.die('unused'),
@@ -1161,15 +1330,34 @@ describe('execution program close-only query deduplication', () => {
       orders: () => Effect.succeed(readResult([])),
       orderById: () => Effect.die('unused'),
       orderByClientId: () => Effect.die('unused'),
-      assetBySymbol: (symbol) =>
+      assetBySymbol: (symbol, purpose) =>
         Effect.sync(() => {
-          assetBySymbolCalls += 1
-          return readResult(brokerAssetFixture(symbol, observedAt))
+          assetReads.push(purpose)
+          return readResult({ ...brokerAssetFixture(symbol, observedAt), tradable })
         }),
       feeActivities: () => Effect.die('unused'),
       fillActivities: () => Effect.die('unused'),
       marketCalendar: () => Effect.die('unused'),
     }
+    const brokerRead = await Effect.runPromise(
+      makeProjectedBrokerRead(baseBrokerRead).pipe(
+        Effect.provideService(BrokerObservations, {
+          read: Effect.die('unused'),
+          readForReconciliation: Effect.die('unused'),
+          readState: Effect.die('unused'),
+          readForSubmit: () =>
+            Effect.succeed({
+              ...observedBrokerSnapshotFixture(accountId, observedAt),
+              snapshot: { account: readResult(account), positions: readResult([]) },
+            }),
+          invalidate: Effect.void,
+        }),
+      ),
+    )
+    if (brokerRead.projection === undefined) throw new Error('missing broker projection')
+    await Effect.runPromise(brokerRead.projection.fresh.assetBySymbol(intent.symbol, AssetReadPurpose.EntryEligibility))
+    tradable = tradableAtSubmit
+    let denial: SubmissionDenialReason | undefined
     let authorizeSubmitCalls = 0
     let submitCalls = 0
     let intentReadCalls = 0
@@ -1207,7 +1395,10 @@ describe('execution program close-only query deduplication', () => {
         Effect.sync(() => {
           authorizeSubmitCalls += 1
         }),
-      submitDenied: (...args) => Effect.die({ _tag: 'Denied', args }),
+      submitDenied: (_id, _hash, _at, reason) => {
+        denial = reason
+        return Effect.die('ReachedSubmitDenied')
+      },
     })
     const deps: ExecutionProgramDependencies = {
       brokerStateCache: {
@@ -1216,7 +1407,7 @@ describe('execution program close-only query deduplication', () => {
         take: () => Effect.succeed(cachedBrokerStateFixture(account)),
       },
       verifyBrokerStateVersion: () => Effect.succeed(null),
-      brokerRead: submissionProjectionFixture(baseBrokerRead),
+      brokerRead,
       brokerMutation: {
         submit: () =>
           Effect.sync(() => {
@@ -1229,7 +1420,11 @@ describe('execution program close-only query deduplication', () => {
       writerFence: { check: Effect.void, transaction: (effect) => effect },
       riskPolicy,
       readFinalExecutionRiskContext: () =>
-        Effect.succeed({ dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' }),
+        Effect.succeed({
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: '1000000000',
+          peakEquityMicros: '1000000000',
+        }),
       persistedCapitalGrants: {
         lockForSubmit: () => Effect.die('unused'),
         read: () => Effect.die('unused'),
@@ -1245,7 +1440,18 @@ describe('execution program close-only query deduplication', () => {
     await Effect.runPromiseExit(program.submit(intent.intentId, 1000, expiresAt))
     expect(closeOnlyCalls).toBe(1)
     expect(authorizeSubmitCalls).toBe(1)
-    expect(assetBySymbolCalls).toBe(1)
-    expect(submitCalls).toBe(1)
+    expect(assetReads).toEqual([AssetReadPurpose.EntryEligibility, AssetReadPurpose.ExecutionAuthorization])
+    return { submitCalls, denial }
+  }
+
+  test('makeExecutionProgram.submit calls isCloseOnlyIntent once while keeping fresh broker reads', async () => {
+    expect(await submitAfterEligibility(true)).toEqual({ submitCalls: 1, denial: undefined })
+  })
+
+  test('final authorization denies a symbol that became untradable after entry eligibility', async () => {
+    expect(await submitAfterEligibility(false)).toEqual({
+      submitCalls: 0,
+      denial: SubmissionDenialReason.InstrumentError,
+    })
   })
 })

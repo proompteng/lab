@@ -113,6 +113,9 @@ pub(crate) struct Input {
     pub text: String,
     pub model: String,
     pub reasoning_effort: String,
+    // Omitted fields must keep the exact serialized input of already admitted runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
     pub images: Vec<Image>,
 }
 
@@ -1001,6 +1004,7 @@ impl TengriAgentRun {
             text: String::new(),
             model: String::new(),
             reasoning_effort: String::new(),
+            fast_mode: None,
             images: vec![],
         };
         if control.method == "tengri/resolveApproval" {
@@ -1646,6 +1650,7 @@ impl ControlPlane {
         let options = match crate::guest::CodexOptions::parse(
             input.model.clone(),
             input.reasoning_effort.clone(),
+            input.fast_mode,
         ) {
             Ok(options) => options,
             Err(reason) => {
@@ -1657,12 +1662,12 @@ impl ControlPlane {
         match guest
             .codex_call(
                 "turn/start",
-                serde_json::json!({
+                options.with_speed(serde_json::json!({
                     "threadId": input.thread_id, "clientUserMessageId": input.id,
                     "model": options.model, "effort": options.reasoning_effort, "input": parts,
                     "cwd": "/workspace", "runtimeWorkspaceRoots": ["/workspace"],
                     "approvalPolicy": "on-request", "sandboxPolicy": {"type": "dangerFullAccess"},
-                }),
+                })),
             )
             .await
         {

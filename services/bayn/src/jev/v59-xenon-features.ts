@@ -41,6 +41,7 @@ export type XenonStopWidthBucket = 'MODERATE' | 'WIDE'
 export type V59NoulBand = 'NO' | 'UNCERTAIN' | 'YES'
 export type V59ConvictionTier = 'HIGH_CONVICTION' | 'STANDARD_CONVICTION' | 'CAUTIOUS_STANDARD'
 export type V59BasketHedgeMode = 'INDEPENDENT_PER_LEG' | 'STRICT_HEDGE_PRESERVING' | 'NET_CAPPED_HEDGE_PRESERVING'
+export type V59P2ConcentrationPolicy = 'UNBOUNDED' | 'SINGLE_LEG_PER_WINDOW'
 
 export type V59RejectionReason =
   | 'FAIL_CLOSED_API_ERROR'
@@ -167,6 +168,25 @@ if (Result.isFailure(computedPolicyHash)) {
 }
 export const v59XenonJevPolicyHash: string = computedPolicyHash.success
 export const v59XenonJevCompletePolicyHash: string = deriveCanonicalV59XenonJevPolicyHash(v59XenonJevPolicy)
+
+export const V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION =
+  'bayn.xenon-jev-p2-single-leg-selection-policy.v1' as const
+
+export const v59P2SingleLegSelectionPolicy = Object.freeze({
+  schemaVersion: V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
+  mode: 'SHADOW_AND_REPLAY_ONLY' as const,
+  grantsLiveCapitalAuthority: false as const,
+  baseV59PolicyHash: v59XenonJevPolicyHash,
+  p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' as const,
+  maximumUnhedgedP2LegsPerWindow: 1 as const,
+  rejectionReason: 'VETO_UNHEDGED_P2_CONCENTRATION' as const,
+})
+
+const computedP2SingleLegSelectionPolicyHash = canonicalHashV1Result(v59P2SingleLegSelectionPolicy)
+if (Result.isFailure(computedP2SingleLegSelectionPolicyHash)) {
+  throw new Error('Failed to compute canonical v59 P2 single-leg selection policy hash')
+}
+export const v59P2SingleLegSelectionPolicyHash: string = computedP2SingleLegSelectionPolicyHash.success
 
 export const V59_XENON_CHART_LEGEND = Object.freeze({
   blue_dashed_line: 'proposed entry reference price',

@@ -148,6 +148,7 @@ test('delegated service checks may skip only when the PR did not select them', (
   const successes = Object.fromEntries(Object.keys(gate.env ?? {}).map((name) => [name, 'success']))
   for (const [workflow, key] of [
     ['agents-ci', 'AGENTS_RESULT'],
+    ['aranzal-ci', 'ARANZAL_RESULT'],
     ['torghut-ci', 'TORGHUT_RESULT'],
   ]) {
     for (const [full, delegated, expected] of [
@@ -203,6 +204,7 @@ test('queued revisions require scripts and protobuf validation without sharing a
         LANDING_RESULT: 'success',
         LANDING_EXPECTED: 'success',
         AGENTS_RESULT: 'success',
+        ARANZAL_RESULT: 'success',
         BAYN_RESULT: 'success',
         OFZ_RESULT: 'success',
         RELAY_RESULT: 'success',
@@ -453,6 +455,29 @@ describe('impact router', () => {
     const plan = selectImpactPlan(['packages/design/src/components/ui/button.tsx'], map)
     expect(plan.validationTargets).toEqual(['design', 'landing'])
     expect(plan.delegatedWorkflows).toEqual([])
+  })
+
+  test('requires Aranzal checks on its own inputs and the merge queue', () => {
+    const router = yaml('pull-request.yml')
+    expect(router.jobs.aranzal.uses).toBe('./.github/workflows/aranzal-ci.yml')
+    expect(router.jobs['ci-pr'].needs).toContain('aranzal')
+    expect(selectImpactPlan([], map, true).delegatedWorkflows).toContain('aranzal-ci')
+    for (const file of [
+      'services/aranzal/src/main.rs',
+      'services/aranzal/Cargo.lock',
+      'services/aranzal/python/fit.py',
+      'services/aranzal/tests/test_fit.py',
+      'services/aranzal/.dockerignore',
+      'services/aranzal/Dockerfile',
+      'argocd/applications/aranzal/kustomization.yaml',
+      '.github/workflows/aranzal-ci.yml',
+      '.github/scripts/aranzal-tests.lock',
+    ]) {
+      expect(selectImpactPlan([file], map).delegatedWorkflows).toContain('aranzal-ci')
+    }
+    expect(selectImpactPlan(['argocd/applications/kargo/stages.yaml'], map).delegatedWorkflows).not.toContain(
+      'aranzal-ci',
+    )
   })
 
   test('routes a Torghut change to Torghut CI only', () => {

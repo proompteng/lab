@@ -89,6 +89,7 @@ export interface KafkaMarketConfig {
 export class KafkaMarketFailure extends Data.TaggedError('KafkaMarketFailure')<{
   readonly operation: 'connect' | 'bootstrap' | 'consume' | 'close' | 'read'
   readonly message: string
+  readonly httpStatus?: number
   readonly cause?: unknown
   readonly retryable?: false
 }> {}
@@ -182,7 +183,8 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
     next.webull.rejections !== previous.webull.rejections
   )
     return CaptureDisposition.Rejected
-  return next.bars !== previous.bars ||
+  return next.lastUnretainedBarSequence !== previous.lastUnretainedBarSequence ||
+    next.bars !== previous.bars ||
     next.quotes !== previous.quotes ||
     next.trades !== previous.trades ||
     next.features !== previous.features ||
@@ -1063,7 +1065,11 @@ export const makeKafkaMarketProjection = (
                 record.tombstone === true
                   ? CaptureDisposition.Rejected
                   : kafkaCaptureDisposition(previousProjection, projection)
-              if (disposition === CaptureDisposition.Accepted && notifications !== undefined)
+              if (
+                disposition === CaptureDisposition.Accepted &&
+                projection.lastUnretainedBarSequence === previousProjection.lastUnretainedBarSequence &&
+                notifications !== undefined
+              )
                 yield* notifications.changed(MarketChangeReason.Data)
               if (!isCurrentEpochValid()) return yield* epochFenceFailure()
 

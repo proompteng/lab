@@ -6,6 +6,7 @@ import { SqlClient } from 'effect/sql'
 import riskValuationIndexes from '../../migrations/0117_risk_valuation_indexes'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { postedOpeningCashFees } from './fee-posting'
+import { readFinalExecutionRiskContext } from './reconciliation/risk-context'
 import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -115,6 +116,36 @@ describePostgres('native risk valuation index coverage', () => {
             yield* sql`ANALYZE valuations`
             for (const query of [opening, peak]) expect(yield* explain(query)).toBeLessThan(32)
             expect(yield* opening).toEqual([{ equity_micros: '200' }])
+            yield* sql`CREATE TEMP TABLE accounting_transactions (
+              account_id text NOT NULL, occurred_at timestamptz NOT NULL, notional_micros numeric NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`INSERT INTO accounting_transactions VALUES
+              ('fixture-account','2026-10-16T03:59:59Z',10),
+              ('fixture-account','2026-10-16T04:00Z',20),
+              ('fixture-account','2026-10-16T16:00Z',30),
+              ('fixture-account','2026-10-16T16:00:00.001Z',40),
+              ('other-account','2026-10-16T04:00Z',50)`
+            expect(yield* readFinalExecutionRiskContext(sql, 'fixture-account', observedAt)).toEqual({
+              dayStartEquityMicros: '200',
+              peakEquityMicros: '700',
+              dailyTradedNotionalMicros: '50',
+            })
+            const replayOpening = {
+              peakEquityMicros: '800',
+              firstSession: { date: '2026-10-16', dayStartEquityMicros: '240' },
+            }
+            expect(yield* readFinalExecutionRiskContext(sql, 'fixture-account', observedAt, replayOpening)).toEqual({
+              dayStartEquityMicros: '240',
+              peakEquityMicros: '800',
+              dailyTradedNotionalMicros: '50',
+            })
+            expect(
+              yield* readFinalExecutionRiskContext(sql, 'fixture-account', '2026-10-17T04:00Z', replayOpening),
+            ).toEqual({
+              dayStartEquityMicros: null,
+              peakEquityMicros: '9000',
+              dailyTradedNotionalMicros: '0',
+            })
             expect(yield* peak).toEqual([{ equity_micros: '700' }])
             const inheritedPeak = peakEquityQuery(sql, 'fixture-account', observedAt, '800')
             expect(yield* explain(inheritedPeak)).toBeLessThan(32)

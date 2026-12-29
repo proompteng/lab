@@ -3,6 +3,7 @@
 import {
   ArrowLeft,
   CircleUserRound,
+  GitPullRequest,
   Keyboard,
   LayoutGrid,
   Search,
@@ -10,14 +11,15 @@ import {
   Settings,
   type LucideIcon,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriCodexAccount, TengriUser } from '@/lib/tengri/types'
 import { AppLibrary } from './app-library-view'
 import { useModalFocus } from './modal-focus'
+import { storageKey, usePreference as useReviewPreference } from './review/storage'
 import styles from './tengri-settings.module.css'
 
-type Section = 'account' | 'general' | 'apps' | 'keys'
+type Section = 'account' | 'general' | 'apps' | 'keys' | 'review'
 export type OpenSettings = (section: Section) => void
 
 const sections: { key: Section; group: string; title: string; description: string; terms: string; Icon: LucideIcon }[] =
@@ -45,6 +47,14 @@ const sections: { key: Section; group: string; title: string; description: strin
       description: 'Use these shortcuts in a Tengri chat.',
       terms: 'keys keyboard controls',
       Icon: Keyboard,
+    },
+    {
+      key: 'review',
+      group: 'Workspace',
+      title: 'Code review',
+      description: 'Set the instructions Codex uses when reviewing pull requests.',
+      terms: 'github pull requests review instructions diffs',
+      Icon: GitPullRequest,
     },
     {
       key: 'apps',
@@ -141,13 +151,24 @@ export function useTengriSettings(props: Props) {
   }
 }
 
-export function SettingsButtons({ open }: { open: OpenSettings }) {
+export function SettingsButtons({ open, openReview }: { open: OpenSettings; openReview?: () => void }) {
   return (
     <div className={styles.footer}>
       <button type="button" onClick={() => open('apps')}>
         <LayoutGrid aria-hidden />
         Apps
       </button>
+      {openReview && (
+        <button
+          type="button"
+          aria-label="Code review"
+          title="Code review"
+          className={styles.review}
+          onClick={openReview}
+        >
+          <GitPullRequest aria-hidden />
+        </button>
+      )}
       <button type="button" aria-label="Tengri settings" title="Tengri settings" onClick={() => open('account')}>
         <Settings aria-hidden />
         Settings
@@ -193,6 +214,62 @@ function Toggle({ option, label, hint }: { option: Preference; label: string; hi
       </Row>
       {error && <p role="alert">This browser couldn’t save your preference. Check site storage and try again.</p>}
     </>
+  )
+}
+
+function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
+  const guidelineId = useId()
+  const field = useRef<HTMLTextAreaElement>(null)
+  const [instructions, save, error] = useReviewPreference(storageKey({ userId: user.id, agentId }, 'instructions'))
+  const [draft, setDraft] = useState<string>()
+  const text = draft ?? instructions
+  return (
+    <form
+      className={styles.review}
+      onSubmit={(e) => {
+        e.preventDefault()
+        save(text.trim())
+        setDraft(undefined)
+        // The save button becomes disabled. Keep keyboard focus inside the dialog.
+        field.current?.focus()
+      }}
+    >
+      <label htmlFor={guidelineId}>Review instructions</label>
+      <p>
+        These instructions apply to reviews you start with Review with Codex in this workspace on this device. They stay
+        private until you send the draft in chat.
+      </p>
+      <textarea
+        id={guidelineId}
+        ref={field}
+        rows={7}
+        maxLength={4096}
+        placeholder="Focus on behavior changes, edge cases and missing tests…"
+        value={text}
+        onChange={(e) => setDraft(e.target.value)}
+      />
+      <div>
+        <button
+          type="button"
+          disabled={!text}
+          onClick={() => {
+            setDraft('')
+            field.current?.focus()
+          }}
+        >
+          Clear
+        </button>
+        <button type="submit" disabled={!error && text === instructions}>
+          Save instructions
+        </button>
+      </div>
+      {error && <p role="alert">This browser couldn’t save your instructions. Check site storage and try again.</p>}
+      <h3>GitHub access</h3>
+      <p>
+        Open Code review in chat to connect your workspace GitHub CLI account. You choose which comments and reviews to
+        submit to GitHub.
+      </p>
+    </form>
   )
 }
 
@@ -336,6 +413,7 @@ function Preferences({
               </Row>
             </>
           )}
+          {page === 'review' && <ReviewPreferences user={user} agentId={agentId} />}
           {page === 'apps' && (
             <AppLibrary
               agentId={agentId}

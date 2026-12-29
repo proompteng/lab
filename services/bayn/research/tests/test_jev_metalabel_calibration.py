@@ -134,6 +134,49 @@ def test_meta_ticker_masking_and_effective_dated_fees() -> None:
     assert fee_2023 == pytest.approx(10_000.0 * (0.08 / 10_000.0) + 100 * 0.000145, rel=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("date", "next_session", "last_minute"),
+    [("2026-11-27", "2026-11-30", 209), ("2025-12-24", "2025-12-26", 209), ("2026-12-23", "2026-12-24", 389)],
+)
+def test_load_iex_bars_respects_exchange_close_before_history_and_vwap(
+    tmp_path: Path, date: str, next_session: str, last_minute: int
+) -> None:
+    path = tmp_path / "bars.tsv.gz"
+    header = ["market_session", "symbol", "ts_utc", "open", "high", "low", "close", "volume", "vwap"]
+
+    def row(day: str, minute: int, price: float) -> list[object]:
+        opening = datetime.fromisoformat(day).replace(hour=9, minute=30, tzinfo=NY_TZ)
+        stamp = (opening + timedelta(minutes=minute)).astimezone(UTC).isoformat()
+        return ["regular", "QQQ", stamp, price, price, price, price, 1, price]
+
+    _write_gz_tsv(
+        path,
+        header,
+        [
+            row(date, 0, 100),
+            row(date, last_minute, 102),
+            row(date, last_minute + 1, 999),
+            row(next_session, 0, 103),
+        ],
+    )
+    bars, _, previous, vwap = load_iex_bars(path)
+    assert set(bars["QQQ", date]) == {0, last_minute}
+    assert previous["QQQ", next_session] == 102
+    assert (date, last_minute) in vwap
+    assert (date, last_minute + 1) not in vwap
+
+
+def test_load_iex_bars_rejects_holiday_mislabeled_regular(tmp_path: Path) -> None:
+    path = tmp_path / "bars.tsv.gz"
+    _write_gz_tsv(
+        path,
+        ["market_session", "symbol", "ts_utc", "open", "high", "low", "close", "volume"],
+        [["regular", "QQQ", "2025-12-25T14:30:00Z", 100, 100, 100, 100, 1]],
+    )
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        load_iex_bars(path)
+
+
 def test_load_iex_bars_dedups_v3_and_requires_open_930(tmp_path: Path) -> None:
     bars_path = tmp_path / "bars.tsv.gz"
     header = [
@@ -1086,3 +1129,83 @@ def test_walk_forward_model_recovers_planted_alpha_and_is_causal() -> None:
 
     loso = run_loso_analysis(all_props, fit.oos_dates[:4], rth_bars, mfn, cfg)
     assert loso["symbolsTested"] == 12
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("ratchet", [False, True])
+def test_deadline_gap_uses_protective_stop_and_starts_cooldown(direction: int, delayed: bool, ratchet: bool) -> None:
+    p = _make_proposal(direction=direction, stop_price=100.0 - direction, target_price=100.0 + direction)
+    retry = _make_proposal(
+        proposal_id="retry",
+        decision_minute=20.5,
+        direction=direction,
+        stop_price=p.stop_price_usd,
+        target_price=p.target_price_usd,
+    )
+    bars = _flat_bars()
+    if ratchet:
+        bars[11] = _make_bar(100.0, 100.3, 99.7, 100.0)
+    if delayed:
+        del bars[12]
+    exit_minute = 13 if delayed else 12
+    gap = 100.0 if ratchet else 100.0 - 2 * direction
+    bars[exit_minute] = _make_bar(gap, gap + 0.1, gap - 0.1, gap)
+    d = p.session_date
+    result = replay_v53_portfolio(
+        {d: [p, retry]},
+        [d],
+        {(p.symbol, d): bars},
+        lambda _d, _p: 1.0,
+        V53ReplayConfig(max_holding_minutes=1, slippage_bps_per_side=0.0),
+    )
+    assert result.skip_counts.get("POST_STOP_COOLDOWN") == 1
+    assert result.trade_count == 1
+    trade = result.trades[0]
+    assert trade.exit_minute == exit_minute
+    assert trade.exit_price_usd == gap
+    assert trade.exit_reason == ("BE_STOP_GAP" if ratchet else "STOP_GAP")
+
+
+def test_existing_position_over_reduced_equity_cap_blocks_next_entry() -> None:
+    d = "2026-11-10"
+    proposals = [
+        _make_proposal(proposal_id=symbol, symbol=symbol, decision_minute=minute)
+        for symbol, minute in [("NVDA", 10.5), ("MSFT", 11.5), ("AAPL", 20.5)]
+    ]
+    bars = {(p.symbol, d): _flat_bars() for p in proposals}
+    bars["MSFT", d][13] = _make_bar(95.0, 95.5, 94.5, 95.0)
+    cfg = V53ReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        max_net_weight=1.8,
+        max_position_weight=0.5,
+        risk_budget_bps=25.0,
+    )
+    multipliers = {"NVDA": 0.99, "MSFT": 0.90, "AAPL": 1.0}
+    result = replay_v53_portfolio({d: proposals}, [d], bars, lambda _, p: multipliers[p.symbol], cfg)
+    assert [t.symbol for t in result.trades] == ["NVDA", "MSFT"]
+    held, closed = result.trades
+    assert held.notional_usd > (cfg.starting_equity_usd + closed.net_pnl_usd) * cfg.max_position_weight
+    assert result.skip_counts.get("EXISTING_LIMIT_BREACH") == 1
+
+
+def test_pending_entry_resizes_after_a_loss_settles_at_its_fill_boundary() -> None:
+    d = "2026-11-10"
+    first = _make_proposal(symbol="NVDA", stop_price=99.0)
+    second = _make_proposal(proposal_id="later", symbol="MSFT", decision_minute=12.5, stop_price=99.0)
+    bars = {(p.symbol, d): _flat_bars() for p in (first, second)}
+    bars["NVDA", d][13] = _make_bar(96.0, 96.2, 95.5, 96.0)
+    cfg = V53ReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        entry_delay_bars=1,
+        risk_budget_bps=50.0,
+        hard_halt_drawdown_bps=400.0,
+    )
+    result = replay_v53_portfolio({d: [first, second]}, [d], bars, lambda _d, _p: 1.0, cfg)
+    loss, later = result.trades
+    assert loss.exit_minute + 1 == later.entry_minute == 14
+    equity = cfg.starting_equity_usd + loss.net_pnl_usd
+    throttle = 1.0 + loss.net_pnl_usd / (cfg.starting_equity_usd * 0.04)
+    assert later.shares == math.floor(equity * 0.005 * throttle) == 244

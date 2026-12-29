@@ -82,6 +82,7 @@ export interface LiveSessionSummaryForComparison {
       readonly side: 'BUY' | 'SELL'
       readonly reason: string
       readonly stage?: 'PRE_SUBMIT' | 'POST_SUBMIT'
+      readonly countedAsEntry?: true
     }[]
   }
   readonly executionLatency?: {
@@ -133,6 +134,7 @@ export interface SelfLearningSignal {
     | 'LATENCY_BUDGET_BREACH'
     | 'TAG_NEGATIVE_EXPECTANCY_WATCH'
     | 'XENON_REPLAY_DIVERGENCE'
+    | 'XENON_COVERAGE_BOTTLENECK'
     | 'CHALLENGER_CONCENTRATION'
     | 'CHALLENGER_OUTPERFORMANCE_SIGNAL'
   readonly severity: SelfLearningSeverity
@@ -412,15 +414,15 @@ export const buildSelfLearningFeedbackReceipt = (input: {
     if (session.metrics.roundTrip.medianBps !== null) {
       rtMedians.push(session.metrics.roundTrip.medianBps)
     }
+    totalShortSkipsAndEntries += session.entries?.filter((entry) => entry.side === 'SELL').length ?? 0
     if (session.skipAttribution !== undefined) {
       shortBidDepthSkips += session.skipAttribution.byReason['SHORT_BID_DEPTH'] ?? 0
-      if (session.entries !== undefined) {
-        totalShortSkipsAndEntries +=
-          session.entries.filter((entry) => entry.side === 'SELL').length +
-          session.skipAttribution.legs.filter((leg) => leg.side === 'SELL' && leg.stage === 'PRE_SUBMIT').length
-      } else {
-        totalShortSkipsAndEntries += session.skipAttribution.legs.filter((leg) => leg.side === 'SELL').length
-      }
+      // A terminal intent with no broker order can be both an entry and a pre-submit skip.
+      totalShortSkipsAndEntries += session.skipAttribution.legs.filter(
+        (leg) =>
+          leg.side === 'SELL' &&
+          (session.entries === undefined || (leg.stage === 'PRE_SUBMIT' && leg.countedAsEntry !== true)),
+      ).length
     }
     if (session.executionLatency !== undefined) {
       const submitAck = session.executionLatency.submitToAckMs
@@ -522,6 +524,25 @@ export const buildSelfLearningFeedbackReceipt = (input: {
   }
 
   for (const parity of input.xenonParityReceipts ?? []) {
+    if (parity.status === 'INCOMPLETE' && parity.coverageGaps.length > 0) {
+      const attr = parity.gapAttribution
+      const topSymbolText =
+        attr.topSymbols.length === 0
+          ? ''
+          : ` Top symbols: ${attr.topSymbols.map((s) => `${s.symbol}(${s.count})`).join(', ')}.`
+      const severity: SelfLearningSeverity =
+        attr.primaryBottleneck === 'LIVE_EVIDENCE' || attr.primaryBottleneck === 'PRIOR_HISTORY'
+          ? 'ACTION_REQUIRED'
+          : 'WATCH'
+      signals.push({
+        code: 'XENON_COVERAGE_BOTTLENECK',
+        severity,
+        subject: `${parity.sessionDate}:${attr.primaryBottleneck}`,
+        observedValue: parity.coverageGaps.length,
+        threshold: 0,
+        recommendation: `Parity INCOMPLETE (${parity.marketDataCoverage.signal.feed}->${parity.marketDataCoverage.execution.feed} feeds); primary bottleneck ${attr.primaryBottleneck}.${topSymbolText}`,
+      })
+    }
     const missedRatio = parity.theoreticalLegCount > 0 ? parity.missedLegCount / parity.theoreticalLegCount : 0
     if (parity.extraLiveLegCount > 0 || missedRatio >= 0.25) {
       signals.push({

@@ -1219,4 +1219,124 @@ describe('immutable source binding', () => {
     expect(obligations).toHaveLength(2)
     expect(obligations[1]?.dueAt).toBe('2026-11-02T14:30:01.000Z')
   })
+
+  test('multi-session native bindSystemSourceCut halts equity progression and rejects an overnight cash reset', () => {
+    const registration = nativeRegistrationFixture(registrationFixture(undefined, 2))
+    const { input, cut, verifiedSources } = capturedAccountsFixture(supportedAssessmentFixture(2, registration))
+    const s0 = registration.calendar.sessions[0]!
+    const s1 = registration.calendar.sessions[1]!
+    const p0 = registration.calendar.marketCalendar.providerSessions[0]!
+    const p1 = registration.calendar.marketCalendar.providerSessions[1]!
+    const candDef = registration.policies.find((p) => p.policy === JevResearchPolicy.Candidate)!
+    const f0 = equityFeeCashFixture({ ...s0, recoveryCloseAt: p0.sessionCloseAt }, candDef.riskPolicy.accountId)
+    const f1 = equityFeeCashFixture({ ...s1, recoveryCloseAt: p1.sessionCloseAt }, candDef.riskPolicy.accountId)
+    const s1CashOffset = 4_000_000_000n
+    const s1Anchors = f1.evidence.anchors.map((anchor) =>
+      anchor.observation === null
+        ? anchor
+        : {
+            ...anchor,
+            observation: {
+              ...anchor.observation,
+              cashMicros: (BigInt(anchor.observation.cashMicros) + s1CashOffset).toString(),
+            },
+          },
+    )
+    const s0Opening = f0.evidence.anchors.find((a) => a.phase === 'OPENING')!.observation!
+    const s1Reconciled = s1Anchors.find((a) => a.phase === 'RECONCILED')!
+    const ascBody = [...f0.statement.firstPass[0].body, ...f1.statement.firstPass[0].body]
+    const descBody = [...ascBody].reverse()
+    const makePass = (body: typeof ascBody, basePass: typeof f1.statement.firstPass) =>
+      [
+        { pageToken: null, evidence: { ...basePass[0].evidence, contentHash: testHash(body) }, body },
+        {
+          pageToken: body.at(-1)?.id ?? null,
+          evidence: { ...basePass[1].evidence, contentHash: testHash([]) },
+          body: [],
+        },
+      ] as const
+    const mergedStatement = {
+      ...f1.statement,
+      window: {
+        after: new Date(Date.parse(s0Opening.at) - 1000).toISOString(),
+        until: new Date(Date.parse(s1Reconciled.cutAt!) + 1000).toISOString(),
+      },
+      observedAt: f1.statement.observedAt,
+      firstPass: makePass(ascBody, f1.statement.firstPass),
+      secondPass: makePass(descBody, f1.statement.secondPass),
+    }
+    const account = {
+      policy: candDef.policy,
+      identity: f0.identity,
+      forward: {
+        ...f1.forward,
+        accountTransactions: [...(f0.forward.accountTransactions ?? []), ...(f1.forward.accountTransactions ?? [])],
+        accountBrokerFees: [...(f0.forward.accountBrokerFees ?? []), ...(f1.forward.accountBrokerFees ?? [])],
+      },
+      settlementAnchors: [...f0.evidence.anchors, ...s1Anchors],
+      brokerNonTradeActivity: mergedStatement,
+    }
+    const marks = [s0, s1].flatMap((session, idx) =>
+      [session.openAt, session.closeAt].map((at) => ({
+        at,
+        availableAt: at,
+        accountBindingHash: candDef.accountBindingHash,
+        cashMicros: null,
+        sourceHash: testHash(['overnight-reset', idx, at]),
+        valuation: { inventorySourceHash: testHash(['overnight-reset', idx, 'inv']), positions: [] },
+      })),
+    )
+    const sourceMaterial = { accounts: [account] }
+    const asOf = f1.statement.observedAt > cut.asOf ? f1.statement.observedAt : cut.asOf
+    const source = {
+      ...cut,
+      asOf,
+      sourceMaterial,
+      sourceMaterialHash: testHash(sourceMaterial),
+      accountMarks: marks,
+      financial: cut.financial.map((captured) =>
+        captured.policy !== JevResearchPolicy.Candidate
+          ? captured
+          : {
+              ...captured,
+              sessions: captured.sessions.map((row) => ({
+                ...row,
+                facts: {
+                  ...row.facts!,
+                  openingPositionCount: 0,
+                  closingPositionCount: 0,
+                  grossRealizedPnlMicros: '7000000',
+                  executionCostMicros: '20000',
+                  cashSettlementRoundingMicros: '0',
+                },
+              })),
+            },
+      ),
+    }
+    const updatedInput = {
+      ...input,
+      asOf,
+      sourceCutHash: testHash(source),
+      policies: input.policies.map((p) =>
+        p.policy !== JevResearchPolicy.Candidate
+          ? p
+          : {
+              ...p,
+              sessions: p.sessions.map((s) => ({
+                ...s,
+                operatingCosts: { ...s.operatingCosts, asOf },
+              })),
+            },
+      ),
+    }
+    const bound = Result.getOrThrow(bindSystemSourceCut(updatedInput, source, verifiedSources))
+    const candBound = bound.input.policies.find((p) => p.policy === JevResearchPolicy.Candidate)!
+    expect(candBound.sessions[0]?.financial?.cashInventory.closingEquityMicros).toBe('1006980000')
+    expect(candBound.sessions[1]?.financial?.cashInventory.openingEquityMicros).toBe('5000000000')
+    const assessed = Result.getOrThrow(evaluateSystemAssessment(bound.input, bound.verifiedSources))
+    expect(assessed.verdict).toBe(QualificationVerdict.Rejected)
+    expect(assessed.violations).toContain(
+      `${JevResearchPolicy.Candidate}:${s1.sessionDate}:INTERSESSION_EQUITY_MISMATCH`,
+    )
+  })
 })

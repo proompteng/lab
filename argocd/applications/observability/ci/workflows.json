@@ -33,6 +33,20 @@
       "pattern": "^publish-kargo-receipts(?: \\(.*\\))?$"
     }
   ],
+  "aranzal-ci.yml": [
+    {
+      "id": "test",
+      "pattern": "^test(?: \\(.*\\))?$"
+    },
+    {
+      "id": "build",
+      "pattern": "^build(?: \\(.*\\))?$"
+    },
+    {
+      "id": "publish",
+      "pattern": "^publish(?: \\(.*\\))?$"
+    }
+  ],
   "arc-placement-acceptance.yml": [
     {
       "id": "ceph-build",
@@ -113,28 +127,12 @@
       "pattern": "^formal-verification(?: \\(.*\\))?(?: /.*)?$"
     },
     {
-      "id": "pr-checks",
-      "pattern": "^pr-checks(?: \\(.*\\))?(?: /.*)?$"
-    },
-    {
-      "id": "gepa",
-      "pattern": "^gepa(?: \\(.*\\))?$"
-    },
-    {
-      "id": "research",
-      "pattern": "^research(?: \\(.*\\))?$"
-    },
-    {
-      "id": "unit-tests",
-      "pattern": "^unit-tests(?: \\(.*\\))?$"
-    },
-    {
       "id": "market-data-replay",
       "pattern": "^market-data-replay(?: \\(.*\\))?$"
     },
     {
-      "id": "streaming-integration",
-      "pattern": "^streaming-integration(?: \\(.*\\))?$"
+      "id": "ledger-integration",
+      "pattern": "^ledger-integration(?: \\(.*\\))?$"
     },
     {
       "id": "postgres-integration",
@@ -145,12 +143,28 @@
       "pattern": "^archive-integration(?: \\(.*\\))?$"
     },
     {
-      "id": "ledger-integration",
-      "pattern": "^ledger-integration(?: \\(.*\\))?$"
+      "id": "unit-tests",
+      "pattern": "^unit-tests(?: \\(.*\\))?$"
+    },
+    {
+      "id": "pr-checks",
+      "pattern": "^pr-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
       "id": "replay-execution-observer",
       "pattern": "^replay-execution-observer(?: \\(.*\\))?$"
+    },
+    {
+      "id": "streaming-integration",
+      "pattern": "^streaming-integration(?: \\(.*\\))?$"
+    },
+    {
+      "id": "gepa",
+      "pattern": "^gepa(?: \\(.*\\))?$"
+    },
+    {
+      "id": "research",
+      "pattern": "^research(?: \\(.*\\))?$"
     },
     {
       "id": "required",
@@ -465,6 +479,10 @@
     {
       "id": "ofz-pr",
       "pattern": "^Ofz PR authorization(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "aranzal",
+      "pattern": "^Aranzal CI(?: \\(.*\\))?(?: /.*)?$"
     },
     {
       "id": "bayn",

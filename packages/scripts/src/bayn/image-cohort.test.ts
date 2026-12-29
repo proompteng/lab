@@ -106,11 +106,12 @@ test('one cohort publisher prepares all indexes without weakening terminal or di
 })
 
 test('native image jobs prepare only platform tags', () => {
-  expect(workflow.jobs['broker-feed-validation']).toEqual({
+  expect(workflow.jobs['broker-feed-validation']).toMatchObject({
     needs: 'changes',
     if: "needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'",
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
+  expect(workflow.jobs['broker-feed-validation'].concurrency?.['cancel-in-progress']).toBe(true)
   for (const member of imageJobs) {
     const image = workflow.jobs[member]
     expect(image.uses).toBe('./.github/workflows/nix-oci-build-common.yml')
@@ -240,7 +241,10 @@ const runStep = (script: string, directory: string, overrides: Record<string, st
       'bash',
       '-c',
       `
-      bun() { printf '%s\\n' "$*" >> "$CI_CALLS"; }
+      bun() {
+        printf '%s\\n' "$*" >> "$CI_CALLS"
+        if [[ -n "\${FAIL_MEMBER:-}" && "$*" == *"/$FAIL_MEMBER@"* ]]; then return 17; fi
+      }
       crane() {
         local revision="$GITHUB_SHA"
         if [[ "$2" = *"bayn-broker-feed@"* && -n "\${BROKER_SOURCE_OVERRIDE:-}" ]]; then
@@ -289,6 +293,20 @@ test('verifies every source-bound cohort artifact before recording or publishing
       expect(published).toContain(
         `run packages/scripts/src/shared/oci.ts publish-kargo-tag --image registry.ide-newton.ts.net/lab/${member} --reference registry.ide-newton.ts.net/lab/${member}@${digest} --kargo-tag kargo-sha-${source}-run-${runId}`,
       )
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test.each(Object.keys(digests))('a failing %s cannot be masked by a successful sibling', (member) => {
+  const directory = mkdtempSync(join(tmpdir(), 'bayn-cohort-failure-'))
+  try {
+    for (const step of [verify, publish]) {
+      writeFileSync(join(directory, 'calls'), '')
+      expect(runStep(step, directory, { FAIL_MEMBER: member }).exitCode).toBe(17)
+      expect(readFileSync(join(directory, 'calls'), 'utf8').trim().split('\n')).toHaveLength(3)
+      expect(existsSync(join(directory, 'bayn-image-cohort.json'))).toBe(false)
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })

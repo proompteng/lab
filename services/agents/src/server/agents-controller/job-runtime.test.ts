@@ -2695,47 +2695,93 @@ describe('agents controller job-runtime module', () => {
     )
   })
 
-  it('caps RAYON_NUM_THREADS, GOMAXPROCS, and UV_THREADPOOL_SIZE from CPU limits without overriding provider env', async () => {
-    const applied: Record<string, unknown>[] = []
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => {
-        applied.push(resource)
-        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
-      }),
+  const cpuFixture = () => {
+    const { kube, applied } = captureJobManifests()
+    const submit = (resources: Record<string, unknown>, envTemplate: Record<string, string> = {}) =>
+      submitJobRun(
+        kube as never,
+        {
+          metadata: { name: 'cpu-capped', namespace: 'agents', uid: 'uid-cpu' },
+          spec: {
+            workload: { resources },
+          },
+        },
+        { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+        {
+          metadata: { name: 'agy-ultra', namespace: 'agents' },
+          spec: {
+            binary: '/usr/local/bin/agent-runner',
+            envTemplate,
+            adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+          },
+        },
+        { summary: 'Run lint' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+      )
+    const runner = () => {
+      const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+      const [container] = pod.containers as Array<{ env: Array<{ name: string; value?: string }> }>
+      return container
     }
-    await submitJobRun(
-      kube as never,
-      {
-        metadata: { name: 'cpu-capped', namespace: 'agents', uid: 'uid-cpu' },
-        spec: {
-          workload: { resources: { limits: { cpu: '4000m', memory: '8Gi' } } },
-        },
-      },
-      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
-      {
-        metadata: { name: 'agy-ultra', namespace: 'agents' },
-        spec: {
-          binary: '/usr/local/bin/agent-runner',
-          envTemplate: { GOMAXPROCS: '2' },
-          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
-        },
-      },
-      { summary: 'Run lint' },
-      null,
-      'agents',
-      'registry.example/runner:latest',
-      'job',
+    return { submit, runner, applied }
+  }
+
+  it('applies the shared CPU and thread limits to Ultra and respects explicit lower budgets', async () => {
+    const values = parse(
+      readFileSync(new URL('../../../../../argocd/applications/agents/values.yaml', import.meta.url), 'utf8'),
     )
-    const job = applied.find((item) => item.kind === 'Job') as Record<string, unknown>
-    const podSpec = ((job.spec as Record<string, unknown>).template as Record<string, unknown>).spec as Record<
-      string,
-      unknown
-    >
-    const [runner] = podSpec.containers as Array<{ env: Array<{ name: string; value?: string }> }>
-    const envMap = Object.fromEntries(runner.env.map((entry) => [entry.name, entry.value]))
-    expect(envMap.RAYON_NUM_THREADS).toBe('4')
-    expect(envMap.GOMAXPROCS).toBe('2')
-    expect(envMap.UV_THREADPOOL_SIZE).toBe('4')
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', JSON.stringify(values.controller.defaultWorkload.resources))
+    const shared = cpuFixture()
+    await shared.submit({})
+    expect(shared.runner()).toMatchObject({
+      resources: { requests: { cpu: '500m' }, limits: { cpu: '8', memory: '32Gi', 'ephemeral-storage': '48Gi' } },
+    })
+    for (const name of [
+      'OMP_NUM_THREADS',
+      'OPENBLAS_NUM_THREADS',
+      'RAYON_NUM_THREADS',
+      'GOMAXPROCS',
+      'UV_THREADPOOL_SIZE',
+    ]) {
+      expect(shared.runner().env).toContainEqual({ name, value: '8' })
+    }
+
+    const smaller = cpuFixture()
+    await smaller.submit({ limits: { cpu: '4000m', memory: '8Gi' } }, { GOMAXPROCS: '2', OMP_NUM_THREADS: '1' })
+    const { env } = smaller.runner()
+    const envMap = Object.fromEntries(env.map((entry) => [entry.name, entry.value]))
+    expect(Object.keys(envMap)).toHaveLength(env.length)
+    expect(envMap).toMatchObject({
+      RAYON_NUM_THREADS: '4',
+      GOMAXPROCS: '2',
+      UV_THREADPOOL_SIZE: '4',
+      OMP_NUM_THREADS: '1',
+      OPENBLAS_NUM_THREADS: '4',
+    })
+  })
+
+  it('rejects CPU requests above the effective limit before creating launch resources', async () => {
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', JSON.stringify({ limits: { cpu: '8' } }))
+    const invalid = cpuFixture()
+    await expect(invalid.submit({ requests: { cpu: '8001m' } })).rejects.toThrow('CPU request 8001m exceeds limit 8')
+    expect(invalid.applied).toHaveLength(0)
+
+    const larger = cpuFixture()
+    const resources = { requests: { cpu: '12000m' }, limits: { cpu: '12' } }
+    await larger.submit(resources)
+    expect(larger.runner()).toMatchObject({ resources })
+    expect(larger.runner().env).toContainEqual({ name: 'OMP_NUM_THREADS', value: '12' })
+  })
+
+  it.each([undefined, '0'])('omits numerical thread budgets without a positive CPU limit (%s)', async (cpu) => {
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', undefined)
+    const fixture = cpuFixture()
+    await fixture.submit({ limits: { cpu } })
+    const names = fixture.runner().env.map((entry) => entry.name)
+    expect(names).not.toContain('OMP_NUM_THREADS')
+    expect(names).not.toContain('OPENBLAS_NUM_THREADS')
   })
 })

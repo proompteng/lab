@@ -851,7 +851,7 @@ impl MicroVmControlPlane for ControlPlane {
         let value = self
             .guest(&principal, &request.agent_id, "")
             .await?
-            .codex_call("account/read", json!({"refreshToken": true}))
+            .codex_account()
             .await
             .map_err(map_guest_error)?;
         let authenticated = value
@@ -1025,14 +1025,15 @@ impl MicroVmControlPlane for ControlPlane {
     ) -> Result<Response<CodexThread>, Status> {
         let principal = self.authorize(&request, "CreateCodexThread").await?;
         let request = request.into_inner();
-        let options = CodexOptions::parse(request.model, request.reasoning_effort)
-            .map_err(Status::invalid_argument)?;
+        let options =
+            CodexOptions::parse(request.model, request.reasoning_effort, request.fast_mode)
+                .map_err(Status::invalid_argument)?;
         let snapshot = self
             .guest(&principal, &request.agent_id, "")
             .await?
             .codex_call_with_sequence(
                 "thread/start",
-                json!({
+                options.with_speed(json!({
                     "model": options.model,
                     "config": options.thread_config(),
                     "cwd": "/workspace",
@@ -1042,7 +1043,7 @@ impl MicroVmControlPlane for ControlPlane {
                     "sandbox": "danger-full-access",
                     "ephemeral": false,
                     "experimentalRawEvents": false,
-                }),
+                })),
             )
             .await
             .map_err(map_guest_error)?;
@@ -1068,11 +1069,20 @@ impl MicroVmControlPlane for ControlPlane {
         if request.cursor.len() > 4096 || request.cursor.chars().any(char::is_control) {
             return Err(Status::invalid_argument("invalid history cursor"));
         }
+        if let Some(image) = &request.image_item {
+            if !request.cursor.is_empty() {
+                return Err(Status::invalid_argument(
+                    "an image cannot specify a history cursor",
+                ));
+            }
+            validate_codex_id(&image.turn_id)?;
+            validate_codex_id(&image.item_id)?;
+        }
         let (_, guest, access) = self
             .guest_access(&principal, &request.agent_id, &request.thread_id)
             .await?;
         let history = guest
-            .read_codex_thread(&request.thread_id, &request.cursor)
+            .read_codex_thread(&request.thread_id, &request.cursor, request.image_item)
             .await
             .map_err(map_history_error)?;
         access.require().await?;
@@ -1101,8 +1111,12 @@ impl MicroVmControlPlane for ControlPlane {
         validate_codex_operation(&request.operation_id)?;
         validate_codex_id(&request.thread_id)?;
         validate_codex_message(&request.text, &request.images)?;
-        CodexOptions::parse(request.model.clone(), request.reasoning_effort.clone())
-            .map_err(Status::invalid_argument)?;
+        CodexOptions::parse(
+            request.model.clone(),
+            request.reasoning_effort.clone(),
+            request.fast_mode,
+        )
+        .map_err(Status::invalid_argument)?;
         self.agent_access(&principal, &request.agent_id, &request.operation_id)
             .await?;
         let input = crate::runs::Input {
@@ -1112,6 +1126,7 @@ impl MicroVmControlPlane for ControlPlane {
             text: request.text.clone(),
             model: request.model.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
+            fast_mode: request.fast_mode,
             images: request
                 .images
                 .iter()
@@ -2921,12 +2936,20 @@ fn created_terminal_cleanup_id(error: &GuestError) -> Option<&str> {
 }
 
 fn map_history_error(error: GuestError) -> Status {
-    if let GuestError::ResponseTooLarge(limit) = error {
-        metrics::global().record_guest_failure();
-        tracing::warn!(limit, "Codex history exceeded its byte limit");
-        return Status::resource_exhausted("Conversation history exceeded its byte limit");
+    match error {
+        GuestError::ResponseTooLarge(limit) => {
+            tracing::warn!(limit, "Codex history exceeded its byte limit");
+        }
+        GuestError::Api {
+            status: reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            ..
+        } => {
+            tracing::warn!("A single Codex history item exceeded the guest limit");
+        }
+        other => return map_guest_error(other),
     }
-    map_guest_error(error)
+    metrics::global().record_guest_failure();
+    Status::resource_exhausted("Conversation history exceeded its byte limit")
 }
 
 fn map_guest_error(error: GuestError) -> Status {
@@ -3152,6 +3175,7 @@ pub(crate) mod tests {
                                     agent_id: "agent-current".into(),
                                     thread_id: "thread-current".into(),
                                     cursor: String::new(),
+                                    image_item: None,
                                 },
                                 &principal,
                                 &path,
@@ -3882,6 +3906,12 @@ pub(crate) mod tests {
     #[test]
     fn oversized_history_is_a_permanent_limit_error() {
         let status = map_history_error(GuestError::ResponseTooLarge(64 << 20));
+        let single_item = map_history_error(GuestError::Api {
+            status: reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            message: "Over the guest limit".into(),
+        });
+        assert_eq!(single_item.code(), status.code());
+        assert_eq!(single_item.message(), status.message());
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert_eq!(
             status.message(),

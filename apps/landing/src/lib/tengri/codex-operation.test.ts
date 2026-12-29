@@ -30,16 +30,16 @@ test('an ambiguous retry retains the original model settings without rotating it
     'submission',
     input,
     '',
-    { model: 'first', reasoningEffort: 'high' },
+    { model: 'first', reasoningEffort: 'high', fastMode: true },
     storage,
   )
   const retry = await prepareCodexOperation(
     'submission',
     input,
     'accepted-turn',
-    { model: 'second', reasoningEffort: 'low' },
+    { model: 'second', reasoningEffort: 'low', fastMode: false },
     storage,
   )
   expect(retry).toEqual(operation)
-  expect(retry.options).toEqual({ model: 'first', reasoningEffort: 'high' })
+  expect(retry.options).toEqual({ model: 'first', reasoningEffort: 'high', fastMode: true })
 })

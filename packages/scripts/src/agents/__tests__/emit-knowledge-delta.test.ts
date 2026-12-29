@@ -114,11 +114,12 @@ describe('knowledge delta preflight', () => {
 describe('knowledge delta saved SQL', () => {
   let postgres: Awaited<ReturnType<typeof createAgentsOntologySchema>> | undefined
   let sqlSchema: OntologySqlSchema | undefined
+  // Cold PGlite startup and all Agents migrations can exceed five seconds on parallel CI workers.
   beforeAll(async () => {
     postgres = await createAgentsOntologySchema()
     await postgres.exec('SET default_transaction_read_only = on')
     sqlSchema = await describeAgentsOntologySchema(postgres)
-  })
+  }, 15_000)
   afterAll(async () => {
     await postgres?.close()
   })

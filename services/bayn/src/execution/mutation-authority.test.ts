@@ -185,13 +185,14 @@ const identity = (environment: BrokerEnvironment) =>
 const persistedGrantRecord = (
   limits: ExecutionCapitalLimits = defaultLimits,
   environment: BrokerEnvironment = BrokerEnvironment.Live,
+  grantStrategy: ExecutionStrategyIdentity = strategy,
 ) =>
   Result.getOrThrow(
     makeCapitalGrantRecord({
       schemaVersion: 'bayn.capital-grant.v2',
       brokerIdentity: identity(environment),
       authorityGenerationHash,
-      strategy,
+      strategy: grantStrategy,
       limits,
       validFrom: '2026-07-28T07:00:00.000Z',
       validUntil: '2026-07-28T09:00:00.000Z',
@@ -203,12 +204,13 @@ const persistedGrantRecord = (
 const mutationAuthority = (
   environment: BrokerEnvironment,
   capitalAuthority: GrantedCapitalAuthority,
+  grantStrategy: ExecutionStrategyIdentity = strategy,
 ): MutationExecutionAuthority => {
   const constructed = makeExecutionAuthority({
     brokerIdentity: identity(environment),
     brokerAccess: BrokerAccess.Mutation,
     capitalAuthority,
-    strategy,
+    strategy: grantStrategy,
     observedAt: activeAt,
   })
   if (Result.isFailure(constructed) || constructed.success.brokerAccess !== BrokerAccess.Mutation) {
@@ -391,6 +393,7 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
           observedAt,
           {
             closeOnly: input.closeOnly ?? false,
+            hardCloseLimits: freshAuthority.success.capitalAuthority.persistedGrant.grant.limits,
             maximumCryptoEntryTakerFeeBps:
               input.maximumCryptoEntryTakerFeeBps === undefined ? 25 : input.maximumCryptoEntryTakerFeeBps,
             maxBrokerStateAgeMs: 300_000,
@@ -398,6 +401,7 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
             currentDailyTradedNotionalMicros: input.currentDailyTradedNotionalMicros ?? '0',
             maxDailyTradedNotionalMicros:
               input.maxDailyTradedNotionalMicros === undefined ? '1000000000' : input.maxDailyTradedNotionalMicros,
+            dayStartEquityMicros: '1000000000',
             peakEquityMicros: input.peakEquityMicros ?? '1000000000',
             maxDrawdownMicros: input.maxDrawdownMicros ?? '1000000000',
           },
@@ -422,6 +426,7 @@ const failureTag = (exit: Awaited<ReturnType<typeof runLiveSubmit>>['exit']): st
 
 test.each([
   'eligible',
+  'covered-long',
   'borrow-revoked',
   'shorting-disabled',
   'configuration-disabled',
@@ -442,7 +447,11 @@ test.each([
   const refreshAccount =
     scenario === 'fresh-account-with-older-projection' || scenario === 'cash-changed-after-projection'
   const projectedAt = refreshAccount ? '2026-07-28T14:29:27.976Z' : scenario === 'stale-account' ? stale : at
-  const expectedSubmit = scenario === 'eligible' || scenario === 'fresh-account-with-older-projection' || covering
+  const expectedSubmit =
+    scenario === 'eligible' ||
+    scenario === 'covered-long' ||
+    scenario === 'fresh-account-with-older-projection' ||
+    covering
   const observed = await runLiveSubmit({
     environment: BrokerEnvironment.Sandbox,
     grant,
@@ -488,6 +497,41 @@ test.each([
         scenario === 'stale-asset' ? stale : at,
       ),
     ),
+    ...(scenario === 'covered-long'
+      ? {
+          positions: [position({ symbol: 'NVDA', observedAt: at })],
+          maxNetExposureMicros: '100000000',
+          openOrders: [
+            order(
+              {
+                symbol: 'NVDA',
+                side: BrokerOrderSide.Sell,
+                brokerOrderId: 'profit',
+                parentBrokerOrderId: 'parent',
+                orderType: BrokerOrderType.Limit,
+                limitPriceMicros: '115000000',
+                observedAt: at,
+              },
+              ['notionalMicros'],
+            ),
+            order(
+              {
+                symbol: 'NVDA',
+                side: BrokerOrderSide.Sell,
+                brokerOrderId: 'stop',
+                clientOrderId: 'stop',
+                parentBrokerOrderId: 'parent',
+                orderType: BrokerOrderType.StopLimit,
+                status: OrderStatus.Held,
+                stopPriceMicros: '98000000',
+                limitPriceMicros: '97000000',
+                observedAt: at,
+              },
+              ['notionalMicros'],
+            ),
+          ],
+        }
+      : {}),
     ...(covering
       ? {
           positions: [
@@ -955,6 +999,56 @@ describe('final broker mutation authority', () => {
     expect(observed.submits).toBe(0)
   })
 
+  test.each([false, true])(
+    'a covered short closes to flat at any exit price without consuming extra buying power (OCO=%s)',
+    async (oco) => {
+      const held = position({
+        symbol: 'NVDA',
+        side: PositionSide.Short,
+        quantityAtoms: '-1000000000',
+        marketValueMicros: '-100000000',
+        costBasisMicros: '-100000000',
+      })
+      const profit = order(
+        {
+          symbol: held.symbol,
+          brokerOrderId: 'tp',
+          orderType: BrokerOrderType.Limit,
+          ...(oco ? { orderClass: OrderClass.OneCancelsOther } : { parentBrokerOrderId: 'parent' }),
+          limitPriceMicros: '85000000',
+        },
+        ['notionalMicros'],
+      )
+      const stop = order(
+        {
+          symbol: held.symbol,
+          brokerOrderId: 'sl',
+          clientOrderId: 'stop',
+          orderType: BrokerOrderType.StopLimit,
+          parentBrokerOrderId: oco ? 'tp' : 'parent',
+          status: OrderStatus.Held,
+          limitPriceMicros: '103000000',
+          stopPriceMicros: '102000000',
+        },
+        ['notionalMicros'],
+      )
+      const input = {
+        environment: BrokerEnvironment.Sandbox,
+        brokerAccount: account({ buyingPowerMicros: '100000000', shortingEnabled: true }),
+        assetOverrides: { equityShort: { marginable: true, shortable: true, easyToBorrow: true } },
+        positions: [held],
+        openOrders: [profit, stop],
+        maxNetExposureMicros: '100000000',
+      }
+      expect((await runLiveSubmit(input)).submits).toBe(1)
+      const aboveCap = await runLiveSubmit({ ...input, maxNetExposureMicros: '99999999' })
+      expect(failureTag(aboveCap.exit)).toBe('NetExposureLimitExceeded')
+      expect(aboveCap.submits).toBe(0)
+      const noFunding = await runLiveSubmit({ ...input, brokerAccount: account({ buyingPowerMicros: '99999999' }) })
+      expect(failureTag(noFunding.exit)).toBe('BuyingPowerExceeded')
+    },
+  )
+
   test('keeps a reducing sell eligible when refreshed broker buying power is exhausted', async () => {
     const observed = await runLiveSubmit({
       brokerAccount: account({ buyingPowerMicros: '0' }),
@@ -1009,8 +1103,7 @@ describe('final broker mutation authority', () => {
   })
 
   test('keeps a gross-reducing hard close eligible for a mixed-sign account above ordinary caps', async () => {
-    const observed = await runLiveSubmit({
-      grant: persistedGrantRecord({ ...defaultLimits, maxOrderNotionalMicros: '99999999' }),
+    const close: ScenarioInput = {
       brokerAccount: account({
         buyingPowerMicros: '0',
         equityMicros: '899999999',
@@ -1035,10 +1128,21 @@ describe('final broker mutation authority', () => {
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '100000000',
       closeOnly: true,
-    })
-
-    expect(observed.exit._tag).toBe('Success')
-    expect(observed.submits).toBe(1)
+    }
+    const submit = (maxOrderNotionalMicros: string, maxDailyLossMicros: string) =>
+      runLiveSubmit({
+        ...close,
+        grant: persistedGrantRecord({ ...defaultLimits, maxOrderNotionalMicros, maxDailyLossMicros }),
+      })
+    const overOrder = await submit('99999999', '100000000')
+    expect(failureTag(overOrder.exit)).toBe('OrderNotionalLimitExceeded')
+    expect(overOrder.submits).toBe(0)
+    const overLoss = await submit('100000000', '100000000')
+    expect(failureTag(overLoss.exit)).toBe('DailyLossLimitExceeded')
+    expect(overLoss.submits).toBe(0)
+    const atGrant = await submit('100000000', '100000001')
+    expect(atGrant.exit._tag).toBe('Success')
+    expect(atGrant.submits).toBe(1)
   })
 
   test('keeps a gross-reducing hedge close eligible when temporary net exposure exceeds the cap', async () => {
@@ -1069,6 +1173,46 @@ describe('final broker mutation authority', () => {
     expect(observed.exit._tag).toBe('Success')
     expect(observed.submits).toBe(1)
   })
+
+  test.each([OrderSide.Sell, OrderSide.Buy])(
+    'a %s close preserves every possible fill of a pending partial exit',
+    async (side) => {
+      const covering = side === OrderSide.Buy
+      const pending = order(
+        {
+          side: covering ? BrokerOrderSide.Buy : BrokerOrderSide.Sell,
+          orderType: BrokerOrderType.Limit,
+          quantityAtoms: '2000000000',
+          filledQuantityAtoms: '1000000000',
+          status: OrderStatus.PartiallyFilled,
+          limitPriceMicros: '110000000',
+        },
+        ['notionalMicros'],
+      )
+      const submit = (shares: bigint) =>
+        runLiveSubmit({
+          closeOnly: true,
+          positions: [
+            position({
+              side: covering ? PositionSide.Short : PositionSide.Long,
+              quantityAtoms: covering ? '-2000000000' : '2000000000',
+              marketPriceMicros: '40000000',
+              marketValueMicros: covering ? '-80000000' : '80000000',
+            }),
+          ],
+          openOrders: [pending],
+          proposedIntent: intent({
+            side,
+            quantityAtoms: (shares * 1_000_000_000n).toString(),
+            notionalLimitMicros: (shares * 100_000_000n).toString(),
+          }),
+        })
+      expect((await submit(1n)).submits).toBe(1)
+      const overshoot = await submit(2n)
+      expect(failureTag(overshoot.exit)).toBe('CloseOnlyOrderNotReducing')
+      expect(overshoot.submits).toBe(0)
+    },
+  )
 
   test('rejects a close-only buy that is not a strictly reducing short cover', async () => {
     const observed = await runLiveSubmit({
@@ -1657,6 +1801,7 @@ test.each(['Bracket', 'Oco'] as const)('final capital limits reserve every order
       maxNetExposureMicros: '1000000000',
       currentDailyTradedNotionalMicros: '0',
       maxDailyTradedNotionalMicros: '1000000000',
+      dayStartEquityMicros: '1000000000',
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '1000000000',
     },
@@ -1711,6 +1856,7 @@ test('multi-leg openingShort allows co-held positions on other symbols while sti
     maxNetExposureMicros: '1000000000',
     currentDailyTradedNotionalMicros: '0',
     maxDailyTradedNotionalMicros: null,
+    dayStartEquityMicros: '1000000000',
     peakEquityMicros: '1000000000',
     maxDrawdownMicros: '1000000000',
   } as const
@@ -1816,6 +1962,7 @@ test('OCO child legs sharing parentBrokerOrderId are grouped instead of double-c
       maxNetExposureMicros: '1000000000',
       currentDailyTradedNotionalMicros: '0',
       maxDailyTradedNotionalMicros: null,
+      dayStartEquityMicros: '1000000000',
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '1000000000',
     },
@@ -1865,6 +2012,7 @@ test('validateExecutionBrokerSubmitSnapshot rejects native equity protection aft
     maxNetExposureMicros: '1000000000',
     currentDailyTradedNotionalMicros: '0',
     maxDailyTradedNotionalMicros: '1000000000',
+    dayStartEquityMicros: '4000000000',
     peakEquityMicros: '4000000000',
     maxDrawdownMicros: '1000000000',
     maximumCryptoEntryTakerFeeBps: null,
@@ -1941,4 +2089,228 @@ test('validateExecutionBrokerSubmitSnapshot rejects native equity protection aft
     { ...commonContext, closeOnly: true },
   )
   expect(allowedClose).toMatchObject({ _tag: 'Success' })
+})
+
+describe('Jev concurrent entry loss budget at the broker fence', () => {
+  const jev = { ...strategy, name: 'jev', parameterSchemaVersion: 'bayn.jev.protocol.v59' }
+  const authority = mutationAuthority(
+    BrokerEnvironment.Sandbox,
+    grantedCapitalAuthority(persistedGrantRecord(defaultLimits, BrokerEnvironment.Sandbox, jev)),
+    jev,
+  )
+  const bracket = intent({
+    symbol: 'MU',
+    strategyName: jev.name,
+    protection: {
+      _tag: 'Bracket',
+      profitLimitPriceMicros: '115000000',
+      stopPriceMicros: '99000000',
+      stopLimitPriceMicros: '98000000',
+    },
+  })
+  const stop = order(
+    {
+      brokerOrderId: 'protect',
+      parentBrokerOrderId: 'entry',
+      orderClass: OrderClass.Bracket,
+      orderType: BrokerOrderType.StopLimit,
+      side: BrokerOrderSide.Sell,
+      status: OrderStatus.Held,
+      stopPriceMicros: '96000000',
+      limitPriceMicros: '95000000',
+    },
+    ['notionalMicros'],
+  )
+  const profit = order(
+    {
+      brokerOrderId: 'target',
+      parentBrokerOrderId: 'entry',
+      orderClass: OrderClass.Bracket,
+      orderType: BrokerOrderType.Limit,
+      side: BrokerOrderSide.Sell,
+      limitPriceMicros: '140000000',
+    },
+    ['notionalMicros'],
+  )
+  const check = (
+    held: Position[],
+    orders: Order[],
+    balances: Partial<Account> = {},
+    peak = '1000000000',
+    proposed = bracket,
+    closeOnly = false,
+    dayStartEquityMicros: string | null = '1000000000',
+  ) =>
+    validateExecutionCapitalLimits(
+      authority,
+      defaultLimits,
+      proposed,
+      { account: account(balances), positions: held, openOrders: orders },
+      BigInt(proposed.notionalLimitMicros),
+      BigInt(proposed.notionalLimitMicros),
+      new Map(
+        orders.map((o) => [
+          o.brokerOrderId,
+          (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
+        ]),
+      ),
+      {
+        closeOnly,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '1000000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros,
+        peakEquityMicros: peak,
+        maxDrawdownMicros: '200000000',
+      },
+    )
+  test('reserves the current mark through the stop limit, including unrealized gains, exactly once', () => {
+    // $1,000 equity × 375 bp = $37.50. At a $130.50 mark the held leg risks $35.50 and MU risks $2.
+    const held = (mark: string) =>
+      position({
+        marketPriceMicros: mark,
+        marketValueMicros: mark,
+        unrealizedPnlMicros: (BigInt(mark) - 100_000_000n).toString(),
+      })
+    expect(Result.isSuccess(check([held('130500000')], [profit, stop]))).toBe(true)
+    expect(check([held('130500001')], [stop, profit])).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'open',
+        remainingMicros: '37500000',
+        projectedMicros: '37500001',
+      },
+    })
+  })
+  test('checks the tighter remaining daily loss and high-water drawdown without double charging unrealized losses', () => {
+    const held = position({
+      marketPriceMicros: '98000000',
+      marketValueMicros: '98000000',
+      unrealizedPnlMicros: '-2000000',
+    })
+    const orders = [profit, stop]
+    expect(Result.isSuccess(check([held], orders, { lastEquityMicros: '1095000000' }, '1195000000'))).toBe(true)
+    for (const [lastEquityMicros, peak, budget] of [
+      ['1095000001', '1195000000', 'daily'],
+      ['1095000000', '1195000001', 'drawdown'],
+    ] as const)
+      expect(check([held], orders, { lastEquityMicros }, peak)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'ProjectedEntryRiskExceeded', budget, remainingMicros: '4999999', projectedMicros: '5000000' },
+      })
+  })
+  test('uses the tighter of session opening equity and broker prior close only for new risk', () => {
+    const admit = (opening: string | null) => check([], [], {}, '1100000000', bracket, false, opening)
+    expect(Result.isSuccess(admit('1098000000'))).toBe(true)
+    expect(admit('1098000001')).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'daily',
+        remainingMicros: '1999999',
+        projectedMicros: '2000000',
+      },
+    })
+    expect(admit(null)).toMatchObject({ _tag: 'Failure', failure: { _tag: 'EntryProtectionUnverified' } })
+    const close = intent({ strategyName: jev.name, side: OrderSide.Sell })
+    expect(Result.isSuccess(check([position()], [], {}, '1000000000', close, true, null))).toBe(true)
+  })
+  test('mirrors the remaining distance for short exposures and rejects crossed stops', () => {
+    const held = position({
+      side: PositionSide.Short,
+      quantityAtoms: '-1000000000',
+      marketValueMicros: '-100000000',
+      costBasisMicros: '-100000000',
+    })
+    const buy = { ...stop, side: BrokerOrderSide.Buy, stopPriceMicros: '104000000', limitPriceMicros: '105000000' }
+    const pair = { ...profit, side: BrokerOrderSide.Buy, limitPriceMicros: '85000000' }
+    const short = intent({
+      symbol: 'MU',
+      strategyName: jev.name,
+      side: OrderSide.Sell,
+      protection: {
+        _tag: 'EquityShortBracket',
+        stopPriceMicros: '101000000',
+        stopLimitPriceMicros: '102000000',
+        profitLimitPriceMicros: '85000000',
+      },
+    })
+    expect(Result.isSuccess(check([held], [buy, pair], {}, '1193000000', short))).toBe(true)
+    expect(check([held], [buy, pair], {}, '1193000001', short)).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'drawdown', projectedMicros: '7000000' },
+    })
+    expect(check([held], [{ ...buy, stopPriceMicros: '106000000' }, pair])).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified' },
+    })
+  })
+  test('an unfilled or partial buy cannot spend the same remaining loss budget twice', () => {
+    const pending = order(
+      {
+        brokerOrderId: 'opening',
+        symbol: 'NVDA',
+        side: BrokerOrderSide.Buy,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Simple,
+        limitPriceMicros: '100000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    for (const opening of [
+      pending,
+      { ...pending, status: OrderStatus.PartiallyFilled, filledQuantityAtoms: '500000000' },
+    ]) {
+      expect(check([], [opening], {}, '1198000000')).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'NVDA' },
+      })
+    }
+    const activeStop = { ...stop, status: OrderStatus.New }
+    expect(Result.isSuccess(check([position()], [activeStop]))).toBe(true)
+    expect(check([position()], [activeStop, { ...pending, symbol: stop.symbol }])).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: stop.symbol },
+    })
+  })
+
+  test('unknown protection and through-limit marks cannot free new entry capacity', () => {
+    for (const orders of [
+      [],
+      [profit],
+      [stop],
+      [profit, { ...stop, status: OrderStatus.PendingCancel }],
+      [{ ...profit, status: OrderStatus.PendingCancel }, stop],
+      [
+        { ...stop, status: OrderStatus.New },
+        { ...stop, status: OrderStatus.New, brokerOrderId: 'another-stop' },
+      ],
+
+      [profit, { ...stop, filledQuantityAtoms: '1' }],
+    ]) {
+      expect(check([position()], orders)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'AMD' },
+      })
+    }
+    expect(
+      check([position({ marketPriceMicros: '94000000', marketValueMicros: '94000000' })], [profit, stop]),
+    ).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: 'AMD' },
+    })
+    for (const orders of [
+      [{ ...profit, parentBrokerOrderId: 'other' }, stop],
+      [profit, { ...stop, quantityAtoms: '1000000001' }],
+    ]) {
+      expect(check([position()], orders)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'PendingSellUncovered', symbol: 'AMD' },
+      })
+    }
+    const close = intent({ strategyName: jev.name, side: OrderSide.Sell })
+    expect(Result.isSuccess(check([position()], [], {}, '1000000000', close, true))).toBe(true)
+  })
 })

@@ -13,7 +13,11 @@ import {
   auditRuntimeIssue,
   readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
-import { readExecutionQuality, readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
+import {
+  readClosedDayFeeDebit,
+  readExecutionQuality,
+  readOvernightCash,
+} from '@/tools/reports/scorecard/execution-quality-postgres'
 import {
   buildScorecard,
   renderScorecardJson,
@@ -197,6 +201,15 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const executionQuality = yield* readExecutionQuality(sql, date, account)
       const clock = clocks.get(date)
       const overnightCash = yield* readOvernightCash(sql, date, account, clock?.nextOpen ?? null)
+      const session = validated.sessions[0]
+      const closedDayFees =
+        shadows?.openingCapture?.status === 'CLOSED' &&
+        shadows.openingCapture.sessionDate === date &&
+        session?.calendar === null &&
+        session.openingEquityMicros !== null &&
+        overnightCash !== null
+          ? yield* readClosedDayFeeDebit(sql, account, date, session.openingEquityMicros, overnightCash.reconciledAt)
+          : null
       const cuts =
         shadows !== undefined && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
       const diagnostics =
@@ -211,7 +224,15 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
                 clock?.strategyProtocol ?? null,
               ),
             }
-      return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts, ...diagnostics }
+      return {
+        input: validated,
+        executionQuality,
+        overnightCash,
+        clocks: clock,
+        ...cuts,
+        ...diagnostics,
+        ...(closedDayFees === null ? {} : { closedDayFees }),
+      }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -247,7 +268,8 @@ export const readPaperDay = (session?: string, shadows?: DailyShadows) =>
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
-    if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
+    const issue = auditRuntimeIssue()
+    if (issue !== null) return yield* scorecardError(issue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
     const audit = yield* readStandbyAudit(fs, intradayAccountId, date, shadows)
     return { ...audit, daily: { intradayAccountId, date, strategyProtocol: audit.clocks?.strategyProtocol ?? null } }

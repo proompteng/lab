@@ -30,6 +30,7 @@ import {
 } from './coordinator-decisions'
 import { IntentStore, type IntentStoreError, type StoredIntent } from './intents/domain'
 import {
+  MutationEventType,
   MutationStore,
   MutationStoreError,
   type ExpiredEntryCancellationAdmission,
@@ -527,6 +528,19 @@ const persistRecoveryDecision = (
       )
     : Effect.succeed(current)
 
+const recoveryPreservesBrokerObservation = (
+  operation: MutationOperation,
+  interrupted: MutationEvent,
+  decision: RecoveryPersistenceDecision,
+): boolean =>
+  operation === MutationOperation.Submit &&
+  interrupted.eventType === MutationEventType.SubmitAccepted &&
+  decision._tag === 'RecoveryFound' &&
+  decision.terminalOutcome !== undefined &&
+  decision.order !== undefined &&
+  decision.order.updatedAt !== undefined &&
+  (decision.order.legs ?? []).every((leg) => leg.updatedAt !== undefined)
+
 const recoverAtBroker = (
   services: RecoveryServices,
   stored: StoredIntent,
@@ -548,7 +562,11 @@ const recoverAtBroker = (
       onSuccess: (result) =>
         Effect.gen(function* () {
           const decision = decideRecoverySuccess(stored.intent, operation, interrupted, result, submitted)
-          if (decision._tag === 'RecoveryFound' && recoveryObservationRequiresPersistence(interrupted, decision))
+          if (
+            decision._tag === 'RecoveryFound' &&
+            recoveryObservationRequiresPersistence(interrupted, decision) &&
+            !recoveryPreservesBrokerObservation(operation, interrupted, decision)
+          )
             yield* services.broker.projection?.withMutation(Effect.void) ?? Effect.void
           return yield* persistRecoveryDecision(
             services,

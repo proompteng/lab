@@ -96,7 +96,7 @@ jobs:
           path: services/bayn/formal/.lake/bayn-proof-scope.json
           if-no-files-found: ignore
   tla:
-    runs-on: ubuntu-latest
+    runs-on: arc-amd64
     timeout-minutes: 15
     env:
       TEMURIN_VERSION: 21.0.9

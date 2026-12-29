@@ -1,6 +1,6 @@
 import { Schema } from 'effect'
 
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
@@ -74,6 +74,8 @@ export enum EntrySkipReason {
   ShortIneligible = 'SHORT_INELIGIBLE',
   PostStopCooldown = 'POST_STOP_COOLDOWN',
   ClusterCap = 'CLUSTER_CAP',
+  SourceNotReady = 'SOURCE_NOT_READY',
+  SourceStale = 'SOURCE_STALE',
   QuoteDrift = 'QUOTE_DRIFT',
   SpreadGate = 'SPREAD_GATE',
   DisplayedSize = 'DISPLAYED_SIZE',
@@ -108,7 +110,33 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
+  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
+  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
+  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
+
+export const EvidenceDriftShadowCandidateIdSchema = Schema.Literals([
+  'jev-v59-evidence-drift-p2-reversal.v1',
+  'jev-composite-reversal-drift.v1',
+])
+export const EvidenceDriftRejectionKindSchema = Schema.Literals([
+  'POST_OBSERVATION_CHASE',
+  'POST_OBSERVATION_REVERSAL',
+  'SIGNAL_BAR_REVERSAL',
+])
+export const EvidenceDriftAnchorKindSchema = Schema.Literals(['tight-quote-midpoint', 'fresh-trade'])
+export const EntryEvidenceDriftShadowSchema = Schema.Struct({
+  candidateId: EvidenceDriftShadowCandidateIdSchema,
+  policyHash: Id,
+  comparisonHash: Id,
+  admitted: Schema.Boolean,
+  rejectionKind: Schema.NullOr(EvidenceDriftRejectionKindSchema),
+  rejectedSymbol: Schema.NullOr(SymbolSchema),
+  observationAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
+  pricingAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
+  originatingSignalMinute: Schema.NullOr(Count),
+})
+export type EntryEvidenceDriftShadow = typeof EntryEvidenceDriftShadowSchema.Type
 
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
@@ -127,6 +155,12 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
+  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
+  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
+  intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
+  riskExpiresAt: Schema.optionalKey(At),
+  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,
@@ -214,6 +248,7 @@ export const MarketEvidence = Schema.Struct({
     Schema.Struct({
       symbol: SymbolSchema,
       at: UtcSourceTimestampSchema,
+      ingestedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
       feed: Feed,
       bidMicros: Price,
       askMicros: Price,
@@ -242,6 +277,10 @@ export const MarketEvidence = Schema.Struct({
     }),
   ),
 })
+
+export const quoteArrival = (quote?: typeof MarketEvidence.fields.quotes.value.Type) =>
+  quote?.ingestedAt != null && atOrBefore(quote.at, quote.ingestedAt) ? quote.ingestedAt : null
+
 const Controller = Schema.Struct({
   id: Id,
   at: At,

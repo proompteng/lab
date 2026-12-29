@@ -282,6 +282,30 @@ describe('durable broker activity owner', () => {
     expect(h.deliveries).toEqual([])
   })
 
+  test('rejects mismatched heartbeat with 409 without retrying or reconciling', async () => {
+    const heartbeat: BrokerActivityHeartbeat = {
+      _tag: 'Heartbeat',
+      schemaVersion: brokerActivityVersion,
+      eventId: '4'.repeat(64),
+      session: event.session,
+      receivedAt: at,
+      cursor: event.sourceEventId,
+    }
+    let heartbeatCalls = 0
+    const h = harness(true, heartbeat, undefined, {
+      heartbeat: async () => {
+        heartbeatCalls += 1
+        return { _tag: 'HeartbeatConflict', eventId: heartbeat.eventId }
+      },
+    })
+    expect(await h.heartbeat(h.context, heartbeat).catch((error: unknown) => error)).toMatchObject({
+      code: 409,
+      message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+    })
+    expect(heartbeatCalls).toBe(1)
+    expect(h.deliveries).toEqual([])
+  })
+
   test('keeps clean range completion separate from liveness and attaches heartbeat activity evidence only when complete', async () => {
     const replayFromId = '00000000000000000000000000'
     const replayUntilId = '00000000000000000000000009'

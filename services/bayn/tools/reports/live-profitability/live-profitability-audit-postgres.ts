@@ -1,9 +1,22 @@
+import { existsSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import type { PgClient } from '@effect/sql-pg'
-import { Data, Effect, Result, Schema } from 'effect'
+import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
+import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { checkPinnedChartPngRuntime } from '@/src/jev/chart-runtime'
+import {
+  JevPositionMarkSchema,
+  JevProtectionExitOriginSchema,
+  RetainedAutonomousCyclePassObservationSchema,
+  JevPositionMarksSchema,
+  type JevPositionMark,
+} from '@/src/cycle/runner/pass-observation'
 import { equityClockSession } from '@/src/equity-hours'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
@@ -21,12 +34,24 @@ import {
   JevSourceExclusion,
   usablePreparedJevBatchInferences,
 } from '@/src/jev/batch'
+import {
+  decideJevEntryWithPostInferencePolicy,
+  decideJevEntryWithPostInferencePolicyFromSource,
+  type VerifiedJevDecisionEvidence,
+} from '@/src/jev/decision'
 import { entryCapacity } from '@/src/jev/entry-capacity'
+import {
+  compositeReversalDriftShadowCandidate,
+  v59EvidenceDriftP2ReversalShadowCandidate,
+} from '@/src/jev/entry-invalidation'
 import { entryInferenceAvailableAt } from '@/src/jev/evidence'
+import { isJevProtocolV58, isJevProtocolV59 } from '@/src/jev/protocol-features'
 import { JevResolutionStatus } from '@/src/jev/resolution'
+import { JevExitReason, jevMaximumHoldSchedule, type JevExitTargetMaterial } from '@/src/jev/exit'
 import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from '@/src/jev/protocol-schema'
+import { compareJevEntryWithEvidenceShadow, type JevEntryEvidenceShadowComparison } from '@/src/jev/runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
 import { reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
 import {
@@ -48,10 +73,20 @@ import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
-import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
-import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
+import {
+  StrictNonEmptyStringSchema,
+  UtcInstantSchema,
+  UtcSourceTimestampSchema,
+  strictParseOptions,
+} from '@/src/schemas'
+import {
+  decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence,
+  isSnapshotExecutionMarketDataBinding,
+  reconstructBoundIntradaySnapshot,
+} from '@/src/shadow-decision-contract'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { isIntradayAlphaTarget, type ProtectedEntryTarget } from '@/src/strategy/runtime-decision'
 import {
   planXenonProtectiveBracket,
   usdToMicros,
@@ -59,24 +94,34 @@ import {
 } from '@/src/strategy/xenon-intraday-core/signals'
 import {
   AuditInput,
+  quoteArrival,
+  before,
   EntrySkipReason,
   jevAuditSleeve,
   type AuditJevEvaluation,
+  type AuditFill,
+  type AuditOrder,
   type AuditSkippedEntry,
+  type EntryEvidenceDriftShadow,
 } from '@/tools/reports/live-profitability/evidence'
 import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 // A different deflate implementation changes chart bytes and leaves verified trades unattributed.
-export const auditRuntimeIssue =
-  process.versions['bun'] !== undefined || process.config.variables['node_shared_zlib'] !== true
+export const auditRuntimeIssue = (): string | null => {
+  const probe = checkPinnedChartPngRuntime()
+  if (Result.isFailure(probe)) return probe.failure.message
+  const { runtime } = probe.success
+  return runtime.bun !== undefined || runtime.sharedZlib !== true
     ? 'Run the database audit with Bayn’s pinned Nix Node and shared zlib to verify production chart receipts.'
     : null
+}
 
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
 const Entry = Session.fields.entries.value
 const TimedFill = Schema.Struct({
   ...Session.fields.fills.value.fields,
+  observedAt: UtcSourceTimestampSchema,
   availableAt: Schema.NullOr(Session.fields.fills.value.fields.at),
 })
 const Id = StrictNonEmptyStringSchema
@@ -112,9 +157,12 @@ const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_jso
   if (isXenonV59(document)) {
     const program = jevProgramForHash(document.bindings.strategyProtocolHash)
     if (program === undefined) return undefined
-    return Result.getOrUndefined(decodeRegisteredJevExecutionDecisionDocument(document, program.protocol))
+    const verified = decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence(document, program.protocol)
+    return Result.isSuccess(verified) ? verified.success : undefined
   }
-  return verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]?.document
+  const verified = verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]
+    ?.document
+  return verified === undefined ? undefined : { document: verified, verifiedJevEvidence: undefined }
 }
 
 const ControllerRef = Schema.Struct({ id: Id, version: Id })
@@ -124,6 +172,8 @@ const ControllerRow = Schema.Struct({
   id: nullableId,
   at: Schema.NullOr(ControllerPass.fields.at),
   observation: ControllerRef,
+  positionEvidence: Schema.Unknown,
+  originEvidence: Schema.Unknown,
   expectedSession: Session.fields.expectedSession,
   inWindow: Schema.Boolean,
 })
@@ -132,6 +182,8 @@ const StoredOrder = Schema.Struct({
   intentId: nullableId,
   strategyDecisionHash: nullableId,
   protectionEntryHash: nullableId,
+  intentCreatedAt: Schema.NullOr(UtcSourceTimestampSchema),
+  canceledObservedAt: Schema.NullOr(UtcSourceTimestampSchema),
   submitStartedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
   brokerAckAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
 })
@@ -146,16 +198,29 @@ type Calendar = NonNullable<typeof Calendar.Type>
 class AuditScopeError extends Data.TaggedError('AuditScopeError')<{ readonly message: string }> {}
 const readBrokerKeys = read(Schema.Struct({ key: Id }))
 
+const recoveryConflict = Schema.is(
+  Schema.Struct({ code: Schema.Literal('40001'), routine: Schema.Literal('ProcessRecoveryConflictInterrupt') }),
+)
+const standbyCancelledRead = (error: unknown): boolean =>
+  isSqlError(error) && error.reason._tag === 'SerializationError' && recoveryConflict(error.reason.cause)
+
 const auditSnapshot =
   (sql: PgClient.PgClient) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    forwardPerformanceSnapshot(sql).withTransaction(
-      Effect.gen(function* () {
-        yield* sql`SET LOCAL statement_timeout = '25s'`
-        yield* sql`SET LOCAL lock_timeout = '2s'`
-        return yield* effect
-      }),
-    )
+    forwardPerformanceSnapshot(sql)
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            SELECT pg_catalog.set_config('statement_timeout', '25s', true),
+                   pg_catalog.set_config('lock_timeout', '2s', true)
+          `
+          return yield* effect
+        }),
+      )
+      .pipe(
+        // A standby can terminate the session between statements. Retry only this read-only snapshot.
+        Effect.retry({ while: standbyCancelledRead, times: 2, schedule: Schedule.exponential('100 millis') }),
+      )
 
 const readCut = (sql: PgClient.PgClient, date: string) =>
   sql`
@@ -227,7 +292,7 @@ const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof Decisi
 
 const batchSize = 4
 const marketBatchSize = 16
-const controllerBatchSize = 512
+const controllerBatchSize = 2048
 
 const mapTargetPlanSkipReason = (reason: string | null): EntrySkipReason => {
   switch (reason) {
@@ -253,8 +318,9 @@ const mapTargetPlanSkipReason = (reason: string | null): EntrySkipReason => {
 const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): EntrySkipReason => {
   switch (reason) {
     case JevSourceExclusion.Freshness:
+      return EntrySkipReason.SourceStale
     case JevSourceExclusion.NotReady:
-      return EntrySkipReason.QuoteDrift
+      return EntrySkipReason.SourceNotReady
     case JevEntryExclusion.Spread:
       return EntrySkipReason.SpreadGate
     case JevEntryExclusion.DisplayedSize:
@@ -273,13 +339,71 @@ interface V59DecisionAuditContext {
   readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
   readonly usableBySymbol: ReadonlySet<string>
   readonly basketDroppedReasons: Readonly<Record<string, string>>
-  readonly fullOrders: readonly XenonPlannedEnterOrder[]
+  readonly p2SingleLegShadow: Result.Result.Success<ReturnType<typeof decideJevEntryWithPostInferencePolicy>> | null
+  readonly hasFilledP2InWindow: boolean
+  readonly skipCandidates: readonly XenonPlannedEnterOrder[]
   readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['observation']
   readonly plan: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['plan']
   readonly featureContextBySymbol: ReadonlyMap<
     string,
     Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>['featureContexts'][number]
   >
+}
+
+const isP2MidTag = (tag: string | undefined): boolean => tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
+
+export const evaluateRetainedEntryEvidenceDriftShadow = (
+  document: NonNullable<ReturnType<typeof verifyAuditDecision>>['document'],
+): JevEntryEvidenceShadowComparison | undefined => {
+  if (!document.dispatchable || !('strategyDecision' in document)) {
+    return undefined
+  }
+  const target = document.strategyDecision
+  if (
+    target?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+    target.selectedSymbols.length === 0 ||
+    isIntradayAlphaTarget(target)
+  ) {
+    return undefined
+  }
+  const protocol = target.evidence.observation.protocol
+  if (protocol.schemaVersion === 'bayn.jev.protocol.v38' || protocol.schemaVersion === 'bayn.jev.protocol.v39') {
+    return undefined
+  }
+  const candidate = isJevProtocolV59(protocol)
+    ? v59EvidenceDriftP2ReversalShadowCandidate
+    : isJevProtocolV58(protocol)
+      ? undefined
+      : compositeReversalDriftShadowCandidate
+  if (candidate === undefined) return undefined
+
+  const pricingBinding = document.bindings.executionMarketData
+  const decisionBinding = document.bindings.decisionMarketData ?? pricingBinding
+  if (!isSnapshotExecutionMarketDataBinding(decisionBinding) || !isSnapshotExecutionMarketDataBinding(pricingBinding)) {
+    return undefined
+  }
+  const hasDedicatedPricing = document.bindings.decisionMarketData !== undefined
+  const decisionRows = document.decisionMarketDataRows ?? target.evidence.observation.rows
+  const pricingRows = hasDedicatedPricing ? document.executionMarketDataRows : decisionRows
+  if (pricingRows === undefined) return undefined
+
+  const decisionSnapshot = reconstructBoundIntradaySnapshot(decisionBinding, decisionRows)
+  const pricingSnapshot = hasDedicatedPricing
+    ? reconstructBoundIntradaySnapshot(pricingBinding, pricingRows)
+    : decisionSnapshot
+  if (decisionSnapshot === undefined || pricingSnapshot === undefined) return undefined
+
+  // Guarded above: v38/v39 are excluded and verifyAuditDecision binds candidate request protocols to observation.protocol.
+  const compared = compareJevEntryWithEvidenceShadow(
+    target as ProtectedEntryTarget,
+    decisionSnapshot,
+    pricingSnapshot,
+    candidate,
+  )
+  if (Result.isFailure(compared) || compared.success.comparison.controlOutcome !== 'ADMITTED') {
+    return undefined
+  }
+  return compared.success.comparison
 }
 
 const extractXenonV59DecisionAudit = (
@@ -296,8 +420,16 @@ const extractXenonV59DecisionAudit = (
   },
   dispatchable: boolean,
   targetPlanStatus: string,
+  verifiedJevEvidence?: VerifiedJevDecisionEvidence,
 ): V59DecisionAuditContext | null => {
-  const reproduced = reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+  const reproduced =
+    verifiedJevEvidence !== undefined
+      ? Result.succeed({
+          observation: verifiedJevEvidence.observation,
+          plan: verifiedJevEvidence.plan,
+          preparedPlan: verifiedJevEvidence.preparedPlan,
+        })
+      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
   if (Result.isFailure(reproduced)) return null
   const { observation, plan, preparedPlan } = reproduced.success
   const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
@@ -318,44 +450,50 @@ const extractXenonV59DecisionAudit = (
     ? fullOrders.filter((order) => filledSet.has(order.symbol) || featureContextBySymbol.has(order.symbol))
     : fullOrders
 
-  const decodedResult =
-    target.evidence.batchResult === undefined
-      ? null
-      : Schema.decodeUnknownResult(JevBatchResultSchema, strictParseOptions)(target.evidence.batchResult)
-  const usableInferences =
-    decodedResult !== null && Result.isSuccess(decodedResult)
-      ? usablePreparedJevBatchInferences(
-          preparedPlan,
-          decodedResult.success,
-          Date.parse(target.decidedAt),
-          JevBatchPlanVersion.V8,
-        )
-      : null
   const inferenceBySymbol = new Map<string, Result.Result.Success<ReturnType<typeof entryInferenceAvailableAt>>>()
-  if (usableInferences !== null && Result.isSuccess(usableInferences)) {
-    for (const entry of usableInferences.success) {
+  if (verifiedJevEvidence !== undefined) {
+    for (const entry of verifiedJevEvidence.inferences) {
       inferenceBySymbol.set(entry.symbol, entry.inference)
     }
-  } else if (decodedResult !== null && Result.isSuccess(decodedResult)) {
-    const verifiedBatch = decodeJevBatchResult(plan, decodedResult.success)
-    if (Result.isSuccess(verifiedBatch)) {
-      const decidedAtMs = Date.parse(target.decidedAt)
-      for (const [index, candidate] of verifiedBatch.success.candidates.entries()) {
-        const planned = plan.candidates[index]
-        if (
-          planned?.status !== JevCandidatePlanStatus.Requested ||
-          candidate.status !== JevCandidateResultStatus.Resolved ||
-          candidate.resolution.status !== JevResolutionStatus.Recorded ||
-          candidate.receipt === null
-        )
-          continue
-        const inf = entryInferenceAvailableAt(
-          planned.request,
-          candidate.receipt,
-          decidedAtMs,
-          'bayn.entry-inference-input.v8',
-        )
-        if (Result.isSuccess(inf)) inferenceBySymbol.set(candidate.symbol, inf.success)
+  } else {
+    const decodedResult =
+      target.evidence.batchResult === undefined
+        ? null
+        : Schema.decodeUnknownResult(JevBatchResultSchema, strictParseOptions)(target.evidence.batchResult)
+    const usableInferences =
+      decodedResult !== null && Result.isSuccess(decodedResult)
+        ? usablePreparedJevBatchInferences(
+            preparedPlan,
+            decodedResult.success,
+            Date.parse(target.decidedAt),
+            JevBatchPlanVersion.V8,
+          )
+        : null
+    if (usableInferences !== null && Result.isSuccess(usableInferences)) {
+      for (const entry of usableInferences.success) {
+        inferenceBySymbol.set(entry.symbol, entry.inference)
+      }
+    } else if (decodedResult !== null && Result.isSuccess(decodedResult)) {
+      const verifiedBatch = decodeJevBatchResult(plan, decodedResult.success)
+      if (Result.isSuccess(verifiedBatch)) {
+        const decidedAtMs = Date.parse(target.decidedAt)
+        for (const [index, candidate] of verifiedBatch.success.candidates.entries()) {
+          const planned = plan.candidates[index]
+          if (
+            planned?.status !== JevCandidatePlanStatus.Requested ||
+            candidate.status !== JevCandidateResultStatus.Resolved ||
+            candidate.resolution.status !== JevResolutionStatus.Recorded ||
+            candidate.receipt === null
+          )
+            continue
+          const inf = entryInferenceAvailableAt(
+            planned.request,
+            candidate.receipt,
+            decidedAtMs,
+            'bayn.entry-inference-input.v8',
+          )
+          if (Result.isSuccess(inf)) inferenceBySymbol.set(candidate.symbol, inf.success)
+        }
       }
     }
   }
@@ -430,6 +568,35 @@ const extractXenonV59DecisionAudit = (
     equityMicros,
     ...(reconciled ? { reconciledFills: filledSet } : {}),
   })
+  const hasFilledP2InWindow = ordersForBasket.some(
+    (order) =>
+      isP2MidTag(order.tag) &&
+      (reconciled
+        ? filledSet.has(order.symbol) && heldDirectionBySymbol.get(order.symbol) === order.side
+        : filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
+  )
+  const needsP2SingleLegShadow =
+    activeBySymbol.size > 0 || (dispatchable && targetPlanStatus === 'PLANNED' && target.selectedSymbols.length > 0)
+  const p2SingleLegShadowResult =
+    !needsP2SingleLegShadow || target.evidence.batchResult === undefined
+      ? null
+      : verifiedJevEvidence !== undefined
+        ? decideJevEntryWithPostInferencePolicyFromSource(verifiedJevEvidence, {
+            v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+          })
+        : decideJevEntryWithPostInferencePolicy(
+            {
+              observation: target.evidence.observation,
+              batchPlan: target.evidence.batchPlan,
+              batchResult: target.evidence.batchResult,
+              decidedAt: target.decidedAt,
+            },
+            { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+          )
+  const p2SingleLegShadow =
+    p2SingleLegShadowResult !== null && Result.isSuccess(p2SingleLegShadowResult)
+      ? p2SingleLegShadowResult.success
+      : null
 
   const jevEvaluations: AuditJevEvaluation[] = []
   for (const order of ordersForBasket) {
@@ -458,6 +625,19 @@ const extractXenonV59DecisionAudit = (
       barCloseAt,
       decidedAt: target.decidedAt,
       ...(requestHash === undefined ? {} : { requestHash }),
+      ...(p2SingleLegShadow === null
+        ? {}
+        : {
+            p2SingleLegShadowSelected:
+              p2SingleLegShadow.selectedSymbols.includes(order.symbol) &&
+              (order.side === 'LONG'
+                ? (p2SingleLegShadow.targetWeights[order.symbol] ?? 0) > 0
+                : (p2SingleLegShadow.targetWeights[order.symbol] ?? 0) < 0),
+            ...(p2SingleLegShadow.postInferencePolicyHash === null
+              ? {}
+              : { p2SingleLegShadowPolicyHash: p2SingleLegShadow.postInferencePolicyHash }),
+            p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(order.tag) && hasFilledP2InWindow,
+          }),
     })
   }
 
@@ -466,7 +646,10 @@ const extractXenonV59DecisionAudit = (
     activeBySymbol,
     usableBySymbol,
     basketDroppedReasons: basketResult.droppedReasons,
-    fullOrders,
+    p2SingleLegShadow,
+    hasFilledP2InWindow,
+    // Reconciled baskets can only skip a leg still eligible on this tick.
+    skipCandidates: reconciled ? evaluatedPlan.success.featureContexts.map(({ order }) => order) : fullOrders,
     observation,
     plan,
     featureContextBySymbol,
@@ -500,7 +683,7 @@ const extractXenonSkippedEntries = (
   const { observation, plan } = reproduced.success
   const plannedOrders =
     v59Context != null
-      ? Result.succeed(v59Context.fullOrders)
+      ? Result.succeed(v59Context.skipCandidates)
       : xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
   if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
 
@@ -880,206 +1063,643 @@ const extractXenonSkippedEntries = (
   return results
 }
 
+// A multi-symbol latch cannot identify this leg unless management scoped it.
+const projectRelease = (target: JevExitTargetMaterial, symbol: string, strategyProtocolHash: string) => {
+  const { portfolio, protocol } = target.evidence
+  if (
+    target.reason !== JevExitReason.ProtectionReleased ||
+    target.symbols[0] !== symbol ||
+    portfolio.purpose !== JevPurpose.Manage ||
+    portfolio.exitRequestedAt === null ||
+    (portfolio.entryIntentIds.length !== 1 && portfolio.managedSymbol !== symbol)
+  )
+    return undefined
+  const plan = portfolio.exitPolicy.plans[symbol]
+  const first = portfolio.entryFills.find((f) => f.symbol === symbol)
+  if (first?.intentId === undefined || plan === undefined) return undefined
+  return {
+    cycleId: target.cycleId,
+    strategyProtocolHash,
+    symbol,
+    entryHash: target.entryDecisionHash,
+    entryId: first.intentId,
+    parentId: first.brokerOrderId,
+    exitRequestedAt: portfolio.exitRequestedAt,
+    triggerReason: portfolio.profitExitRequested ? JevExitReason.ProfitTarget : 'UNAVAILABLE',
+    ordersObservedAt: portfolio.brokerState.ordersObservedAt,
+    planObservedAt: target.observedAt,
+    ...jevMaximumHoldSchedule(first.occurredAt, plan, protocol),
+  } as const
+}
+type ReleasePlan = NonNullable<ReturnType<typeof projectRelease>>
+
+interface ProjectedExit {
+  readonly reference: string
+  readonly release?: ReleasePlan
+}
+
+export interface ProjectedAuditDecision {
+  readonly verified: boolean
+  readonly calendars: readonly Calendar[]
+  readonly nextOpens: readonly string[]
+  readonly protocol?: string
+  readonly exits: readonly (readonly [string, ProjectedExit])[]
+  readonly entries: readonly (typeof Entry.Type)[]
+  readonly skippedEntries: readonly AuditSkippedEntry[]
+  readonly jevEvaluations: readonly AuditJevEvaluation[]
+  readonly entryBindings: readonly (readonly [string, string])[]
+  readonly decisions: readonly (readonly [string, string])[]
+  readonly v53ExitPlans: readonly (readonly [string, V53ExitPlan])[]
+  readonly unverifiedIntentCount: number
+}
+
+export const projectAuditDecisionRow = (
+  row: typeof DecisionRow.Type,
+  account: string,
+  date: string,
+): ProjectedAuditDecision => {
+  const empty: ProjectedAuditDecision = {
+    verified: false,
+    calendars: [],
+    nextOpens: [],
+    exits: [],
+    entries: [],
+    skippedEntries: [],
+    jevEvaluations: [],
+    entryBindings: [],
+    decisions: [],
+    v53ExitPlans: [],
+    unverifiedIntentCount: 0,
+  }
+  const verified = verifyAuditDecision(row)
+  const document = verified?.document
+  const verifiedJevEvidence = verified?.verifiedJevEvidence
+  if (
+    document?.mode !== legacyExecutionAuthorityToken ||
+    document.contentHash !== row.decision_hash ||
+    document.createdAt !== row.created_at.toISOString() ||
+    document.bindings.cycleId !== row.cycle_id ||
+    document.bindings.accountId !== account ||
+    (document.executionSession !== undefined && document.executionSession.executionSession.date !== date)
+  ) {
+    return empty
+  }
+  const calendars: Calendar[] = []
+  const nextOpens: string[] = []
+  const calendar = document.executionSession?.calendar
+  if (calendar !== undefined && !isContinuousMarket(calendar)) {
+    const sessions = regularEquitySessions(calendar)
+    const regular = sessions.find((day) => day.date === date)
+    const next = sessions.find((day) => day.date > date)
+    if (regular !== undefined && next !== undefined) nextOpens.push(next.openAt)
+    if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
+  }
+
+  const target = document.strategyDecision
+  const protocol = row.source === 'entry' ? document.bindings.strategyProtocolHash : undefined
+  const base = {
+    verified: true,
+    calendars,
+    nextOpens,
+    ...(protocol === undefined ? {} : { protocol }),
+  }
+  if (row.source !== 'entry') {
+    const exits: (readonly [string, ProjectedExit])[] = []
+    for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
+      const intentId = document.orderedIntentIds[index]
+      const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
+      // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
+      if (intentId === undefined || reference === undefined) continue
+      const key = JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol])
+      const release =
+        target?.schemaVersion === 'bayn.jev-exit-target.v5' &&
+        target.sessionDate === date &&
+        target.cycleId === document.bindings.cycleId
+          ? projectRelease(target, leg.symbol, document.bindings.strategyProtocolHash)
+          : undefined
+      exits.push([key, { reference: reference.referencePriceMicros, ...(release === undefined ? {} : { release }) }])
+    }
+    return { ...empty, ...base, exits }
+  }
+  if (target === undefined || !('sessionDate' in target) || target.sessionDate !== date) {
+    return { ...empty, ...base }
+  }
+  let sleeve: typeof Entry.fields.sleeve.Type
+  if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
+    const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
+    if (version === undefined) return { ...empty, ...base }
+    sleeve = version
+  } else {
+    if (
+      !document.dispatchable ||
+      !('phase' in target) ||
+      !auditableTargetVersions.has(target.schemaVersion) ||
+      target.phase === IntradayAlphaPhase.OutsideWindow
+    )
+      return { ...empty, ...base }
+    sleeve = target.phase
+  }
+  const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
+  let v59Context: V59DecisionAuditContext | null = null
+  const jevEvaluations: AuditJevEvaluation[] = []
+  const skippedEntries: AuditSkippedEntry[] = []
+  if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
+    v59Context =
+      sleeve === 'JEV_V59'
+        ? extractXenonV59DecisionAudit(
+            document.bindings.cycleId,
+            document.contentHash,
+            target,
+            document.dispatchable,
+            document.targetPlan.status,
+            verifiedJevEvidence,
+          )
+        : null
+    if (v59Context !== null) jevEvaluations.push(...v59Context.jevEvaluations)
+    const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
+    skippedEntries.push(
+      ...extractXenonSkippedEntries(
+        document.contentHash,
+        target,
+        document.targetPlan.status,
+        document.targetPlan.reason,
+        plannedSymbols,
+        sleeve,
+        v59Context,
+      ),
+    )
+  }
+  if (!document.dispatchable || document.targetPlan.intentTargets.length === 0) {
+    return { ...empty, ...base, jevEvaluations, skippedEntries }
+  }
+  const observation = target.evidence.observation
+  const end = observation.manifest['rangeEndAt']
+  const bars = decodeIntradayBarRows(observation.rows.bars)
+  const signal = new Map<string, string>()
+  if (typeof end === 'string' && Result.isSuccess(bars)) {
+    for (const raw of bars.success) {
+      if (Date.parse(raw.event_at) !== Date.parse(end) - 60_000) continue
+      const bar = normalizeBar(raw)
+      if (Result.isFailure(bar)) continue
+      const price = priceNumberToMicros(bar.success.close, 'signal close', 'NEAREST')
+      if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
+    }
+  }
+  const driftShadowComparison =
+    target.schemaVersion === 'bayn.jev-entry-target.v7' ? evaluateRetainedEntryEvidenceDriftShadow(document) : undefined
+  const entries: (typeof Entry.Type)[] = []
+  const entryBindings: (readonly [string, string])[] = []
+  const decisions: (readonly [string, string])[] = []
+  const v53ExitPlans: (readonly [string, V53ExitPlan])[] = []
+  let unverifiedIntentCount = 0
+  for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
+    const id = document.orderedIntentIds[index]
+    if (id === undefined) {
+      unverifiedIntentCount++
+      continue
+    }
+    entryBindings.push([JSON.stringify([document.contentHash, leg.symbol]), id])
+    decisions.push([id, document.createdAt])
+    const exitPlan = target.exitPolicy.plans[leg.symbol]
+    // Broker stop orders may already reflect BE20. Keep the verified, pre-fill terms outside the audit.
+    if (sleeve === 'JEV_V53' && exitPlan !== undefined) {
+      const { stopPriceMicros, profitLimitPriceMicros } = exitPlan.levels
+      v53ExitPlans.push([
+        id,
+        {
+          decisionHash: document.contentHash,
+          symbol: leg.symbol,
+          stopPriceMicros,
+          profitLimitPriceMicros,
+        },
+      ])
+    }
+    const planEntryLimitMicros =
+      exitPlan === undefined
+        ? null
+        : 'minimumEntryPriceMicros' in exitPlan.levels
+          ? exitPlan.levels.minimumEntryPriceMicros
+          : exitPlan.levels.maximumEntryPriceMicros
+    const xenonTag =
+      isXenonSleeve &&
+      exitPlan !== undefined &&
+      'setup' in exitPlan.levels.source &&
+      exitPlan.levels.source.setup === 'XENON_V2D'
+        ? exitPlan.levels.source.tag
+        : undefined
+    const barCloseAt = isXenonSleeve
+      ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
+      : undefined
+    const decidedAt =
+      isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+    const risk = document.deltaRisk[index]?.evaluation.decision
+    const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
+    const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
+      driftShadowComparison !== undefined && driftShadowSymbol !== undefined
+        ? {
+            candidateId: driftShadowComparison.candidateId,
+            policyHash: driftShadowComparison.candidatePolicyHash,
+            comparisonHash: driftShadowComparison.contentHash,
+            admitted: driftShadowComparison.shadowOutcome === 'ADMITTED',
+            rejectionKind: driftShadowComparison.shadowRejectionKind,
+            rejectedSymbol: driftShadowComparison.shadowRejectedSymbol,
+            observationAnchorKind: driftShadowSymbol.evaluation?.observationAnchorKind ?? null,
+            pricingAnchorKind: driftShadowSymbol.evaluation?.pricingAnchorKind ?? null,
+            originatingSignalMinute: driftShadowSymbol.originatingSignalMinute,
+          }
+        : undefined
+    entries.push({
+      id,
+      sleeve,
+      symbol: leg.symbol,
+      side: leg.side,
+      quantityAtoms: leg.quantityAtoms,
+      signalMicros: signal.get(leg.symbol) ?? null,
+      referenceMicros:
+        document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
+      planEntryLimitMicros,
+      holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
+      ...(xenonTag === undefined ? {} : { xenonTag }),
+      ...(barCloseAt === undefined ? {} : { barCloseAt }),
+      ...(decidedAt === undefined ? {} : { decidedAt }),
+      ...(isXenonSleeve && risk?.intentId === id && risk.outcome === RiskOutcome.Approved
+        ? { riskExpiresAt: risk.expiresAt }
+        : {}),
+      ...(v59Context?.p2SingleLegShadow == null
+        ? {}
+        : {
+            p2SingleLegShadowSelected:
+              v59Context.p2SingleLegShadow.selectedSymbols.includes(leg.symbol) &&
+              (leg.side === OrderSide.Buy
+                ? (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) > 0
+                : (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) < 0),
+            ...(v59Context.p2SingleLegShadow.postInferencePolicyHash === null
+              ? {}
+              : { p2SingleLegShadowPolicyHash: v59Context.p2SingleLegShadow.postInferencePolicyHash }),
+            p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(xenonTag) && v59Context.hasFilledP2InWindow,
+          }),
+      ...(evidenceDriftShadow === undefined ? {} : { evidenceDriftShadow }),
+    })
+  }
+  return {
+    ...base,
+    exits: [],
+    entries,
+    skippedEntries,
+    jevEvaluations,
+    entryBindings,
+    decisions,
+    v53ExitPlans,
+    unverifiedIntentCount,
+  }
+}
+
+export interface DecisionWorkerJob {
+  readonly id: number
+  readonly row: typeof DecisionRow.Type
+  readonly account: string
+  readonly date: string
+}
+
+export type DecisionWorkerReply = { readonly id: number } & (
+  | { readonly ok: true; readonly value: ProjectedAuditDecision }
+  | { readonly ok: false; readonly message: string }
+)
+
+const minWorkerRefCount = 4
+const maxDecisionWorkers = 8
+const decisionWorkerLimits = { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
+const decisionWorkerBytes = Object.values(decisionWorkerLimits).reduce((sum, size) => sum + size, 0) * 1024 ** 2
+
+export const auditDecisionWorkerCount = (rows: number, cpus: number, availableBytes: number): number => {
+  // Leave one worker's worth of headroom for the reader, including in-flight batches and structured clones.
+  const slots = Math.floor(availableBytes / decisionWorkerBytes) - 1
+  const count = Math.min(cpus, maxDecisionWorkers, rows, slots)
+  return rows >= minWorkerRefCount && count > 1 ? count : 0
+}
+
+const decisionWorkerUrl = new URL(
+  import.meta.url.endsWith('.ts')
+    ? './live-profitability-audit-decision-worker.ts'
+    : './live-profitability-audit-decision-worker.js',
+  import.meta.url,
+)
+
+const decisionWorkerPath = (() => {
+  try {
+    return fileURLToPath(decisionWorkerUrl)
+  } catch {
+    return null
+  }
+})()
+
+interface DecisionWorkerSlot {
+  readonly worker: Worker
+  unhealthy: boolean
+}
+
+const makeDecisionWorkerPool = (workerCount: number) =>
+  Effect.gen(function* () {
+    const slots: DecisionWorkerSlot[] = []
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        await Promise.allSettled(
+          slots.map(async (slot) => {
+            await slot.worker.terminate()
+            slot.worker.removeAllListeners()
+          }),
+        )
+      }),
+    )
+    const available = yield* Queue.bounded<DecisionWorkerSlot>(workerCount)
+    for (let i = 0; i < workerCount; i++) {
+      const worker = yield* Effect.try({
+        try: () =>
+          new Worker(decisionWorkerUrl, {
+            name: 'bayn-audit-decision-worker',
+            env: {},
+            resourceLimits: decisionWorkerLimits,
+          }),
+        catch: (cause) =>
+          new AuditScopeError({
+            message: `Audit decision worker could not start: ${cause instanceof Error ? cause.message : String(cause)}`,
+          }),
+      })
+      const slot: DecisionWorkerSlot = { worker, unhealthy: false }
+      worker.on('error', () => {
+        slot.unhealthy = true
+      })
+      slots.push(slot)
+      yield* Queue.offer(available, slot)
+    }
+    let nextId = 0
+    const run = (row: typeof DecisionRow.Type, account: string, date: string) =>
+      Effect.acquireUseRelease(
+        Queue.take(available),
+        (slot) =>
+          Effect.callback<ProjectedAuditDecision, AuditScopeError>((resume) => {
+            if (slot.unhealthy || slot.worker.threadId === -1) {
+              resume(
+                Effect.fail(new AuditScopeError({ message: `Audit decision worker became unavailable for ${date}` })),
+              )
+              return
+            }
+            const id = ++nextId
+            let settled = false
+            const cleanup = () => {
+              slot.worker.off('message', onMessage)
+              slot.worker.off('error', onError)
+              slot.worker.off('exit', onExit)
+            }
+            const fail = (message: string) => {
+              if (settled) return
+              settled = true
+              slot.unhealthy = true
+              cleanup()
+              resume(Effect.fail(new AuditScopeError({ message })))
+            }
+            const onMessage = (reply: DecisionWorkerReply) => {
+              if (reply.id !== id || settled) return
+              settled = true
+              cleanup()
+              if (reply.ok) resume(Effect.succeed(reply.value))
+              else resume(Effect.fail(new AuditScopeError({ message: reply.message })))
+            }
+            const onError = (cause: Error) => fail(`Audit decision worker failed for ${date}: ${cause.message}`)
+            const onExit = (code: number) => fail(`Audit decision worker exited unexpectedly (${code}) for ${date}`)
+            slot.worker.on('message', onMessage)
+            slot.worker.on('error', onError)
+            slot.worker.on('exit', onExit)
+            const job: DecisionWorkerJob = { id, row, account, date }
+            try {
+              slot.worker.postMessage(job)
+            } catch (cause) {
+              fail(
+                `Audit decision worker dispatch failed for ${date}: ${cause instanceof Error ? cause.message : String(cause)}`,
+              )
+            }
+            return Effect.sync(cleanup)
+          }),
+        (slot) => Queue.offer(available, slot),
+      )
+    return { run }
+  })
+
 const readDecisions = (
   sql: PgClient.PgClient,
   account: string,
   date: string,
   refs: readonly (typeof DecisionRef.Type)[],
 ) =>
-  Effect.gen(function* () {
-    const entries: (typeof Entry.Type)[] = []
-    const skippedEntries: AuditSkippedEntry[] = []
-    const seenSkippedIds = new Set<string>()
-    const jevEvaluations: AuditJevEvaluation[] = []
-    const seenJevEvalIds = new Set<string>()
-    const calendars: Calendar[] = []
-    const decisions = new Map<string, string>()
-    const v53ExitPlans = new Map<string, V53ExitPlan>()
-    const nextOpens = new Set<string>()
-    const protocols = new Set<string>()
-    const exits = new Map<string, string>()
-    const entryBindings = new Map<string, string | null>()
-    let unverifiedDecisions = 0
-    for (let offset = 0; offset < refs.length; offset += batchSize) {
-      const batch = refs.slice(offset, offset + batchSize)
-      const rows = yield* auditSnapshot(sql)(readDecisionBatch(sql, batch))
-      const pending = new Set(batch.map(decisionIdentity))
-      for (const row of rows) {
-        if (!pending.delete(decisionIdentity(row)))
-          return yield* new AuditScopeError({ message: `Retained decision identity changed during audit for ${date}` })
-        const document = verifyAuditDecision(row)
-        if (
-          document?.mode !== legacyExecutionAuthorityToken ||
-          document.contentHash !== row.decision_hash ||
-          document.createdAt !== row.created_at.toISOString() ||
-          document.bindings.cycleId !== row.cycle_id ||
-          document.bindings.accountId !== account ||
-          (document.executionSession !== undefined && document.executionSession.executionSession.date !== date)
-        ) {
-          unverifiedDecisions++
-          continue
-        }
-        const calendar = document.executionSession?.calendar
-        if (calendar !== undefined && !isContinuousMarket(calendar)) {
-          const sessions = regularEquitySessions(calendar)
-          const regular = sessions.find((day) => day.date === date)
-          const next = sessions.find((day) => day.date > date)
-          if (regular !== undefined && next !== undefined) nextOpens.add(next.openAt)
-          if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
-        }
+  Effect.scoped(
+    Effect.gen(function* () {
+      const entries: (typeof Entry.Type)[] = []
+      const skippedEntries: AuditSkippedEntry[] = []
+      const seenSkippedIds = new Set<string>()
+      const jevEvaluations: AuditJevEvaluation[] = []
+      const seenJevEvalIds = new Set<string>()
+      const calendars: Calendar[] = []
+      const decisions = new Map<string, string>()
+      const v53ExitPlans = new Map<string, V53ExitPlan>()
+      const nextOpens = new Set<string>()
+      const protocols = new Set<string>()
+      const exits = new Map<string, ProjectedExit>()
+      const entryBindings = new Map<string, string | null>()
+      let unverifiedDecisions = 0
 
-        const target = document.strategyDecision
-        if (row.source === 'entry') protocols.add(document.bindings.strategyProtocolHash)
-        if (row.source !== 'entry') {
-          for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
-            const intentId = document.orderedIntentIds[index]
-            const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
-            // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
-            if (intentId !== undefined && reference !== undefined)
-              exits.set(
-                JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol]),
-                reference.referencePriceMicros,
-              )
-          }
-          continue
+      const mergeProjection = (projected: ProjectedAuditDecision) => {
+        if (!projected.verified) {
+          unverifiedDecisions++
+          return
         }
-        if (target === undefined || !('sessionDate' in target) || target.sessionDate !== date) continue
-        let sleeve: typeof Entry.fields.sleeve.Type
-        if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
-          if (version === undefined) continue
-          sleeve = version
-        } else {
-          if (
-            !document.dispatchable ||
-            !('phase' in target) ||
-            !auditableTargetVersions.has(target.schemaVersion) ||
-            target.phase === IntradayAlphaPhase.OutsideWindow
-          )
-            continue
-          sleeve = target.phase
+        calendars.push(...projected.calendars)
+        for (const nextOpen of projected.nextOpens) nextOpens.add(nextOpen)
+        if (projected.protocol !== undefined) protocols.add(projected.protocol)
+        for (const [key, value] of projected.exits)
+          exits.set(key, exits.has(key) ? { reference: value.reference } : value)
+        for (const evaluation of projected.jevEvaluations) {
+          if (seenJevEvalIds.has(evaluation.id)) continue
+          seenJevEvalIds.add(evaluation.id)
+          jevEvaluations.push(evaluation)
         }
-        const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
-        if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          const v59Context =
-            sleeve === 'JEV_V59'
-              ? extractXenonV59DecisionAudit(
-                  document.bindings.cycleId,
-                  document.contentHash,
-                  target,
-                  document.dispatchable,
-                  document.targetPlan.status,
-                )
-              : null
-          if (v59Context !== null) {
-            for (const evaluation of v59Context.jevEvaluations) {
-              if (seenJevEvalIds.has(evaluation.id)) continue
-              seenJevEvalIds.add(evaluation.id)
-              jevEvaluations.push(evaluation)
-            }
-          }
-          const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
-          const skipped = extractXenonSkippedEntries(
-            document.contentHash,
-            target,
-            document.targetPlan.status,
-            document.targetPlan.reason,
-            plannedSymbols,
-            sleeve,
-            v59Context,
-          )
-          for (const skip of skipped) {
-            if (seenSkippedIds.has(skip.id)) continue
-            seenSkippedIds.add(skip.id)
-            skippedEntries.push(skip)
-          }
+        for (const skip of projected.skippedEntries) {
+          if (seenSkippedIds.has(skip.id)) continue
+          seenSkippedIds.add(skip.id)
+          skippedEntries.push(skip)
         }
-        if (!document.dispatchable) continue
-        const observation = target.evidence.observation
-        const end = observation.manifest['rangeEndAt']
-        const bars = decodeIntradayBarRows(observation.rows.bars)
-        const signal = new Map<string, string>()
-        if (typeof end === 'string' && Result.isSuccess(bars)) {
-          for (const raw of bars.success) {
-            if (Date.parse(raw.event_at) !== Date.parse(end) - 60_000) continue
-            const bar = normalizeBar(raw)
-            if (Result.isFailure(bar)) continue
-            const price = priceNumberToMicros(bar.success.close, 'signal close', 'NEAREST')
-            if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
-          }
-        }
-        for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
-          const id = document.orderedIntentIds[index]
-          if (id === undefined) {
-            unverifiedDecisions++
-            continue
-          }
-          const key = JSON.stringify([document.contentHash, leg.symbol])
-          entryBindings.set(key, entryBindings.has(key) ? null : id)
-          decisions.set(id, document.createdAt)
-          const exitPlan = target.exitPolicy.plans[leg.symbol]
-          // Broker stop orders may already reflect BE20. Keep the verified, pre-fill terms outside the audit.
-          if (sleeve === 'JEV_V53' && exitPlan !== undefined) {
-            const { stopPriceMicros, profitLimitPriceMicros } = exitPlan.levels
-            v53ExitPlans.set(id, {
-              decisionHash: document.contentHash,
-              symbol: leg.symbol,
-              stopPriceMicros,
-              profitLimitPriceMicros,
-            })
-          }
-          const planEntryLimitMicros =
-            exitPlan === undefined
-              ? null
-              : 'minimumEntryPriceMicros' in exitPlan.levels
-                ? exitPlan.levels.minimumEntryPriceMicros
-                : exitPlan.levels.maximumEntryPriceMicros
-          const xenonTag =
-            isXenonSleeve &&
-            exitPlan !== undefined &&
-            'setup' in exitPlan.levels.source &&
-            exitPlan.levels.source.setup === 'XENON_V2D'
-              ? exitPlan.levels.source.tag
-              : undefined
-          const barCloseAt = isXenonSleeve
-            ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
-            : undefined
-          const decidedAt =
-            isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
-          entries.push({
-            id,
-            sleeve,
-            symbol: leg.symbol,
-            side: leg.side,
-            quantityAtoms: leg.quantityAtoms,
-            signalMicros: signal.get(leg.symbol) ?? null,
-            referenceMicros:
-              document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
-            planEntryLimitMicros,
-            holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
-            ...(xenonTag === undefined ? {} : { xenonTag }),
-            ...(barCloseAt === undefined ? {} : { barCloseAt }),
-            ...(decidedAt === undefined ? {} : { decidedAt }),
-          })
-        }
+        unverifiedDecisions += projected.unverifiedIntentCount
+        for (const [key, id] of projected.entryBindings) entryBindings.set(key, entryBindings.has(key) ? null : id)
+        for (const [id, createdAt] of projected.decisions) decisions.set(id, createdAt)
+        for (const [id, exitPlan] of projected.v53ExitPlans) v53ExitPlans.set(id, exitPlan)
+        entries.push(...projected.entries)
       }
-      if (pending.size !== 0)
-        return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
+
+      const workerCount =
+        decisionWorkerPath !== null && existsSync(decisionWorkerPath)
+          ? auditDecisionWorkerCount(refs.length, availableParallelism(), process.availableMemory())
+          : 0
+      const pool = workerCount > 0 ? yield* makeDecisionWorkerPool(workerCount) : null
+      const maxInFlight = pool === null ? 0 : workerCount * 2
+      const inFlight: Fiber.Fiber<ProjectedAuditDecision, AuditScopeError>[] = []
+
+      const drainOldest = (count: number) =>
+        Effect.gen(function* () {
+          for (let i = 0; i < count && inFlight.length > 0; i++) {
+            const fiber = inFlight.shift()!
+            mergeProjection(yield* Fiber.join(fiber))
+          }
+        })
+
+      for (let offset = 0; offset < refs.length; offset += batchSize) {
+        const batch = refs.slice(offset, offset + batchSize)
+        if (pool !== null && inFlight.length + batch.length > maxInFlight) {
+          yield* drainOldest(inFlight.length + batch.length - maxInFlight)
+        }
+        const rows = yield* auditSnapshot(sql)(readDecisionBatch(sql, batch))
+        const pending = new Set(batch.map(decisionIdentity))
+        for (const row of rows) {
+          if (!pending.delete(decisionIdentity(row)))
+            return yield* new AuditScopeError({
+              message: `Retained decision identity changed during audit for ${date}`,
+            })
+          if (pool !== null) {
+            inFlight.push(yield* Effect.forkScoped(pool.run(row, account, date)))
+          } else {
+            mergeProjection(projectAuditDecisionRow(row, account, date))
+          }
+        }
+        if (pending.size !== 0)
+          return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
+      }
+      if (inFlight.length > 0) yield* drainOldest(inFlight.length)
+      return {
+        entries,
+        skippedEntries,
+        jevEvaluations,
+        calendars,
+        exits,
+        unverifiedDecisions,
+        entryBindings,
+        decisions,
+        v53ExitPlans,
+        strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
+        nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
+      }
+    }),
+  )
+
+const decodePositionEvidence = Schema.decodeUnknownResult(
+  Schema.Struct({
+    result: Schema.Literal('SUCCESS'),
+    observedAt: UtcInstantSchema,
+    positionMarks: JevPositionMarksSchema,
+  }),
+  strictParseOptions,
+)
+const samePositionMark = Schema.toEquivalence(JevPositionMarkSchema)
+
+// Validate only the winning copy of each receipt. A malformed diagnostic invalidates
+// the day's quote sample without changing the sealed controller or ledger evidence.
+const readPositionMarks = (
+  passes: Iterable<{ readonly at: string; readonly positionEvidence: unknown }>,
+  startAt: string,
+): readonly JevPositionMark[] | null => {
+  const ticks = new Map<string, JevPositionMark>()
+  for (const { at, positionEvidence } of passes) {
+    const decoded = decodePositionEvidence(positionEvidence)
+    if (Result.isFailure(decoded) || decoded.success.observedAt > at) return null
+    for (const mark of decoded.success.positionMarks) {
+      if (before(mark.eventAt, startAt) || mark.observedAt > decoded.success.observedAt) return null
+      const key = `${mark.observedAt}:${mark.entryId}`
+      const prior = ticks.get(key)
+      if (prior !== undefined && !samePositionMark(prior, mark)) return null
+      ticks.set(key, mark)
     }
-    return {
-      entries,
-      skippedEntries,
-      jevEvaluations,
-      calendars,
-      exits,
-      unverifiedDecisions,
-      entryBindings,
-      decisions,
-      v53ExitPlans,
-      strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
-      nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
-    }
-  })
+  }
+  return [...ticks.values()].sort(
+    (a, b) => a.observedAt.localeCompare(b.observedAt) || a.entryId.localeCompare(b.entryId),
+  )
+}
+
+type OriginEvidence = { readonly at: string; readonly originEvidence: unknown }
+type BoundRelease = ReleasePlan & { readonly intentCreatedAt: string }
+type TimedRelease = Omit<
+  BoundRelease,
+  'cycleId' | 'entryHash' | 'strategyProtocolHash' | 'symbol' | 'triggerReason'
+> & {
+  readonly triggerReason: JevExitReason | 'UNAVAILABLE'
+  readonly triggerObservedAt?: string
+  readonly cancelAcceptedAt?: string
+}
+
+const decodeOriginPass = Schema.decodeUnknownResult(RetainedAutonomousCyclePassObservationSchema, strictParseOptions)
+const sameOrigin = Schema.toEquivalence(JevProtectionExitOriginSchema)
+
+// The verified close contains only the request latch. Never reconstruct its original
+// trigger from a schedule or from a sibling's cancellation.
+export const bindReleaseOrigins = (
+  releases: ReadonlyMap<string, BoundRelease>,
+  passes: Iterable<OriginEvidence>,
+  startAt: string,
+  orders: readonly AuditOrder[],
+  fills: readonly AuditFill[],
+) => {
+  const origins = new Map<string, { cycleId: string; origin: typeof JevProtectionExitOriginSchema.Type } | null>()
+  for (const { at, originEvidence } of passes) {
+    const decoded = decodeOriginPass(originEvidence)
+    if (Result.isFailure(decoded)) continue
+    const pass = decoded.success
+    if (
+      pass.result !== 'SUCCESS' ||
+      pass.protectionReleaseCycleId === undefined ||
+      pass.protectionExitOrigin === undefined ||
+      pass.observedAt > at ||
+      pass.protectionExitOrigin.observedAt < startAt
+    )
+      continue
+    const { protectionReleaseCycleId: cycleId, protectionExitOrigin: origin } = pass
+    const previous = origins.get(origin.entryId)
+    if (previous === undefined) origins.set(origin.entryId, { cycleId, origin })
+    else if (previous !== null && (previous.cycleId !== cycleId || !sameOrigin(previous.origin, origin)))
+      origins.set(origin.entryId, null)
+  }
+  const timed = new Map<string, TimedRelease>()
+  for (const [close, { cycleId, entryHash, strategyProtocolHash, symbol, ...plan }] of releases) {
+    timed.set(close, plan)
+    const candidate = origins.get(plan.entryId)
+    if (candidate?.cycleId !== cycleId) continue
+    const { origin } = candidate
+    const child = orders.find((o) => o.id === origin.brokerOrderId)
+    const entered = fills.filter((f) => f.orderId === plan.parentId)
+    if (
+      origin.strategyProtocolHash !== strategyProtocolHash ||
+      origin.entryDecisionHash !== entryHash ||
+      origin.symbol !== symbol ||
+      origin.parentId !== plan.parentId ||
+      origin.requestedAt !== plan.exitRequestedAt ||
+      origin.acceptedAt > plan.planObservedAt ||
+      (origin.reason === JevExitReason.ProfitTarget) !== (plan.triggerReason === JevExitReason.ProfitTarget) ||
+      child?.protective !== true ||
+      child.status !== OrderStatus.Canceled ||
+      child.entryId !== plan.entryId ||
+      child.parentId !== plan.parentId ||
+      child.symbol !== symbol ||
+      child.terminalAt === null ||
+      before(child.terminalAt, origin.requestedAt) ||
+      before(plan.ordersObservedAt, child.terminalAt) ||
+      entered.length === 0 ||
+      entered.some((f) => f.symbol !== symbol || before(origin.observedAt, f.at))
+    )
+      continue
+    timed.set(close, {
+      ...plan,
+      triggerReason: origin.reason,
+      triggerObservedAt: origin.observedAt,
+      cancelAcceptedAt: origin.acceptedAt,
+    })
+  }
+  return timed
+}
 
 const readController = (
   sql: PgClient.PgClient,
@@ -1090,6 +1710,8 @@ const readController = (
 ) =>
   Effect.gen(function* () {
     const passes = new Map<string, Omit<typeof ControllerPass.Type, 'id'> | null>()
+    const origins = new Map<string, OriginEvidence>()
+    const marked = new Map<string, { readonly at: string; readonly positionEvidence: unknown }>()
     let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
       const batch = refs.slice(offset, offset + controllerBatchSize)
@@ -1110,13 +1732,30 @@ const readController = (
             controller_key || ':' || receipt AS id, "expectedSession",
             to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
             coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
+            CASE WHEN last_pass->'positionMarks' IS NOT NULL THEN jsonb_build_object(
+              'result',last_pass->'result','observedAt',last_pass->'observedAt','positionMarks',last_pass->'positionMarks'
+            ) END AS "positionEvidence",
+            CASE WHEN last_pass->'protectionExitOrigin' IS NOT NULL THEN jsonb_build_object(
+              'result',last_pass->'result','observedAt',last_pass->'observedAt','outcome',last_pass->'outcome',
+              'recoveryAction',last_pass->'recoveryAction','waitReason',last_pass->'waitReason',
+              'protectionReleaseCycleId',last_pass->'protectionReleaseCycleId','protectionExitOrigin',last_pass->'protectionExitOrigin'
+            ) END AS "originEvidence",
             coalesce(last_pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
             coalesce(last_pass->>'waitReason'='CLOSE_MARKET_DATA_UNAVAILABLE',false) AS "closeMarketDataUnavailable",
             coalesce(last_pass->>'waitReason'='CLOSE_WINDOW_EXPIRED',false) AS "closeWindowExpired"
           FROM projected ORDER BY observation_id
         `.pipe(read(ControllerRow)),
       )
-      for (const { observation, id, at, inWindow, expectedSession: schedule, ...pass } of rows) {
+      for (const {
+        observation,
+        id,
+        at,
+        inWindow,
+        positionEvidence,
+        originEvidence,
+        expectedSession: schedule,
+        ...pass
+      } of rows) {
         if (expected.get(observation.id) !== observation.version)
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
@@ -1133,6 +1772,10 @@ const readController = (
         if (id === null || at === null) continue
         // Later copies take precedence, including a copy whose completion is outside the session cut.
         passes.set(id, inWindow ? { at, ...pass } : null)
+        if (inWindow && positionEvidence !== null) marked.set(id, { at, positionEvidence })
+        else marked.delete(id)
+        if (inWindow && originEvidence !== null) origins.set(id, { at, originEvidence })
+        else origins.delete(id)
       }
       if (expected.size > 0)
         return yield* new AuditScopeError({ message: `Controller observations disappeared during audit for ${date}` })
@@ -1140,6 +1783,8 @@ const readController = (
     return {
       expectedSession,
       controller: [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }])),
+      positionMarks: readPositionMarks(marked.values(), startAt.toISOString()),
+      origins: origins.values(),
     }
   })
 
@@ -1295,6 +1940,7 @@ const readSession = (
     const timedFills = yield* sql`
       SELECT f.fill_id AS id,f.broker_order_id AS "orderId",f.symbol,f.side,
         f.source_timestamp AS at,
+        to_char(e.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "observedAt",
         CASE WHEN r.recorded_at IS NOT NULL AND e.observed_at IS NOT NULL
           THEN to_char(greatest(r.recorded_at,e.observed_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
         END AS "availableAt",
@@ -1312,16 +1958,18 @@ const readSession = (
         AND f.symbol NOT LIKE '%/%'
     `.pipe(read(TimedFill))
     const available = new Map(timedFills.map((f) => [f.id, f.availableAt]))
-    const fills = timedFills.map(({ availableAt: _, ...fill }) => fill)
+    const fillObserved = new Map(timedFills.map((f) => [f.id, f.observedAt]))
+    const fills = timedFills.map(({ availableAt: _, observedAt: _observedAt, ...fill }) => fill)
 
     const storedOrders = yield* sql`
       WITH history AS MATERIALIZED (
-        SELECT o.*,e.occurred_at,e.source_sequence
+        SELECT o.*,e.occurred_at,e.observed_at,e.source_sequence
         FROM orders o JOIN broker_events e USING (event_id)
         WHERE o.account_id=${account} AND e.occurred_at<${endAt} AND o.symbol NOT LIKE '%/%'
       ), latest AS (
-        SELECT DISTINCT ON (broker_order_id) * FROM history
-        ORDER BY broker_order_id,broker_updated_at COLLATE "C" DESC,source_sequence DESC
+        SELECT DISTINCT ON (broker_order_id) *,
+          min(observed_at) OVER (PARTITION BY broker_order_id,broker_updated_at COLLATE "C",status) AS first_seen
+        FROM history ORDER BY broker_order_id,broker_updated_at COLLATE "C" DESC,source_sequence DESC
       ), first AS (
         SELECT DISTINCT ON (broker_order_id) * FROM history
         ORDER BY broker_order_id,broker_updated_at COLLATE "C",source_sequence
@@ -1336,6 +1984,9 @@ const readSession = (
           THEN o.broker_updated_at END AS "terminalAt",
         (o.parent_broker_order_id IS NOT NULL OR coalesce(m.protection->>'_tag','') IN
           ('Oco','EquityShortOco','StopLimit','EquityShortStopLimit')) AS protective,
+        to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "intentCreatedAt",
+        CASE WHEN o.status='CANCELED'
+          THEN to_char(o.first_seen AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS "canceledObservedAt",
         m.intent_id AS "intentId",m.decision_hash AS "strategyDecisionHash",
         m.protection->>'entryDecisionHash' AS "protectionEntryHash"
       FROM latest o JOIN first f USING (broker_order_id)
@@ -1352,20 +2003,38 @@ const readSession = (
         OR o.broker_order_id=ANY(${fills.map(({ orderId }) => orderId)}::text[])
     `.pipe(read(StoredOrder))
     const entriesById = new Set(entries.map(({ id }) => id))
+    const canceledObserved = new Map<string, string>()
+    const releases = new Map<string, BoundRelease>()
     const orders = storedOrders.map(
-      ({ intentId, strategyDecisionHash, protectionEntryHash, submitStartedAt, brokerAckAt, ...order }) => ({
-        ...order,
-        ...(submitStartedAt === undefined || submitStartedAt === null ? {} : { submitStartedAt }),
-        ...(brokerAckAt === undefined || brokerAckAt === null ? {} : { brokerAckAt }),
-        entryId:
-          intentId !== null && entriesById.has(intentId)
-            ? intentId
-            : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
-        // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
-        exitReferenceMicros: order.protective
-          ? (order.stopMicros ?? order.limitMicros)
-          : (exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol])) ?? null),
-      }),
+      ({
+        intentId,
+        strategyDecisionHash,
+        protectionEntryHash,
+        submitStartedAt,
+        brokerAckAt,
+        intentCreatedAt,
+        canceledObservedAt,
+        ...order
+      }) => {
+        if (canceledObservedAt !== null) canceledObserved.set(order.id, canceledObservedAt)
+        const exit = exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol]))
+        if (!order.protective && exit?.release !== undefined && intentCreatedAt !== null) {
+          const plan = exit.release
+          const entryId = entryBindings.get(JSON.stringify([plan.entryHash, order.symbol]))
+          if (entryId === plan.entryId) releases.set(order.id, { ...plan, intentCreatedAt })
+        }
+        return {
+          ...order,
+          ...(submitStartedAt === undefined || submitStartedAt === null ? {} : { submitStartedAt }),
+          ...(brokerAckAt === undefined || brokerAckAt === null ? {} : { brokerAckAt }),
+          entryId:
+            intentId !== null && entriesById.has(intentId)
+              ? intentId
+              : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
+          // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
+          exitReferenceMicros: order.protective ? (order.stopMicros ?? order.limitMicros) : (exit?.reference ?? null),
+        }
+      },
     )
 
     const stopSymbols = [
@@ -1454,6 +2123,29 @@ const readSession = (
       ORDER BY o.content_hash
     `.pipe(readBrokerKeys)
 
+    const entryIds = entries.map(({ id }) => id)
+    const intentOutcomes =
+      entryIds.length === 0
+        ? []
+        : yield* sql`
+      SELECT intent_id AS id, terminal_outcome AS "terminalOutcome"
+      FROM intents
+      WHERE account_id=${account} AND intent_id=ANY(${entryIds}::text[])
+        AND terminal_outcome IS NOT NULL AND updated_at<${endAt}
+    `.pipe(
+            read(
+              Schema.Struct({
+                id: Entry.fields.id,
+                terminalOutcome: Schema.NullOr(Schema.Enum(TerminalOutcome)),
+              }),
+            ),
+          )
+    const outcomeByIntentId = new Map(intentOutcomes.map((row) => [row.id, row.terminalOutcome]))
+    const attributedEntries = entries.map((entry) => {
+      const outcome = outcomeByIntentId.get(entry.id)
+      return outcome === undefined || outcome === null ? entry : { ...entry, intentTerminalOutcome: outcome }
+    })
+
     const sessionEnd = endAt.toISOString()
     return {
       date,
@@ -1464,12 +2156,13 @@ const readSession = (
       openingPositions,
       positionMarks,
       reconciliation,
-      entries,
+      entries: attributedEntries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
       ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
       orders,
       fills,
       available,
+      exitTiming: { releases, fillObserved, canceledObserved },
       controllerRefs,
       observations: observations.map(({ key }) => key),
       postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
@@ -1516,7 +2209,7 @@ const readMarket = (
           const quotes = includeQuotes
             ? yield* sql`
       SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
-        (raw->>'bid_size')::double precision AS "bidShares",
+        raw->>'ingested_at' AS "ingestedAt", (raw->>'bid_size')::double precision AS "bidShares",
         (raw->>'ask_size')::double precision AS "askShares",
         CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
         CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
@@ -1531,11 +2224,14 @@ const readMarket = (
         }),
       )
       for (const row of market.bars) bars.set(JSON.stringify([row.symbol, row.at, row.feed, row.closeMicros]), row)
-      for (const row of market.quotes)
-        quotes.set(
-          JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros, row.bidShares, row.askShares]),
-          row,
-        )
+      for (const row of market.quotes) {
+        // Repeated snapshots of the same market event must preserve its earliest valid arrival.
+        const { symbol, at, feed, bidMicros, askMicros, bidShares, askShares } = row
+        const key = JSON.stringify([symbol, at, feed, bidMicros, askMicros, bidShares, askShares])
+        const prior = quoteArrival(quotes.get(key))
+        const arrival = quoteArrival(row)
+        if (prior === null || (arrival !== null && before(arrival, prior))) quotes.set(key, row)
+      }
     }
     return { bars: [...bars.values()], quotes: [...quotes.values()] }
   })
@@ -1584,10 +2280,16 @@ export const readTimedProfitability = (
         if (initial === null) return null
         const { cut, refs } = initial
         const decisions = yield* readDecisions(sql, account, date, refs)
-        const { observations, controllerRefs, available, ...session } = yield* auditSnapshot(sql)(
+        const { observations, controllerRefs, available, exitTiming, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
-        const timing = yield* readController(sql, date, cut, controllerRefs, session.calendar)
+        const { positionMarks, origins, ...timing } = yield* readController(
+          sql,
+          date,
+          cut,
+          controllerRefs,
+          session.calendar,
+        )
         const marketSymbols = [
           ...new Set([
             'QQQ',
@@ -1600,8 +2302,23 @@ export const readTimedProfitability = (
         return {
           session: { ...session, ...timing, market },
           clocks: {
+            // Absence means no retained quotes. Null flags invalid evidence.
+            ...(positionMarks?.length === 0 ? {} : { positionMarks }),
             available,
+            ...(exitTiming.releases.size > 0 && {
+              exitTiming: {
+                ...exitTiming,
+                releases: bindReleaseOrigins(
+                  exitTiming.releases,
+                  origins,
+                  cut.startAt.toISOString(),
+                  session.orders,
+                  session.fills,
+                ),
+              },
+            }),
             decisions: decisions.decisions,
+            entryBindings: decisions.entryBindings,
             v53ExitPlans: decisions.v53ExitPlans,
             nextOpen: decisions.nextOpen,
             strategyProtocol: decisions.strategyProtocol,
@@ -1618,6 +2335,10 @@ export const readTimedProfitability = (
       clocks: new Map(rows.map((row) => [row.session.date, row.clocks])),
     }
   })
+
+export type AuditClocks = NonNullable<
+  ReturnType<Effect.Success<ReturnType<typeof readTimedProfitability>>['clocks']['get']>
+>
 
 // Keep the sidecar out of the immutable v3 audit evidence and qualification hashes.
 export const readProfitability = (...args: Parameters<typeof readTimedProfitability>) =>

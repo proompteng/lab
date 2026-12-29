@@ -9,6 +9,7 @@ import YAML from 'yaml'
 const scope = 'job="bayn",namespace="bayn",service="bayn"'
 const observation = 'BaynCycleObservationUnavailable'
 const scrape = 'BaynMetricsUnavailable'
+const released = 'BaynReleasedStopGap'
 const degraded = 'BaynRuntimeDegraded'
 const series = (available: string | null, up = '1+0x60', instance = 'a') => [
   { series: `up{${scope},instance="${instance}"}`, values: up },
@@ -28,9 +29,9 @@ test('missing cycle telemetry is distinct from valid idle cycles and failed scra
     (group: { name: string }) => group.name === 'bayn-cycle-operations.rules',
   )
   const rules = group.rules.filter((rule: { alert: string }) =>
-    [observation, scrape, degraded, 'BaynCycleFailed', 'BaynCycleStalled'].includes(rule.alert),
+    [observation, scrape, degraded, released, 'BaynCycleFailed', 'BaynCycleStalled'].includes(rule.alert),
   )
-  expect(rules).toHaveLength(5)
+  expect(rules).toHaveLength(6)
   expect(group.interval).toBe('15s')
   expect(rules.find((rule: { alert: string }) => rule.alert === observation).for).toBe('2m')
   expect(rules.find((rule: { alert: string }) => rule.alert === observation).keep_firing_for).toBe('5m')
@@ -120,6 +121,43 @@ test('missing cycle telemetry is distinct from valid idle cycles and failed scra
     series('1+0x3 stale', '1+0x3 0+0x56'),
     '3m',
     [scrape],
+  )
+  const gap = (awaiting: string, confirmed: string, clock = '0+15x60') => [
+    { series: `bayn_cycle_released_stop_gap_seconds{${scope},instance="a",evidence="awaiting"}`, values: awaiting },
+    { series: `bayn_cycle_released_stop_gap_seconds{${scope},instance="a",evidence="confirmed"}`, values: confirmed },
+    { series: `bayn_runtime_projection_timestamp_seconds{${scope},instance="a"}`, values: clock },
+  ]
+  const noGap = '0+0x60'
+  const healthy = series('1+0x60')
+  check('protected holdings and brief releases', [...healthy, ...gap(noGap, '8.225 12.154 15')], '30s')
+  check(
+    'unconfirmed release on a degraded runtime fires at the first matching evaluation',
+    [...healthy, ...gap('0 15.001', noGap), { series: `bayn_runtime_ready{${scope},instance="a"}`, values: '0+0x60' }],
+    '15s',
+    [released],
+  )
+  check(
+    'overlapping exits and duplicate scrapes produce one incident',
+    [
+      ...healthy,
+      ...gap('0 28.231', '0 119.415'),
+      ...series('1+0x60', '1+0x60', 'b'),
+      {
+        series: `bayn_cycle_released_stop_gap_seconds{${scope},instance="b",evidence="confirmed"}`,
+        values: '0 119.415',
+      },
+      { series: `bayn_runtime_projection_timestamp_seconds{${scope},instance="b"}`, values: '0 15' },
+    ],
+    '15s',
+    [released],
+  )
+  check('completed QQQ gap survives between scrapes', [...healthy, ...gap(noGap, '0 0 20.468')], '30s', [released])
+  check('replacement and expired history resolve', [...healthy, ...gap('16 0 0', '0 20.468 0')], '30s')
+  check('stale projection is not proof of a gap', [...healthy, ...gap('45+0x60', noGap, '0+0x60')], '2m')
+  check(
+    'a healthy replica cannot certify a different unavailable projection',
+    [...series('0+0x60'), ...series('1+0x60', '1+0x60', 'b'), ...gap('45+0x60', noGap)],
+    '15s',
   )
   const directory = mkdtempSync(join(tmpdir(), 'bayn-cycle-observation-'))
   try {

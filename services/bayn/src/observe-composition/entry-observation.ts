@@ -22,7 +22,7 @@ import {
   candidateJevProtocolV54Document,
   defaultJevProtocolDocument,
 } from '../jev/protocol'
-import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
+import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot, type JevEntryEligibilityLoader } from '../jev/runtime'
 import { JevAvailabilityReason, jevAvailabilityMessage } from '../jev/evidence'
 import { jevStalePricingSymbols } from '../jev/trading-signals'
 import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
@@ -96,8 +96,7 @@ const observeEntryEligibility = (symbols: readonly string[]) =>
 export const observeChartEntry = (
   context: EntryObservationContext,
   version: JevBatchPlanVersion.V8 | JevBatchPlanVersion.Ablation,
-  loadEligibility?: Effect.Effect<
-    EntryObservationContext['observation']['equityShortEligibility'],
+  loadEligibility?: JevEntryEligibilityLoader<
     OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
     BrokerRead | CandidateObservationStore
   >,
@@ -120,7 +119,10 @@ export const observeChartEntry = (
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
-      { admissionDeadlineAt: context.admissionExpiresAt },
+      {
+        admissionDeadlineAt: context.admissionExpiresAt,
+        sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
+      },
       loadEligibility,
     ).pipe(
       Effect.catchTag('JevAwaitingEvidence', (cause) =>
@@ -341,7 +343,9 @@ export const observeNativeEntry: EntryObservation = (context) => {
           equityClockSession(context.observedAt, regularEquitySessionCloseAt(context.calendar, context.sessionDate)) ===
             'regular' &&
           isXenonEntryEligibilityRequired(context)
-          ? chartEntryEligibility(context)
+          ? isXenonProtocol(context.strategy.definition.parameters)
+            ? (symbols: readonly string[]) => observeEntryEligibility(symbols)
+            : chartEntryEligibility(context)
           : undefined,
       )
     : Effect.fail(
