@@ -760,6 +760,88 @@ describe('session-reentry-policy', () => {
     expect(next).toEqual({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: [] })
   })
 
+  test('settled prior activity cannot gate a new equity session or pay the carried trade’s fees', () => {
+    const sessionDate = '2026-12-29'
+    const cutoffAt = '2026-12-29T15:10:00.000Z'
+    const execution = (symbol: string, fillId: string, side: OrderSide, priceMicros: string, occurredAt: string) =>
+      makeFill({ symbol, fillId, side, shares: '100', priceMicros, occurredAt })
+    const buy = execution('SMH', 'carry', OrderSide.Buy, '100000000', '2026-12-28T20:59:00.000Z')
+    const close = execution('SMH', 'today', OrderSide.Sell, '100010000', '2026-12-29T15:01:00.000Z')
+    const sessionEquityFees = [
+      {
+        accountId: buy.accountId,
+        activityId: 'prior-fee',
+        date: '2026-12-28',
+        netAmountMicros: '-2200000',
+        availableAt: '2026-12-29T12:00:00.000Z',
+      },
+    ]
+    const prior = [
+      execution('QQQ', 'prior-open', OrderSide.Buy, '1001000000', '2026-12-28T14:30:00.000Z'),
+      execution('QQQ', 'prior-close', OrderSide.Sell, '1000000000', '2026-12-28T14:31:00.000Z'),
+    ]
+    const source = {
+      sessionDate,
+      cutoffAt,
+      accountId: buy.accountId,
+      sessionEquityFees,
+      sessionFills: [close],
+      sessionPriorFills: [...prior, buy],
+      expectedPositions: [],
+      requireCompletePositionCoverage: true,
+    }
+    const current = Result.getOrThrow(resolveCausalSessionReentry(source))
+    expect(current.sessionIncompleteSymbols).toEqual([])
+    expect(current.sessionClosedRoundTrips).toHaveLength(1)
+    expect(current.sessionClosedRoundTrips[0]?.symbol).toBe('SMH')
+    expect(BigInt(current.sessionClosedRoundTrips[0]!.netPnlMicros)).toBeGreaterThan(0n)
+
+    // Older crypto inventory settled through a coin debit, not a SELL execution.
+    const coin = {
+      ...buy,
+      fillId: 'old-coin',
+      brokerOrderId: 'old-coin-order',
+      symbol: 'BTC/USD',
+      quantityAtoms: '100',
+      occurredAt: '2026-10-19T15:00:00.000Z',
+    }
+    expect(
+      Result.getOrThrow(
+        resolveCausalSessionReentry({
+          ...source,
+          sessionPriorFills: [...source.sessionPriorFills, coin],
+          brokerOrders: [
+            {
+              brokerOrderId: coin.brokerOrderId,
+              symbol: coin.symbol,
+              side: coin.side,
+              filledQuantityAtoms: coin.quantityAtoms,
+              status: OrderStatus.Filled,
+            },
+          ],
+        }),
+      ),
+    ).toEqual(current)
+    const beforeSchedule = prior.map((fill) => ({
+      ...fill,
+      occurredAt: fill.occurredAt.replace('12-28', '06-22'),
+      fillId: 'old-' + fill.fillId,
+      brokerOrderId: 'old-' + fill.brokerOrderId,
+    }))
+    expect(
+      Result.getOrThrow(
+        resolveCausalSessionReentry({
+          ...source,
+          sessionPriorFills: [...source.sessionPriorFills, ...beforeSchedule],
+          sessionEquityFees: [
+            ...sessionEquityFees,
+            { ...sessionEquityFees[0]!, activityId: 'archived', date: '2026-06-22' },
+          ],
+        }),
+      ),
+    ).toEqual(current)
+  })
+
   test('late observed fills and dated USD fees only change the affected trade at a causal cut', () => {
     const open = makeFill({
       fillId: 'open',

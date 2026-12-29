@@ -4463,6 +4463,14 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(cold.sessionFills?.every((fill) => fill.feeMicros === '0')).toBe(true)
     expect(cold.sessionClosedRoundTrips).toEqual(withFee.sessionClosedRoundTrips)
     expect(requests(cold, 91).requestedSymbols).toEqual(updated.requestedSymbols)
+
+    const beforeRollover = await passAt('2026-09-05T03:59:59.999Z', opening - 11_000_000n, true)
+    expect(beforeRollover.sessionClosedRoundTrips).toEqual(cold.sessionClosedRoundTrips)
+    const next = await passAt('2026-09-05T04:00:00.000Z', opening - 11_000_000n, true)
+    expect(next.sessionClosedRoundTripsError).toBeUndefined()
+    expect(next.sessionClosedRoundTrips).toBeUndefined()
+    expect(next.sessionIncompleteSymbols).toBeUndefined()
+    expect(next.sessionFills).toEqual([])
   })
 
   test('reconciles 3x margin equity basket with signed negative cash, delayed regulatory fee, and full 3-leg close-out', async () => {

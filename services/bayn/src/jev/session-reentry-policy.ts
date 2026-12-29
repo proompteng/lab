@@ -5,6 +5,7 @@ import { compareCodePoint } from '../compare'
 import { type Fill, type Order, OrderSide, OrderStatus, type Position } from '../execution/contracts'
 import type { ExecutionModel } from '../execution-model-contract'
 import { canonicalHashV1Result } from '../hash'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import {
@@ -428,6 +429,10 @@ const deriveSessionReentryHistory = (input: {
 
   for (const symbol of orderedSymbols) {
     const symbolFills = fillsBySymbol.get(symbol)!
+    // Legacy crypto inventory can settle via a coin debit, not a FILL. Do not infer a carried
+    // position from that ledger when verifying the equity-only V60 session.
+    if (instrumentMarket(symbol) === MarketKind.Crypto && symbolFills.at(-1)?.tradingDate !== input.sessionDate)
+      continue
     let previous: SessionFill | undefined
     let positionAtoms = 0n
     let openingSide: SessionReentrySide | null = null

@@ -67,31 +67,25 @@ export const sessionFeeBounds = (
           }),
         ),
       )
-    const posted = new Map<string, { count: number; debit: bigint; excess: bigint }>()
-    if (postings.length > 0) {
-      const equities = legs.filter((leg) => instrumentMarket(leg.symbol) === MarketKind.Equity)
-      const days = Map.groupBy(equities, (leg) => leg.tradingDate)
-      const seen = new Set<string>()
-      const debits = new Map<string, bigint>()
-      for (const fee of postings) {
-        if (fee.accountId !== accountId || !days.has(fee.date)) continue
-        if (!isUtcSourceTimestamp(fee.availableAt)) return yield* invalid('Invalid fee availability timestamp')
-        if (asOf !== undefined && compareIntradayInstants(fee.availableAt, asOf) > 0) continue
-        if (
-          fee.activityId.trim().length === 0 ||
-          seen.has(fee.activityId) ||
-          !/^(?:0|-?[1-9][0-9]*)$/.test(fee.netAmountMicros)
-        )
-          return yield* invalid('Invalid or duplicate session fee evidence')
-        seen.add(fee.activityId)
-        const delta = BigInt(fee.netAmountMicros)
-        if (delta < 0n) debits.set(fee.date, (debits.get(fee.date) ?? 0n) - delta)
-      }
-      for (const [date, debit] of debits) {
-        const daily = days.get(date)!
-        const modeled = yield* price(daily, date)
-        posted.set(date, { count: daily.length, debit, excess: max(0n, debit - modeled.totalMicros) })
-      }
+    const days = Map.groupBy(
+      postings.length === 0 ? [] : legs.filter((leg) => instrumentMarket(leg.symbol) === MarketKind.Equity),
+      (leg) => leg.tradingDate,
+    )
+    const seen = new Set<string>()
+    const debits = new Map<string, bigint>()
+    for (const fee of postings) {
+      if (fee.accountId !== accountId || !days.has(fee.date)) continue
+      if (!isUtcSourceTimestamp(fee.availableAt)) return yield* invalid('Invalid fee availability timestamp')
+      if (asOf !== undefined && compareIntradayInstants(fee.availableAt, asOf) > 0) continue
+      if (
+        fee.activityId.trim().length === 0 ||
+        seen.has(fee.activityId) ||
+        !/^(?:0|-?[1-9][0-9]*)$/.test(fee.netAmountMicros)
+      )
+        return yield* invalid('Invalid or duplicate session fee evidence')
+      seen.add(fee.activityId)
+      const delta = BigInt(fee.netAmountMicros)
+      if (delta < 0n) debits.set(fee.date, (debits.get(fee.date) ?? 0n) - delta)
     }
     return (trip: readonly SessionFeeLeg[]) =>
       Result.gen(function* () {
@@ -106,15 +100,22 @@ export const sessionFeeBounds = (
             else sell += leg.explicitFeeMicros
           }
           const floor = max(modeled.totalMicros, buy + max(sell, modeled.secMicros + modeled.tafMicros))
-          const receipt = instrumentMarket(daily[0]!.symbol) === MarketKind.Equity ? posted.get(date) : undefined
-          if (receipt !== undefined && receipt.count === daily.length) {
-            total += max(floor, receipt.debit)
-          } else {
+          const debit = instrumentMarket(daily[0]!.symbol) === MarketKind.Equity ? debits.get(date) : undefined
+          if (debit === undefined) {
             total += floor
-            // USD fees have no symbol. Never allocate a whole statement to each trade. If the
-            // unexplained debit could erase this profit, it cannot establish a winning close.
-            if (receipt !== undefined) unresolved += max(0n, modeled.totalMicros + receipt.excess - floor)
+            continue
           }
+          const statementLegs = days.get(date)!
+          if (statementLegs.length === daily.length) {
+            total += max(floor, debit)
+            continue
+          }
+          total += floor
+          // An equity statement has no symbol. Only its excess over the day's schedule
+          // can erode this trade's modeled profit. Do not charge every trade the full debit.
+          const statement = yield* price(statementLegs, date)
+          const excess = max(0n, debit - statement.totalMicros)
+          unresolved += max(0n, modeled.totalMicros + excess - floor)
         }
         if (total <= 0n) return yield* invalid('Missing trading fee evidence for closed round trip')
         return { total, unresolved }
