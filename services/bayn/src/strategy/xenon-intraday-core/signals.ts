@@ -153,7 +153,7 @@ export interface XenonBarInput {
   readonly rollingEntry?: boolean
   readonly observedRanking?: XenonObservedP2Input
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
-  readonly eligibleCandidate?: (symbol: string) => boolean
+  readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
