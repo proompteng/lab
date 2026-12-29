@@ -14,10 +14,10 @@ import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { ObservedMarketSchema } from './xenon-observed-market'
-import { usesXenonVetoes } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
-import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
+import { buildV59XenonJevRequestCompact, type XenonQuestionSetVersion } from './v59-xenon-prompt'
 
 export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.xenon-v59-candidate-context.v1'),
@@ -77,6 +77,7 @@ const extractXenonChartParameters = (
     readonly context: XenonV59CandidateNumericalContext
     readonly bars: readonly VisualBar[]
     readonly chartInput: XenonCandidateChartInput
+    readonly questionSet: XenonQuestionSetVersion
   },
   JevContractError
 > =>
@@ -84,6 +85,17 @@ const extractXenonChartParameters = (
     if (!usesXenonJevSystemOneFilter(input.protocol)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
+      )
+    }
+    const questionSet: XenonQuestionSetVersion = isJevProtocolV60(input.protocol) ? 'v60' : 'v59'
+    if (
+      questionSet === 'v60' &&
+      !('equityPolicyHash' in input.protocol && usesReconciledXenonBaskets(input.protocol))
+    ) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Xenon v60 question set requires trusted bayn.jev.protocol.v60 policy binding',
+        }),
       )
     }
     const rawContext = input.numericalState['xenonCandidate']
@@ -168,6 +180,7 @@ const extractXenonChartParameters = (
     return {
       context,
       bars: prior.length === 0 ? bars : [...prior, ...bars],
+      questionSet,
       chartInput: {
         referencePrice,
         ...(prior.length === 0 ? { vwapSeries: context.visibleSessionVwap } : { sessionStartIndex: prior.length }),
@@ -218,13 +231,14 @@ export const buildV59XenonJevRequestFromEntryInput = (
     if (cached !== undefined) return Result.succeed(cached)
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput } = yield* extractXenonChartParameters(input)
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input)
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
     const prepared = yield* buildV59XenonJevRequestCompact({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
+      questionSet,
     })
     const chartHash = yield* canonicalHashV1Result({
       schemaVersion: 'bayn.xenon-v59-chart-binding.v1',
