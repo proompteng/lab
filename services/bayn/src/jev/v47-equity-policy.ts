@@ -207,16 +207,6 @@ export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Obje
 })
 
 /**
- * The tight-quote flag for Xenon PAPER execution preserves strict trade-anchored pricing on
- * wide single-venue IEX spreads (> 5bp), while avoiding pre-Jev touch clamping on tight spreads
- * (<= 5bp) so the configured 10bp entry limit offset remains intact across Jev/dispatch latency.
- */
-export const v59MarketableTightTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
-  ...v59XenonTradeAnchoredEntryPolicy,
-  clampTightQuoteToDisplayedTouch: false,
-})
-
-/**
  * PAPER-only 3x Xenon risk successor (`bayn.jev.protocol.v60`) portfolio and sizing profiles.
  * Retains v59 cluster caps, maxConcurrentPositions=4, maxPerPositionWeightBps=15,000, and hardHaltDrawdownBps=400,
  * while raising gross/net to 30,000bp, aggregate open stop risk to 1,125bp (3x375bp), and risk budget to 210bp (3x70bp).

@@ -4,7 +4,6 @@ import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { equityClockSession } from '../equity-hours'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -44,7 +43,6 @@ import { trailing5sTradeBucketForSymbol } from './trading-signals'
 import {
   protectiveStopLimitSlippageBps,
   v58SafetyTakeProfitBps,
-  v59MarketableTightTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
@@ -54,7 +52,6 @@ import { originatingXenonDecisionMinute } from './xenon-signals'
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
 
 export {
-  v59MarketableTightTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
@@ -78,19 +75,6 @@ export const isXenonPaperParityV2Protocol = (protocol: { readonly schemaVersion:
   return descriptor?.capabilities.xenonExecutionParityV2 === true && descriptor.sandboxOnly === true
 }
 
-export const resolveXenonTradeAnchoredEntryPolicy = (
-  basePolicy: TradeAnchoredEntryPolicyV2,
-  protocol: { readonly schemaVersion: string },
-  featureFlags?: BaynFeatureFlags,
-): TradeAnchoredEntryPolicyV2 => {
-  if (featureFlags?.xenonTightQuoteUnclampedEntry !== true || !isXenonPaperParityV2Protocol(protocol)) {
-    return basePolicy
-  }
-  return basePolicy === v59XenonTradeAnchoredEntryPolicy
-    ? v59MarketableTightTradeAnchoredEntryPolicy
-    : Object.freeze({ ...basePolicy, clampTightQuoteToDisplayedTouch: false })
-}
-
 export interface XenonFundingOptions {
   readonly executionParityMode?: XenonExecutionParityMode
   readonly minute?: number
@@ -99,7 +83,6 @@ export interface XenonFundingOptions {
   readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
   readonly tradeAnchoredEntryPolicy?: TradeAnchoredEntryPolicyV2
   readonly graceAntiChaseMaxDriftBps?: number
-  readonly featureFlags?: BaynFeatureFlags
 }
 
 export type XenonFundingObservation = {
@@ -315,9 +298,7 @@ export const fundXenonEntry = (
       }
 
       const shortLiquidityGatePolicy = options?.shortLiquidityGatePolicy ?? defaultShortLiquidityGatePolicyV2
-      const tradeAnchoredPolicy =
-        options?.tradeAnchoredEntryPolicy ??
-        resolveXenonTradeAnchoredEntryPolicy(v59XenonTradeAnchoredEntryPolicy, protocol, options?.featureFlags)
+      const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
 
       const bracket = planXenonProtectiveBracket({
         symbol,

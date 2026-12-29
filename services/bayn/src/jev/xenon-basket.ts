@@ -1,3 +1,4 @@
+import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
@@ -11,14 +12,13 @@ import {
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { Result } from 'effect'
-import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
   type V59XenonAdmissionMode,
   type XenonOrderTag,
-  type V59P2ConcentrationPolicy,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
 } from './v59-xenon-jev-questions'
@@ -28,27 +28,15 @@ import {
   type evaluateXenonPlanWithFullBasket,
   type XenonCandidateFeatureContext,
 } from './xenon-signals'
-import {
-  fundXenonEntry,
-  resolveXenonTradeAnchoredEntryPolicy,
-  type FundedXenonEntry,
-  type XenonFundingObservation,
-} from './xenon-orders'
+import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
-import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 
 export const resolveV59XenonAdmissionMode = (input: {
   readonly protocol: Parameters<typeof usesXenonVetoes>[0]
   readonly tag: XenonOrderTag
-  readonly featureFlags?: { readonly xenonRollingConvictionMode: boolean } | undefined
 }): V59XenonAdmissionMode => {
-  if (
-    input.featureFlags?.xenonRollingConvictionMode === true &&
-    input.tag.startsWith('P2_MID') &&
-    isPaperRollingXenonProtocol(input.protocol)
-  )
-    return 'CONVICTION'
+  if (input.tag.startsWith('P2_MID') && isV60PaperXenonProtocol(input.protocol)) return 'CONVICTION'
   return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
 }
 
@@ -96,10 +84,7 @@ export const fundV59Order = (
   )
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
-  const baseTradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
-  const tradeAnchoredPolicy = isTradeAnchoredEntryPolicyV2(baseTradeAnchoredPolicy)
-    ? resolveXenonTradeAnchoredEntryPolicy(baseTradeAnchoredPolicy, observation.protocol, options?.featureFlags)
-    : baseTradeAnchoredPolicy
+  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -121,13 +106,11 @@ export const selectFundedXenonBasket = (
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
   lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
   options?: {
-    readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
     readonly plannedF1DirNotionalMicros?: bigint
     readonly featureFlags?: BaynFeatureFlags
   },
 ) =>
   Result.gen(function* () {
-    const paperRollingFlags = isPaperRollingXenonProtocol(observation.protocol) ? options?.featureFlags : undefined
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
@@ -172,7 +155,6 @@ export const selectFundedXenonBasket = (
         admission: resolveV59XenonAdmissionMode({
           protocol: observation.protocol,
           tag,
-          featureFlags: options?.featureFlags,
         }),
         request: inf.request,
         rawResponse: inf.rawResponse,
@@ -184,23 +166,6 @@ export const selectFundedXenonBasket = (
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
-    const p2ConcentrationPolicy =
-      options?.p2ConcentrationPolicy ??
-      (paperRollingFlags?.xenonP2SingleLegPerWindow === true ? 'SINGLE_LEG_PER_WINDOW' : undefined)
-    const hasP2Mid = orders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_'))
-    const p2OccupiedFills =
-      !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid
-        ? new Set(
-            orders
-              .filter(
-                (order) =>
-                  order.action === 'ENTER' &&
-                  order.tag.startsWith('P2_') &&
-                  (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
-              )
-              .map((order) => order.symbol),
-          )
-        : undefined
     const fullOriginatingEnters = plan.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
     const isF1Plan = fullOriginatingEnters.some((order) => order.tag.startsWith('F1_'))
     const filteredF1DirNotionalMicros = isF1Plan
@@ -222,12 +187,7 @@ export const selectFundedXenonBasket = (
         mode: 'STRICT_HEDGE_PRESERVING',
         equityMicros,
         ...(isF1Plan && plannedF1DirNotionalMicros !== undefined ? { plannedF1DirNotionalMicros } : {}),
-        ...(p2ConcentrationPolicy === undefined ? {} : { p2ConcentrationPolicy }),
-        ...(reconciled
-          ? { reconciledFills: filledSet }
-          : p2OccupiedFills !== undefined && p2OccupiedFills.size > 0
-            ? { reconciledFills: p2OccupiedFills }
-            : {}),
+        ...(reconciled ? { reconciledFills: filledSet } : {}),
       })
     const basket = selectBasket()
     if (!reconciled) {

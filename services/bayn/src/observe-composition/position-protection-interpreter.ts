@@ -765,7 +765,6 @@ export const advancePositionProtection = (request: {
           brokerState: state,
           marketData: input.intradayMarketData,
           symbol,
-          ...(input.brokerEnvironment === undefined ? {} : { brokerEnvironment: input.brokerEnvironment }),
         })
         if (management._tag === 'Wait' && management.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           pushWait(symbol, management.details)

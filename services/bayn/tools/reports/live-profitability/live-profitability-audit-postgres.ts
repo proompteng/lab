@@ -19,7 +19,7 @@ import { equityClockSession } from '@/src/equity-hours'
 import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
-import type { BaynFeatureFlags } from '@/src/feature-flags/catalog'
+import { recordedEntryFeatureFlagsToSnapshot, type BaynFeatureFlags } from '@/src/feature-flags/catalog'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
 import { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/projection'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
@@ -331,19 +331,13 @@ const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): En
   }
 }
 
-const recordedEntryFeatureFlags = (flags: JevEntryTarget['featureFlags']): BaynFeatureFlags | undefined => {
-  if (flags === undefined) return undefined
-  const { schemaVersion: _, ...snapshot } = flags
-  return snapshot
-}
+const recordedEntryFeatureFlags = (flags: JevEntryTarget['featureFlags']): BaynFeatureFlags | undefined =>
+  flags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(flags)
 
-const recordedSignalOptions = (
-  target: Pick<JevEntryTarget, 'featureFlags' | 'sessionFills' | 'sessionClosedRoundTrips'>,
-) => {
+const recordedSignalOptions = (target: Pick<JevEntryTarget, 'featureFlags' | 'sessionClosedRoundTrips'>) => {
   const featureFlags = recordedEntryFeatureFlags(target.featureFlags)
   const signalOptions = pickJevTradingSignalOptions({
     ...(featureFlags === undefined ? {} : { featureFlags }),
-    ...(target.sessionFills === undefined ? {} : { sessionFills: target.sessionFills }),
     ...(target.sessionClosedRoundTrips === undefined
       ? {}
       : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
@@ -370,10 +364,7 @@ export interface XenonSystemOneDecisionAuditContext {
 export const extractXenonSystemOneDecisionAudit = (
   cycleId: string,
   decisionHash: string,
-  target: Pick<
-    JevEntryTarget,
-    'featureFlags' | 'decidedAt' | 'selectedSymbols' | 'sessionFills' | 'sessionClosedRoundTrips'
-  > & {
+  target: Pick<JevEntryTarget, 'featureFlags' | 'decidedAt' | 'selectedSymbols' | 'sessionClosedRoundTrips'> & {
     readonly evidence: {
       readonly observation: unknown
       readonly batchPlan: unknown
@@ -407,7 +398,6 @@ export const extractXenonSystemOneDecisionAudit = (
     resolveV59XenonAdmissionMode({
       protocol: observation.protocol,
       tag: order.tag,
-      featureFlags,
     })
   const filledSet = new Set(observation.xenonFilledSymbols ?? [])
   const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
@@ -531,23 +521,6 @@ export const extractXenonSystemOneDecisionAudit = (
 
   const equityMicros =
     observation.portfolio !== undefined ? BigInt(observation.portfolio.brokerState.account.equityMicros) : 0n
-  const p2ConcentrationPolicy =
-    isPaperRollingXenonProtocol(observation.protocol) && featureFlags?.xenonP2SingleLegPerWindow === true
-      ? ('SINGLE_LEG_PER_WINDOW' as const)
-      : undefined
-  const hasP2Mid = ordersForBasket.some((order) => order.tag.startsWith('P2_'))
-  const p2OccupiedFills =
-    !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid
-      ? new Set(
-          ordersForBasket
-            .filter(
-              (order) =>
-                order.tag.startsWith('P2_') &&
-                (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
-            )
-            .map((order) => order.symbol),
-        )
-      : undefined
   const isF1Plan = fullOrders.some((order) => order.tag.startsWith('F1_'))
   const plannedF1DirNotionalMicros = isF1Plan
     ? fullOrders.reduce((sum, order) => (order.tag !== 'F1_MEGA_HEDGE' ? sum + order.notionalMicros : sum), 0n)
@@ -558,12 +531,7 @@ export const extractXenonSystemOneDecisionAudit = (
     mode: 'STRICT_HEDGE_PRESERVING',
     equityMicros,
     ...(isF1Plan && plannedF1DirNotionalMicros !== undefined ? { plannedF1DirNotionalMicros } : {}),
-    ...(p2ConcentrationPolicy === undefined ? {} : { p2ConcentrationPolicy }),
-    ...(reconciled
-      ? { reconciledFills: filledSet }
-      : p2OccupiedFills !== undefined && p2OccupiedFills.size > 0
-        ? { reconciledFills: p2OccupiedFills }
-        : {}),
+    ...(reconciled ? { reconciledFills: filledSet } : {}),
   })
 
   const jevEvaluations: AuditJevEvaluation[] = []
@@ -618,12 +586,7 @@ export const extractXenonSkippedEntries = (
   decisionHash: string,
   target: Pick<
     JevEntryTarget,
-    | 'selectedSymbols'
-    | 'entryPlanRejections'
-    | 'decidedAt'
-    | 'featureFlags'
-    | 'sessionFills'
-    | 'sessionClosedRoundTrips'
+    'selectedSymbols' | 'entryPlanRejections' | 'decidedAt' | 'featureFlags' | 'sessionClosedRoundTrips'
   > & {
     readonly evidence: { readonly observation: unknown; readonly batchPlan: unknown }
   },

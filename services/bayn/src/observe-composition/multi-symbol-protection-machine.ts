@@ -185,7 +185,6 @@ export const liquidationReasonUrgency = (reason: JevExitReason | undefined): num
       return 5
     case JevExitReason.XenonPhaseClose:
     case JevExitReason.XenonUnmatchedOpening:
-    case JevExitReason.XenonMatureGiveback:
       return 6
     case JevExitReason.XenonRebalance:
       return 7

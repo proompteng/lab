@@ -4,7 +4,6 @@ import { cryptoMaximumTakerFeeBps, type CryptoTakerFeeBps } from '../broker/cryp
 import { compareCodePoint } from '../compare'
 import { type Fill, OrderSide } from '../execution/contracts'
 import type { ExecutionModel } from '../execution-model-contract'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -83,9 +82,6 @@ export const SessionClosedRoundTripSchema = Schema.Struct({
 })
 export type SessionClosedRoundTrip = typeof SessionClosedRoundTripSchema.Type
 
-export const isXenonSessionReentryGateEnabled = (flags: BaynFeatureFlags | undefined): boolean =>
-  flags?.xenonSessionReentryGate === true
-
 export const isXenonSessionReentryGateProtocol = (
   protocol: { readonly schemaVersion: string } | undefined,
 ): boolean => {
@@ -96,7 +92,7 @@ export const isXenonSessionReentryGateProtocol = (
     descriptor.sandboxOnly === true &&
     descriptor.capabilities.xenon === true &&
     descriptor.capabilities.xenonJevSystemOneFilter === true &&
-    descriptor.versionNumber >= 59
+    descriptor.versionNumber >= 60
   )
 }
 

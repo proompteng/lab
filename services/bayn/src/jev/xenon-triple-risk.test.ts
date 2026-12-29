@@ -15,10 +15,14 @@ import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import {
   BaynFeatureFlagsStatic,
   defaultBaynFeatureFlags,
+  entryFeatureFlagsV2Version,
+  entryFeatureFlagsVersion,
+  formatRecordedEntryFeatureFlags,
   readBaynFeatureFlagsSnapshot,
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlags,
 } from '../feature-flags'
+import { strictParseOptions } from '../schemas'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
 import { buildCompiledCycleDecision } from '../observe-composition/decision-builder'
@@ -543,7 +547,16 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(Result.getOrThrow(canonicalHashV1Result(target1xExplicitOff))).toBe(
       Result.getOrThrow(canonicalHashV1Result(target1x)),
     )
-    expect(target3x.featureFlags).toEqual({ ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v2' })
+    expect(target3x.featureFlags).toEqual({
+      schemaVersion: entryFeatureFlagsVersion,
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    })
+    expect(Object.keys(target3x.featureFlags!).sort()).toEqual([
+      'schemaVersion',
+      'xenonObservedRanking',
+      'xenonTripleRisk',
+    ])
     expect(Result.getOrThrow(canonicalHashV1Result(target3x))).not.toBe(
       Result.getOrThrow(canonicalHashV1Result(target1x)),
     )
@@ -582,11 +595,20 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     // Cold-process replay succeeds strictly from persisted target.featureFlags even with no Flipt service.
     const serializedTarget3x = JSON.parse(JSON.stringify(target3x))
     expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema)(serializedTarget3x))).toBe(true)
+    const v2TripleOn = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsV2Version)
+    const v3TripleOn = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsVersion)
     for (const flags of [
       { xenonTripleRisk: true },
       TRIPLE_RISK_FLAGS,
-      { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v3' },
-      { xenonTripleRisk: true, schemaVersion: 'bayn.jev-entry-feature-flags.v2' },
+      { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v1' },
+      { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v4' },
+      { ...TRIPLE_RISK_FLAGS, schemaVersion: entryFeatureFlagsV2Version },
+      { ...v2TripleOn, xenonObservedRanking: false },
+      { ...v2TripleOn, xenonRollingConvictionMode: true },
+      { ...v3TripleOn, xenonRollingConvictionMode: false },
+      { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true },
+      { schemaVersion: entryFeatureFlagsVersion, xenonObservedRanking: false },
+      { ...v3TripleOn, xenonObservedRanking: 'true' },
     ]) {
       expect(
         Result.isFailure(
@@ -621,6 +643,116 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     ).toBe(true)
     expect(
       Result.isFailure(compileJevEntry(target1x, fixture.snapshot, pricing1x, { featureFlags: TRIPLE_RISK_FLAGS })),
+    ).toBe(true)
+  })
+
+  test('authentic committed 10-field v2 receipt replays byte-for-byte without Flipt and rejects forged v2 flags', async () => {
+    const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
+    const batch3x = await buildBatchResultForFixture(fixture, 3)
+    const evidence3x = {
+      observation: fixture.observation.payload,
+      batchPlan: batch3x.plan,
+      batchResult: batch3x.batchResult,
+      decidedAt: batch3x.decidedAt,
+    }
+    const targetV3 = Result.getOrThrow(decideJevEntry(evidence3x, { featureFlags: TRIPLE_RISK_FLAGS }))
+    const v2Flags = formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsV2Version)
+    expect(v2Flags.schemaVersion).toBe('bayn.jev-entry-feature-flags.v2')
+    expect('xenonObservedRanking' in v2Flags).toBe(false)
+
+    const rawTargetV2 = JSON.parse(JSON.stringify({ ...targetV3, featureFlags: v2Flags }))
+    const expectedV2Hash = Result.getOrThrow(canonicalHashV1Result(rawTargetV2))
+    const decodedV2 = Result.getOrThrow(
+      Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(rawTargetV2),
+    )
+    expect(decodedV2.featureFlags).toEqual(v2Flags)
+    expect(Result.getOrThrow(canonicalHashV1Result(decodedV2))).toBe(expectedV2Hash)
+
+    const pricing = fixture.makePricingSnapshot(
+      decodedV2.selectedSymbols,
+      new Date(Date.parse(batch3x.decidedAt) + 10).toISOString(),
+    )
+    const compiledV2 = Result.getOrThrow(compileJevEntry(decodedV2, fixture.snapshot, pricing))
+    const docV2 = await buildAndDecodeExecutionDoc(fixture, compiledV2)
+    const rawDocV2 = JSON.parse(JSON.stringify(docV2))
+    const replayedDocV2 = Result.getOrThrow(decodeExecutionDecisionDocument(rawDocV2))
+    expect(Result.getOrThrow(canonicalHashV1Result(replayedDocV2))).toBe(
+      Result.getOrThrow(canonicalHashV1Result(rawDocV2)),
+    )
+    if (replayedDocV2.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(replayedDocV2.strategyDecision.featureFlags).toEqual(v2Flags)
+    }
+
+    const strippedV2 = { ...rawTargetV2 }
+    delete strippedV2.featureFlags
+    for (const bad of [
+      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonObservedRanking: false } },
+      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonObservedRanking: true } },
+      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonRollingConvictionMode: true } },
+      { ...rawTargetV2, featureFlags: { ...v2Flags, schemaVersion: entryFeatureFlagsVersion } },
+      { ...rawTargetV2, featureFlags: formatRecordedEntryFeatureFlags(TRIPLE_RISK_FLAGS, entryFeatureFlagsVersion) },
+      { ...rawTargetV2, featureFlags: { ...v2Flags, xenonTripleRisk: false } },
+      strippedV2,
+    ]) {
+      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(bad))).toBe(true)
+    }
+    const rankingOn = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true })
+    expect(Result.isFailure(compileJevEntry(decodedV2, fixture.snapshot, pricing, { featureFlags: rankingOn }))).toBe(
+      true,
+    )
+  })
+
+  test('xenonObservedRanking emits minimal 2-field v3 and enforces strict replay and compile binding', async () => {
+    const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
+    const batch = await buildBatchResultForFixture(fixture, 1)
+    const evidence = {
+      observation: fixture.observation.payload,
+      batchPlan: batch.plan,
+      batchResult: batch.batchResult,
+      decidedAt: batch.decidedAt,
+    }
+    const rankingOnly = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const targetAbsent = Result.getOrThrow(decideJevEntry(evidence))
+    const targetFalse = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: defaultBaynFeatureFlags }))
+    const targetOn = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: rankingOnly }))
+
+    expect('featureFlags' in targetAbsent).toBe(false)
+    expect('featureFlags' in targetFalse).toBe(false)
+    expect(Result.getOrThrow(canonicalHashV1Result(targetFalse))).toBe(
+      Result.getOrThrow(canonicalHashV1Result(targetAbsent)),
+    )
+    expect(targetOn.featureFlags).toEqual({
+      schemaVersion: entryFeatureFlagsVersion,
+      xenonTripleRisk: false,
+      xenonObservedRanking: true,
+    })
+    expect(Object.keys(targetOn.featureFlags!).sort()).toEqual([
+      'schemaVersion',
+      'xenonObservedRanking',
+      'xenonTripleRisk',
+    ])
+    expect(Result.getOrThrow(canonicalHashV1Result(targetOn))).not.toBe(
+      Result.getOrThrow(canonicalHashV1Result(targetAbsent)),
+    )
+
+    const coldOn = JSON.parse(JSON.stringify(targetOn))
+    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldOn))).toBe(true)
+
+    const pricing = fixture.makePricingSnapshot(
+      targetOn.selectedSymbols,
+      new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
+    )
+    expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing))).toBe(true)
+    expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: rankingOnly }))).toBe(
+      true,
+    )
+    expect(
+      Result.isFailure(
+        compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: defaultBaynFeatureFlags }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(compileJevEntry(targetAbsent, fixture.snapshot, pricing, { featureFlags: rankingOnly })),
     ).toBe(true)
   })
 

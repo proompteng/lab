@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { regularEquitySessions } from '../market-hours'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
@@ -17,12 +18,7 @@ import { xenonV59RequestFromObservation } from './trading-signals'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
-import {
-  isV60PaperObservedRankingProtocol,
-  xenonEntryOrdersWithFeatures,
-  xenonOrders,
-  type XenonSignalFeatureFlags,
-} from './xenon-signals'
+import { xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
@@ -42,11 +38,6 @@ const priorDates = [
   '2026-09-02',
   '2026-09-03',
 ] as const
-
-const makeFlags = (overrides?: Partial<XenonSignalFeatureFlags>): XenonSignalFeatureFlags => ({
-  ...resolveBaynFeatureFlagsOverride(),
-  ...overrides,
-})
 
 const makeQuote = (
   symbol: string,
@@ -221,14 +212,14 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       ret30Bps: { QQQ: 30, IWM: 45, AMD: 100, MSFT: 90, NVDA: 2 },
       askSize: { AMD: 400, MSFT: 500, IWM: 1200 },
     })
-    const onFlags = makeFlags({ xenonObservedRanking: true })
-    const offFlags = makeFlags({ xenonObservedRanking: false })
+    const onFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const offFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false })
 
-    expect(isV60PaperObservedRankingProtocol(candidateJevProtocolV60Document)).toBe(true)
-    expect(isV60PaperObservedRankingProtocol(candidateJevProtocolV59Document)).toBe(false)
-    expect(isV60PaperObservedRankingProtocol(candidateJevProtocolV58Document)).toBe(false)
+    expect(isV60PaperXenonProtocol(candidateJevProtocolV60Document)).toBe(true)
+    expect(isV60PaperXenonProtocol(candidateJevProtocolV59Document)).toBe(false)
+    expect(isV60PaperXenonProtocol(candidateJevProtocolV58Document)).toBe(false)
     expect(
-      isV60PaperObservedRankingProtocol({
+      isV60PaperXenonProtocol({
         ...candidateJevProtocolV60Document,
         schemaVersion: 'bayn.jev.protocol.v99' as const,
       }),
@@ -318,7 +309,9 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
 
     const active = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(obs, { featureFlags: makeFlags({ xenonObservedRanking: true }) }),
+      xenonEntryOrdersWithFeatures(obs, {
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
+      }),
     )
     expect(active.map((c) => c.order.symbol)).toEqual(['GOOGL', 'INTC', 'QQQ'])
   })
@@ -339,7 +332,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
         { symbol: 'NVDA', minute: 181, close: 150, volume: 999_999 },
       ],
     })
-    const flags = makeFlags({ xenonObservedRanking: true })
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
     const r1 = Result.getOrThrow(xenonEntryOrdersWithFeatures(base, { graceMinutes: 2, featureFlags: flags }))
     const r2 = Result.getOrThrow(xenonEntryOrdersWithFeatures(mutated, { graceMinutes: 2, featureFlags: flags }))
     expect(r2).toEqual(r1)
@@ -419,7 +412,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     const onContexts = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(owned.verified, {
         graceMinutes: 2,
-        featureFlags: makeFlags({ xenonObservedRanking: true }),
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
       }),
     )
     expect(onContexts.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
@@ -436,7 +429,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     const offContexts = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(owned.verified, {
         graceMinutes: 2,
-        featureFlags: makeFlags({ xenonObservedRanking: false }),
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false }),
       }),
     )
     expect(offContexts[0]!.observedRanking).toBeUndefined()
@@ -446,13 +439,13 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(offState.candidate?.observedMarket).toBeUndefined()
   })
 
-  test('supports grace continuation with pinned symbols, direction reversal rejection, unrelated holds, and rolling flag composition', () => {
+  test('supports grace continuation with pinned symbols, direction reversal rejection, unrelated holds, and reentry after a loss', () => {
     const base = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
       ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90 },
     })
-    const flags = makeFlags({ xenonObservedRanking: true })
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
     const initial = Result.getOrThrow(xenonEntryOrdersWithFeatures(base, { featureFlags: flags }))
     expect(initial.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
 
@@ -507,28 +500,10 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       ),
     ).toEqual([])
 
-    // Composes with xenonRetireRollingEntries (blocks P2)
-    expect(
-      Result.getOrThrow(
-        xenonEntryOrdersWithFeatures(base, {
-          featureFlags: makeFlags({ xenonObservedRanking: true, xenonRetireRollingEntries: true }),
-        }),
-      ),
-    ).toEqual([])
-
-    // Composes with xenonStrongRollingGate (blocks weak rqBps even when >= 10bp observed threshold)
-    expect(
-      Result.getOrThrow(
-        xenonEntryOrdersWithFeatures(base, {
-          featureFlags: makeFlags({ xenonObservedRanking: true, xenonStrongRollingGate: true }),
-        }),
-      ),
-    ).toEqual([])
-
-    // Composes with xenonSessionReentryGate (blocks recently stopped-out symbol)
+    // The standard v60 reentry policy applies before the next purchase.
     const reentryFiltered = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(base, {
-        featureFlags: makeFlags({ xenonObservedRanking: true, xenonSessionReentryGate: true }),
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
         sessionClosedRoundTrips: [
           {
             symbol: 'AMD',
@@ -544,7 +519,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     // Composes with xenonTripleRisk (scales notional up cleanly)
     const tripleContexts = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(base, {
-        featureFlags: makeFlags({ xenonObservedRanking: true, xenonTripleRisk: true }),
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true }),
       }),
     )
     expect(tripleContexts.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])

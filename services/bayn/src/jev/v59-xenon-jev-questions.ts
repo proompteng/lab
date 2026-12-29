@@ -22,7 +22,6 @@ export {
   type V59BasketHedgeMode,
   type V59ConvictionTier,
   type V59NoulBand,
-  type V59P2ConcentrationPolicy,
   type V59RejectionReason,
   type V59XenonJevPolicyLike,
   type XenonBasketRole,
