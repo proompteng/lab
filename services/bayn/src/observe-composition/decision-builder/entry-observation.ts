@@ -692,11 +692,7 @@ export const compileObserveStrategyDecision = <R>(
         }
       }
     }
-    const maxShortEligibilityAgeMs = Math.min(
-      15_000,
-      input.policy.maxBrokerStateAgeMs,
-      input.policy.maxMarketDataAgeMs,
-    )
+    const maxShortEligibilityAgeMs = Math.min(15_000, input.policy.maxBrokerStateAgeMs, input.policy.maxMarketDataAgeMs)
     const shortEligibilityBySymbol = protectedEntryShortEligibility(decision)
     for (const symbol of decision.selectedSymbols) {
       const plan = decision.exitPolicy.plans[symbol]

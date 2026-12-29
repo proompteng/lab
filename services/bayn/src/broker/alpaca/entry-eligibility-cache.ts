@@ -152,9 +152,7 @@ export const makeEntryEligibilityCache = (
                 if (!forceRefresh && params.getInFlight() === activeEntry) {
                   params.setInFlight(undefined)
                 }
-                return activeEntry.fiber === undefined
-                  ? Effect.void
-                  : Effect.asVoid(Fiber.interrupt(activeEntry.fiber))
+                return activeEntry.fiber === undefined ? Effect.void : Effect.asVoid(Fiber.interrupt(activeEntry.fiber))
               }),
             ),
           )

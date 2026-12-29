@@ -143,10 +143,7 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
         if (firstFailure !== undefined) return yield* firstFailure.error
         return {}
       }
-      const common = yield* Effect.all(
-        { account: readAccount, configuration: readConfiguration },
-        { concurrency: 2 },
-      )
+      const common = yield* Effect.all({ account: readAccount, configuration: readConfiguration }, { concurrency: 2 })
       account = common.account
       configuration = common.configuration
     }
@@ -170,9 +167,7 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
       const accountObservedAtMs = parseUtcMillis(account.value.observedAt)
       const configurationObservedAtMs = parseUtcMillis(configuration.value.observedAt)
       const accountStale =
-        accountObservedAtMs === undefined ||
-        nowMs < accountObservedAtMs ||
-        nowMs - accountObservedAtMs >= cache.ttlMs
+        accountObservedAtMs === undefined || nowMs < accountObservedAtMs || nowMs - accountObservedAtMs >= cache.ttlMs
       const configurationStale =
         configurationObservedAtMs === undefined ||
         nowMs < configurationObservedAtMs ||

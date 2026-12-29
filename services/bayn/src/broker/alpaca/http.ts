@@ -44,10 +44,7 @@ import {
   transportError,
   type BrokerReadOperation,
 } from './failures'
-import {
-  makeEntryEligibilityCache,
-  type EntryEligibilityCache,
-} from './entry-eligibility-cache'
+import { makeEntryEligibilityCache, type EntryEligibilityCache } from './entry-eligibility-cache'
 import { brokerReadBackoffUntil, entryAssetReserveCooldownUntil } from './poll-budget'
 import {
   AssetReadPurpose,

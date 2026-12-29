@@ -141,11 +141,7 @@ describe('entry-eligibility cache', () => {
       }),
       accountConfiguration: Effect.sync(() => {
         configCalls += 1
-        return makeConfigRead(
-          new Date(startMs + (configCalls - 1) * 2_000).toISOString(),
-          false,
-          `cfg-${configCalls}`,
-        )
+        return makeConfigRead(new Date(startMs + (configCalls - 1) * 2_000).toISOString(), false, `cfg-${configCalls}`)
       }),
     })
 
