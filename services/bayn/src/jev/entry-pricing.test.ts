@@ -474,8 +474,8 @@ describe('Jev entry execution quote eligibility', () => {
 
   test('the Xenon PAPER flags preserve v50 admissions and spread rejections', () => {
     const featureFlags = resolveBaynFeatureFlagsOverride({
-      jevEntryEvidenceDriftGuard: true,
-      xenonTightQuoteUnclampedEntry: true,
+      xenonTripleRisk: true,
+      xenonObservedRanking: true,
     })
     const { fixture, decision, pricing } = pricingFixture(99.88, 99.9)
     const wide = pricingFixture(99, 101)

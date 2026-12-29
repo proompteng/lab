@@ -1625,7 +1625,21 @@ fn workspace_versions(
         } else {
             String::new()
         };
+    // The binding is stable across a retained-home cold boot, but cannot be
+    // correlated across workspaces. Do not include a PVC name or UID in the RPC.
+    let home_binding_sha256 = match (&agent.metadata.uid, &agent.spec.slot) {
+        (Some(uid), Some(slot)) if !uid.is_empty() && !slot.pvc_uid.is_empty() => {
+            let mut hash = Sha256::new();
+            hash.update(b"tengri-home-v1\0");
+            hash.update(uid.as_bytes());
+            hash.update([0]);
+            hash.update(slot.pvc_uid.as_bytes());
+            format!("{:x}", hash.finalize())
+        }
+        _ => String::new(),
+    };
     proto::WorkspaceVersions {
+        home_binding_sha256,
         controller_revision,
         assigned_guest_sha256: validate_digest_pinned_image(&agent.spec.image)
             .unwrap_or_default()
@@ -4172,6 +4186,36 @@ pub(crate) mod tests {
         agent.spec.slot.as_mut().unwrap().pod_uid = "pod".into();
         agent.spec.runtime_epoch = "new epoch".into();
         assert!(!read(&agent).guest_ready);
+    }
+
+    #[test]
+    fn home_binding_follows_the_retained_claim_across_pod_changes_only() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        let binding = |agent: &MicroVM| workspace_versions(agent, "", "").home_binding_sha256;
+        agent.spec.slot = None;
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot".into(),
+            pod_uid: "pod".into(),
+            pvc_name: "home".into(),
+            pvc_uid: "retained".into(),
+            epoch: 1,
+        });
+        let before = binding(&agent);
+        assert_eq!(before.len(), 64);
+        assert!(before.bytes().all(|b| b.is_ascii_hexdigit()));
+        agent.spec.slot.as_mut().unwrap().pod_uid = "successor".into();
+        agent.spec.runtime_epoch = "new epoch".into();
+        assert_eq!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "replacement".into();
+        assert_ne!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid.clear();
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "retained".into();
+        agent.metadata.uid = Some("different-workspace".into());
+        assert_ne!(binding(&agent), before);
+        agent.metadata.uid = None;
+        assert!(binding(&agent).is_empty());
     }
 
     #[test]

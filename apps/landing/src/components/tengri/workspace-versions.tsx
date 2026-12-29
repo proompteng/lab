@@ -15,6 +15,7 @@ import {
 import { useEffect, useState } from 'react'
 import { sourceRevision, workspaceVersionsSchema } from '@/lib/tengri/workspace-versions'
 import { runTengriAction, TengriRequestError } from './client'
+import { RecoveryCheck, type RecoveredChat } from './recovery-check'
 import { hasStoredPageDraft } from './workspace-page'
 import { hasDesignSamples } from './design-samples'
 import {
@@ -32,13 +33,15 @@ export type { LocalWork } from './version-report'
 type Props = {
   agentId: string
   workspaceUid: string
+  ownerId: string
+  recoveredChat: RecoveredChat | null
   localWork: LocalWork
   onDraft?: (text: string) => void
 }
 
 type Result = { check: VersionCheck } | { error: string }
 
-export function WorkspaceVersions({ agentId, workspaceUid, localWork, onDraft }: Props) {
+export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredChat, localWork, onDraft }: Props) {
   const [storedPageDraft] = useState(() => hasStoredPageDraft(agentId))
   const work = { ...localWork, pageDraft: localWork.pageDraft ?? storedPageDraft }
   const [attempt, setAttempt] = useState(0)
@@ -149,15 +152,18 @@ export function WorkspaceVersions({ agentId, workspaceUid, localWork, onDraft }:
               />
             </tbody>
           </table>
-          <p className={styles.hint}>
-            Release shows the served desktop commit and the default image for new workspaces.
-          </p>
           {summary.notes.map((note) => (
             <p key={note} className={styles.note}>
               {note}
             </p>
           ))}
           <WorkStatus check={check} work={work} />
+          <RecoveryCheck
+            storageKey={'tengri-recovery-v1:' + JSON.stringify([ownerId, workspaceUid, check.sample])}
+            check={check}
+            chat={recoveredChat}
+            work={work}
+          />
           <ReportActions check={check} work={work} onDraft={onDraft} />
         </>
       )}

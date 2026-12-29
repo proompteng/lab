@@ -17,7 +17,12 @@ import { OrderSide } from '../execution/contracts'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevFixture, nativeJevInference } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import {
+  makeExecutionRiskPolicy,
+  makeV7PaperExecutionRiskPolicy,
+  makeV8PaperExecutionRiskPolicy,
+} from '../execution/risk-policy'
+import { candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
 import { ControlExit, ControlPolicy } from './control-portfolio'
 import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { residualShockDefinition } from './residual-shock'
@@ -1082,3 +1087,45 @@ test.each([ControlManagementMode.Mechanical])(
   },
   30_000,
 )
+
+test('prepareControlStudy binds v60 strictly to V8 Sandbox and rejects V7, Live, and V8 on legacy v50', () => {
+  const base = frozenControlFixture()
+  const accountId = 'control-study-v60-test'
+  const universe = candidateJevProtocolV60Document.universe
+  const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
+  const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
+  const v60Build = {
+    ...base.input.backtest.build,
+    strategyBehaviorHash: jevBehaviorHash,
+    strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document)),
+  }
+  const v60Input = {
+    ...base.input,
+    riskEnvironment: BrokerEnvironment.Sandbox,
+    backtest: { ...base.input.backtest, build: v60Build },
+  }
+
+  // Omitted riskPolicy on v60 Sandbox resolves V8.
+  const preparedDefault = Result.getOrThrow(prepareControlStudy(v60Input, base.receipt))
+  expect(preparedDefault.risk).toEqual({ ...v8, accountId: preparedDefault.prepared.identity.accountId })
+
+  // Explicit V8 riskPolicy on v60 Sandbox resolves V8.
+  const preparedExplicit = Result.getOrThrow(prepareControlStudy({ ...v60Input, riskPolicy: v8 }, base.receipt))
+  expect(preparedExplicit.risk).toEqual({ ...v8, accountId: preparedExplicit.prepared.identity.accountId })
+
+  // Negatives: v60 rejects V7 and Live; legacy v50 rejects V8.
+  expect(Result.isFailure(prepareControlStudy({ ...v60Input, riskPolicy: v7 }, base.receipt))).toBe(true)
+  expect(
+    Result.isFailure(prepareControlStudy({ ...v60Input, riskEnvironment: BrokerEnvironment.Live }, base.receipt)),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      prepareControlStudy({ ...v60Input, riskEnvironment: BrokerEnvironment.Live, riskPolicy: v8 }, base.receipt),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      prepareControlStudy({ ...base.input, riskEnvironment: BrokerEnvironment.Sandbox, riskPolicy: v8 }, base.receipt),
+    ),
+  ).toBe(true)
+})

@@ -6,6 +6,7 @@ import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeJevCohort,
   inJevScope,
@@ -959,7 +960,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const auditValues = [...audits.values()]
     const xenonDiag = summarizeXenonDiagnostics(auditValues)
     const includeXenonDiagnostics =
-      !mixedJevProtocols && (jev?.cohort === 'JEV_V58' || jev?.cohort === 'JEV_V59' || xenonDiag.hasAny)
+      !mixedJevProtocols && ((jev !== undefined && isXenonAuditSleeve(jev.cohort)) || xenonDiag.hasAny)
     const protocolCohorts =
       jev !== undefined && (mixedJevProtocols || (cohortSelection?.distinctProtocolHashes.length ?? 0) > 0)
         ? summarizeJevProtocolCohorts(auditValues, jev, new Map(rows.map((row) => [row.date, row.net])))
