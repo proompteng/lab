@@ -36,6 +36,7 @@ import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry, jevPricingQuery } from './runtime'
+import type { SessionStoppedSide } from './session-stop-cooldown'
 import { prepareJevTradingSignalBatch } from './trading-signals'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
@@ -53,6 +54,7 @@ interface HeldPositionSpec {
   readonly symbol: string
   readonly quantityAtoms: string // signed
   readonly marketPriceMicros: string
+  readonly averageEntryPriceMicros?: string
   readonly stopPriceMicros: string
   readonly stopLimitPriceMicros: string
   readonly profitLimitPriceMicros: string
@@ -66,10 +68,12 @@ interface ScaleFixtureOptions {
   readonly flatWithDrift?: 'up' | 'down'
   readonly barVolume?: number
   readonly equityMicros?: string
+  readonly cashMicros?: string
   readonly buyingPowerMicros?: string
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
   readonly heldPositions?: readonly HeldPositionSpec[]
   readonly xenonFilledSymbols?: readonly string[]
+  readonly sessionStoppedSides?: readonly SessionStoppedSide[]
   readonly quotePriceUsd?: number
 }
 
@@ -89,6 +93,7 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
   const accountId = basePortfolio.brokerState.account.accountId
   const equityMicros = options?.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
+  const cashMicros = options?.cashMicros ?? equityMicros
   const buyingPowerMicros = options?.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
 
   const held = options?.heldPositions ?? []
@@ -96,17 +101,20 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     .map((p) => {
       const qty = BigInt(p.quantityAtoms)
       const price = BigInt(p.marketPriceMicros)
+      const avgEntry = BigInt(p.averageEntryPriceMicros ?? p.marketPriceMicros)
       const mv = (qty * price) / quantityScale
+      const costBasis = (qty * avgEntry) / quantityScale
+      const unrealizedPnl = (qty * (price - avgEntry)) / quantityScale
       return {
         schemaVersion: 'bayn.position.v2' as const,
         accountId,
         symbol: p.symbol,
         quantityAtoms: p.quantityAtoms,
-        averageEntryPriceMicros: p.marketPriceMicros,
-        costBasisMicros: mv.toString(),
+        averageEntryPriceMicros: avgEntry.toString(),
+        costBasisMicros: costBasis.toString(),
         marketPriceMicros: p.marketPriceMicros,
         marketValueMicros: mv.toString(),
-        unrealizedPnlMicros: '0',
+        unrealizedPnlMicros: unrealizedPnl.toString(),
         observedAt,
       }
     })
@@ -203,7 +211,7 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     account: {
       ...basePortfolio.brokerState.account,
       equityMicros,
-      cashMicros: equityMicros,
+      cashMicros,
       buyingPowerMicros,
       observedAt,
     },
@@ -228,6 +236,9 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       purpose: JevPurpose.Entry,
       brokerState,
       concurrentDisjointPositions: true,
+      ...(options?.sessionStoppedSides === undefined || options.sessionStoppedSides.length === 0
+        ? {}
+        : { sessionStoppedSides: [...options.sessionStoppedSides] }),
     }),
   )
   const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
@@ -363,6 +374,7 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     protocol,
     draft,
     observedAt,
+    openMs,
     calendar,
     sessionDate,
     protectionGroups,
@@ -474,6 +486,7 @@ const buildAndDecodeExecutionDoc = async (
   fixture: ReturnType<typeof makeScaleFixture>,
   compiled: Result.Result.Success<ReturnType<typeof compileJevEntry>>,
   peakEquityMicros = fixture.portfolio.brokerState.account.equityMicros,
+  dayStartEquityMicros = fixture.portfolio.brokerState.account.equityMicros,
 ) => {
   const { draft, portfolio, protocol, calendar, sessionDate } = fixture
   const { brokerState } = portfolio
@@ -511,7 +524,7 @@ const buildAndDecodeExecutionDoc = async (
       authorityObservedAt: evaluatedAt,
       unknownMutationCount: 0,
       dailyTradedNotionalMicros: '0',
-      dayStartEquityMicros: account.equityMicros,
+      dayStartEquityMicros,
       peakEquityMicros,
     },
   }
@@ -542,9 +555,12 @@ interface ExecutedLeg {
   readonly symbol: string
   readonly side: 'LONG' | 'SHORT'
   readonly shares: bigint
+  readonly filledShares: bigint
   readonly entryPriceMicros: bigint
   readonly notionalMicros: bigint
+  readonly filledNotionalMicros: bigint
   readonly bpUsedMicros: bigint
+  readonly cashMicrosBefore: bigint
   readonly target: Result.Result.Success<ReturnType<typeof decideJevEntry>>
   readonly doc: Awaited<ReturnType<typeof buildAndDecodeExecutionDoc>>
 }
@@ -554,27 +570,40 @@ const executeBasketSequentially = async (input: {
   readonly maxLegs: number
   readonly vetoSymbols?: ReadonlySet<string>
   readonly featureFlags?: BaynFeatureFlags
+  readonly trackCash?: boolean
+  readonly peakEquityMicros?: string
+  readonly dayStartEquityMicros?: string
+  readonly partialFillRatioForLeg?: (
+    legIndex: number,
+    symbol: string,
+  ) => { readonly num: bigint; readonly den: bigint } | undefined
+  readonly partialFillSharesForLeg?: (legIndex: number, symbol: string, orderShares: bigint) => bigint | undefined
   readonly onAfterLeg?: (
     legIndex: number,
     executed: ExecutedLeg,
-    state: { equityMicros: bigint; bpMicros: bigint },
+    state: { equityMicros: bigint; bpMicros: bigint; cashMicros: bigint },
   ) => {
     equityMicros: bigint
     bpMicros: bigint
+    cashMicros?: bigint
   }
 }) => {
   const flags = input.featureFlags ?? TRIPLE_RISK_FLAGS
   const multiplier: 1 | 3 = flags.xenonTripleRisk ? 3 : 1
+  const trackCash = input.trackCash ?? false
   let equityMicros = BigInt(input.baseOptions.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS)
+  let cashMicros = BigInt(input.baseOptions.cashMicros ?? equityMicros.toString())
   let bpMicros = BigInt(input.baseOptions.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS)
   const heldPositions: HeldPositionSpec[] = [...(input.baseOptions.heldPositions ?? [])]
   const filledSymbols: string[] = [...(input.baseOptions.xenonFilledSymbols ?? [])]
   const executed: ExecutedLeg[] = []
 
   for (let i = 0; i < input.maxLegs; i++) {
+    const cashMicrosBefore = cashMicros
     const fixture = makeScaleFixture({
       ...input.baseOptions,
       equityMicros: equityMicros.toString(),
+      cashMicros: cashMicros.toString(),
       buyingPowerMicros: bpMicros.toString(),
       heldPositions,
       xenonFilledSymbols: filledSymbols,
@@ -603,36 +632,71 @@ const executeBasketSequentially = async (input: {
       new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
     )
     const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: flags }))
-    const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
+    const doc = await buildAndDecodeExecutionDoc(
+      fixture,
+      compiled,
+      input.peakEquityMicros ?? fixture.portfolio.brokerState.account.equityMicros,
+      input.dayStartEquityMicros ?? fixture.portfolio.brokerState.account.equityMicros,
+    )
     expect(doc.dispatchable).toBe(true)
     expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
 
     const shares = BigInt(doc.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
     const notionalMicros = shares * entryPriceMicros
-    const bpUsedMicros =
+    const orderBpUsedMicros =
       'collateralMicros' in plan
         ? BigInt(plan.collateralMicros) + (notionalMicros - BigInt(plan.saleNetProceedsMicros))
         : BigInt(plan.acquisitionCostMicros)
+    const explicitPartial = input.partialFillSharesForLeg?.(i, symbol, shares)
+    const ratioPartial = input.partialFillRatioForLeg?.(i, symbol)
+    const filledShares =
+      explicitPartial !== undefined
+        ? explicitPartial
+        : ratioPartial !== undefined
+          ? (shares * ratioPartial.num) / ratioPartial.den
+          : shares
+    const filledNotionalMicros = filledShares * entryPriceMicros
+    const bpUsedMicros = filledShares === shares ? orderBpUsedMicros : (orderBpUsedMicros * filledShares) / shares
     bpMicros -= bpUsedMicros
-    const signedQty = isShort ? -(shares * quantityScale) : shares * quantityScale
-    heldPositions.push({
+    if (trackCash) {
+      cashMicros += isShort ? filledNotionalMicros : -filledNotionalMicros
+    } else {
+      cashMicros = equityMicros
+    }
+    if (filledShares > 0n) {
+      const signedQty = isShort ? -(filledShares * quantityScale) : filledShares * quantityScale
+      heldPositions.push({
+        symbol,
+        quantityAtoms: signedQty.toString(),
+        marketPriceMicros: entryPriceMicros.toString(),
+        stopPriceMicros: plan.levels.stopPriceMicros,
+        stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
+        profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
+      })
+      filledSymbols.push(symbol)
+    }
+    const leg: ExecutedLeg = {
       symbol,
-      quantityAtoms: signedQty.toString(),
-      marketPriceMicros: entryPriceMicros.toString(),
-      stopPriceMicros: plan.levels.stopPriceMicros,
-      stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
-      profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
-    })
-    filledSymbols.push(symbol)
-    const leg: ExecutedLeg = { symbol, side, shares, entryPriceMicros, notionalMicros, bpUsedMicros, target, doc }
+      side,
+      shares,
+      filledShares,
+      entryPriceMicros,
+      notionalMicros,
+      filledNotionalMicros,
+      bpUsedMicros,
+      cashMicrosBefore,
+      target,
+      doc,
+    }
     executed.push(leg)
     if (input.onAfterLeg !== undefined) {
-      const next = input.onAfterLeg(i, leg, { equityMicros, bpMicros })
+      const next = input.onAfterLeg(i, leg, { equityMicros, bpMicros, cashMicros })
       equityMicros = next.equityMicros
       bpMicros = next.bpMicros
+      if (next.cashMicros !== undefined) cashMicros = next.cashMicros
     }
   }
-  return { executed, remainingBpMicros: bpMicros, heldPositions }
+  return { executed, remainingBpMicros: bpMicros, remainingCashMicros: cashMicros, heldPositions }
 }
 
 const plannedEnters = (fixture: ReturnType<typeof makeScaleFixture>): readonly XenonPlannedEnterOrder[] =>
@@ -971,5 +1035,388 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(Result.getOrThrow(canonicalHashV1Result(v60ExplicitOff))).toBe(
       Result.getOrThrow(canonicalHashV1Result(v60Default)),
     )
+  })
+
+  test(
+    '1x realized leg 1 caps follow-on leg via heldCapPpb, while sequential actual 3x fills scale all 3 P2 LONG legs with negative margin cash',
+    async () => {
+    const baseOpts: ScaleFixtureOptions = { minute: 180, shortAllowed: false, barVolume: 50_000 }
+    // Baseline 1x sequential run for exact reference share counts.
+    const run1x = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 3,
+      featureFlags: defaultBaynFeatureFlags,
+      trackCash: true,
+    })
+    expect(run1x.executed).toHaveLength(3)
+    const shares1xBySymbol = new Map(run1x.executed.map((leg) => [leg.symbol, leg.shares]))
+    const leg1 = run1x.executed[0]!
+    const leg1Plan = leg1.target.exitPolicy.plans[leg1.symbol]!
+
+    // Replaying a historical v59-like snapshot where Leg 1 actually filled at 1x caps follow-on Leg 2 at ~1x via heldCapPpb.
+    const replayWith1xLeg1 = await executeBasketSequentially({
+      baseOptions: {
+        ...baseOpts,
+        cashMicros: (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) - leg1.notionalMicros).toString(),
+        buyingPowerMicros: (BigInt(PAPER_ACCOUNT_BP_MICROS) - leg1.bpUsedMicros).toString(),
+        heldPositions: [
+          {
+            symbol: leg1.symbol,
+            quantityAtoms: (leg1.shares * quantityScale).toString(),
+            marketPriceMicros: leg1.entryPriceMicros.toString(),
+            stopPriceMicros: leg1Plan.levels.stopPriceMicros,
+            stopLimitPriceMicros: leg1Plan.levels.stopLimitPriceMicros,
+            profitLimitPriceMicros: leg1Plan.levels.profitLimitPriceMicros,
+          },
+        ],
+        xenonFilledSymbols: [leg1.symbol],
+      },
+      maxLegs: 1,
+      trackCash: true,
+    })
+    expect(replayWith1xLeg1.executed).toHaveLength(1)
+    const cappedFollowOn = replayWith1xLeg1.executed[0]!
+    const ref1xFollowOn = shares1xBySymbol.get(cappedFollowOn.symbol)!
+    expect(cappedFollowOn.shares).toBeLessThanOrEqual(ref1xFollowOn + 1n)
+    expect(cappedFollowOn.shares).toBeGreaterThanOrEqual(ref1xFollowOn - 1n)
+
+    // True sequential 3x execution with fresh 3x inputs per leg and negative margin cash after leg 1 & leg 2 buys.
+    const run3x = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 3,
+      trackCash: true,
+    })
+    expect(run3x.executed).toHaveLength(3)
+    expect(new Set(run3x.executed.map((l) => l.symbol))).toEqual(new Set(run1x.executed.map((l) => l.symbol)))
+    // Margin cash must go negative on follow-on LONG legs without blocking or shrinking 3x sizing.
+    expect(run3x.executed[0]!.cashMicrosBefore).toBe(BigInt(PAPER_ACCOUNT_EQUITY_MICROS))
+    expect(run3x.executed[1]!.cashMicrosBefore).toBeLessThan(0n)
+    expect(run3x.executed[2]!.cashMicrosBefore).toBeLessThan(run3x.executed[1]!.cashMicrosBefore)
+
+    for (const leg of run3x.executed) {
+      const ref1x = shares1xBySymbol.get(leg.symbol)!
+      expect(leg.shares).toBeGreaterThanOrEqual(ref1x * 3n - 1n)
+      expect(leg.shares).toBeLessThanOrEqual(ref1x * 3n + 1n)
+    }
+    const totalGross = run3x.executed.reduce((s, l) => s + l.notionalMicros, 0n)
+    const totalBp = run3x.executed.reduce((s, l) => s + l.bpUsedMicros, 0n)
+    expect(totalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+    expect(totalBp).toBeLessThanOrEqual(BigInt(PAPER_ACCOUNT_BP_MICROS))
+  }, 20_000)
+
+  test('F3_W1A 4-leg sequential 2L+2S basket executes all 4 legs at 3x with realistic mixed cash swings', async () => {
+    const baseOpts: ScaleFixtureOptions = {
+      minute: 1,
+      shortAllowed: true,
+      trending: false,
+      flatWithDrift: 'up',
+      barVolume: 50_000,
+    }
+    const planned = plannedEnters(makeScaleFixture(baseOpts))
+    expect(planned).toHaveLength(4)
+    expect(planned.filter((o) => o.tag === 'F3_W1A_L')).toHaveLength(2)
+    expect(planned.filter((o) => o.tag === 'F3_W1A_S')).toHaveLength(2)
+
+    const { executed } = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 4,
+      trackCash: true,
+    })
+    expect(executed).toHaveLength(4)
+    expect(new Set(executed.map((l) => l.symbol))).toEqual(new Set(planned.map((o) => o.symbol)))
+    expect(executed.filter((l) => l.side === 'LONG')).toHaveLength(2)
+    expect(executed.filter((l) => l.side === 'SHORT')).toHaveLength(2)
+
+    for (const leg of executed) {
+      const p = planned.find((o) => o.symbol === leg.symbol)!
+      expect(leg.shares).toBe(p.notionalMicros / leg.entryPriceMicros)
+    }
+    const totalGross = executed.reduce((s, l) => s + l.notionalMicros, 0n)
+    const netSigned = executed.reduce((s, l) => s + (l.side === 'SHORT' ? -l.notionalMicros : l.notionalMicros), 0n)
+    const absNet = netSigned < 0n ? -netSigned : netSigned
+    const totalBp = executed.reduce((s, l) => s + l.bpUsedMicros, 0n)
+    expect(totalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+    expect(absNet).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+    expect(totalBp).toBeLessThanOrEqual(BigInt(PAPER_ACCOUNT_BP_MICROS))
+  })
+
+  test('variable cash and tight buying power (2.2x equity) plus mid-sequence equity drop clip P2 baskets cleanly inside V8 caps', async () => {
+    const tightBp = ((BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 22n) / 10n).toString() // ~$204.6k BP
+
+    // P2 LONG under tight 2.2x BP with negative margin cash after leg 1 and a -$1,500 equity mark drop.
+    const longOpts: ScaleFixtureOptions = {
+      minute: 180,
+      shortAllowed: false,
+      barVolume: 50_000,
+      buyingPowerMicros: tightBp,
+    }
+    const longPlanned = plannedEnters(makeScaleFixture(longOpts))
+    expect(longPlanned).toHaveLength(3)
+    const longRun = await executeBasketSequentially({
+      baseOptions: longOpts,
+      maxLegs: 3,
+      trackCash: true,
+      onAfterLeg: (idx, _leg, state) => {
+        if (idx === 0) {
+          const droppedEq = state.equityMicros - 1_500_000_000n
+          // Mark-to-market drop also shrinks remaining BP by 4x the equity loss (clamped non-negative).
+          const droppedBp = state.bpMicros > 6_000_000_000n ? state.bpMicros - 6_000_000_000n : 0n
+          return { equityMicros: droppedEq, bpMicros: droppedBp, cashMicros: state.cashMicros }
+        }
+        return { equityMicros: state.equityMicros, bpMicros: state.bpMicros, cashMicros: state.cashMicros }
+      },
+    })
+    expect(longRun.executed).toHaveLength(3)
+    expect(longRun.executed[0]!.notionalMicros).toBeLessThan(
+      longPlanned.find((o) => o.symbol === longRun.executed[0]!.symbol)!.notionalMicros,
+    )
+    // Leg 1 ($82.5k) leaves positive cash (~$10.5k); Leg 2 pushes margin cash negative (~-$72k).
+    expect(longRun.executed[1]!.cashMicrosBefore).toBeGreaterThan(0n)
+    expect(longRun.executed[2]!.cashMicrosBefore).toBeLessThan(0n)
+    const longTotalBp = longRun.executed.reduce((s, l) => s + l.bpUsedMicros, 0n)
+    const longTotalGross = longRun.executed.reduce((s, l) => s + l.notionalMicros, 0n)
+    expect(longTotalBp).toBeLessThanOrEqual(BigInt(tightBp))
+    expect(longTotalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+
+    // P2 SHORT under tight 2.2x BP (150% Reg-T collateral binds even tighter; cash rises from short sale proceeds).
+    const shortOpts: ScaleFixtureOptions = {
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      barVolume: 50_000,
+      buyingPowerMicros: tightBp,
+    }
+    const shortPlanned = plannedEnters(makeScaleFixture(shortOpts))
+    expect(shortPlanned).toHaveLength(3)
+    expect(shortPlanned.every((o) => o.side === 'SHORT')).toBe(true)
+    const shortRun = await executeBasketSequentially({
+      baseOptions: shortOpts,
+      maxLegs: 3,
+      trackCash: true,
+    })
+    expect(shortRun.executed).toHaveLength(3)
+    expect(shortRun.executed[1]!.cashMicrosBefore).toBeGreaterThan(BigInt(PAPER_ACCOUNT_EQUITY_MICROS))
+    const shortTotalBp = shortRun.executed.reduce((s, l) => s + l.bpUsedMicros, 0n)
+    const shortTotalGross = shortRun.executed.reduce((s, l) => s + l.notionalMicros, 0n)
+    expect(shortTotalBp).toBeLessThanOrEqual(BigInt(tightBp))
+    expect(shortTotalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+    const shortPlannedTotal = shortPlanned.reduce((s, o) => s + o.notionalMicros, 0n)
+    for (const leg of shortRun.executed) {
+      const p = shortPlanned.find((o) => o.symbol === leg.symbol)!
+      expect(
+        ratioDiff(Number(leg.notionalMicros) / Number(shortTotalGross), Number(p.notionalMicros) / Number(shortPlannedTotal)),
+      ).toBeLessThan(0.015)
+    }
+  }, 20_000)
+
+  test('post-stop cooldown blocks stopped P2 leg and surviving legs reenter at full 3x with preserved peak equity', async () => {
+    const window1Opts: ScaleFixtureOptions = { minute: 60, shortAllowed: false, barVolume: 50_000 }
+    const w1Fixture = makeScaleFixture(window1Opts)
+    const w1 = await executeBasketSequentially({
+      baseOptions: window1Opts,
+      maxLegs: 3,
+      trackCash: true,
+    })
+    expect(w1.executed).toHaveLength(3)
+    const stoppedSymbol = w1.executed[0]!.symbol
+    const stoppedAt = new Date(w1Fixture.openMs + 70 * 60_000).toISOString()
+
+    // Simulate post-loss flat account (-$2,200) while preserving historical peak equity ($100,080.975).
+    const postLossEquity = BigInt(PAPER_ACCOUNT_EQUITY_MICROS) - 2_200_000_000n
+    const postLossBp = postLossEquity * 4n
+    const peakEquityMicros = '100080975000'
+    const window2Opts: ScaleFixtureOptions = {
+      minute: 180,
+      shortAllowed: false,
+      barVolume: 50_000,
+      equityMicros: postLossEquity.toString(),
+      cashMicros: postLossEquity.toString(),
+      buyingPowerMicros: postLossBp.toString(),
+      sessionStoppedSides: [{ symbol: stoppedSymbol, side: 'LONG', stoppedAt }],
+    }
+    const w2Ref1xDrawdownCapped = await executeBasketSequentially({
+      baseOptions: window2Opts,
+      maxLegs: 3,
+      featureFlags: defaultBaynFeatureFlags,
+      trackCash: true,
+      peakEquityMicros,
+      dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+    })
+    const w2Ref1xUnconstrained = await executeBasketSequentially({
+      baseOptions: window2Opts,
+      maxLegs: 3,
+      featureFlags: defaultBaynFeatureFlags,
+      trackCash: true,
+    })
+    const w2Ref1xBySymbol = new Map(w2Ref1xUnconstrained.executed.map((l) => [l.symbol, l.shares]))
+    expect(w2Ref1xBySymbol.has(stoppedSymbol)).toBe(false)
+    // Under V7's $10k drawdown cap with $9,275.695 drawdown, leg 2 is clipped well below unconstrained 1x.
+    expect(w2Ref1xDrawdownCapped.executed).toHaveLength(2)
+    expect(w2Ref1xDrawdownCapped.executed[1]!.shares).toBeLessThan(
+      w2Ref1xBySymbol.get(w2Ref1xDrawdownCapped.executed[1]!.symbol)!,
+    )
+
+    const w2 = await executeBasketSequentially({
+      baseOptions: window2Opts,
+      maxLegs: 3,
+      trackCash: true,
+      peakEquityMicros,
+      dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+    })
+    expect(w2.executed.map((l) => l.symbol)).not.toContain(stoppedSymbol)
+    expect(w2.executed.length).toBe(2)
+    expect(w2.executed[1]!.cashMicrosBefore).toBeLessThan(0n)
+    // Under V8's $16,867.37 drawdown cap, both surviving legs reenter at exact unclipped 3x.
+    for (const leg of w2.executed) {
+      const ref1x = w2Ref1xBySymbol.get(leg.symbol)!
+      expect(leg.shares).toBeGreaterThanOrEqual(ref1x * 3n - 1n)
+      expect(leg.shares).toBeLessThanOrEqual(ref1x * 3n + 1n)
+    }
+  }, 20_000)
+
+  test('post-stop cooldown with shortAllowed=true rejects stopped LONG leg in fundXenonEntry and rescales F1 hedge proportionally', async () => {
+    const baseOpts: ScaleFixtureOptions = { minute: 1, shortAllowed: true, barVolume: 50_000 }
+    const fixture = makeScaleFixture(baseOpts)
+    const planned = plannedEnters(fixture)
+    const dirs = planned.filter((o) => o.tag !== 'F1_MEGA_HEDGE')
+    const hedge = planned.find((o) => o.tag === 'F1_MEGA_HEDGE')!
+    const stoppedDir = dirs[0]!
+    const stoppedAt = new Date(fixture.openMs + 30_000).toISOString()
+    const cooledOpts: ScaleFixtureOptions = {
+      ...baseOpts,
+      sessionStoppedSides: [{ symbol: stoppedDir.symbol, side: stoppedDir.side, stoppedAt }],
+    }
+    const { executed } = await executeBasketSequentially({
+      baseOptions: cooledOpts,
+      maxLegs: 4,
+      trackCash: true,
+    })
+    expect(executed.map((l) => l.symbol)).not.toContain(stoppedDir.symbol)
+    expect(executed).toHaveLength(3)
+    const remainingDirs = dirs.filter((o) => o.symbol !== stoppedDir.symbol)
+    expect(new Set(executed.map((l) => l.symbol))).toEqual(
+      new Set([hedge.symbol, ...remainingDirs.map((o) => o.symbol)]),
+    )
+    const totalDirMicros = dirs.reduce((s, o) => s + o.notionalMicros, 0n)
+    const remainingDirMicros = remainingDirs.reduce((s, o) => s + o.notionalMicros, 0n)
+    const actualHedge = executed.find((l) => l.symbol === hedge.symbol)!
+    const actualDirTotal = executed
+      .filter((l) => l.symbol !== hedge.symbol)
+      .reduce((s, l) => s + l.notionalMicros, 0n)
+    const expectedHedgeRatio =
+      Number((hedge.notionalMicros * remainingDirMicros) / totalDirMicros) / Number(remainingDirMicros)
+    expect(ratioDiff(Number(actualHedge.notionalMicros) / Number(actualDirTotal), expectedHedgeRatio)).toBeLessThan(
+      0.01,
+    )
+    const totalGross = executed.reduce((s, l) => s + l.notionalMicros, 0n)
+    expect(totalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+  })
+
+  test('50% partial fill on F1_MEGA_HEDGE proportionally scales remaining 3 directional legs to preserve hedge ratio', async () => {
+    const baseOpts: ScaleFixtureOptions = { minute: 1, shortAllowed: true, barVolume: 50_000 }
+    const planned = plannedEnters(makeScaleFixture(baseOpts))
+    const plannedHedge = planned.find((o) => o.tag === 'F1_MEGA_HEDGE')!
+    const plannedDirs = planned.filter((o) => o.tag !== 'F1_MEGA_HEDGE')
+    const plannedHedgeRatio =
+      Number(plannedHedge.notionalMicros) / Number(plannedDirs.reduce((s, o) => s + o.notionalMicros, 0n))
+
+    const { executed } = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 4,
+      trackCash: true,
+      partialFillRatioForLeg: (legIndex) => (legIndex === 0 ? { num: 1n, den: 2n } : undefined),
+    })
+    expect(executed).toHaveLength(4)
+    expect(executed[0]!.symbol).toBe(plannedHedge.symbol)
+    expect(executed[0]!.filledShares).toBe(executed[0]!.shares / 2n)
+
+    const realizedHedgeNotional = executed[0]!.filledNotionalMicros
+    const realizedDirNotional = executed
+      .slice(1)
+      .reduce((s, l) => s + l.filledNotionalMicros, 0n)
+    expect(ratioDiff(Number(realizedHedgeNotional) / Number(realizedDirNotional), plannedHedgeRatio)).toBeLessThan(0.01)
+
+    const totalRealizedGross = realizedHedgeNotional + realizedDirNotional
+    expect(totalRealizedGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
+    // Proportional down-scaling should track ~50% of the V8-capped basket, not re-inflate to full gross.
+    expect(totalRealizedGross).toBeLessThan(V8_MAX_GROSS_AND_NET_MICROS / 2n + 5_000_000_000n)
+  })
+
+  test('50% partial fill on P2_MID leg 1 proportionally scales legs 2 and 3, and tiny 1-share partial fill fails closed', async () => {
+    const baseOpts: ScaleFixtureOptions = { minute: 180, shortAllowed: false, barVolume: 50_000 }
+    const planned = plannedEnters(makeScaleFixture(baseOpts))
+    expect(planned).toHaveLength(3)
+
+    const partial50 = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 3,
+      trackCash: true,
+      partialFillRatioForLeg: (legIndex) => (legIndex === 0 ? { num: 1n, den: 2n } : undefined),
+    })
+    expect(partial50.executed).toHaveLength(3)
+    const leg1Planned = planned.find((o) => o.symbol === partial50.executed[0]!.symbol)!
+    const leg1Ratio = Number(partial50.executed[0]!.filledNotionalMicros) / Number(leg1Planned.notionalMicros)
+    expect(leg1Ratio).toBeCloseTo(0.5, 1)
+    for (const leg of partial50.executed.slice(1)) {
+      const p = planned.find((o) => o.symbol === leg.symbol)!
+      const legRatio = Number(leg.filledNotionalMicros) / Number(p.notionalMicros)
+      expect(ratioDiff(legRatio, leg1Ratio)).toBeLessThan(0.015)
+    }
+
+    // Tiny 1-share partial fill scales follow-on legs below 1 share and fails closed cleanly.
+    const tiny = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 3,
+      trackCash: true,
+      partialFillSharesForLeg: (legIndex) => (legIndex === 0 ? 1n : undefined),
+    })
+    expect(tiny.executed).toHaveLength(1)
+    expect(tiny.executed[0]!.filledShares).toBe(1n)
+  }, 20_000)
+
+  test('follow-on 3x leg rejects stale 1x featureFlags on compileJevEntry and tampered target decode while fresh 3x inputs stay 3x', async () => {
+    const baseOpts: ScaleFixtureOptions = { minute: 180, shortAllowed: false, barVolume: 50_000 }
+    const run = await executeBasketSequentially({
+      baseOptions: baseOpts,
+      maxLegs: 2,
+      trackCash: true,
+    })
+    expect(run.executed).toHaveLength(2)
+    const leg2 = run.executed[1]!
+    expect(
+      leg2.target.schemaVersion === 'bayn.jev-entry-target.v7' && leg2.target.featureFlags?.xenonTripleRisk,
+    ).toBe(true)
+
+    // Rebuilding fresh fixture matching leg 2's observed observation to test stale 1x compileJevEntry rejection.
+    const leg1 = run.executed[0]!
+    const leg1Plan = leg1.target.exitPolicy.plans[leg1.symbol]!
+    const leg2Fixture = makeScaleFixture({
+      ...baseOpts,
+      cashMicros: leg2.cashMicrosBefore.toString(),
+      buyingPowerMicros: (BigInt(PAPER_ACCOUNT_BP_MICROS) - leg1.bpUsedMicros).toString(),
+      heldPositions: [
+        {
+          symbol: leg1.symbol,
+          quantityAtoms: (leg1.shares * quantityScale).toString(),
+          marketPriceMicros: leg1.entryPriceMicros.toString(),
+          stopPriceMicros: leg1Plan.levels.stopPriceMicros,
+          stopLimitPriceMicros: leg1Plan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: leg1Plan.levels.profitLimitPriceMicros,
+        },
+      ],
+      xenonFilledSymbols: [leg1.symbol],
+    })
+    const leg2Pricing = leg2Fixture.makePricingSnapshot(
+      leg2.target.selectedSymbols,
+      new Date(Date.parse(leg2.target.decidedAt) + 10).toISOString(),
+    )
+    const staleCompile = compileJevEntry(leg2.target, leg2Fixture.snapshot, leg2Pricing, {
+      featureFlags: defaultBaynFeatureFlags,
+    })
+    expect(Result.isFailure(staleCompile)).toBe(true)
+
+    const serialized = JSON.parse(JSON.stringify(leg2.target))
+    const tampered = { ...serialized, featureFlags: { xenonTripleRisk: false } }
+    expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema)(tampered))).toBe(true)
   })
 })
