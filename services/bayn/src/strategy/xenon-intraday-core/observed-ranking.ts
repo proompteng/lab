@@ -1,5 +1,12 @@
 import type { XenonIntradayCorePolicy } from './policy'
-import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
+import type { XenonCluster, XenonOpenPosition, XenonOrderSide, XenonSymbolMeta } from './signals'
+
+export type XenonExposurePreference = <T extends { readonly sym: string }>(
+  leader: T,
+  ranked: readonly T[],
+  side: XenonOrderSide,
+  reserved: readonly Pick<XenonOpenPosition, 'symbol' | 'side'>[],
+) => T
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   minValidUniverseSymbols: 4,
@@ -276,6 +283,7 @@ export const selectObservedP2Candidates = (input: {
   readonly observed: XenonObservedP2Input
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
+  readonly preferIndependent?: XenonExposurePreference
 }): XenonObservedP2Selection => {
   const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
   const nSym = symbols.length
@@ -418,18 +426,35 @@ export const selectObservedP2Candidates = (input: {
   }
 
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
-  const coreLegs: XenonObservedRankedCandidate[] = []
+  const selected: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
   for (const candidate of corePool.sort(compareRankedCandidates)) {
-    if (coreLegs.length >= config.maxCoreLegs) break
+    if (selected.length >= config.maxCoreLegs) break
     const count = clusterCounts.get(candidate.cluster) ?? 0
     if (count >= config.maxCoreLegsPerCluster) continue
-    coreLegs.push(candidate)
+    selected.push(candidate)
     clusterCounts.set(candidate.cluster, count + 1)
   }
-  const etfLegs = etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs)
+
+  selected.push(...etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs))
+  if (input.preferIndependent !== undefined) {
+    const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
+    // Try the lowest-priority slot first. Replacements must have cleared the same
+    // eligibility and signal tests and cannot change the basket's cluster mix.
+    for (let i = selected.length - 1; i >= 0; i--) {
+      const leader = selected[i]!
+      if (leader.pinned) continue
+      const pool = leader.cluster === 'BROAD_INDEX' ? etfPool : corePool
+      const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
+      if (alternatives.length === 0) continue
+      const reserved = selected.filter((leg) => leg !== leader).map((leg) => ({ symbol: leg.sym, side: orderSide }))
+      selected[i] = input.preferIndependent(leader, alternatives, orderSide, reserved)
+    }
+  }
+  const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareRankedCandidates)
+  const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX')
   const netSignalBpsBySymbol = new Map<string, number>()
-  for (const leg of [...coreLegs, ...etfLegs]) {
+  for (const leg of selected) {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 

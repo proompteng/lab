@@ -19,10 +19,12 @@ import { evaluateXenonPlanWithFullBasket } from './xenon-signals'
 import {
   PAPER_ACCOUNT_EQUITY_MICROS,
   PAPER_ACCOUNT_BP_MICROS,
+  OBSERVED_TRIPLE_RISK_FLAGS,
   TRIPLE_RISK_FLAGS,
   type HeldPositionSpec,
   type ScaleFixtureOptions,
   makeScaleFixture,
+  prepareScaleWindow,
   buildBatchResultForFixture,
   buildAndDecodeExecutionDoc,
 } from './xenon-risk.test-support'
@@ -74,11 +76,11 @@ const executeBasketSequentially = async (input: {
   const heldPositions: HeldPositionSpec[] = [...(input.baseOptions.heldPositions ?? [])]
   const filledSymbols: string[] = [...(input.baseOptions.xenonFilledSymbols ?? [])]
   const executed: ExecutedLeg[] = []
+  const withPortfolio = prepareScaleWindow(input.baseOptions)
 
   for (let i = 0; i < input.maxLegs; i++) {
     const cashMicrosBefore = cashMicros
-    const fixture = makeScaleFixture({
-      ...input.baseOptions,
+    const fixture = withPortfolio({
       equityMicros: equityMicros.toString(),
       cashMicros: cashMicros.toString(),
       buyingPowerMicros: bpMicros.toString(),
@@ -184,6 +186,37 @@ const plannedEnters = (fixture: ReturnType<typeof makeScaleFixture>): readonly X
 const ratioDiff = (a: number, b: number) => Math.abs(a - b)
 
 describe('Xenon v60 3x proportional basket funding', () => {
+  test('only independent reservations consume buying power across successive PAPER fills', async () => {
+    const run = (shared: boolean) =>
+      executeBasketSequentially({
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+        maxLegs: 3,
+        baseOptions: {
+          minute: 60,
+          shortAllowed: false,
+          buyingPowerMicros: '135000000000',
+          closeAtMinute: (symbol, minute) => {
+            const step = Math.max(0, minute - 30)
+            const drift = symbol === 'SMH' ? 3 : symbol === 'MSFT' ? 2 : symbol === 'QQQ' ? 1 : 0.5
+            const signs =
+              symbol === 'SMH' ? '++++++++' : shared ? '+++++++-' : symbol === 'MSFT' ? '+-+-+-+-' : '++--++--'
+            const pulse = step % 3 === 2 ? signs[Math.floor(step / 3)] : undefined
+            return (10_020 - (30 - step) * drift + (pulse === '+' ? 5 : pulse === '-' ? -5 : 0)) / 100
+          },
+        },
+      })
+    const independent = await run(false)
+    const duplicated = await run(true)
+    expect(independent.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'MSFT', 'QQQ'])
+    expect(duplicated.executed.map((leg) => leg.symbol)).toEqual(['SMH'])
+    const [first] = duplicated.executed
+    expect(first!.target.entryPlanRejections['MSFT']).toBe('NO_FUNDED_CANDIDATES')
+    expect(first!.target.entryPlanRejections['QQQ']).toBe('NO_FUNDED_CANDIDATES')
+    expect(first!.shares).toBeGreaterThan(independent.executed[0]!.shares)
+    expect(duplicated.remainingBpMicros).toBeGreaterThan(independent.remainingBpMicros)
+    expect(independent.remainingBpMicros).toBeGreaterThanOrEqual(0n)
+  }, 60_000)
+
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {
     const baseOptions = { minute: 60, shortAllowed: false }
     const fixture = makeScaleFixture(baseOptions)
@@ -415,7 +448,19 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(etfOrder).toBeDefined()
     expect(heldGrossTarget * 3n + etfOrder!.notionalMicros).toBeGreaterThan(V8_MAX_GROSS_AND_NET_MICROS)
 
-    const { executed } = await executeBasketSequentially({ baseOptions: baseOpts, maxLegs: 1 })
+    const shared = await executeBasketSequentially({ baseOptions: baseOpts, maxLegs: 1 })
+    expect(shared.executed).toHaveLength(0)
+
+    // Same holdings, quotes and terminal price, but an independent ETF path
+    // leaves gross headroom as the binding limit instead of concentration.
+    const { executed } = await executeBasketSequentially({
+      baseOptions: {
+        ...baseOpts,
+        closeAtMinute: (symbol, minute, close) =>
+          symbol === etfOrder!.symbol && minute > 1 && minute < 29 ? close + (minute % 2 === 0 ? 0.1 : -0.1) : close,
+      },
+      maxLegs: 1,
+    })
     expect(executed).toHaveLength(1)
     expect(executed[0]!.symbol).toBe(etfOrder!.symbol)
     expect(executed[0]!.notionalMicros).toBeLessThan(etfOrder!.notionalMicros)
