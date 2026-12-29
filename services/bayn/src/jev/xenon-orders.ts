@@ -22,6 +22,7 @@ import { JevContractError } from './contract'
 import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import type { JevProtocolMaterial } from './protocol'
+import { jevProtocolDescriptor } from './protocol-registry'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
@@ -110,6 +111,24 @@ export interface XenonGraceAntiChaseDecision {
     | 'INVALID_REFERENCE_PRICE'
     | 'GRACE_ANTI_CHASE_DRIFT_EXCEEDS_CAP'
     | null
+}
+
+export const isXenonPaperParityV2Protocol = (protocol: { readonly schemaVersion: string }): boolean => {
+  const descriptor = jevProtocolDescriptor(protocol)
+  return descriptor?.capabilities.xenonExecutionParityV2 === true && descriptor.sandboxOnly === true
+}
+
+export const resolveXenonTradeAnchoredEntryPolicy = (
+  basePolicy: TradeAnchoredEntryPolicyV2,
+  protocol: { readonly schemaVersion: string },
+  featureFlags?: BaynFeatureFlags,
+): TradeAnchoredEntryPolicyV2 => {
+  if (featureFlags?.xenonTightQuoteUnclampedEntry !== true || !isXenonPaperParityV2Protocol(protocol)) {
+    return basePolicy
+  }
+  return basePolicy === v59XenonTradeAnchoredEntryPolicy
+    ? v59MarketableTightTradeAnchoredEntryPolicy
+    : Object.freeze({ ...basePolicy, clampTightQuoteToDisplayedTouch: false })
 }
 
 export interface XenonFundingOptions {
@@ -336,7 +355,9 @@ export const fundXenonEntry = (
       }
 
       const shortLiquidityGatePolicy = options?.shortLiquidityGatePolicy ?? defaultShortLiquidityGatePolicyV2
-      const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
+      const tradeAnchoredPolicy =
+        options?.tradeAnchoredEntryPolicy ??
+        resolveXenonTradeAnchoredEntryPolicy(v59XenonTradeAnchoredEntryPolicy, protocol, options?.featureFlags)
 
       const bracket = planXenonProtectiveBracket({
         symbol,

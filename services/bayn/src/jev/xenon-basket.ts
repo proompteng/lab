@@ -1,5 +1,5 @@
-import { Result } from 'effect'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import { Result } from 'effect'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
@@ -10,7 +10,12 @@ import {
 } from './v59-xenon-jev-questions'
 import type { entryCapacity } from './entry-capacity'
 import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } from './xenon-signals'
-import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import {
+  fundXenonEntry,
+  resolveXenonTradeAnchoredEntryPolicy,
+  type FundedXenonEntry,
+  type XenonFundingObservation,
+} from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -33,7 +38,10 @@ export const fundV59Order = (
   )
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
-  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const baseTradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const tradeAnchoredPolicy = isTradeAnchoredEntryPolicyV2(baseTradeAnchoredPolicy)
+    ? resolveXenonTradeAnchoredEntryPolicy(baseTradeAnchoredPolicy, observation.protocol, options?.featureFlags)
+    : baseTradeAnchoredPolicy
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined

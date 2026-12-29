@@ -532,7 +532,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     expect(Result.getOrThrow(canonicalHashV1Result(target1xExplicitOff))).toBe(
       Result.getOrThrow(canonicalHashV1Result(target1x)),
     )
-    expect(target3x.featureFlags).toEqual({ xenonTripleRisk: true })
+    expect(target3x.featureFlags).toEqual(TRIPLE_RISK_FLAGS)
     expect(Result.getOrThrow(canonicalHashV1Result(target3x))).not.toBe(
       Result.getOrThrow(canonicalHashV1Result(target1x)),
     )
@@ -576,14 +576,14 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     const stripped = { ...serializedTarget3x }
     delete stripped.featureFlags
     expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema)(stripped))).toBe(true)
-    const flipped = { ...serializedTarget3x, featureFlags: { xenonTripleRisk: false } }
+    const flipped = { ...serializedTarget3x, featureFlags: defaultBaynFeatureFlags }
     expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema)(flipped))).toBe(true)
 
     // Tampering featureFlags inside persisted ExecutionDecisionDocument fails closed.
     const serializedDoc3x = JSON.parse(JSON.stringify(doc3x))
     const tamperedDoc = {
       ...serializedDoc3x,
-      strategyDecision: { ...serializedDoc3x.strategyDecision, featureFlags: { xenonTripleRisk: false } },
+      strategyDecision: { ...serializedDoc3x.strategyDecision, featureFlags: defaultBaynFeatureFlags },
     }
     expect(Result.isFailure(decodeExecutionDecisionDocument(tamperedDoc))).toBe(true)
 

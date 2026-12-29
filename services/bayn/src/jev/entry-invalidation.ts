@@ -13,6 +13,33 @@ import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 
 export const JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS = 15 as const
+
+export type JevEntryEvidenceDriftTargetScope = 'v59_xenon' | 'composite_non_xenon'
+
+export type JevEntryEvidenceDriftReversalScope = 'xenon_p2_midday_only' | 'all_target_plans'
+
+export interface JevEntryEvidenceDriftPolicy {
+  readonly policyId: 'jev-v59-evidence-drift-p2-reversal.v1' | 'jev-composite-reversal-drift.v1'
+  readonly targetScope: JevEntryEvidenceDriftTargetScope
+  readonly maximumTightQuoteSpreadBps: number
+  readonly enforceSpreadImmuneChase: boolean
+  readonly maximumChaseDriftBps: number | null
+  readonly reversalScope: JevEntryEvidenceDriftReversalScope
+  readonly maximumReversalDriftBps: number | null
+  readonly enforceOriginatingSignalBarReversal: boolean
+}
+
+export const v59EvidenceDriftP2ReversalPolicy: JevEntryEvidenceDriftPolicy = Object.freeze({
+  policyId: 'jev-v59-evidence-drift-p2-reversal.v1',
+  targetScope: 'v59_xenon',
+  maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
+  enforceSpreadImmuneChase: true,
+  maximumChaseDriftBps: 10,
+  reversalScope: 'xenon_p2_midday_only',
+  maximumReversalDriftBps: 10,
+  enforceOriginatingSignalBarReversal: true,
+})
+
 export const JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION = 'bayn.jev-entry-evidence-shadow-candidate.v1' as const
 export const JEV_ENTRY_EVIDENCE_SHADOW_COMPARISON_SCHEMA_VERSION =
   'bayn.jev-entry-evidence-shadow-comparison.v1' as const
