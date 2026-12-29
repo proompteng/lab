@@ -143,16 +143,24 @@ export const maximumHoldContinuationDelayMs = (
   return evaluatedAt < dueAt && evaluatedAt <= Date.parse(observedAt) ? 1 : undefined
 }
 
-export const earliestHoldWakeAt = (
+const protectionContinuationDelayMs = (
+  wait: RecoveryFirstWaitingCycleResult,
+  observedAt: string,
+): number | undefined => {
+  const evidence = executionEvidenceContinuationDelayMs(wait, positionProtectionIntervalMs, observedAt)
+  return maximumHoldContinuationDelayMs(wait, evidence ?? positionProtectionIntervalMs, observedAt) ?? evidence
+}
+
+export const earliestProtectionWakeAt = (
   waits: readonly RecoveryFirstWaitingCycleResult[],
   observedAt: string,
 ): string | undefined => {
-  let delayMs: number | undefined
+  let earliestMs: number | undefined
   for (const wait of waits) {
-    const remaining = maximumHoldContinuationDelayMs(wait, delayMs ?? positionProtectionIntervalMs, observedAt)
-    if (remaining !== undefined) delayMs = remaining
+    const delayMs = protectionContinuationDelayMs(wait, observedAt)
+    if (delayMs !== undefined && (earliestMs === undefined || delayMs < earliestMs)) earliestMs = delayMs
   }
-  return delayMs === undefined ? undefined : utcInstantFromEpochMillis(Date.parse(observedAt) + delayMs)
+  return earliestMs === undefined ? undefined : utcInstantFromEpochMillis(Date.parse(observedAt) + earliestMs)
 }
 
 export enum ExecutionDeadlineReason {
@@ -235,9 +243,7 @@ export const computeExecutionAdvanceDeadline = (
           add(unusedEntryExpiresAt(cycle), ExecutionDeadlineReason.Expiry)
         const eligibility = decisionReadinessDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
         if (eligibility !== undefined) after(eligibility, ExecutionDeadlineReason.Eligibility)
-        const hold = maximumHoldContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
-        if (hold !== undefined) after(hold, ExecutionDeadlineReason.Protection)
-        const protection = executionEvidenceContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+        const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
         if (bound) {
           const closeStartAt =
