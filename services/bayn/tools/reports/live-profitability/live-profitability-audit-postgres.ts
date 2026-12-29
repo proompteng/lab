@@ -33,7 +33,7 @@ import {
   JevSourceExclusion,
   usablePreparedJevBatchInferences,
 } from '@/src/jev/batch'
-import type { VerifiedJevDecisionEvidence } from '@/src/jev/decision'
+import type { JevEntryTarget, VerifiedJevDecisionEvidence } from '@/src/jev/decision'
 import { entryCapacity } from '@/src/jev/entry-capacity'
 import { entryInferenceAvailableAt } from '@/src/jev/evidence'
 import { JevResolutionStatus } from '@/src/jev/resolution'
@@ -52,13 +52,10 @@ import {
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
-  resolveV59XenonAdmissionMode,
-  type V59XenonAdmissionMode,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
-  type V59XenonRollingConvictionFlags,
 } from '@/src/jev/v59-xenon-jev-questions'
-import { fundV59Order } from '@/src/jev/xenon-basket'
+import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
 import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from '@/src/jev/xenon-signals'
 import { evaluateShortLiquidityGateV2 } from '@/src/jev/short-liquidity-gate'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
@@ -334,19 +331,10 @@ interface V59DecisionAuditContext {
   >
 }
 
-const recordedConvictionFlags = (value: unknown): V59XenonRollingConvictionFlags | undefined => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const flag = (value as { readonly xenonRollingConvictionMode?: unknown }).xenonRollingConvictionMode
-  return typeof flag === 'boolean' ? { xenonRollingConvictionMode: flag } : undefined
-}
-
 const extractXenonV59DecisionAudit = (
   cycleId: string,
   decisionHash: string,
-  target: {
-    readonly selectedSymbols: readonly string[]
-    readonly decidedAt: string
-    readonly featureFlags?: unknown
+  target: Pick<JevEntryTarget, 'featureFlags' | 'decidedAt' | 'selectedSymbols'> & {
     readonly evidence: {
       readonly observation: unknown
       readonly batchPlan: unknown
@@ -374,7 +362,12 @@ const extractXenonV59DecisionAudit = (
   )
   const featureContextBySymbol = new Map(evaluatedPlan.success.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
   const reconciled = usesReconciledXenonBaskets(observation.protocol)
-  const featureFlags = recordedConvictionFlags(target.featureFlags)
+  const admissionFor = (order: XenonPlannedEnterOrder) =>
+    resolveV59XenonAdmissionMode({
+      protocol: observation.protocol,
+      tag: order.tag,
+      featureFlags: target.featureFlags,
+    })
   const filledSet = new Set(observation.xenonFilledSymbols ?? [])
   const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
   for (const position of observation.portfolio?.brokerState.positions ?? []) {
@@ -446,7 +439,6 @@ const extractXenonV59DecisionAudit = (
         : 'NO_TRADE'
   const barCloseAt = observation.snapshot.manifest.rangeEndAt
   const activeBySymbol = new Map<string, V59XenonFilterDecision | null>()
-  const admissionModeBySymbol = new Map<string, V59XenonAdmissionMode>()
   const usableBySymbol = new Set<string>()
   const decisionsBySymbol: Record<
     string,
@@ -464,12 +456,7 @@ const extractXenonV59DecisionAudit = (
     }
     const plannedCandidate = plan.candidates.find((c) => c.symbol === order.symbol)
     if (plannedCandidate?.status === JevCandidatePlanStatus.Excluded) continue
-    const orderAdmissionMode = resolveV59XenonAdmissionMode({
-      protocol: observation.protocol,
-      tag: order.tag,
-      ...(featureFlags === undefined ? {} : { featureFlags }),
-    })
-    admissionModeBySymbol.set(order.symbol, orderAdmissionMode)
+    const orderAdmissionMode = admissionFor(order)
     const inf = inferenceBySymbol.get(order.symbol)
     if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
       activeBySymbol.set(order.symbol, null)
@@ -478,8 +465,7 @@ const extractXenonV59DecisionAudit = (
     }
     usableBySymbol.add(order.symbol)
     const activeDecision = evaluateV59XenonJevFilter({
-      protocol: observation.protocol,
-      ...(featureFlags === undefined ? {} : { featureFlags }),
+      admission: orderAdmissionMode,
       request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
       rawResponse: inf.jev.inference.response,
       symbol: order.symbol,
@@ -529,13 +515,7 @@ const extractXenonV59DecisionAudit = (
       symbol: order.symbol,
       side: order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
       xenonTag: order.tag as NonNullable<AuditJevEvaluation['xenonTag']>,
-      admissionMode:
-        admissionModeBySymbol.get(order.symbol) ??
-        resolveV59XenonAdmissionMode({
-          protocol: observation.protocol,
-          tag: order.tag,
-          ...(featureFlags === undefined ? {} : { featureFlags }),
-        }),
+      admissionMode: admissionFor(order),
       usable,
       activeAdmitted,
       activeReason: active === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : active.rejectionReason,

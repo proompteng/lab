@@ -1976,7 +1976,7 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
   const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
   const { JevPurpose } = await import('@/src/jev/portfolio')
   const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
-  const { resolveBaynFeatureFlagsOverride } = await import('@/src/feature-flags/catalog')
+  const { entryFeatureFlagsVersion, resolveBaynFeatureFlagsOverride } = await import('@/src/feature-flags/catalog')
   const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
   const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
   const { canonicalHashV1Result } = await import('@/src/hash')
@@ -2323,7 +2323,7 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
       ...p2Off.doc,
       strategyDecision: {
         ...p2Off.doc.strategyDecision,
-        featureFlags: convFlags,
+        featureFlags: { ...convFlags, schemaVersion: entryFeatureFlagsVersion },
       },
     }),
   }
@@ -2333,7 +2333,7 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
       ...p2On.doc,
       strategyDecision: {
         ...p2On.doc.strategyDecision,
-        featureFlags: { ...convFlags, xenonRollingConvictionMode: 'true' },
+        featureFlags: { ...convFlags, schemaVersion: entryFeatureFlagsVersion, xenonRollingConvictionMode: 'true' },
       },
     }),
   }

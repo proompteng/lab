@@ -1,10 +1,12 @@
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result } from 'effect'
 import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
-import { usesReconciledXenonBaskets } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
+  type V59XenonAdmissionMode,
+  type XenonOrderTag,
   type V59P2ConcentrationPolicy,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
@@ -20,6 +22,20 @@ import {
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+
+export const resolveV59XenonAdmissionMode = (input: {
+  readonly protocol: Parameters<typeof usesXenonVetoes>[0]
+  readonly tag: XenonOrderTag
+  readonly featureFlags?: { readonly xenonRollingConvictionMode: boolean } | undefined
+}): V59XenonAdmissionMode => {
+  if (
+    input.featureFlags?.xenonRollingConvictionMode === true &&
+    input.tag.startsWith('P2_MID') &&
+    isPaperRollingXenonProtocol(input.protocol)
+  )
+    return 'CONVICTION'
+  return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
+}
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
@@ -112,13 +128,16 @@ export const selectFundedXenonBasket = (
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({
-        protocol: observation.protocol,
+        admission: resolveV59XenonAdmissionMode({
+          protocol: observation.protocol,
+          tag,
+          featureFlags: options?.featureFlags,
+        }),
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol,
         tag,
         side: order.side,
-        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
       })
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'

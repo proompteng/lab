@@ -29,8 +29,6 @@ import {
   type XenonOrderTag,
 } from './v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES, decodeV59JevResponse, type V59XenonJevRequest } from './v59-xenon-prompt'
-import { usesXenonVetoes } from './protocol-schema'
-import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -128,36 +126,8 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
 
 export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
 
-export type V59XenonRollingConvictionFlags = {
-  readonly xenonRollingConvictionMode?: boolean
-}
-
-export type V59XenonProtocolAdmissionIdentity = {
-  readonly schemaVersion: string
-  readonly equityPolicyHash?: string
-}
-
-export const baseV59XenonAdmissionMode = (protocol: V59XenonProtocolAdmissionIdentity): V59XenonAdmissionMode =>
-  usesXenonVetoes(protocol) ? 'VETO_ONLY' : 'CONVICTION'
-
-export const resolveV59XenonAdmissionMode = (input: {
-  readonly baseAdmission?: V59XenonAdmissionMode
-  readonly tag: XenonOrderTag
-  readonly protocol?: V59XenonProtocolAdmissionIdentity
-  readonly featureFlags?: V59XenonRollingConvictionFlags
-}): V59XenonAdmissionMode => {
-  const baseAdmission =
-    input.baseAdmission ?? (input.protocol !== undefined ? baseV59XenonAdmissionMode(input.protocol) : 'CONVICTION')
-  const rollingAllowed = input.protocol === undefined || isPaperRollingXenonProtocol(input.protocol)
-  return rollingAllowed && input.featureFlags?.xenonRollingConvictionMode === true && input.tag.startsWith('P2_MID')
-    ? 'CONVICTION'
-    : baseAdmission
-}
-
 export const evaluateV59XenonJevFilter = (input: {
   readonly admission?: V59XenonAdmissionMode
-  readonly protocol?: V59XenonProtocolAdmissionIdentity
-  readonly featureFlags?: V59XenonRollingConvictionFlags
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
@@ -285,13 +255,7 @@ export const evaluateV59XenonJevFilter = (input: {
   ) {
     return reject('REGIME_EXHAUSTION')
   }
-  const effectiveAdmission = resolveV59XenonAdmissionMode({
-    ...(input.admission === undefined ? {} : { baseAdmission: input.admission }),
-    ...(input.protocol === undefined ? {} : { protocol: input.protocol }),
-    tag: input.tag,
-    ...(input.featureFlags === undefined ? {} : { featureFlags: input.featureFlags }),
-  })
-  if (effectiveAdmission === 'VETO_ONLY') {
+  if (input.admission === 'VETO_ONLY') {
     if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
       return reject('BIMODAL_SCORE_RISK')
     }
