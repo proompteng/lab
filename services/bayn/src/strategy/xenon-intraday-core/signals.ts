@@ -9,6 +9,11 @@ import {
   type XenonObservedQuote,
 } from './observed-ranking'
 import {
+  evaluateObservedF1BasketEdge,
+  evaluateObservedF1DirectionalLeg,
+  roundTripOpeningSpreadCostBps,
+} from './opening-pair-economics'
+import {
   isRollingXenonMinute,
   resolveXenonEffectiveSizingLimits,
   rollingXenonSchedule,
@@ -1002,12 +1007,28 @@ export class XenonIntradayCorePlanner {
         const hedgeSide: 1 | -1 = dm === 1 ? -1 : 1
         const hedgeOrderSide: XenonOrderSide = hedgeSide > 0 ? 'LONG' : 'SHORT'
         const dirOrderSide: XenonOrderSide = dm > 0 ? 'LONG' : 'SHORT'
+        const isPinnedForSide = (sym: string, side: XenonOrderSide): boolean =>
+          input.pinnedSymbols?.has(sym) === true &&
+          (input.pinnedSides === undefined || input.pinnedSides.get(sym) === side)
+        const dirPinnedSymbols =
+          obsQuotes !== undefined && input.pinnedSymbols !== undefined && input.pinnedSides !== undefined
+            ? new Set([...input.pinnedSymbols].filter((sym) => input.pinnedSides!.get(sym) === dirOrderSide))
+            : input.pinnedSymbols
         let counter = 0.0
+        let chosenMega: {
+          readonly sym: string
+          readonly notionalUsd: number
+          readonly obBps: number
+          readonly spreadBps: number
+          readonly pinned: boolean
+        } | null = null
         const megas: {
           readonly si: number
           readonly sym: string
           readonly score: number
           readonly px: number
+          readonly obBps: number
+          readonly spreadBps: number
           readonly pinned: boolean
         }[] = []
         for (let si = 0; si < nSym; si++) {
@@ -1015,7 +1036,8 @@ export class XenonIntradayCorePlanner {
           if (meta === undefined || meta.cluster !== 'MEGACAP_TECH' || meta.candidateSymbol === false) continue
           if (okOpen[si] !== true) continue
           if (obsQuotes !== undefined) {
-            const isPinned = input.pinnedSymbols?.has(meta.symbol) === true
+            const isPinned = isPinnedForSide(meta.symbol, hedgeOrderSide)
+            let spreadBps = obsQuotes[si]?.spreadBps ?? 0
             if (!isPinned) {
               const liq = observedSideLiquidity(obsQuotes[si], hedgeSide)
               if (
@@ -1032,16 +1054,26 @@ export class XenonIntradayCorePlanner {
               ) {
                 continue
               }
+              spreadBps = liq.halfSpreadBps * 2
             }
             const ob = obBps[si] ?? 0.0
             const px = cm[si] ?? 0.0
-            megas.push({ si, sym: meta.symbol, score: -dm * ob, px, pinned: isPinned })
+            const score = -dm * ob - (isPinned ? 0 : roundTripOpeningSpreadCostBps(spreadBps))
+            megas.push({ si, sym: meta.symbol, score, px, obBps: ob, spreadBps, pinned: isPinned })
             continue
           }
           if (meta.baseHalfSpreadBps <= this.policy.maxMegaHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
             const ob = obBps[si] ?? 0.0
             const px = cm[si] ?? 0.0
-            megas.push({ si, sym: meta.symbol, score: -dm * ob, px, pinned: false })
+            megas.push({
+              si,
+              sym: meta.symbol,
+              score: -dm * ob,
+              px,
+              obBps: ob,
+              spreadBps: meta.baseHalfSpreadBps * 2,
+              pinned: false,
+            })
           }
         }
         megas.sort((a, b) => {
@@ -1060,27 +1092,57 @@ export class XenonIntradayCorePlanner {
             this.policy.f1StopBps,
           )
           if (input.eligibleF1Hedge !== undefined && (hedge === null || !input.eligibleF1Hedge(hedge))) continue
-          if (hedge === null) break
+          if (hedge === null) {
+            if (obsQuotes !== undefined) continue
+            break
+          }
           orders.push(hedge)
           counter = hedge.notionalUsd
+          chosenMega = {
+            sym: mega.sym,
+            notionalUsd: hedge.notionalUsd,
+            obBps: mega.obBps,
+            spreadBps: mega.spreadBps,
+            pinned: mega.pinned,
+          }
           break
         }
-        if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
+        if ((input.eligibleF1Hedge !== undefined || obsQuotes !== undefined) && orders.length === 0) return orders
 
         const sideEligible =
           obsQuotes === undefined || input.eligibleCandidate === undefined
             ? input.eligibleCandidate
             : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
-        const rankedSemis = this.rankSemis(cm, valM, atr, obsQuotes, dm, input.pinnedSymbols)
+        const dirLegEligible = (si: number, sym: string): boolean => {
+          if (obsQuotes === undefined || chosenMega === null) return true
+          return evaluateObservedF1DirectionalLeg({
+            dm,
+            dirObBps: obBps[si] ?? Number.NaN,
+            hedgeObBps: chosenMega.obBps,
+            dirSpreadBps: obsQuotes[si]?.spreadBps ?? Number.POSITIVE_INFINITY,
+            pinned: isPinnedForSide(sym, dirOrderSide),
+          }).admitted
+        }
+        const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols)
+        const rankedSemis =
+          obsQuotes !== undefined && chosenMega !== null
+            ? rankedSemisRaw.filter((cand) => dirLegEligible(cand.si, cand.sym))
+            : rankedSemisRaw
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
-        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, input.pinnedSymbols)
-        const etfs = selectRankedLegs(
-          this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, input.pinnedSymbols),
-          1,
-          sideEligible,
-          input.pinnedSymbols,
-        )
+        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, dirPinnedSymbols)
+        const rankedEtfsRaw = this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, dirPinnedSymbols)
+        const rankedEtfs =
+          obsQuotes !== undefined && chosenMega !== null
+            ? rankedEtfsRaw.filter((cand) => dirLegEligible(cand.si, cand.sym))
+            : rankedEtfsRaw
+        const etfs = selectRankedLegs(rankedEtfs, 1, sideEligible, dirPinnedSymbols)
         const budget = this.sizing.f1NetBudgetEquityFraction * this.equityUsd + counter
+        const dirOrderMetas: {
+          readonly notionalUsd: number
+          readonly obBps: number
+          readonly spreadBps: number
+          readonly pinned: boolean
+        }[] = []
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
           const capS = this.sizing.f1EquityCapUsd * vsc
@@ -1103,7 +1165,17 @@ export class XenonIntradayCorePlanner {
           )
           if (o !== null) {
             // Reserve omitted unfiltered semi slot notional so surviving ETF/batch-colliding plans match legacy sizing.
-            if (selected !== undefined) orders.push(o)
+            if (selected !== undefined) {
+              orders.push(o)
+              if (obsQuotes !== undefined) {
+                dirOrderMetas.push({
+                  notionalUsd: o.notionalUsd,
+                  obBps: obBps[leg.si] ?? Number.NaN,
+                  spreadBps: obsQuotes[leg.si]?.spreadBps ?? Number.POSITIVE_INFINITY,
+                  pinned: isPinnedForSide(leg.sym, dirOrderSide),
+                })
+              }
+            }
             used += o.notionalUsd
           }
         }
@@ -1126,7 +1198,27 @@ export class XenonIntradayCorePlanner {
           )
           if (o !== null) {
             orders.push(o)
+            if (obsQuotes !== undefined) {
+              dirOrderMetas.push({
+                notionalUsd: o.notionalUsd,
+                obBps: obBps[topEtf.si] ?? Number.NaN,
+                spreadBps: obsQuotes[topEtf.si]?.spreadBps ?? Number.POSITIVE_INFINITY,
+                pinned: isPinnedForSide(topEtf.sym, dirOrderSide),
+              })
+            }
             used += o.notionalUsd
+          }
+        }
+        if (obsQuotes !== undefined && chosenMega !== null) {
+          if (dirOrderMetas.length === 0) return []
+          if (
+            !evaluateObservedF1BasketEdge({
+              dm,
+              hedge: chosenMega,
+              dirs: dirOrderMetas,
+            }).admitted
+          ) {
+            return []
           }
         }
         return orders

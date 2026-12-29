@@ -27,6 +27,7 @@ import {
   type evaluateXenonPlanWithFullBasket,
   type XenonCandidateFeatureContext,
 } from './xenon-signals'
+import { evaluateFundedF1PairEconomics } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
@@ -241,6 +242,9 @@ export const selectFundedXenonBasket = (
     } = xenonPaperEntryLimits(equityMicros, isV60TripleRisk)
     const effectiveRemainingGrossMicros = clampNonNegative(effectiveMaxGrossMicros - heldGrossMicros)
     const origF1DirMicros = isF1Plan ? (plannedF1DirNotionalMicros ?? 0n) : 0n
+    const plannedHedgeNotionalMicros = isF1Plan
+      ? fullOriginatingEnters.find((order) => order.tag === 'F1_MEGA_HEDGE')?.notionalMicros
+      : undefined
     const featureFlagOption = options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
 
     const isHeld = (order: XenonPlannedEnterOrder) => filledSet.has(order.symbol) || heldSymbols.has(order.symbol)
@@ -252,33 +256,92 @@ export const selectFundedXenonBasket = (
       // Derive held-fill scale ceiling so subsequent legs match already-filled notional ratios
       // instead of re-enlarging when equity or buying power changes between fills.
       let heldCapPpb = BASKET_SCALE_DENOM
+      let heldHedgeNotionalMicros = 0n
+      let heldDirNotionalMicros = 0n
+      const f1HedgeOrder = isF1Plan ? admittedOrders.find((order) => order.tag === 'F1_MEGA_HEDGE') : undefined
+      const f1DirOrder = isF1Plan ? admittedOrders.find((order) => order.tag !== 'F1_MEGA_HEDGE') : undefined
       const admDirMicros = isF1Plan
         ? admittedOrders
             .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
             .reduce((sum, order) => sum + order.notionalMicros, 0n)
         : 0n
-      for (const order of heldBasketOrders) {
-        const pos = heldPositionBySymbol.get(order.symbol)
-        if (pos === undefined || order.notionalMicros <= 0n) continue
-        const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
-        if (absQtyAtoms === 0n) continue
-        const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
-        const expectedTargetMicros =
-          isF1Plan && order.tag === 'F1_MEGA_HEDGE' && origF1DirMicros > 0n && admDirMicros < origF1DirMicros
-            ? minBigInt(
-                order.notionalMicros,
-                scaleNotionalMicrosHalfToEvenToCents(order.notionalMicros, admDirMicros, origF1DirMicros),
-              )
-            : order.notionalMicros
-        const fillNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
-        const heldWholeShares = absQtyAtoms / quantityScale
-        const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-        if (
-          expectedTargetMicros > 0n &&
-          fillNotionalMicros < expectedTargetMicros &&
-          (heldWholeShares + 1n) * unitPriceMicros <= expectedTargetMicros
+      if (isF1Plan) {
+        const heldHedgeOrder = heldBasketOrders.find((order) => order.tag === 'F1_MEGA_HEDGE')
+        const heldDirOrders = heldBasketOrders.filter((order) => order.tag !== 'F1_MEGA_HEDGE')
+        const unfilledDirOrders = unfilledBasketOrders.filter((order) => order.tag !== 'F1_MEGA_HEDGE')
+        let heldDirPlannedMicros = 0n
+        let maxHeldDirUnitPriceMicros = 0n
+        for (const order of heldDirOrders) {
+          const pos = heldPositionBySymbol.get(order.symbol)
+          if (pos === undefined) continue
+          const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
+          if (absQtyAtoms === 0n) continue
+          const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
+          heldDirNotionalMicros += (absQtyAtoms * avgEntryMicros) / quantityScale
+          heldDirPlannedMicros += order.notionalMicros
+          const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+          if (unitPriceMicros > maxHeldDirUnitPriceMicros) maxHeldDirUnitPriceMicros = unitPriceMicros
+        }
+        if (heldHedgeOrder !== undefined) {
+          const pos = heldPositionBySymbol.get(heldHedgeOrder.symbol)
+          if (pos !== undefined && heldHedgeOrder.notionalMicros > 0n) {
+            const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
+            if (absQtyAtoms > 0n) {
+              const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
+              heldHedgeNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
+              const expectedTargetMicros =
+                origF1DirMicros > 0n && admDirMicros < origF1DirMicros
+                  ? minBigInt(
+                      heldHedgeOrder.notionalMicros,
+                      scaleNotionalMicrosHalfToEvenToCents(
+                        heldHedgeOrder.notionalMicros,
+                        admDirMicros,
+                        origF1DirMicros,
+                      ),
+                    )
+                  : heldHedgeOrder.notionalMicros
+              const heldWholeShares = absQtyAtoms / quantityScale
+              const unitPriceMicros = maxBigInt(avgEntryMicros, heldHedgeOrder.bracketMicros.entryLimitPriceMicros)
+              if (
+                expectedTargetMicros > 0n &&
+                heldHedgeNotionalMicros < expectedTargetMicros &&
+                (heldWholeShares + 1n) * unitPriceMicros <= expectedTargetMicros
+              ) {
+                const targetTotalDirMicros = (heldHedgeNotionalMicros * admDirMicros) / expectedTargetMicros
+                const unfilledDirPlannedMicros = unfilledDirOrders.reduce(
+                  (sum, order) => sum + order.notionalMicros,
+                  0n,
+                )
+                const neededDirMicros = clampNonNegative(targetTotalDirMicros - heldDirNotionalMicros)
+                if (unfilledDirPlannedMicros > 0n) {
+                  heldCapPpb = minBigInt(heldCapPpb, (neededDirMicros * BASKET_SCALE_DENOM) / unfilledDirPlannedMicros)
+                }
+              }
+            }
+          }
+        } else if (
+          heldDirPlannedMicros > 0n &&
+          heldDirNotionalMicros < heldDirPlannedMicros &&
+          heldDirNotionalMicros + maxHeldDirUnitPriceMicros <= heldDirPlannedMicros
         ) {
-          heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / expectedTargetMicros)
+          heldCapPpb = minBigInt(heldCapPpb, (heldDirNotionalMicros * BASKET_SCALE_DENOM) / heldDirPlannedMicros)
+        }
+      } else {
+        for (const order of heldBasketOrders) {
+          const pos = heldPositionBySymbol.get(order.symbol)
+          if (pos === undefined || order.notionalMicros <= 0n) continue
+          const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
+          if (absQtyAtoms === 0n) continue
+          const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
+          const fillNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
+          const heldWholeShares = absQtyAtoms / quantityScale
+          const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+          if (
+            fillNotionalMicros < order.notionalMicros &&
+            (heldWholeShares + 1n) * unitPriceMicros <= order.notionalMicros
+          ) {
+            heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / order.notionalMicros)
+          }
         }
       }
 
@@ -329,6 +392,8 @@ export const selectFundedXenonBasket = (
           let sumExposure = 0n
           let sumBp = 0n
           let sumOpenRisk = 0n
+          let fundedHedgeNotionalMicros = 0n
+          let fundedDirNotionalMicros = 0n
           let prefixNetAtEntry = heldNetMicros
           let prefixNetAtExposure = heldNetMicros
           let fitsPrefixNet = true
@@ -399,6 +464,10 @@ export const selectFundedXenonBasket = (
             sumExposure += legExposureMicros
             sumBp += legBpMicros
             sumOpenRisk += legOpenRiskMicros
+            if (isF1Plan) {
+              if (order.tag === 'F1_MEGA_HEDGE') fundedHedgeNotionalMicros += legEntryNotionalMicros
+              else fundedDirNotionalMicros += legEntryNotionalMicros
+            }
             prefixNetAtEntry += order.side === 'SHORT' ? -legEntryNotionalMicros : legEntryNotionalMicros
             prefixNetAtExposure += order.side === 'SHORT' ? -legExposureMicros : legExposureMicros
             if (
@@ -420,12 +489,36 @@ export const selectFundedXenonBasket = (
             sumBp <= capacity.buyingPowerMicros &&
             sumOpenRisk <= capacity.remainingOpenRiskMicros
 
-          return { complete, entries, fitsAggregate }
+          return {
+            complete,
+            entries,
+            fitsAggregate,
+            fundedHedgeNotionalMicros,
+            fundedDirNotionalMicros,
+          }
         })
+
+      const f1PairAdmitted = (candidate: {
+        readonly fundedHedgeNotionalMicros: bigint
+        readonly fundedDirNotionalMicros: bigint
+      }) =>
+        !isF1Plan ||
+        (f1HedgeOrder !== undefined &&
+          f1DirOrder !== undefined &&
+          evaluateFundedF1PairEconomics({
+            hedgeSide: f1HedgeOrder.side,
+            dirSide: f1DirOrder.side,
+            hedgeNotionalMicros: heldHedgeNotionalMicros + candidate.fundedHedgeNotionalMicros,
+            dirNotionalMicros: heldDirNotionalMicros + candidate.fundedDirNotionalMicros,
+            plannedHedgeNotionalMicros,
+            plannedOrigDirNotionalMicros: origF1DirMicros,
+          }).admitted)
 
       const evalAtUpper = yield* evaluateScaledBasket(upperPpb)
       if (!evalAtUpper.complete) return undefined
-      if (evalAtUpper.fitsAggregate) return evalAtUpper.entries[0]?.funded
+      if (evalAtUpper.fitsAggregate) {
+        return f1PairAdmitted(evalAtUpper) ? evalAtUpper.entries[0]?.funded : undefined
+      }
 
       let minOneSharePpb = 1n
       for (const { order, entryPriceMicros } of evalAtUpper.entries) {
@@ -451,7 +544,7 @@ export const selectFundedXenonBasket = (
           high = mid - 1n
         }
       }
-      return bestEval.entries[0]?.funded
+      return f1PairAdmitted(bestEval) ? bestEval.entries[0]?.funded : undefined
     }
 
     let funded: FundedXenonEntry | undefined
@@ -461,8 +554,18 @@ export const selectFundedXenonBasket = (
       const pending = enters.filter((order) => !isHeld(order) && decisionsBySymbol[order.symbol]?.admitted)
       const observedP2 =
         options?.featureFlags?.xenonObservedRanking === true && pending.every((o) => o.tag.startsWith('P2_MID'))
+      const observedF1 = options?.featureFlags?.xenonObservedRanking === true && isF1Plan
       const rank = new Map(basket.admittedOrders.map((order, index) => [order.symbol, index]))
       const ranked = pending.toSorted((a, b) => {
+        if (observedF1) {
+          const aHedge = a.tag === 'F1_MEGA_HEDGE'
+          const bHedge = b.tag === 'F1_MEGA_HEDGE'
+          if (aHedge !== bHedge) return aHedge ? -1 : 1
+          const qualityDiff =
+            decisionsBySymbol[b.symbol]!.compositeQualityMicros - decisionsBySymbol[a.symbol]!.compositeQualityMicros
+          if (qualityDiff !== 0n) return qualityDiff > 0n ? 1 : -1
+          return (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
+        }
         if (!observedP2) return (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
         return Number(
           decisionsBySymbol[b.symbol]!.compositeQualityMicros - decisionsBySymbol[a.symbol]!.compositeQualityMicros,

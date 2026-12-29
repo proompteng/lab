@@ -3,6 +3,7 @@ import { Result } from 'effect'
 import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import { evaluateFundedF1PairEconomics } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import { JevContractError } from './contract'
 import { entryCapacity } from './entry-capacity'
 import type { reproduceJevCandidateObservation } from './observation'
@@ -128,6 +129,7 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       decisionsBySymbol,
       mode: 'STRICT_HEDGE_PRESERVING',
       equityMicros: capacity.equityMicros,
+      ...(held.size > 0 ? { reconciledFills: held } : {}),
     })
     for (const [symbol, reason] of Object.entries(final.droppedReasons)) rejected[symbol] ??= reason
     const rejectBasket = (reason: string): { funded: ObservedOpeningLeg[]; rejected: Record<string, string> } => {
@@ -193,7 +195,19 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       capacity.heldSymbols.size + funded.length > observation.protocol.maximumPositions
     )
       return rejectBasket('basket_capacity')
-    if (hedge !== null && funded.length > 0 && abs(net) >= abs(net - hedgeNet))
-      return rejectBasket('hedge_does_not_reduce_net')
+    if (hedge !== null && funded.length > 0) {
+      const hedgeOrder = final.admittedOrders.find((o) => o.symbol === hedge)
+      const dirOrder = final.admittedOrders.find((o) => o.symbol !== hedge)
+      const pairOk =
+        hedgeOrder !== undefined &&
+        dirOrder !== undefined &&
+        evaluateFundedF1PairEconomics({
+          hedgeSide: hedgeOrder.side,
+          dirSide: dirOrder.side,
+          hedgeNotionalMicros: abs(hedgeNet),
+          dirNotionalMicros: abs(net - hedgeNet),
+        }).admitted
+      if (!pairOk || abs(net) >= abs(net - hedgeNet)) return rejectBasket('hedge_does_not_reduce_net')
+    }
     return { funded, rejected }
   })
