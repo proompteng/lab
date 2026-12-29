@@ -63,6 +63,17 @@ describe('V60 held and reserved orders', () => {
       const split = capacity([half, { ...half, parentBrokerOrderId: 'second', brokerOrderId: 'second-stop' }])
       // Each separately executable stop reserves its own rounded exit fees.
       expect(split?.heldOpenRiskMicros).toBe(short ? 171_020_000n : 170_262_498n)
+      // Broker residuals can add up to whole shares while each exit settles separately.
+      // The two rounded proceeds (or cover debits) cost one more micro than a single combined fill.
+      const residuals = capacity([
+        { ...stop, filledQuantityAtoms: '49999999000' },
+        { ...stop, parentBrokerOrderId: 'second', brokerOrderId: 'second-stop', filledQuantityAtoms: '50000001000' },
+      ])
+      const marked = 10_000_000_000n
+      const settled = short
+        ? 5_085_500_102n + 5_085_499_899n + 20_000n - marked
+        : marked - (4_915_000_098n - 131_249n) - (4_914_999_901n - 131_248n)
+      expect(residuals?.heldOpenRiskMicros).toBe(settled)
 
       const { parentBrokerOrderId: _parent, ...ocoRoot } = profit
       for (const orders of [

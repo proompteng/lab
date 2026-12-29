@@ -35,37 +35,6 @@ const remaining = (order: ProtectionOrder) => {
   return filled < 0n ? 0n : BigInt(order.quantityAtoms) - filled
 }
 
-const conservativeHeldStopExitFeesMicros = (input: {
-  readonly protocol: JevProtocolMaterial
-  readonly symbol: string
-  readonly direction: 'LONG' | 'SHORT'
-  readonly feeAt: string
-  readonly quantityAtoms: bigint
-  readonly stopLimitPriceMicros: bigint
-}): bigint | null => {
-  if (input.quantityAtoms <= 0n || input.stopLimitPriceMicros <= 0n) return null
-  if (input.direction === 'LONG') {
-    const exit = jevExitLimitValue({
-      protocol: input.protocol,
-      symbol: input.symbol,
-      feeAt: input.feeAt,
-      quantityAtoms: input.quantityAtoms,
-      limitPriceMicros: input.stopLimitPriceMicros,
-    })
-    return Result.isSuccess(exit) ? exit.success.proceedsMicros - exit.success.conservativeNetMicros : null
-  }
-  const coverCost = shortCoverCostMicros({
-    protocol: input.protocol,
-    symbol: input.symbol,
-    feeAt: input.feeAt,
-    quantityAtoms: input.quantityAtoms,
-    priceMicros: input.stopLimitPriceMicros,
-  })
-  if (Result.isFailure(coverCost)) return null
-  const coverNotional = (input.quantityAtoms * input.stopLimitPriceMicros + quantityScale - 1n) / quantityScale
-  return coverCost.success > coverNotional ? coverCost.success - coverNotional : 0n
-}
-
 // Only exit legs belonging to an existing position can be removed from the
 // outstanding order book. A held stop needs its active profit sibling.
 const consumeProtection = (stop: ProtectionOrder, outstanding: Map<string, ProtectionOrder>) => {
@@ -108,7 +77,6 @@ const heldLoss = (
   const groups = new Set<string>()
   let covered = 0n
   let loss = 0n
-  let fees = 0n
   for (const stop of outstanding.values()) {
     if (stop.symbol !== position.symbol || stop.side !== side || stop.orderType !== OrderType.StopLimit) continue
     const group = stop.group ?? stop.brokerOrderId
@@ -127,20 +95,24 @@ const heldLoss = (
     if (limit <= 0n || trigger <= 0n || sign * (trigger - limit) < 0n || distance <= 0n) return null
     groups.add(group)
     covered += size
-    loss += size * distance
-    if (costs !== undefined) {
-      const exitFees = conservativeHeldStopExitFeesMicros({
-        ...costs,
-        symbol: stop.symbol,
-        direction: quantity > 0n ? 'LONG' : 'SHORT',
-        quantityAtoms: size,
-        stopLimitPriceMicros: limit,
-      })
-      if (exitFees === null) return null
-      fees += exitFees
+    if (costs === undefined) {
+      loss += size * distance
+      continue
+    }
+    // Each residual settles separately. Round its proceeds down or cover cost up
+    // before combining stops, but value the position at its mark only once.
+    const leg = { ...costs, symbol: stop.symbol, quantityAtoms: size }
+    if (quantity > 0n) {
+      const exit = jevExitLimitValue({ ...leg, limitPriceMicros: limit })
+      if (Result.isFailure(exit)) return null
+      loss += size * mark - exit.success.conservativeNetMicros * quantityScale
+    } else {
+      const cover = shortCoverCostMicros({ ...leg, priceMicros: limit })
+      if (Result.isFailure(cover)) return null
+      loss += cover.success * quantityScale - size * mark
     }
   }
-  return covered === absolute(quantity) ? divideUp(loss, quantityScale) + fees : null
+  return covered === absolute(quantity) ? divideUp(loss, quantityScale) : null
 }
 
 export const heldStopRisk = (
