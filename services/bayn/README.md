@@ -97,10 +97,22 @@ compare its lifetime with synchronous commit time, replication backlog and the v
 ## Weekly attribution
 
 The daily Jev scorecard binds the strategy protocol from verified decisions, including sessions without fills.
-The morning and rolling v59 policies share a sleeve name. The audit reads every Xenon no-trade decision and
-checks each against its recorded protocol. For v59 sessions, the audit also emits `xenonAttribution` covering
-matched-decision Jev filter outcomes (`VETO_ONLY` vs counterfactual `CONVICTION` on identical answers, usable vs
-unusable receipts, and basket-hedge drops), Opening/Morning-overlay/Rolling phase gross P&L with unhedged opening
+Use `sessions[].trading` for gross realized P&L, direct fill fees, posted cash debits and settlement status.
+`sessions[].netMicros` and the daily worker's `intraday.netRealizedMicros` deduct both fee types once.
+Cash belongs to the trading date even if it posts the next morning. Pending or awaited postings leave trading
+net null, not zero. An estimate is not a charge. Trading net excludes operating and inference costs.
+The live audit's session ledger shows the booked result so far, even when provisional.
+
+Compare `protocolCohorts` by full hash: several v59 policies share a sleeve. `settledNetMicros` covers only
+the settled sessions; `netRealizedMicros` requires the entire cohort. A mixed session cannot earn protocol credit.
+For Xenon, `byBasket` and `byPolicy` are two views of the same fills, not additive. Their `afterDirectFeesMicros`
+excludes unallocated session cash. A partial execution stays with its entry; a rebuy after flat starts a new
+leg. Basket minutes refer to the original signal window, not the retry time. Policy rows use the admission,
+risk and ranking recorded for that decision, never today's flags. Missing policy evidence stays unverified.
+
+The audit reads every Xenon no-trade decision and checks each against its recorded protocol. For v59 and v60
+sessions, `xenonAttribution` covers matched-decision Jev filter outcomes (counterfactual `CONVICTION` only for
+actual `VETO_ONLY` decisions, usable vs unusable receipts, and basket-hedge drops), Opening/Morning-overlay/Rolling phase gross P&L with unhedged opening
 legs, single-symbol concentration, entry order cancellations, and modeled session-date vs resumed 2027 TAF fees
 alongside unallocated posted/pending broker fees. In the opening conviction replay, `eligibleLegs` (pre-basket) and
 `admittedLegs` (post-basket) are reported separately alongside `vetoOnly`, `unfiltered`, stop-limit gap-through
@@ -112,7 +124,7 @@ qualification inputs. Jev requires a [registered forward assessment](src/system-
 prospective session boundaries, costs, risk, controls and statistical evidence.
 
 The daily worker schedules evening scorecard runs and fee refreshes under `BaynDailySleeves/daily`.
-For closed V59 trades, `positionGains` compares gross fills with full-size IEX bids for longs and asks for shorts.
+For closed v59 and v60 trades, `positionGains` compares booked gross P&L with full-size IEX bids for longs and asks for shorts.
 The broker mark, the quotes recorded on each `HOLD` and the archive are reported separately. Only the broker
 mark explains the account display. It has no depth and cannot trigger a reversal. The controller records each
 eligible position independently, including when another position determines the next wake. An absent observation

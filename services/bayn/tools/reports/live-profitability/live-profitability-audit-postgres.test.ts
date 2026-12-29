@@ -2259,8 +2259,8 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
     activeAdmitted: p2OnProj.jevEvaluations.filter((e) => e.activeAdmitted).length,
     activeRejected: 1,
     activeRejectionsByReason: { BOTH_CORE_UNCERTAIN: 1 },
-    counterfactualConvictionAdmitted: p2OnProj.jevEvaluations.filter((e) => e.convictionAdmitted).length,
-    counterfactualConvictionRejected: 1,
+    counterfactualConvictionAdmitted: 0,
+    counterfactualConvictionRejected: 0,
   })
 
   // 2) Sparse evidence on P2_MID ON: unreadable chart rejects and keeps CONVICTION admissionMode.
@@ -2288,6 +2288,7 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
   for (const offRow of [p2Off, p2UnrelatedFlag]) {
     const offProj = projectAuditDecisionRow(offRow.row, account, date)
     expect(offProj.verified).toBe(true)
+    expect(offProj.jevEvaluations.every((row) => row.xenonPolicy?.observedRanking === false)).toBe(true)
     expect(offProj.jevEvaluations.every((e) => e.admissionMode === 'VETO_ONLY')).toBe(true)
     expect(offProj.jevEvaluations.find((e) => e.symbol === offRow.weakSymbol)).toMatchObject({
       admissionMode: 'VETO_ONLY',
@@ -2325,13 +2326,37 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
 
   const mixedReport = await runReport(account, [f1On.row, p2On.row])
   const allMixedEvals = [...f1OnProj.jevEvaluations, ...p2OnProj.jevEvaluations]
+  expect(mixedReport.report.xenonAttribution?.byPolicy).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        policy: {
+          strategyProtocol: jevPrograms.JEV_V60.strategyProtocol,
+          admissionMode: 'VETO_ONLY',
+          riskMultiplier: 3,
+          observedRanking: false,
+        },
+        evaluations: f1OnProj.jevEvaluations.length,
+        fills: 0,
+      }),
+      expect.objectContaining({
+        policy: {
+          strategyProtocol: jevPrograms.JEV_V60.strategyProtocol,
+          admissionMode: 'CONVICTION',
+          riskMultiplier: 1,
+          observedRanking: false,
+        },
+        evaluations: p2OnProj.jevEvaluations.length,
+        fills: 0,
+      }),
+    ]),
+  )
   expect(mixedReport.report.xenonAttribution?.jevFilter).toMatchObject({
     activePolicy: 'MIXED',
     activeAdmitted: allMixedEvals.filter((e) => e.activeAdmitted).length,
     activeRejected: allMixedEvals.filter((e) => !e.activeAdmitted).length,
     activeRejectionsByReason: { BOTH_CORE_UNCERTAIN: 1 },
-    counterfactualConvictionAdmitted: allMixedEvals.filter((e) => e.convictionAdmitted).length,
-    counterfactualConvictionRejected: allMixedEvals.filter((e) => !e.convictionAdmitted).length,
+    counterfactualConvictionAdmitted: f1OnProj.jevEvaluations.filter((e) => e.convictionAdmitted).length,
+    counterfactualConvictionRejected: f1OnProj.jevEvaluations.filter((e) => !e.convictionAdmitted).length,
   })
 
   // 5) Malformed rows (tampered flag or non-boolean flag) fail closed.
@@ -2925,6 +2950,7 @@ const buildXenonAuditTestHarness = async (defaults?: {
     const decisionAudit = extractXenonSystemOneDecisionAudit(
       built.doc.bindings.cycleId,
       built.doc.contentHash,
+      built.doc.bindings.strategyProtocolHash,
       built.target,
       built.doc.dispatchable,
       built.doc.targetPlan.status,
@@ -3013,6 +3039,14 @@ test('audits JEV_V60 ON (3x), JEV_V60 OFF (1x), and JEV_V59 guard end-to-end wit
       seedHex: '1',
     },
     {
+      label: 'V60 observed ranking',
+      sleeve: 'JEV_V60' as const,
+      protocolDoc: h.candidateJevProtocolV60Document,
+      protocolHash: jevPrograms.JEV_V60.strategyProtocol,
+      featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
+      seedHex: '5',
+    },
+    {
       label: 'V60 OFF (explicit)',
       sleeve: 'JEV_V60' as const,
       protocolDoc: h.candidateJevProtocolV60Document,
@@ -3057,6 +3091,13 @@ test('audits JEV_V60 ON (3x), JEV_V60 OFF (1x), and JEV_V59 guard end-to-end wit
     expect(entry.riskExpiresAt).toBeDefined()
     expect(proj.jevEvaluations.length).toBeGreaterThanOrEqual(2)
     const expectedAdmissionMode = c.sleeve === 'JEV_V60' ? 'CONVICTION' : 'VETO_ONLY'
+    const policy = {
+      strategyProtocol: c.protocolHash,
+      admissionMode: expectedAdmissionMode,
+      riskMultiplier: c.featureFlags?.xenonTripleRisk === true ? 3 : 1,
+      observedRanking: c.featureFlags?.xenonObservedRanking === true,
+    }
+    expect(entry).toMatchObject({ xenonPolicy: policy, originatingMinute: 90 })
     expect(proj.jevEvaluations.every((e) => e.admissionMode === expectedAdmissionMode)).toBe(true)
     qtyByLabel.set(c.label, BigInt(entry.quantityAtoms))
 
@@ -3065,6 +3106,13 @@ test('audits JEV_V60 ON (3x), JEV_V60 OFF (1x), and JEV_V59 guard end-to-end wit
     expect(out.report.bySleeve.map((row) => row.sleeve)).toEqual([c.sleeve])
     expect((out.report.byTag ?? []).length).toBeGreaterThan(0)
     expect(out.report.xenonAttribution?.jevFilter?.activePolicy).toBe(expectedAdmissionMode)
+    expect(out.report.xenonAttribution?.byBasket).toMatchObject([
+      { family: 'P2_MID', originatingMinute: 90, policy, entryKind: 'NO_FILL', entries: 1, fills: 0 },
+    ])
+    expect(out.report.xenonAttribution?.byPolicy).toMatchObject([
+      { policy, evaluations: proj.jevEvaluations.length, entries: 1, fills: 0, grossRealizedMicros: '0' },
+    ])
+    expect(out.markdown).toContain(expectedAdmissionMode)
     expect(out.report.executionLatency).toBeDefined()
     expect(out.markdown).toContain(c.sleeve)
     expect(out.markdown).toContain('### Xenon Matched-Decision Attribution')
@@ -3497,6 +3545,7 @@ test('preserves v59 baseline, fences 3x sizing strictly to V60, and ignores V60 
   const vetoTriple = await h.makeRow({ minute: 90, seedHex: '7', vetoSymbols: baseSymbols, featureFlags: tripleFlags })
   const vetoBaseProj = projectAuditDecisionRow(vetoBase.row, vetoBase.account, h.date)
   const vetoTripleProj = projectAuditDecisionRow(vetoTriple.row, vetoTriple.account, h.date)
+  expect(vetoTripleProj.jevEvaluations.every((row) => row.xenonPolicy?.riskMultiplier === 1)).toBe(true)
   const baseSkip = vetoBaseProj.skippedEntries.find((e) => e.symbol === s1)!
   const tripleSkip = vetoTripleProj.skippedEntries.find((e) => e.symbol === s1)!
   const triplePlannerOrder = Result.getOrThrow(
