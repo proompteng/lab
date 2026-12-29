@@ -665,7 +665,6 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const iwmIdx = symbols.findIndex((s) => s.symbol === 'IWM')
     const aaplIdx = symbols.findIndex((s) => s.symbol === 'AAPL')
     const amznIdx = symbols.findIndex((s) => s.symbol === 'AMZN')
-    // AMD has netRet30 = 15 - 4 = 11bp -> 11 / 240 = 0.0458 < minVolNormNetSignal (0.05) -> MUST be rejected even with NaN/0/neg atr!
     badAtr[amdIdx] = Number.NaN
     badAtr[qqqIdx] = -50
     badAtr[aaplIdx] = Number.POSITIVE_INFINITY
@@ -690,15 +689,126 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // Non-positive/non-finite QQQ ATR is reported as null rather than -50
     expect(sel.rqBenchmarkAtr10Bps).toBeNull()
     expect(sel.side).toBe(1)
-    // AMD must NOT bypass minVolNormNetSignal via NaN atr; NVDA/AVGO rejected for non-finite pathEfficiency
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AAPL')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMZN')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('NVDA')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AVGO')
     expect(sel.coreLegs.map((c) => c.sym)).toContain('MSFT')
+    expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     for (const leg of [...sel.coreLegs, ...sel.etfLegs]) {
       expect(Number.isFinite(leg.score)).toBe(true)
       expect(leg.score).toBeGreaterThan(0)
     }
+  })
+
+  test('rejects missing volatility and sparse paths instead of scoring them as average', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 15,
+        ret30Bps: {
+          QQQ: dir * 30,
+          AMD: dir * 110,
+          NVDA: dir * 105,
+          AVGO: dir * 100,
+          SMH: dir * 90,
+          INTC: dir * 70,
+          MSFT: dir * 95,
+          AAPL: dir * 85,
+          AMZN: dir * 65,
+        },
+        stats: { AMD: makeStats({ pathEfficiency: null, retRecentBps: null, windowVwap: null }) },
+      })
+      const invalidAtr = new Map([
+        ['NVDA', 0],
+        ['AVGO', -50],
+        ['SMH', Number.POSITIVE_INFINITY],
+        ['MSFT', Number.NaN],
+        ['AAPL', 0],
+      ])
+      const sel = selectObservedP2Candidates({
+        ...s,
+        policy,
+        symbols,
+        atr: symbols.map(({ symbol }, i) => invalidAtr.get(symbol) ?? s.atr[i]!),
+        observed: s,
+      })
+      expect(sel.side).toBe(dir)
+      expect(sel.coreLegs.map((c) => c.sym)).toEqual(['INTC', 'AMZN'])
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+    }
+  })
+
+  test('uses current, well-covered session ranges for P2 sizing and feature inputs, never a synthetic 240', () => {
+    const s = baseScenario({
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 110, AVGO: 100, INTC: 70, AAPL: 90, MSFT: 65, NVDA: 60 },
+    })
+    const planner = s.makePlanner()
+    const ranges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => {
+        if (day === 9 && ['AMD', 'AAPL', 'QQQ'].includes(symbol)) return 0
+        if (symbol === 'AVGO' && day < 6) return Number.NaN
+        if (symbol === 'NVDA' && day < 4) return 0
+        return 400
+      }),
+    )
+    const run = (histRanges: number[][], pinnedSymbols?: Set<string>) => {
+      planner.importHistory({ ...planner.exportHistory(), histRanges })
+      return planner.onBar(180, {
+        ...s,
+        totalMinutes: 390,
+        positions: [],
+        rollingEntry: true,
+        observedRanking: s,
+        ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+      })
+    }
+    const orders = run(ranges)
+    expect(orders.map((o) => o.symbol)).toEqual(['INTC', 'MSFT', 'IWM'])
+    const metrics = planner.exportSignalMetrics()
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('NVDA')]).toBe(400)
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBeNaN()
+    expect(metrics.volScale).toBe(0.625)
+    expect(run(ranges, new Set(['AMD'])).map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+    expect(run([])).toEqual([])
+    expect(run(ranges.slice(-1))).toEqual([])
+  })
+
+  test('requires enough distinct approved, well-observed bars for breadth, not executable quotes on every peer', () => {
+    const s = baseScenario({
+      ret30Bps: { QQQ: 30, AMD: 80, MSFT: 70, INTC: 20 },
+      stats: {
+        AAPL: makeStats({ pathEfficiency: null }),
+        COHR: makeStats({ retRecentBps: Number.NaN }),
+        MRVL: makeStats({ windowVwap: 0 }),
+      },
+      quotes: { INTC: null, NVDA: { ...makeQuote(100.15, 2), midPrice: 101 }, AVGO: makeQuote(101, 2) },
+    })
+    const visible = new Set(['QQQ', 'AMD', 'MSFT', 'AAPL', 'COHR', 'MRVL', 'NVDA', 'AVGO', 'TSLA'])
+    const select = () =>
+      selectObservedP2Candidates({
+        ...s,
+        policy,
+        symbols: symbols.map((meta) => (meta.symbol === 'TSLA' ? { ...meta, symbol: 'SPY' } : meta)),
+        valM: symbols.map((meta) => visible.has(meta.symbol)),
+        observed: s,
+      })
+    expect(select().side).toBeNull()
+    visible.add('INTC')
+    expect(select().side).toBe(1)
+    expect(select().coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+  })
+
+  test('keeps 10-day and 30-minute volume separate when breaking benchmark spread ties', () => {
+    const s = baseScenario({
+      ret30Bps: { QQQ: 30, IWM: 40 },
+      stats: { IWM: makeStats({ windowDollarVolumeUsd: 50_000_000 }) },
+    })
+    const dvol: number[] = [...s.dvol]
+    dvol[v52CandidateSymbols.indexOf('QQQ')] = 10_000_000
+    dvol[v52CandidateSymbols.indexOf('IWM')] = Number.NaN
+    const sel = selectObservedP2Candidates({ ...s, policy, symbols, observed: s, dvol })
+    expect(sel.rqBps).toBeCloseTo(30, 6)
   })
 
   test('passes actual computed direction to eligibleCandidate before ranking and replaces blocked cluster leaders', () => {
