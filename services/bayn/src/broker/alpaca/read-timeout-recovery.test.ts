@@ -1341,7 +1341,7 @@ describe('order-history 3-attempt header retry and isolated pool rotation', () =
     )
   })
 
-  test('fast 503 on attempt 1 plus 8s stall on attempt 2 still allows attempt 3 within 23s header budget', async () => {
+  test('fast 503 on attempt 1 plus 5s primary stall on attempt 2 still allows isolated attempt 3 within 23s header budget', async () => {
     const { client, stats } = makeScriptedClient([
       resp({ afterMs: 100, status: 503, body: err503 }),
       stall(),

@@ -4539,4 +4539,204 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       failure: { cause: { failure: { reason: 'HistoryChanged' } } },
     })
   })
+
+  test('includes replaced-stop orderById reads and exact fill page reads in bracket-slide quota estimate', async () => {
+    const baseTemplate = observedBrokerSnapshotFixture(
+      accountId,
+      '2026-12-28T20:01:27.000Z',
+      '2026-12-28T20:01:25.000Z',
+    ).snapshot.history
+    const baseOrder = baseTemplate.orders.rows[0]!.value
+    const baseFill = baseTemplate.fills[0]!.value
+    const parentId = 'slide-bracket-parent'
+    const fillQuantityAtoms = baseOrder.filledQuantityAtoms
+    const {
+      filledAt: _ignoredFilledAt,
+      filledAveragePriceMicros: _ignoredFillPrice,
+      ...orderWithoutFillMeta
+    } = baseOrder
+    const profitLeg: Order = {
+      ...orderWithoutFillMeta,
+      brokerOrderId: 'slide-profit-1',
+      clientOrderId: 'slide-profit-1-client',
+      parentBrokerOrderId: parentId,
+      orderClass: OrderClass.Bracket,
+      orderType: OrderType.Limit,
+      side: OrderSide.Sell,
+      status: OrderStatus.Canceled,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: fillQuantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: '205000000',
+      submittedAt: '2026-12-28T20:01:25.000Z',
+      updatedAt: '2026-12-28T20:01:26.000Z',
+    }
+    const stopLeg: Order = {
+      ...profitLeg,
+      brokerOrderId: 'slide-stop-1',
+      clientOrderId: 'slide-stop-1-client',
+      orderType: OrderType.StopLimit,
+      replaces: 'slide-stop-0',
+      stopPriceMicros: '199000000',
+      limitPriceMicros: '198800000',
+    }
+    const { parentBrokerOrderId: _ignoredParent, replaces: _ignoredReplaces, ...priorStopBase } = stopLeg
+    const priorStop: Order = {
+      ...priorStopBase,
+      brokerOrderId: 'slide-stop-0',
+      clientOrderId: 'slide-stop-0-client',
+      status: OrderStatus.Replaced,
+      replacedBy: stopLeg.brokerOrderId,
+      replacedAt: '2026-12-28T20:01:25.000Z',
+      stopPriceMicros: '198000000',
+      limitPriceMicros: '197800000',
+    }
+    const bracketParent: Order = {
+      ...baseOrder,
+      brokerOrderId: parentId,
+      clientOrderId: 'slide-bracket-parent-client',
+      orderClass: OrderClass.Bracket,
+      timeInForce: TimeInForce.Day,
+      submittedAt: '2026-12-28T20:01:24.592Z',
+      updatedAt: '2026-12-28T20:01:26.475Z',
+      filledAt: '2026-12-28T20:01:26.474Z',
+      legs: [profitLeg, stopLeg],
+    }
+    const fill1: FillActivity = {
+      ...baseFill,
+      activityId: 'slide-fill-1',
+      brokerOrderId: parentId,
+      quantityAtoms: (BigInt(fillQuantityAtoms) / 2n).toString(),
+      transactionTime: '2026-12-28T20:01:26.470Z',
+    }
+    const fill2: FillActivity = {
+      ...baseFill,
+      activityId: 'slide-fill-2',
+      brokerOrderId: parentId,
+      quantityAtoms: (BigInt(fillQuantityAtoms) - BigInt(fill1.quantityAtoms)).toString(),
+      transactionTime: '2026-12-28T20:01:26.474Z',
+    }
+    const feeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'streamed-fee-stop-slide',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-12-28' },
+      }),
+    ).key
+    const fees: FeeActivity[] = [{ accountId, activityId: 'fee-1', date: '2026-12-28', netAmountMicros: '-10000' }]
+    const feeCounts = new Map([[feeKey, 1]])
+
+    const runScenario = (opts: {
+      readonly withActivityFees?: boolean
+      readonly splitFillPages?: boolean
+      readonly canSlide: boolean
+    }) => {
+      const orders: Order[] = []
+      const fills: readonly FillActivity[] = opts.splitFillPages
+        ? [fill1, fill2]
+        : [{ ...fill1, quantityAtoms: fillQuantityAtoms }]
+      let allHistoryReads = 0
+      const canSlideEstimates: number[] = []
+      const source = fixture({
+        orders,
+        openOrders: [],
+        fills,
+        fees: opts.withActivityFees ? fees : [],
+        orderById: (id) => {
+          if (id === priorStop.brokerOrderId) return priorStop
+          throw new Error(`unexpected order lookup: ${id}`)
+        },
+      })
+      const read: BrokerReadShape = {
+        ...source.read,
+        ...(opts.withActivityFees
+          ? {
+              accountActivity: currentUtcInstant.pipe(
+                Effect.map((observedAt) => ({
+                  version: 'act-v1',
+                  feeVersion: 'fee-v1',
+                  sessionEvidence: 'stable-session',
+                  fills: fills.map((value) => ({
+                    value,
+                    evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                  })),
+                  feeCounts,
+                  evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+                })),
+              ),
+            }
+          : {}),
+        ...(opts.splitFillPages
+          ? {
+              fillActivities: (query) =>
+                currentUtcInstant.pipe(
+                  Effect.map((observedAt) => {
+                    const page =
+                      query?.pageToken === undefined
+                        ? { items: [fill1], nextPageToken: fill1.activityId }
+                        : { items: [fill2] }
+                    return {
+                      value: page,
+                      evidence: {
+                        requestId: `fills-${query?.pageToken ?? 'head'}`,
+                        status: 200,
+                        contentHash: Result.getOrThrow(canonicalHashV1Result(page)),
+                        observedAt,
+                      },
+                    }
+                  }),
+                ),
+            }
+          : {}),
+        orders: (query) => {
+          if (query?.status === OrderCollection.All && query.until !== undefined) {
+            orders.length = 0
+            if (allHistoryReads > 0) orders.push(bracketParent)
+            allHistoryReads += 1
+          }
+          return source.read.orders(query)
+        },
+      }
+      return run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-12-28T20:01:27.000Z'))
+          const capture = yield* makeBrokerObservationCapture()
+          const result = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000, {
+            canSlideHistory: (estimatedAdditionalReads) =>
+              Effect.sync(() => {
+                canSlideEstimates.push(estimatedAdditionalReads)
+                return opts.canSlide
+              }),
+          }).pipe(Effect.result)
+          return {
+            result,
+            canSlideEstimates,
+            allHistoryReads,
+            orderByIdCalls: source.calls.filter((c) => c === `order:${priorStop.brokerOrderId}`).length,
+          }
+        }),
+      )
+    }
+
+    // With ready activity stream: 3 bracket + 1 order page + 1 replaced-stop orderById = 5.
+    const withStream = await runScenario({ withActivityFees: true, canSlide: true })
+    expect(withStream.result).toMatchObject({ _tag: 'Success' })
+    expect(withStream.canSlideEstimates).toEqual([5])
+    expect(withStream.orderByIdCalls).toBe(2)
+
+    // Without ready activity stream: 3 bracket + 1 order page + 1 orderById + 1 fill page + 1 fee page = 7.
+    const withoutStream = await runScenario({ canSlide: false })
+    expect(withoutStream.canSlideEstimates).toEqual([7])
+    expect(withoutStream.orderByIdCalls).toBe(1)
+
+    // With two short fill pages: uses exact fill page count (2) rather than floor(2 / 100) + 1 (1) => 8.
+    const twoFillPages = await runScenario({ splitFillPages: true, canSlide: true })
+    expect(twoFillPages.result).toMatchObject({ _tag: 'Success' })
+    expect(twoFillPages.canSlideEstimates).toEqual([8])
+    expect(twoFillPages.allHistoryReads).toBe(3)
+    expect(twoFillPages.orderByIdCalls).toBe(2)
+  })
 })

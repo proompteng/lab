@@ -417,6 +417,7 @@ const readOrderPages = (
   {
     readonly history: OrderRead
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
+    readonly missingPredecessorReads: number
   },
   BrokerReadError | ReconciliationError
 > =>
@@ -534,13 +535,15 @@ const readOrderPages = (
         }),
       ),
     )
-    for (const prior of yield* readMissingStopPredecessors(rows, ids, read.orderById)) {
+    const missingPredecessors = yield* readMissingStopPredecessors(rows, ids, read.orderById)
+    for (const prior of missingPredecessors) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
     }
     return {
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },
+      missingPredecessorReads: missingPredecessors.length,
     }
   })
 
@@ -548,7 +551,11 @@ const readFillPages = (
   read: BrokerReadShape,
   until: string,
 ): Effect.Effect<
-  { readonly rows: readonly Observed<FillActivity>[]; readonly recentFills: ReadResult<FillActivityPage> },
+  {
+    readonly rows: readonly Observed<FillActivity>[]
+    readonly recentFills: ReadResult<FillActivityPage>
+    readonly pageReads: number
+  },
   BrokerReadError | ReconciliationError
 > =>
   Effect.gen(function* () {
@@ -556,7 +563,9 @@ const readFillPages = (
     const rows: Observed<FillActivity>[] = []
     const ids = new Set<string>()
     let cursor: string | undefined
+    let pageReads = 0
     while (true) {
+      pageReads += 1
       const page = yield* read.fillActivities({
         direction: SortDirection.Ascending,
         pageSize,
@@ -577,6 +586,7 @@ const readFillPages = (
               latest === undefined ? { items: [] } : { items: [latest.value], nextPageToken: latest.value.activityId },
             evidence: latest?.evidence ?? page.evidence,
           },
+          pageReads,
         }
       }
       cursor = validated.nextCursor
@@ -682,6 +692,7 @@ const readHistory = (
                 Effect.map(({ cut, fees, pendingCashFeeCount }) => ({
                   fills: {
                     rows: cut.fills,
+                    pageReads: 0,
                     recentFills: {
                       value: { items: cut.fills.slice(-1).map(({ value }) => value) },
                       evidence: cut.evidence,
@@ -699,6 +710,8 @@ const readHistory = (
       recentOrders: orders.recentOrders,
       recentFills: fills.recentFills,
       pendingCashFeeCount,
+      missingPredecessorReads: orders.missingPredecessorReads,
+      fillPageReads: fills.pageReads,
     })),
   )
 
@@ -901,12 +914,10 @@ export function readBrokerSnapshotOnce(
       (readOpenOrders === undefined ? 2 : 3) +
       pages.orders.length +
       1 +
+      after.missingPredecessorReads +
       (paperActivities?._tag === 'Complete'
         ? 0
-        : Math.floor(after.history.fills.length / fillsPageSize) +
-          1 +
-          Math.floor(after.history.fees.length / fillsPageSize) +
-          1)
+        : after.fillPageReads + Math.floor(after.history.fees.length / fillsPageSize) + 1)
     if (!canSlide || !(yield* canSlideHistory(estimatedSlideReads))) return yield* stable.failure
     // A fresh post-mutation cut can read pre-convergence history before the bracket and converged
     // history after it. Allow at most one slide while the caller confirms the ticket is unfenced.
