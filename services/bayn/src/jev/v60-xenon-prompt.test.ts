@@ -3,6 +3,7 @@ import { Result } from 'effect'
 
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
+import { observedMarketForCandidate } from './xenon-observed-market'
 import { prepareJevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
@@ -64,35 +65,34 @@ const renderedChart = Result.getOrThrow(
 const samplePngBase64 = renderedChart.dataBase64
 const samplePngHash = renderedChart.pngHash
 
+const missingObserved = observedMarketForCandidate({
+  technical: undefined,
+  symbol: 'NVDA',
+  windowEndMs: 60_000,
+  observedAtMs: 60_000,
+  lastBarAtMs: 0,
+  lastCloseMicros: 100_000_000n,
+  hasMinuteGaps: true,
+})
 const alignedLongObserved = {
+  ...missingObserved,
   minuteBars: 'COMPLETE',
+  technicalAvailability: 'PARTIAL_WARMING',
   closeVsFiveMinuteVwap: 'ABOVE',
-  closeVsBollingerBands: 'INSIDE',
+  closeVsBollingerBands: 'UPPER_HALF',
   fastVsSlowEma: 'ABOVE',
   macdVsSignal: 'ABOVE',
 } as const
-
 const adverseLongObserved = {
-  minuteBars: 'COMPLETE',
+  ...alignedLongObserved,
   closeVsFiveMinuteVwap: 'BELOW',
-  closeVsBollingerBands: 'BELOW',
+  closeVsBollingerBands: 'BELOW_LOWER',
   fastVsSlowEma: 'BELOW',
   macdVsSignal: 'BELOW',
 } as const
-
 const mixedObserved = {
-  minuteBars: 'COMPLETE',
-  closeVsFiveMinuteVwap: 'ABOVE',
-  closeVsBollingerBands: 'INSIDE',
+  ...alignedLongObserved,
   fastVsSlowEma: 'BELOW',
-  macdVsSignal: 'UNAVAILABLE',
-} as const
-
-const missingObserved = {
-  minuteBars: 'GAPS',
-  closeVsFiveMinuteVwap: 'UNAVAILABLE',
-  closeVsBollingerBands: 'UNAVAILABLE',
-  fastVsSlowEma: 'UNAVAILABLE',
   macdVsSignal: 'UNAVAILABLE',
 } as const
 
@@ -501,10 +501,10 @@ describe('V60 Xenon System One question set', () => {
     expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(forgedV60Input))).toBe(true)
   })
 
-  test('preserves all deployed V59 hashes and leaves V60 equityPolicyHash untouched for parent binding', () => {
+  test('pins the executable V60 policy and preserves deployed V59 identities', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
-    expect(v60EquityPolicyHash).toBe('0322b0522f28b6f8650d7a309367d5563939147a588918e1319c40fc98bc42bc')
+    expect(v60EquityPolicyHash).toBe('5845dbd8e1d26194ef1cc22a4309a5c0e34a6ffc97e223a7a386658f8387b056')
   })
 })

@@ -527,7 +527,7 @@ describe('compact Jev request, lint, byte overhead, and hash preservation', () =
   test('marketContext changes serialized request bytes, stays under 300 extra bytes, passes lint, and preserves hashes', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
-    expect(v60EquityPolicyHash).toBe('0322b0522f28b6f8650d7a309367d5563939147a588918e1319c40fc98bc42bc')
+    expect(v60EquityPolicyHash).toBe('5845dbd8e1d26194ef1cc22a4309a5c0e34a6ffc97e223a7a386658f8387b056')
 
     const baseFeatures = makeFeatures()
     const baselineCompact = Result.getOrThrow(
