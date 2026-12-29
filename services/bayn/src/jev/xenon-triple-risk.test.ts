@@ -650,8 +650,16 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
   test('1-leg SHORT at 3x scales shares ~3x when buying power suffices and clips cleanly under tight collateral', async () => {
     const plenty = makeScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
-    const batch1x = await buildBatchResultForFixture(plenty, 1)
-    const batch3x = await buildBatchResultForFixture(plenty, 3)
+    const plan3x = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(plenty.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const dirs3x = plan3x.fullOriginatingOrders.filter(
+      (o) => o.action === 'ENTER' && o.tag.startsWith('F1_') && o.tag !== 'F1_MEGA_HEDGE',
+    )
+    // Affordable 2-leg F1 basket (veto 2 directional legs) stays unclipped at exact 3x.
+    const vetoTwoDirs = new Set(dirs3x.slice(0, 2).map((o) => o.symbol))
+    const batch1x = await buildBatchResultForFixture(plenty, 1, vetoTwoDirs)
+    const batch3x = await buildBatchResultForFixture(plenty, 3, vetoTwoDirs)
 
     const target1x = Result.getOrThrow(
       decideJevEntry({
@@ -673,7 +681,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       ),
     )
     const symbol = target3x.selectedSymbols[0]!
-    expect(target3x.targetWeights[symbol]!).toBeLessThan(-1.0)
+    expect(target3x.targetWeights[symbol]!).toBeLessThan(target1x.targetWeights[symbol]! * 2.5)
     const pricing1x = plenty.makePricingSnapshot(
       target1x.selectedSymbols,
       new Date(Date.parse(batch1x.decidedAt) + 10).toISOString(),
@@ -693,7 +701,33 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     const doc3x = await buildAndDecodeExecutionDoc(plenty, compiled3x)
     expect(doc3x.dispatchable).toBe(true)
 
-    // Tight buying power ($93k BP -> max $62k short notional at 150% Reg-T collateral) clips 3x cleanly.
+    // Full 4-leg F1 basket proportionally clips Leg 1 below raw 3x to fit $278,717 / $372k BP.
+    const fullBatch3x = await buildBatchResultForFixture(plenty, 3)
+    const fullTarget3x = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: plenty.observation.payload,
+          batchPlan: fullBatch3x.plan,
+          batchResult: fullBatch3x.batchResult,
+          decidedAt: fullBatch3x.decidedAt,
+        },
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    const fullPricing3x = plenty.makePricingSnapshot(
+      fullTarget3x.selectedSymbols,
+      new Date(Date.parse(fullBatch3x.decidedAt) + 10).toISOString(),
+    )
+    const fullCompiled3x = Result.getOrThrow(
+      compileJevEntry(fullTarget3x, plenty.snapshot, fullPricing3x, { featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const fullF1Shares = BigInt(fullCompiled3x.maximumSellQuantityAtoms[symbol]!) / quantityScale
+    const rawHedge3x = plan3x.fullOriginatingOrders.find((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')!
+    const rawHedgeShares3x = rawHedge3x.action === 'ENTER' ? rawHedge3x.notionalMicros / 99_980_000n : 0n
+    expect(fullF1Shares).toBeGreaterThan(0n)
+    expect(fullF1Shares).toBeLessThan(rawHedgeShares3x)
+
+    // Tight buying power ($93k BP -> max $62k short notional at 150% Reg-T collateral) clips 4-leg F1 further.
     const tight = makeScaleFixture({
       minute: 1,
       shortAllowed: true,
@@ -720,8 +754,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       compileJevEntry(tightTarget3x, tight.snapshot, tightPricing3x, { featureFlags: TRIPLE_RISK_FLAGS }),
     )
     const tightShares = BigInt(tightCompiled3x.maximumSellQuantityAtoms[symbol]!) / quantityScale
-    expect(tightShares).toBeGreaterThan(shares1x)
-    expect(tightShares).toBeLessThan(shares3x)
+    expect(tightShares).toBeGreaterThan(0n)
+    expect(tightShares).toBeLessThan(fullF1Shares)
   })
 
   test('F1 hedge rescales proportionally once at 3x when a directional leg is vetoed', async () => {
@@ -742,7 +776,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(hedge3x.notionalUsd).toBeCloseTo(hedge1x.notionalUsd * 3, 1)
     expect(dirs3x.length).toBeGreaterThanOrEqual(2)
 
-    // Veto one directional leg using a genuine V59 response and verify the hedge rescales cleanly at 3x (never 9x).
+    // Veto one directional leg (3 surviving legs > $278,717): hedge rescales post-veto AND clips proportionally to fit $278,717.
     const vetoedDir = dirs3x[0]!
     const batch3xVeto = await buildBatchResultForFixture(fixture, 3, new Set([vetoedDir.symbol]))
     const target3xVeto = Result.getOrThrow(
@@ -767,11 +801,36 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     const totalDir3x = dirs3x.reduce((s, o) => s + (o.action === 'ENTER' ? o.notionalMicros : 0n), 0n)
     const remainingDir3x = totalDir3x - (vetoedDir.action === 'ENTER' ? vetoedDir.notionalMicros : 0n)
     const expectedHedge3x = (hedge3x.notionalMicros * remainingDir3x) / totalDir3x
-    // Within 1 share rounding tolerance, and strictly below unscaled 3x hedge.
-    expect(hedgeNotional).toBeLessThan(hedge3x.notionalMicros)
-    expect(hedgeNotional).toBeGreaterThan(expectedHedge3x - hedgeEntryMicros * 2n)
-    expect(hedgeNotional).toBeLessThanOrEqual(expectedHedge3x + hedgeEntryMicros * 2n)
+    const expectedClippedHedge3x =
+      (expectedHedge3x * 278_717_000_000n) / (expectedHedge3x + remainingDir3x)
+    expect(hedgeNotional).toBeLessThan(expectedHedge3x)
+    expect(hedgeNotional).toBeGreaterThan(expectedClippedHedge3x - hedgeEntryMicros * 2n)
+    expect(hedgeNotional).toBeLessThanOrEqual(expectedClippedHedge3x + hedgeEntryMicros * 2n)
     expect(hedgeNotional).toBeGreaterThan(hedge1x.notionalMicros)
+
+    // Veto two directional legs (2 surviving legs <= $278,717): hedge rescales cleanly with zero extra clipping.
+    const vetoTwo = new Set(dirs3x.slice(0, 2).map((o) => o.symbol))
+    const batch3xTwoVeto = await buildBatchResultForFixture(fixture, 3, vetoTwo)
+    const target3xTwoVeto = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: fixture.observation.payload,
+          batchPlan: batch3xTwoVeto.plan,
+          batchResult: batch3xTwoVeto.batchResult,
+          decidedAt: batch3xTwoVeto.decidedAt,
+        },
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(target3xTwoVeto.selectedSymbols).toEqual([hedge3x.symbol])
+    const hedge2Plan = target3xTwoVeto.exitPolicy.plans[hedge3x.symbol]!
+    const hedge2Notional = (BigInt(hedge2Plan.maximumQuantityAtoms) / quantityScale) * hedgeEntryMicros
+    const remainingDir2 = dirs3x
+      .slice(2)
+      .reduce((s, o) => s + (o.action === 'ENTER' ? o.notionalMicros : 0n), 0n)
+    const expectedHedge2 = (hedge3x.notionalMicros * remainingDir2) / totalDir3x
+    expect(hedge2Notional).toBeGreaterThan(expectedHedge2 - hedgeEntryMicros * 2n)
+    expect(hedge2Notional).toBeLessThanOrEqual(expectedHedge2 + hedgeEntryMicros * 2n)
   })
 
   test('2-leg concurrent disjoint basket passes at full 3x when open risk fits and clips when headroom is tighter', async () => {
@@ -780,6 +839,9 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       evaluateXenonPlanWithFullBasket(base.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
     )
     const hedge3x = plan3x.fullOriginatingOrders.find((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')!
+    const dirs3x = plan3x.fullOriginatingOrders.filter(
+      (o) => o.action === 'ENTER' && o.tag.startsWith('F1_') && o.tag !== 'F1_MEGA_HEDGE',
+    )
     expect(hedge3x.action).toBe('ENTER')
     // A funded short hedge no longer consumes the V7 aggregate budget.
     const leg1QtyAtoms = (1080n * quantityScale).toString()
@@ -829,15 +891,41 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(doc2.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
     const plannedLeg2Shares = BigInt(doc2.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
     expect(plannedLeg2Shares).toBe(leg2Shares)
-    expect(plannedLeg2Shares).toBe(1076n)
+    // All 3 remaining directional legs share $170.5k remaining gross proportionally.
+    expect(plannedLeg2Shares).toBe(529n)
 
-    // A higher prior peak leaves only $3,000 of drawdown room, including the hedge.
+    // When 2 other directional legs are vetoed, the single remaining directional leg fits unclipped at 1076n shares.
+    const otherTwoDirs = new Set(dirs3x.filter((o) => o.symbol !== leg2Sym).slice(0, 2).map((o) => o.symbol))
+    const batch2Affordable = await buildBatchResultForFixture(fixture2, 3, otherTwoDirs)
+    const target2Affordable = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: fixture2.observation.payload,
+          batchPlan: batch2Affordable.plan,
+          batchResult: batch2Affordable.batchResult,
+          decidedAt: batch2Affordable.decidedAt,
+        },
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    const affordableSym = target2Affordable.selectedSymbols[0]!
+    const pricing2Affordable = fixture2.makePricingSnapshot(
+      target2Affordable.selectedSymbols,
+      new Date(Date.parse(batch2Affordable.decidedAt) + 10).toISOString(),
+    )
+    const compiled2Affordable = Result.getOrThrow(
+      compileJevEntry(target2Affordable, fixture2.snapshot, pricing2Affordable, { featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const affordableShares = BigInt(compiled2Affordable.maximumBuyQuantityAtoms[affordableSym]!) / quantityScale
+    expect(affordableShares).toBe(1076n)
+
+    // A higher prior peak leaves only $3,000 of drawdown room, including the hedge, clipping the unclipped 1076n leg.
     const constrainedPeak = (BigInt(fixture2.portfolio.brokerState.account.equityMicros) + 13_867_370_000n).toString()
-    const limited = await buildAndDecodeExecutionDoc(fixture2, compiled2, constrainedPeak)
+    const limited = await buildAndDecodeExecutionDoc(fixture2, compiled2Affordable, constrainedPeak)
     expect(limited.dispatchable).toBe(true)
     const limitedShares = BigInt(limited.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
     expect(limitedShares).toBeGreaterThan(0n)
-    expect(limitedShares).toBeLessThan(plannedLeg2Shares)
+    expect(limitedShares).toBeLessThan(affordableShares)
 
     // Independently stress the 1,125 bp aggregate limit with a wider held stop.
     const fixtureTight = makeScaleFixture({
