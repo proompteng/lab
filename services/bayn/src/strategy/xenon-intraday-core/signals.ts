@@ -6,6 +6,7 @@ import {
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
+  type XenonObservedP2Selection,
   type XenonObservedQuote,
 } from './observed-ranking'
 import {
@@ -500,7 +501,7 @@ export class XenonIntradayCorePlanner {
   private lastRqBps: number | null = null
   private lastRqBenchmarkAtr10Bps: number | null = null
   private lastObservedAtr10Bps: readonly number[] | null = null
-  private lastObservedNetSignalBps = new Map<string, number>()
+  private lastObservedP2: XenonObservedP2Selection | undefined
 
   constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
     this.policy = policy
@@ -558,8 +559,8 @@ export class XenonIntradayCorePlanner {
     }
   }
 
-  exportObservedNetSignalBps(): ReadonlyMap<string, number> {
-    return this.lastObservedNetSignalBps
+  exportObservedP2(): XenonObservedP2Selection | undefined {
+    return this.lastObservedP2
   }
 
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
@@ -636,7 +637,7 @@ export class XenonIntradayCorePlanner {
     this.lastRqBps = null
     this.lastRqBenchmarkAtr10Bps = null
     this.lastObservedAtr10Bps = null
-    this.lastObservedNetSignalBps = new Map<string, number>()
+    this.lastObservedP2 = undefined
   }
 
   onSessionEnd(summary: XenonSessionEndInput): void {
@@ -1496,7 +1497,7 @@ export class XenonIntradayCorePlanner {
       const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
-      this.lastObservedNetSignalBps = new Map<string, number>()
+      this.lastObservedP2 = undefined
 
       if (input.observedRanking !== undefined) {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
@@ -1517,7 +1518,7 @@ export class XenonIntradayCorePlanner {
         })
         this.lastRqBps = selected.rqBps
         this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
-        this.lastObservedNetSignalBps = new Map(selected.netSignalBpsBySymbol)
+        this.lastObservedP2 = selected
         if (selected.side !== null) {
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
           let used = 0.0

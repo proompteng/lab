@@ -169,7 +169,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       ['P2_MID_MEGA', 'MSFT', 'LONG'],
       ['P2_MID_ETF', 'IWM', 'LONG'],
     ])
-    const netSignals = obsPlanner.exportObservedNetSignalBps()
+    const netSignals = obsPlanner.exportObservedP2()!.netSignalBpsBySymbol
     expect(netSignals.get('AMD')).toBeGreaterThan(100)
     expect(netSignals.get('MSFT')).toBeGreaterThan(85)
     expect(netSignals.get('IWM')).toBeGreaterThan(45)

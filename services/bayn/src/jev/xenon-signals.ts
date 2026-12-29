@@ -454,12 +454,13 @@ export const rollingCloseRejection = (
   return undefined
 }
 
-const evaluateXenonPlan = (
+export const evaluateXenonPlanWithFullBasket = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<
   {
     readonly orders: readonly XenonPlannedOrder[]
+    readonly observedP2ShortPeers?: readonly string[]
     readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
     readonly rqBps: number | null
@@ -811,7 +812,7 @@ const evaluateXenonPlan = (
   }
 
   const signalMetrics = planner.exportSignalMetrics()
-  const observedNetSignals = planner.exportObservedNetSignalBps()
+  const observedP2 = planner.exportObservedP2()
   const featureContexts: XenonCandidateFeatureContext[] = []
   if (orders.some((order) => order.action === 'ENTER')) {
     const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = signalMetrics
@@ -836,7 +837,7 @@ const evaluateXenonPlan = (
         }
         tobUsd = order.side === 'LONG' ? quote.askNotionalUsd : quote.bidNotionalUsd
         if (isObservedP2Leg) {
-          const netSignal = observedNetSignals.get(order.symbol)
+          const netSignal = observedP2?.netSignalBpsBySymbol.get(order.symbol)
           if (netSignal === undefined || !Number.isFinite(netSignal)) {
             return invalid(`Missing observed signal for ${order.symbol} under observed ranking`)
           }
@@ -868,30 +869,17 @@ const evaluateXenonPlan = (
     orders,
     fullOriginatingOrders,
     featureContexts,
+    ...(observedP2Active ? { observedP2ShortPeers: observedP2?.shortEligibilitySymbols ?? [] } : {}),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })
 }
 
-export const evaluateXenonPlanWithFullBasket = (
-  observation: XenonObservation,
-  options?: XenonSignalOptions,
-): Result.Result<
-  {
-    readonly orders: readonly XenonPlannedOrder[]
-    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
-    readonly featureContexts: readonly XenonCandidateFeatureContext[]
-    readonly rqBps: number | null
-    readonly rqBenchmarkAtr10Bps: number | null
-  },
-  JevContractError
-> => evaluateXenonPlan(observation, options)
-
 export const xenonOrders = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonPlannedOrder[], JevContractError> =>
-  evaluateXenonPlan(observation, options).pipe(Result.map(({ orders }) => orders))
+  evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ orders }) => orders))
 
 export const xenonEntryOrders = (
   observation: XenonObservation,
@@ -905,4 +893,4 @@ export const xenonEntryOrdersWithFeatures = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonCandidateFeatureContext[], JevContractError> =>
-  evaluateXenonPlan(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))
+  evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))

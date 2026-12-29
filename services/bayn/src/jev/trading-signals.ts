@@ -987,7 +987,7 @@ const withResolvedSessionRoundTrips = (
   sessionClosedRoundTrips: closedRoundTrips,
 })
 
-const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
+export const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
   if (!isV60PaperXenonProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
     return false
   const window = xenonDecisionWindow(observation.snapshot.manifest, observation.protocol, 2)
@@ -1056,6 +1056,7 @@ export const resolveXenonV59LiveSignalOptions = (
   observation: XenonLiveSignalObservation,
   index: SignalIndex = signalIndexFor(observation.snapshot),
   options?: JevTradingSignalOptions,
+  stage: 'preflight' | 'verified' = 'verified',
 ): Result.Result<XenonSignalOptions, JevContractError> =>
   Result.gen(function* () {
     const { snapshot, protocol, portfolio } = observation
@@ -1178,8 +1179,8 @@ export const resolveXenonV59LiveSignalOptions = (
       if (side === 'SHORT') {
         if (!isRegularSession) return false
         if (
-          shortEligibility !== undefined &&
-          !equityShortIsEligible(shortEligibility[symbol], accountId, symbol, manifest.observedAt)
+          (shortEligibility !== undefined || (observedP2 && stage === 'verified')) &&
+          !equityShortIsEligible(shortEligibility?.[symbol], accountId, symbol, manifest.observedAt)
         ) {
           return false
         }
@@ -1194,7 +1195,7 @@ export const resolveXenonV59LiveSignalOptions = (
         filledSet.has(symbol)
           ? true
           : side === undefined
-            ? marketEligible.has(symbol)
+            ? !observedP2 && marketEligible.has(symbol)
             : isSymbolSideEligible(symbol, side),
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),

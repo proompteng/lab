@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
+import { CandidateObservationStore } from '../observe-composition/candidate-observation'
+import { loadNativeEntryObservation } from './runtime'
 
 import { OrderSide, type Fill } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
@@ -1343,6 +1345,107 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     ])
   })
 
+  const observedIntake = async (
+    first: ReturnType<typeof makeObservedEntryFixture>,
+    refreshed = first,
+    options: JevTradingSignalOptions = observedOptions,
+  ) => {
+    const { cycleId, authorityGenerationHash, xenonHistory } = first.observation.payload
+    const events: (string | readonly string[])[] = []
+    const result = await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId,
+          authorityGenerationHash,
+          protocol: first.protocol,
+          portfolio: first.portfolio,
+          xenonHistory: xenonHistory!,
+        },
+        first.snapshot.manifest.rangeEndAt,
+        Effect.sync(() => {
+          events.push('snapshot')
+          return events.length === 1 ? first.snapshot : refreshed.snapshot
+        }),
+        (symbols) => {
+          events.push(symbols)
+          const facts = refreshed.observation.payload.equityShortEligibility
+          return Effect.succeed(
+            facts === undefined
+              ? undefined
+              : Object.fromEntries(Object.entries(facts).filter(([symbol]) => symbols.includes(symbol))),
+          )
+        },
+        undefined,
+        options,
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+      ),
+    )
+    const batch = prepareObservedBatchRequests({ ...refreshed, owned: result.source }, options)
+    return { events, batch, observation: result.observation.payload }
+  }
+
+  test('preflights only real SHORT alternatives, then reranks using refreshed pricing and confirmed borrow', async () => {
+    const inputs = {
+      minute: 45,
+      retFor: (symbol: string) =>
+        symbol === 'AMZN' ? 100 : symbol === 'NVDA' || symbol === 'AVGO' ? -105 : -(peerReturns[symbol] ?? 5),
+      sessionStoppedSides: [{ symbol: 'NVDA', side: 'SHORT' as const, stoppedAt: at(40) }],
+    }
+    const first = makeObservedEntryFixture(inputs)
+    const refreshed = makeObservedEntryFixture({
+      ...inputs,
+      tradePrice: (symbol, _, close) => (symbol === 'META' ? close * 1.01 : close),
+      mutateShortEligibility: (facts) => {
+        const updated = { ...facts }
+        delete updated['AMD']
+        updated['QQQ'] = { ...facts['QQQ']!, easyToBorrow: false }
+        return updated
+      },
+    })
+    const options: JevTradingSignalOptions = {
+      ...observedOptions,
+      sessionClosedRoundTrips: [{ symbol: 'AVGO', side: 'SHORT', netPnlMicros: '-25000000', closedAt: at(40) }],
+    }
+    const { events, batch, observation } = await observedIntake(first, refreshed, options)
+    expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+    expect(batch.requestedSymbols).toEqual(['IWM', 'MRVL', 'TSLA'])
+    const replay = Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(observation, batch.plan, options))
+    expect(replay.plan.batchId).toEqual(batch.plan.batchId)
+  })
+
+  test('confirms a contrary SHORT benchmark even when it vetoes every provisional order', async () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: (symbol) => (symbol === 'IWM' || symbol === 'QQQ' ? -30 : LONG_LEADER_RET_FOR(symbol)),
+    })
+    const { events, batch } = await observedIntake(fixture)
+    expect(events).toEqual(['snapshot', ['IWM', 'QQQ'], 'snapshot'])
+    expect(batch.requestedSymbols).toEqual([])
+  })
+
+  test('a weak provisional ETF does not hide SHORT peers when only the alternate benchmark can be borrowed', async () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: (symbol) => (symbol === 'QQQ' ? -5 : -(peerReturns[symbol] ?? 5)),
+      mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable: false } }),
+    })
+    const { events, batch } = await observedIntake(fixture)
+    expect(batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+  })
+
+  test('does not read borrow eligibility on a LONG-only cut', async () => {
+    const fixture = makeObservedEntryFixture({ minute: 45, retFor: LONG_LEADER_RET_FOR })
+    const { events, batch } = await observedIntake(fixture)
+    expect(events).toEqual(['snapshot'])
+    expect(batch.requestedSymbols).toEqual(['AMD', 'MSFT', 'QQQ'])
+  })
+
   test('confirmed ineligible SHORT promotes peer while preflight remains undisqualified and final funding stays fail-closed', async () => {
     const prePreflight = makeObservedEntryFixture({
       minute: 180,
@@ -1350,7 +1453,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       omitShortEligibility: true,
     })
     const preOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(prePreflight.owned.verified, undefined, { featureFlags: OBSERVED_ON_FLAGS }),
+      resolveXenonV59LiveSignalOptions(prePreflight.owned.verified, undefined, observedOptions, 'preflight'),
     )
     const prePlanned = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(prePreflight.owned.verified, { ...preOpts, featureFlags: OBSERVED_ON_FLAGS }),
@@ -1361,6 +1464,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       ['QQQ', 'SHORT'],
     ])
     const preBatch = await buildBatchResultForFixture(prePreflight, OBSERVED_ON_FLAGS)
+    expect(preBatch.calledSymbols).toEqual([])
     const preDecision = Result.getOrThrow(decideJevEntry(preBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
     expect(preDecision.selectedSymbols).toEqual([])
 
