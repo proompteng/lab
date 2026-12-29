@@ -7671,7 +7671,9 @@ test('keeps replayed logging diagnostics out of chat while retaining ordinary wa
   await expect(chat.getByRole('alert')).toContainText('This turn failed')
 })
 
-test('shows native image generation live and restores its inline preview and link', async ({ page }) => {
+test('shows native image generation live and restores its inline preview and link @workspace-image', async ({
+  page,
+}) => {
   const path = '/home/nanoagent/.codex/generated_images/thread-cat/exec-cat.png'
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
@@ -8341,7 +8343,9 @@ for (const resolution of ['local response', 'server event'] as const) {
   }
 }
 
-test('recovers the exact durable run and pending approval with empty browser storage', async ({ page }) => {
+test('recovers the exact durable run and pending approval with empty browser storage @workspace-restore', async ({
+  page,
+}) => {
   const runId = '33333333-3333-4333-8333-333333333333'
   const mock = await mockTengri(page, {
     durableRun: codexRun(runId, 'thread-recovered', {

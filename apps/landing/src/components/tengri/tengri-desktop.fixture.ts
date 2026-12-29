@@ -5,6 +5,7 @@ import type { tengriActionSchema } from '@/lib/tengri/schemas'
 import type { TengriCodexRun } from '@/lib/tengri/codex-run'
 import type { TengriCodexEvent } from '@/lib/tengri/types'
 import { codexThreadTitle, type TengriCodexThreadSummary } from '@/lib/tengri/codex-threads'
+import { checkOrigin, isolateDesktop } from './workspace-check.fixture'
 import { codexModelFixtures } from './codex-models.fixture'
 import { codexEvent } from './codex.fixture'
 
@@ -76,6 +77,7 @@ export type MockOptions = {
 }
 
 export async function mockTengri(page: Page, options: MockOptions = {}) {
+  if (desktopOrigin === checkOrigin) await isolateDesktop(page)
   let agent = options.agent === undefined ? readyAgent : options.agent
   let snapshotFailuresRemaining = 0
   let snapshotRequests = 0

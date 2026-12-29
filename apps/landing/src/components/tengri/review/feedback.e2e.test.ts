@@ -92,7 +92,7 @@ async function connected(page: Page) {
   return { mock, control, mutations, searches, panel, win, connect }
 }
 
-test('matching CLI identity gates inbox filters, review decisions, stale head and explicit GitHub posts', async ({
+test('matching CLI identity gates inbox filters, review decisions, stale head and explicit GitHub posts @workspace-review', async ({
   page,
 }) => {
   const { control, mutations, searches, panel, mock, win, connect } = await connected(page)
