@@ -375,6 +375,7 @@ interface HarnessCounters {
   kafkaReads: number
   kafkaLiquidationReads: number
   authorityRestrictions: number
+  decisionBuilds: number
 }
 
 const makeControlledV44Harness = (options: {
@@ -411,6 +412,7 @@ const makeControlledV44Harness = (options: {
       kafkaReads: 0,
       kafkaLiquidationReads: 0,
       authorityRestrictions: 0,
+      decisionBuilds: 0,
     }
     const projectionScope = yield* Scope.make()
     let transportIndex = 0
@@ -1031,8 +1033,14 @@ const makeControlledV44Harness = (options: {
         },
       }),
       Layer.succeed(DecisionConstruction, {
-        observe: constructObserveShadowDecision,
-        execution: constructExecutionDecision,
+        observe: (decisionInput) =>
+          Effect.sync(() => {
+            counters.decisionBuilds += 1
+          }).pipe(Effect.andThen(constructObserveShadowDecision(decisionInput))),
+        execution: (decisionInput) =>
+          Effect.sync(() => {
+            counters.decisionBuilds += 1
+          }).pipe(Effect.andThen(constructExecutionDecision(decisionInput))),
       }),
     )
 
@@ -2494,6 +2502,387 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
       )
       expect(cutoffOutcome.submitted).toEqual([])
       expect(cutoffStore.bound).toHaveLength(0)
+    })
+
+    test('crash recovery after stageProtectionClose reuses the staged closure with zero decision-build and staging calls, and rejects expired or mismatched staged closures', async () => {
+      const setup = await prepareBoundV44Position()
+      const releaseAt = '2026-09-04T14:35:02.000Z'
+      const releaseQuery = Result.getOrThrow(
+        jevPricingQuery(
+          setup.cycle,
+          fixtureProtocol,
+          setup.document.executionSession!.calendar,
+          releaseAt,
+          ['AAPL'],
+          IntradaySnapshotPurpose.Liquidation,
+        ),
+      )
+      const releaseRecords = buildV44Records(releaseQuery, { includeFeatures: false })
+      const releaseProofId = '9'.repeat(64)
+      const protectionIntentId = '8'.repeat(64)
+      const releaseRef: ProtectionReleaseReference = {
+        proofId: releaseProofId,
+        cycleId: setup.cycle.identity.cycleId,
+        checkedAt: releaseAt,
+      }
+      if (setup.document.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7') {
+        throw new Error('Expected v44 exit policy')
+      }
+      const exitPolicy = setup.document.strategyDecision.exitPolicy
+      const aaplPlan = exitPolicy.plans[setup.filledEntryOrder.symbol]
+      if (aaplPlan === undefined) throw new Error('Expected AAPL exit plan')
+      const releaseAccount: AccountSnapshot = {
+        ...v44Base.portfolio.brokerState.account,
+        accountId,
+        observedAt: releaseAt,
+      }
+      const releasePositions = [{ ...setup.openPosition, observedAt: releaseAt }]
+      const releaseEntryQtyAtoms = setup.filledEntryOrder.filledQuantityAtoms
+      const releaseExitSide = setup.filledEntryOrder.side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy
+      const releaseOrders: Order[] = [
+        { ...setup.filledEntryOrder, observedAt: releaseAt },
+        {
+          schemaVersion: 'bayn.order.v3',
+          accountId,
+          brokerOrderId: 'prot-leg-1',
+          clientOrderId: 'prot-client-1',
+          intentId: protectionIntentId,
+          symbol: setup.filledEntryOrder.symbol,
+          side: releaseExitSide,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: releaseEntryQtyAtoms,
+          filledQuantityAtoms: '0',
+          limitPriceMicros: aaplPlan.levels.profitLimitPriceMicros,
+          status: OrderStatus.New,
+          observedAt: releaseAt,
+        },
+        {
+          schemaVersion: 'bayn.order.v3',
+          accountId,
+          brokerOrderId: 'prot-leg-2',
+          clientOrderId: 'prot-client-2',
+          intentId: protectionIntentId,
+          symbol: setup.filledEntryOrder.symbol,
+          side: releaseExitSide,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: releaseEntryQtyAtoms,
+          filledQuantityAtoms: '0',
+          stopPriceMicros: aaplPlan.levels.stopPriceMicros,
+          limitPriceMicros: aaplPlan.levels.stopLimitPriceMicros,
+          status: OrderStatus.New,
+          observedAt: releaseAt,
+        },
+      ]
+      const releaseStateHash = Result.getOrThrow(
+        reconciledStateHash({
+          account: releaseAccount,
+          positions: releasePositions,
+          positionsObservedAt: releaseAt,
+          orders: releaseOrders,
+          ordersObservedAt: releaseAt,
+          accountingHash,
+        }),
+      )
+      const releaseRecMaterial = {
+        schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+        accountId,
+        expectedHash: releaseStateHash,
+        observedHash: releaseStateHash,
+        status: ReconciliationStatus.Exact,
+        discrepancies: [],
+        reconciledAt: releaseAt,
+      }
+      const releaseRecId = Result.getOrThrow(
+        canonicalHashV1Result({ schemaVersion: 'bayn.paper-reconciliation-id.v1', material: releaseRecMaterial }),
+      )
+      const releaseRec = {
+        ...releaseRecMaterial,
+        reconciliationId: releaseRecId,
+        contentHash: Result.getOrThrow(
+          canonicalHashV1Result({ ...releaseRecMaterial, reconciliationId: releaseRecId }),
+        ),
+      }
+      const releaseBrokerState = {
+        account: releaseAccount,
+        positions: releasePositions,
+        positionsObservedAt: releaseAt,
+        orders: releaseOrders,
+        ordersObservedAt: releaseAt,
+        accountingHash,
+        reconciliation: releaseRec,
+        unknownOrderCount: 0 as const,
+      }
+      const releaseEntryPriceMicros = setup.openPosition.averageEntryPriceMicros
+      const releasePortfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Manage,
+          entryDecisionHash: setup.document.contentHash,
+          exitPolicy,
+          brokerState: releaseBrokerState,
+          protectionIntentIds: [protectionIntentId],
+          entryIntentIds: [setup.terminalEntryIntent.intentId],
+          entryFills: [
+            {
+              schemaVersion: 'bayn.fill.v2',
+              accountId,
+              fillId: 'fill-1',
+              brokerOrderId: setup.filledEntryOrder.brokerOrderId ?? 'entry-order-1',
+              clientOrderId: setup.filledEntryOrder.clientOrderId,
+              intentId: setup.terminalEntryIntent.intentId,
+              symbol: setup.filledEntryOrder.symbol,
+              side: setup.filledEntryOrder.side,
+              quantityAtoms: releaseEntryQtyAtoms,
+              priceAtoms: String(BigInt(releaseEntryPriceMicros) * 1000n),
+              feeMicros: '0',
+              occurredAt: evaluatedAt,
+            },
+          ],
+          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+          protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+          exitRequestedAt: releaseAt,
+          profitExitRequested: false,
+        }),
+      )
+      const releaseTrigger = Result.getOrThrow(
+        decideJevExit({
+          cycleId: setup.cycle.identity.cycleId,
+          sessionDate: setup.cycle.identity.executionSessionDate,
+          protocol: fixtureProtocol,
+          portfolio: releasePortfolio,
+          observedAt: releaseAt,
+          trigger: { reason: JevExitReason.ProtectionReleased },
+        }),
+      )
+      const releaseEvidence = {
+        _tag: 'ProtectionRelease' as const,
+        trigger: {
+          ...releaseTrigger,
+          entryDecisionHash: setup.document.contentHash,
+          commitDeadlineAt: new Date(Date.parse(releaseAt) + 10_000).toISOString(),
+        },
+        reconciliation: {
+          brokerState: releaseBrokerState,
+          riskContext: {
+            tradingDate: v44EntryQuery.sessionDate,
+            authority: {
+              schemaVersion: 'bayn.paper-authority.v1' as const,
+              generationHash,
+              maximum: Authority.Execution,
+              effective: Authority.Execution,
+              kill: KillState.Clear,
+              version: 1,
+              updatedAt: releaseAt,
+            },
+            authorityObservedAt: releaseAt,
+            unknownMutationCount: 0,
+            dailyTradedNotionalMicros: '0',
+            dayStartEquityMicros: releaseAccount.equityMicros,
+            peakEquityMicros: releaseAccount.equityMicros,
+          },
+        },
+        protectionClose: {
+          proofId: releaseProofId,
+          accountId,
+          cycleId: setup.cycle.identity.cycleId,
+          reconciliationId: releaseRecId,
+          authorityGenerationHash: generationHash,
+          protectionIntentId,
+          symbol: setup.filledEntryOrder.symbol,
+          signedQuantityAtoms: setup.openPosition.quantityAtoms,
+          checkedAt: releaseAt,
+          releasedOrderIds: ['prot-leg-1', 'prot-leg-2'],
+        },
+      }
+
+      // First run simulates a crash right after stageProtectionClose succeeded (before bind/submit).
+      let stagedClosure: ExecutionCycleClosure | undefined
+      const captureStageStore: ExecutionCycleClosureStoreShape = {
+        read: () => Effect.succeed(Option.none()),
+        readLatestReplan: () => Effect.succeed(Option.none()),
+        stageProtectionClose: (closure) =>
+          Effect.sync(() => {
+            stagedClosure = closure
+            return true
+          }),
+        bind: () => Effect.die('simulated crash before bind'),
+        bindReplan: () => Effect.die('unexpected replan'),
+        containsIntent: () => Effect.succeed(false),
+      }
+      await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt),
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: captureStageStore,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(releaseEvidence),
+          })
+          yield* harness.advance(releaseRef).pipe(Effect.exit)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+        }),
+      )
+      if (stagedClosure === undefined) throw new Error('Expected staged protection close closure')
+      const originalIntentId = stagedClosure.document.orderedIntentIds[0]
+      if (originalIntentId === undefined) throw new Error('Expected staged intentId')
+
+      // Recovery run: readStagedProtectionClose returns the previously staged closure.
+      let stageCalls = 0
+      const recoveryBound: ExecutionCycleClosure[] = []
+      let currentBound: ExecutionCycleClosure | undefined
+      const recoveryStore: ExecutionCycleClosureStoreShape = {
+        read: () => Effect.succeed(Option.fromUndefinedOr(currentBound)),
+        readStagedProtectionClose: (proofId, cycleId) =>
+          Effect.succeed(
+            proofId === releaseProofId && cycleId === setup.cycle.identity.cycleId
+              ? Option.fromUndefinedOr(stagedClosure)
+              : Option.none(),
+          ),
+        readLatestReplan: () => Effect.succeed(Option.none()),
+        stageProtectionClose: () =>
+          Effect.sync(() => {
+            stageCalls += 1
+            return false
+          }),
+        bind: (closure) =>
+          Effect.sync(() => {
+            currentBound = closure
+            recoveryBound.push(closure)
+            return closure
+          }),
+        bindReplan: () => Effect.die('unexpected replan'),
+        containsIntent: () => Effect.succeed(false),
+      }
+      const recovered = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt) + 500,
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: recoveryStore,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(releaseEvidence),
+          })
+          const pass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, counters: harness.counters, submitted: harness.submitted }
+        }),
+      )
+      expect(recovered.counters.decisionBuilds).toBe(0)
+      expect(stageCalls).toBe(0)
+      expect(recovered.submitted).toEqual([{ intentId: originalIntentId, protectionClose: true }])
+      expect(recoveryBound).toHaveLength(1)
+      expect(recoveryBound[0]?.contentHash).toBe(stagedClosure.contentHash)
+
+      // Fail-closed: mismatched entryDecisionHash is ignored and falls back to rebuild.
+      let mismatchStageCalls = 0
+      const mismatchStaged: ExecutionCycleClosure = {
+        ...stagedClosure,
+        entryDecisionHash: '0'.repeat(64),
+      }
+      const mismatchStore: ExecutionCycleClosureStoreShape = {
+        read: () => Effect.succeed(Option.none()),
+        readStagedProtectionClose: () => Effect.succeed(Option.some(mismatchStaged)),
+        readLatestReplan: () => Effect.succeed(Option.none()),
+        stageProtectionClose: () =>
+          Effect.sync(() => {
+            mismatchStageCalls += 1
+            return true
+          }),
+        bind: (closure) => Effect.succeed(closure),
+        bindReplan: () => Effect.die('unexpected replan'),
+        containsIntent: () => Effect.succeed(false),
+      }
+      const mismatchOutcome = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt) + 500,
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: mismatchStore,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(releaseEvidence),
+          })
+          const pass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, counters: harness.counters, submitted: harness.submitted }
+        }),
+      )
+      expect(mismatchOutcome.counters.decisionBuilds).toBe(1)
+      expect(mismatchStageCalls).toBe(1)
+      expect(mismatchOutcome.submitted).toHaveLength(1)
+
+      // Fail-closed: expired staged closure (now >= approval.expiresAt) is ignored and falls back to rebuild.
+      let expiredStageCalls = 0
+      const expiredStaged: ExecutionCycleClosure = {
+        ...stagedClosure,
+        document: {
+          ...stagedClosure.document,
+          deltaRisk: stagedClosure.document.deltaRisk.map((entry, idx) =>
+            idx === 0
+              ? {
+                  ...entry,
+                  evaluation: {
+                    ...entry.evaluation,
+                    decision: {
+                      ...entry.evaluation.decision,
+                      expiresAt: releaseAt,
+                    },
+                  },
+                }
+              : entry,
+          ),
+        },
+      }
+      const expiredStore: ExecutionCycleClosureStoreShape = {
+        read: () => Effect.succeed(Option.none()),
+        readStagedProtectionClose: () => Effect.succeed(Option.some(expiredStaged)),
+        readLatestReplan: () => Effect.succeed(Option.none()),
+        stageProtectionClose: () =>
+          Effect.sync(() => {
+            expiredStageCalls += 1
+            return true
+          }),
+        bind: (closure) => Effect.succeed(closure),
+        bindReplan: () => Effect.die('unexpected replan'),
+        containsIntent: () => Effect.succeed(false),
+      }
+      const expiredOutcome = await runTest(
+        Effect.gen(function* () {
+          const harness = yield* makeControlledV44Harness({
+            transports: [new ControlledKafkaTransport(releaseRecords.rawArrivals)],
+            startTimeMs: Date.parse(releaseAt) + 500,
+            positions: releasePositions,
+            orders: releaseOrders,
+            initialCycle: setup.cycle,
+            initialDocument: setup.document,
+            initialIntents: new Map([[setup.terminalEntryIntent.intentId, setup.terminalEntryRecord]]),
+            executionCycleClosureStore: expiredStore,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            readProtectionClose: () => Effect.succeed(releaseEvidence),
+          })
+          const pass = yield* harness.advance(releaseRef)
+          yield* Scope.close(harness.projectionScope, Exit.void)
+          return { pass, counters: harness.counters, submitted: harness.submitted }
+        }),
+      )
+      expect(expiredOutcome.counters.decisionBuilds).toBe(1)
+      expect(expiredStageCalls).toBe(1)
+      expect(expiredOutcome.submitted).toHaveLength(1)
     })
   })
 })

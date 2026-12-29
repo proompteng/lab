@@ -1,9 +1,9 @@
-import { Effect, Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
 
 import { BrokerEnvironment } from '../../broker/identity'
 import type { AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
-import { makeExecutionCycleClosure } from '../../db/execution-cycle-closure'
+import { makeExecutionCycleClosure, type ExecutionCycleClosure } from '../../db/execution-cycle-closure'
 import { AuthorityGenerationStore } from '../../db/execution-store/contract'
 import type { ProtectionReleaseReference } from '../../execution/events'
 import { IntentStore } from '../../execution/intents/domain'
@@ -87,6 +87,79 @@ export const executeProtectionReleaseClose = (
     if (commitDeadlineAt === undefined) return undefined
     const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, commitDeadlineAt)
     if (observedAt >= cutoff) return undefined
+    const commitClosing = (yield* IntentStore).commitClosing
+    if (commitClosing === undefined) return undefined
+    const submitPreparedClose = (
+      closure: ExecutionCycleClosure,
+      target: { readonly intent: Parameters<typeof commitClosing>[0] },
+      approval: Parameters<typeof commitClosing>[1],
+      submitExpiresAt: string,
+    ) =>
+      executePreparedMutationCycleStep(
+        cycle,
+        { _tag: 'Execute', action: 'SUBMIT', intentId: target.intent.intentId, observedAt, submitExpiresAt },
+        capability,
+        true,
+        {
+          proofId: reference.proofId,
+          submitExpiresAt,
+          intent: target.intent,
+          riskDecisionId: approval.decisionId,
+          approvedAt:
+            approval.decidedAt === target.intent.createdAt
+              ? utcInstantFromEpochMillis(Date.parse(approval.decidedAt) + 1)
+              : approval.decidedAt,
+          bind: store.bind(closure).pipe(
+            Effect.andThen(commitClosing(target.intent, approval)),
+            Effect.asVoid,
+            Effect.mapError(
+              (cause) =>
+                new MutationStoreError({
+                  operation: 'begin-submit',
+                  failure: 'authority',
+                  message: 'could not bind the protected close and its approved intent',
+                  cause,
+                }),
+            ),
+          ),
+        },
+      ).pipe(
+        Effect.catchIf(
+          ({ cause }) =>
+            cause instanceof MutationStoreError && cause.operation === 'begin-submit' && cause.failure === 'authority',
+          () => Effect.void,
+        ),
+      )
+    if (store.readStagedProtectionClose !== undefined) {
+      const stagedExisting = yield* store
+        .readStagedProtectionClose(reference.proofId, cycle.identity.cycleId)
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning('Staged protection close plan read failed; rebuilding', cause).pipe(
+              Effect.as(Option.none<ExecutionCycleClosure>()),
+            ),
+          ),
+        )
+      if (
+        Option.isSome(stagedExisting) &&
+        stagedExisting.value.cycleId === reference.cycleId &&
+        stagedExisting.value.entryDecisionHash === entryDocument.contentHash &&
+        stagedExisting.value.document.plannerInput?.protectionClose?.proofId === reference.proofId &&
+        decideExecutionCycleCloseDocument(stagedExisting.value.document)._tag === 'Bind'
+      ) {
+        const [stagedTarget] = yield* readPreparedExecutionIntents(stagedExisting.value.document)
+        if (stagedTarget !== undefined && stagedTarget.stored === undefined) {
+          const stagedApproval = stagedTarget.riskBinding.evaluation.decision
+          const stagedSubmitExpiresAt = executionSubmitExpiresAt(
+            executionSubmitExpiresAt(cutoff, stagedExisting.value.expiresAt),
+            stagedApproval.expiresAt,
+          )
+          if ((yield* currentUtcInstant) < stagedSubmitExpiresAt) {
+            return yield* submitPreparedClose(stagedExisting.value, stagedTarget, stagedApproval, stagedSubmitExpiresAt)
+          }
+        }
+      }
+    }
     const prepared = yield* prepareProtectionClosingExecutionCycleDecision(
       {
         input,
@@ -126,8 +199,6 @@ export const executeProtectionReleaseClose = (
     const approval = target.riskBinding.evaluation.decision
     const submitExpiresAt = executionSubmitExpiresAt(cutoff, approval.expiresAt)
     if ((yield* currentUtcInstant) >= submitExpiresAt) return undefined
-    const commitClosing = (yield* IntentStore).commitClosing
-    if (commitClosing === undefined) return undefined
     const closure = yield* Effect.fromResult(
       makeExecutionCycleClosure({
         schemaVersion: legacyCycleClosureSchemaVersion,
@@ -154,41 +225,7 @@ export const executeProtectionReleaseClose = (
       return undefined
     }
     if (!staged.success) return undefined
-    return yield* executePreparedMutationCycleStep(
-      cycle,
-      { _tag: 'Execute', action: 'SUBMIT', intentId: target.intent.intentId, observedAt, submitExpiresAt },
-      capability,
-      true,
-      {
-        proofId: reference.proofId,
-        submitExpiresAt,
-        intent: target.intent,
-        riskDecisionId: approval.decisionId,
-        approvedAt:
-          approval.decidedAt === target.intent.createdAt
-            ? utcInstantFromEpochMillis(Date.parse(approval.decidedAt) + 1)
-            : approval.decidedAt,
-        bind: store.bind(closure).pipe(
-          Effect.andThen(commitClosing(target.intent, approval)),
-          Effect.asVoid,
-          Effect.mapError(
-            (cause) =>
-              new MutationStoreError({
-                operation: 'begin-submit',
-                failure: 'authority',
-                message: 'could not bind the protected close and its approved intent',
-                cause,
-              }),
-          ),
-        ),
-      },
-    ).pipe(
-      Effect.catchIf(
-        ({ cause }) =>
-          cause instanceof MutationStoreError && cause.operation === 'begin-submit' && cause.failure === 'authority',
-        () => Effect.void,
-      ),
-    )
+    return yield* submitPreparedClose(closure, target, approval, submitExpiresAt)
   }).pipe(withObservedStage('bayn.execution.protection-close'))
 
 export const recoverExpiredEntryBeforeReconciliation = (
