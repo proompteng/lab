@@ -516,6 +516,7 @@ export const loadNativeEntryObservation = <E, R>(
               checkPostStopCooldown &&
               isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', cooldownWindow)
             )
+          let needObservedShortPeers = false
           let needShortMegaHedgePeers = false
           let needShortSemiPeers = false
           let needShortEtfPeers = false
@@ -523,7 +524,8 @@ export const loadNativeEntryObservation = <E, R>(
             const { symbol, side, tag } = ctx.order
             if (heldSymbols?.has(symbol) === true) continue
             if (side === 'SHORT') {
-              if (tag === 'F1_MEGA_HEDGE') needShortMegaHedgePeers = true
+              if (ctx.observedRanking === true) needObservedShortPeers = true
+              else if (tag === 'F1_MEGA_HEDGE') needShortMegaHedgePeers = true
               else if (tag === 'F1_DIR_SEMI' || tag === 'P2_MID_SEMI') needShortSemiPeers = true
               else if (tag === 'F1_DIR_ETF' || tag === 'F3_W1B_ETF' || tag === 'P2_MID_ETF') needShortEtfPeers = true
             }
@@ -539,12 +541,17 @@ export const loadNativeEntryObservation = <E, R>(
           }
           if (
             usesXenonJevSystemOneFilter(input.protocol) &&
-            (needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
+            (needObservedShortPeers || needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
           ) {
             const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
               if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
+              // Observed ranking can replace a blocked short across the whole eligible universe.
+              if (needObservedShortPeers) {
+                if (v60PreflightOptions?.eligibleCandidate?.(symbol) === true) shortSymbolSet.add(symbol)
+                continue
+              }
               const cluster = portfolioRiskClusterForSymbol(symbol)
               const halfSpreadBps = frozenInputs[symbol]?.[0]
               if (

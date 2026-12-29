@@ -21,6 +21,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   if (holdMinutes === null) return false
   if (xenonTag !== undefined) {
     switch (xenonTag) {
+      case 'P2_MID_MEGA':
       case 'P2_MID_SEMI':
       case 'P2_MID_ETF':
         return holdMinutes === rollingXenonHoldMinutes
