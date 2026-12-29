@@ -12,6 +12,7 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV58,
+  isJevProtocolV60,
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -48,6 +49,7 @@ import {
 import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
+  resolveXenonV59LiveSignalOptions,
   trailing5sTradeBucketForSymbol,
   type JevTradingSignalOptions,
 } from './trading-signals'
@@ -463,21 +465,32 @@ export const loadNativeEntryObservation = <E, R>(
           readiness: DecisionReadinessReason.SnapshotStale,
         })
       const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
+      const isV60 = isJevProtocolV60(input.protocol)
       const pinnedMega = xenonFilledSymbols?.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
+      const preflightObservation = {
+        protocol: input.protocol,
+        snapshot: initialSnapshot,
+        portfolio: input.portfolio,
+        ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
+        ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
+      }
+      const v60PreflightOptions =
+        canScopeXenon && isV60
+          ? yield* Effect.fromResult(resolveXenonV59LiveSignalOptions(preflightObservation, undefined, signalOptions))
+          : undefined
       const planned = canScopeXenon
         ? xenonEntryOrdersWithFeatures(
-            {
-              protocol: input.protocol,
-              snapshot: initialSnapshot,
-              portfolio: input.portfolio,
-              ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
-              ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
-            },
-            {
-              graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
-              ...pickJevTradingSignalOptions(signalOptions),
-              eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
-            },
+            preflightObservation,
+            v60PreflightOptions !== undefined
+              ? {
+                  ...v60PreflightOptions,
+                  ...pickJevTradingSignalOptions(signalOptions),
+                }
+              : {
+                  graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
+                  ...pickJevTradingSignalOptions(signalOptions),
+                  eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
+                },
           )
         : undefined
       if (planned !== undefined && Result.isSuccess(planned)) {
@@ -517,7 +530,8 @@ export const loadNativeEntryObservation = <E, R>(
             if (!isShortAllowedByCooldown(symbol)) continue
             if (
               side === 'SHORT' ||
-              (checkPostStopCooldown &&
+              (!isV60 &&
+                checkPostStopCooldown &&
                 isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'LONG', cooldownWindow))
             ) {
               shortSymbolSet.add(symbol)

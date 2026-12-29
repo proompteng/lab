@@ -877,11 +877,11 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
+      const signalOptions = pickJevTradingSignalOptions(options)
       const baseXenonOptions =
         options?.legacyXenonPlan === true
           ? { graceMinutes: 2 as const }
-          : yield* resolveXenonV59LiveSignalOptions(observation)
-      const signalOptions = pickJevTradingSignalOptions(options)
+          : yield* resolveXenonV59LiveSignalOptions(observation, undefined, signalOptions)
       const xenonOptions = signalOptions === undefined ? baseXenonOptions : { ...baseXenonOptions, ...signalOptions }
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const isLiveF1Plan =
@@ -1273,7 +1273,11 @@ const deriveEntryTargetFromSource = (
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
     const activeFlags = hasEnabledBaynFeatureFlag(options?.featureFlags) ? options.featureFlags : undefined
-    if (activeFlags !== undefined && recordedVersion === entryFeatureFlagsV2Version && activeFlags.xenonObservedRanking) {
+    if (
+      activeFlags !== undefined &&
+      recordedVersion === entryFeatureFlagsV2Version &&
+      activeFlags.xenonObservedRanking
+    ) {
       return yield* unavailable('bayn.jev-entry-feature-flags.v2 cannot encode xenonObservedRanking')
     }
     const effectiveSessionFills = options?.sessionFills
@@ -1300,7 +1304,8 @@ const deriveEntryTargetFromSource = (
           ),
         )
       : undefined
-    const recordedRoundTrips = resolvedRoundTrips !== undefined && resolvedRoundTrips.length > 0 ? resolvedRoundTrips : undefined
+    const recordedRoundTrips =
+      resolvedRoundTrips !== undefined && resolvedRoundTrips.length > 0 ? resolvedRoundTrips : undefined
     const selectionOptions: JevEntryDecisionOptions | undefined =
       isLegacyXenonBatchPlan(source.preparedPlan) ||
       options?.featureFlags !== undefined ||
