@@ -94,7 +94,25 @@ const programsByHash = new Map(
 )
 export const jevProgramForHash = (hash: string) => programsByHash.get(hash)
 
-export const selectJevProgram = (audits: readonly AuditSession[], strategyProtocol?: string | null) => {
+export const sessionProtocolHashes = (audit: AuditSession): readonly string[] =>
+  audit.strategyProtocolHashes === undefined ? [] : [...audit.strategyProtocolHashes].sort()
+
+export const sessionJevProgram = (audit: AuditSession, fallback: JevProgram): JevProgram => {
+  const hashes = audit.strategyProtocolHashes
+  return hashes !== undefined && hashes.length === 1 ? (jevProgramForHash(hashes[0]!) ?? fallback) : fallback
+}
+
+export interface JevCohortSelection {
+  readonly program: JevProgram
+  readonly mixedProtocols: boolean
+  readonly singleProtocolHash: string | null
+  readonly distinctProtocolHashes: readonly string[]
+}
+
+export const analyzeJevCohort = (
+  audits: readonly AuditSession[],
+  strategyProtocol?: string | null,
+): JevCohortSelection | 'MIXED' | undefined => {
   const observedPrograms = programs.filter(({ cohort }) =>
     audits.some(
       (audit) =>
@@ -102,17 +120,184 @@ export const selectJevProgram = (audits: readonly AuditSession[], strategyProtoc
     ),
   )
   if (observedPrograms.length > 1) return 'MIXED' as const
-  if (audits.length > 1) {
-    const observedJevSleeves = new Set<string>()
-    for (const audit of audits) {
-      for (const entry of audit.entries) if (isJevAuditSleeve(entry.sleeve)) observedJevSleeves.add(entry.sleeve)
-      for (const row of audit.bySleeve) if (isJevAuditSleeve(row.sleeve)) observedJevSleeves.add(row.sleeve)
-    }
-    if (observedJevSleeves.size > 1) return 'MIXED' as const
+  const observedJevSleeves = new Set<string>()
+  for (const audit of audits) {
+    for (const entry of audit.entries) if (isJevAuditSleeve(entry.sleeve)) observedJevSleeves.add(entry.sleeve)
+    for (const row of audit.bySleeve) if (isJevAuditSleeve(row.sleeve)) observedJevSleeves.add(row.sleeve)
   }
+  if (audits.length > 1 && observedJevSleeves.size > 1) return 'MIXED' as const
   const observed = observedPrograms.at(0)
   const bound = strategyProtocol == null ? undefined : jevProgramForHash(strategyProtocol)
-  return observed === undefined || observed.cohort === bound?.cohort ? bound : observed
+  const allHashes = new Set<string>()
+  const hashCohorts = new Set<string>()
+  let hasIntraSessionMix = false
+  let hasUnhashedJevSession = false
+  let hasUnhashedTradingSession = false
+  for (const audit of audits) {
+    const hashes = sessionProtocolHashes(audit)
+    if (hashes.length > 1) hasIntraSessionMix = true
+    if (hashes.length > 0) {
+      for (const hash of hashes) {
+        allHashes.add(hash)
+        const program = jevProgramForHash(hash)
+        if (program !== undefined) hashCohorts.add(program.cohort)
+      }
+    } else {
+      const hasJevSleeve =
+        audit.entries.some((entry) => isJevAuditSleeve(entry.sleeve)) ||
+        audit.bySleeve.some((row) => isJevAuditSleeve(row.sleeve))
+      if (hasJevSleeve) hasUnhashedJevSession = true
+      else if (audit.metrics.fills > 0 || audit.metrics.entries > 0 || audit.calendar !== null) {
+        hasUnhashedTradingSession = true
+      }
+    }
+  }
+  if (hashCohorts.size > 1) return 'MIXED' as const
+  if (hashCohorts.size === 1) {
+    const [cohort] = hashCohorts
+    if (observed !== undefined && observed.cohort !== cohort) return 'MIXED' as const
+    for (const sleeve of observedJevSleeves) if (sleeve !== cohort) return 'MIXED' as const
+  }
+  if (allHashes.size === 0) {
+    const resolved = observed === undefined || observed.cohort === bound?.cohort ? bound : observed
+    return resolved === undefined
+      ? undefined
+      : { program: resolved, mixedProtocols: false, singleProtocolHash: null, distinctProtocolHashes: [] }
+  }
+  const distinctProtocolHashes = [...allHashes].sort()
+  const mixedProtocols =
+    hasIntraSessionMix || distinctProtocolHashes.length > 1 || hasUnhashedJevSession || hasUnhashedTradingSession
+  if (hashCohorts.size === 0) {
+    if (observed === undefined && bound === undefined) return undefined
+    const resolved = observed === undefined || observed.cohort === bound?.cohort ? bound! : observed
+    return {
+      program: resolved,
+      mixedProtocols,
+      singleProtocolHash: mixedProtocols ? null : distinctProtocolHashes[0]!,
+      distinctProtocolHashes,
+    }
+  }
+  const [cohort] = hashCohorts
+  if (!mixedProtocols) {
+    const hash = distinctProtocolHashes[0]!
+    return {
+      program: jevProgramForHash(hash)!,
+      mixedProtocols: false,
+      singleProtocolHash: hash,
+      distinctProtocolHashes,
+    }
+  }
+  const program = bound?.cohort === cohort ? bound : jevPrograms[cohort as keyof typeof jevPrograms]
+  return { program, mixedProtocols: true, singleProtocolHash: null, distinctProtocolHashes }
+}
+
+export interface JevProtocolCohortSummary {
+  readonly cohort: JevProgram['cohort']
+  readonly strategyProtocol: string | null
+  readonly strategyProtocolHashes: readonly string[]
+  readonly dates: readonly string[]
+  readonly sessions: number
+  readonly zeroFillSessions: number
+  readonly settledSessions: number
+  readonly fills: number
+  readonly grossRealizedMicros: string | null
+  readonly feesMicros: string | null
+  readonly netRealizedMicros: string | null
+  readonly tradedNotionalMicros: string
+  readonly slippage: ReturnType<typeof jevSlippage>
+}
+
+export const summarizeJevProtocolCohorts = (
+  audits: readonly AuditSession[],
+  fallbackProgram: JevProgram,
+  settledNetByDate: ReadonlyMap<string, bigint | null>,
+): readonly JevProtocolCohortSummary[] => {
+  const groups = new Map<
+    string,
+    {
+      readonly strategyProtocol: string | null
+      readonly strategyProtocolHashes: readonly string[]
+      readonly audits: AuditSession[]
+    }
+  >()
+  for (const audit of audits) {
+    const hashes = sessionProtocolHashes(audit)
+    const key = hashes.length === 1 ? hashes[0]! : hashes.length > 1 ? `MIXED:${hashes.join(',')}` : 'UNVERIFIED'
+    const existing = groups.get(key)
+    if (existing !== undefined) {
+      existing.audits.push(audit)
+    } else {
+      groups.set(key, {
+        strategyProtocol: hashes.length === 1 ? hashes[0]! : null,
+        strategyProtocolHashes: hashes,
+        audits: [audit],
+      })
+    }
+  }
+  return [...groups.entries()]
+    .map(([key, group]) => {
+      const sorted = group.audits.toSorted((a, b) => a.date.localeCompare(b.date))
+      return { key, ...group, audits: sorted, firstDate: sorted[0]?.date ?? '' }
+    })
+    .toSorted((a, b) => a.firstDate.localeCompare(b.firstDate) || a.key.localeCompare(b.key))
+    .map((group) => {
+      const cohortAudits = group.audits
+      const dates = cohortAudits.map((audit) => audit.date)
+      const zeroFillSessions = cohortAudits.filter((audit) => audit.metrics.fills === 0).length
+      const fills = cohortAudits.reduce((sum, audit) => sum + audit.metrics.fills, 0)
+      const tradedNotionalMicros = cohortAudits
+        .reduce((sum, audit) => sum + BigInt(audit.metrics.tradedNotionalMicros), 0n)
+        .toString()
+      const settledValues = cohortAudits.map((audit) => settledNetByDate.get(audit.date) ?? null)
+      const settledSessions = settledValues.filter((value) => value !== null).length
+      const allGrossKnown = cohortAudits.every(
+        (audit) =>
+          audit.metrics.realizedMicros !== null &&
+          audit.evidence.missingFillEvents === 0 &&
+          audit.evidence.unresolvedFills === 0,
+      )
+      const allFeesKnown = cohortAudits.every(
+        (audit) =>
+          audit.evidence.pendingFees === 0 &&
+          audit.evidence.missingFillEvents === 0 &&
+          audit.evidence.unresolvedFills === 0,
+      )
+      const allSettled = settledValues.length > 0 && settledValues.every((value) => value !== null)
+      const grossRealizedMicros = allGrossKnown
+        ? cohortAudits.reduce((sum, audit) => sum + BigInt(audit.metrics.realizedMicros!), 0n).toString()
+        : null
+      const feesMicros = allFeesKnown
+        ? cohortAudits
+            .reduce(
+              (sum, audit) =>
+                sum + BigInt(audit.metrics.directFeesMicros) + BigInt(audit.metrics.unallocatedPostedFeesMicros),
+              0n,
+            )
+            .toString()
+        : null
+      const netRealizedMicros = allSettled
+        ? settledValues.reduce<bigint>((sum, value) => sum + (value ?? 0n), 0n).toString()
+        : null
+      const slippage =
+        group.strategyProtocol !== null
+          ? jevSlippage(cohortAudits, jevProgramForHash(group.strategyProtocol) ?? fallbackProgram)
+          : { samples: 0, meanBps: null, medianBps: null }
+      return {
+        cohort: fallbackProgram.cohort,
+        strategyProtocol: group.strategyProtocol,
+        strategyProtocolHashes: group.strategyProtocolHashes,
+        dates,
+        sessions: cohortAudits.length,
+        zeroFillSessions,
+        settledSessions,
+        fills,
+        grossRealizedMicros,
+        feesMicros,
+        netRealizedMicros,
+        tradedNotionalMicros,
+        slippage,
+      }
+    })
 }
 
 export const inJevScope = (

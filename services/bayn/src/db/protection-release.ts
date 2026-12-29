@@ -2,7 +2,11 @@ import type { ReplayOpeningEquity } from './risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
-import { decodeFillFreeCancelTradeUpdate } from '../broker/trade-update-projection'
+import { matchesUnfilledBracketCancel } from '../broker/alpaca/snapshot-cache'
+import {
+  decodeFillFreeCancelTradeUpdate,
+  type DecodedFillFreeCancelTradeUpdate,
+} from '../broker/trade-update-projection'
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
 import {
   IntentState,
@@ -15,7 +19,12 @@ import {
 } from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
-import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
+import {
+  maximumRetainedProtections,
+  ProtectionCloseBasisSchema,
+  protectionCloseReducesPosition,
+  protectionReleaseCommitDeadlineAt,
+} from '../execution/protection-close-basis'
 import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
@@ -77,14 +86,19 @@ const frontierReasons = [
 ] as const
 
 const readbackRejectionReason = (
-  age: number,
+  nowMs: number,
   maximumObservationAgeMs: number,
   basis: RetainedReleaseBasis,
   verified: typeof VerifiedProtectionReleaseSchema.Type,
 ) => {
+  const age = nowMs - Date.parse(verified.root.evidence.observedAt)
   if (!Number.isFinite(age)) return 'invalid-age'
   if (age < 0) return 'clock-skew'
   if (age >= maximumObservationAgeMs) return 'stale-readback'
+  const acceptedSpan = Date.parse(verified.checkedAt) - Date.parse(verified.acceptedAt)
+  if (!Number.isFinite(acceptedSpan)) return 'invalid-age'
+  if (acceptedSpan < 0) return 'clock-skew'
+  if (acceptedSpan >= maximumObservationAgeMs) return 'expired-acceptance'
   if (!canonicalJsonEqualV1(basis.command, verified.command)) return 'command-mismatch'
   if (basis.acceptedAt !== verified.acceptedAt) return 'accepted-at-mismatch'
   return undefined
@@ -129,7 +143,7 @@ const ProtectionReleaseEvidence = Schema.Struct({
 
 export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof ProtectionReleaseEvidence.Type) => {
   const { readback } = evidence
-  const retained = readback.retainedBracket
+  const retained = readback.retainedBrackets
   return Schema.decodeUnknownResult(
     ProtectionCloseBasisSchema,
     strictParseOptions,
@@ -144,13 +158,15 @@ export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof Pro
     ...(retained === undefined
       ? {}
       : {
-          retainedBracket: {
-            intentId: retained.intentId,
-            symbol: retained.root.value.symbol,
-            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === retained.root.value.symbol)
-              ?.quantityAtoms,
-            orderIds: readback.openOrders.value.map(({ brokerOrderId }) => brokerOrderId).sort(),
-          },
+          retainedBrackets: retained.map(({ intentId, root }) => ({
+            intentId,
+            symbol: root.value.symbol,
+            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === root.value.symbol)?.quantityAtoms,
+            orderIds: readback.openOrders.value
+              .filter((o) => o.symbol === root.value.symbol)
+              .map(({ brokerOrderId }) => brokerOrderId)
+              .sort(),
+          })),
         }),
     signedQuantityAtoms: evidence.postedFills
       .reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n)
@@ -251,6 +267,8 @@ const verifyPostReconciliationCancelEvents = (
     readonly command: typeof NativeProtectionCancelCommandSchema.Type
     readonly protectionIntent: CancelVerificationIntent
     readonly trigger: JevExitTarget
+    readonly readback?: typeof VerifiedProtectionReleaseSchema.Type
+    readonly allowPendingCancelPair?: boolean
   },
 ) =>
   Effect.gen(function* () {
@@ -401,6 +419,7 @@ const verifyPostReconciliationCancelEvents = (
         AND s.recorded_at >= ${state.reconciliation.reconciledAt}::timestamptz
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PostReconciliationNotificationRows, strictParseOptions)))
 
+    const terminalCancels: DecodedFillFreeCancelTradeUpdate[] = []
     const verifyDecodedCancel = (notificationText: string | null) => {
       if (notificationText === null) return notification('notification-missing')
       const result = decodeFillFreeCancelTradeUpdate(notificationText, command.accountId)
@@ -425,6 +444,7 @@ const verifyPostReconciliationCancelEvents = (
         return notification('cancel-order-mismatch')
       const eventAtMs = parseUtcMillis(decoded.order.canceledAt ?? decoded.order.updatedAt ?? decoded.eventTimestamp)
       if (eventAtMs === undefined || eventAtMs < requestedMs || eventAtMs > nowMs) return notification('cancel-time')
+      if (decoded.brokerEvent === 'canceled') terminalCancels.push(decoded)
       return Result.succeed(decoded)
     }
 
@@ -462,6 +482,42 @@ const verifyPostReconciliationCancelEvents = (
     for (const pendingEventId of pendingOrderEventIds) {
       if (!backedPendingOrderEventIds.has(pendingEventId)) return brokerEvent('pending-unbacked')
     }
+    // An execution ID is ambiguous unless the exact commanded take-profit and its unfilled
+    // stop were both canceled in the same group. Recheck the broker read at record and use.
+    const reported = terminalCancels.find((event) => event.bracketCancel?.executionId !== undefined)
+    if (reported?.bracketCancel !== undefined) {
+      const stop = allowedLegs.find((leg) => leg.orderType === OrderType.StopLimit)
+      if (
+        !isBracket ||
+        target.brokerOrderId !== reported.order.brokerOrderId ||
+        target.orderType !== OrderType.Limit ||
+        target.status !== OrderStatus.New ||
+        stop?.status !== OrderStatus.Pending ||
+        allowedLegs.length !== 2 ||
+        allowedLegs.some(
+          (leg) => leg.filledQuantityAtoms !== '0' || leg.quantityAtoms !== protectionIntent.quantityAtoms,
+        )
+      )
+        return notification('cancel-target')
+      const sibling = terminalCancels.find((event) => event.order.brokerOrderId === stop.brokerOrderId)
+      if (sibling === undefined && input.allowPendingCancelPair === true && input.readback === undefined) {
+        return Result.succeed(false)
+      }
+      if (sibling?.bracketCancel === undefined) return notification('cancel-pair')
+      for (const event of terminalCancels) {
+        const cancel = event.bracketCancel
+        const expected =
+          event.order.brokerOrderId === stop.brokerOrderId ? sibling.bracketCancel : reported.bracketCancel
+        if (cancel?.groupId !== reported.bracketCancel.groupId) return notification('cancel-group')
+        if (cancel.executionId !== expected.executionId || cancel.canceledAt !== expected.canceledAt)
+          return notification('cancel-conflict')
+        if (input.readback !== undefined) {
+          const leg = input.readback.root.value.legs?.find((row) => row.brokerOrderId === event.order.brokerOrderId)
+          if (leg === undefined || !matchesUnfilledBracketCancel(leg, cancel.canceledAt))
+            return notification('cancel-readback')
+        }
+      }
+    }
     return Result.succeed(allowedLegs.every((leg) => canceledLegIds.has(leg.brokerOrderId)))
   })
 
@@ -495,57 +551,82 @@ export const readProtectionReleaseBasis = (
       WHERE c.exit_target IS NOT NULL
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(LatchRows, strictParseOptions)))
     if (latch === undefined) return yield* reject('no-latch')
+    if (latch.command.requestedAt >= latch.trigger.commitDeadlineAt) return yield* reject('commit-deadline')
 
     const intents = yield* IntentStore
     const stored = yield* intents.read(latch.command.intentId)
     if (Option.isNone(stored)) return yield* reject('missing-intent')
     const reconciliation = latch.trigger.evidence.portfolio.brokerState.reconciliation
     const load = readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
-    const checkFrontier = Effect.gen(function* () {
-      const candidate = yield* load
-      if (candidate === undefined) return yield* reject('frontier-unavailable')
-      if (candidate.authorityGenerationHash !== stored.value.intent.authorityGenerationHash)
-        return yield* reject('frontier-authority-generation')
-      if (candidate.reconciliationId !== reconciliation.reconciliationId)
-        return yield* reject('frontier-reconciliation')
-      if (candidate.mutations !== '0') return yield* reject('frontier-mutations')
-      if (candidate.protectionCommands !== '1') return yield* reject('frontier-protection-commands')
-      if (!canonicalJsonEqualV1(candidate.latestCommand, latch.command)) return yield* reject('frontier-latest-command')
-      const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
-        command: latch.command,
-        protectionIntent: stored.value.intent,
-        trigger: latch.trigger,
+    const checkFrontier = (allowPendingCancelPair: boolean) =>
+      Effect.gen(function* () {
+        const candidate = yield* load
+        if (candidate === undefined) return yield* reject('frontier-unavailable')
+        if (candidate.authorityGenerationHash !== stored.value.intent.authorityGenerationHash)
+          return yield* reject('frontier-authority-generation')
+        if (candidate.reconciliationId !== reconciliation.reconciliationId)
+          return yield* reject('frontier-reconciliation')
+        if (candidate.mutations !== '0') return yield* reject('frontier-mutations')
+        if (candidate.protectionCommands !== '1') return yield* reject('frontier-protection-commands')
+        if (!canonicalJsonEqualV1(candidate.latestCommand, latch.command))
+          return yield* reject('frontier-latest-command')
+        const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+          command: latch.command,
+          protectionIntent: stored.value.intent,
+          trigger: latch.trigger,
+          allowPendingCancelPair,
+        })
+        if (cancelCheck._tag === 'Failure') return yield* reject(cancelCheck.failure.reason)
+        return { frontier: candidate, allCanceled: cancelCheck.success }
       })
-      if (cancelCheck._tag === 'Failure') return yield* reject(cancelCheck.failure.reason)
-      return { frontier: candidate, allCanceled: cancelCheck.success }
-    })
-    let checked = yield* checkFrontier
+    let initialWaitMs = 0
+    if (probe !== undefined && probe.coalescingDelayMs > 0) {
+      const now = yield* Clock.currentTimeMillis
+      const accepted = Date.parse(latch.acceptedAt)
+      const deadline = accepted + probe.maximumAgeMs
+      const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
+      if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
+        initialWaitMs = waitMs
+      }
+    }
+    let checked = yield* checkFrontier(initialWaitMs > 0)
     if (checked === undefined) return undefined
     // If Alpaca has not yet emitted canceled for every working leg, give it at most one
     // coalescing interval from acceptance so readback avoids an unnecessary premature miss.
     if (probe !== undefined && !checked.allCanceled) {
       const now = yield* Clock.currentTimeMillis
       const accepted = Date.parse(latch.acceptedAt)
-      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const deadline = accepted + probe.maximumAgeMs
       const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
       if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
         yield* Effect.sleep(waitMs)
-        checked = yield* checkFrontier
+        checked = yield* checkFrontier(false)
+        if (checked === undefined) return undefined
+      } else if (initialWaitMs > 0) {
+        checked = yield* checkFrontier(false)
         if (checked === undefined) return undefined
       }
     }
     const book = latch.trigger.evidence.portfolio.brokerState
     const openPositions = book.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
-    let retainedIntent: ProtectionReleaseBasis['retainedIntent']
-    if (openPositions.length > 1) {
-      // A second position is eligible only when its original bracket or OCO can be verified independently.
-      if (openPositions.length !== 2) return yield* reject('position-count')
-      const otherPosition = openPositions.find((position) => position.symbol !== stored.value.intent.symbol)
-      if (otherPosition === undefined) return yield* reject('sibling-position')
+    if (
+      openPositions.length < 1 ||
+      openPositions.length > 1 + maximumRetainedProtections ||
+      openPositions.length !== book.positions.length
+    )
+      return yield* reject('position-count')
+    if (
+      new Set(openPositions.map((position) => position.symbol)).size !== openPositions.length ||
+      !openPositions.some((position) => position.symbol === stored.value.intent.symbol)
+    )
+      return yield* reject('sibling-position')
+    const retainedIntents: ProtectionReleaseBasis['retainedIntents'][number][] = []
+    for (const otherPosition of openPositions) {
+      if (otherPosition.symbol === stored.value.intent.symbol) continue
       const otherWorking = book.orders.filter(
         (order) => order.symbol === otherPosition.symbol && isWorkingOrderStatus(order.status),
       )
-      // Only two unfilled sibling legs can pass the broker proof. Avoid reserving six reads for a known miss.
+      // Avoid charging the broker for any group that cannot pass the independent readback.
       const otherId = otherWorking[0]?.intentId
       if (
         otherWorking.length !== 2 ||
@@ -556,10 +637,13 @@ export const readProtectionReleaseBasis = (
       const other = yield* intents.read(otherId)
       if (
         Option.isNone(other) ||
+        other.value.intent.intentId !== otherId ||
+        other.value.intent.symbol !== otherPosition.symbol ||
+        other.value.intent.accountId !== accountId ||
         (!isBracketProtection(other.value.intent.protection) && !isOcoProtection(other.value.intent.protection))
       )
         return yield* reject('sibling-intent')
-      retainedIntent = other.value.intent
+      retainedIntents.push(other.value.intent)
     }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
@@ -579,7 +663,7 @@ export const readProtectionReleaseBasis = (
     return {
       ...latch,
       protectionIntent: stored.value.intent,
-      ...(retainedIntent === undefined ? {} : { retainedIntent }),
+      retainedIntents,
       postedFills,
       frontier: checked.frontier,
     } satisfies ProtectionReleaseBasis & { readonly frontier: ReleaseFrontier }
@@ -614,8 +698,8 @@ export const recordProtectionReleaseProof = (
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
       const { command, trigger, frontier } = basis
-      const age = (yield* Clock.currentTimeMillis) - Date.parse(verified.root.evidence.observedAt)
-      const rejection = readbackRejectionReason(age, maximumObservationAgeMs, basis, verified)
+      const nowMs = yield* Clock.currentTimeMillis
+      const rejection = readbackRejectionReason(nowMs, maximumObservationAgeMs, basis, verified)
       if (rejection !== undefined) {
         yield* annotateProtectionReleaseRecord('rejected', rejection)
         return undefined
@@ -634,6 +718,7 @@ export const recordProtectionReleaseProof = (
         command,
         protectionIntent: basis.protectionIntent,
         trigger,
+        readback: verified,
       })
       if (cancelCheck._tag === 'Failure') {
         yield* annotateProtectionReleaseRecord('rejected', cancelCheck.failure.category)
@@ -720,15 +805,21 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
       if (row === undefined || row.protection === null) return undefined
       const { evidence } = row
       const hash = canonicalHashV1Result(evidence)
-      const age = (yield* Clock.currentTimeMillis) - Date.parse(evidence.readback.root.evidence.observedAt)
+      const nowMs = yield* Clock.currentTimeMillis
+      const age = nowMs - Date.parse(evidence.readback.root.evidence.observedAt)
+      const acceptedSpan = Date.parse(evidence.readback.checkedAt) - Date.parse(evidence.readback.acceptedAt)
       if (
         Result.isFailure(hash) ||
         hash.success !== scope.proofId ||
         evidence.cycleId !== scope.cycleId ||
         evidence.readback.command.accountId !== scope.accountId ||
+        evidence.readback.command.requestedAt >= row.trigger.commitDeadlineAt ||
         !Number.isFinite(age) ||
         age < 0 ||
-        age >= maximumObservationAgeMs
+        age >= maximumObservationAgeMs ||
+        !Number.isFinite(acceptedSpan) ||
+        acceptedSpan < 0 ||
+        acceptedSpan >= maximumObservationAgeMs
       )
         return undefined
       const current = yield* readReleaseFrontier(
@@ -748,6 +839,7 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
           protection: row.protection,
         },
         trigger: row.trigger,
+        readback: evidence.readback,
       })
       if (cancelCheck._tag === 'Failure') return undefined
       return yield* consume(evidence, row.trigger)
@@ -822,13 +914,17 @@ export const readProtectionSubmit = (
       (evidence, trigger) =>
         Effect.gen(function* () {
           const proven = deriveProtectionCloseBasis(proofId, evidence)
+          const commitDeadlineAt = Result.isSuccess(proven)
+            ? protectionReleaseCommitDeadlineAt(trigger, proven.success.checkedAt)
+            : undefined
           const now = yield* currentUtcInstant
           if (
             Result.isFailure(proven) ||
+            commitDeadlineAt === undefined ||
             !canonicalJsonEqualV1(proven.success, row.protectionClose) ||
             now >= row.expiresAt ||
-            now >= trigger.commitDeadlineAt ||
-            row.databaseAt >= trigger.commitDeadlineAt ||
+            now >= commitDeadlineAt ||
+            row.databaseAt >= commitDeadlineAt ||
             (submitExpiresAt !== undefined && now >= submitExpiresAt)
           )
             return undefined
@@ -846,14 +942,18 @@ export const readCurrentProtectionClose = (
   withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
     Effect.gen(function* () {
       const basis = deriveProtectionCloseBasis(reference.proofId, evidence)
+      const commitDeadlineAt = Result.isSuccess(basis)
+        ? protectionReleaseCommitDeadlineAt(trigger, basis.success.checkedAt)
+        : undefined
       const brokerState = trigger.evidence.portfolio.brokerState
       const now = yield* currentUtcInstant
       if (
         Result.isFailure(basis) ||
+        commitDeadlineAt === undefined ||
         reference.checkedAt !== basis.success.checkedAt ||
         trigger.entryDecisionHash !== evidence.entryDecisionHash ||
         brokerState.reconciliation.reconciliationId !== evidence.baselineReconciliationId ||
-        now >= trigger.commitDeadlineAt
+        now >= commitDeadlineAt
       )
         return undefined
       const sql = yield* PgClient.PgClient

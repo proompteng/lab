@@ -411,7 +411,10 @@ export const ownJevObservation = (input: JevObservation) =>
     // An external payload must still match the identity of its decoded representation.
     if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    return sealObservation(payload, verified)
+    const { snapshot: _snapshot, contentHash: _contentHash, ...sealedPayload } = verified
+    verifiedRestoredObservationSlot.attach(sealedPayload, verified)
+    freezeEvidence(sealedPayload)
+    return sealObservation(sealedPayload as unknown as JevObservation, verified)
   })
 
 export const isOwnedJevObservation = (observation: OwnedJevObservation) => ownedObservationFlag.has(observation)
@@ -536,9 +539,11 @@ export const makeOwnedJevObservation = (input: Parameters<typeof jevObservationP
     }).pipe(Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)))
     if (!isDeepStrictEqual(decoded, detached))
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    const payload = { ...decoded, manifest: { ...manifest }, rows, portfolio }
+    const frozenRows = freezeEvidence(rows)
+    const frozenManifest = freezeEvidence(manifest) as unknown as Readonly<Record<string, unknown>>
+    const payload = { ...decoded, manifest: frozenManifest, rows: frozenRows, portfolio }
     const verified = yield* verifyObservation(payload, snapshot)
-    return sealObservation(payload, verified)
+    return sealObservation(payload as unknown as JevObservation, verified)
   })
 
 /** Restore the current typed graph while retaining the exact admitted source identity. */

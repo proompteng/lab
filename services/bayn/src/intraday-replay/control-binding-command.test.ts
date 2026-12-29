@@ -17,8 +17,9 @@ const invoke = async (args: readonly string[]) => {
   return { stdout, stderr, exitCode }
 }
 
+let cachedBindingFixture: ReturnType<typeof controlBindingFixture> | undefined
 const writeFixture = (root: string) => {
-  const fixture = controlBindingFixture()
+  const fixture = (cachedBindingFixture ??= controlBindingFixture())
   const plan = `${JSON.stringify(fixture.plan)}\n`
   const opening = `${JSON.stringify(fixture.opening)}\n`
   writeFileSync(join(root, 'plan.json'), plan, { mode: 0o600 })
@@ -80,7 +81,7 @@ test('the CLI retains private, pinned inputs and rejects an overwrite', async ()
   }
 }, 15000)
 
-test.each(['plan', 'opening', 'source-receipt'] as const)(
+test.concurrent.each(['plan', 'opening', 'source-receipt'] as const)(
   'a changed %s cannot publish binding output',
   async (name) => {
     const root = mkdtempSync(join(tmpdir(), 'bayn-control-binding-'))

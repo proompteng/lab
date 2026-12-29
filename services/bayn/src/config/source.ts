@@ -15,8 +15,17 @@ import {
 } from '../schemas'
 import {
   CapitalAuthoritySelectionSchema,
+  defaultFeatureFlagsCacheTtlMs,
+  defaultFeatureFlagsEntityId,
+  defaultFeatureFlagsNamespaceKey,
+  defaultFeatureFlagsTimeoutMs,
+  maximumFeatureFlagsCacheTtlMs,
+  maximumFeatureFlagsTimeoutMs,
   maximumOperationalThresholdMs,
+  minimumFeatureFlagsCacheTtlMs,
+  minimumFeatureFlagsTimeoutMs,
   minimumOperationalThresholdMs,
+  type FeatureFlagsRuntimeConfig,
   type ParsedRuntimeConfig,
 } from './model'
 import { kafkaBootstrapDeadlineMs, KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
@@ -27,6 +36,12 @@ const ProvenanceMode = Schema.Literals(['production', 'development'])
 const RetryAttempts = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))
 const OperationalThresholdMs = Schema.Int.check(
   Schema.isBetween({ minimum: minimumOperationalThresholdMs, maximum: maximumOperationalThresholdMs }),
+)
+const FeatureFlagsTimeoutMs = Schema.Int.check(
+  Schema.isBetween({ minimum: minimumFeatureFlagsTimeoutMs, maximum: maximumFeatureFlagsTimeoutMs }),
+)
+const FeatureFlagsCacheTtlMs = Schema.Int.check(
+  Schema.isBetween({ minimum: minimumFeatureFlagsCacheTtlMs, maximum: maximumFeatureFlagsCacheTtlMs }),
 )
 
 export const ReplicaAddresses = Schema.Trim.pipe(
@@ -79,8 +94,24 @@ export const kafkaMarketConfig = Config.option(Config.schema(ReplicaAddresses, '
   ),
 )
 
+export const featureFlagsConfig: Config.Config<FeatureFlagsRuntimeConfig> = Config.all({
+  enabled: Config.Boolean('BAYN_FEATURE_FLAGS_ENABLED').pipe(Config.withDefault(false)),
+  url: Config.option(nonEmptyString('BAYN_FEATURE_FLAGS_URL')).pipe(Config.map(Option.getOrUndefined)),
+  timeoutMs: Config.schema(FeatureFlagsTimeoutMs, 'BAYN_FEATURE_FLAGS_TIMEOUT_MS').pipe(
+    Config.withDefault(defaultFeatureFlagsTimeoutMs),
+  ),
+  namespaceKey: nonEmptyString('BAYN_FEATURE_FLAGS_NAMESPACE').pipe(
+    Config.withDefault(defaultFeatureFlagsNamespaceKey),
+  ),
+  entityId: nonEmptyString('BAYN_FEATURE_FLAGS_ENTITY_ID').pipe(Config.withDefault(defaultFeatureFlagsEntityId)),
+  cacheTtlMs: Config.schema(FeatureFlagsCacheTtlMs, 'BAYN_FEATURE_FLAGS_CACHE_TTL_MS').pipe(
+    Config.withDefault(defaultFeatureFlagsCacheTtlMs),
+  ),
+})
+
 export const runtimeConfigSource = Config.all({
   kafka: kafkaMarketConfig,
+  featureFlags: featureFlagsConfig,
   nativeArrivalCapture: Config.Boolean('BAYN_NATIVE_ARRIVAL_CAPTURE').pipe(Config.withDefault(false)),
   nativeArrivalCaptureUntil: Config.option(Config.schema(UtcInstantSchema, 'BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL')),
   nativeArrivalCaptureWindows: Config.option(
@@ -141,6 +172,7 @@ export const runtimeConfigSource = Config.all({
   Config.map(
     (config): ParsedRuntimeConfig => ({
       kafka: config.kafka,
+      featureFlags: config.featureFlags,
       nativeArrivalCapture: config.nativeArrivalCapture,
       nativeArrivalCaptureUntil: Option.getOrUndefined(config.nativeArrivalCaptureUntil),
       nativeArrivalCaptureWindows: Option.getOrUndefined(config.nativeArrivalCaptureWindows),

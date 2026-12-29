@@ -2450,6 +2450,170 @@ spec:
     ).toBe(true)
     expect(ofz.calls).toHaveLength(0)
   })
+
+  it('allows kube job-controller to remove batch.kubernetes.io/job-tracking on orphaned protected Pods without weakening update checks', async () => {
+    const { kube, put } = createFixtureKube()
+    put(RESOURCE_MAP.AgentProvider, agyUltraManifestProvider)
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    const basePod = (
+      overrides: {
+        deletionTimestamp?: string
+        finalizers?: string[]
+        omitFinalizers?: boolean
+        labels?: Record<string, string>
+        annotations?: Record<string, string>
+        ownerReferences?: Array<Record<string, unknown>>
+        serviceAccountName?: string
+      } = {},
+    ) => ({
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: 'agy-bayn5-1228-failedopen-job-gf52m',
+        namespace: 'agents',
+        ...(overrides.deletionTimestamp ? { deletionTimestamp: overrides.deletionTimestamp } : {}),
+        ...(overrides.omitFinalizers
+          ? {}
+          : { finalizers: overrides.finalizers ?? ['batch.kubernetes.io/job-tracking'] }),
+        labels: overrides.labels ?? {
+          'agents.proompteng.ai/agent-run': 'agy-bayn5-1228-failedopen',
+          'agents.proompteng.ai/agent': 'agy-ultra',
+          'agents.proompteng.ai/provider': 'agy-ultra',
+          'job-name': 'agy-bayn5-1228-failedopen-job',
+        },
+        annotations: overrides.annotations ?? {},
+        ownerReferences: overrides.ownerReferences ?? [
+          {
+            apiVersion: 'batch/v1',
+            kind: 'Job',
+            name: 'agy-bayn5-1228-failedopen-job',
+            uid: 'missing-job-uid',
+            controller: true,
+          },
+        ],
+      },
+      spec: {
+        serviceAccountName: overrides.serviceAccountName ?? 'agy-ultra',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true } },
+        ],
+        containers: [
+          {
+            name: 'agent-runner',
+            volumeMounts: [{ name: 'agy-session', mountPath: '/var/run/agy-ultra-session', readOnly: true }],
+          },
+        ],
+      },
+    })
+
+    // Owning Job is absent from kube (already deleted via Background propagation).
+    // Both job-controller SA and kube-controller-manager can remove batch.kubernetes.io/job-tracking,
+    // whether deletionTimestamp is already set or not, and whether finalizers becomes [] or omitted.
+    for (const [uid, username, deletionTimestamp, omitFinalizers] of [
+      [
+        'orphan-job-controller-deleting',
+        'system:serviceaccount:kube-system:job-controller',
+        '2026-12-28T10:22:49Z',
+        true,
+      ],
+      ['orphan-kcm-pre-delete', 'system:kube-controller-manager', undefined, false],
+    ] as const) {
+      const res = await evaluateProviderAdmissionReview(
+        review({
+          uid,
+          operation: 'UPDATE',
+          namespace: 'agents',
+          name: 'agy-bayn5-1228-failedopen-job-gf52m',
+          resource: { group: '', version: 'v1', resource: 'pods' },
+          userInfo: { username },
+          oldObject: basePod({ deletionTimestamp }),
+          object: basePod({ deletionTimestamp, finalizers: [], omitFinalizers }),
+        }),
+        deps,
+      )
+      expect(res.response?.allowed).toBe(true)
+    }
+
+    // Preserving unrelated finalizers while removing only batch.kubernetes.io/job-tracking is allowed.
+    const keepOtherFinalizer = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'orphan-keep-other-finalizer',
+        operation: 'UPDATE',
+        namespace: 'agents',
+        name: 'agy-bayn5-1228-failedopen-job-gf52m',
+        resource: { group: '', version: 'v1', resource: 'pods' },
+        userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+        oldObject: basePod({ finalizers: ['batch.kubernetes.io/job-tracking', 'example.com/other'] }),
+        object: basePod({ finalizers: ['example.com/other'] }),
+      }),
+      deps,
+    )
+    expect(keepOtherFinalizer.response?.allowed).toBe(true)
+
+    // Non-job-controller principals are still denied when removing batch.kubernetes.io/job-tracking.
+    const nonControllerDenied = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'orphan-non-controller-deny',
+        operation: 'UPDATE',
+        namespace: 'agents',
+        name: 'agy-bayn5-1228-failedopen-job-gf52m',
+        resource: { group: '', version: 'v1', resource: 'pods' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        oldObject: basePod({ deletionTimestamp: '2026-12-28T10:22:49Z' }),
+        object: basePod({ deletionTimestamp: '2026-12-28T10:22:49Z', finalizers: [] }),
+      }),
+      deps,
+    )
+    expect(nonControllerDenied.response?.allowed).toBe(false)
+
+    // Piggybacking a spec, label, annotation, ownerReference, or extra finalizer mutation is still denied.
+    for (const [uid, mutated] of [
+      ['orphan-mutate-spec', basePod({ finalizers: [], serviceAccountName: 'agents-sa' })],
+      ['orphan-mutate-labels', basePod({ finalizers: [], labels: { 'agents.proompteng.ai/provider': 'other' } })],
+      ['orphan-mutate-annotations', basePod({ finalizers: [], annotations: { injected: 'true' } })],
+      ['orphan-mutate-owners', basePod({ finalizers: [], ownerReferences: [] })],
+      ['orphan-strip-other-finalizer', basePod({ finalizers: [] })],
+    ] as const) {
+      const oldObj =
+        uid === 'orphan-strip-other-finalizer'
+          ? basePod({ finalizers: ['batch.kubernetes.io/job-tracking', 'example.com/other'] })
+          : basePod()
+      const res = await evaluateProviderAdmissionReview(
+        review({
+          uid,
+          operation: 'UPDATE',
+          namespace: 'agents',
+          name: 'agy-bayn5-1228-failedopen-job-gf52m',
+          resource: { group: '', version: 'v1', resource: 'pods' },
+          userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+          oldObject: oldObj,
+          object: mutated,
+        }),
+        deps,
+      )
+      expect(res.response?.allowed).toBe(false)
+    }
+
+    // Creating a protected Pod without a verifiable owning Job remains denied.
+    const createMissingJob = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'orphan-create-missing-job',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-bayn5-1228-failedopen-job-gf52m',
+        resource: { group: '', version: 'v1', resource: 'pods' },
+        userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+        object: basePod(),
+      }),
+      deps,
+    )
+    expect(createMissingJob.response?.allowed).toBe(false)
+    expect(createMissingJob.response?.status?.message).toBe(
+      'Owning Job for protected provider Pod could not be verified',
+    )
+  })
 })
 
 describe('provider admission graceful shutdown draining', () => {

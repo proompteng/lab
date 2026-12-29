@@ -69,7 +69,7 @@ test('persistIntradaySnapshotReference inserts and verifies conflict in a single
         },
       ]
     }
-    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ inserted: false, matches: true }]
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matched: true }]
     return [{ cycle_id: document.bindings.cycleId }]
   })
   const cycle = fixture.input.cycle
@@ -110,7 +110,7 @@ test('persistIntradaySnapshotReference rechecks concurrent conflicts with a fres
         },
       ]
     }
-    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ inserted: false, matches: false }]
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matched: false }]
     if (queryText.includes('SELECT EXISTS')) return [{ matches: true }]
     return [{ cycle_id: document.bindings.cycleId }]
   })
@@ -141,7 +141,7 @@ test('persistIntradaySnapshotReference rejects divergent manifests after fresh s
   const document = Result.getOrThrow(decodeCycleDecisionDocument(fixture.expected))
   const ref = snapshotRefFixture(document.bindings.snapshotId)
   const { sql, executed } = makeSnapshotReferenceSqlMock((queryText) => {
-    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ inserted: false, matches: false }]
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matched: false }]
     if (queryText.includes('SELECT EXISTS')) return [{ matches: false }]
     return []
   })
@@ -170,4 +170,77 @@ test('persistIntradaySnapshotReference rejects divergent manifests after fresh s
   }
   expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
   expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(1)
+})
+
+test('bindDecision folds matching streaming snapshot reference into combined persister and rejects divergence', async () => {
+  const fixture = await Effect.runPromise(decisionConstructionFixture)
+  const document = Result.getOrThrow(decodeCycleDecisionDocument(fixture.expected))
+  if (document.mode !== 'PAPER' || document.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7') {
+    throw new Error('Expected PAPER Jev entry decision fixture')
+  }
+  const observationManifest = document.strategyDecision.evidence.observation.manifest as Record<string, unknown>
+  const matchingRef = {
+    schemaVersion: 'bayn.streaming-snapshot-reference.v1' as const,
+    manifest: observationManifest,
+  } as unknown as StreamingVerifiedSnapshotReference
+  const cycle = fixture.input.cycle
+  const { makeCycleQueries } = await import('./queries')
+
+  // Simulate snapshot_ref_matched=true on first insert and false on divergence.
+  let diverge = false
+  const foldedQueries: string[] = []
+  const foldedSql = new Proxy(
+    (strings: TemplateStringsArray, ..._values: unknown[]) => {
+      const q = strings.join('?')
+      foldedQueries.push(q)
+      if (q.includes('snapshot_ref_inserted')) {
+        return Effect.succeed([
+          {
+            mismatch: diverge ? 'DECISION_MARKET_DATA' : null,
+            decision_hash: diverge ? null : document.contentHash,
+            tuple_version: diverge ? null : '1:1:(0,1):1:0',
+            snapshot_ref_matched: !diverge,
+          },
+        ])
+      }
+      if (q.includes('SELECT EXISTS')) return Effect.succeed([{ matches: false }])
+      if (q.includes('INSERT INTO')) return Effect.succeed([{ snapshot_id: document.bindings.snapshotId }])
+      return Effect.succeed([{ cycle_id: document.bindings.cycleId }])
+    },
+    {
+      get(_target, key) {
+        if (key === 'json') return (value: unknown) => value
+        if (key === 'withTransaction') return <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+        return undefined
+      },
+      apply(target, _thisArg, args) {
+        if (typeof args[0] === 'string') return args[0]
+        return target(args[0] as TemplateStringsArray, ...args.slice(1))
+      },
+    },
+  ) as unknown as PgClient.PgClient
+  const foldedPrograms = makeCycleBindingPrograms(foldedSql, makeCycleQueries(foldedSql), {
+    readLocked: () => Effect.succeed(cycle),
+    requireApplied: () => Effect.void,
+  } as unknown as CycleMutationPrimitives)
+
+  const ok = await Effect.runPromise(
+    foldedPrograms.bindDecision(document.bindings.cycleId, document, document.createdAt, {
+      streamingSnapshotReferences: [matchingRef],
+    }),
+  )
+  expect(ok.changed).toBe(true)
+  expect(foldedQueries.filter((q) => q.includes('snapshot_ref_inserted'))).toHaveLength(1)
+  expect(foldedQueries.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(0)
+
+  diverge = true
+  const rejected = await Effect.runPromise(
+    foldedPrograms
+      .bindDecision(document.bindings.cycleId, document, document.createdAt, {
+        streamingSnapshotReferences: [matchingRef],
+      })
+      .pipe(Effect.result),
+  )
+  expect(Result.isFailure(rejected)).toBe(true)
+  if (Result.isFailure(rejected)) expect(rejected.failure.failure).toBe('conflict')
 })

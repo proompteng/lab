@@ -15,6 +15,18 @@ function rejects(input: unknown) {
 }
 
 describe('Tengri BFF action schema', () => {
+  test('workspace version checks require the exact workspace and cannot supply a target image', () => {
+    const action = {
+      action: 'workspace-versions',
+      agentId: 'agent-test',
+      workspaceUid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    }
+    accepts(action)
+    rejects({ ...action, workspaceUid: undefined })
+    rejects({ ...action, agentId: '../other' })
+    rejects({ ...action, image: 'another' })
+  })
+
   test('scopes active-run reads to a validated conversation without changing workspace reads', () => {
     const action = { action: 'active-codex-runs', agentId: 'agent-test' } as const
     expect(tengriActionSchema.parse(action)).toEqual(action)

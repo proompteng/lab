@@ -44,6 +44,9 @@ const snapshotCoversTradingDate = (result: ReconciliationPassResult, checkedAt: 
 // Reconciliation results are also hashed into durable replay evidence.
 const reconciliationCutSlot = createInternalSlot<BrokerReconciliationCut>('bayn.reconciliation.observationCut')
 export const reconciliationObservationCut = (result: ReconciliationPassResult) => reconciliationCutSlot.get(result)
+const reconciliationLastEquitySlot = createInternalSlot<string>('bayn.reconciliation.lastEquityMicros')
+export const reconciliationLastEquityMicros = (result: ReconciliationPassResult) =>
+  reconciliationLastEquitySlot.get(result)
 
 const runAttempt = (
   dependencies: ReconciliationDependencies,
@@ -63,13 +66,15 @@ const runAttempt = (
             ? complete
             : Effect.void,
         ),
-        Effect.map((result) =>
-          cut === undefined
-            ? result
-            : Object.isExtensible(result)
-              ? reconciliationCutSlot.attach(result, cut)
-              : Object.freeze(reconciliationCutSlot.attach({ ...result }, cut)),
-        ),
+        Effect.map((result) => {
+          const wasFrozen = !Object.isExtensible(result)
+          const target = wasFrozen ? { ...result } : result
+          if (cut !== undefined) {
+            reconciliationCutSlot.attach(target, cut)
+          }
+          reconciliationLastEquitySlot.attach(target, snapshot.account.value.lastEquityMicros)
+          return wasFrozen ? Object.freeze(target) : target
+        }),
       ),
     ),
     Effect.withLogSpan('reconciliation'),

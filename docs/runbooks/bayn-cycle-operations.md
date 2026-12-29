@@ -52,6 +52,63 @@ Check the deployed revision and the controller's `RECOVERED` pass, then verify `
 the active kill state and current reconciliation in `GET /v1/status`. Confirm an actual usable decision or an explicit
 waiting reason in the native pass. A restored authority alone does not prove a decision, order or fill.
 
+### Verify a timed exit
+
+Jev warns when broker evidence is missing inside the exit window and logs an error if it is missing at the
+deadline. Both report `fillTiming=UNVERIFIED`. Check open orders, protection and remaining exposure immediately.
+The observation gap can end before the exit fills. `deadlineOverrunMs` measures when Bayn checked the deadline.
+
+Match the log's `cycleId` to its intents and broker fills. Reconcile the full entry quantity against all exit
+fills, including protective legs. Compare the final closing fill's `source_timestamp` with `maximumHoldDueAt`
+in UTC. An early fill can appear in a later snapshot. Treat any residual quantity or incomplete history as
+unresolved.
+
+### Confirm protection release before a close
+
+If a PAPER take-profit cancellation carries an execution ID, require both canceled bracket children in the
+same group. Verify the requested order, exact cancellation times, zero fills, current account and remaining
+quantity against a fresh broker read. Any contradiction, pending fill or other mutation invalidates the proof.
+A sale still requires the normal authority, risk, price, quantity and deadline checks.
+
+A close can leave up to three other protected positions. Verify each original bracket or OCO group, including
+a separate broker read for each held stop absent from the open list. Retained held-stop reads run concurrently
+with the account, open-order and position reads to stay within two HTTP hops. Reserve headroom for ten reads and charge
+four plus two per retained group. The 1.8 second timeout and quota reserve still apply. When a probe returns
+without reserving broker quota because the paired cancellation notification is still in flight, up to two
+subsequent source-event reconciliations re-probe before falling back to full reconciliation. A transient
+`CLOSE_QUOTE_PENDING` wait retains the verified release proof until the next quote wakeup or broker capture.
+Incomplete evidence requires full broker reconciliation.
+
+Recovery revisits the earliest requested protection release first within the session. If that position
+still has shares, keep the other brackets intact for scheduled phase closes, rebalances and early maximum
+hold exits. The original release can retry. Protective stops, hard holding deadlines and mandatory liquidation
+can still proceed. Reanchoring a stop does not start this sequence. Check remaining broker quantity before
+interpreting an unfinished cycle as exposure. Accounting can finish after the last share sells.
+
+For migration, confirm no live close or stored proof depends on the former singular retained bracket field.
+Records without a retained position keep their original shape. Once a close has recorded a list of retained
+brackets, do not roll back its reader while the close is active. Reconcile the close on a revision that reads
+the proof first.
+
+### Investigate a released stop
+
+`BaynReleasedStopGap` warns on the first fresh evaluation above 15 seconds. Check open orders, positions and fills
+at the broker immediately. Do not submit a second close based on an alert. In
+`bayn_cycle_released_stop_gap_seconds`, inspect both evidence series across all active cycles.
+
+- `awaiting` measures the oldest open gap after a stop cancellation. The remaining shares come from fills.
+  A pending order alone cannot confirm coverage. A pending OCO stop needs its own working parent, and both
+  must cover the remaining quantity. Verify the broker feed because delayed observations can overstate this age.
+- `confirmed` measures the longest gap that ended in the last two minutes with a matching NEW order.
+  Each cancellation and restoration has its own interval. A second release cannot erase the first.
+  A completed gap can outlive the position in the alert so a 30-second scrape can capture it.
+
+Match the account, cycle, symbol and closing side. Include standalone stops and bracket or OCO children.
+Compare residual shares at each replacement's broker timestamp with its unfilled quantity. A later fill
+cannot retroactively qualify an undersized order. Check the final fills separately. A flat book or adequate
+working coverage ends the awaiting signal. The alert resolves when neither series exceeds 15 seconds.
+Missing telemetry cannot establish recovery.
+
 ### Expired entry recovery during a reconciliation outage
 
 An accepted BUY may still be working when its original approval or submission deadline expires. On a scheduled
@@ -209,8 +266,9 @@ no-trade records remain readable for investigation; reading one grants no permis
    `routing.requestDispatchedAt` is non-null, `waiting_response` marks Undici `onRequestStart` before wire writes,
    and `last_response_wait_ms` absorbs event-loop stalls); `bayn.alpaca.mutation.body` and
    `broker.mutation.response_observed_at` / `after_response_ms` measure application body completion and monotonic
-   post-response classification plus projection invalidation; durable `routing.{startedAt, requestDispatchedAt,
-   completedAt}` and `SUBMIT_ACCEPTED.occurred_at` remain wall-clock boundaries that exclude final-authorization
+   post-response classification plus projection invalidation. The durable routing timestamps
+   `startedAt`, `requestDispatchedAt` and `completedAt`, along with `SUBMIT_ACCEPTED.occurred_at`,
+   remain wall-clock boundaries that exclude final-authorization
    and receipt commit. Reconcile an interrupted or unknown response through durable recovery before considering
    another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
@@ -372,20 +430,29 @@ Confirm the current Restate registration's label selector before comparing worke
   Warmup, a bound decision, cutoff, and ordinary abstention do not trigger this alert. Restore the failed input owner;
   do not relax freshness, admission, risk, or authority gates or force a trade.
 - `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
+  The rule stops evaluating the deadline at the open. A resolution then does not prove a replay passed.
+  Compare the scheduled workflow start and completion times with the session. A successful synthetic Jev
+  probe alone cannot establish a successful premarket replay.
+  If `TorghutWSForwarderNotReady` also fires, inspect `torghut_ws_readyz_gate_status` and
+  `torghut_ws_readyz_error_class` for the affected channel. While this critical email alert fires,
+  Alertmanager inhibits only the duplicate `KafkaDependentDeploymentUnavailable` email for
+  `bayn/torghut-ws`. Both rules remain visible. A deployment outage without that feed alert pages independently.
   Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
-  Jev probe sends one synthetic request through the existing restricted proxy and may start through 08:42 and finish
-  by 08:44, so the premarket check stays at 08:45 or later. Check `bayn-jev-rehearsal` logs for the revision, outcome
-  and duration. A valid veto passes. The deterministic replay uses a simulated broker. Readiness keeps strict
-  `torghut_ws_readyz_status == 1` and finite positive `flink_jobmanager_job_uptime`, using bounded read-only retries
-  (4 attempts, 15s apart) for transient flaps or probe scrape lag.
-  The scheduled check joins the expected 08:40 Job to its CronJob owner, start, success and exact log pod.
-  A manually created Job can share the same owner, so verify the scheduled minute in its name and the
-  CronJob's last schedule timestamp. Check the Alloy scheduled Job allowlist if Mimir lacks these series.
-  After 13:15 UTC, scheduled `CLOSED` results must confirm two-replica agreement on the 13:15 UTC session open so
-  late runs after a trading day fail instead of falsely reporting `CLOSED`.
-  A manual (`workflow_dispatch`) rerun still fails `preflight` when provider transport is `UNVERIFIED` (requiring a
-  same-build probe within 45 minutes to pass and never erasing a missed schedule), while allowing the isolated session
-  replay to run when execution checks pass on a verified embedded revision.
+  Jev probe runs in the existing Bayn research worker. Read the shared Restate handler with
+  `POST /BaynJevRehearsal/daily/status` and `{}`. Verify `enabled`, the deployed revision, today's `lastReceipt`
+  and the following weekday's `nextScheduledFor`. The 08:40 New York slot expires at 08:42. The probe sends one
+  synthetic request through the existing proxy. A valid veto passes. A missing, late or ambiguous response
+  does not qualify. Never rerun an ambiguous request. A durable claim prevents a crash from spending twice.
+  The scheduled check requires a successful receipt for this session's slot within the past 45 minutes.
+  If GitHub has not started the scheduled check by 08:45 New York time, dispatch the same strict check from main.
+  Run `gh workflow run bayn-premarket.yml --ref main -f mode=preopen` and verify its receipt and replay finish.
+  This consumes the existing receipt and uses a simulated broker. The dispatch cannot erase a missing scheduled run.
+  On a disconnected feed or stale IEX quote, the strict check refreshes both Kargo manifests and runtime evidence
+  every 30 seconds through 09:04. Other transient failures have up to four attempts 15 seconds apart. It requires
+  `torghut_ws_readyz_status == 1`, finite positive Flink uptime and a completed replay before 09:25.
+  After 13:15 UTC a scheduled `CLOSED` result requires two-replica agreement on the 13:15 UTC session open.
+  Use `-f mode=diagnostic` only for isolated troubleshooting. An unverified provider still fails preflight even
+  when the execution and deployed revision checks qualify for a diagnostic replay.
 - The BAYN shadow evidence workflow reports advisory warnings at 09:21 and 20:35 New York time.
   Check the premarket summary at 08:45 for earlier calendar faults. Check the shared `status` handlers for
   `BaynV4Shadow/iex` and `BaynIntradayShadow/iex` if a journal is late or a wake is overdue.
@@ -414,6 +481,8 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+  This alert and `BaynCycleFailed` retain firing for five minutes after their expressions clear.
+  Compare the projection time with the last successful controller pass and the broker's observation time.
 - `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
   When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
   without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
@@ -431,12 +500,28 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynCycleStalled`: branch on `cycle.reason` in `GET /v1/status`. `submissionCutoffAt` remains a hard deadline for an
   ACTIVE cycle until its immutable decision is bound. A decision-bound ACTIVE cycle may continue broker recovery and
   reconciliation through `executionCloseAt`; an unbound ACTIVE cycle at the cutoff is a missed-submission incident.
+- `BaynExecutionControllerErrorBurst` names the stage with the largest recent error estimate in the subject.
+  The message lists broker capture failures observed in the same three minutes. These counts measure different
+  events. Many controller passes can wait on one failed capture. Use the `trace_id` on the controller's
+  `Broker observation poll failed` log to inspect the capture in Tempo. For `preflight` with
+  `snapshot_rejected`, compare nested order history with flat open orders and individual held-leg reads.
+  Check identity, parent, quantities, prices, status and timestamp precision. For `orders` with `transport`,
+  check request attempts and response header timing. A stale reconciliation can still be exact at its
+  original observation time. Verify current positions, protection and fills against the broker. Missing
+  diagnostic series and an alert resolution cannot establish recovery.
 - `BaynCycleFailed`: this is an operational fail-closed condition, not necessarily a terminal cycle failure.
   Preserve `cycle.reason` and the matching current or last cycle identity. Reconciliation that predates a mutation,
   an unresolved mutation, or active kill state can trigger it while an ACTIVE cycle is safely recovering.
   Resolve the underlying authority, reconciliation, mutation, or durable-cycle state through its existing writer contract. When
   `cycle.reason=LAST_CYCLE_BLOCKED`, branch on the exact persisted `cycle.last.terminalReason`; never clear the alert
   by editing monitoring state.
+  For `MULTIPLE_UNFINISHED_CYCLES`, check `broker.readAvailable`, `cycle.concurrentCyclesVerified`,
+  protection for every open position and reconciliation covering the latest mutation. An incomplete broker
+  snapshot can prevent verification. Correlate `bayn_alpaca_read_attempts_total{operation="orders",outcome="header_timeout"}`
+  with `bayn_broker_observation_captures_total{operation="orders",outcome="capture_failed"}` and controller
+  failures with `brokerObservationFailure=NO_ADMISSIBLE_CUT`. A recovered retry alone does not prove a missed cycle.
+  `cycle.execution.fillCount` covers one cycle. Use the session's broker fills and `cycle.execution.positionCount`
+  to distinguish an empty entry attempt from a flat account.
   The rule evaluates every 15 seconds, requires one minute of failed-condition observations, aggregates across
   replicas, and retains firing for five minutes after the expression clears. Projection age, scrape timing and
   replica differences can extend the observed interval; email grouping can delay both firing and resolution messages.

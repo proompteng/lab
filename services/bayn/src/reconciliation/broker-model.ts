@@ -14,7 +14,9 @@ import {
   type TerminalOutcome,
   type Valuation,
 } from '../execution/contracts'
-import { canonicalHashV1Result, canonicalJsonV1Result, type CanonicalHashFailure } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, type CanonicalHashFailure } from '../hash'
+import { freezeEvidence } from '../immutable-evidence'
+import { createBoundedLruMap } from '../lru'
 import type { IsoDate } from '../schemas'
 
 export interface IntentExpectation {
@@ -251,9 +253,63 @@ export const integer = (
 
 // Frozen normalized orders whose exact canonical JSON has already been computed by canonicalJsonV1Result.
 const frozenOrderCanonicalJson = new WeakMap<Order, string>()
+const verifiedFrozenOrderCache = createBoundedLruMap<string, Order>(8_192)
 
 export const registerFrozenOrderCanonicalJson = (order: Order, canonicalJson: string): void => {
   if (Object.isFrozen(order)) frozenOrderCanonicalJson.set(order, canonicalJson)
+}
+
+const sameOrderFields = (left: Order, right: Order): boolean => {
+  if (left === right) return true
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
+  if (leftKeys.length !== rightKeys.length) return false
+  const l = left as unknown as Record<string, unknown>
+  const r = right as unknown as Record<string, unknown>
+  for (let index = 0; index < leftKeys.length; index++) {
+    const key = leftKeys[index]!
+    if (!Object.prototype.hasOwnProperty.call(r, key)) return false
+    const lv = l[key]
+    const rv = r[key]
+    if (lv === rv) continue
+    if (
+      typeof lv === 'object' &&
+      lv !== null &&
+      typeof rv === 'object' &&
+      rv !== null &&
+      canonicalJsonEqualV1(lv, rv)
+    ) {
+      continue
+    }
+    return false
+  }
+  return true
+}
+
+/**
+ * Intern already-schema-decoded orders into a bounded LRU of frozen Order instances
+ * with canonical JSON primed for `fastBrokerStateHash` and `hash.ts` caches.
+ * Exact field equality is verified before reusing any cached entry.
+ */
+export const internVerifiedFrozenOrders = (orders: readonly Order[]): readonly Order[] => {
+  if (!Array.isArray(orders) || types.isProxy(orders) || orders.length === 0) return orders
+  const interned: Order[] = []
+  for (let index = 0; index < orders.length; index++) {
+    const order = orders[index]!
+    const cached = verifiedFrozenOrderCache.get(order.brokerOrderId)
+    if (cached !== undefined && sameOrderFields(cached, order)) {
+      interned.push(cached)
+      continue
+    }
+    const frozenOrder = freezeEvidence(structuredClone(order))
+    const encoded = canonicalJsonV1Result(frozenOrder)
+    if (Result.isSuccess(encoded)) {
+      registerFrozenOrderCanonicalJson(frozenOrder, encoded.success)
+    }
+    verifiedFrozenOrderCache.set(frozenOrder.brokerOrderId, frozenOrder)
+    interned.push(frozenOrder)
+  }
+  return freezeEvidence(interned)
 }
 
 const fastBrokerStateHash = (state: ReconciledStateMaterial): ReconciliationDecision<string> | undefined => {

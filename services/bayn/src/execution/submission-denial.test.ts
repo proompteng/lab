@@ -35,6 +35,11 @@ describe('durable submission denial reasons', () => {
     [{ _tag: 'ExpiredRiskDecision', expiresAt: startedAt }, SubmissionDenialReason.ExpiredRiskDecision],
     [{ _tag: 'ExecutionWindowExpired' }, SubmissionDenialReason.ExecutionWindowExpired],
     [{ _tag: 'BrokerStateStale' }, SubmissionDenialReason.BrokerStateStale],
+    [
+      { _tag: 'ProjectedEntryRiskExceeded', budget: 'open', remainingMicros: '1', projectedMicros: '2' },
+      SubmissionDenialReason.ProjectedEntryRiskExceeded,
+    ],
+    [{ _tag: 'EntryProtectionUnverified', symbol: 'AAPL' }, SubmissionDenialReason.EntryProtectionUnverified],
     [{ _tag: 'BrokerStateCacheUnavailable', reason: 'stale' }, SubmissionDenialReason.BrokerStateStale],
     [{ _tag: 'BrokerStateCacheUnavailable', reason: 'consumed' }, SubmissionDenialReason.BrokerStateConsumed],
     [{ _tag: 'IntentAuthorityGenerationMismatch' }, SubmissionDenialReason.IntentAuthorityGenerationMismatch],

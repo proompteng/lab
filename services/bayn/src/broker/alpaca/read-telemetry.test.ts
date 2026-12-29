@@ -230,15 +230,20 @@ describe('quarter-hour window classification and hostile-input safety', () => {
 })
 
 describe('Alpaca read transport telemetry', () => {
-  test('mixed fast reads and fast 503 recovery isolate reused Effects and attribute start window', async () => {
+  const traceReads = () => {
     const spans: Tracer.NativeSpan[] = []
-    const baseTracer = Tracer.make({
+    const tracer = Tracer.make({
       span(options) {
         const span = new Tracer.NativeSpan(options)
-        spans.push(span)
+        if (span.name === 'bayn.alpaca.read') spans.push(span)
         return span
       },
     })
+    return { readSpans: spans, tracer }
+  }
+
+  test('mixed fast reads and fast 503 recovery isolate reused Effects and attribute start window', async () => {
+    const { readSpans, tracer } = traceReads()
     const { client } = makeScriptClient(
       [
         { kind: 'response', afterMs: 200, bodyDelayMs: 40, body: accountConfigBody },
@@ -335,8 +340,13 @@ describe('Alpaca read transport telemetry', () => {
           }),
         ).toBeCloseTo(0.07, 6)
         assertNoSecretsOrIds(metrics)
-        const readSpans = spans.filter((span) => span.name === 'bayn.alpaca.read')
         expect(readSpans).toHaveLength(4)
+        expect(readSpans.map((span) => span.attributes.get('broker.operation'))).toEqual([
+          'account-configuration',
+          'account-configuration',
+          'orders',
+          'market-calendar',
+        ])
         expect(readSpans[0]?.attributes.get('broker.read.window')).toBe('first_90s')
         expect(readSpans[0]?.attributes.get('broker.read.attempts')).toBe(1)
         expect(readSpans[0]?.attributes.get('broker.read.outcome')).toBe('succeeded')
@@ -344,7 +354,7 @@ describe('Alpaca read transport telemetry', () => {
         expect(readSpans[1]?.attributes.get('broker.read.outcome')).toBe('recovered')
         expect(readSpans[2]?.attributes.get('broker.read.window')).toBe('outside')
         expect(readSpans[2]?.attributes.get('broker.read.retry_policy')).toBe('order-history')
-      }).pipe(Effect.provideService(Tracer.Tracer, baseTracer)),
+      }).pipe(Effect.provideService(Tracer.Tracer, tracer)),
       client,
       startAcrossBoundary,
     )
@@ -690,8 +700,8 @@ describe('Alpaca read transport telemetry', () => {
       isCalendar: false,
       query: historyQuery,
       timeoutMs: 30_000,
-      deadlineMs: 15_000,
-      calls: 2,
+      deadlineMs: 23_000,
+      calls: 3,
       failureKind: 'transport',
     },
     {
@@ -723,6 +733,7 @@ describe('Alpaca read transport telemetry', () => {
     },
   ])('permanent stall $name records header_timeout attempts and never interrupted', async (row) => {
     const { client, stats } = makeScriptClient([{ kind: 'stall' }])
+    const { readSpans, tracer } = traceReads()
     await runWithTelemetry(
       Effect.gen(function* () {
         const broker = yield* make({ ...baseConnection, operationTimeoutMs: row.timeoutMs })
@@ -735,6 +746,10 @@ describe('Alpaca read transport telemetry', () => {
         expect(stats).toMatchObject({ calls: row.calls, canceled: row.calls, inFlight: 0 })
         const metrics = yield* PrometheusMetrics.format()
         const operation = row.isCalendar ? 'market-calendar' : 'orders'
+        expect(readSpans).toHaveLength(1)
+        expect(readSpans[0]?.attributes.get('broker.operation')).toBe(operation)
+        expect(readSpans[0]?.attributes.get('broker.read.outcome')).toBe('failed')
+        expect(readSpans[0]?.attributes.get('broker.read.failure_kind')).toBe(row.failureKind)
         expect(
           metricValue(metrics, 'bayn_alpaca_read_attempts_total', {
             operation,
@@ -754,7 +769,7 @@ describe('Alpaca read transport telemetry', () => {
             failure_kind: row.failureKind,
           }),
         ).toBe(1)
-      }),
+      }).pipe(Effect.provideService(Tracer.Tracer, tracer)),
       client,
       first90sStart,
     )
@@ -789,6 +804,7 @@ describe('Alpaca read transport telemetry', () => {
           ),
         )
       })
+      const { readSpans, tracer } = traceReads()
       await runWithTelemetry(
         Effect.gen(function* () {
           const broker = yield* make(baseConnection)
@@ -801,6 +817,10 @@ describe('Alpaca read transport telemetry', () => {
           expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
           yield* TestClock.adjust(30_000)
           expect(calls).toBe(stage === 'isolated' ? 2 : 1)
+          expect(readSpans).toHaveLength(1)
+          expect(readSpans[0]?.attributes.get('broker.operation')).toBe('orders')
+          expect(readSpans[0]?.attributes.get('broker.read.outcome')).toBe('interrupted')
+          expect(readSpans[0]?.attributes.get('broker.read.failure_kind')).toBe('none')
           const metrics = yield* PrometheusMetrics.format()
           expect(
             metricValue(metrics, 'bayn_alpaca_reads_total', {
@@ -833,7 +853,7 @@ describe('Alpaca read transport telemetry', () => {
               }),
             ).toBe(1)
           }
-        }),
+        }).pipe(Effect.provideService(Tracer.Tracer, tracer)),
         client,
         first90sStart,
       )

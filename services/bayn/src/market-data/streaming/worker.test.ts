@@ -53,6 +53,7 @@ const options: ProjectionWorkerOptions = {
 const setup = (
   mode: 'consume' | 'hang' | 'fail' | 'fixture' | 'readiness' | 'malformed-readiness' = 'consume',
   failAck = false,
+  operationTimeoutMs = mode === 'hang' ? options.kafka.operationTimeoutMs : 2_500,
 ) => {
   const shared = new SharedArrayBuffer(64)
   const signals = new Int32Array(shared)
@@ -68,7 +69,7 @@ const setup = (
     get worker() {
       return worker
     },
-    projection: makeThreadedKafkaProjection(options, () => {
+    projection: makeThreadedKafkaProjection({ ...options, kafka: { ...options.kafka, operationTimeoutMs } }, () => {
       worker = new Worker(join(directory, 'worker.test-support.js'), {
         workerData: { signals: shared, mode, instance: spawns++ },
       })

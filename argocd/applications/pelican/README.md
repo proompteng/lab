@@ -4,8 +4,8 @@ Private Pelican Panel and a dedicated Wings guest, owned by the `pelican` Argo C
 
 ## Runtime
 
-- Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.0`, pinned OCI digest.
-- Wings: `https://pelican-wings.ide-newton.ts.net`, upstream `v1.0.0-rc.1`, checksum-verified binary.
+- Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.1`, pinned OCI digest.
+- Wings: `https://pelican-wings.ide-newton.ts.net`, upstream `v1.0.0`, checksum-verified binary.
 - Game/SFTP endpoint: `pelican-games.ide-newton.ts.net`; TCP 2022 and UDP 10999/11000/34197.
 - Panel: one non-root replica, SQLite and application data on a retained 10 GiB Ceph PVC. `Recreate` prevents concurrent SQLite migrations and RWO writers.
 - Wings: Ubuntu 24.04 KubeVirt guest on Turin, 8 vCPU, 12 GiB RAM and a retained 40 GiB Ceph disk. The Panel allows 8 GiB RAM, 800% CPU and 24 GiB disk for games, reserving the remainder for the guest OS, Docker and images.

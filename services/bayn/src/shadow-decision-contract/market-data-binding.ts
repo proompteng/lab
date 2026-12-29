@@ -2,6 +2,8 @@ import { Result, Schema } from 'effect'
 
 import { PositiveMicrosSchema } from '../execution/contracts'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag } from '../internal-brand'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import {
   SimulatedSnapshotEvidenceSchema,
@@ -33,7 +35,7 @@ const compareTopicPartition = (
   right: { readonly sourceTopic: string; readonly sourcePartition: number },
 ): number => compareCanonicalText(left.sourceTopic, right.sourceTopic) || left.sourcePartition - right.sourcePartition
 
-const ExecutionMarketDataBindingBase = Schema.Union([
+export const ExecutionMarketDataBindingBase = Schema.Union([
   Schema.Struct({
     ...ExecutionMarketDataBindingFields,
     schemaVersion: Schema.Literal('bayn.execution-market-data-binding.v4'),
@@ -265,6 +267,18 @@ export const isSnapshotExecutionMarketDataBinding = (
 ): binding is SnapshotExecutionMarketDataBinding =>
   binding?.schemaVersion === 'bayn.execution-market-data-binding.v3' ||
   binding?.schemaVersion === 'bayn.execution-market-data-binding.v4'
+
+const ownedExecutionMarketDataBindingFlag = createInternalFlag('bayn.marketData.ownedExecutionBinding')
+
+export const markOwnedExecutionMarketDataBinding = <A extends ExecutionMarketDataBinding>(binding: A): A => {
+  if (isFrozenEvidence(binding) && ownedExecutionMarketDataBindingFlag.has(binding)) return binding
+  const target = Object.isExtensible(binding) ? binding : ({ ...binding } as A)
+  ownedExecutionMarketDataBindingFlag.mark(target)
+  return freezeEvidence(target)
+}
+
+export const isOwnedExecutionMarketDataBinding = (value: unknown): value is ExecutionMarketDataBinding =>
+  isFrozenEvidence(value) && ownedExecutionMarketDataBindingFlag.has(value)
 
 export const PersistedIntradaySnapshotRowsSchema = Schema.Struct({
   bars: Schema.Array(Schema.Unknown),
