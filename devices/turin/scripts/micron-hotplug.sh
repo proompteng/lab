@@ -40,7 +40,16 @@ echo "Turin boot $boot"
 op=$1
 if [ "$op" != status ]; then test "$boot" = "$3"; fi
 hp=/sys/bus/pci_express/drivers/pciehp
-test -d "$hp"
+cmdline=$(cat /proc/cmdline)
+case " $cmdline " in
+  *" pcie_ports=compat "*)
+    test "$op" = status || { echo "pcie_ports=compat permits status only" >&2; exit 1; }
+    test ! -e "$hp"
+    compat=1 ;;
+  *)
+    test -d "$hp"
+    compat=0 ;;
+esac
 
 check_disk() {
   test "$(basename "$(dirname "$(readlink -f "$dev")")")" = "$port"
@@ -67,8 +76,13 @@ slot_check() {
   svc=$port:pcie004
   path=/sys/bus/pci/slots/$slot
   echo "slot $slot  $svc  $addr.0"
-  test -d "/sys/bus/pci_express/devices/$svc"
-  test -d "/sys/bus/pci_express/devices/$port:pcie001"
+  if [ "$compat" = 1 ]; then
+    test ! -e "/sys/bus/pci_express/devices/$svc"
+    test ! -e "/sys/bus/pci_express/devices/$port:pcie001"
+  else
+    test -d "/sys/bus/pci_express/devices/$svc"
+    test -d "/sys/bus/pci_express/devices/$port:pcie001"
+  fi
   if [ "$op" = power-on ]; then
     test -d "$hp/$svc"
     test "$(cat "$path/address")" = "$addr"
@@ -99,7 +113,10 @@ slot_check() {
       test -d "$hp/$svc"
       check_disk ;;
   esac
-  if [ -d "$hp/$svc" ]; then state=bound; else state=unbound; fi
+  if [ "$compat" = 1 ]; then state=compat
+  elif [ -d "$hp/$svc" ]; then state=bound
+  else state=unbound
+  fi
   disk=/dev/$ns
   if [ ! -b "$disk" ]; then disk=/proc/1/root/dev/$ns; fi
   test -b "$disk"
