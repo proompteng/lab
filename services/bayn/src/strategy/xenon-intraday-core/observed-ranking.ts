@@ -249,7 +249,13 @@ export const selectObservedP2Candidates = (input: {
 
     // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
     validReturns.push(retBps)
-    if (pinned || quote === null || driftBps === null || quote.spreadBps > config.maxObservedSpreadBps) continue
+    if (pinned || quote === null || driftBps === null) continue
+    // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
+    if (
+      quote.askPrice * (20_000 - config.maxObservedSpreadBps) >
+      quote.bidPrice * (20_000 + config.maxObservedSpreadBps)
+    )
+      continue
     const atrBps = atr[si]
     if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
 

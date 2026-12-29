@@ -1189,6 +1189,28 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       expect(batch.builtBySymbol.get('MRVL')?.context.side).toBe(side)
     })
 
+    test(`compares the ${side} spread at the actual cent touches, including exactly 25bp`, () => {
+      for (const halfSpread of [0.03, 0.04]) {
+        const fixture = makeObservedEntryFixture({
+          minute: 45,
+          closeAtMinute: (symbol, t) => {
+            const elapsed = Math.max(0, t - 15)
+            if (symbol === 'AMD') return 24 - sign * 0.01 * (30 - elapsed)
+            const move = symbol === 'QQQ' ? 0.35 : symbol === 'IWM' ? 0.3 : symbol === 'MRVL' ? 0.45 : 0.05
+            return 100 + (sign * move * elapsed) / 30
+          },
+          transformQuote: (quote, close) => {
+            const half = quote.symbol === 'AMD' ? halfSpread : 0.01
+            return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 800, askSize: 900 }
+          },
+        })
+        expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([
+          halfSpread === 0.03 ? 'AMD' : 'MRVL',
+          'QQQ',
+        ])
+      }
+    })
+
     test(`every approved name can win its cluster and reach a signed ${side} Jev request`, () => {
       const inCluster = (cluster: string) =>
         v52CandidateSymbols.filter((s) => portfolioRiskClusterForSymbol(s) === cluster)
