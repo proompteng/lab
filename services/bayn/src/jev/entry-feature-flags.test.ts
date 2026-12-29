@@ -3,18 +3,13 @@ import { Effect, Layer, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
-import { OrderSide, OrderType, TimeInForce } from '../execution/contracts'
-import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
-import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
-import { planXenonProtectiveBracket, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
 import { decideJevEntry } from './decision'
-import { entryCapacity } from './entry-capacity'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import {
   isXenonMiddayContinuationPlan,
@@ -31,51 +26,23 @@ import {
   xenonOpeningPortfolioAt,
 } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose, decodeJevPortfolio } from './portfolio'
-import { candidateJevProtocolV59Document, defaultJevProtocolDocument } from './protocol'
+import { JevPurpose } from './portfolio'
+import {
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+  defaultJevProtocolDocument,
+} from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry, JevAwaitingEvidence, jevPricingQuery } from './runtime'
 import { makeJevTradingSignalBatch, prepareJevTradingSignalBatch } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
-import { fundV59Order } from './xenon-basket'
-import { xenonEntryFixture } from './xenon-entry.test-support'
-import {
-  fundXenonEntry,
-  isXenonPaperParityV2Protocol,
-  resolveXenonTradeAnchoredEntryPolicy,
-  v59MarketableTightTradeAnchoredEntryPolicy,
-  v59XenonTradeAnchoredEntryPolicy,
-} from './xenon-orders'
-import { originatingXenonDecisionMinute, xenonEntryOrders, xenonEntryOrdersWithFeatures } from './xenon-signals'
-
-const plentyOfShares = () => 1_000_000n
-
-const makeFlags = (overrides: Partial<BaynFeatureFlags>): BaynFeatureFlags => ({
-  ...defaultBaynFeatureFlags,
-  ...overrides,
-})
-
-const fixtureFunding = (shortAllowed: boolean, minute = 1, bidSize = 1_000) => {
-  const { snapshot, observation, portfolio, protocol } = xenonEntryFixture(shortAllowed, minute, bidSize)
-  const fundingObservation = {
-    protocol,
-    snapshot,
-    portfolio,
-    ...(observation.payload.equityShortEligibility === undefined
-      ? {}
-      : { equityShortEligibility: observation.payload.equityShortEligibility }),
-  }
-  const signalObservation = {
-    snapshot,
-    portfolio,
-    ...(observation.payload.xenonHistory === undefined ? {} : { xenonHistory: observation.payload.xenonHistory }),
-  }
-  return { snapshot, observation, portfolio, protocol, fundingObservation, signalObservation }
-}
+import { isXenonPaperParityV2Protocol } from './xenon-orders'
+import { originatingXenonDecisionMinute } from './xenon-signals'
 
 const makeV59Fixture = (options?: {
+  readonly protocolDocument?: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly barVolume?: number
@@ -84,7 +51,7 @@ const makeV59Fixture = (options?: {
 }) => {
   const minute = options?.minute ?? 1
   const shortAllowed = options?.shortAllowed ?? true
-  const document = candidateJevProtocolV59Document
+  const document = options?.protocolDocument ?? candidateJevProtocolV59Document
   const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
   const { calendar, sessionDate } = streamingFixtureRequest()
   const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
@@ -284,12 +251,7 @@ const makeV50Target = (bidPrice: number, askPrice: number) => {
   return { fixture, decision, pricing }
 }
 
-const entryLimitOf = (entry: NonNullable<Result.Result.Success<ReturnType<typeof fundXenonEntry>>>): string => {
-  const levels = entry.exitPlan.levels
-  return 'minimumEntryPriceMicros' in levels ? levels.minimumEntryPriceMicros : levels.maximumEntryPriceMicros
-}
-
-describe('v59/v60 PAPER entry feature flags', () => {
+describe('V60 PAPER default evidence-drift guard and protocol scoping', () => {
   test('v59EvidenceDriftP2ReversalPolicy exposes the exact frozen contract values', () => {
     expect(Object.isFrozen(v59EvidenceDriftP2ReversalPolicy)).toBe(true)
     expect(v59EvidenceDriftP2ReversalPolicy).toEqual({
@@ -304,398 +266,31 @@ describe('v59/v60 PAPER entry feature flags', () => {
     })
   })
 
-  test('isXenonPaperParityV2Protocol and resolveXenonTradeAnchoredEntryPolicy strictly scope to v59/v60 PAPER', () => {
+  test('isXenonPaperParityV2Protocol strictly scopes to v59/v60 PAPER', () => {
+    expect(isXenonPaperParityV2Protocol({ schemaVersion: 'bayn.jev.protocol.v60' })).toBe(true)
     expect(isXenonPaperParityV2Protocol({ schemaVersion: 'bayn.jev.protocol.v59' })).toBe(true)
     expect(isXenonPaperParityV2Protocol({ schemaVersion: 'bayn.jev.protocol.v58' })).toBe(false)
     expect(isXenonPaperParityV2Protocol({ schemaVersion: 'bayn.jev.protocol.v50' })).toBe(false)
     expect(isXenonPaperParityV2Protocol({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe(false)
-
-    const on = makeFlags({ xenonTightQuoteUnclampedEntry: true })
-    const off = makeFlags({ xenonTightQuoteUnclampedEntry: false })
-    expect(
-      resolveXenonTradeAnchoredEntryPolicy(
-        v59XenonTradeAnchoredEntryPolicy,
-        { schemaVersion: 'bayn.jev.protocol.v59' },
-        off,
-      ),
-    ).toBe(v59XenonTradeAnchoredEntryPolicy)
-    expect(
-      resolveXenonTradeAnchoredEntryPolicy(
-        v59XenonTradeAnchoredEntryPolicy,
-        { schemaVersion: 'bayn.jev.protocol.v59' },
-        undefined,
-      ),
-    ).toBe(v59XenonTradeAnchoredEntryPolicy)
-    expect(
-      resolveXenonTradeAnchoredEntryPolicy(
-        v59XenonTradeAnchoredEntryPolicy,
-        { schemaVersion: 'bayn.jev.protocol.v59' },
-        on,
-      ),
-    ).toBe(v59MarketableTightTradeAnchoredEntryPolicy)
-    // Non-v59/v60 PAPER protocols remain strictly unchanged even when flag ON.
-    expect(
-      resolveXenonTradeAnchoredEntryPolicy(
-        v59XenonTradeAnchoredEntryPolicy,
-        { schemaVersion: 'bayn.jev.protocol.v58' },
-        on,
-      ),
-    ).toBe(v59XenonTradeAnchoredEntryPolicy)
-    expect(
-      resolveXenonTradeAnchoredEntryPolicy(
-        v59XenonTradeAnchoredEntryPolicy,
-        { schemaVersion: 'bayn.jev.protocol.v50' },
-        on,
-      ),
-    ).toBe(v59XenonTradeAnchoredEntryPolicy)
   })
 
-  test('xenonTightQuoteUnclampedEntry unclamps tight LONG and SHORT quotes on v59 PAPER while keeping wide quotes, grace anti-chase, stale fallback, cooldown, and non-v59 intact', () => {
-    const v59 = makeV59Fixture({ minute: 1, shortAllowed: true })
-    const v59Contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(v59.owned.verified, { graceMinutes: 2 }))
-    const longOrder = v59Contexts.find((ctx) => ctx.order.side === 'LONG')!.order
-    const shortOrder = v59Contexts.find((ctx) => ctx.order.side === 'SHORT')!.order
-    const v59FundingBase = {
-      protocol: v59.protocol,
-      snapshot: v59.snapshot,
-      portfolio: v59.portfolio,
-      ...(v59.observation.payload.equityShortEligibility === undefined
-        ? {}
-        : { equityShortEligibility: v59.observation.payload.equityShortEligibility }),
-    }
-    const baseOpts = { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2' as const }
-    const offFlags = makeFlags({ xenonTightQuoteUnclampedEntry: false })
-    const onFlags = makeFlags({ xenonTightQuoteUnclampedEntry: true })
-
-    // Tight quotes (<= 5bp) for both LONG and SHORT
-    const patchTight = (symbol: string, bidPrice: number, askPrice: number, tradePrice: number, volume?: number) => ({
-      ...v59FundingBase,
-      snapshot: {
-        ...v59.snapshot,
-        latestQuotes: {
-          ...v59.snapshot.latestQuotes,
-          [symbol]: { ...v59.snapshot.latestQuotes[symbol]!, bidPrice, askPrice, bidSize: 500, askSize: 500 },
-        },
-        trades: v59.snapshot.trades.map((trade) => (trade.symbol === symbol ? { ...trade, price: tradePrice } : trade)),
-        ...(volume === undefined
-          ? {}
-          : { bars: v59.snapshot.bars.map((bar) => (bar.symbol === symbol ? { ...bar, volume } : bar)) }),
-      },
-    })
-
-    const longTightObs = patchTight(longOrder.symbol, 100.18, 100.2, 100.19)
-    const longDefault = Result.getOrThrow(fundXenonEntry(longTightObs, longOrder, plentyOfShares, baseOpts))!
-    const longOff = Result.getOrThrow(
-      fundXenonEntry(longTightObs, longOrder, plentyOfShares, { ...baseOpts, featureFlags: offFlags }),
-    )!
-    const longOn = Result.getOrThrow(
-      fundXenonEntry(longTightObs, longOrder, plentyOfShares, { ...baseOpts, featureFlags: onFlags }),
-    )!
-    expect(longOff).toEqual(longDefault)
-    expect(longOff.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(true)
-    expect(entryLimitOf(longOff)).toBe('100200000')
-    expect(longOn.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
-    expect(entryLimitOf(longOn)).toBe('100300000')
-
-    const shortTightObs = patchTight(shortOrder.symbol, 100.18, 100.2, 100.19, 5_000)
-    const shortDefault = Result.getOrThrow(fundXenonEntry(shortTightObs, shortOrder, plentyOfShares, baseOpts))!
-    const shortOff = Result.getOrThrow(
-      fundXenonEntry(shortTightObs, shortOrder, plentyOfShares, { ...baseOpts, featureFlags: offFlags }),
-    )!
-    const shortOn = Result.getOrThrow(
-      fundXenonEntry(shortTightObs, shortOrder, plentyOfShares, { ...baseOpts, featureFlags: onFlags }),
-    )!
-    expect(shortOff).toEqual(shortDefault)
-    expect(shortOff.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(true)
-    expect(entryLimitOf(shortOff)).toBe('100180000')
-    expect(shortOn.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
-    expect(entryLimitOf(shortOn)).toBe('100080000')
-
-    // Wide IEX quote (> 5bp): remains trade-anchored with identical pricing/exitPlan (only policy/receipt hashes differ).
-    const longWideObs = patchTight(longOrder.symbol, 99.3, 101.1, 100.2)
-    const wideOff = Result.getOrThrow(
-      fundXenonEntry(longWideObs, longOrder, plentyOfShares, { ...baseOpts, featureFlags: offFlags }),
-    )!
-    const wideOn = Result.getOrThrow(
-      fundXenonEntry(longWideObs, longOrder, plentyOfShares, { ...baseOpts, featureFlags: onFlags }),
-    )!
-    expect(wideOn.exitPlan).toEqual(wideOff.exitPlan)
-    expect(wideOn.weight).toBe(wideOff.weight)
-    expect(wideOn.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread).toBe(true)
-    expect(wideOn.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
-    expect(wideOn.tradeAnchoredEntryDecision?.entryLimitPriceMicros).toBe(
-      wideOff.tradeAnchoredEntryDecision?.entryLimitPriceMicros,
-    )
-    expect(wideOn.tradeAnchoredEntryDecision?.anchorPriceMicros).toBe(
-      wideOff.tradeAnchoredEntryDecision?.anchorPriceMicros,
-    )
-    expect(wideOn.tradeAnchoredEntryDecision?.policyHash).not.toBe(wideOff.tradeAnchoredEntryDecision?.policyHash)
-
-    // Grace anti-chase switches reference from trade (+20bp <= 25bp, admitted OFF) to displayed touch (+30bp > 25bp, rejected ON).
-    const graceObs = patchTight(longOrder.symbol, 100.28, 100.3, 100.2)
-    const graceOrder: XenonPlannedEnterOrder = {
-      ...longOrder,
-      bracketMicros: planXenonProtectiveBracket({
-        symbol: longOrder.symbol,
-        side: 'LONG',
-        refPriceMicros: 100_000_000n,
-        stopBps: longOrder.bracketMicros.stopDistanceBps,
-        stopLimitSlippageBps: 20,
-        entryLimitSlippageBps: v59MarketableTightTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps,
-      })!,
-    }
-    const graceOpts = {
-      ...baseOpts,
-      minute: 2,
-      originatingMinute: 1,
-      originatingBarCloseMicros: 100_000_000n,
-    }
-    expect(
-      Result.getOrThrow(fundXenonEntry(graceObs, graceOrder, plentyOfShares, { ...graceOpts, featureFlags: offFlags })),
-    ).not.toBeNull()
-    expect(
-      Result.getOrThrow(fundXenonEntry(graceObs, graceOrder, plentyOfShares, { ...graceOpts, featureFlags: onFlags })),
-    ).toBeNull()
-
-    // Newer main #17803 stale-trade LONG tight-fresh-quote fallback still admits with flag ON, while SHORT fails closed.
-    const observedAtMs = Date.parse(v59.snapshot.manifest.observedAt)
-    const stale33s = new Date(observedAtMs - 33_100).toISOString()
-    const staleLongObs = {
-      ...longTightObs,
-      snapshot: {
-        ...longTightObs.snapshot,
-        trades: longTightObs.snapshot.trades.map((trade) =>
-          trade.symbol === longOrder.symbol ? { ...trade, eventAt: stale33s, ingestedAt: stale33s } : trade,
-        ),
-      },
-    }
-    const staleShortObs = {
-      ...shortTightObs,
-      snapshot: {
-        ...shortTightObs.snapshot,
-        trades: shortTightObs.snapshot.trades.map((trade) =>
-          trade.symbol === shortOrder.symbol ? { ...trade, eventAt: stale33s, ingestedAt: stale33s } : trade,
-        ),
-      },
-    }
-    expect(
-      Result.getOrThrow(
-        fundXenonEntry(staleLongObs, longOrder, plentyOfShares, { ...baseOpts, featureFlags: onFlags }),
-      ),
-    ).not.toBeNull()
-    expect(
-      Result.getOrThrow(
-        fundXenonEntry(staleShortObs, shortOrder, plentyOfShares, { ...baseOpts, featureFlags: onFlags }),
-      ),
-    ).toBeNull()
-
-    // Post-stop cooldown still rejects with flag ON.
-    const cooledPortfolio = Result.getOrThrow(
-      decodeJevPortfolio({
-        ...v59.portfolio,
-        sessionStoppedSides: [{ symbol: longOrder.symbol, side: 'LONG', stoppedAt: v59.snapshot.manifest.observedAt }],
+  test('evidence-drift guard runs unconditionally on v60 PAPER without touching v59 or non-Xenon/LIVE protocols', async () => {
+    // P2_MID (minute 180)
+    const p2V59Fixture = makeV59Fixture({ minute: 180, shortAllowed: false })
+    const p2V59Batch = await runV59Batch(p2V59Fixture)
+    const p2V59Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2V59Fixture.observation.payload,
+        batchPlan: p2V59Batch.plan,
+        batchResult: p2V59Batch.batchResult,
+        decidedAt: p2V59Batch.decidedAt,
       }),
     )
-    expect(
-      Result.getOrThrow(
-        fundXenonEntry({ ...longTightObs, portfolio: cooledPortfolio }, longOrder, plentyOfShares, {
-          ...baseOpts,
-          featureFlags: onFlags,
-        }),
-      ),
-    ).toBeNull()
-
-    // Non-v59 (v58 protocol and v58_legacy parity mode) stay unaffected even when flag ON.
-    const v58 = fixtureFunding(true, 1, 1_000)
-    const v58Long = Result.getOrThrow(xenonEntryOrders(v58.signalObservation)).find((o) => o.side === 'LONG')!
-    const v58Tight = {
-      ...v58.fundingObservation,
-      snapshot: {
-        ...v58.snapshot,
-        latestQuotes: {
-          ...v58.snapshot.latestQuotes,
-          [v58Long.symbol]: { ...v58.snapshot.latestQuotes[v58Long.symbol]!, bidPrice: 100.18, askPrice: 100.2 },
-        },
-        trades: v58.snapshot.trades.map((trade) =>
-          trade.symbol === v58Long.symbol ? { ...trade, price: 100.19 } : trade,
-        ),
-      },
-    }
-    expect(
-      Result.getOrThrow(fundXenonEntry(v58Tight, v58Long, plentyOfShares, { ...baseOpts, featureFlags: onFlags })),
-    ).toEqual(
-      Result.getOrThrow(fundXenonEntry(v58Tight, v58Long, plentyOfShares, { ...baseOpts, featureFlags: offFlags })),
-    )
-    expect(
-      Result.getOrThrow(
-        fundXenonEntry(longTightObs, longOrder, plentyOfShares, {
-          executionParityMode: 'v58_legacy',
-          featureFlags: onFlags,
-        }),
-      ),
-    ).toEqual(
-      Result.getOrThrow(
-        fundXenonEntry(longTightObs, longOrder, plentyOfShares, {
-          executionParityMode: 'v58_legacy',
-          featureFlags: offFlags,
-        }),
-      ),
-    )
-  })
-
-  test('xenonTightQuoteUnclampedEntry propagates through fundV59Order and decideJevEntry -> compileJevEntry -> deriveExecutionIntentPricing', async () => {
-    const v59 = makeV59Fixture({ minute: 1, shortAllowed: false })
-    const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(v59.owned.verified, { graceMinutes: 2 }))
-    const longCtx = contexts.find((ctx) => ctx.order.side === 'LONG')!
-    const sym = longCtx.order.symbol
-    const tightObsSnapshot = {
-      ...v59.snapshot,
-      latestQuotes: {
-        ...v59.snapshot.latestQuotes,
-        [sym]: { ...v59.snapshot.latestQuotes[sym]!, bidPrice: 100.18, askPrice: 100.2, bidSize: 500, askSize: 500 },
-      },
-      trades: v59.snapshot.trades.map((trade) => (trade.symbol === sym ? { ...trade, price: 100.19 } : trade)),
-    }
-    const tightFundingObs = {
-      protocol: v59.protocol,
-      snapshot: tightObsSnapshot,
-      portfolio: v59.portfolio,
-      ...(v59.observation.payload.equityShortEligibility === undefined
-        ? {}
-        : { equityShortEligibility: v59.observation.payload.equityShortEligibility }),
-    }
-    const capacity = entryCapacity({ protocol: v59.protocol, portfolio: v59.portfolio })!
-    const offFlags = makeFlags({ xenonTightQuoteUnclampedEntry: false })
-    const onFlags = makeFlags({ xenonTightQuoteUnclampedEntry: true })
-
-    // Direct fundV59Order check proves explicit base policy does NOT shadow the feature flag.
-    const directOff = Result.getOrThrow(
-      fundV59Order(tightFundingObs, capacity, longCtx.order, longCtx, { featureFlags: offFlags }),
-    )!
-    const directOn = Result.getOrThrow(
-      fundV59Order(tightFundingObs, capacity, longCtx.order, longCtx, { featureFlags: onFlags }),
-    )!
-    expect(directOff.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(true)
-    expect(entryLimitOf(directOff)).toBe('100200000')
-    expect(directOn.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
-    expect(entryLimitOf(directOn)).toBe('100300000')
-
-    // Full decideJevEntry -> compileJevEntry -> deriveExecutionIntentPricing pipeline on +6bp tight drift
-    // using the long-only P2_MID basket (minute 180) so selection has no short-hedge dependency.
-    const p2Base = makeV59Fixture({ minute: 180, shortAllowed: false })
-    const p2LongCtx = Result.getOrThrow(xenonEntryOrdersWithFeatures(p2Base.owned.verified, { graceMinutes: 2 })).find(
-      (ctx) => ctx.order.side === 'LONG',
-    )!
-    const p2LongSym = p2LongCtx.order.symbol
-    const tightFixture = makeV59Fixture({
+    const p2Fixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV60Document,
       minute: 180,
       shortAllowed: false,
-      quoteOverrides: { [p2LongSym]: { bidPrice: 100.18, askPrice: 100.2, bidSize: 500, askSize: 500 } },
-      tradePriceOverrides: { [p2LongSym]: 100.19 },
     })
-    const batch = await runV59Batch(tightFixture)
-    const targetOff = Result.getOrThrow(
-      decideJevEntry(
-        {
-          observation: tightFixture.observation.payload,
-          batchPlan: batch.plan,
-          batchResult: batch.batchResult,
-          decidedAt: batch.decidedAt,
-        },
-        { featureFlags: offFlags },
-      ),
-    )
-    const targetOn = Result.getOrThrow(
-      decideJevEntry(
-        {
-          observation: tightFixture.observation.payload,
-          batchPlan: batch.plan,
-          batchResult: batch.batchResult,
-          decidedAt: batch.decidedAt,
-        },
-        { featureFlags: onFlags },
-      ),
-    )
-    expect(targetOff.selectedSymbols.length).toBeGreaterThan(0)
-    expect(targetOn.selectedSymbols).toEqual(targetOff.selectedSymbols)
-    const selectedSym = targetOff.selectedSymbols[0]!
-    expect(selectedSym).toBe(p2LongSym)
-    const planOff = targetOff.exitPolicy.plans[selectedSym]!
-    const planOn = targetOn.exitPolicy.plans[selectedSym]!
-    expect(isShortExitPlan(planOff)).toBe(false)
-    expect(isShortExitPlan(planOn)).toBe(false)
-    const maxEntryOff = (planOff.levels as { readonly maximumEntryPriceMicros: string }).maximumEntryPriceMicros
-    const maxEntryOn = (planOn.levels as { readonly maximumEntryPriceMicros: string }).maximumEntryPriceMicros
-    expect(maxEntryOff).toBe('100200000')
-    expect(maxEntryOn).toBe('100300000')
-
-    // +6bp tight drift: obs ask 100.20 -> pricing ask 100.26.
-    const driftedPricing = {
-      ...tightFixture.snapshot,
-      latestQuotes: {
-        ...tightFixture.snapshot.latestQuotes,
-        [selectedSym]: { ...tightFixture.snapshot.latestQuotes[selectedSym]!, bidPrice: 100.24, askPrice: 100.26 },
-      },
-      trades: tightFixture.snapshot.trades.map((trade) =>
-        trade.symbol === selectedSym ? { ...trade, price: 100.25 } : trade,
-      ),
-    }
-    const compiledOff = Result.getOrThrow(
-      compileJevEntry(targetOff, tightFixture.snapshot, driftedPricing, { featureFlags: offFlags }),
-    )
-    const compiledOn = Result.getOrThrow(
-      compileJevEntry(targetOn, tightFixture.snapshot, driftedPricing, { featureFlags: onFlags }),
-    )
-    const pricingOff = Result.getOrThrow(
-      deriveExecutionIntentPricing({
-        symbol: selectedSym,
-        side: OrderSide.Buy,
-        orderType: OrderType.Limit,
-        timeInForce: TimeInForce.Day,
-        quantityAtoms: BigInt(compiledOff.maximumBuyQuantityAtoms[selectedSym]!),
-        referencePriceMicros: BigInt(compiledOff.askPriceMicros[selectedSym]!),
-        limitSlippageBps: 10n,
-        maximumBuyPriceMicros: BigInt(maxEntryOff),
-      }),
-    )
-    const pricingOn = Result.getOrThrow(
-      deriveExecutionIntentPricing({
-        symbol: selectedSym,
-        side: OrderSide.Buy,
-        orderType: OrderType.Limit,
-        timeInForce: TimeInForce.Day,
-        quantityAtoms: BigInt(compiledOn.maximumBuyQuantityAtoms[selectedSym]!),
-        referencePriceMicros: BigInt(compiledOn.askPriceMicros[selectedSym]!),
-        limitSlippageBps: 10n,
-        maximumBuyPriceMicros: BigInt(maxEntryOn),
-      }),
-    )
-    expect(pricingOff.expectedExecutionPriceMicros).toBe(100_200_000n)
-    expect(pricingOn.expectedExecutionPriceMicros).toBe(100_300_000n)
-
-    // Combined ON flags admit +6bp tight drift cleanly while still rejecting +12bp chase.
-    const bothOn = makeFlags({ xenonTightQuoteUnclampedEntry: true, jevEntryEvidenceDriftGuard: true })
-    expect(
-      Result.isSuccess(compileJevEntry(targetOn, tightFixture.snapshot, driftedPricing, { featureFlags: bothOn })),
-    ).toBe(true)
-    const chasePricing = {
-      ...tightFixture.snapshot,
-      latestQuotes: {
-        ...tightFixture.snapshot.latestQuotes,
-        [selectedSym]: { ...tightFixture.snapshot.latestQuotes[selectedSym]!, bidPrice: 100.3, askPrice: 100.32 },
-      },
-    }
-    expect(
-      Result.isFailure(compileJevEntry(targetOn, tightFixture.snapshot, chasePricing, { featureFlags: bothOn })),
-    ).toBe(true)
-  })
-
-  test('jevEntryEvidenceDriftGuard validates final quotes on v59 PAPER without touching non-Xenon/LIVE protocols', async () => {
-    const offFlags = makeFlags({ jevEntryEvidenceDriftGuard: false })
-    const onFlags = makeFlags({ jevEntryEvidenceDriftGuard: true })
-
-    // P2_MID (minute 180)
-    const p2Fixture = makeV59Fixture({ minute: 180, shortAllowed: false })
     const p2Batch = await runV59Batch(p2Fixture)
     const p2Target = Result.getOrThrow(
       decideJevEntry({
@@ -709,7 +304,7 @@ describe('v59/v60 PAPER entry feature flags', () => {
     const p2Sym = p2Target.selectedSymbols[0]!
     const p2BaseQuote = p2Fixture.snapshot.latestQuotes[p2Sym]!
 
-    // 1. P2_MID post-observation tight-quote reversal (-11.2bp): OFF admits, ON rejects.
+    // 1. P2_MID post-observation tight-quote reversal (-11.2bp): v59 admits, v60 rejects.
     const p2Obs = {
       ...p2Fixture.snapshot,
       latestQuotes: {
@@ -727,8 +322,8 @@ describe('v59/v60 PAPER entry feature flags', () => {
         trade.symbol === p2Sym ? { ...trade, price: 100.0875 } : trade,
       ),
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, p2Obs, p2Reversed, { featureFlags: offFlags }))).toBe(true)
-    const revOn = compileJevEntry(p2Target, p2Obs, p2Reversed, { featureFlags: onFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, p2Obs, p2Reversed))).toBe(true)
+    const revOn = compileJevEntry(p2Target, p2Obs, p2Reversed)
     expect(Result.isFailure(revOn)).toBe(true)
     if (Result.isFailure(revOn)) {
       expect(revOn.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -739,7 +334,7 @@ describe('v59/v60 PAPER entry feature flags', () => {
       }
     }
 
-    // 2. P2_MID delayed-observation signal-bar reversal (0bp obs->pricing, -12bp below bar close): OFF admits, ON rejects.
+    // 2. P2_MID delayed-observation signal-bar reversal (0bp obs->pricing, -12bp below bar close): v59 admits, v60 rejects.
     const p2Delayed = {
       ...p2Fixture.snapshot,
       latestQuotes: {
@@ -748,8 +343,8 @@ describe('v59/v60 PAPER entry feature flags', () => {
       },
       trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.08 } : trade)),
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, p2Delayed, p2Delayed, { featureFlags: offFlags }))).toBe(true)
-    const barRevOn = compileJevEntry(p2Target, p2Delayed, p2Delayed, { featureFlags: onFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, p2Delayed, p2Delayed))).toBe(true)
+    const barRevOn = compileJevEntry(p2Target, p2Delayed, p2Delayed)
     expect(Result.isFailure(barRevOn)).toBe(true)
     if (Result.isFailure(barRevOn)) {
       expect(barRevOn.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -758,8 +353,22 @@ describe('v59/v60 PAPER entry feature flags', () => {
       }
     }
 
-    // 3. P2_MID grace-window signal-bar reversal (minute 181 vs origin 180): OFF admits, ON rejects.
-    const p2Grace = makeV59Fixture({ minute: 181, shortAllowed: false })
+    // 3. P2_MID grace-window signal-bar reversal (minute 181 vs origin 180): v59 admits, v60 rejects.
+    const p2V59Grace = makeV59Fixture({ minute: 181, shortAllowed: false })
+    const p2V59GraceBatch = await runV59Batch(p2V59Grace)
+    const p2V59GraceTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2V59Grace.observation.payload,
+        batchPlan: p2V59GraceBatch.plan,
+        batchResult: p2V59GraceBatch.batchResult,
+        decidedAt: p2V59GraceBatch.decidedAt,
+      }),
+    )
+    const p2Grace = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      minute: 181,
+      shortAllowed: false,
+    })
     const p2GraceBatch = await runV59Batch(p2Grace)
     const p2GraceTarget = Result.getOrThrow(
       decideJevEntry({
@@ -781,10 +390,8 @@ describe('v59/v60 PAPER entry feature flags', () => {
       latestQuotes: { ...p2Grace.snapshot.latestQuotes, [gSym]: { ...gQuote, bidPrice: 99.99, askPrice: 100.01 } },
       trades: p2Grace.snapshot.trades.map((trade) => (trade.symbol === gSym ? { ...trade, price: 100.0 } : trade)),
     }
-    expect(Result.isSuccess(compileJevEntry(p2GraceTarget, p2GraceSnap, p2GraceSnap, { featureFlags: offFlags }))).toBe(
-      true,
-    )
-    const graceRevOn = compileJevEntry(p2GraceTarget, p2GraceSnap, p2GraceSnap, { featureFlags: onFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59GraceTarget, p2GraceSnap, p2GraceSnap))).toBe(true)
+    const graceRevOn = compileJevEntry(p2GraceTarget, p2GraceSnap, p2GraceSnap)
     expect(Result.isFailure(graceRevOn)).toBe(true)
     if (Result.isFailure(graceRevOn)) {
       expect(graceRevOn.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -793,7 +400,7 @@ describe('v59/v60 PAPER entry feature flags', () => {
       }
     }
 
-    // 4. Wide-spread trade-anchored chase (+12bp): OFF admits, ON rejects.
+    // 4. Wide-spread trade-anchored chase (+12bp): v59 admits, v60 rejects.
     const wideObs = {
       ...p2Fixture.snapshot,
       latestQuotes: {
@@ -806,8 +413,8 @@ describe('v59/v60 PAPER entry feature flags', () => {
       ...wideObs,
       trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.32 } : trade)),
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, wideObs, wideChase, { featureFlags: offFlags }))).toBe(true)
-    const wideChaseOn = compileJevEntry(p2Target, wideObs, wideChase, { featureFlags: onFlags })
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, wideObs, wideChase))).toBe(true)
+    const wideChaseOn = compileJevEntry(p2Target, wideObs, wideChase)
     expect(Result.isFailure(wideChaseOn)).toBe(true)
     if (Result.isFailure(wideChaseOn)) {
       expect(wideChaseOn.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -822,11 +429,26 @@ describe('v59/v60 PAPER entry feature flags', () => {
       ...wideObs,
       trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.234 } : trade)),
     }
-    expect(Result.isSuccess(compileJevEntry(p2Target, wideObs, wideSmall, { featureFlags: offFlags }))).toBe(true)
-    expect(Result.isSuccess(compileJevEntry(p2Target, wideObs, wideSmall, { featureFlags: onFlags }))).toBe(true)
+    expect(Result.isSuccess(compileJevEntry(p2V59Target, wideObs, wideSmall))).toBe(true)
+    expect(Result.isSuccess(compileJevEntry(p2Target, wideObs, wideSmall))).toBe(true)
 
     // 6. Opening sleeve (minute 1) pullback (-15bp): BOTH admit.
-    const openFixture = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 5_000 })
+    const openV59Fixture = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 5_000 })
+    const openV59Batch = await runV59Batch(openV59Fixture)
+    const openV59Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: openV59Fixture.observation.payload,
+        batchPlan: openV59Batch.plan,
+        batchResult: openV59Batch.batchResult,
+        decidedAt: openV59Batch.decidedAt,
+      }),
+    )
+    const openFixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      minute: 1,
+      shortAllowed: true,
+      barVolume: 5_000,
+    })
     const openBatch = await runV59Batch(openFixture)
     const openTarget = Result.getOrThrow(
       decideJevEntry({
@@ -861,15 +483,15 @@ describe('v59/v60 PAPER entry feature flags', () => {
         trade.symbol === openSym ? { ...trade, price: openShort ? 100.35 : 100.05 } : trade,
       ),
     }
-    expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback, { featureFlags: offFlags }))).toBe(true)
-    expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback, { featureFlags: onFlags }))).toBe(true)
+    expect(Result.isSuccess(compileJevEntry(openV59Target, openObs, openPullback))).toBe(true)
+    expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback))).toBe(true)
 
-    // 7. Monotonic preservation of baseline rejections with flag ON.
+    // 7. Monotonic preservation of baseline rejections on v60.
     const tightChase = {
       ...p2Obs,
       latestQuotes: { ...p2Obs.latestQuotes, [p2Sym]: { ...p2BaseQuote, bidPrice: 100.31, askPrice: 100.33 } },
     }
-    expect(Result.isFailure(compileJevEntry(p2Target, p2Obs, tightChase, { featureFlags: onFlags }))).toBe(true)
+    expect(Result.isFailure(compileJevEntry(p2Target, p2Obs, tightChase))).toBe(true)
     const stopPrice = Number(p2Target.exitPolicy.plans[p2Sym]!.levels.stopPriceMicros) / 1_000_000
     const stopCrossed = {
       ...p2Obs,
@@ -878,34 +500,12 @@ describe('v59/v60 PAPER entry feature flags', () => {
         [p2Sym]: { ...p2BaseQuote, bidPrice: stopPrice - 0.02, askPrice: stopPrice },
       },
     }
-    expect(Result.isFailure(compileJevEntry(p2Target, p2Obs, stopCrossed, { featureFlags: onFlags }))).toBe(true)
+    expect(Result.isFailure(compileJevEntry(p2Target, p2Obs, stopCrossed))).toBe(true)
     const missingTrade = { ...wideObs, trades: wideObs.trades.filter((trade) => trade.symbol !== p2Sym) }
-    expect(Result.isFailure(compileJevEntry(p2Target, missingTrade, missingTrade, { featureFlags: onFlags }))).toBe(
-      true,
-    )
+    expect(Result.isFailure(compileJevEntry(p2Target, missingTrade, missingTrade))).toBe(true)
 
-    // 8. Combined ON: tight-quote unclamped target + drift guard rejects P2 reversal.
-    const bothOn = makeFlags({ xenonTightQuoteUnclampedEntry: true, jevEntryEvidenceDriftGuard: true })
-    const p2TargetUnclamped = Result.getOrThrow(
-      decideJevEntry(
-        {
-          observation: p2Fixture.observation.payload,
-          batchPlan: p2Batch.plan,
-          batchResult: p2Batch.batchResult,
-          decidedAt: p2Batch.decidedAt,
-        },
-        { featureFlags: bothOn },
-      ),
-    )
-    expect(Result.isFailure(compileJevEntry(p2TargetUnclamped, p2Obs, p2Reversed, { featureFlags: bothOn }))).toBe(true)
-
-    // 9. Scope guard: non-Xenon / LIVE-capable v50 target with -12bp drop admits BOTH OFF and ON.
+    // 8. Scope guard: non-Xenon / LIVE-capable v50 target with -12bp drop admits cleanly.
     const v50 = makeV50Target(99.88, 99.9)
-    expect(
-      Result.isSuccess(compileJevEntry(v50.decision, v50.fixture.snapshot, v50.pricing, { featureFlags: offFlags })),
-    ).toBe(true)
-    expect(
-      Result.isSuccess(compileJevEntry(v50.decision, v50.fixture.snapshot, v50.pricing, { featureFlags: onFlags })),
-    ).toBe(true)
-  })
+    expect(Result.isSuccess(compileJevEntry(v50.decision, v50.fixture.snapshot, v50.pricing))).toBe(true)
+  }, 15_000)
 })

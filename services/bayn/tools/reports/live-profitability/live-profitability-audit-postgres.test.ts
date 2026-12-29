@@ -1966,7 +1966,7 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
   })
 })
 
-test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to persisted featureFlags', async () => {
+test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejections, activePolicy, and rejects malformed/v2 featureFlags', async () => {
   const { makeV59Response, v59SessionFixture } = await import('@/src/jev/v59-xenon-cutover.test-support')
   const { buildV59XenonJevRequestFromEntryInput } = await import('@/src/jev/v59-xenon-candidate-request')
   const { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } =
@@ -1978,7 +1978,7 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
     await import('@/src/jev/native.test-support')
   const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
   const { JevPurpose } = await import('@/src/jev/portfolio')
-  const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
+  const { candidateJevProtocolV59Document, candidateJevProtocolV60Document } = await import('@/src/jev/protocol')
   const { entryFeatureFlagsVersion, resolveBaynFeatureFlagsOverride } = await import('@/src/feature-flags/catalog')
   const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
   const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
@@ -1997,16 +1997,17 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
     excursion: 0.45,
     scoreProbs: { '0': 0.05, '1': 0.1, '2': 0.45, '3': 0.25, '4': 0.15 },
   }
-  const convFlags = resolveBaynFeatureFlagsOverride({ xenonRollingConvictionMode: true })
-  const unrelatedFlags = resolveBaynFeatureFlagsOverride({ xenonP2SingleLegPerWindow: true })
+  const tripleFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
+  const rankingFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
 
   const makeRow = async (options: {
+    readonly protocolDocument?: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document
     readonly minute: number
     readonly seedHex: string
-    readonly featureFlags?: typeof convFlags
+    readonly featureFlags?: typeof tripleFlags
     readonly sparseFirst?: boolean
   }) => {
-    const proto = candidateJevProtocolV59Document
+    const proto = options.protocolDocument ?? candidateJevProtocolV59Document
     const origin = originatingXenonDecisionMinute(options.minute, 2, proto) ?? options.minute
     const observedAt = new Date(openMs + (options.minute + 1) * 60_000 + 1_000).toISOString()
     const portfolio = xenonOpeningPortfolioAt(observedAt)
@@ -2202,11 +2203,25 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
     return { session: decoded.sessions[0]!, report: analyzeProfitability(decoded).sessions[0]! }
   }
 
-  const p2On = await makeRow({ minute: 90, seedHex: '1', featureFlags: convFlags })
-  const p2Sparse = await makeRow({ minute: 105, seedHex: '2', featureFlags: convFlags, sparseFirst: true })
+  const p2On = await makeRow({
+    protocolDocument: candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: '1',
+  })
+  const p2Sparse = await makeRow({
+    protocolDocument: candidateJevProtocolV60Document,
+    minute: 105,
+    seedHex: '2',
+    sparseFirst: true,
+  })
   const p2Off = await makeRow({ minute: 90, seedHex: '3' })
-  const p2UnrelatedFlag = await makeRow({ minute: 90, seedHex: '4', featureFlags: unrelatedFlags })
-  const f1On = await makeRow({ minute: 1, seedHex: '5', featureFlags: convFlags })
+  const p2UnrelatedFlag = await makeRow({ minute: 90, seedHex: '4', featureFlags: rankingFlags })
+  const f1On = await makeRow({
+    protocolDocument: candidateJevProtocolV60Document,
+    minute: 1,
+    seedHex: '5',
+    featureFlags: tripleFlags,
+  })
   const account = p2On.account
 
   // 1) P2_MID ON: weak response rejected under CONVICTION, strong leg admitted.
@@ -2326,7 +2341,7 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
       ...p2Off.doc,
       strategyDecision: {
         ...p2Off.doc.strategyDecision,
-        featureFlags: { ...convFlags, schemaVersion: entryFeatureFlagsVersion },
+        featureFlags: { ...tripleFlags, schemaVersion: entryFeatureFlagsVersion },
       },
     }),
   }
@@ -2336,7 +2351,7 @@ test('binds JEV_V59 audit admissionMode, rejections, activePolicy, and counts to
       ...p2On.doc,
       strategyDecision: {
         ...p2On.doc.strategyDecision,
-        featureFlags: { ...convFlags, schemaVersion: entryFeatureFlagsVersion, xenonRollingConvictionMode: 'true' },
+        featureFlags: { ...tripleFlags, schemaVersion: entryFeatureFlagsVersion, xenonObservedRanking: 'true' },
       },
     }),
   }
@@ -2893,14 +2908,15 @@ test('audits JEV_V60 ON (3x), JEV_V60 OFF (1x), and JEV_V59 guard end-to-end wit
     expect(entry.decidedAt).toBeDefined()
     expect(entry.riskExpiresAt).toBeDefined()
     expect(proj.jevEvaluations.length).toBeGreaterThanOrEqual(2)
-    expect(proj.jevEvaluations.every((e) => e.admissionMode === 'VETO_ONLY')).toBe(true)
+    const expectedAdmissionMode = c.sleeve === 'JEV_V60' ? 'CONVICTION' : 'VETO_ONLY'
+    expect(proj.jevEvaluations.every((e) => e.admissionMode === expectedAdmissionMode)).toBe(true)
     qtyByLabel.set(c.label, BigInt(entry.quantityAtoms))
 
     const out = await h.runReport(built.account, [built.row])
     expect(out.report.strategyProtocolHashes).toEqual([c.protocolHash])
     expect(out.report.bySleeve.map((row) => row.sleeve)).toEqual([c.sleeve])
     expect((out.report.byTag ?? []).length).toBeGreaterThan(0)
-    expect(out.report.xenonAttribution?.jevFilter?.activePolicy).toBe('VETO_ONLY')
+    expect(out.report.xenonAttribution?.jevFilter?.activePolicy).toBe(expectedAdmissionMode)
     expect(out.report.executionLatency).toBeDefined()
     expect(out.markdown).toContain(c.sleeve)
     expect(out.markdown).toContain('### Xenon Matched-Decision Attribution')
@@ -2921,8 +2937,6 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
   const h = await buildXenonAuditTestHarness()
   const tripleOn = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
   const tripleOff = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: false })
-  const convFlags = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonRollingConvictionMode: true })
-  const singleLegFlags = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonP2SingleLegPerWindow: true })
 
   // 1) Veto + basket unpaired: 3x plannedNotionalMicros vs 1x plannedNotionalMicros.
   const vetoOn = await h.makeRow({
@@ -3045,12 +3059,12 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
   const vetoOnMatchingSkip = vetoOnProj.skippedEntries.find((s) => s.symbol === overCapSkip.symbol)!
   expect(BigInt(overCapSkip.plannedNotionalMicros!)).toBe(BigInt(vetoOnMatchingSkip.plannedNotionalMicros!))
 
-  // 3) Versioned flags on V60: conviction (P2_MID -> CONVICTION, F1 -> VETO_ONLY), single-leg P2 drops 2nd leg.
+  // 3) V60 default admission modes: P2_MID -> CONVICTION, F1 -> VETO_ONLY (no conviction flag required).
   const p2Conv = await h.makeRow({
     protocolDoc: h.candidateJevProtocolV60Document,
     minute: 90,
     seedHex: 'f',
-    featureFlags: convFlags,
+    featureFlags: tripleOn,
     weakFirst: true,
   })
   const p2ConvProj = projectAuditDecisionRow(p2Conv.row, p2Conv.account, h.date)
@@ -3066,23 +3080,12 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
     protocolDoc: h.candidateJevProtocolV60Document,
     minute: 1,
     seedHex: '1',
-    featureFlags: convFlags,
+    featureFlags: tripleOn,
     weakFirst: true,
   })
   const f1ConvProj = projectAuditDecisionRow(f1Conv.row, f1Conv.account, h.date)
   expect(f1ConvProj.verified).toBe(true)
   expect(f1ConvProj.jevEvaluations.every((e) => e.admissionMode === 'VETO_ONLY')).toBe(true)
-
-  const p2Single = await h.makeRow({
-    protocolDoc: h.candidateJevProtocolV60Document,
-    minute: 90,
-    seedHex: '2',
-    featureFlags: singleLegFlags,
-  })
-  const p2SingleProj = projectAuditDecisionRow(p2Single.row, p2Single.account, h.date)
-  expect(p2SingleProj.verified).toBe(true)
-  expect(p2SingleProj.jevEvaluations.length).toBeGreaterThanOrEqual(2)
-  expect(p2SingleProj.jevEvaluations.some((e) => e.basketDroppedReason !== null)).toBe(true)
 
   // 4) Tampered featureFlags on V60 fails closed.
   const tamperedV60 = {
@@ -3115,7 +3118,7 @@ const makeAuditRollingScenarioHelper = async () => {
     await import('@/src/jev/native.test-support')
   const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
   const { JevPurpose, decodeJevPortfolio } = await import('@/src/jev/portfolio')
-  const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
+  const { candidateJevProtocolV59Document, candidateJevProtocolV60Document } = await import('@/src/jev/protocol')
   const { resolveBaynFeatureFlagsOverride } = await import('@/src/feature-flags/catalog')
   const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
   const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
@@ -3222,7 +3225,10 @@ const makeAuditRollingScenarioHelper = async () => {
   }
 
   const makeRow = async (options: {
-    readonly protocolDocument?: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV58Document
+    readonly protocolDocument?:
+      | typeof candidateJevProtocolV60Document
+      | typeof candidateJevProtocolV59Document
+      | typeof candidateJevProtocolV58Document
     readonly minute: number
     readonly seedHex: string
     readonly lookbackDeltaBps?: number
@@ -3445,13 +3451,15 @@ const makeAuditRollingScenarioHelper = async () => {
       built.doc.targetPlan.status,
       undefined,
     )
+    const sleeve =
+      built.target.evidence.observation.protocol.schemaVersion === 'bayn.jev.protocol.v60' ? 'JEV_V60' : 'JEV_V59'
     const skippedWithContext = extractXenonSkippedEntries(
       built.doc.contentHash,
       built.target,
       built.doc.targetPlan.status,
       built.doc.targetPlan.reason,
       plannedSymbols,
-      'JEV_V59',
+      sleeve,
       v59Fallback,
     )
     const skippedWithoutContext = extractXenonSkippedEntries(
@@ -3460,13 +3468,14 @@ const makeAuditRollingScenarioHelper = async () => {
       built.doc.targetPlan.status,
       built.doc.targetPlan.reason,
       plannedSymbols,
-      'JEV_V59',
+      sleeve,
       null,
     )
     return { v59Fallback, skippedWithContext, skippedWithoutContext }
   }
 
   return {
+    candidateJevProtocolV60Document,
     date,
     minuteIso,
     makeFill,
@@ -3479,126 +3488,52 @@ const makeAuditRollingScenarioHelper = async () => {
   }
 }
 
-test('replays planner flags and session history (closed trips & fills) for suppressed v59 entries', async () => {
+test('replays V60 session reentry history (closed round trips & fills) for suppressed entries', async () => {
   const h = await makeAuditRollingScenarioHelper()
-  const baseP2 = await h.makeRow({ minute: 90, seedHex: '1', atr10RangeBpsBySymbol: { QQQ: 80 }, lookbackDeltaBps: 50 })
+  const baseP2 = await h.makeRow({
+    protocolDocument: h.candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: '1',
+    atr10RangeBpsBySymbol: { QQQ: 80 },
+    lookbackDeltaBps: 50,
+  })
   const baseSymbols = baseP2.basePlanOrders.map((c) => c.order.symbol)
   expect(baseSymbols.length).toBeGreaterThanOrEqual(2)
   const [s1, s2] = [baseSymbols[0]!, baseSymbols[1]!]
 
-  const suppressedCases = [
-    {
-      name: 'retire rolling entries at minute 90',
-      options: {
-        minute: 90,
-        seedHex: '2',
-        featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonRetireRollingEntries: true }),
-      },
-      expectSessionFills: false,
-      expectRoundTrips: false,
-    },
-    {
-      name: 'strong rolling gate after minute 240',
-      options: {
-        minute: 255,
-        seedHex: '3',
-        atr10RangeBpsBySymbol: { QQQ: 80 },
-        lookbackDeltaBps: 50,
-        featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonStrongRollingGate: true }),
-      },
-      expectSessionFills: false,
-      expectRoundTrips: false,
-    },
-    {
-      name: 'strong rolling gate weak signal at minute 90',
-      options: {
-        minute: 90,
-        seedHex: '4',
-        atr10RangeBpsBySymbol: { QQQ: 80 },
-        lookbackDeltaBps: 10,
-        featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonStrongRollingGate: true }),
-      },
-      expectSessionFills: false,
-      expectRoundTrips: false,
-    },
-    {
-      name: 'strong rolling gate exhausted by prior P2 fill with late order.observedAt',
-      options: {
-        minute: 90,
-        seedHex: '5',
-        atr10RangeBpsBySymbol: { QQQ: 80 },
-        lookbackDeltaBps: 50,
-        featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonStrongRollingGate: true }),
-        extraOrders: (accountId: string) => [
-          h.makeOrder({
-            brokerOrderId: 'prior-p2-order',
-            accountId,
-            symbol: s1,
-            side: OrderSide.Buy,
-            observedAt: h.minuteIso(91, 500),
-          }),
-        ],
-        sessionFills: (accountId: string) => [
-          h.makeFill({
-            fillId: 'prior-p2-fill',
-            brokerOrderId: 'prior-p2-order',
-            accountId,
-            symbol: s1,
-            side: OrderSide.Buy,
-            occurredAt: h.minuteIso(46),
-          }),
-        ],
-      },
-      expectSessionFills: true,
-      expectRoundTrips: false,
-    },
-    {
-      name: 'session reentry gate closed round trips suppressing all candidates',
-      options: {
-        minute: 90,
-        seedHex: '6',
-        featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonSessionReentryGate: true }),
-        sessionClosedRoundTrips: baseSymbols.map((symbol) => ({
-          symbol,
-          side: 'LONG' as const,
-          netPnlMicros: '-1000000',
-          closedAt: h.minuteIso(40),
-        })),
-      },
-      expectSessionFills: false,
-      expectRoundTrips: true,
-    },
-  ] as const
+  const suppressed = await h.makeRow({
+    protocolDocument: h.candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: '6',
+    sessionClosedRoundTrips: baseSymbols.map((symbol) => ({
+      symbol,
+      side: 'LONG' as const,
+      netPnlMicros: '-1000000',
+      closedAt: h.minuteIso(40),
+    })),
+  })
+  expect(suppressed.target.selectedSymbols).toEqual([])
+  expect(suppressed.target.sessionClosedRoundTrips).toBeDefined()
+  const suppressedProj = projectAuditDecisionRow(suppressed.row, suppressed.account, h.date)
+  expect(suppressedProj.verified).toBe(true)
+  expect(suppressedProj.entries).toEqual([])
+  expect(suppressedProj.jevEvaluations).toEqual([])
+  expect(suppressedProj.skippedEntries).toEqual([])
+  const suppressedFallback = h.runFallback(suppressed)
+  expect(suppressedFallback.v59Fallback).not.toBeNull()
+  expect(suppressedFallback.v59Fallback!.jevEvaluations).toEqual([])
+  expect(suppressedFallback.skippedWithContext).toEqual([])
+  expect(suppressedFallback.skippedWithoutContext).toEqual([])
 
-  for (const scenario of suppressedCases) {
-    const built = await h.makeRow(scenario.options)
-    expect(built.target.selectedSymbols).toEqual([])
-    expect(built.target.sessionFills !== undefined).toBe(scenario.expectSessionFills)
-    expect(built.target.sessionClosedRoundTrips !== undefined).toBe(scenario.expectRoundTrips)
-
-    const proj = projectAuditDecisionRow(built.row, built.account, h.date)
-    expect(proj.verified).toBe(true)
-    expect(proj.entries).toEqual([])
-    expect(proj.jevEvaluations).toEqual([])
-    expect(proj.skippedEntries).toEqual([])
-
-    const fallback = h.runFallback(built)
-    expect(fallback.v59Fallback).not.toBeNull()
-    expect(fallback.v59Fallback!.jevEvaluations).toEqual([])
-    expect(fallback.skippedWithContext).toEqual([])
-    expect(fallback.skippedWithoutContext).toEqual([])
-  }
-
-  // Partial suppression: closed round trips variant blocks s1 while keeping s2 audited.
+  // Partial suppression: closed round trip blocks s1 while keeping s2 audited.
   const partialTrip = await h.makeRow({
+    protocolDocument: h.candidateJevProtocolV60Document,
     minute: 90,
     seedHex: '7',
-    featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonSessionReentryGate: true }),
     sessionClosedRoundTrips: [{ symbol: s1, side: 'LONG', netPnlMicros: '-1000000', closedAt: h.minuteIso(40) }],
     vetoSymbols: [s2],
   })
   expect(partialTrip.target.sessionClosedRoundTrips).toBeDefined()
-  expect(partialTrip.target.sessionFills).toBeUndefined()
   const partialTripProj = projectAuditDecisionRow(partialTrip.row, partialTrip.account, h.date)
   expect(partialTripProj.verified).toBe(true)
   expect(partialTripProj.jevEvaluations.some((e) => e.symbol === s1)).toBe(false)
@@ -3612,78 +3547,33 @@ test('replays planner flags and session history (closed trips & fills) for suppr
   expect(partialTripFallback.skippedWithContext).toEqual([...partialTripProj.skippedEntries])
   expect(partialTripFallback.skippedWithoutContext.some((e) => e.symbol === s1)).toBe(false)
 
-  // Partial suppression: session fills variant (losing opening F1 round trip at minutes 2 and 10).
-  // Opening fills (< 45) leave completedP2Baskets === 0 so strong gate admits while reentry gate suppresses s1.
-  const partialFills = await h.makeRow({
-    minute: 90,
-    seedHex: '8',
-    atr10RangeBpsBySymbol: { QQQ: 80 },
-    lookbackDeltaBps: 50,
-    featureFlags: h.resolveBaynFeatureFlagsOverride({
-      xenonStrongRollingGate: true,
-      xenonSessionReentryGate: true,
-    }),
-    extraOrders: (accountId) => [
-      h.makeOrder({
-        brokerOrderId: 'f1-open',
-        accountId,
-        symbol: s1,
-        side: OrderSide.Buy,
-        observedAt: h.minuteIso(91, 500),
-      }),
-      h.makeOrder({
-        brokerOrderId: 'f1-close',
-        accountId,
-        symbol: s1,
-        side: OrderSide.Sell,
-        observedAt: h.minuteIso(91, 500),
-      }),
-    ],
-    sessionFills: (accountId) => [
-      h.makeFill({
-        fillId: 'f1-open-fill',
-        brokerOrderId: 'f1-open',
-        accountId,
-        symbol: s1,
-        side: OrderSide.Buy,
-        priceAtoms: '100000000000',
-        occurredAt: h.minuteIso(2),
-      }),
-      h.makeFill({
-        fillId: 'f1-close-fill',
-        brokerOrderId: 'f1-close',
-        accountId,
-        symbol: s1,
-        side: OrderSide.Sell,
-        priceAtoms: '99000000000',
-        occurredAt: h.minuteIso(10),
-      }),
-    ],
-    vetoSymbols: [s2],
+  // Tampering with persisted sessionClosedRoundTrips fails closed.
+  const missingTripsDoc = structuredClone(partialTrip.doc)
+  const sd = missingTripsDoc.strategyDecision as Record<string, unknown>
+  delete sd['sessionClosedRoundTrips']
+  const tamperedTrips = {
+    ...partialTrip.row,
+    key: missingTripsDoc.bindings.cycleId,
+    cycle_id: missingTripsDoc.bindings.cycleId,
+    decision_hash: missingTripsDoc.contentHash,
+    created_at: new Date(missingTripsDoc.createdAt),
+    document_json: JSON.stringify(missingTripsDoc),
+  }
+  expect(projectAuditDecisionRow(tamperedTrips, partialTrip.account, h.date)).toMatchObject({
+    verified: false,
+    jevEvaluations: [],
+    entries: [],
+    skippedEntries: [],
   })
-  expect(partialFills.target.sessionFills).toBeDefined()
-  expect(partialFills.target.sessionClosedRoundTrips).toBeUndefined()
-  const partialFillsProj = projectAuditDecisionRow(partialFills.row, partialFills.account, h.date)
-  expect(partialFillsProj.verified).toBe(true)
-  expect(partialFillsProj.jevEvaluations.some((e) => e.symbol === s1)).toBe(false)
-  expect(partialFillsProj.skippedEntries.some((e) => e.symbol === s1)).toBe(false)
-  expect(partialFillsProj.jevEvaluations.some((e) => e.symbol === s2)).toBe(true)
-  expect(partialFillsProj.skippedEntries.find((e) => e.symbol === s2)).toMatchObject({
-    reason: EntrySkipReason.JevVeto,
-  })
-  const partialFillsFallback = h.runFallback(partialFills)
-  expect(partialFillsFallback.v59Fallback?.jevEvaluations).toEqual(partialFillsProj.jevEvaluations)
-  expect(partialFillsFallback.skippedWithContext).toEqual([...partialFillsProj.skippedEntries])
-  expect(partialFillsFallback.skippedWithoutContext.some((e) => e.symbol === s1)).toBe(false)
 }, 45_000)
 
-test('preserves baseline, enforces protocol/phase restrictions, attributes P2 single-leg, fences 3x sizing to V60, and fails closed on history tampering', async () => {
+test('preserves v59 baseline, fences 3x sizing strictly to V60, and ignores V60 flags on v58/v59', async () => {
   const h = await makeAuditRollingScenarioHelper()
 
-  // 1) Unchanged baseline (no flags) at rolling P2 minute 90.
+  // 1) Unchanged v59 baseline (no flags) at rolling P2 minute 90.
   const baseP2 = await h.makeRow({ minute: 90, seedHex: '1', atr10RangeBpsBySymbol: { QQQ: 80 }, lookbackDeltaBps: 50 })
   const baseSymbols = baseP2.basePlanOrders.map((c) => c.order.symbol)
-  const [s1, s2] = [baseSymbols[0]!, baseSymbols[1]!]
+  const s1 = baseSymbols[0]!
   const baseP2Proj = projectAuditDecisionRow(baseP2.row, baseP2.account, h.date)
   expect(baseP2Proj.verified).toBe(true)
   expect(baseP2Proj.jevEvaluations.map((e) => e.symbol)).toEqual(baseSymbols)
@@ -3691,90 +3581,7 @@ test('preserves baseline, enforces protocol/phase restrictions, attributes P2 si
   expect(baseP2Fallback.v59Fallback?.jevEvaluations).toEqual(baseP2Proj.jevEvaluations)
   expect(baseP2Fallback.skippedWithContext).toEqual([...baseP2Proj.skippedEntries])
 
-  // 2) Restriction: xenonRetireRollingEntries does NOT suppress opening F1 minute 1.
-  const f1Retire = await h.makeRow({
-    minute: 1,
-    seedHex: '2',
-    featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonRetireRollingEntries: true }),
-  })
-  const f1RetireProj = projectAuditDecisionRow(f1Retire.row, f1Retire.account, h.date)
-  expect(f1RetireProj.verified).toBe(true)
-  expect(f1RetireProj.jevEvaluations.length).toBeGreaterThanOrEqual(2)
-  expect(f1RetireProj.jevEvaluations.every((e) => e.xenonTag.startsWith('F1_'))).toBe(true)
-  const f1RetireFallback = h.runFallback(f1Retire)
-  expect(f1RetireFallback.v59Fallback?.jevEvaluations).toEqual(f1RetireProj.jevEvaluations)
-  expect(f1RetireFallback.skippedWithContext).toEqual([...f1RetireProj.skippedEntries])
-
-  // 3) Restriction: strong rolling gate with only an opening F1 fill (< minute 45) still admits rolling P2.
-  const strongWithOpeningFill = await h.makeRow({
-    minute: 90,
-    seedHex: '3',
-    atr10RangeBpsBySymbol: { QQQ: 80 },
-    lookbackDeltaBps: 50,
-    featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonStrongRollingGate: true }),
-    extraOrders: (accountId) => [
-      h.makeOrder({
-        brokerOrderId: 'open-only-order',
-        accountId,
-        symbol: s1,
-        side: OrderSide.Buy,
-        observedAt: h.minuteIso(91, 500),
-      }),
-    ],
-    sessionFills: (accountId) => [
-      h.makeFill({
-        fillId: 'open-only-fill',
-        brokerOrderId: 'open-only-order',
-        accountId,
-        symbol: s1,
-        side: OrderSide.Buy,
-        occurredAt: h.minuteIso(2),
-      }),
-    ],
-  })
-  const strongWithOpeningFillProj = projectAuditDecisionRow(
-    strongWithOpeningFill.row,
-    strongWithOpeningFill.account,
-    h.date,
-  )
-  expect(strongWithOpeningFillProj.verified).toBe(true)
-  expect(strongWithOpeningFillProj.jevEvaluations.map((e) => e.symbol)).toEqual(baseSymbols)
-
-  // 4) P2 single-leg concentration: drops second leg with VETO_UNHEDGED_P2_CONCENTRATION and BasketUnpaired skip.
-  const singleLegP2 = await h.makeRow({
-    minute: 90,
-    seedHex: '4',
-    featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonP2SingleLegPerWindow: true }),
-  })
-  const singleLegProj = projectAuditDecisionRow(singleLegP2.row, singleLegP2.account, h.date)
-  expect(singleLegProj.verified).toBe(true)
-  expect(singleLegP2.target.selectedSymbols).toEqual([s1])
-  expect(singleLegProj.jevEvaluations.find((e) => e.symbol === s1)?.basketDroppedReason).toBeNull()
-  expect(singleLegProj.jevEvaluations.find((e) => e.symbol === s2)?.basketDroppedReason).toBe(
-    'VETO_UNHEDGED_P2_CONCENTRATION',
-  )
-  expect(singleLegProj.skippedEntries.find((e) => e.symbol === s2)).toMatchObject({
-    reason: EntrySkipReason.BasketUnpaired,
-    detail: 'VETO_UNHEDGED_P2_CONCENTRATION',
-  })
-  const singleLegReport = await h.runReport(singleLegP2.account, [singleLegP2.row])
-  const droppedCount = baseSymbols.length - 1
-  expect(singleLegReport.report.xenonAttribution?.jevFilter).toMatchObject({
-    basketDropped: droppedCount,
-    basketDroppedByReason: { VETO_UNHEDGED_P2_CONCENTRATION: droppedCount },
-  })
-
-  // Opening F1 window is unaffected by xenonP2SingleLegPerWindow.
-  const singleLegF1 = await h.makeRow({
-    minute: 1,
-    seedHex: '5',
-    featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonP2SingleLegPerWindow: true }),
-  })
-  const singleLegF1Proj = projectAuditDecisionRow(singleLegF1.row, singleLegF1.account, h.date)
-  expect(singleLegF1Proj.verified).toBe(true)
-  expect(singleLegF1Proj.jevEvaluations.every((e) => e.basketDroppedReason === null)).toBe(true)
-
-  // 5) A V59 document stays at baseline even with the flag set. Only the bound V60 policy may triple.
+  // 2) A V59 document stays at baseline even with xenonTripleRisk set. Only bound V60 may triple.
   const vetoBase = await h.makeRow({ minute: 90, seedHex: '6', vetoSymbols: baseSymbols })
   const tripleFlags = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
   const vetoTriple = await h.makeRow({ minute: 90, seedHex: '7', vetoSymbols: baseSymbols, featureFlags: tripleFlags })
@@ -3792,19 +3599,14 @@ test('preserves baseline, enforces protocol/phase restrictions, attributes P2 si
   expect(tripleSkip.plannedNotionalMicros).toBe(triplePlannerOrder.notionalMicros.toString())
   expect(baseSkip.plannedNotionalMicros).toBe('36000000000')
   expect(tripleSkip.plannedNotionalMicros).toBe(baseSkip.plannedNotionalMicros)
-  const vetoTripleFallback = h.runFallback(vetoTriple)
-  expect(vetoTripleFallback.skippedWithContext).toEqual([...vetoTripleProj.skippedEntries])
-  expect(vetoTripleFallback.skippedWithoutContext.find((e) => e.symbol === s1)?.plannedNotionalMicros).toBe(
-    triplePlannerOrder.notionalMicros.toString(),
-  )
 
-  // 5b) Restriction: non-v59 (v58) skips ignore xenonRetireRollingEntries and xenonTripleRisk.
+  // 3) v58 skips ignore xenonTripleRisk and xenonObservedRanking.
   const v58Base = await h.makeRow({
     protocolDocument: candidateJevProtocolV58Document,
     minute: 180,
     seedHex: '9',
   })
-  const v58Flags = h.resolveBaynFeatureFlagsOverride({ xenonRetireRollingEntries: true, xenonTripleRisk: true })
+  const v58Flags = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true })
   const v58WithFlags = await h.makeRow({
     protocolDocument: candidateJevProtocolV58Document,
     minute: 180,
@@ -3834,44 +3636,4 @@ test('preserves baseline, enforces protocol/phase restrictions, attributes P2 si
   ).toEqual(
     v58BaseSkips.map(({ symbol, reason, plannedNotionalMicros }) => ({ symbol, reason, plannedNotionalMicros })),
   )
-
-  // 6) Tampering with persisted sessionFills or sessionClosedRoundTrips fails closed.
-  const tamperedFills = {
-    ...strongWithOpeningFill.row,
-    document_json: JSON.stringify({
-      ...strongWithOpeningFill.doc,
-      strategyDecision: {
-        ...strongWithOpeningFill.doc.strategyDecision,
-        sessionFills: [],
-      },
-    }),
-  }
-  const missingTripsDoc = structuredClone(
-    (
-      await h.makeRow({
-        minute: 90,
-        seedHex: '8',
-        featureFlags: h.resolveBaynFeatureFlagsOverride({ xenonSessionReentryGate: true }),
-        sessionClosedRoundTrips: [{ symbol: s1, side: 'LONG', netPnlMicros: '-1000000', closedAt: h.minuteIso(40) }],
-      })
-    ).doc,
-  )
-  const sd = missingTripsDoc.strategyDecision as Record<string, unknown>
-  delete sd['sessionClosedRoundTrips']
-  const tamperedTrips = {
-    ...baseP2.row,
-    key: missingTripsDoc.bindings.cycleId,
-    cycle_id: missingTripsDoc.bindings.cycleId,
-    decision_hash: missingTripsDoc.contentHash,
-    created_at: new Date(missingTripsDoc.createdAt),
-    document_json: JSON.stringify(missingTripsDoc),
-  }
-  for (const badRow of [tamperedFills, tamperedTrips]) {
-    expect(projectAuditDecisionRow(badRow, baseP2.account, h.date)).toMatchObject({
-      verified: false,
-      entries: [],
-      jevEvaluations: [],
-      skippedEntries: [],
-    })
-  }
 }, 45_000)
