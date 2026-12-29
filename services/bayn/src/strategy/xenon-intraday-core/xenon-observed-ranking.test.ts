@@ -903,9 +903,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // When all megacap quotes are missing/stale, F1 emits no hedge (zero frozen fallback).
     const noMegaQuotes = runF1(
       openingQuotes(
-        Object.fromEntries(
-          symbols.filter((s) => s.cluster === 'MEGACAP_TECH').map((s) => [s.symbol, null]),
-        ),
+        Object.fromEntries(symbols.filter((s) => s.cluster === 'MEGACAP_TECH').map((s) => [s.symbol, null])),
       ),
     )
     expect(noMegaQuotes.some((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')).toBe(false)
@@ -966,11 +964,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     ])
 
     // Pinned side retains committed fill even when live quote is missing.
-    const pinnedRes = runF3(
-      openingQuotes({ COHR: null, TSLA: null }),
-      new Set(['COHR']),
-      new Map([['COHR', 'LONG']]),
-    )
+    const pinnedRes = runF3(openingQuotes({ COHR: null, TSLA: null }), new Set(['COHR']), new Map([['COHR', 'LONG']]))
     expect(pinnedRes.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
       'F3_W1A_L:COHR',
       'F3_W1A_L:AAPL',

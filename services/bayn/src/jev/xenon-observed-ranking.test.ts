@@ -353,10 +353,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
         minute: openMin,
         protocol: candidateJevProtocolV60Document,
         trending,
-        barOverrides:
-          openMin === 29
-            ? v52CandidateSymbols.map((symbol) => ({ symbol, minute: 29, close: 100.3 }))
-            : [],
+        barOverrides: openMin === 29 ? v52CandidateSymbols.map((symbol) => ({ symbol, minute: 29, close: 100.3 })) : [],
       })
       const baseOpen = Result.getOrThrow(xenonEntryOrdersWithFeatures(openObs))
       const flagOffOpen = Result.getOrThrow(xenonEntryOrdersWithFeatures(openObs, { featureFlags: offFlags }))
@@ -1540,24 +1537,47 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     const startMs = Date.parse(query.rangeStartAt)
     const bars = raw.bars.map((bar) => {
       const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
-      const close =
-        t === 0
-          ? 100.1
-          : bar.symbol === 'AAPL'
-            ? 99.8
-            : bar.symbol === 'META'
-              ? 99.9
-              : 100.2
-      return { ...bar, open: 100, high: Math.max(100, close) + 0.05, low: Math.min(100, close) - 0.05, close, volume: 2_000, vwap: close }
+      const close = t === 0 ? 100.1 : bar.symbol === 'AAPL' ? 99.8 : bar.symbol === 'META' ? 99.9 : 100.2
+      return {
+        ...bar,
+        open: 100,
+        high: Math.max(100, close) + 0.05,
+        low: Math.min(100, close) - 0.05,
+        close,
+        volume: 2_000,
+        vwap: close,
+      }
     })
     const quotes = raw.quotes.map((quote) => {
-      const px = bars.find((b) => b.symbol === quote.symbol && Math.round((Date.parse(b.eventAt) - startMs) / 60_000) === 1)!.close
+      const px = bars.find(
+        (b) => b.symbol === quote.symbol && Math.round((Date.parse(b.eventAt) - startMs) / 60_000) === 1,
+      )!.close
       // AAPL SHORT hedge has thin bid; META has deep bid.
       // AMD/MU beat NVDA/INTC on ask depth/tighter spread.
       // IWM beats QQQ on ask depth/tighter spread.
       const bidSize = quote.symbol === 'AAPL' ? 50 : quote.symbol === 'META' ? 800 : 400
-      const askSize = quote.symbol === 'AMD' ? 1_200 : quote.symbol === 'MU' ? 1_100 : quote.symbol === 'IWM' ? 2_000 : quote.symbol === 'NVDA' ? 50 : quote.symbol === 'QQQ' ? 50 : 400
-      const halfSpread = quote.symbol === 'AMD' ? 0.004 : quote.symbol === 'MU' ? 0.005 : quote.symbol === 'QQQ' ? 0.02 : quote.symbol === 'IWM' ? 0.004 : 0.005
+      const askSize =
+        quote.symbol === 'AMD'
+          ? 1_200
+          : quote.symbol === 'MU'
+            ? 1_100
+            : quote.symbol === 'IWM'
+              ? 2_000
+              : quote.symbol === 'NVDA'
+                ? 50
+                : quote.symbol === 'QQQ'
+                  ? 50
+                  : 400
+      const halfSpread =
+        quote.symbol === 'AMD'
+          ? 0.004
+          : quote.symbol === 'MU'
+            ? 0.005
+            : quote.symbol === 'QQQ'
+              ? 0.02
+              : quote.symbol === 'IWM'
+                ? 0.004
+                : 0.005
       return { ...quote, bidPrice: px - halfSpread, askPrice: px + halfSpread, bidSize, askSize }
     })
     const trades = raw.trades.map((trade) => ({ ...trade, price: 100.2 }))
@@ -1611,7 +1631,10 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags: observedOnFlags }),
     )
     expect(
-      batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol).sort(),
+      batch.plan.candidates
+        .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+        .map((c) => c.symbol)
+        .sort(),
     ).toEqual(['AMD', 'IWM', 'META', 'MU'])
     expect(
       Result.isSuccess(

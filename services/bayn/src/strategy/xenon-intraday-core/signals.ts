@@ -848,7 +848,9 @@ export class XenonIntradayCorePlanner {
         const liq = observedSideLiquidity(obsQuotes[si], side)
         if (
           !isPinned &&
-          (liq === null || liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps || liq.sideTobUsd < this.policy.minTobUsd)
+          (liq === null ||
+            liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps ||
+            liq.sideTobUsd < this.policy.minTobUsd)
         ) {
           continue
         }
@@ -1174,7 +1176,8 @@ export class XenonIntradayCorePlanner {
             ) {
               continue
             }
-            const pinnedSide = input.pinnedSymbols?.has(meta.symbol) === true ? input.pinnedSides?.get(meta.symbol) : undefined
+            const pinnedSide =
+              input.pinnedSymbols?.has(meta.symbol) === true ? input.pinnedSides?.get(meta.symbol) : undefined
             if (pinnedSide === 'LONG') {
               pinnedLongs.push(si)
               distinctElig.add(si)
