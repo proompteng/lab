@@ -408,12 +408,13 @@ export const ownJevObservation = (input: JevObservation) =>
   Result.gen(function* () {
     const payload = yield* detachObservation(input)
     const verified = yield* reproduceJevCandidateObservation(payload)
-    verifiedRestoredObservationSlot.attach(payload, verified)
-    freezeEvidence(payload)
     // An external payload must still match the identity of its decoded representation.
     if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    return sealObservation(payload, verified)
+    const { snapshot: _snapshot, contentHash: _contentHash, ...sealedPayload } = verified
+    verifiedRestoredObservationSlot.attach(sealedPayload, verified)
+    freezeEvidence(sealedPayload)
+    return sealObservation(sealedPayload as unknown as JevObservation, verified)
   })
 
 export const isOwnedJevObservation = (observation: OwnedJevObservation) => ownedObservationFlag.has(observation)

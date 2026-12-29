@@ -1324,7 +1324,9 @@ export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =
   if (slotted !== undefined) return slotted
   if (!isOwnedJevEntryTarget(value)) return undefined
   const hashed = canonicalHashV1Result(value)
-  return Result.isSuccess(hashed) ? hashed.success : undefined
+  if (Result.isFailure(hashed)) return undefined
+  recordVerifiedEntryTargetHash(hashed.success)
+  return hashed.success
 }
 
 // Only called by the private decision-construction worker transport after the parent
