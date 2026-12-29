@@ -60,6 +60,7 @@ import {
 } from '../mutation-interpreter'
 import {
   computeExecutionAdvanceDeadline,
+  earliestHoldWakeAt,
   recoveryFirstCycleNextDelayMs,
   runRestateAdvanceWithinTimeout,
   type DecisionReadinessContinuationDelayFn,
@@ -301,9 +302,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
                 : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
-        return { result, origin: undefined }
+        return { result, origin: undefined, nextWakeAt: earliestHoldWakeAt(timedWaits, observedAt) }
       }).pipe(
-        Effect.flatMap(({ result, nextDelayMs, origin }) =>
+        Effect.flatMap(({ result, nextDelayMs, nextWakeAt, origin }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
             Effect.map((observation) => {
               const retainedObservation = retainPositionMarks(
@@ -333,6 +334,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
                 observation: finalObservation,
                 result,
                 ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
+                ...(nextWakeAt === undefined || finalObservation.result === 'FAILURE' ? {} : { nextWakeAt }),
               }
             }),
           ),

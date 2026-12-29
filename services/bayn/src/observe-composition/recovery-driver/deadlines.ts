@@ -9,8 +9,9 @@ import { positionProtectionIntervalMs } from '../../jev/exit-policy'
 import { continuousExecutionPolicy } from '../../market-hours'
 import { operationCurrentTimeMillis, operationTimeoutOrElse } from '../../operation-timeout'
 import { ActiveExecutionStages, type ActiveExecutionStage, withObservedStage } from '../../telemetry'
+import { utcInstantFromEpochMillis } from '../../time'
 import { mutationCyclePassTimeoutError } from '../decision-builder'
-import type { RecoveryFirstCycleAdvance } from '../model'
+import type { RecoveryFirstCycleAdvance, RecoveryFirstWaitingCycleResult } from '../model'
 
 export const runRestateAdvanceWithinTimeout = <A, E, R>(
   operationPermit: Semaphore.Semaphore,
@@ -140,6 +141,18 @@ export const maximumHoldContinuationDelayMs = (
   // fresh management pass takes the maximum-hold exit path and cannot emit this pre-eligibility wait again.
   const evaluatedAt = Date.parse(result.maximumHoldEvaluatedAt ?? '')
   return evaluatedAt < dueAt && evaluatedAt <= Date.parse(observedAt) ? 1 : undefined
+}
+
+export const earliestHoldWakeAt = (
+  waits: readonly RecoveryFirstWaitingCycleResult[],
+  observedAt: string,
+): string | undefined => {
+  let delayMs: number | undefined
+  for (const wait of waits) {
+    const remaining = maximumHoldContinuationDelayMs(wait, delayMs ?? positionProtectionIntervalMs, observedAt)
+    if (remaining !== undefined) delayMs = remaining
+  }
+  return delayMs === undefined ? undefined : utcInstantFromEpochMillis(Date.parse(observedAt) + delayMs)
 }
 
 export enum ExecutionDeadlineReason {
