@@ -254,7 +254,9 @@ Current GitOps target in `argocd/applications/rook-ceph/cluster-values.yaml`:
 1. `osd_scrub_chunk_min: "5"` and `osd_scrub_chunk_max: "5"`
 1. `osd_deep_scrub_stride: "4194304"` (4 MiB)
 1. `osd_mclock_max_sequential_bandwidth_hdd: "285212672"` (272MiB/s)
-1. HDDs target 48 GiB of memory. The `osd/class:ssd` mask targets 8 GiB per smaller SAS disk.
+1. `osd/class:hdd` targets 48 GiB. `osd/class:ssd` targets 8 GiB. Keep `osd_memory_target` out of
+   the unmasked `osd` section. Rook 1.21.4 can fail to assimilate a conflicting unmasked value on Ceph 21.2.
+   Verify both masks with `ceph config dump` and check the effective value on every daemon.
 1. `osd_scrub_auto_repair: "true"` with `osd_scrub_auto_repair_num_errors: "5"`
 1. Each OSD requests one CPU. HDD pods request `48Gi` with a `60Gi` limit. SSD pods request `8Gi` with a `10Gi` limit.
 1. Manager pod resources: request `500m` CPU and `1Gi` memory, limit `8Gi` (pinned to 100GbE hosts)
