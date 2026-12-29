@@ -93,6 +93,11 @@ export interface StreamingProjection {
   readonly technicalRejections: readonly TechnicalInputRejection[]
   readonly technicalRejectionsDiscardedThrough: Pick<TechnicalInputRejection, 'availableAtMs' | 'sequence'> | null
   readonly discardedRejectionsThroughMs: ReadonlyMap<string, number>
+  /** Bounded per-partition hashes for identical same-eventAt redeliveries kept out of active quote/trade histories. */
+  readonly duplicateRecordHashes: ReadonlyMap<
+    string,
+    readonly { readonly offset: string; readonly recordHash: string }[]
+  >
   readonly rejections: ReadonlyMap<
     string,
     readonly { readonly availableAtMs: number; readonly offset: string; readonly reason: string }[]
@@ -129,6 +134,7 @@ export const emptyStreamingProjection = (
   technicalRejections: [],
   technicalRejectionsDiscardedThrough: null,
   discardedRejectionsThroughMs: new Map(),
+  duplicateRecordHashes: new Map(),
   rejections: new Map(),
 })
 export const topicPartitionKey = (topic: string, partition: number): string => `${topic}:${partition}`
@@ -205,6 +211,28 @@ export const compareCurrentMarketRecord = (
   compareIntradayInstants(a.eventAt, b.eventAt) ||
   a.sourcePartition - b.sourcePartition ||
   compareOffsets(a.sourceOffset, b.sourceOffset)
+
+const sameQuoteOrTradeIdentity = (a: IntradayQuote | IntradayTrade, b: IntradayQuote | IntradayTrade): boolean =>
+  a.provider === b.provider &&
+  a.universeId === b.universeId &&
+  a.universeSymbolHash === b.universeSymbolHash &&
+  a.feed === b.feed &&
+  a.marketSession === b.marketSession &&
+  a.delayClass === b.delayClass &&
+  a.symbol === b.symbol &&
+  intradayInstantNanos(a.eventAt) === intradayInstantNanos(b.eventAt) &&
+  a.schemaVersion === b.schemaVersion &&
+  a.sourceTopic === b.sourceTopic
+
+export const sameQuoteMarketValues = (a: IntradayQuote, b: IntradayQuote): boolean =>
+  sameQuoteOrTradeIdentity(a, b) &&
+  Object.is(a.bidPrice, b.bidPrice) &&
+  Object.is(a.bidSize, b.bidSize) &&
+  Object.is(a.askPrice, b.askPrice) &&
+  Object.is(a.askSize, b.askSize)
+
+export const sameTradeMarketValues = (a: IntradayTrade, b: IntradayTrade): boolean =>
+  sameQuoteOrTradeIdentity(a, b) && Object.is(a.price, b.price) && Object.is(a.size, b.size)
 
 /** Copy a bounded immutable FIFO without triggering a second backing-store grow at capacity. */
 const appendBoundedHistory = <A>(previous: readonly A[] | undefined, entry: A, limit: number): readonly A[] => {
@@ -294,6 +322,32 @@ const findCoordinateInHistories = (
   return undefined
 }
 
+const recordDuplicateCoordinate = (state: StreamingProjection, record: KafkaMarketRecord): StreamingProjection => {
+  const key = topicPartitionKey(record.topic, record.partition)
+  const history = appendBoundedHistory(
+    state.duplicateRecordHashes.get(key),
+    { offset: record.offset, recordHash: sha256(record.value) },
+    512,
+  )
+  return {
+    ...state,
+    duplicateRecordHashes: new Map(state.duplicateRecordHashes).set(key, history),
+  }
+}
+
+const findDuplicateCoordinate = (
+  state: StreamingProjection,
+  record: KafkaMarketRecord,
+): { readonly recordHash: string } | undefined => {
+  const history = state.duplicateRecordHashes.get(topicPartitionKey(record.topic, record.partition))
+  if (history === undefined) return undefined
+  for (let index = history.length - 1; index >= 0; index--) {
+    const entry = history[index]!
+    if (entry.offset === record.offset) return entry
+  }
+  return undefined
+}
+
 const findRetainedCoordinate = (
   previous: StreamingProjection,
   record: KafkaMarketRecord,
@@ -313,6 +367,7 @@ const findRetainedCoordinate = (
     return (
       findCoordinateInValues(previous.quotes, topic, partition, offset) ??
       findCoordinateInHistories(previous.quoteHistory, topic, partition, offset) ??
+      findDuplicateCoordinate(previous, record) ??
       findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
       findCoordinateInValues(previous.trades, topic, partition, offset) ??
       findCoordinateInHistories(previous.tradeHistory, topic, partition, offset)
@@ -322,6 +377,7 @@ const findRetainedCoordinate = (
     return (
       findCoordinateInValues(previous.trades, topic, partition, offset) ??
       findCoordinateInHistories(previous.tradeHistory, topic, partition, offset) ??
+      findDuplicateCoordinate(previous, record) ??
       findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
       findCoordinateInValues(previous.quotes, topic, partition, offset) ??
       findCoordinateInHistories(previous.quoteHistory, topic, partition, offset)
@@ -332,7 +388,8 @@ const findRetainedCoordinate = (
     findCoordinateInValues(previous.quotes, topic, partition, offset) ??
     findCoordinateInValues(previous.trades, topic, partition, offset) ??
     findCoordinateInHistories(previous.quoteHistory, topic, partition, offset) ??
-    findCoordinateInHistories(previous.tradeHistory, topic, partition, offset)
+    findCoordinateInHistories(previous.tradeHistory, topic, partition, offset) ??
+    findDuplicateCoordinate(previous, record)
   )
 }
 
@@ -558,6 +615,10 @@ const incorporateDecodedRecord = (
       const symbol = event.value.symbol
       const current = state.quotes.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
+      const duplicateValues = current !== undefined && sameQuoteMarketValues(event.value, current.value)
+      if (duplicateValues && compareIntradayInstants(event.value.ingestedAt, current.value.ingestedAt) > 0) {
+        return recordDuplicateCoordinate(state, record)
+      }
       const entry: ObservedMarketValue<IntradayQuote> = {
         value: event.value,
         availableAtMs,
@@ -573,7 +634,7 @@ const incorporateDecodedRecord = (
       const history = appendBoundedHistory(previousHistory, entry, 512)
       return {
         ...state,
-        hftOfi: incorporateStreamingQuote(state.hftOfi, event.value, availableAtMs),
+        hftOfi: duplicateValues ? state.hftOfi : incorporateStreamingQuote(state.hftOfi, event.value, availableAtMs),
         quoteHistory: new Map(state.quoteHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
         minimumQuoteObservationMs: advanceFloor(state.minimumQuoteObservationMs, symbol, evicted?.availableAtMs),
@@ -584,6 +645,10 @@ const incorporateDecodedRecord = (
       const symbol = event.value.symbol
       const current = state.trades.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
+      const duplicateValues = current !== undefined && sameTradeMarketValues(event.value, current.value)
+      if (duplicateValues && compareIntradayInstants(event.value.ingestedAt, current.value.ingestedAt) > 0) {
+        return recordDuplicateCoordinate(state, record)
+      }
       const entry: ObservedMarketValue<IntradayTrade> = {
         value: event.value,
         availableAtMs,
@@ -598,7 +663,7 @@ const incorporateDecodedRecord = (
       const history = appendBoundedHistory(previousHistory, entry, 512)
       return {
         ...state,
-        hftOfi: incorporateStreamingTrade(state.hftOfi, event.value, availableAtMs),
+        hftOfi: duplicateValues ? state.hftOfi : incorporateStreamingTrade(state.hftOfi, event.value, availableAtMs),
         tradeHistory: new Map(state.tradeHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
         minimumTradeObservationMs: advanceFloor(state.minimumTradeObservationMs, symbol, evicted?.availableAtMs),

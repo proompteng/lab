@@ -313,7 +313,12 @@ export const incorporateHftOfiQuoteTick = (state: HftOfiProjection, tick: HftOfi
     const prevEventAtNanos = BigInt(prev.lastEventAtNanos)
     if (
       tick.eventAtNanos < prevEventAtNanos ||
-      (tick.eventAtNanos === prevEventAtNanos && isCoordinateOutOfOrder(prev.lastCoordinate, tick.coordinate))
+      (tick.eventAtNanos === prevEventAtNanos &&
+        (isCoordinateOutOfOrder(prev.lastCoordinate, tick.coordinate) ||
+          (tick.bidPriceMicros === BigInt(prev.lastBidPriceMicros) &&
+            tick.askPriceMicros === BigInt(prev.lastAskPriceMicros) &&
+            tick.bidSizeAtoms === BigInt(prev.lastBidSizeAtoms) &&
+            tick.askSizeAtoms === BigInt(prev.lastAskSizeAtoms))))
     ) {
       return state
     }

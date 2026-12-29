@@ -278,7 +278,10 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('quote payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
+        if (
+          envelope.source === 'rest' ||
+          envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt))
+        )
           return { kind: RawMarketEventKind.Ignored }
         const decoded = yield* decodeGeneratedIntradayQuoteRows([
           { ...identity, bid_price: payload.bp, bid_size: payload.bs, ask_price: payload.ap, ask_size: payload.as },
@@ -296,7 +299,10 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('trade payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
+        if (
+          envelope.source === 'rest' ||
+          envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt))
+        )
           return { kind: RawMarketEventKind.Ignored }
         const decoded = yield* decodeGeneratedIntradayTradeRows([
           { ...identity, price: payload.p, size: payload.s },
