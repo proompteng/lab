@@ -419,6 +419,7 @@ describe('advanceExecutionOnce', () => {
     expect(withMark).toEqual({ ...original, observation: { ...original.observation, positionMarks: [mark] } })
     const valid = Schema.is(RetainedAutonomousCyclePassObservationSchema)
     expect(valid(withMark.observation)).toBe(true)
+    expect(valid({ ...observation, positionMarks: [{ ...mark, oppositePriceMicros: '140370000' }] })).toBe(true)
     for (const positionMarks of [
       [mark, mark],
       [{ ...mark, ingestedAt: '2026-08-13T17:00:01.000000001Z' }],
@@ -426,6 +427,9 @@ describe('advanceExecutionOnce', () => {
       [{ ...mark, observedAt: '2026-08-13T17:00:01.001Z' }],
       [{ ...mark, displayedShares: 0 }],
       [{ ...mark, priceMicros: '0' }],
+      [{ ...mark, oppositePriceMicros: '0' }],
+      [{ ...mark, oppositePriceMicros: '140349999' }],
+      [{ ...mark, side: 'SELL' as const, oppositePriceMicros: '140350001' }],
     ])
       expect(valid({ ...observation, positionMarks })).toBe(false)
   })

@@ -59,7 +59,12 @@ export const retainPositionMarks = (
       long ? 'bid' : 'ask',
       long ? 'DOWN' : 'UP',
     )
-    if (Result.isFailure(price)) continue
+    const oppositePrice = priceNumberToMicros(
+      Number(long ? q.ask_price : q.bid_price),
+      long ? 'ask' : 'bid',
+      long ? 'UP' : 'DOWN',
+    )
+    if (Result.isFailure(price) || Result.isFailure(oppositePrice)) continue
     const mark = {
       entryId: fill.intentId,
       symbol: q.symbol,
@@ -68,6 +73,7 @@ export const retainPositionMarks = (
       eventAt: q.event_at,
       ingestedAt: q.ingested_at,
       priceMicros: price.success.toString(),
+      oppositePriceMicros: oppositePrice.success.toString(),
       displayedShares: Number(long ? q.bid_size : q.ask_size),
     }
     if (validMark(mark)) marks.push(mark)
