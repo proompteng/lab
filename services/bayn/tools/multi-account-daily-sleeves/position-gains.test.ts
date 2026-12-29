@@ -17,7 +17,7 @@ const position = (long = true): ClosedEpisode => {
     priceAtoms: String(price * 1_000_000_000),
     quantityAtoms: '1000000000',
     feeMicros: '1000',
-    realizedMicros: '0',
+    realizedMicros: entering ? '0' : String((long ? 1 : -1) * (price - 100) * 1_000_000),
   })
   return {
     entry: {
@@ -43,6 +43,19 @@ const mark = (second: number, priceMicros: number): GainQuote => ({
   ingestedAt: at(second - 0.05),
   priceMicros: String(priceMicros),
   displayedShares: 2,
+})
+
+test('uses booked partial-fill realized movements once, independent of rounding the two traded notionals', () => {
+  const episode = position()
+  const exited = [{ ...episode.exited[0]!, realizedMicros: '-999999' }, episode.exited[1]!]
+  expect(replayPositionGains({ ...episode, exited }, [])).toMatchObject({
+    actualGrossMicros: '-999999',
+    directFeesMicros: '4000',
+    afterDirectFeesMicros: '-1003999',
+  })
+  expect(
+    replayPositionGains({ ...episode, exited: [{ ...exited[0]!, realizedMicros: null }, exited[1]!] }, []),
+  ).toBeNull()
 })
 
 test('locks a decision to the first mature reversal, independent of later highs or split exits', () => {

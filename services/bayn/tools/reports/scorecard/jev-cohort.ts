@@ -9,8 +9,15 @@ import {
   retainedRollingV59Document,
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
+import { resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
 import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
-import { isJevAuditSleeve, isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+import {
+  afterDirectFees,
+  isJevAuditSleeve,
+  isXenonAuditSleeve,
+  type XenonPolicy,
+} from '@/tools/reports/live-profitability/evidence'
+import { basketFamily, policyKey } from '@/tools/reports/live-profitability/fill-economics'
 import { auditFeesUnverified, type AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
@@ -204,6 +211,7 @@ export interface JevProtocolCohortSummary {
   readonly sessions: number
   readonly zeroFillSessions: number
   readonly settledSessions: number
+  readonly settledNetMicros: string | null
   readonly fills: number
   readonly grossRealizedMicros: string | null
   readonly feesMicros: string | null
@@ -253,8 +261,10 @@ export const summarizeJevProtocolCohorts = (
       const tradedNotionalMicros = cohortAudits
         .reduce((sum, audit) => sum + BigInt(audit.metrics.tradedNotionalMicros), 0n)
         .toString()
-      const settledValues = cohortAudits.map((audit) => settledNetByDate.get(audit.date) ?? null)
-      const settledSessions = settledValues.filter((value) => value !== null).length
+      const settledValues = cohortAudits.flatMap((audit) => settledNetByDate.get(audit.date) ?? [])
+      const settledSessions = settledValues.length
+      const settledNetMicros =
+        settledSessions === 0 ? null : settledValues.reduce((sum, value) => sum + value, 0n).toString()
       const allGrossKnown = cohortAudits.every(
         (audit) =>
           audit.metrics.realizedMicros !== null &&
@@ -265,7 +275,7 @@ export const summarizeJevProtocolCohorts = (
         (audit) =>
           !auditFeesUnverified(audit) && audit.evidence.missingFillEvents === 0 && audit.evidence.unresolvedFills === 0,
       )
-      const allSettled = settledValues.length > 0 && settledValues.every((value) => value !== null)
+      const allSettled = settledSessions === cohortAudits.length
       const grossRealizedMicros = allGrossKnown
         ? cohortAudits.reduce((sum, audit) => sum + BigInt(audit.metrics.realizedMicros!), 0n).toString()
         : null
@@ -277,9 +287,6 @@ export const summarizeJevProtocolCohorts = (
               0n,
             )
             .toString()
-        : null
-      const netRealizedMicros = allSettled
-        ? settledValues.reduce<bigint>((sum, value) => sum + (value ?? 0n), 0n).toString()
         : null
       const groupProgram =
         group.strategyProtocol !== null
@@ -297,22 +304,83 @@ export const summarizeJevProtocolCohorts = (
         sessions: cohortAudits.length,
         zeroFillSessions,
         settledSessions,
+        settledNetMicros,
         fills,
         grossRealizedMicros,
         feesMicros,
-        netRealizedMicros,
+        netRealizedMicros: allSettled ? settledNetMicros : null,
         tradedNotionalMicros,
         slippage,
       }
     })
 }
 
-export const inJevScope = (
-  { entries, bySleeve, bySymbol, metrics, slippageGate: b0 }: AuditSession,
-  { protocol, cohort }: JevProgram,
+// A retained receipt may predate both breakdowns. If present they must independently explain the ledger.
+const matchesTrading = (
+  { entries, metrics, xenonAttribution }: AuditSession,
+  { protocol, cohort, strategyProtocol }: JevProgram,
 ) => {
+  const matchesPolicy = (policy: XenonPolicy) =>
+    policy.strategyProtocol === strategyProtocol &&
+    (cohort === 'JEV_V60' || (policy.riskMultiplier === 1 && !policy.observedRanking))
+  if (
+    entries.some(
+      ({ xenonTag, xenonPolicy }) =>
+        xenonPolicy !== undefined &&
+        (!matchesPolicy(xenonPolicy) ||
+          xenonTag === undefined ||
+          resolveV59XenonAdmissionMode({ protocol, tag: xenonTag }) !== xenonPolicy.admissionMode),
+    )
+  )
+    return false
+
+  const { byBasket, byPolicy } = xenonAttribution ?? {}
+  if (byBasket === undefined || byPolicy === undefined) return byBasket === byPolicy
+  type Contribution = Pick<
+    (typeof byPolicy)[number],
+    'entries' | 'fills' | 'directFeesMicros' | 'grossRealizedMicros' | 'afterDirectFeesMicros'
+  >
+  const reconciles = (total: Omit<Contribution, 'afterDirectFeesMicros'>, rows: readonly Contribution[]) =>
+    total.entries === rows.reduce((n, row) => n + row.entries, 0) &&
+    total.fills === rows.reduce((n, row) => n + row.fills, 0) &&
+    BigInt(total.directFeesMicros) === rows.reduce((n, row) => n + BigInt(row.directFeesMicros), 0n) &&
+    rows.every((row) => row.afterDirectFeesMicros === afterDirectFees(row.grossRealizedMicros, row.directFeesMicros)) &&
+    (total.grossRealizedMicros === null ||
+      (rows.every((row) => row.grossRealizedMicros !== null) &&
+        BigInt(total.grossRealizedMicros) === rows.reduce((n, row) => n + BigInt(row.grossRealizedMicros!), 0n)))
+
+  const baskets = Map.groupBy(byBasket, (row) => policyKey(row.policy))
+  const attempts = Map.groupBy(entries, (entry) => policyKey(entry.xenonPolicy))
+  for (const row of byPolicy) {
+    const key = policyKey(row.policy)
+    const legs = baskets.get(key) ?? []
+    if (
+      (row.policy !== null && !matchesPolicy(row.policy)) ||
+      row.evaluations !== row.activeAdmitted + row.activeRejected ||
+      row.entries !== (attempts.get(key)?.length ?? 0) ||
+      !reconciles(row, legs) ||
+      legs.some((leg) =>
+        leg.tags.some(
+          (tag) =>
+            basketFamily[tag] !== leg.family ||
+            (row.policy !== null && resolveV59XenonAdmissionMode({ protocol, tag }) !== row.policy.admissionMode),
+        ),
+      )
+    )
+      return false
+    baskets.delete(key)
+  }
+  return baskets.size === 0 && reconciles({ ...metrics, grossRealizedMicros: metrics.realizedMicros }, byPolicy)
+}
+
+export const inJevScope = (audit: AuditSession, program: JevProgram) => {
+  const { entries, bySleeve, bySymbol, metrics, strategyProtocolHashes, slippageGate: b0 } = audit
+  const { protocol, cohort, strategyProtocol } = program
   const candidate = (symbol: string) => protocol.candidateSymbols.some((s) => symbol === s)
   return (
+    (strategyProtocolHashes === undefined ||
+      (strategyProtocolHashes.length === 1 && strategyProtocolHashes[0] === strategyProtocol)) &&
+    matchesTrading(audit, program) &&
     b0.samples === 0 &&
     b0.unmatchedFilledEntries === 0 &&
     b0.unmeasuredRoundTrips === 0 &&

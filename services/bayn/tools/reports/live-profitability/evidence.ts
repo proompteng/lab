@@ -71,6 +71,16 @@ export const isXenonAuditSleeve = (sleeve: string): sleeve is XenonAuditSleeve =
 
 export const XenonEntryTagSchema = Schema.Literals(XENON_ORDER_TAGS)
 export type XenonEntryTag = typeof XenonEntryTagSchema.Type
+export const XenonPolicy = Schema.Struct({
+  strategyProtocol: Sha256Schema,
+  admissionMode: Schema.Literals(['VETO_ONLY', 'CONVICTION']),
+  riskMultiplier: Schema.Literals([1, 3]),
+  observedRanking: Schema.Boolean,
+})
+export type XenonPolicy = typeof XenonPolicy.Type
+
+export const afterDirectFees = (gross: string | null, direct: string) =>
+  gross === null ? null : (BigInt(gross) - BigInt(direct)).toString()
 
 export enum EntrySkipReason {
   ShortBidDepth = 'SHORT_BID_DEPTH',
@@ -103,7 +113,8 @@ const JevEvaluation = Schema.Struct({
   symbol: SymbolSchema,
   side: Side,
   xenonTag: XenonEntryTagSchema,
-  admissionMode: Schema.Literals(['VETO_ONLY', 'CONVICTION']),
+  admissionMode: XenonPolicy.fields.admissionMode,
+  xenonPolicy: Schema.optionalKey(XenonPolicy),
   usable: Schema.Boolean,
   activeAdmitted: Schema.Boolean,
   activeReason: Schema.NullOr(Id),
@@ -149,6 +160,8 @@ const Entry = Schema.Struct({
   planEntryLimitMicros: Schema.optionalKey(Price),
   holdMinutes: Schema.NullOr(Count.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  xenonPolicy: Schema.optionalKey(XenonPolicy),
+  originatingMinute: Schema.optionalKey(Count),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
@@ -305,6 +318,7 @@ const Session = Schema.Struct({
   controller: Schema.Array(Controller),
   market: MarketEvidence,
   postedFeeDebitMicros: Signed,
+  lastCashFeePostedAt: Schema.optionalKey(At),
   pendingFees: Count,
   missingFillEvents: Count,
   unverifiedDecisions: Count,

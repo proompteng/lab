@@ -50,12 +50,13 @@ import {
   JevCandidatePlanStatus,
   JevCandidateResultStatus,
   JevEntryExclusion,
+  makeJevBatchPlan,
   makeJevBatchResult,
 } from './batch'
 import { JevBatchStore } from './batch-evaluation'
 import { JevClient } from './client'
 import type { JevFailure } from './contract'
-import { decideJevEntry, JevEntryTargetSchema } from './decision'
+import { decideJevEntry, JevEntryTargetSchema, prepareJevDecisionEvidence } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { JevEvaluationStore } from './evaluation'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
@@ -68,6 +69,7 @@ import { loadNativeEntryObservation } from './runtime'
 import type { SessionStoppedSide } from './session-stop-cooldown'
 import {
   prepareJevTradingSignalBatch,
+  reproduceJevRequestFromObservation,
   reproduceJevTradingSignalBatchEvidence,
   type JevTradingSignalOptions,
 } from './trading-signals'
@@ -556,6 +558,27 @@ const makeWinFills = (input: {
 }
 
 describe('V60 upstream stopped and reentry suppression', () => {
+  test('a retained opening batch cannot supply answers for different requests on the same four symbols', async () => {
+    const fixture = makeFixture({ minute: 1, shortAllowed: true, trending: false })
+    const observed = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true })
+    const batch = await runBatch(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)), {
+      featureFlags: observed,
+    })
+    const staticPlan = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, batch.plan.expiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: tripleRiskFlags,
+      }),
+    ).plan
+    expect(requestedSymbols(batch.plan)).toHaveLength(4)
+    expect(requestedSymbols(batch.plan)).toEqual(requestedSymbols(staticPlan))
+    expect(batch.plan.batchId).not.toBe(staticPlan.batchId)
+    const retained = Result.getOrThrow(prepareJevDecisionEvidence(batch.prepared, batch.batchResult, batch.decidedAt))
+    for (const evidence of [retained, batch.evidence]) {
+      expect(Result.getOrThrow(decideJevEntry(evidence, { featureFlags: observed })).selectedSymbols).toHaveLength(1)
+      expect(Result.isFailure(decideJevEntry(evidence, { featureFlags: tripleRiskFlags }))).toBe(true)
+    }
+  })
+
   test('P2_MID LONG stopped candidate with shortAllowed=true is excluded before Jev across consecutive grace ticks and surviving legs fund at 3x', async () => {
     const probe = makeFixture({ minute: 90, shortAllowed: true })
     const planned = Result.getOrThrow(xenonEntryOrdersWithFeatures(probe.owned.verified, { graceMinutes: 2 }))
@@ -587,6 +610,7 @@ describe('V60 upstream stopped and reentry suppression', () => {
       const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: tripleRiskFlags }))
       expect(target.selectedSymbols).toEqual([strongPeer.order.symbol])
       expect(target.targetWeights[strongPeer.order.symbol]!).toBeGreaterThan(0.5)
+      expect(target.entryPlanRejections[stoppedLeg.order.symbol]).toBeUndefined()
       expect(target.entryPlanRejections[weakPeer.order.symbol]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
     }
   })
@@ -613,6 +637,7 @@ describe('V60 upstream stopped and reentry suppression', () => {
     const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: tripleRiskFlags }))
     expect(target.selectedSymbols).toEqual([survivingLeg.order.symbol])
     expect(target.targetWeights[survivingLeg.order.symbol]!).toBeLessThan(0)
+    expect(target.entryPlanRejections[stoppedLeg.order.symbol]).toBeUndefined()
   })
 
   test('F1_MEGA_HEDGE stopped on SHORT substitutes the next liquid mega hedge before Jev', async () => {
@@ -637,6 +662,44 @@ describe('V60 upstream stopped and reentry suppression', () => {
     const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: tripleRiskFlags }))
     expect(target.selectedSymbols).toHaveLength(1)
     expect(target.selectedSymbols[0]).not.toBe(hedgeLeg!.order.symbol)
+
+    const options = { featureFlags: tripleRiskFlags }
+    const original = Result.getOrThrow(
+      prepareJevTradingSignalBatch(probe.owned, batch.plan.expiresAt, JevBatchPlanVersion.V8, options),
+    )
+    const stopped = original.plan.candidates.find((candidate) => candidate.symbol === hedgeLeg!.order.symbol)!
+    if (stopped.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected an original hedge request')
+    expect(
+      Result.isFailure(reproduceJevRequestFromObservation(stopped.request, fixture.observation.payload, options)),
+    ).toBe(true)
+
+    // A correctly sealed pre-substitution V59-style plan must not replay as V60.
+    const { batchId: _, ...material } = batch.plan
+    const legacy = Result.getOrThrow(
+      makeJevBatchPlan({
+        ...material,
+        candidates: material.candidates.map((candidate) => {
+          if (candidate.symbol === stopped.symbol)
+            return {
+              symbol: candidate.symbol,
+              status: JevCandidatePlanStatus.Excluded,
+              reason: JevEntryExclusion.PostStopCooldown,
+              message: 'Symbol is within its post-stop cooldown window for planned SHORT direction',
+            }
+          if (candidate.symbol === target.selectedSymbols[0])
+            return {
+              symbol: candidate.symbol,
+              status: JevCandidatePlanStatus.Excluded,
+              reason: JevEntryExclusion.DeterministicSignal,
+              message: 'No Xenon v2d candidate leg for this window',
+            }
+          return candidate
+        }),
+      }),
+    )
+    expect(Result.isFailure(reproduceJevTradingSignalBatchEvidence(fixture.observation.payload, legacy, options))).toBe(
+      true,
+    )
   })
 
   test('F3_W1A stopped LONG leg with shortAllowed=true is excluded before Jev and runner-up pairs cleanly', async () => {
@@ -779,6 +842,17 @@ describe('V60 upstream stopped and reentry suppression', () => {
       }
 
       const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags, sessionFills: fills }))
+      const retained = Result.getOrThrow(prepareJevDecisionEvidence(batch.prepared, batch.batchResult, batch.decidedAt))
+      expect(Result.isFailure(decideJevEntry(retained, { featureFlags: flags }))).toBe(true)
+      expect(Result.isFailure(decideJevEntry(batch.evidence, { featureFlags: flags }))).toBe(true)
+      expect(
+        Result.getOrThrow(
+          decideJevEntry(retained, {
+            featureFlags: flags,
+            sessionClosedRoundTrips: target.sessionClosedRoundTrips!,
+          }),
+        ),
+      ).toEqual(target)
       expect(target.selectedSymbols).toEqual([strongPeer.order.symbol])
       expect(target.entryPlanRejections[weakPeer.order.symbol]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
       expect(target.sessionClosedRoundTrips).toEqual([

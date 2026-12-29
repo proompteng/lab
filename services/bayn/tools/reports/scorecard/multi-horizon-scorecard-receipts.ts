@@ -18,6 +18,7 @@ import {
   feesSettled,
   unpostedFeeStatus,
   XenonEntryTagSchema,
+  XenonPolicy,
 } from '@/tools/reports/live-profitability/evidence'
 
 export const AccountId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/))
@@ -60,11 +61,63 @@ export enum AuditAlert {
 const sleeve = Schema.Union([AuditEntrySleeve, Schema.Literal('UNATTRIBUTED')])
 const distribution = { samples: Count, meanBps: bps, medianBps: bps }
 const Distribution = Schema.Struct(distribution)
+const contribution = {
+  policy: Schema.NullOr(XenonPolicy),
+  entries: Count,
+  filledEntries: Count,
+  partiallyFilledEntries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: money,
+  tradedNotionalMicros: UnsignedMicros,
+}
+const xenonTrading = {
+  byBasket: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...contribution,
+        family: Schema.Literals(['F1', 'F3_W1A', 'F3_W1B', 'P2_MID', 'UNATTRIBUTED']),
+        originatingMinute: Schema.NullOr(Count),
+        tags: Schema.Array(XenonEntryTagSchema),
+        entryKind: Schema.Literals([
+          'FIRST_ENTRY',
+          'SAME_SIDE_REENTRY',
+          'OPPOSITE_SIDE_REENTRY',
+          'NO_FILL',
+          'UNATTRIBUTED',
+        ]),
+      }),
+    ),
+  ),
+  byPolicy: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...contribution,
+        evaluations: Count,
+        activeAdmitted: Count,
+        activeRejected: Count,
+      }),
+    ),
+  ),
+}
+export const SessionTrading = Schema.Struct({
+  ...xenonTrading,
+  entries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  unallocatedPostedFeesMicros: Micros,
+  pendingFees: Count,
+  lastCashFeePostedAt: Schema.NullOr(At),
+  feeSettlementStatus: FeeSettlementStatusSchema,
+})
 const metrics = {
   fills: Count,
   realizedMicros: money,
   eodUnrealizedMicros: money,
   directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: Schema.optionalKey(money),
   unallocatedPostedFeesMicros: Micros,
   netRealizedMicros: money,
   tradedNotionalMicros: UnsignedMicros,
@@ -156,6 +209,7 @@ const XenonPhaseSummary = Schema.Struct({
   fills: Count,
   grossRealizedMicros: money,
   directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: Schema.optionalKey(money),
   tradedNotionalMicros: UnsignedMicros,
 })
 const XenonOpeningPhaseSummary = Schema.Struct({
@@ -188,6 +242,7 @@ const XenonJevFilterSummary = Schema.Struct({
   basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
 })
 const XenonAttributionSummary = Schema.Struct({
+  ...xenonTrading,
   byPhase: Schema.Struct({
     openingBasket: XenonOpeningPhaseSummary,
     morningOverlay: XenonPhaseSummary,
@@ -242,6 +297,8 @@ const Entry = Schema.Struct({
   planEntryLimitMicros: Schema.optionalKey(price),
   holdMinutes: Schema.NullOr(Count),
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  xenonPolicy: Schema.optionalKey(XenonPolicy),
+  originatingMinute: Schema.optionalKey(Count),
   barCloseAt: Schema.optionalKey(At),
   decidedAt: Schema.optionalKey(At),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
@@ -379,6 +436,7 @@ const AuditSession = Schema.Struct({
   evidence: Schema.Struct({
     openingEquityMicros: price,
     pendingFees: Count,
+    lastCashFeePostedAt: Schema.optionalKey(At),
     feeSettlementStatus: Schema.optionalKey(FeeSettlementStatusSchema),
     modeledSessionDateFeesMicros: Schema.optionalKey(Schema.NullOr(UnsignedMicros)),
     missingFillEvents: Count,
@@ -403,10 +461,12 @@ export const AuditReceipt = Schema.Struct({
 export type AuditSession = typeof AuditSession.Type
 
 export const auditFeeStatus = ({ evidence, metrics, xenonAttribution }: AuditSession): FeeSettlementStatus => {
-  if (evidence.pendingFees > 0) return 'PENDING'
   const fees = xenonAttribution?.fees
-  const status = evidence.feeSettlementStatus ?? fees?.feeSettlementStatus
-  if (status !== undefined && !feesSettled(status)) return status
+  if (evidence.pendingFees > 0 || (fees?.pendingFees ?? 0) > 0) return 'PENDING'
+  // A provisional receipt in either view rules out a final net in both daily and weekly reports.
+  for (const status of [evidence.feeSettlementStatus, fees?.feeSettlementStatus]) {
+    if (status !== undefined && !feesSettled(status)) return status
+  }
   if (BigInt(metrics.directFeesMicros) !== 0n || BigInt(metrics.unallocatedPostedFeesMicros) !== 0n)
     return 'SETTLED_POSTED_FEES'
   // Older receipts did not distinguish a missing estimate or an unposted fee from a verified zero.

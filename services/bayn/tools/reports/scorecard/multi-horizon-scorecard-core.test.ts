@@ -1783,6 +1783,8 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(md).toContain('Xenon phase gross: Opening $14.18')
   expect(md).toContain('unhedged opening legs: 1')
   expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
+  expect(card.xenonDiagnostics?.attribution?.jevFilter?.activePolicy).toBe('VETO_ONLY')
+  expect(md).toContain('active VETO_ONLY')
 })
 
 test('isolates the four v59 protocol hashes across the five-date live shape without misleading pooling', () => {
@@ -1868,6 +1870,28 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
   const d23 = tradedDay('2026-12-23', vetoHash, '671520000', '2390000')
   const d24 = tradedDay('2026-12-24', currentHash, '-567890000', '1730000')
   const d28 = tradedDay('2026-12-28', currentHash, '513060000', '3680000')
+  const d29 = tradedDay('2026-12-29', currentHash, '-966840000', '0')
+  const evening = Result.getOrThrow(buildScorecard({ intraday: [d23, d24, d28, d29] }))
+  expect(evening.sessions.map((s) => s.netMicros)).toEqual(['669130000', '-569620000', '509380000', null])
+  expect(evening.sessions.at(-1)).toMatchObject({
+    trading: {
+      grossRealizedMicros: '-966840000',
+      directFeesMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      pendingFees: 0,
+      feeSettlementStatus: 'AWAITING_POSTING',
+    },
+  })
+  expect(evening.protocolCohorts?.[1]).toMatchObject({
+    strategyProtocol: currentHash,
+    grossRealizedMicros: '-1021670000',
+    settledSessions: 2,
+    settledNetMicros: '-60240000',
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+  expect(renderScorecardMarkdown(evening)).toContain('provisional')
+  expect(renderScorecardMarkdown(evening)).toContain('-$966.84')
 
   const fiveDate = Result.getOrThrow(buildScorecard({ intraday: [d21, d22, d23, d24, d28] }))
   expect(fiveDate.QUALIFICATION_GATE).toBe(Gate.Incomplete)
@@ -1951,6 +1975,8 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     ),
   )
   expect(dailyCutover.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyCutover.sessions[0]?.netMicros).toBeNull()
+  expect(dailyCutover.protocolCohorts?.[0]?.netRealizedMicros).toBeNull()
   expect(dailyCutover.intraday.cumulativeNetMicros).toBeNull()
   expect(dailyCutover.protocolCohorts?.[0]?.strategyProtocolHashes).toEqual([morningHash, currentHash])
 
@@ -1961,6 +1987,7 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     ),
   )
   expect(dailyMismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyMismatch.sessions[0]?.netMicros).toBeNull()
   expect(dailyMismatch.sessions[0]?.critical.some((c) => c.includes('strategy protocol'))).toBe(true)
 
   // Cross-cohort hash mixing (v58 vs v59) still fails closed with MixedJevProtocols.
@@ -2260,6 +2287,33 @@ test('V60 does not settle a profitable session before the broker posts its fees'
       feesMicros: expectedNet === null ? null : postedFeeDebitMicros,
     })
     if (expectedNet === null) expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  }
+})
+
+test('Jev does not credit an unpriced fee date or a partially posted charge, including retained receipts', () => {
+  const date = '2029-01-02'
+  const calendar = { date, openAt: at(date, '14:30:00.000'), closeAt: at(date, '21:00:00.000') }
+  const strategyProtocol = jevPrograms.JEV_V59.strategyProtocol
+  for (const [postedFeeDebitMicros, pendingFees, status, expected] of [
+    ['0', 0, 'UNVERIFIED_FEES', null],
+    ['5000', 1, 'PENDING', null],
+    ['10000', 0, 'SETTLED_POSTED_FEES', '990000'],
+  ] as const) {
+    const receipt = report(calendar, '1000000', 'JEV_V59', 'NVDA', 119, { postedFeeDebitMicros, pendingFees })
+    const { evidence } = receipt.sessions[0]!
+    expect(evidence.modeledSessionDateFeesMicros).toBeNull()
+    expect(evidence.feeSettlementStatus).toBe(status)
+    const retained = structuredClone(receipt.sessions[0]!)
+    Reflect.deleteProperty(retained.evidence, 'feeSettlementStatus')
+    Reflect.deleteProperty(retained.evidence, 'modeledSessionDateFeesMicros')
+    if (postedFeeDebitMicros === '0') retained.xenonAttribution!.fees.feeSettlementStatus = 'SETTLED_NO_POSTED_FEES'
+    for (const source of [receipt.sessions[0]!, retained]) {
+      const audit = { ...receipt, sessions: [{ ...source, strategyProtocolHashes: [strategyProtocol] }] }
+      const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }))
+      expect(card.sessions[0]?.netMicros).toBe(expected)
+      expect(card.protocolCohorts?.[0]?.netRealizedMicros).toBe(expected)
+      expect(card.protocolCohorts?.[0]?.feesMicros).toBe(expected === null ? null : postedFeeDebitMicros)
+    }
   }
 })
 

@@ -4,6 +4,7 @@ import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-e
 import {
   hasEquityShortProtocol,
   isJevProtocolV58,
+  isJevProtocolV59,
   isJevProtocolV60,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -52,7 +53,7 @@ import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
 import { marketHistoryMinutes } from '../market-data/history'
 import { utcInstantFromEpochMillis } from '../time'
-import { createInternalFlag } from '../internal-brand'
+import { createInternalSlot } from '../internal-brand'
 import { isFrozenEvidence } from '../immutable-evidence'
 import { BigDecimal, Result, Schema } from 'effect'
 
@@ -1568,8 +1569,10 @@ export const reproduceJevRequestFromVerifiedObservation = (
     if (isXenonEntry) {
       const live = xenonV59RequestForSymbol(observation, request.symbol, 'live', options)
       if (Result.isSuccess(live) && live.success.requestHash === request.requestHash) return live.success
-      const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy', options)
-      if (Result.isSuccess(legacy) && legacy.success.requestHash === request.requestHash) return legacy.success
+      if (isJevProtocolV59(observation.protocol)) {
+        const legacy = xenonV59RequestForSymbol(observation, request.symbol, 'legacy', options)
+        if (Result.isSuccess(legacy) && legacy.success.requestHash === request.requestHash) return legacy.success
+      }
       return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
     }
     const prepared = yield* requestFromSnapshot(
@@ -1894,10 +1897,16 @@ export interface PreparedJevBatch {
   readonly source: OwnedJevObservation
 }
 
-// Admission authenticates the original frozen object, including its plan and source pairing.
-const preparedBatchFlag = createInternalFlag('bayn.jev.preparedBatch')
+// The source is frozen, but V60 flags and session history arrive separately
+// on a retry. Keep their original binding private to the in-memory preparation.
+const preparedBatchInputs = createInternalSlot<string | null>('bayn.jev.preparedBatch')
 
-export const isPreparedJevBatch = (batch: PreparedJevBatch) => preparedBatchFlag.has(batch)
+export const isPreparedJevBatch = (batch: PreparedJevBatch) => preparedBatchInputs.has(batch)
+
+const signalInputsHash = (options?: JevTradingSignalOptions) =>
+  canonicalHashV1Result(pickJevTradingSignalOptions(options) ?? {}).pipe(
+    Result.mapError((cause) => new JevContractError({ message: 'Cannot bind Jev signal inputs', cause })),
+  )
 
 export const prepareJevTradingSignalBatch = (
   source: OwnedJevObservation,
@@ -1914,7 +1923,9 @@ export const prepareJevTradingSignalBatch = (
       preparedPlan,
       source,
     }
-    preparedBatchFlag.mark(batch)
+    const bindInputs =
+      isV60PaperXenonProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
+    preparedBatchInputs.attach(batch, bindInputs ? yield* signalInputsHash(options) : null)
     return Object.freeze(batch)
   })
 
@@ -1931,7 +1942,7 @@ const reproduceXenonCompatibleBatch = (
   Result.gen(function* () {
     const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live', options)
     if (live.plan.batchId === expectedBatchId) return live
-    if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
+    if (isJevProtocolV59(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
       const legacy = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'legacy', options)
       if (legacy.plan.batchId === expectedBatchId) {
         legacyXenonBatchPlans.add(legacy)
@@ -1939,6 +1950,24 @@ const reproduceXenonCompatibleBatch = (
       }
     }
     return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
+  })
+
+export const reproducePreparedJevTradingSignalBatchEvidence = (
+  batch: PreparedJevBatch,
+  options?: JevTradingSignalOptions,
+) =>
+  Result.gen(function* () {
+    const original = preparedBatchInputs.get(batch)
+    if (original === undefined) return yield* unavailable('Jev batch requires its owned preparation')
+    const { plan } = batch
+    const observation = batch.source.verified
+    // A sizing-only change can reproduce the same requests. Never reuse
+    // answers by symbol when the new inputs would produce a different batch.
+    const preparedPlan =
+      original === null || original === (yield* signalInputsHash(options))
+        ? batch.preparedPlan
+        : yield* reproduceXenonCompatibleBatch(observation, plan.expiresAt, plan.schemaVersion, plan.batchId, options)
+    return { observation, plan, preparedPlan }
   })
 
 export const reproduceDecodedJevTradingSignalBatchEvidence = (

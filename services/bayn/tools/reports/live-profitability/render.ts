@@ -1,12 +1,60 @@
+import { feesSettled, type XenonPolicy } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import type { SessionTrading } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 type Report = ReturnType<typeof analyzeProfitability>
 export const renderAuditJson = (report: Report) => JSON.stringify(report, null, 2)
-const money = (micros: string | null) => (micros === null ? '—' : (Number(micros) / 1_000_000).toFixed(2))
+const money = (micros: string | null, unit = '') => {
+  if (micros === null) return '—'
+  const value = BigInt(micros)
+  const cents = ((value < 0n ? -value : value) + 5_000n) / 10_000n
+  return `${value < 0n ? '-' : ''}${unit}${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
+}
+export const dollars = (micros: string | null) => money(micros, '$')
 const bps = (value: number | null) => (value === null ? '—' : value.toFixed(2))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
 
 const ms = (value: number | null) => (value === null ? '—' : value.toFixed(1))
+
+const policyLabel = (policy: XenonPolicy | null) =>
+  policy === null
+    ? 'UNVERIFIED'
+    : `${policy.strategyProtocol.slice(0, 12)} / ${policy.admissionMode} / ${policy.riskMultiplier}x / ${policy.observedRanking ? 'observed' : 'baseline'}`
+
+export const renderXenonTrading = (
+  date: string,
+  { byBasket, byPolicy }: Pick<typeof SessionTrading.Type, 'byBasket' | 'byPolicy'>,
+) => {
+  if ((byBasket === undefined || byBasket.length === 0) && (byPolicy === undefined || byPolicy.length === 0)) return []
+  const amounts = (row: NonNullable<typeof byBasket>[number] | NonNullable<typeof byPolicy>[number]) =>
+    `${row.filledEntries} / ${row.entries} (${row.partiallyFilledEntries}) | ${row.fills} | ${money(row.grossRealizedMicros)} | ${money(row.directFeesMicros)} | ${money(row.afterDirectFeesMicros)} | ${money(row.tradedNotionalMicros)} |`
+  return [
+    '',
+    `### ${date} — actual trade contributions`,
+    'Basket and policy tables describe the same fills. Do not add them together. Neither allocates session cash fees.',
+    ...(byBasket === undefined || byBasket.length === 0
+      ? []
+      : [
+          '',
+          '| Basket (minute) | Tags | Entry | Protocol / admission / risk / ranking | Filled / entries (partial) | Fills | Gross $ | Direct $ | After direct $ | Traded $ |',
+          '| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+          ...byBasket.map(
+            (row) =>
+              `| ${row.family} (${row.originatingMinute ?? '—'}) | ${row.tags.length === 0 ? '—' : row.tags.join(', ')} | ${row.entryKind} | ${policyLabel(row.policy)} | ${amounts(row)}`,
+          ),
+        ]),
+    ...(byPolicy === undefined || byPolicy.length === 0
+      ? []
+      : [
+          '',
+          '| Protocol / admission / risk / ranking | Admitted / evaluated | Filled / entries (partial) | Fills | Gross $ | Direct $ | After direct $ | Traded $ |',
+          '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+          ...byPolicy.map(
+            (row) => `| ${policyLabel(row.policy)} | ${row.activeAdmitted} / ${row.evaluations} | ${amounts(row)}`,
+          ),
+        ]),
+  ]
+}
 
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
@@ -34,11 +82,20 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         `## ${session.date} — ${session.verdict}`,
         `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}${protocolSuffix}.`,
         '',
-        '| Scope | Gross $ | Net $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
-        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
+        ...(feesSettled(evidence.feeSettlementStatus)
+          ? []
+          : [`**Trading net is provisional (${evidence.feeSettlementStatus}).** The booked result is not final.`, '']),
+        ...(session.xenonAttribution === undefined
+          ? []
+          : [
+              `Ledger results deduct posted cash once at session level; last cash posting: ${evidence.lastCashFeePostedAt ?? '—'}. Operating and inference costs excluded.`,
+              '',
+            ]),
+        '| Scope | Gross $ | After direct $ | Booked result $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
         ...rows.map(
           (row) =>
-            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
+            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.afterDirectFeesMicros ?? null)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
         ),
         '',
         `- **${gate.cohort}** RT mean / median: ${bps(gate.meanBps)} / ${bps(gate.medianBps)} bp (${gate.samples} measured, ${gate.unmeasuredRoundTrips} unmeasured, ${gate.unmatchedFilledEntries} unmatched filled entries); < ${gate.promotionBps} bp: **${gate.promotion}**; ${gate.fullPeriodBreakevenBps} bp full-period breakeven: **${gate.fullPeriodBreakeven}**; ${gate.recentBreakevenBps} bp recent: **${gate.recentBreakeven}**.`,
@@ -94,11 +151,11 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
               '',
               '### Xenon v2d Per-Tag Attribution',
               '',
-              '| Tag | Gross $ | Net $ | Fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
+              '| Tag | Gross $ | After direct $ | Direct fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
               '| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |',
               ...session.byTag.map(
                 (row) =>
-                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
+                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.afterDirectFeesMicros ?? null)} | ${money(row.directFeesMicros)} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
               ),
             ]
           : []),
@@ -156,6 +213,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 `- **Fees & later settlement:** ${feeText}.`,
                 `- **Jev filter (matched decisions):** ${jevText}.`,
                 `- **Entry order cancellations:** ${cancelText}.`,
+                ...renderXenonTrading(session.date, session.xenonAttribution),
               ]
             })()
           : []),

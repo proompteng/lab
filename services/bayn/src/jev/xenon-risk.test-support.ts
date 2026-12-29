@@ -61,6 +61,8 @@ export interface ScaleFixtureOptions {
   readonly shortAllowed?: boolean
   readonly trending?: boolean
   readonly decliningP2?: boolean
+  readonly decliningStart?: number
+  readonly graceCloses?: Readonly<Record<string, number>>
   readonly flatWithDrift?: 'up' | 'down'
   readonly barVolume?: number
   readonly equityMicros?: string
@@ -253,7 +255,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     let close = quotePriceUsd
     let openPx = bar.open
     if (decliningP2) {
-      close = barMinute <= origin - 30 ? 100.4 : 100.0
+      close = barMinute <= origin - 30 ? (options?.decliningStart ?? 100.4) : 100.0
       openPx = close
     } else if (flatWithDrift !== undefined) {
       const sign = flatWithDrift === 'up' ? 1 : -1
@@ -265,6 +267,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     } else {
       close = Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2
     }
+    if (minute > origin && barMinute === minute) close = options?.graceCloses?.[bar.symbol] ?? close
     const high = Math.max(openPx, close) + 0.05
     const low = Math.min(openPx, close) - 0.05
     return {

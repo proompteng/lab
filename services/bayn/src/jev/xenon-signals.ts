@@ -10,6 +10,7 @@ import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
+import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
@@ -433,6 +434,24 @@ export const xenonDecisionWindow = (
   return Result.succeed({ session, open, totalMinutes, minute, originatingMinute })
 }
 
+export const rollingCloseRejection = (
+  symbol: string,
+  side: XenonOrderSide,
+  startClose: number | undefined,
+  endClose: number | undefined,
+): string | undefined => {
+  if (startClose === undefined || endClose === undefined)
+    return `Xenon target ${symbol} lacks completed rolling evidence`
+  const start = scaledNumber(startClose, 'rolling close', 1_000_000_000)
+  const end = scaledNumber(endClose, 'rolling close', 1_000_000_000)
+  if (Result.isFailure(start) || Result.isFailure(end) || start.success <= 0n || end.success <= 0n)
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  const move = side === 'SHORT' ? start.success - end.success : end.success - start.success
+  if (move * 10_000n < start.success * BigInt(policy.p2MidMinReturnBps))
+    return `Xenon target ${symbol} no longer confirms the ${policy.p2MidMinReturnBps}bp rolling signal during grace`
+  return undefined
+}
+
 const evaluateXenonPlan = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
@@ -665,6 +684,22 @@ const evaluateXenonPlan = (
       ...executionEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
+    if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
+      // Keep the checkpoint and any fills pinned. Only a pending leg needs
+      // to confirm again on this completed bar before requesting an answer.
+      orders = orders.filter((order) => {
+        if (order.action !== 'ENTER') return true
+        const bars = bySymbol.get(order.symbol)
+        return (
+          rollingCloseRejection(
+            order.symbol,
+            order.side,
+            bars?.get(signalLookbackStartMinute)?.close,
+            bars?.get(minute)?.close,
+          ) === undefined
+        )
+      })
+    }
   } else {
     const opening = {
       o0: rows.map((row) => row.get(0)?.open ?? null),
