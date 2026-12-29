@@ -496,6 +496,7 @@ export const extractXenonSystemOneDecisionAudit = (
     usableBySymbol.add(order.symbol)
     const activeDecision = evaluateV59XenonJevFilter({
       admission: orderAdmissionMode,
+      protocol: observation.protocol,
       request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
       rawResponse: inf.jev.inference.response,
       symbol: order.symbol,
@@ -507,6 +508,7 @@ export const extractXenonSystemOneDecisionAudit = (
         ? activeDecision
         : evaluateV59XenonJevFilter({
             admission: 'CONVICTION',
+            protocol: observation.protocol,
             request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
             rawResponse: inf.jev.inference.response,
             symbol: order.symbol,

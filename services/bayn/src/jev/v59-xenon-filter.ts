@@ -28,6 +28,7 @@ import {
   type XenonOrderTag,
 } from './v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES, decodeV59JevResponse, type V59XenonJevRequest } from './v59-xenon-prompt'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -126,6 +127,7 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
 export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
 
 export const evaluateV59XenonJevFilter = (input: {
+  readonly protocol?: { readonly schemaVersion: string }
   readonly admission?: V59XenonAdmissionMode
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
@@ -209,8 +211,15 @@ export const evaluateV59XenonJevFilter = (input: {
   const convMicros = shrinkV59ScoreToMicros(conviction.score, conviction.confidence)
   const corrMicros = shrinkV59ScoreToMicros(corridor.score, corridor.confidence)
   const tapeMicros = shrinkV59ScoreToMicros(tape.score, tape.confidence)
-  const regimeQualityMicros = computeV59RegimeQualityMicros(chartIdMicros, regime.probabilities)
-  const vwapQualityMicros = computeV59VwapQualityMicros(vwapIdMicros, vwap.probabilities)
+  const v60 = isV60PaperXenonProtocol(input.protocol)
+  // Choice always returns a distribution. Without an identifiable subject it contributes neutral quality.
+  const regimePresent = chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
+  const vwapPresent = vwapIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
+  const regimeQualityMicros = computeV59RegimeQualityMicros(
+    v60 && !regimePresent ? 0n : chartIdMicros,
+    regime.probabilities,
+  )
+  const vwapQualityMicros = computeV59VwapQualityMicros(v60 && !vwapPresent ? 0n : vwapIdMicros, vwap.probabilities)
 
   const w = v59XenonJevPolicy.weights
   const compositeQualityMicros =
@@ -248,16 +257,30 @@ export const evaluateV59XenonJevFilter = (input: {
   if (chartIdMicros <= v59XenonJevPolicy.chartUnreadableAtMostMicros) {
     return reject('UNREADABLE_CHART')
   }
-  if (
-    chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros &&
-    exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros
-  ) {
+  if (v60) {
+    // Group answers by economic direction. A split between two adverse labels still counts as adverse.
+    const adverseRegime = regimePresent
+      ? exhaustRegimeMicros + roundUnitToMicros(regime.probabilities['erratic_whipsaw'] ?? 0)
+      : 0n
+    const adverseVwap = vwapPresent
+      ? roundUnitToMicros(vwap.probabilities['aligned_adverse'] ?? 0) +
+        roundUnitToMicros(vwap.probabilities['slicing_whipsaw'] ?? 0)
+      : 0n
+    if (adverseRegime >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) return reject('REGIME_EXHAUSTION')
+    if (adverseVwap >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) return reject('THESIS_UNSUPPORTED')
+    if (adverseRegime >= SINGLE_STAGE_HALF_SCALE || adverseVwap >= SINGLE_STAGE_HALF_SCALE)
+      return reject('MIDDLE_BAND_UNCERTAIN')
+  } else if (regimePresent && exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) {
     return reject('REGIME_EXHAUSTION')
   }
-  if (input.admission === 'VETO_ONLY') {
-    if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+  if (v60 || input.admission !== 'VETO_ONLY') {
+    if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros)
       return reject('BIMODAL_SCORE_RISK')
-    }
+    if (catalystBand === 'NO' || excursionBand === 'NO') return reject('THESIS_UNSUPPORTED')
+  } else if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+    return reject('BIMODAL_SCORE_RISK')
+  }
+  if (input.admission === 'VETO_ONLY') {
     return {
       symbol: input.symbol,
       tag: input.tag,
@@ -272,12 +295,6 @@ export const evaluateV59XenonJevFilter = (input: {
       maxScoreLowerTailMicros,
       compositeQualityMicros,
     }
-  }
-  if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros) {
-    return reject('BIMODAL_SCORE_RISK')
-  }
-  if (catalystBand === 'NO' || excursionBand === 'NO') {
-    return reject('THESIS_UNSUPPORTED')
   }
   if (catalystBand === 'UNCERTAIN' && excursionBand === 'UNCERTAIN') {
     return reject('BOTH_CORE_UNCERTAIN')

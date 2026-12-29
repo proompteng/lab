@@ -165,6 +165,7 @@ export const selectFundedXenonBasket = (
           protocol: observation.protocol,
           tag,
         }),
+        protocol: observation.protocol,
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol,
