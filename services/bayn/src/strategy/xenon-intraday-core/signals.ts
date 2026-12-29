@@ -499,6 +499,8 @@ export class XenonIntradayCorePlanner {
   private lastMktEr: number | null = null
   private lastRqBps: number | null = null
   private lastRqBenchmarkAtr10Bps: number | null = null
+  private lastAtr10Bps: number[] | null = null
+  private lastVolScale: number | null = null
   private lastObservedNetSignalBps = new Map<string, number>()
 
   constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
@@ -545,12 +547,13 @@ export class XenonIntradayCorePlanner {
 
   exportSignalMetrics(): XenonBarSignalMetrics {
     const nSym = this.symbols.length
-    const atr = this.atr10Bps(nSym)
+    const atr =
+      this.lastAtr10Bps !== null && this.lastAtr10Bps.length === nSym ? this.lastAtr10Bps : this.atr10Bps(nSym)
     return {
       mac: this.ens235CumMedBps(),
       atr10Bps: atr,
       dvol10Usd: this.dvol10(nSym),
-      volScale: this.volScale(atr),
+      volScale: this.lastVolScale ?? this.volScale(atr),
       mktEr: this.lastMktEr,
       rqBps: this.lastRqBps,
       rqBenchmarkAtr10Bps: this.lastRqBenchmarkAtr10Bps,
@@ -634,6 +637,8 @@ export class XenonIntradayCorePlanner {
     this.lastMktEr = null
     this.lastRqBps = null
     this.lastRqBenchmarkAtr10Bps = null
+    this.lastAtr10Bps = null
+    this.lastVolScale = null
     this.lastObservedNetSignalBps = new Map<string, number>()
   }
 
@@ -680,6 +685,49 @@ export class XenonIntradayCorePlanner {
       })
     }
     return Array.from({ length: nSym }, (): number => 240.0)
+  }
+
+  private observedAtr10Bps(nSym: number): number[] {
+    if (this.histRanges.length > 0) {
+      const tail = this.histRanges.slice(-this.policy.atrLookbackSessions)
+      if (!tail.every((row) => row.length === nSym)) {
+        return Array.from({ length: nSym }, (): number => Number.NaN)
+      }
+      const prevRange =
+        this.prevDay?.rangeBps !== null && this.prevDay?.rangeBps !== undefined && this.prevDay.rangeBps.length === nSym
+          ? this.prevDay.rangeBps
+          : null
+      const minCoverage = Math.ceil(tail.length / 2)
+      const out = Array.from({ length: nSym }, (): number => Number.NaN)
+      for (let si = 0; si < nSym; si++) {
+        const col: number[] = []
+        for (const row of tail) {
+          const v = row[si]
+          if (v !== undefined && Number.isFinite(v) && v > 0) col.push(v)
+        }
+        const latest = tail[tail.length - 1]?.[si]
+        const prevVal = prevRange === null ? null : toNum(prevRange[si])
+        if (
+          col.length < minCoverage ||
+          latest === undefined ||
+          !Number.isFinite(latest) ||
+          latest <= 0 ||
+          (prevRange !== null && (prevVal === null || !Number.isFinite(prevVal) || prevVal <= 0))
+        ) {
+          continue
+        }
+        const med = medianFinite(col)
+        out[si] = Number.isFinite(med) && med > 20.0 ? med : Number.NaN
+      }
+      return out
+    }
+    if (this.prevDay !== null && this.prevDay.rangeBps !== null && this.prevDay.rangeBps.length === nSym) {
+      return this.prevDay.rangeBps.map((raw) => {
+        const r = toNum(raw)
+        return Number.isFinite(r) && r > 20.0 ? r : Number.NaN
+      })
+    }
+    return Array.from({ length: nSym }, (): number => Number.NaN)
   }
 
   private dvol10(nSym: number): number[] {
@@ -785,6 +833,7 @@ export class XenonIntradayCorePlanner {
     obsQuotes?: readonly (XenonObservedQuote | null)[],
     side: 1 | -1 = 1,
     pinnedSymbols?: ReadonlySet<string>,
+    atr?: readonly number[],
   ): { readonly si: number; readonly sym: string; readonly histDv: number; readonly px: number }[] {
     const cands: {
       readonly si: number
@@ -802,6 +851,11 @@ export class XenonIntradayCorePlanner {
       let score = 0
       if (obsQuotes !== undefined) {
         const isPinned = pinnedSymbols?.has(meta.symbol) === true
+        if (atr !== undefined) {
+          const atrSi = atr[si]
+          const hasValidAtr = atrSi !== undefined && Number.isFinite(atrSi) && atrSi > 0
+          if (!isPinned && !hasValidAtr) continue
+        }
         const liq = observedSideLiquidity(obsQuotes[si], side)
         if (
           !isPinned &&
@@ -815,8 +869,15 @@ export class XenonIntradayCorePlanner {
       }
       const vol = vm[si]
       const barDv = vol !== undefined && Number.isFinite(vol) ? px * Math.max(vol, 0.0) : 0.0
-      const dv = dvol[si] ?? 0.0
-      const histDv = dv > 0.0 ? dv : barDv
+      const dv = dvol[si]
+      const histDv =
+        obsQuotes !== undefined
+          ? dv !== undefined && Number.isFinite(dv) && dv > 0.0
+            ? dv
+            : barDv
+          : (dv ?? 0.0) > 0.0
+            ? (dv ?? 0.0)
+            : barDv
       cands.push({ si, sym: meta.symbol, histDv, px, score })
     }
     cands.sort((a, b) => {
@@ -842,25 +903,29 @@ export class XenonIntradayCorePlanner {
       if (valM[si] !== true) continue
       const px = cm[si]
       if (px === undefined || !Number.isFinite(px) || px <= 0.0) continue
-      const atrSi = atr[si] ?? 240.0
       if (obsQuotes !== undefined) {
         const isPinned = pinnedSymbols?.has(meta.symbol) === true
+        const atrRaw = atr[si]
+        const hasValidAtr = atrRaw !== undefined && Number.isFinite(atrRaw) && atrRaw > 0
         const liq = observedSideLiquidity(obsQuotes[si], side)
         if (
           !isPinned &&
-          (liq === null ||
+          (!hasValidAtr ||
+            liq === null ||
             liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps ||
             liq.sideTobUsd < this.policy.minTobUsd)
         ) {
           continue
         }
         const score =
-          liq !== null
-            ? liq.sideTobUsd / (Math.max(liq.halfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
+          liq !== null && hasValidAtr
+            ? liq.sideTobUsd / (Math.max(liq.halfSpreadBps, 0.2) * Math.max(atrRaw, 50.0))
             : Number.POSITIVE_INFINITY
+        if (!isPinned && (!Number.isFinite(score) || score <= 0)) continue
         cands.push({ si, sym: meta.symbol, score, px })
         continue
       }
+      const atrSi = atr[si] ?? 240.0
       if (meta.baseHalfSpreadBps <= this.policy.maxSemiHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
         const score = meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
         cands.push({ si, sym: meta.symbol, score, px })
@@ -987,9 +1052,11 @@ export class XenonIntradayCorePlanner {
 
       const mktOb = meanFinite(obBps)
       const mac = this.ens235CumMedBps()
-      const atr = this.atr10Bps(nSym)
+      const atr = obsQuotes !== undefined ? this.observedAtr10Bps(nSym) : this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
+      this.lastAtr10Bps = atr
+      this.lastVolScale = vsc
 
       if (
         mac !== null &&
@@ -997,6 +1064,13 @@ export class XenonIntradayCorePlanner {
         mac * mktOb > 0.0 &&
         Math.abs(mktOb) >= this.policy.openMinBps
       ) {
+        if (
+          obsQuotes !== undefined &&
+          !Number.isFinite(medianFinite(atr)) &&
+          (input.pinnedSymbols === undefined || input.pinnedSymbols.size === 0)
+        ) {
+          return orders
+        }
         this.f1Fired = true
         const dm: 1 | -1 = mac > 0.0 ? 1 : -1
         const hedgeSide: 1 | -1 = dm === 1 ? -1 : 1
@@ -1017,6 +1091,8 @@ export class XenonIntradayCorePlanner {
           if (obsQuotes !== undefined) {
             const isPinned = input.pinnedSymbols?.has(meta.symbol) === true
             if (!isPinned) {
+              const atrSi = atr[si]
+              if (atrSi === undefined || !Number.isFinite(atrSi) || atrSi <= 0) continue
               const liq = observedSideLiquidity(obsQuotes[si], hedgeSide)
               if (
                 liq === null ||
@@ -1075,7 +1151,7 @@ export class XenonIntradayCorePlanner {
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
         const semis = selectRankedLegs(rankedSemis, 2, sideEligible, input.pinnedSymbols)
         const etfs = selectRankedLegs(
-          this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, input.pinnedSymbols),
+          this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, input.pinnedSymbols, atr),
           1,
           sideEligible,
           input.pinnedSymbols,
@@ -1142,12 +1218,18 @@ export class XenonIntradayCorePlanner {
             meta !== undefined &&
             meta.cluster !== 'BROAD_INDEX' &&
             meta.candidateSymbol !== false &&
-            atrSi !== undefined
+            atrSi !== undefined &&
+            (obsQuotes === undefined || (Number.isFinite(atrSi) && atrSi > 0))
           ) {
             nonEtfAtrs.push(atrSi)
           }
         }
-        const atrCap = nonEtfAtrs.length > 0 ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs) : 500.0
+        const atrCap =
+          nonEtfAtrs.length > 0
+            ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs)
+            : obsQuotes === undefined
+              ? 500.0
+              : Number.NaN
         const sortByScDesc = (a: number, b: number) => {
           const sa = sc[a] ?? 0
           const sb = sc[b] ?? 0
@@ -1171,8 +1253,7 @@ export class XenonIntradayCorePlanner {
               meta.candidateSymbol === false ||
               okOpen[si] !== true ||
               scSi === undefined ||
-              !Number.isFinite(scSi) ||
-              atrSi === undefined
+              !Number.isFinite(scSi)
             ) {
               continue
             }
@@ -1188,7 +1269,15 @@ export class XenonIntradayCorePlanner {
               distinctElig.add(si)
               continue
             }
-            if (atrSi > atrCap) continue
+            if (
+              atrSi === undefined ||
+              !Number.isFinite(atrSi) ||
+              atrSi <= 0 ||
+              !Number.isFinite(atrCap) ||
+              atrSi > atrCap
+            ) {
+              continue
+            }
             const longLiq = observedSideLiquidity(obsQuotes[si], 1)
             if (
               longLiq !== null &&
@@ -1423,12 +1512,17 @@ export class XenonIntradayCorePlanner {
           const remG = Math.max(0.0, this.sizing.f3W1bGrossBudgetEquityFraction * this.equityUsd - (domV + oppV))
           const remN = Math.max(0.0, this.sizing.f3W1bNetBudgetEquityFraction * this.equityUsd - (domV - oppV))
           const dv = this.dvol10(nSym)
+          const obsAtr = obsQuotes !== undefined ? this.observedAtr10Bps(nSym) : undefined
+          if (obsAtr !== undefined) {
+            this.lastAtr10Bps = obsAtr
+            this.lastVolScale = this.volScale(obsAtr)
+          }
           const sideEligible =
             obsQuotes === undefined || input.eligibleCandidate === undefined
               ? input.eligibleCandidate
               : (sym: string) => input.eligibleCandidate!(sym, dAm > 0 ? 'LONG' : 'SHORT')
           const etfs = selectRankedLegs(
-            this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols).filter(
+            this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols, obsAtr).filter(
               (e) => !activeBySym.has(e.sym),
             ),
             1,
@@ -1473,9 +1567,11 @@ export class XenonIntradayCorePlanner {
       // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
       this.p2Done = true
 
-      const atr = this.atr10Bps(nSym)
+      const atr = input.observedRanking !== undefined ? this.observedAtr10Bps(nSym) : this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
+      this.lastAtr10Bps = atr
+      this.lastVolScale = vsc
       this.lastObservedNetSignalBps = new Map<string, number>()
 
       if (input.observedRanking !== undefined) {

@@ -690,15 +690,659 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // Non-positive/non-finite QQQ ATR is reported as null rather than -50
     expect(sel.rqBenchmarkAtr10Bps).toBeNull()
     expect(sel.side).toBe(1)
-    // AMD must NOT bypass minVolNormNetSignal via NaN atr; NVDA/AVGO rejected for non-finite pathEfficiency
+    // AMD must NOT bypass minVolNormNetSignal via NaN atr; AAPL/AMZN/QQQ rejected for invalid ATR; NVDA/AVGO rejected for non-finite pathEfficiency
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AAPL')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMZN')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('NVDA')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AVGO')
     expect(sel.coreLegs.map((c) => c.sym)).toContain('MSFT')
+    expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     for (const leg of [...sel.coreLegs, ...sel.etfLegs]) {
       expect(Number.isFinite(leg.score)).toBe(true)
       expect(leg.score).toBeGreaterThan(0)
     }
+  })
+
+  test('rejects strong candidates with invalid or missing volatility without 240 fallback in both LONG and SHORT', () => {
+    for (const dir of [1, -1] as const) {
+      const scenario = baseScenario({
+        defaultRet30Bps: dir * 15,
+        ret30Bps: {
+          QQQ: dir * 30,
+          IWM: dir * 20,
+          AMD: dir * 90,
+          NVDA: dir * 85,
+          AVGO: dir * 80,
+          SMH: dir * 75,
+          INTC: dir * 60,
+          MSFT: dir * 95,
+          AAPL: dir * 85,
+          AMZN: dir * 55,
+        },
+      })
+      const badAtr = [...scenario.atr]
+      badAtr[symbols.findIndex((s) => s.symbol === 'AMD')] = Number.NaN
+      badAtr[symbols.findIndex((s) => s.symbol === 'NVDA')] = 0
+      badAtr[symbols.findIndex((s) => s.symbol === 'AVGO')] = -50
+      badAtr[symbols.findIndex((s) => s.symbol === 'SMH')] = Number.POSITIVE_INFINITY
+      badAtr[symbols.findIndex((s) => s.symbol === 'MSFT')] = Number.NaN
+      badAtr[symbols.findIndex((s) => s.symbol === 'AAPL')] = 0
+
+      const sel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: scenario.cm,
+        c150: scenario.c150,
+        valM: scenario.valM,
+        val150: scenario.val150,
+        atr: badAtr,
+        dvol: scenario.dvol,
+        observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      })
+      expect(sel.side).toBe(dir)
+      expect(sel.coreLegs.map((c) => c.sym)).toEqual(['INTC', 'AMZN'])
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+    }
+
+    // Completely missing volatility history must fail closed for observed P2, F1, and F3_W1A
+    const makeNoVolHistoryPlanner = (trending: boolean) => {
+      const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+      planner.importHistory({
+        histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (trending ? 91 + d : 100))),
+        histRanges: [],
+        histDvols: Array.from({ length: 10 }, () =>
+          symbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
+        ),
+        lastSymbols: v52CandidateSymbols,
+      })
+      planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols,
+        hasPrevDay: true,
+        prevDay: { close: symbols.map(() => 100), rangeBps: null },
+      })
+      return planner
+    }
+
+    const p2Scenario = baseScenario({ defaultRet30Bps: 20, ret30Bps: { QQQ: 40, AMD: 90, MSFT: 80 } })
+    const p2Planner = makeNoVolHistoryPlanner(false)
+    expect(
+      p2Planner.onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: p2Scenario.cm,
+        vm: p2Scenario.vm,
+        c150: p2Scenario.c150,
+        valM: p2Scenario.valM,
+        val150: p2Scenario.val150,
+        observedRanking: { quotes: p2Scenario.quotes, windowStats: p2Scenario.windowStats },
+      }),
+    ).toEqual([])
+
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map((s) =>
+      s.symbol === 'AMD' ? 100.8 : s.symbol === 'AAPL' ? 100.6 : s.symbol === 'TSLA' ? 99.2 : 100.2,
+    )
+    const val = symbols.map(() => true)
+    const vm = symbols.map(() => 1_000)
+    const obsQuotes = symbols.map(() => makeQuote(100, 1.5, 60_000, 60_000))
+
+    const f1Planner = makeNoVolHistoryPlanner(true)
+    f1Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+    expect(
+      f1Planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm: c0,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: obsQuotes,
+      }),
+    ).toEqual([])
+
+    const f3Planner = makeNoVolHistoryPlanner(false)
+    f3Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+    expect(
+      f3Planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm: c0,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: obsQuotes,
+      }),
+    ).toEqual([])
+  })
+
+  test('rejects stale or zero-corrupted historical volatility across observed P2, F1, F3_W1A, and F3_W1B while keeping pinned reconciliation', () => {
+    const idx = (sym: string) => symbols.findIndex((s) => s.symbol === sym)
+    const makeHistoryPlanner = (histRanges: number[][], prevRangeBps: (number | null)[], trending: boolean) => {
+      const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+      planner.importHistory({
+        histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (trending ? 91 + d : 100))),
+        histRanges,
+        histDvols: Array.from({ length: 10 }, () =>
+          symbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
+        ),
+        lastSymbols: v52CandidateSymbols,
+      })
+      planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols,
+        hasPrevDay: true,
+        prevDay: { close: symbols.map(() => 100), rangeBps: prevRangeBps },
+      })
+      return planner
+    }
+
+    const histRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map((s) => {
+        if (s.symbol === 'AMD' && day === 9) return 0 // stale latest session = 0
+        if (s.symbol === 'AVGO' && day < 6) return Number.NaN // majority missing (6/10)
+        if (s.symbol === 'AAPL' && day === 9) return Number.NaN // stale latest session = NaN
+        if (s.symbol === 'QQQ' && day === 9) return 0 // stale latest session = 0
+        if (s.symbol === 'NVDA' && day < 4) return 0 // 4 zero days, 6 valid days -> median must stay 200, not dilute
+        return 200
+      }),
+    )
+    const prevRangeBps = symbols.map((s) => {
+      if (s.symbol === 'AMD' || s.symbol === 'QQQ') return 0
+      if (s.symbol === 'SMH') return 0 // contradicts histRanges
+      if (s.symbol === 'AAPL') return null
+      return 200
+    })
+
+    // Observed P2 rotates away from stale AMD/AVGO/SMH/QQQ to INTC/IWM and preserves NVDA median=200
+    const p2Scenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 110, AVGO: 100, SMH: 95, INTC: 70, AAPL: 90, MSFT: 65, NVDA: 60 },
+    })
+    const p2Planner = makeHistoryPlanner(histRanges, prevRangeBps, false)
+    const p2Orders = p2Planner.onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: p2Scenario.cm,
+      vm: p2Scenario.vm,
+      c150: p2Scenario.c150,
+      valM: p2Scenario.valM,
+      val150: p2Scenario.val150,
+      observedRanking: { quotes: p2Scenario.quotes, windowStats: p2Scenario.windowStats },
+    })
+    expect(p2Orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['INTC', 'MSFT', 'IWM'])
+    const metrics = p2Planner.exportSignalMetrics()
+    expect(metrics.atr10Bps[idx('NVDA')]).toBeCloseTo(200, 6)
+    expect(Number.isNaN(metrics.atr10Bps[idx('AMD')]!)).toBe(true)
+    expect(Number.isNaN(metrics.atr10Bps[idx('AVGO')]!)).toBe(true)
+    expect(Number.isNaN(metrics.atr10Bps[idx('SMH')]!)).toBe(true)
+    expect(Number.isNaN(metrics.atr10Bps[idx('QQQ')]!)).toBe(true)
+
+    // Pinned symbol still reconciles even with stale volatility and missing quote
+    const pinnedPlanner = makeHistoryPlanner(histRanges, prevRangeBps, false)
+    const pinnedQuotes = p2Scenario.quotes.map((q, i) => (i === idx('AMD') ? null : q))
+    const pinnedOrders = pinnedPlanner.onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: p2Scenario.cm,
+      vm: p2Scenario.vm,
+      c150: p2Scenario.c150,
+      valM: p2Scenario.valM,
+      val150: p2Scenario.val150,
+      pinnedSymbols: new Set(['AMD']),
+      observedRanking: { quotes: pinnedQuotes, windowStats: p2Scenario.windowStats },
+    })
+    expect(pinnedOrders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+
+    // Observed F1 rotates away from stale AAPL hedge, stale AMD/AVGO/SMH semis, and stale QQQ ETF
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const f1Cm = symbols.map((s) => (s.symbol === 'AAPL' ? 99.7 : s.symbol === 'META' ? 99.8 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const f1Quotes = symbols.map((s) => {
+      if (
+        s.symbol === 'AMD' ||
+        s.symbol === 'AVGO' ||
+        s.symbol === 'SMH' ||
+        s.symbol === 'AAPL' ||
+        s.symbol === 'QQQ'
+      ) {
+        return makeQuote(100, 0.6, 200_000, 200_000)
+      }
+      if (s.symbol === 'INTC' || s.symbol === 'NVDA' || s.symbol === 'META' || s.symbol === 'IWM') {
+        return makeQuote(100, 1.0, 100_000, 100_000)
+      }
+      return makeQuote(100, 1.2, 40_000, 40_000)
+    })
+    const f1Planner = makeHistoryPlanner(histRanges, prevRangeBps, true)
+    f1Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+    const f1Orders = f1Planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm: f1Cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: f1Quotes,
+    })
+    expect(f1Orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F1_MEGA_HEDGE:META',
+      'F1_DIR_SEMI:INTC',
+      'F1_DIR_SEMI:NVDA',
+      'F1_DIR_ETF:IWM',
+    ])
+
+    // Observed F3_W1A rejects stale AMD/AAPL/AVGO even when their bar0 scores lead
+    const f3C0 = symbols.map((s) => {
+      if (s.symbol === 'AMD') return 101.2
+      if (s.symbol === 'AAPL') return 101.0
+      if (s.symbol === 'NVDA') return 100.8
+      if (s.symbol === 'MSFT') return 100.6
+      if (s.symbol === 'AVGO') return 98.8
+      if (s.symbol === 'TSLA') return 99.1
+      if (s.symbol === 'INTC') return 99.3
+      return 100
+    })
+    const f3Quotes = symbols.map(() => makeQuote(100, 1.2, 80_000, 80_000))
+    const f3Planner = makeHistoryPlanner(histRanges, prevRangeBps, false)
+    f3Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0: f3C0, val0: val })
+    const f3Orders = f3Planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0: f3C0,
+      cm: f3C0,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: f3Quotes,
+    })
+    expect(f3Orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1A_L:NVDA',
+      'F3_W1A_L:MSFT',
+      'F3_W1A_S:TSLA',
+      'F3_W1A_S:INTC',
+    ])
+
+    // Observed F3_W1B rotates away from stale QQQ to fresh IWM
+    const closes0to29 = symbols.map(() => Array.from({ length: 30 }, (_, t) => 100 + (0.3 * (t + 1)) / 30))
+    const w1bPlanner = makeHistoryPlanner(histRanges, prevRangeBps, false)
+    w1bPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0: o0, val0: val })
+    w1bPlanner.onBar(1, { totalMinutes: 390, positions: [], o0, c0: o0, cm: o0, vm, val0: val, valM: val })
+    const w1bOrders = w1bPlanner.onBar(29, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      closes0to29,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: f1Quotes,
+    })
+    expect(w1bOrders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual(['F3_W1B_ETF:IWM'])
+  })
+
+  test('excludes sparse-window, malformed stats, broken/drifted quotes, and non-policy symbols from breadth, benchmark, and ranking', () => {
+    // 1. Sparse candidate (pathEfficiency === null) cannot receive fabricated 0.5 and beat choppy complete peer (0.25)
+    for (const dir of [1, -1] as const) {
+      const scenario = baseScenario({
+        defaultRet30Bps: dir * 15,
+        ret30Bps: { QQQ: dir * 30, AMD: dir * 80, INTC: dir * 80, MSFT: dir * 70 },
+        stats: {
+          AMD: makeStats({
+            retRecentBps: dir * 10,
+            windowVwap: 100 * (1 + (dir * 70) / 10_000),
+            pathEfficiency: null,
+          }),
+          INTC: makeStats({
+            retRecentBps: dir * 10,
+            windowVwap: 100 * (1 + (dir * 70) / 10_000),
+            pathEfficiency: 0.25,
+          }),
+        },
+      })
+      const sel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: scenario.cm,
+        c150: scenario.c150,
+        valM: scenario.valM,
+        val150: scenario.val150,
+        atr: scenario.atr,
+        dvol: scenario.dvol,
+        observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      })
+      expect(sel.side).toBe(dir)
+      expect(sel.coreLegs.map((c) => c.sym)).toEqual(['MSFT', 'INTC'])
+    }
+
+    // 2. Sparse QQQ (pathEfficiency === null) cannot set benchmark rqBps or side in either direction
+    for (const dir of [1, -1] as const) {
+      const scenario = baseScenario({
+        defaultRet30Bps: -dir * 15,
+        ret30Bps: { QQQ: dir * 40, IWM: -dir * 20, AMD: -dir * 80, MSFT: -dir * 70 },
+        stats: {
+          QQQ: makeStats({
+            retRecentBps: dir * 10,
+            windowVwap: 100 * (1 + (dir * 30) / 10_000),
+            pathEfficiency: null,
+          }),
+        },
+      })
+      const sel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: scenario.cm,
+        c150: scenario.c150,
+        valM: scenario.valM,
+        val150: scenario.val150,
+        atr: scenario.atr,
+        dvol: scenario.dvol,
+        observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      })
+      expect(sel.rqBps).toBeCloseTo(-dir * 20, 6)
+      expect(sel.side).toBe(-dir as 1 | -1)
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+    }
+
+    // 3. Sparse/malformed stats, broken non-null quote, drifted quote, and non-policy symbols cannot satisfy minValidUniverseSymbols or skew breadth
+    const extraSymbol: XenonSymbolMeta = {
+      symbol: 'ZZZ',
+      cluster: 'OTHER',
+      baseHalfSpreadBps: 0.5,
+      tobUsd: 100_000,
+      candidateSymbol: true,
+    }
+    const extSymbols = [...symbols, extraSymbol]
+    const validThree = new Set(['QQQ', 'AMD', 'MSFT'])
+    const skewQuotes = extSymbols.map((s) => {
+      if (s.symbol === 'NVDA') return { ...makeQuote(99.2, 2), midPrice: 99.9 } // broken non-null quote
+      if (s.symbol === 'AVGO') return makeQuote(99.2 * 1.005, 2) // drifted > 35bp from bar close
+      return makeQuote(validThree.has(s.symbol) ? 100.3 : 99.2, 2)
+    })
+    const skewStats = extSymbols.map((s) => {
+      if (s.symbol === 'INTC') return makeStats({ pathEfficiency: null })
+      if (s.symbol === 'SMH') return makeStats({ retRecentBps: Number.NaN })
+      if (s.symbol === 'MU') return makeStats({ windowVwap: -1 })
+      if (
+        s.symbol === 'MRVL' ||
+        s.symbol === 'COHR' ||
+        s.symbol === 'AAPL' ||
+        s.symbol === 'AMZN' ||
+        s.symbol === 'GOOGL' ||
+        s.symbol === 'META' ||
+        s.symbol === 'NFLX' ||
+        s.symbol === 'TSLA' ||
+        s.symbol === 'IWM'
+      ) {
+        return makeStats({ pathEfficiency: null })
+      }
+      return makeStats({ windowVwap: 99.5, pathEfficiency: 0.8 })
+    })
+    const skewCm = extSymbols.map((s) => (validThree.has(s.symbol) ? 100.3 : 99.2))
+    const skewC150 = extSymbols.map(() => 100)
+    const skewVal = extSymbols.map(() => true)
+    const skewAtr = extSymbols.map(() => 200)
+    const skewDvol = extSymbols.map(() => 100_000_000)
+
+    const tooFewValid = selectObservedP2Candidates({
+      policy,
+      symbols: extSymbols,
+      cm: skewCm,
+      c150: skewC150,
+      valM: skewVal,
+      val150: skewVal,
+      atr: skewAtr,
+      dvol: skewDvol,
+      observed: { quotes: skewQuotes, windowStats: skewStats },
+    })
+    expect(tooFewValid.rqBps).toBeNull()
+    expect(tooFewValid.side).toBeNull()
+
+    // With 4 valid positive symbols (+20..+80bp) and 5 invalid/non-policy negative symbols (-80bp), median stays positive
+    const validFour = new Set(['QQQ', 'AMD', 'MSFT', 'AAPL'])
+    const skew4Cm = extSymbols.map((s) =>
+      s.symbol === 'QQQ'
+        ? 100.3
+        : s.symbol === 'AMD'
+          ? 100.8
+          : s.symbol === 'MSFT'
+            ? 100.7
+            : s.symbol === 'AAPL'
+              ? 100.2
+              : 99.2,
+    )
+    const skew4Quotes = extSymbols.map((s, i) => {
+      if (s.symbol === 'NVDA') return { ...makeQuote(skew4Cm[i]!, 2), midPrice: skew4Cm[i]! + 0.5 }
+      if (s.symbol === 'AVGO') return makeQuote(skew4Cm[i]! * 1.005, 2)
+      return makeQuote(skew4Cm[i]!, 2)
+    })
+    const skew4Stats = extSymbols.map((s) => {
+      if (validFour.has(s.symbol)) return makeStats({ retRecentBps: 5, windowVwap: 100.1, pathEfficiency: 0.8 })
+      if (s.symbol === 'NVDA' || s.symbol === 'AVGO' || s.symbol === 'ZZZ') {
+        return makeStats({ retRecentBps: -5, windowVwap: 99.5, pathEfficiency: 0.8 })
+      }
+      if (s.symbol === 'SMH') return makeStats({ retRecentBps: Number.NaN })
+      if (s.symbol === 'MU') return makeStats({ windowVwap: -1 })
+      return makeStats({ pathEfficiency: null })
+    })
+    const skew4Sel = selectObservedP2Candidates({
+      policy,
+      symbols: extSymbols,
+      cm: skew4Cm,
+      c150: skewC150,
+      valM: skewVal,
+      val150: skewVal,
+      atr: skewAtr,
+      dvol: skewDvol,
+      observed: { quotes: skew4Quotes, windowStats: skew4Stats },
+    })
+    expect(skew4Sel.side).toBe(1)
+    expect(skew4Sel.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+    expect(skew4Sel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+
+    // 4. Legitimate context-only peers (quote: null with valid non-sparse bars, or eligibleCandidate === false) still supply breadth
+    const contextOnly = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 30, AMD: 80, MSFT: 70, INTC: 20 },
+      quotes: Object.fromEntries(
+        symbols.map((s) => [
+          s.symbol,
+          s.symbol === 'QQQ' || s.symbol === 'AMD' || s.symbol === 'MSFT'
+            ? makeQuote(100 + (s.symbol === 'QQQ' ? 0.3 : s.symbol === 'AMD' ? 0.8 : 0.7), 2)
+            : null,
+        ]),
+      ),
+    })
+    const ctxSel = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: contextOnly.cm,
+      c150: contextOnly.c150,
+      valM: contextOnly.valM,
+      val150: contextOnly.val150,
+      atr: contextOnly.atr,
+      dvol: contextOnly.dvol,
+      observed: { quotes: contextOnly.quotes, windowStats: contextOnly.windowStats },
+      eligibleCandidate: (sym) => sym !== 'INTC',
+    })
+    expect(ctxSel.side).toBe(1)
+    expect(ctxSel.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+    expect(ctxSel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+  })
+
+  test('reacts to price and volume mutations on both LONG and SHORT and stays invariant to frozen metadata', () => {
+    // 1. ETF benchmark tie-break keeps 10-day dvol separate from 30m windowDollarVolumeUsd
+    const tieScenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 30, IWM: 40, AMD: 80, MSFT: 70 },
+      stats: {
+        QQQ: makeStats({ retRecentBps: 5, windowVwap: 100.2, windowDollarVolumeUsd: 1_000_000, pathEfficiency: 0.8 }),
+        IWM: makeStats({ retRecentBps: 5, windowVwap: 100.3, windowDollarVolumeUsd: 50_000_000, pathEfficiency: 0.8 }),
+      },
+    })
+    const mixedDvol: number[] = [...tieScenario.dvol]
+    mixedDvol[symbols.findIndex((s) => s.symbol === 'QQQ')] = 10_000_000
+    mixedDvol[symbols.findIndex((s) => s.symbol === 'IWM')] = Number.NaN
+    const tieSel = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: tieScenario.cm,
+      c150: tieScenario.c150,
+      valM: tieScenario.valM,
+      val150: tieScenario.val150,
+      atr: tieScenario.atr,
+      dvol: mixedDvol,
+      observed: { quotes: tieScenario.quotes, windowStats: tieScenario.windowStats },
+    })
+    expect(tieSel.rqBps).toBeCloseTo(30, 6)
+
+    // 2. Price and volume mutations shift direction and selection symmetrically for LONG and SHORT
+    for (const dir of [1, -1] as const) {
+      const mut = baseScenario({
+        defaultRet30Bps: dir * 15,
+        ret30Bps: { QQQ: dir * 35, AMD: dir * 95, INTC: dir * 70, MSFT: dir * 80 },
+        quotes: {
+          AMD: makeQuote(100 * (1 + (dir * 95) / 10_000), 2, dir > 0 ? 80_000 : 1_000, dir > 0 ? 1_000 : 80_000),
+        },
+        stats: {
+          INTC: makeStats({
+            retRecentBps: dir * 10,
+            windowVwap: 100 * (1 + (dir * 60) / 10_000),
+            windowDollarVolumeUsd: 2_000_000,
+            pathEfficiency: 0.8,
+          }),
+        },
+      })
+      const mutSel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: mut.cm,
+        c150: mut.c150,
+        valM: mut.valM,
+        val150: mut.val150,
+        atr: mut.atr,
+        dvol: mut.dvol,
+        observed: { quotes: mut.quotes, windowStats: mut.windowStats },
+      })
+      expect(mutSel.side).toBe(dir)
+      expect(mutSel.coreLegs.map((c) => c.sym)).toEqual(['MSFT', 'INTC'])
+    }
+
+    // 3. Adversarial mutations to frozen metadata (baseHalfSpreadBps, tobUsd) do not alter observed orders
+    const adversarialSymbols: readonly XenonSymbolMeta[] = symbols.map((s) => ({
+      ...s,
+      baseHalfSpreadBps: s.symbol === 'NVDA' || s.symbol === 'QQQ' ? 0.01 : 99,
+      tobUsd: s.symbol === 'NVDA' || s.symbol === 'QQQ' ? 99_999_999 : 1,
+    }))
+    const makeWithSymbols = (metaSymbols: readonly XenonSymbolMeta[], trending: boolean) => {
+      const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+      planner.importHistory({
+        histCloses: Array.from({ length: 10 }, (_, d) => metaSymbols.map(() => (trending ? 91 + d : 100))),
+        histRanges: Array.from({ length: 10 }, () => metaSymbols.map(() => 200)),
+        histDvols: Array.from({ length: 10 }, () =>
+          metaSymbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
+        ),
+        lastSymbols: v52CandidateSymbols,
+      })
+      planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols: metaSymbols,
+        hasPrevDay: true,
+        prevDay: { close: metaSymbols.map(() => 100), rangeBps: metaSymbols.map(() => 200) },
+      })
+      return planner
+    }
+
+    const p2 = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 30, IWM: 45, AMD: 95, MSFT: 85 },
+      quotes: { QQQ: makeQuote(100.3, 8), IWM: makeQuote(100.45, 1.5, 90_000, 90_000) },
+    })
+    const p2Base = makeWithSymbols(symbols, false).onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: p2.cm,
+      vm: p2.vm,
+      c150: p2.c150,
+      valM: p2.valM,
+      val150: p2.val150,
+      observedRanking: { quotes: p2.quotes, windowStats: p2.windowStats },
+    })
+    const p2Adv = makeWithSymbols(adversarialSymbols, false).onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: p2.cm,
+      vm: p2.vm,
+      c150: p2.c150,
+      valM: p2.valM,
+      val150: p2.val150,
+      observedRanking: { quotes: p2.quotes, windowStats: p2.windowStats },
+    })
+    expect(p2Adv).toEqual(p2Base)
+
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map((s) => (s.symbol === 'AMD' ? 100.8 : s.symbol === 'META' ? 99.8 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const obsQ = symbols.map((s) =>
+      s.symbol === 'AMD' || s.symbol === 'META' || s.symbol === 'IWM'
+        ? makeQuote(100, 0.8, 120_000, 120_000)
+        : makeQuote(100, 1.2, 40_000, 40_000),
+    )
+
+    const runOpen = (metaSymbols: readonly XenonSymbolMeta[], trending: boolean) => {
+      const p = makeWithSymbols(metaSymbols, trending)
+      p.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      return p.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm: c0,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: obsQ,
+      })
+    }
+    expect(runOpen(adversarialSymbols, true)).toEqual(runOpen(symbols, true))
+    expect(runOpen(adversarialSymbols, false)).toEqual(runOpen(symbols, false))
+
+    const closes0to29 = symbols.map(() => Array.from({ length: 30 }, (_, t) => 100 + (0.3 * (t + 1)) / 30))
+    const runW1b = (metaSymbols: readonly XenonSymbolMeta[]) => {
+      const p = makeWithSymbols(metaSymbols, false)
+      p.onBar(0, { totalMinutes: 390, positions: [], o0, c0: o0, val0: val })
+      p.onBar(1, { totalMinutes: 390, positions: [], o0, c0: o0, cm: o0, vm, val0: val, valM: val })
+      return p.onBar(29, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        closes0to29,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: obsQ,
+      })
+    }
+    expect(runW1b(adversarialSymbols)).toEqual(runW1b(symbols))
   })
 
   test('passes actual computed direction to eligibleCandidate before ranking and replaces blocked cluster leaders', () => {
