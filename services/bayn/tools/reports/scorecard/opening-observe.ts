@@ -14,14 +14,33 @@ import { buildOpeningChartRequest, OpeningChartHistorySchema } from '@/src/jev/o
 import { JevPurpose } from '@/src/jev/portfolio'
 import { matchesQualifyingJevProtocolIdentity } from '@/src/jev/protocol'
 import { strictParseOptions } from '@/src/schemas'
-import {
-  historyDigest,
-  summarizeCapture,
-  type OpeningCapture,
-} from '@/tools/multi-account-daily-sleeves/opening-capture'
 import { xenonV59Protocols } from './jev-cohort'
 
 const digest = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
+
+type OpeningChartHistory = typeof OpeningChartHistorySchema.Encoded
+
+export type OpeningCapture = {
+  readonly sessionDate: string
+  readonly sourceRevision: string
+} & (
+  | { readonly status: 'READY'; readonly history: OpeningChartHistory; readonly historyHash: string }
+  | {
+      readonly status: 'CLOSED'
+      readonly previousSession: string
+      readonly nextSession: string
+      readonly calendarHash: string
+    }
+  | { readonly status: 'READ_FAILED' | 'LATE' }
+)
+
+export const historyDigest = (history: OpeningChartHistory) => digest(history)
+
+export const summarizeCapture = (capture: OpeningCapture) => {
+  if (capture.status !== 'READY') return capture
+  const { history, ...summary } = capture
+  return { ...summary, bars: history.prior.length, capturedAtMs: history.prior[0]?.ingested }
+}
 
 export interface OpeningRow {
   readonly cycle: string

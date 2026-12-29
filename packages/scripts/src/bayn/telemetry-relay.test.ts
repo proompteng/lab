@@ -24,7 +24,13 @@ test('the bounded trace relay precedes its clients and holds no broker identity 
   const clients = objects.find(
     (object) => object.kind === 'NetworkPolicy' && object.metadata.name === 'bayn-telemetry-clients',
   )
-  for (const name of ['deployment', 'execution-controller', 'execution-activation', 'research-worker']) {
+  for (const name of [
+    'deployment',
+    'execution-controller',
+    'execution-activation',
+    'research-worker',
+    'daily-scorecard-worker',
+  ]) {
     const workload = YAML.parse(text(`${name}.yaml`))
     const template = workload.spec.template
     const label = template.metadata.labels['app.kubernetes.io/name']

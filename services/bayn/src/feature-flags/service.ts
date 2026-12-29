@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option } from 'effect'
+import { Cause, Context, Effect, Layer, Option } from 'effect'
 
 import { defaultFeatureFlagsRuntimeConfig, type FeatureFlagsRuntimeConfig } from '../config/model'
 import { defaultBaynFeatureFlags, type BaynFeatureFlags } from './catalog'
@@ -26,13 +26,21 @@ export const BaynFeatureFlagsStatic = (overrides?: Partial<BaynFeatureFlags>): L
   Layer.succeed(BaynFeatureFlagsService, makeStaticBaynFeatureFlagsClient(overrides))
 
 /**
- * Reads the current Bayn feature-flags snapshot from Effect context, defaulting to
- * fail-closed all-false flags when the service is absent in isolated unit tests.
+ * Entry and exit decisions share the same failure policy. Missing or defective
+ * providers disable optional behavior. A cancelled decision stays cancelled.
  */
 export const readBaynFeatureFlagsSnapshot: Effect.Effect<BaynFeatureFlags> = Effect.serviceOption(
   BaynFeatureFlagsService,
 ).pipe(
   Effect.flatMap((service) =>
     Option.isSome(service) ? service.value.snapshot : Effect.succeed(defaultBaynFeatureFlags),
+  ),
+  Effect.catchCause((cause) =>
+    Cause.hasInterrupts(cause)
+      ? Effect.failCause(cause)
+      : Effect.logWarning('Bayn could not read the flag snapshot. All optional behavior is disabled.').pipe(
+          Effect.annotateLogs({ event: 'bayn.feature-flags.snapshot-fallback' }),
+          Effect.as(defaultBaynFeatureFlags),
+        ),
   ),
 )

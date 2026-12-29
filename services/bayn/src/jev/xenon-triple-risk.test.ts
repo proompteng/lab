@@ -532,7 +532,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     expect(Result.getOrThrow(canonicalHashV1Result(target1xExplicitOff))).toBe(
       Result.getOrThrow(canonicalHashV1Result(target1x)),
     )
-    expect(target3x.featureFlags).toEqual({ xenonTripleRisk: true })
+    expect(target3x.featureFlags).toEqual({ ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v2' })
     expect(Result.getOrThrow(canonicalHashV1Result(target3x))).not.toBe(
       Result.getOrThrow(canonicalHashV1Result(target1x)),
     )
@@ -571,19 +571,34 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     // Cold-process replay succeeds strictly from persisted target.featureFlags even with no Flipt service.
     const serializedTarget3x = JSON.parse(JSON.stringify(target3x))
     expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema)(serializedTarget3x))).toBe(true)
+    for (const flags of [
+      { xenonTripleRisk: true },
+      TRIPLE_RISK_FLAGS,
+      { ...TRIPLE_RISK_FLAGS, schemaVersion: 'bayn.jev-entry-feature-flags.v3' },
+      { xenonTripleRisk: true, schemaVersion: 'bayn.jev-entry-feature-flags.v2' },
+    ]) {
+      expect(
+        Result.isFailure(
+          Schema.decodeUnknownResult(JevEntryTargetSchema)({
+            ...serializedTarget3x,
+            featureFlags: flags,
+          }),
+        ),
+      ).toBe(true)
+    }
 
     // Tampering or stripping featureFlags fails closed.
     const stripped = { ...serializedTarget3x }
     delete stripped.featureFlags
     expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema)(stripped))).toBe(true)
-    const flipped = { ...serializedTarget3x, featureFlags: { xenonTripleRisk: false } }
+    const flipped = { ...serializedTarget3x, featureFlags: defaultBaynFeatureFlags }
     expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema)(flipped))).toBe(true)
 
     // Tampering featureFlags inside persisted ExecutionDecisionDocument fails closed.
     const serializedDoc3x = JSON.parse(JSON.stringify(doc3x))
     const tamperedDoc = {
       ...serializedDoc3x,
-      strategyDecision: { ...serializedDoc3x.strategyDecision, featureFlags: { xenonTripleRisk: false } },
+      strategyDecision: { ...serializedDoc3x.strategyDecision, featureFlags: defaultBaynFeatureFlags },
     }
     expect(Result.isFailure(decodeExecutionDecisionDocument(tamperedDoc))).toBe(true)
 

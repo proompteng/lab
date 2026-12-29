@@ -10,9 +10,8 @@ import { makeV59Response, v59SessionFixture } from '@/src/jev/v59-xenon-cutover.
 import { makeIntradayMomentumTestSnapshot } from '@/src/strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '@/src/testing/streaming-market-fixture'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
-import { historyDigest, type OpeningCapture } from '@/tools/multi-account-daily-sleeves/opening-capture'
 import { jevPrograms } from './jev-cohort'
-import { readOpeningObserve, replayOpeningCut } from './opening-observe'
+import { historyDigest, readOpeningObserve, replayOpeningCut, type OpeningCapture } from './opening-observe'
 
 const setup = () => {
   const date = '2026-09-04'
