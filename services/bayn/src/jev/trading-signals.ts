@@ -34,6 +34,7 @@ import type { SessionClosedRoundTrip, SessionReentryError } from './session-reen
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
+import { intradayInstantNanos } from '../market-data/intraday/time'
 import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
 import { marketHistoryMinutes } from '../market-data/history'
@@ -1163,12 +1164,27 @@ const buildXenonV59CandidateContext = (
     if (regularSession === undefined)
       return yield* unavailable('Xenon v59 requires a regular equity session definition')
     const openMs = Date.parse(regularSession.openAt)
+    const openNanos = ctx.observedRanking === true ? intradayInstantNanos(regularSession.openAt) : 0n
+    const observedAtNanos = ctx.observedRanking === true ? intradayInstantNanos(snapshot.manifest.observedAt) : 0n
     const symbolBars = indexedBarsBySymbol(snapshot, index).get(ctx.order.symbol)?.bars ?? []
     const byMinute = new Map<number, (typeof symbolBars)[number]>()
     for (const bar of symbolBars) {
       if (!bar.final) continue
       const minuteIndex = (Date.parse(bar.eventAt) - openMs) / 60_000
       if (!Number.isInteger(minuteIndex) || minuteIndex < 0 || minuteIndex > ctx.signalMinute) continue
+      if (ctx.observedRanking === true) {
+        if (
+          bar.symbol !== ctx.order.symbol ||
+          bar.marketSession !== 'regular' ||
+          intradayInstantNanos(bar.eventAt) !== openNanos + BigInt(minuteIndex) * 60_000_000_000n ||
+          intradayInstantNanos(bar.ingestedAt) > observedAtNanos
+        ) {
+          continue
+        }
+        if (byMinute.has(minuteIndex)) {
+          return yield* unavailable(`Duplicate Xenon bar for ${ctx.order.symbol} at minute ${minuteIndex}`)
+        }
+      }
       byMinute.set(minuteIndex, bar)
     }
     const orderedMinutes = [...byMinute.keys()].sort((a, b) => a - b)
@@ -1199,18 +1215,24 @@ const buildXenonV59CandidateContext = (
     const entryPriceMicros = ctx.originatingBarCloseMicros
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros
     const latestMinute = orderedMinutes.at(-1)!
+    const technicalReceipt = index.technicalBySymbol.get(ctx.order.symbol)
     const observedMarket =
       ctx.observedRanking === true
         ? observedMarketForCandidate({
-            technical: index.technicalBySymbol.get(ctx.order.symbol)?.value,
+            technical: technicalReceipt?.value,
+            technicalAvailableAtMs: technicalReceipt?.availableAtMs,
             symbol: ctx.order.symbol,
+            sessionDate: snapshot.manifest.sessionDate,
+            windowStartMs: openMs,
             windowEndMs: index.rangeEndMs,
+            observedAt: snapshot.manifest.observedAt,
             observedAtMs: Date.parse(snapshot.manifest.observedAt),
             lastBarAtMs: openMs + latestMinute * 60_000,
             lastCloseMicros: yield* signalPriceMicros(byMinute.get(latestMinute)!.close, 'observed close').pipe(
               Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
             ),
             hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
+            bars: orderedMinutes.map((m) => byMinute.get(m)!),
           })
         : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)

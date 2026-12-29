@@ -3,7 +3,7 @@ import { equityFeatureSegmentStartMs } from '../../equity-hours'
 import { strictParseOptions } from '../../schemas'
 import { newYorkDateFromEpochMillis } from '../../time'
 import type { IntradayBar } from '../intraday/model'
-import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
+import { compareIntradayInstants, intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import {
   MarketFeatureFailure,
   MarketFeatureInputSchema,
@@ -14,7 +14,6 @@ import {
   marketFeatureClockSkewAllowanceMs,
   marketFeatureHash,
 } from './contract'
-import { compareCodePoint } from '../../compare'
 
 export enum TechnicalFeatureContract {
   V1 = 'dorvud.technical-feature.v1',
@@ -191,13 +190,28 @@ export const decodeTechnicalMarketFeature = (
     return feature
   })
 
-/** Checks the raw decision window against the matching suffix of the full-session producer provenance. */
-export const technicalFeatureMatchesBars = (feature: TechnicalMarketFeature, bars: readonly IntradayBar[]) =>
+/**
+ * Checks the raw decision window against producer provenance.
+ * When `windowStartMs` is provided, every input inside `[windowStartMs, windowEndMs)` must match exactly.
+ */
+export const technicalFeatureMatchesBars = (
+  feature: TechnicalMarketFeature,
+  bars: readonly IntradayBar[],
+  windowStartMs?: number,
+) =>
   Result.gen(function* () {
     const { material } = feature
-    const ordered = bars.toSorted((left, right) => compareCodePoint(left.eventAt, right.eventAt))
+    const ordered = bars.toSorted((left, right) => compareIntradayInstants(left.eventAt, right.eventAt))
     if (ordered.length === 0 || ordered.length > material.inputs.length) return false
-    const references = material.inputs.slice(-ordered.length)
+    let references: typeof material.inputs
+    if (windowStartMs !== undefined) {
+      if (!Number.isSafeInteger(windowStartMs) || windowStartMs % 60_000 !== 0) return false
+      const windowStartNanos = BigInt(windowStartMs) * 1_000_000n
+      references = material.inputs.filter((input) => BigInt(input.eventTimeNanos) >= windowStartNanos)
+      if (ordered.length !== references.length) return false
+    } else {
+      references = material.inputs.slice(-ordered.length)
+    }
     for (const [index, bar] of ordered.entries()) {
       const reference = references[index]
       if (
