@@ -10,6 +10,7 @@ import {
   BaynFeatureFlagsSchema,
   BaynFeatureFlagsService,
   BaynFeatureFlagsStatic,
+  baynFeatureFlagsFromEvaluations,
   defaultBaynFeatureFlags,
   hasEnabledBaynFeatureFlag,
   makeBaynFeatureFlagsService,
@@ -468,8 +469,8 @@ describe('Bayn feature flags client and service', () => {
       ),
     )
 
-    const allTrue = resolveBaynFeatureFlagsOverride(
-      Object.fromEntries(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, true])),
+    const allTrue = baynFeatureFlagsFromEvaluations(
+      new Map(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.flagKey, true] as const)),
     )
     expect(result.s1).toEqual(allTrue)
     expect(result.s2).toEqual(allTrue)
