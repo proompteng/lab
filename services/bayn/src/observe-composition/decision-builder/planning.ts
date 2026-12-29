@@ -16,6 +16,8 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
+import { verifiedJevEntryTargetHash } from '../../jev/decision'
+import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
 import type {
   CycleDecisionDocument,
   ExecutionDecisionDocument,
@@ -32,6 +34,7 @@ import {
   protectedEntryShortEligibility,
 } from '../../strategy/runtime-decision'
 import { constrainAllocationCapitalByBracketRisk } from './bracket-risk-sizing'
+import { constrainAllocationCapitalByBuyingPower } from './funding-capacity-sizing'
 import type { ReplayEntrySizingControl } from '../../target-planner/entry-sizing-control'
 import type { ReplayFreshAnchorControl, ReplayFreshAnchorEvaluation } from '../../target-planner/fresh-anchor-control'
 import {
@@ -72,13 +75,16 @@ export const prepareObservePlanner = <R>(
 ): Result.Result<ObservePlannerPreparation, ObserveDecisionCompositionFailure> =>
   Result.flatMap(
     hashObserveMaterial('risk-policy-hash', 'OBSERVE risk policy is not canonicalizable', input.policy),
-    (policyHash) =>
-      Result.flatMap(
-        hashObserveMaterial(
-          'compiled-decision-hash',
-          'current strategy decision is not canonicalizable',
-          compiled.decision,
-        ),
+    (policyHash) => {
+      const knownDecisionHash = verifiedJevEntryTargetHash(compiled.decision)
+      return Result.flatMap(
+        knownDecisionHash !== undefined
+          ? Result.succeed(knownDecisionHash)
+          : hashObserveMaterial(
+              'compiled-decision-hash',
+              'current strategy decision is not canonicalizable',
+              compiled.decision,
+            ),
         (decisionHash): Result.Result<ObservePlannerPreparation, ObserveDecisionCompositionFailure> => {
           if (!isQuoteBoundExecutionModel(input.executionModel)) {
             return Result.fail(compositionFailure('cycle-binding', 'intraday runtime requires quote-bound execution'))
@@ -98,6 +104,12 @@ export const prepareObservePlanner = <R>(
               ),
             )
           }
+          const rawOrders = facts.reconciliation.brokerState.orders
+          const frozenOrders = internVerifiedFrozenOrders(rawOrders)
+          const plannerBrokerState =
+            frozenOrders === rawOrders
+              ? facts.reconciliation.brokerState
+              : { ...facts.reconciliation.brokerState, orders: frozenOrders }
           const commonPlannerInput = {
             strategyName: input.cycle.identity.strategyName,
             cycleId: input.cycle.identity.cycleId,
@@ -106,7 +118,7 @@ export const prepareObservePlanner = <R>(
             accountId: input.cycle.identity.accountId,
             signalDate: compiled.signalDate,
             targetWeights: overrides.targetWeights ?? compiled.planningTargetWeights ?? compiled.decision.targetWeights,
-            brokerState: facts.reconciliation.brokerState,
+            brokerState: plannerBrokerState,
             precision: input.executionModel.precision,
             maximumInputAgeMs: Math.min(input.policy.maxBrokerStateAgeMs, input.policy.maxMarketDataAgeMs),
             submissionCutoffAt: overrides.submissionCutoffAt ?? input.cycle.window.submissionCutoffAt,
@@ -163,7 +175,8 @@ export const prepareObservePlanner = <R>(
             plannerInput,
           })
         },
-      ),
+      )
+    },
   )
 
 export const buildObserveCycleDecision = <R>(
@@ -270,6 +283,27 @@ export function buildCompiledCycleDecision<R>(
     const hasExternalPosition = facts.reconciliation.brokerState.positions.some(
       ({ symbol, quantityAtoms }) => BigInt(quantityAtoms) !== 0n && !allowedSymbols.has(symbol),
     )
+    const entryDecision = compiled.decision
+    const allTradeAnchored =
+      isProtectedEntryTarget(entryDecision) &&
+      entryDecision.selectedSymbols.length > 0 &&
+      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
+    const entryLimitSlippageBps =
+      requirements.documentMode === Authority.Execution
+        ? isIntradayAlphaTarget(entryDecision)
+          ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
+          : allTradeAnchored
+            ? 0
+            : isProtectedEntryTarget(entryDecision)
+              ? Math.min(
+                  input.policy.maxAdverseSlippageBps,
+                  ...entryDecision.selectedSymbols.map(
+                    (symbol) =>
+                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+                  ),
+                )
+              : input.policy.maxAdverseSlippageBps
+        : 0
     let allocationCapitalMicros: bigint | undefined
     if (requirements.authorityRequirement === Authority.Execution) {
       const disjointEntry = supportsConcurrentDisjointPositions(input.strategy)
@@ -304,7 +338,7 @@ export function buildCompiledCycleDecision<R>(
                       allocationCapitalMicros: capitalMicros,
                       maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
                       maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
-                      maxAdverseSlippageBps: BigInt(input.policy.maxAdverseSlippageBps),
+                      maxAdverseSlippageBps: BigInt(entryLimitSlippageBps),
                       targetWeights: allocationTargetWeights,
                     })
                   : Result.succeed(capitalMicros),
@@ -363,27 +397,6 @@ export function buildCompiledCycleDecision<R>(
         })
       }
     }
-    const entryDecision = compiled.decision
-    const allTradeAnchored =
-      isProtectedEntryTarget(entryDecision) &&
-      entryDecision.selectedSymbols.length > 0 &&
-      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
-    const entryLimitSlippageBps =
-      requirements.documentMode === Authority.Execution
-        ? isIntradayAlphaTarget(entryDecision)
-          ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : allTradeAnchored
-            ? 0
-            : isProtectedEntryTarget(entryDecision)
-              ? Math.min(
-                  input.policy.maxAdverseSlippageBps,
-                  ...entryDecision.selectedSymbols.map(
-                    (symbol) =>
-                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
-                  ),
-                )
-              : input.policy.maxAdverseSlippageBps
-        : 0
     const weightValues = Object.values(planningTargetWeights)
     const maxAbsPlanningWeight = weightValues.reduce((max, weight) => Math.max(max, Math.abs(weight)), 0)
     const grossPlanningWeight = weightValues.reduce((sum, weight) => sum + Math.abs(weight), 0)
@@ -399,6 +412,55 @@ export function buildCompiledCycleDecision<R>(
             }
           })()
         : {}
+    if (
+      requirements.authorityRequirement === Authority.Execution &&
+      !hasExternalPosition &&
+      allocationCapitalMicros !== undefined &&
+      allocationCapitalMicros > 0n &&
+      isQuoteBoundExecutionModel(input.executionModel) &&
+      compiled.bidPriceMicros !== undefined &&
+      compiled.askPriceMicros !== undefined &&
+      compiled.maximumBuyQuantityAtoms !== undefined &&
+      compiled.maximumSellQuantityAtoms !== undefined
+    ) {
+      const buyingPowerSizedCapital = constrainAllocationCapitalByBuyingPower({
+        allocationCapitalMicros,
+        availableBuyingPowerMicros: BigInt(facts.reconciliation.brokerState.account.buyingPowerMicros),
+        positions: facts.reconciliation.brokerState.positions,
+        planningTargetWeights,
+        bidPriceMicros: compiled.bidPriceMicros,
+        askPriceMicros: compiled.askPriceMicros,
+        maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
+        maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+        entryLimitSlippageBps,
+        ...(isProtectedEntryTarget(entryDecision)
+          ? {
+              buyCeilings: protectedEntryBuyPriceCeilings(entryDecision),
+              sellFloors: protectedEntrySellPriceFloors(entryDecision),
+            }
+          : {}),
+        precision: {
+          quantityIncrementAtoms: input.executionModel.precision.quantityIncrementAtoms,
+          priceIncrementMicros: input.executionModel.precision.priceIncrementMicros,
+          minimumBuyNotionalMicros: input.executionModel.precision.minimumBuyNotionalMicros,
+        },
+        ...(leveragedBounds.maximumSymbolWeight === undefined
+          ? {}
+          : { maximumSymbolWeight: leveragedBounds.maximumSymbolWeight }),
+      })
+      if (Result.isFailure(buyingPowerSizedCapital)) {
+        return yield* new ObserveDecisionAwaitingSignal({
+          message: buyingPowerSizedCapital.failure,
+          observedAt: facts.evaluatedAt,
+          submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+          readiness: {
+            reason: DecisionReadinessReason.AccountProtection,
+            message: buyingPowerSizedCapital.failure,
+          },
+        })
+      }
+      allocationCapitalMicros = buyingPowerSizedCapital.success
+    }
     if (
       requirements.authorityRequirement === Authority.Execution &&
       !hasExternalPosition &&

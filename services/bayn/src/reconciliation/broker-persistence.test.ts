@@ -5,7 +5,19 @@ import { Cause, Effect, Logger, References, Result } from 'effect'
 
 import { provideTestLayer } from '../effect-test-support'
 
-import { AccountStatus, type Account, type BrokerReadShape, type ReadEvidence } from '../broker/alpaca/model'
+import {
+  AccountStatus,
+  AssetClass,
+  OrderClass,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TimeInForce,
+  TradeActivityType,
+  type Account,
+  type BrokerReadShape,
+  type ReadEvidence,
+} from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { freezeVerifiedBrokerObservation } from '../broker/alpaca/observed-snapshot'
 import { ExecutionStoreError, type ReconciliationPersistence } from '../db/execution-store/contract'
@@ -412,4 +424,146 @@ test('makeFeePageReader synchronizes cursor hints via Ref across concurrent call
   expect(second).toHaveLength(120)
   expect(first.map((row) => row.value.activityId)).toEqual(fees.map((fee) => fee.activityId))
   expect(second.map((row) => row.value.activityId)).toEqual(fees.map((fee) => fee.activityId))
+})
+
+test('persistStableSnapshot threads persisted.protectiveStopIntentIds into sessionStoppedSides for LIMIT exits', async () => {
+  const stopIntentId = 'a'.repeat(64)
+  const nonStopIntentId = 'b'.repeat(64)
+  const { snapshot: cut } = observedBrokerSnapshotFixture(accountId, observedAt, '2026-07-30T10:07:59.000000Z')
+  const stopOrderId = 'soft-stop-limit-1'
+  const profitOrderId = 'profit-limit-1'
+  const stopFillAt = '2026-07-30T10:05:00.000Z'
+  const profitFillAt = '2026-07-30T10:06:00.000Z'
+  const stopCut: StableBrokerSnapshot = {
+    ...cut,
+    history: {
+      orders: {
+        observedAt,
+        rows: [
+          {
+            value: {
+              accountId,
+              brokerOrderId: stopOrderId,
+              clientOrderId: 'client-soft-stop-1',
+              assetId: 'asset-nvda',
+              symbol: 'NVDA',
+              assetClass: AssetClass.UsEquity,
+              createdAt: stopFillAt,
+              updatedAt: stopFillAt,
+              submittedAt: stopFillAt,
+              filledAt: stopFillAt,
+              quantityAtoms: '10000000000',
+              filledQuantityAtoms: '10000000000',
+              filledAveragePriceMicros: '140000000',
+              orderClass: OrderClass.Simple,
+              orderType: OrderType.Limit,
+              side: OrderSide.Sell,
+              timeInForce: TimeInForce.Day,
+              limitPriceMicros: '140000000',
+              status: OrderStatus.Filled,
+              extendedHours: false,
+              observedAt,
+            },
+            evidence: evidence('stop-order'),
+          },
+          {
+            value: {
+              accountId,
+              brokerOrderId: profitOrderId,
+              clientOrderId: 'client-profit-1',
+              assetId: 'asset-qqq',
+              symbol: 'QQQ',
+              assetClass: AssetClass.UsEquity,
+              createdAt: profitFillAt,
+              updatedAt: profitFillAt,
+              submittedAt: profitFillAt,
+              filledAt: profitFillAt,
+              quantityAtoms: '10000000000',
+              filledQuantityAtoms: '10000000000',
+              filledAveragePriceMicros: '500000000',
+              orderClass: OrderClass.Simple,
+              orderType: OrderType.Limit,
+              side: OrderSide.Sell,
+              timeInForce: TimeInForce.Day,
+              limitPriceMicros: '500000000',
+              status: OrderStatus.Filled,
+              extendedHours: false,
+              observedAt,
+            },
+            evidence: evidence('profit-order'),
+          },
+        ],
+      },
+      fills: [
+        {
+          value: {
+            accountId,
+            activityId: 'fill-soft-stop-1',
+            cumulativeQuantityAtoms: '10000000000',
+            leavesQuantityAtoms: '0',
+            priceAtoms: '140000000000',
+            quantityAtoms: '10000000000',
+            side: OrderSide.Sell,
+            symbol: 'NVDA',
+            transactionTime: stopFillAt,
+            brokerOrderId: stopOrderId,
+            type: TradeActivityType.Fill,
+            orderStatus: OrderStatus.Filled,
+          },
+          evidence: evidence('stop-fill'),
+        },
+        {
+          value: {
+            accountId,
+            activityId: 'fill-profit-1',
+            cumulativeQuantityAtoms: '10000000000',
+            leavesQuantityAtoms: '0',
+            priceAtoms: '500000000000',
+            quantityAtoms: '10000000000',
+            side: OrderSide.Sell,
+            symbol: 'QQQ',
+            transactionTime: profitFillAt,
+            brokerOrderId: profitOrderId,
+            type: TradeActivityType.Fill,
+            orderStatus: OrderStatus.Filled,
+          },
+          evidence: evidence('profit-fill'),
+        },
+      ],
+      fees: [],
+    },
+  }
+  const intentByOrderId = new Map([
+    [stopOrderId, stopIntentId],
+    [profitOrderId, nonStopIntentId],
+  ])
+  const cooldownStore: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
+    },
+    valuation: { ...store.valuation, hasAccountBaseline: () => Effect.succeed(true) },
+    reconciliation: {
+      ...store.reconciliation,
+      reconcile: (_, nextSnapshot) =>
+        nextSnapshot.pipe(
+          Effect.map((persisted) => {
+            const boundSnapshot: BrokerSnapshot = {
+              ...persisted,
+              orders: persisted.orders.map((order) => {
+                const intentId = intentByOrderId.get(order.brokerOrderId)
+                return intentId === undefined ? order : { ...order, intentId }
+              }),
+            }
+            return {
+              snapshot: boundSnapshot,
+              persisted: { ...writeResult(boundSnapshot), protectiveStopIntentIds: [stopIntentId] },
+            }
+          }),
+        ),
+    },
+  }
+  const result = await Effect.runPromise(persistStableSnapshot(cooldownStore, stopCut, Effect.succeed(observedAt)))
+  expect(result.sessionStoppedSides).toEqual([{ symbol: 'NVDA', side: 'LONG', stoppedAt: stopFillAt }])
 })

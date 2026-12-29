@@ -65,6 +65,8 @@ import {
   jevPricingQuery,
   loadNativeEntryObservation,
 } from './runtime'
+import { entryCapacity } from './entry-capacity'
+import { selectFundedXenonBasket } from './xenon-basket'
 import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
@@ -79,7 +81,11 @@ import {
 } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard, XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS } from './xenon-orders'
 import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
-import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import {
+  evaluateXenonPlanWithFullBasket,
+  originatingXenonDecisionMinute,
+  xenonEntryOrdersWithFeatures,
+} from './xenon-signals'
 import { JevBatchPlanVersion } from './batch'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 
@@ -1970,5 +1976,81 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     const decidedReplayed = await decideOpening(fixtureWithState, shortSymbol!)
     expect(decidedReplayed.selectedSymbols).toEqual(decidedLive.selectedSymbols)
     expect(decidedReplayed.entryPlanRejections).toEqual(decidedLive.entryPlanRejections)
+  })
+
+  test('F1 hedge scales down against full planned directional basket when dirHeld && !hedgeHeld omits sibling legs', async () => {
+    const base = makeV59Fixture({ trending: true, shortAllowed: true, barVolume: 5_000 })
+    const legs = Result.getOrThrow(xenonEntryOrdersWithFeatures(base.owned.verified, { graceMinutes: 2 }))
+    const dirLegs = legs.filter(({ order }) => order.tag !== 'F1_MEGA_HEDGE')
+    const hedgeLeg = legs.find(({ order }) => order.tag === 'F1_MEGA_HEDGE')
+    expect(dirLegs.length).toBeGreaterThanOrEqual(2)
+    expect(hedgeLeg).toBeDefined()
+
+    const filledDir = dirLegs[0]!
+    const grace = makeV59Fixture({
+      minute: 2,
+      trending: true,
+      shortAllowed: true,
+      barVolume: 5_000,
+      filledSymbol: filledDir.order.symbol,
+      filledSide: filledDir.order.side,
+    })
+    const remaining = Result.getOrThrow(xenonEntryOrdersWithFeatures(grace.owned.verified, { graceMinutes: 2 }))
+    expect(remaining.map(({ order }) => order.tag)).toEqual(['F1_MEGA_HEDGE'])
+
+    const totalPlannedDirMicros = dirLegs.reduce((sum, { order }) => sum + order.notionalMicros, 0n)
+    expect(totalPlannedDirMicros > filledDir.order.notionalMicros).toBe(true)
+
+    const decision = await decideOpening(grace)
+    const hedgeSymbol = hedgeLeg!.order.symbol
+    const equityUsd = Number(grace.portfolio.brokerState.account.equityMicros) / 1_000_000
+    const maxExpectedUsd =
+      (Number(hedgeLeg!.order.notionalMicros) * Number(filledDir.order.notionalMicros)) /
+      Number(totalPlannedDirMicros) /
+      1_000_000
+    const actualWeight = Math.abs(decision.targetWeights[hedgeSymbol] ?? 0)
+    if (decision.selectedSymbols.length > 0) {
+      expect(decision.selectedSymbols).toEqual([hedgeSymbol])
+      // Scaled weight must reflect filledDir / fullPlannedDir, NOT 100% of full hedge notional.
+      expect(actualWeight * equityUsd).toBeLessThanOrEqual(maxExpectedUsd + 500)
+    } else {
+      // Dropped legitimately when scaled hedge falls below minOrderNotionalUsd.
+      expect(maxExpectedUsd).toBeLessThan(3_000)
+      expect(decision.entryPlanRejections[hedgeSymbol]).toBe('NO_FUNDED_CANDIDATES')
+    }
+  })
+
+  test('retained !reconciled F3_W1A skips an opposite-side held symbol and promotes the next eligible leg', async () => {
+    const options = { trending: false, barVolume: 5_000, protocolDocument: retainedVetoV59Document }
+    const base = makeV59Fixture(options)
+    const plan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(base.owned.verified, { graceMinutes: 2 }))
+    const longs = plan.featureContexts.filter((ctx) => ctx.order.side === 'LONG').map((ctx) => ctx.order.symbol)
+    expect(longs.length).toBeGreaterThanOrEqual(2)
+
+    const requestsBySymbol = new Map<string, { request: V59XenonJevRequest; rawResponse: unknown }>()
+    await runV59BatchWithStubClient(base, (symbol, request) => {
+      const rawResponse = makeV59Response(request)
+      requestsBySymbol.set(symbol, { request, rawResponse })
+      return Effect.succeed(rawResponse)
+    })
+
+    const withPosition = makeV59Fixture({
+      ...options,
+      filledSymbol: longs[0],
+      filledSide: 'SHORT',
+    })
+    const capacity = entryCapacity({
+      protocol: withPosition.owned.verified.protocol,
+      portfolio: withPosition.portfolio,
+    })
+    expect(capacity).not.toBeNull()
+    const selection = Result.getOrThrow(
+      selectFundedXenonBasket({ ...withPosition.owned.verified, xenonFilledSymbols: [] }, capacity!, plan, (symbol) =>
+        requestsBySymbol.get(symbol),
+      ),
+    )
+    expect(selection.entryPlanRejections[longs[0]!]).toBe('NO_FUNDED_CANDIDATES')
+    expect(selection.selected).toHaveLength(1)
+    expect(selection.selected[0]?.symbol).not.toBe(longs[0]!)
   })
 })

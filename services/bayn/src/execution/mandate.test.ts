@@ -173,6 +173,47 @@ describe('executionMandateAllocationCapitalMicros', () => {
     expect(shortCovered.get('QQQ')).toEqual({ buyMicros: 100_000_000n, sellMicros: 0n, openingGrossMicros: 0n })
   })
 
+  test('does not double-subtract existing position gross exposure from remaining turnover on disjoint entries', () => {
+    const facts = {
+      ...disjoint,
+      maxDailyTradedNotionalMicros: 1_000_000_000n,
+      dailyTradedNotionalMicros: 400_000_000n, // $600 remaining turnover
+      positions: [
+        {
+          symbol: 'NVDA',
+          quantityAtoms: '8000000000',
+          marketValueMicros: '800000000', // $800 held > $600 remaining turnover
+        },
+      ],
+      referencePriceMicros: { NVDA: '100000000', AMD: '100000000' },
+      maxGrossExposureMicros: 2_000_000_000n,
+      maxNetExposureMicros: 2_000_000_000n,
+      targetWeights: { AMD: 0.5 },
+      signedTargetWeights: { AMD: 0.5 },
+    }
+    // Disjoint entry does not close NVDA, so full $600 remaining turnover funds AMD (up to equity $1000).
+    expect(Result.getOrThrow(executionMandateAllocationCapitalMicros(facts))).toBe(1_000_000_000n)
+
+    // With tighter remaining turnover ($400), AMD weight 0.5 gets $800 capital (= $400 order notional).
+    expect(
+      Result.getOrThrow(executionMandateAllocationCapitalMicros({ ...facts, dailyTradedNotionalMicros: 600_000_000n })),
+    ).toBe(800_000_000n)
+
+    // Non-disjoint rebalance still rejects held exposure exceeding remaining turnover.
+    expect(
+      executionMandateAllocationCapitalMicros({
+        ...facts,
+        disjointEntry: false,
+      }),
+    ).toEqual(
+      Result.fail({
+        _tag: 'CurrentExposureExceedsRemainingTurnover',
+        currentReferenceGrossExposureMicros: 800_000_000n,
+        remainingReferenceTurnoverMicros: 600_000_000n,
+      }),
+    )
+  })
+
   test('uncapped turnover ignores cumulative volume but retains equity, exposure and position validation', () => {
     const facts = {
       accountEquityMicros: 100_000_000_000n,

@@ -21,7 +21,7 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { canonicalHashV1Result } from '../hash'
+import { attachVerifiedFrozenCanonicalBytes, canonicalHashV1Result, sha256 } from '../hash'
 import { entryCapacity } from './entry-capacity'
 import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -214,7 +214,7 @@ export const prepareJevDecisionEvidence = (
             }),
           ),
         )
-    const { snapshot: _snapshot, contentHash: _contentHash, ...observation } = batch.source.verified
+    const observation = batch.source.payload as unknown as JevDecisionEvidence['observation']
     const evidence: JevDecisionEvidence = {
       observation,
       batchPlan: batch.plan,
@@ -1318,8 +1318,16 @@ const recordVerifiedEntryTargetHash = (fingerprint: string): void => {
 export const isOwnedJevEntryTarget = (value: unknown): value is JevEntryTarget =>
   isFrozenEvidence(value) && ownedEntryTargetFlag.has(value)
 
-export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =>
-  isFrozenEvidence(value) ? verifiedFrozenEntryTargetHashSlot.get(value) : undefined
+export const verifiedJevEntryTargetHash = (value: unknown): string | undefined => {
+  if (!isFrozenEvidence(value)) return undefined
+  const slotted = verifiedFrozenEntryTargetHashSlot.get(value)
+  if (slotted !== undefined) return slotted
+  if (!isOwnedJevEntryTarget(value)) return undefined
+  const hashed = canonicalHashV1Result(value)
+  if (Result.isFailure(hashed)) return undefined
+  recordVerifiedEntryTargetHash(hashed.success)
+  return hashed.success
+}
 
 // Only called by the private decision-construction worker transport after the parent
 // proved `isOwnedJevEntryTarget` on its immutable `decideJevEntry` output.
@@ -1327,12 +1335,33 @@ export const retainOwnedWorkerEntryTarget = (input: unknown): JevEntryTarget | u
   const decoded = decodeTargetBase(input)
   if (Result.isFailure(decoded)) return undefined
   const target = decoded.success
+  freezeEvidence(target.evidence)
   const fingerprint = canonicalHashV1Result(target)
   if (Result.isFailure(fingerprint)) return undefined
   verifiedFrozenEntryTargetHashSlot.attach(target, fingerprint.success)
   freezeEvidence(target)
   if (!isFrozenEvidence(target)) return undefined
   recordVerifiedEntryTargetHash(fingerprint.success)
+  return target
+}
+
+// Only called by the private decision-construction worker transport after the parent
+// proved `isOwnedJevEntryTarget` and supplied the exact canonical UTF-8 bytes and SHA-256 hash.
+export const retainCompactOwnedWorkerEntryTarget = (
+  input: unknown,
+  canonicalUtf8Bytes: Uint8Array,
+  expectedHash: string,
+): JevEntryTarget | undefined => {
+  if (!(canonicalUtf8Bytes instanceof Uint8Array) || typeof expectedHash !== 'string') return undefined
+  if (sha256(canonicalUtf8Bytes) !== expectedHash) return undefined
+  const decoded = decodeTargetBase(input)
+  if (Result.isFailure(decoded)) return undefined
+  const target = decoded.success
+  verifiedFrozenEntryTargetHashSlot.attach(target, expectedHash)
+  freezeEvidence(target)
+  if (!isFrozenEvidence(target)) return undefined
+  if (!attachVerifiedFrozenCanonicalBytes(target, canonicalUtf8Bytes, expectedHash)) return undefined
+  recordVerifiedEntryTargetHash(expectedHash)
   return target
 }
 

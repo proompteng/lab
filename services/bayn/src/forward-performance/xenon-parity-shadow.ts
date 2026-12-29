@@ -995,6 +995,7 @@ interface TrajectoryResult {
   readonly extendedLegCount: number
   readonly matureGivebackExitCount: number
   readonly p2ConcentrationDroppedCount: number
+  readonly missedEntryLimitCount: number
   readonly occupiedDecisionMinutes: ReadonlySet<number>
   readonly attemptedCandidateKeys: ReadonlySet<string>
   readonly rollingGateStats?: RollingGateTrajectoryStats
@@ -1041,7 +1042,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     Math.min(flattenMinute, entryOpenMinute + holdMinutes - 1)
   const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
   const p2LatestEntryExclusive = flattenMinute - rollingXenonSchedule.minimumMinutesBeforeFlatten
-  let completedP2Baskets = 0
+  const completedP2BasketMinutes = new Set<number>()
   let blockedWindows = 0
   let blockedCandidates = 0
   const blockedByReason = new Map<string, number>()
@@ -1090,6 +1091,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   let extendedLegCount = 0
   let matureGivebackExitCount = 0
   let p2ConcentrationDroppedCount = 0
+  let missedEntryLimitCount = 0
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
     coverageGaps.push('INCOMPLETE_PRIOR_HISTORY')
   }
@@ -1145,12 +1147,33 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           coverageGaps.push(`MISSING_ENTRY_BAR:${pending.order.symbol}:m${m}`)
           continue
         }
+        const isLong = pending.order.side === 'LONG'
+        const limitMicros = pending.order.bracketMicros.entryLimitPriceMicros
+        const stopMicros = pending.order.bracketMicros.stopPriceMicros
         const rawEntry = toMicros(bar.open)
-        const entryPriceMicros = applyAdverseSlippage(rawEntry, pending.order.side === 'LONG', input.slippageBps)
+        if ((isLong && rawEntry > limitMicros) || (!isLong && rawEntry < limitMicros)) {
+          missedEntryLimitCount += 1
+          continue
+        }
+        const slipped = applyAdverseSlippage(rawEntry, isLong, input.slippageBps)
+        const entryPriceMicros = isLong
+          ? slipped > limitMicros
+            ? limitMicros
+            : slipped
+          : slipped < limitMicros
+            ? limitMicros
+            : slipped
+        if ((isLong && entryPriceMicros <= stopMicros) || (!isLong && entryPriceMicros >= stopMicros)) {
+          missedEntryLimitCount += 1
+          continue
+        }
+        if (pending.order.tag.startsWith('P2_MID')) {
+          completedP2BasketMinutes.add(pending.signalMinute)
+        }
         openPositions.set(pending.order.symbol, {
           ...pending,
           entryPriceMicros,
-          stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
+          stopPriceMicros: stopMicros,
           peakCompletedCloseMicros: entryPriceMicros,
           exitDeadlineMinute: lastHoldBar(m, pending.order.maxHoldMinutes),
           winnerExtended: false,
@@ -1515,7 +1538,12 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       if (p2EnterOrders.length > 0 && openPositions.size === 0 && pendingEntries.length === 0) {
         const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
         const gateDecision = evaluateV59RollingOpportunityGate(
-          { completedP2Baskets, rqBps, benchmarkAtr10Bps: rqBenchmarkAtr10Bps, signalMinute: m },
+          {
+            completedP2Baskets: completedP2BasketMinutes.size,
+            rqBps,
+            benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
+            signalMinute: m,
+          },
           rollingOpportunityGatePolicy,
         )
         if (!gateDecision.admitted) {
@@ -1541,7 +1569,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       }
     }
 
-    let enteredP2ThisMinute = false
     for (const order of effectiveOrders) {
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
@@ -1621,10 +1648,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       if (shares <= 0n) continue
       pendingEntries.push({ order, signalMinute: m, entryMinute, signalPriceMicros, shares })
       if (p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && isP2Order) p2WindowOccupied = true
-      if (order.tag.startsWith('P2_MID')) enteredP2ThisMinute = true
-    }
-    if (enteredP2ThisMinute) {
-      completedP2Baskets += 1
     }
   }
 
@@ -1658,6 +1681,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     extendedLegCount,
     matureGivebackExitCount,
     p2ConcentrationDroppedCount,
+    missedEntryLimitCount,
     occupiedDecisionMinutes,
     attemptedCandidateKeys,
     ...(rollingOpportunityGatePolicy !== undefined

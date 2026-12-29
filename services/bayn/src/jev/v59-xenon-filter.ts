@@ -364,6 +364,7 @@ export const applyV59BasketHedgePolicy = (input: {
   readonly reconciledFills?: ReadonlySet<string>
   readonly mode?: V59BasketHedgeMode
   readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
+  readonly plannedF1DirNotionalMicros?: bigint
   readonly equityMicros?: bigint
   readonly equityUsd?: number
   readonly minOrderNotionalMicros?: bigint
@@ -499,7 +500,12 @@ export const applyV59BasketHedgePolicy = (input: {
 
     const out: XenonPlannedEnterOrder[] = []
     if (admHedge.length > 0) {
-      const origDirMicros = plannedDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
+      const filteredDirMicros = plannedDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
+      const suppliedDirMicros =
+        input.plannedF1DirNotionalMicros !== undefined && input.plannedF1DirNotionalMicros > 0n
+          ? input.plannedF1DirNotionalMicros
+          : 0n
+      const origDirMicros = suppliedDirMicros > filteredDirMicros ? suppliedDirMicros : filteredDirMicros
       const admDirMicros = admDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
       const ratioNum = admDirMicros < origDirMicros ? admDirMicros : origDirMicros
       for (const ho of admHedge) {

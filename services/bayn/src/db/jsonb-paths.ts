@@ -131,6 +131,8 @@ export const ClosureDocumentPaths = {
   maximumInputAgeMs: ['document', 'plannerInput', 'maximumInputAgeMs'],
   protectionClose: ['document', 'plannerInput', 'protectionClose'],
   protectionCloseProofId: ['document', 'plannerInput', 'protectionClose', 'proofId'],
+  strategySchemaVersion: ['document', 'strategyDecision', 'schemaVersion'],
+  strategyExitReason: ['document', 'strategyDecision', 'reason'],
 } as const satisfies Record<string, JsonbPathSegments>
 
 /** Canonical JSONB paths inside `intraday_candidate_observations.payload`. */

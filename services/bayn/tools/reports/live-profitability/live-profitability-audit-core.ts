@@ -1863,6 +1863,9 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     date: session.date,
     asOf: session.asOf,
     calendar: session.calendar,
+    ...(session.strategyProtocolHashes !== undefined && session.strategyProtocolHashes.length > 0
+      ? { strategyProtocolHashes: [...session.strategyProtocolHashes].sort() }
+      : {}),
     verdict:
       alerts.length > 0 || losses || slippageGate.promotion === 'FAIL'
         ? 'FAIL'

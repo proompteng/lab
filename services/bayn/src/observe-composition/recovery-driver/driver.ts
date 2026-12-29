@@ -1,7 +1,8 @@
-import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
+import { Cause, Effect, Exit, Option, Ref, Result, Semaphore } from 'effect'
 
 import type { AutonomousCycleStartupInput } from '../../app'
-import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
+import { BrokerRead, mutationConsistencyDelayMs } from '../../broker/alpaca/model'
+import { Authority } from '../../execution/contracts'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import {
   CycleDecisionBuildError,
@@ -141,7 +142,17 @@ export const makeRecoveryFirstCycleDriverEffect = (
           : Effect.void,
       ),
     )
-    const observeReconciliationFailure = (error: CycleRunnerError) => {
+    const latestBoundCloseAt = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }): string | undefined =>
+      unfinished?.cycles
+        .filter(mutationBound)
+        .reduce<string | undefined>(
+          (latest, candidate) =>
+            latest === undefined || candidate.window.executionCloseAt > latest
+              ? candidate.window.executionCloseAt
+              : latest,
+          undefined,
+        )
+    const observeReconciliationFailure = (error: CycleRunnerError, activeBoundCloseAt?: string) => {
       const pending = pendingBrokerReconciliation(error)
       if (pending !== undefined)
         return currentUtcInstant.pipe(
@@ -168,12 +179,15 @@ export const makeRecoveryFirstCycleDriverEffect = (
         const observedAt = yield* currentUtcInstant
         yield* timedExitTracker.logObservationMiss(observedAt, reconciliationMissReason(error))
         const closeAt = yield* Ref.get(postExitCloseAt)
-        const remaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
-        const missingPostExitCut = remaining > 0 && isMissingBrokerObservation(error)
-        if (missingPostExitCut) yield* Ref.set(cadence, {})
-        else if (closeAt !== undefined && remaining <= 0) yield* Ref.set(postExitCloseAt, undefined)
+        const postExitRemaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
+        if (closeAt !== undefined && postExitRemaining <= 0) yield* Ref.set(postExitCloseAt, undefined)
+        const boundRemaining =
+          activeBoundCloseAt === undefined ? 0 : Date.parse(activeBoundCloseAt) - Date.parse(observedAt)
+        const remaining = Math.max(postExitRemaining, boundRemaining)
+        const missingActiveCut = remaining > 0 && isMissingBrokerObservation(error)
+        if (missingActiveCut) yield* Ref.set(cadence, {})
         const observation = yield* observeMutationPass(startup, { outcome: 'FAILED', observedAt, error })
-        if (missingPostExitCut)
+        if (missingActiveCut)
           return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs, remaining) }
         // A busy lease failed before preparation began. Wake off the broker's polling cadence
         // and run the full preflight again, preserving the failure until that pass succeeds.
@@ -292,8 +306,8 @@ export const makeRecoveryFirstCycleDriverEffect = (
       }).pipe(
         Effect.flatMap(({ result, nextDelayMs, origin }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
-            Effect.map((observation) => ({
-              observation: retainPositionMarks(
+            Effect.map((observation) => {
+              const retainedObservation = retainPositionMarks(
                 origin !== undefined &&
                   observation.result === 'SUCCESS' &&
                   observation.protectionReleaseCycleId !== undefined &&
@@ -301,10 +315,27 @@ export const makeRecoveryFirstCycleDriverEffect = (
                   ? { ...observation, protectionExitOrigin: origin }
                   : observation,
                 timedWaits,
-              ),
-              result,
-              ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
-            })),
+              )
+              const mergedHeldAdmissionWait =
+                result.outcome === 'RECOVERED' &&
+                result.action === 'WAITING' &&
+                'maximumHoldCycleId' in result &&
+                result.maximumHoldCycleId !== undefined &&
+                retainedObservation.result === 'SUCCESS' &&
+                retainedObservation.positionMarks === undefined &&
+                retainedObservation.readiness?.availableAt !== undefined
+              const finalObservation = mergedHeldAdmissionWait
+                ? (() => {
+                    const { availableAt: _entryAvailableAt, ...readiness } = retainedObservation.readiness!
+                    return { ...retainedObservation, readiness }
+                  })()
+                : retainedObservation
+              return {
+                observation: finalObservation,
+                result,
+                ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
+              }
+            }),
           ),
         ),
       )
@@ -314,6 +345,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
     ) =>
       Effect.gen(function* () {
         const authorityStore = yield* AuthorityGenerationStore
+        const brokerReadOption = yield* Effect.serviceOption(BrokerRead)
         const {
           read: reconcileForAdvance,
           refresh: refreshForAdvance,
@@ -345,7 +377,32 @@ export const makeRecoveryFirstCycleDriverEffect = (
               ),
             ),
           buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
-          buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
+          buildDecisionEvidence: (document) =>
+            verifyDecisionBindingEvidence(input.intradayMarketData, document).pipe(
+              Effect.tap(() => {
+                if (
+                  Option.isNone(brokerReadOption) ||
+                  document.mode !== Authority.Execution ||
+                  !document.dispatchable
+                ) {
+                  return Effect.void
+                }
+                const prefetchAsset = brokerReadOption.value.projection?.prefetchAsset
+                if (prefetchAsset === undefined) return Effect.void
+                const symbols = new Set<string>()
+                for (let index = 0; index < document.targetPlan.intentTargets.length; index++) {
+                  const target = document.targetPlan.intentTargets[index]
+                  if (target === undefined) continue
+                  if (document.deltaRisk[index]?.protection?._tag === 'EquityShortBracket') continue
+                  symbols.add(target.symbol)
+                }
+                if (symbols.size === 0) return Effect.void
+                return Effect.forEach(symbols, (symbol) => prefetchAsset(symbol).pipe(Effect.ignoreCause), {
+                  concurrency: 1,
+                  discard: true,
+                })
+              }),
+            ),
         }
         const timedWaits: RecoveryFirstWaitingCycleResult[] = []
         const result = yield* runMutationPassWithinTimeout(
@@ -376,11 +433,12 @@ export const makeRecoveryFirstCycleDriverEffect = (
         reconcile,
         requirePreflight,
       )
-    const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) =>
-      Ref.set(preflightInterrupt, 'Preflight').pipe(
+    const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) => {
+      const boundCloseAt = latestBoundCloseAt(unfinished)
+      return Ref.set(preflightInterrupt, 'Preflight').pipe(
         Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
         Effect.matchEffect({
-          onFailure: observeReconciliationFailure,
+          onFailure: (error) => observeReconciliationFailure(error, boundCloseAt),
           onSuccess: (preflight) =>
             Ref.set(preflightInterrupt, 'Idle').pipe(
               Effect.andThen(advanceCycle(preflight, unfinished)),
@@ -394,6 +452,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
             ),
         }),
       )
+    }
     const runCycleAdvance = Effect.gen(function* () {
       yield* Ref.set(preflightInterrupt, 'Idle')
       // Preserve cancellationContinuation until confirmation succeeds so failures/timeouts retain lookup confirmation.

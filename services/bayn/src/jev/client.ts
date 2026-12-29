@@ -184,6 +184,12 @@ const pinnedJevClient = (
             const responseHashResult = canonicalHashV1Result(raw)
             const responseHash = Result.isSuccess(responseHashResult) ? responseHashResult.success : undefined
             const decoded = yield* Effect.fromResult(decodeJevResponse(prepared.request, raw)).pipe(
+              Effect.tapError((cause) =>
+                Effect.annotateCurrentSpan({
+                  'jev.contract_error': cause.message,
+                  ...(cause.question === undefined ? {} : { 'jev.contract_error_question': cause.question }),
+                }),
+              ),
               Effect.mapError(
                 (cause) =>
                   new JevError({

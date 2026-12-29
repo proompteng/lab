@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
-import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
+import { Clock, Config, DateTime, Deferred, Effect, Exit, Result, Schema, Semaphore } from 'effect'
+
+import { createBoundedLruMap } from '../../lru'
 
 import { makeFeePageReader, readBrokerSnapshotOnce } from '../../reconciliation/broker-history'
 import {
@@ -14,6 +16,7 @@ import { pendingCashFees } from './activity-fees'
 import { makeSessionMarketCalendarRead } from './calendar-cache'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
 import {
+  AssetReadPurpose,
   OrderClass,
   OrderCollection,
   OrderSide,
@@ -21,6 +24,7 @@ import {
   OrderType,
   SortDirection,
   U128_MAX,
+  type AssetObservation,
   type BrokerHistory,
   type BrokerReadShape,
   type FeeActivity,
@@ -873,6 +877,9 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
   }
 })
 
+const ASSET_AUTH_CACHE_TTL_MS = 10_000
+const ASSET_AUTH_CACHE_MAX_ENTRIES = 64
+
 export const makeProjectedBrokerRead = (
   fresh: BrokerReadShape,
 ): Effect.Effect<BrokerReadShape, never, BrokerObservations> =>
@@ -881,13 +888,77 @@ export const makeProjectedBrokerRead = (
     const calendarCache = yield* makeSessionMarketCalendarRead(fresh.marketCalendar)
     const cached = observations.readState
     const invalidate = calendarCache.invalidate.pipe(Effect.andThen(observations.invalidate.pipe(Effect.orDie)))
+    const assetAuthCache = createBoundedLruMap<
+      string,
+      { readonly result: ReadResult<AssetObservation>; readonly expiresAtMs: number }
+    >(ASSET_AUTH_CACHE_MAX_ENTRIES)
+    const inFlightAssets = new Map<string, Deferred.Deferred<ReadResult<AssetObservation>, BrokerReadError>>()
+
+    const readCachedAsset = (symbol: string): Effect.Effect<ReadResult<AssetObservation> | undefined> =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((nowMs) => {
+          const entry = assetAuthCache.get(symbol)
+          if (entry === undefined) return undefined
+          if (nowMs < entry.expiresAtMs) return entry.result
+          assetAuthCache.delete(symbol)
+          return undefined
+        }),
+      )
+
+    const startAssetFetch = (symbol: string) =>
+      Effect.gen(function* () {
+        const hit = yield* readCachedAsset(symbol)
+        if (hit !== undefined) return { _tag: 'Cached' as const, result: hit }
+        const existing = inFlightAssets.get(symbol)
+        if (existing !== undefined) return { _tag: 'Pending' as const, deferred: existing }
+        const deferred = yield* Deferred.make<ReadResult<AssetObservation>, BrokerReadError>()
+        inFlightAssets.set(symbol, deferred)
+        yield* fresh.assetBySymbol(symbol, AssetReadPurpose.ExecutionAuthorization).pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => {
+            if (Exit.isSuccess(exit)) {
+              return Clock.currentTimeMillis.pipe(
+                Effect.flatMap((completedAtMs) => {
+                  assetAuthCache.set(symbol, {
+                    result: exit.value,
+                    expiresAtMs: completedAtMs + ASSET_AUTH_CACHE_TTL_MS,
+                  })
+                  inFlightAssets.delete(symbol)
+                  return Deferred.succeed(deferred, exit.value)
+                }),
+              )
+            }
+            inFlightAssets.delete(symbol)
+            return Deferred.failCause(deferred, exit.cause)
+          }),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (inFlightAssets.get(symbol) === deferred) inFlightAssets.delete(symbol)
+            }),
+          ),
+          Effect.forkDetach({ startImmediately: true }),
+        )
+        return { _tag: 'Pending' as const, deferred }
+      })
+
+    const assetBySymbol: BrokerReadShape['assetBySymbol'] = (symbol, purpose) =>
+      purpose !== AssetReadPurpose.ExecutionAuthorization
+        ? fresh.assetBySymbol(symbol, purpose)
+        : startAssetFetch(symbol).pipe(
+            Effect.flatMap((state) =>
+              state._tag === 'Cached' ? Effect.succeed(state.result) : Deferred.await(state.deferred),
+            ),
+          )
+
     return {
       ...fresh,
+      assetBySymbol,
       marketCalendar: calendarCache.read,
       projection: {
         healthSnapshot: cached,
         fresh,
         invalidate,
+        prefetchAsset: (symbol) => startAssetFetch(symbol).pipe(Effect.asVoid),
         reconciliationSnapshot: observations.readForReconciliation.pipe(
           Effect.map(({ observation, ...cut }) => ({ snapshot: observation.snapshot, ...cut })),
         ),
