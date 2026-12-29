@@ -83,6 +83,27 @@ const snapshotFields = Object.fromEntries(
 export const BaynFeatureFlagsSchema = Schema.Struct(snapshotFields)
 export type BaynFeatureFlags = typeof BaynFeatureFlagsSchema.Type
 
+// Pin the persisted fields independently of the mutable Flipt catalog. Adding a
+// switch requires an explicit decision about the version of the replay contract.
+export const entryFeatureFlagsVersion = 'bayn.jev-entry-feature-flags.v2' as const
+const recordedEntryFields = {
+  xenonTripleRisk: Schema.Boolean,
+  xenonTightQuoteUnclampedEntry: Schema.Boolean,
+  xenonP2SingleLegPerWindow: Schema.Boolean,
+  xenonStrongRollingGate: Schema.Boolean,
+  xenonRetireRollingEntries: Schema.Boolean,
+  xenonRollingConvictionMode: Schema.Boolean,
+  jevEntryEvidenceDriftGuard: Schema.Boolean,
+  xenonSessionReentryGate: Schema.Boolean,
+  xenonWinnerHoldExtension: Schema.Boolean,
+  xenonMatureGivebackExit: Schema.Boolean,
+} satisfies Record<BaynFeatureFlagField, typeof Schema.Boolean>
+
+export const RecordedEntryFeatureFlagsSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(entryFeatureFlagsVersion),
+  ...recordedEntryFields,
+})
+
 const fieldByFlagKey = new Map<BaynFeatureFlagKey, BaynFeatureFlagField>(
   BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.flagKey, entry.field]),
 )

@@ -15,7 +15,11 @@ import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-polic
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { FillSchema } from '../execution/contracts'
-import { BaynFeatureFlagsSchema, hasEnabledBaynFeatureFlag } from '../feature-flags/catalog'
+import {
+  RecordedEntryFeatureFlagsSchema,
+  entryFeatureFlagsVersion,
+  hasEnabledBaynFeatureFlag,
+} from '../feature-flags/catalog'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import {
@@ -1337,7 +1341,9 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,
       ...(yield* makeChartEntryTargetMaterial(source, selection)),
-      ...(activeFlags === undefined ? {} : { featureFlags: activeFlags }),
+      ...(activeFlags === undefined
+        ? {}
+        : { featureFlags: { ...activeFlags, schemaVersion: entryFeatureFlagsVersion } }),
       ...(recordedSessionFills === undefined ? {} : { sessionFills: recordedSessionFills }),
       ...(recordedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: recordedRoundTrips }),
     }
@@ -1374,7 +1380,7 @@ export const ChartEntryTargetFields = {
   ),
   hftOfiGateDecisions: Schema.optionalKey(Schema.Array(HftOfiGateDecisionSchema)),
   shortLiquidityGateDecisions: Schema.optionalKey(Schema.Array(ShortLiquidityGateDecisionSchema)),
-  featureFlags: Schema.optionalKey(BaynFeatureFlagsSchema),
+  featureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
   sessionFills: Schema.optionalKey(Schema.Array(FillSchema)),
   sessionClosedRoundTrips: Schema.optionalKey(SessionClosedRoundTripsSchema),
   evidence: JevDecisionEvidenceSchema,
