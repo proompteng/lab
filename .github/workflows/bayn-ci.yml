@@ -266,6 +266,7 @@ jobs:
           -u BAYN_ALPACA_SECRET_KEY
           bun test
           tools/multi-account-daily-sleeves/restate-daily-sleeves.test.ts
+          tools/multi-account-daily-sleeves/paper-results.test.ts
           tools/multi-account-daily-sleeves/position-gains.test.ts
           tools/multi-account-daily-sleeves/gain-quotes.test.ts
           tools/reports/scorecard/multi-horizon-scorecard-core.test.ts

@@ -215,6 +215,7 @@ test('daily-scorecard changes require pr-checks and daily-scorecard-tests withou
   )
   const scorecardJob = workflow.jobs['daily-scorecard-tests']
   expect(scorecardJob?.steps?.some((step) => step.run?.includes('restate-daily-sleeves.test.ts'))).toBe(true)
+  expect(scorecardJob?.steps?.some((step) => step.run?.includes('paper-results.test.ts'))).toBe(true)
   expect(scorecardJob?.steps?.some((step) => step.run?.includes('position-gains.test.ts'))).toBe(true)
   expect(scorecardJob?.steps?.some((step) => step.run?.includes('gain-quotes.test.ts'))).toBe(true)
   expect(scorecardJob?.steps?.some((step) => step.run?.includes('-u BAYN_ALPACA_KEY_ID'))).toBe(true)
