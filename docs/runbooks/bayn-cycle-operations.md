@@ -71,9 +71,13 @@ quantity against a fresh broker read. Any contradiction, pending fill or other m
 A sale still requires the normal authority, risk, price, quantity and deadline checks.
 
 A close can leave up to three other protected positions. Verify each original bracket or OCO group, including
-a separate broker read for each held stop absent from the open list. Reserve headroom for ten reads and charge
-four plus two per retained group. The 1.8 second timeout and quota reserve still apply. Incomplete evidence
-requires full broker reconciliation.
+a separate broker read for each held stop absent from the open list. Retained held-stop reads run concurrently
+with the account, open-order and position reads to stay within two HTTP hops. Reserve headroom for ten reads and charge
+four plus two per retained group. The 1.8 second timeout and quota reserve still apply. When a probe returns
+without reserving broker quota because the paired cancellation notification is still in flight, up to two
+subsequent source-event reconciliations re-probe before falling back to full reconciliation. A transient
+`CLOSE_QUOTE_PENDING` wait retains the verified release proof until the next quote wakeup or broker capture.
+Incomplete evidence requires full broker reconciliation.
 
 Recovery revisits the earliest requested protection release first within the session. If that position
 still has shares, keep the other brackets intact for scheduled phase closes, rebalances and early maximum

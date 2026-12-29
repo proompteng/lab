@@ -169,7 +169,7 @@ class IexRelayTest {
     val relay = IexRelay()
     val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
     val initial =
-      """[{"T":"subscription","trades":["NVDA"],"quotes":["AAPL","AMZN","GOOGL","META","MSFT","NVDA","TSLA"],""" +
+      """[{"T":"subscription","trades":["NVDA"],"quotes":["AAPL","AMZN","GOOGL","META","MSFT","NVDA","QQQ"],""" +
         """"bars":${JsonArray(bars.map(::JsonPrimitive))},"corrections":["NVDA"],"cancelErrors":["NVDA"],"statuses":[],"lulds":[]}]"""
     val declined = """[{"T":"error","code":405,"msg":"private"}]"""
 
@@ -179,7 +179,7 @@ class IexRelayTest {
     assertNull(relay.attach(Job()))
     relay.accept(declined)
     assertNull(relay.attach(Job()))
-    for (wrong in listOf(initial.replace("NVDA", "JPM"), initial.replace("IWM", "MS"), initial.replace("TSLA", "BAC"))) {
+    for (wrong in listOf(initial.replace("NVDA", "JPM"), initial.replace("IWM", "MS"), initial.replace("QQQ", "BAC"))) {
       relay.accept(wrong)
       refuse()
       assertNull(relay.attach(Job()))
@@ -199,7 +199,7 @@ class IexRelayTest {
     assertTrue(sub.diagnostic)
     assertEquals(initial, sub.ack.decodeToString())
     val aapl = quote.replace("SPY", "AAPL")
-    val other = quote.replace("SPY", "TSLA")
+    val other = quote.replace("SPY", "QQQ")
     val outsideTrade = trade.replace("NVDA", "AAPL")
     val band = """{"T":"l","S":"NVDA"}"""
     val cancel = """{"T":"x","S":"NVDA"}"""

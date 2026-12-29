@@ -135,6 +135,8 @@ export interface XenonSessionEndInput {
 export interface XenonBarInput {
   readonly rollingEntry?: boolean
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
+  readonly eligibleCandidate?: (symbol: string) => boolean
+  readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
   readonly o0?: readonly (number | null)[]
@@ -255,6 +257,35 @@ const meanFinite = (values: readonly number[]): number => {
 }
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
+
+const selectRankedLegs = <T extends { readonly sym: string }>(
+  ranked: readonly T[],
+  limit: number,
+  eligible?: (symbol: string) => boolean,
+  pinned?: ReadonlySet<string>,
+): T[] => {
+  if (limit <= 0) return []
+  if (eligible === undefined && (pinned === undefined || pinned.size === 0)) return ranked.slice(0, limit)
+  const chosen = new Set<string>()
+  if (pinned !== undefined && pinned.size > 0) {
+    for (const item of ranked) {
+      if (pinned.has(item.sym)) {
+        chosen.add(item.sym)
+        if (chosen.size >= limit) break
+      }
+    }
+  }
+  if (chosen.size < limit) {
+    for (const item of ranked) {
+      if (chosen.has(item.sym)) continue
+      if (eligible === undefined || eligible(item.sym)) {
+        chosen.add(item.sym)
+        if (chosen.size >= limit) break
+      }
+    }
+  }
+  return ranked.filter((item) => chosen.has(item.sym))
+}
 
 const computeMedianReturnBps = (
   c150: readonly number[],
@@ -916,27 +947,45 @@ export class XenonIntradayCorePlanner {
         }
         if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
 
-        const semis = this.rankSemis(cm, valM, atr)
-        const etfs = this.rankEtfs(cm, vm, valM, dv)
-        const chosen: { readonly sym: string; readonly px: number; readonly isEtf: boolean }[] = semis
-          .slice(0, 2)
-          .map((x) => ({ sym: x.sym, px: x.px, isEtf: false }))
-        const topEtf = etfs[0]
-        if (topEtf !== undefined) chosen.push({ sym: topEtf.sym, px: topEtf.px, isEtf: true })
-
+        const rankedSemis = this.rankSemis(cm, valM, atr)
+        const unfilteredSemiSlots = rankedSemis.slice(0, 2)
+        const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
+        const etfs = selectRankedLegs(this.rankEtfs(cm, vm, valM, dv), 1, input.eligibleCandidate, input.pinnedSymbols)
         const budget = 0.96 * this.equityUsd + counter
         let used = 0.0
-        for (const leg of chosen) {
-          const capS = (leg.isEtf ? this.policy.etfCapUsd : this.policy.f1EquityCapUsd) * vsc
+        for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
+          const capS = this.policy.f1EquityCapUsd * vsc
           const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const selected = semis[slot]
+          const leg = selected ?? unfilteredSemiSlots[slot]
+          if (leg === undefined) continue
           const o = this.makeEnterOrder(
             leg.sym,
             dm,
             nU,
             leg.px,
             this.policy.preNoonHoldMinutes,
-            leg.isEtf ? 'F1_DIR_ETF' : 'F1_DIR_SEMI',
-            leg.isEtf ? this.policy.etfStopBps : this.policy.f1StopBps,
+            'F1_DIR_SEMI',
+            this.policy.f1StopBps,
+          )
+          if (o !== null) {
+            // Reserve omitted unfiltered semi slot notional so surviving ETF/batch-colliding plans match legacy sizing.
+            if (selected !== undefined) orders.push(o)
+            used += o.notionalUsd
+          }
+        }
+        const topEtf = etfs[0]
+        if (topEtf !== undefined) {
+          const capS = this.policy.etfCapUsd * vsc
+          const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const o = this.makeEnterOrder(
+            topEtf.sym,
+            dm,
+            nU,
+            topEtf.px,
+            this.policy.preNoonHoldMinutes,
+            'F1_DIR_ETF',
+            this.policy.etfStopBps,
           )
           if (o !== null) {
             orders.push(o)
@@ -1112,7 +1161,12 @@ export class XenonIntradayCorePlanner {
           const remG = Math.max(0.0, 1.75 * this.equityUsd - (domV + oppV))
           const remN = Math.max(0.0, 0.95 * this.equityUsd - (domV - oppV))
           const dv = this.dvol10(nSym)
-          const etfs = this.rankEtfs(cm29, vm, valM, dv).filter((e) => !activeBySym.has(e.sym))
+          const etfs = selectRankedLegs(
+            this.rankEtfs(cm29, vm, valM, dv).filter((e) => !activeBySym.has(e.sym)),
+            1,
+            input.eligibleCandidate,
+            input.pinnedSymbols,
+          )
           const topEtf = etfs[0]
           if (topEtf !== undefined) {
             const qNot = Math.min(this.policy.etfCapUsd, remG, remN)
@@ -1184,11 +1238,17 @@ export class XenonIntradayCorePlanner {
 
       if (Math.abs(rqBps) >= this.policy.p2MidMinReturnBps) {
         const side: 1 | -1 = rqBps > 0.0 ? 1 : -1
-        const semis = this.rankSemis(cm, valM, atr)
+        const rankedSemis = this.rankSemis(cm, valM, atr)
+        const unfilteredSemiSlots = rankedSemis.slice(0, 2)
+        const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
+        const execEtf = selectRankedLegs(etfs, 1, input.eligibleCandidate, input.pinnedSymbols)[0]
         const budget = 0.96 * this.equityUsd
         let used = 0.0
-        for (const s of semis.slice(0, 2)) {
+        for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
           const nU = Math.min(this.policy.p2EquityCapUsd * vsc, budget - used)
+          const selected = semis[slot]
+          const s = selected ?? unfilteredSemiSlots[slot]
+          if (s === undefined) continue
           const o = this.makeEnterOrder(
             s.sym,
             side,
@@ -1199,17 +1259,18 @@ export class XenonIntradayCorePlanner {
             this.policy.p2StopBps,
           )
           if (o !== null) {
-            orders.push(o)
+            // Reserve omitted unfiltered semi slot notional so surviving ETF/batch-colliding plans match legacy sizing.
+            if (selected !== undefined) orders.push(o)
             used += o.notionalUsd
           }
         }
-        if (topEtf !== undefined) {
+        if (execEtf !== undefined) {
           const nU = Math.min(this.policy.etfCapUsd * vsc, budget - used)
           const o = this.makeEnterOrder(
-            topEtf.sym,
+            execEtf.sym,
             side,
             nU,
-            topEtf.px,
+            execEtf.px,
             this.policy.p2MidHoldMinutes,
             'P2_MID_ETF',
             this.policy.etfStopBps,

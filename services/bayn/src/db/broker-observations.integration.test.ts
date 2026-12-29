@@ -4910,6 +4910,99 @@ describePostgres('Durable per-account broker observations', () => {
     }))
 
   test.each([
+    'invalidate',
+    'mutation_events',
+    'jev_be30_commands',
+    'native_protection_cancel_commands',
+    'broker_events',
+    'broker_source_events',
+    'broker_activity_events',
+  ] as const)('isTicketUnfenced matches publish fence condition: %s', async (scenario) =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const cycleId = '2'.repeat(64)
+      const be30IntentId = 'a'.repeat(64)
+      const cancelIntentId = 'b'.repeat(64)
+      const setupAt = utcInstantFromEpochMillis(Date.now() - 10_000)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${setupAt}) ON CONFLICT DO NOTHING`
+      for (const [intentId, clientOrderId] of [
+        [be30IntentId, 'unfenced-be30-client'],
+        [cancelIntentId, 'unfenced-cancel-client'],
+      ] as const) {
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+          decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+          created_at, updated_at
+        ) VALUES (
+          ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+          ${intentId}, ${'4'.repeat(64)}, ${accountId}, ${clientOrderId}, 'NVDA', 'BUY', 'LIMIT',
+          'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${setupAt}::timestamptz, ${setupAt}::timestamptz
+        )`
+      }
+
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.isTicketUnfenced(ticket), `${scenario}: initially unfenced`).toBe(true)
+
+      const at = utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 10)
+      if (scenario === 'invalidate') {
+        yield* store.invalidate
+      } else if (scenario === 'mutation_events') {
+        yield* reserve(sql, '9'.repeat(64), setupAt, at)
+      } else if (scenario === 'jev_be30_commands') {
+        const command = {
+          schemaVersion: 'bayn.jev-be30.v1',
+          intentId: be30IntentId,
+          accountId,
+          requestHash: 'e'.repeat(64),
+          replacementClientOrderId: 'unfenced-be30',
+          stopPriceMicros: '100050000',
+          stopLimitPriceMicros: '100000000',
+          validUntil: utcInstantFromEpochMillis(Date.parse(at) + 5_000),
+          snapshot: { protection: { identity: { brokerOrderId: 'unfenced-stop-1' } } },
+        }
+        yield* sql`INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+          VALUES (${be30IntentId}, ${accountId}, ${'f'.repeat(64)}, ${sql.json(command)}, ${at}::timestamptz)`
+      } else if (scenario === 'native_protection_cancel_commands') {
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+          VALUES (${cancelIntentId}, ${accountId}, 'unfenced-cancel-stop', ${ticket.startedAt}::timestamptz + interval '10 milliseconds', false)`
+      } else if (scenario === 'broker_events') {
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
+              source_event_id, source_sequence, occurred_at, observed_at)
+              VALUES (${'7'.repeat(64)}, 'bayn.paper-broker-event.v1', ${'7'.repeat(64)}, 'FILL', 'ALPACA',
+              ${accountId}, 'unfenced-fill', 1, ${at}, ${at})`
+            yield* sql`INSERT INTO fills (event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+              symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp)
+              VALUES (${'7'.repeat(64)}, ${accountId}, 'bayn.fill.v2', 'unfenced-fill', 'unfenced-order', 'unfenced-client',
+              'NVDA', 'BUY', '1000000000', '100000000000', '0', ${at.replace('Z', '000000Z')})`
+          }),
+        )
+      } else if (scenario === 'broker_source_events') {
+        yield* sql`INSERT INTO broker_source_events (account_id, event_id, source_revision, received_at, recorded_at, event_kind)
+          VALUES (${accountId}, ${'8'.repeat(64)}, ${revision}, ${at}::timestamptz, clock_timestamp() + interval '10 milliseconds', 'LEGACY_RECEIPT')`
+      } else {
+        const act = activityEvent(19, 19, 'fill')
+        yield* sql`INSERT INTO broker_activity_events (
+          account_id, source_event_id, transport_event_id, source_event_hash, source_revision,
+          ref_id, previous_ref_id, activity_type, session_id, request_id, received_at, recorded_at, activity_json
+        ) VALUES (
+          ${accountId}, ${act.sourceEventId}, ${act.eventId}, ${act.contentHash}, ${revision},
+          ${act.refId}, NULL, ${act.activityType}, ${act.session.sessionId}, ${act.session.requestId},
+          ${act.receivedAt}::timestamptz, clock_timestamp() + interval '10 milliseconds', ${act.activityJson}
+        )`
+      }
+
+      expect(yield* store.isTicketUnfenced(ticket), `${scenario}: fenced after event`).toBe(false)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0), `${scenario}: publish rejected`).toBeUndefined()
+      yield* store.failed(ticket, 0)
+    }),
+  )
+
+  test.each([
     'terminal-submit-accepted',
     'exempt-recovery-plus-non-exempt-mutation',
     'partial-fill-and-recovery-during-poll',

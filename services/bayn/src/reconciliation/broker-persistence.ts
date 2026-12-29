@@ -70,6 +70,9 @@ const makePassResult = (
     orders: decision.snapshot.orders,
     fills: decision.snapshot.fills,
     sessionDate: accountTradingDate(decision.snapshot.reconciledAt),
+    ...(persisted.protectiveStopIntentIds !== undefined && persisted.protectiveStopIntentIds.length > 0
+      ? { protectiveStopIntentIds: persisted.protectiveStopIntentIds }
+      : {}),
   })
   return {
     report,

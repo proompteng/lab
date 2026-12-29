@@ -7,6 +7,7 @@ import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { checkPinnedChartPngRuntime } from '@/src/jev/chart-runtime'
 import {
   JevPositionMarkSchema,
   JevProtectionExitOriginSchema,
@@ -106,10 +107,14 @@ import {
 import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 // A different deflate implementation changes chart bytes and leaves verified trades unattributed.
-export const auditRuntimeIssue =
-  process.versions['bun'] !== undefined || process.config.variables['node_shared_zlib'] !== true
+export const auditRuntimeIssue = (): string | null => {
+  const probe = checkPinnedChartPngRuntime()
+  if (Result.isFailure(probe)) return probe.failure.message
+  const { runtime } = probe.success
+  return runtime.bun !== undefined || runtime.sharedZlib !== true
     ? 'Run the database audit with Bayn’s pinned Nix Node and shared zlib to verify production chart receipts.'
     : null
+}
 
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
@@ -1578,6 +1583,7 @@ const readDecisions = (
         decisions,
         v53ExitPlans,
         strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
+        strategyProtocols: [...protocols].sort(),
         nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
       }
     }),
@@ -1901,6 +1907,7 @@ const readSession = (
     exits,
     unverifiedDecisions,
     entryBindings,
+    strategyProtocols,
   }: Effect.Success<ReturnType<typeof readDecisions>>,
 ) =>
   Effect.gen(function* () {
@@ -2164,6 +2171,7 @@ const readSession = (
       pendingFees: fees?.pendingFees ?? 0,
       missingFillEvents: missing.count,
       unverifiedDecisions,
+      ...(strategyProtocols.length > 0 ? { strategyProtocolHashes: strategyProtocols } : {}),
     }
   })
 

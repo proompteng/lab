@@ -63,6 +63,7 @@ export type XenonGraceMinutes = 0 | 2
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
+  readonly eligibleCandidate?: (symbol: string) => boolean
   readonly rollingOpportunityGate?: {
     readonly completedP2Baskets: number
     readonly policy?: V59RollingOpportunityGatePolicy
@@ -263,6 +264,15 @@ const evaluateXenonPlan = (
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
+  const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
+  const pinnedSymbols = hasEligibilityFilter && xenonFilledSymbols.length > 0 ? new Set(xenonFilledSymbols) : undefined
+  const executionEligibility =
+    options?.eligibleCandidate === undefined && pinnedSymbols === undefined
+      ? {}
+      : {
+          ...(options?.eligibleCandidate === undefined ? {} : { eligibleCandidate: options.eligibleCandidate }),
+          ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+        }
   if (phaseTwo) {
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
@@ -273,6 +283,7 @@ const evaluateXenonPlan = (
       c150,
       val150,
       rollingEntry,
+      ...executionEligibility,
     })
     if (
       rollingEntry &&
@@ -287,6 +298,7 @@ const evaluateXenonPlan = (
           completedP2Baskets: options.rollingOpportunityGate.completedP2Baskets,
           rqBps,
           benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
+          signalMinute: originatingMinute,
         },
         options.rollingOpportunityGate.policy,
       )
@@ -309,6 +321,7 @@ const evaluateXenonPlan = (
       ...(originatingMinute === 1 && options?.eligibleF1Hedge !== undefined
         ? { eligibleF1Hedge: options.eligibleF1Hedge }
         : {}),
+      ...(originatingMinute === 1 ? executionEligibility : {}),
     })
     bar0ScArray = planner.exportSessionState().bar0Sc
     if (originatingMinute === 1) {
@@ -347,7 +360,13 @@ const evaluateXenonPlan = (
       })
       const cur29 = current(29)
       if (graceMinutes === 0 && xenonFilledSymbols.length === 0) {
-        fullOriginatingOrders = planner.onBar(29, { ...opening, ...cur29, positions, closes0to29 })
+        fullOriginatingOrders = planner.onBar(29, {
+          ...opening,
+          ...cur29,
+          positions,
+          closes0to29,
+          ...executionEligibility,
+        })
         orders = fullOriginatingOrders
       } else {
         const filledSet = new Set(xenonFilledSymbols)
@@ -364,7 +383,13 @@ const evaluateXenonPlan = (
             fullOriginatingOrders = []
             orders = []
           } else {
-            const planned = planner.onBar(29, { ...opening, ...cur29, positions: preWindowPositions, closes0to29 })
+            const planned = planner.onBar(29, {
+              ...opening,
+              ...cur29,
+              positions: preWindowPositions,
+              closes0to29,
+              ...executionEligibility,
+            })
             const reconciled = filledPositions.every((position) =>
               planned.some(
                 (order) => order.action === 'ENTER' && order.symbol === position.symbol && order.side === position.side,

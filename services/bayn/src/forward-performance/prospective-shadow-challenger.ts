@@ -134,6 +134,7 @@ export interface SelfLearningSignal {
     | 'LATENCY_BUDGET_BREACH'
     | 'TAG_NEGATIVE_EXPECTANCY_WATCH'
     | 'XENON_REPLAY_DIVERGENCE'
+    | 'XENON_COVERAGE_BOTTLENECK'
     | 'CHALLENGER_CONCENTRATION'
     | 'CHALLENGER_OUTPERFORMANCE_SIGNAL'
   readonly severity: SelfLearningSeverity
@@ -523,6 +524,25 @@ export const buildSelfLearningFeedbackReceipt = (input: {
   }
 
   for (const parity of input.xenonParityReceipts ?? []) {
+    if (parity.status === 'INCOMPLETE' && parity.coverageGaps.length > 0) {
+      const attr = parity.gapAttribution
+      const topSymbolText =
+        attr.topSymbols.length === 0
+          ? ''
+          : ` Top symbols: ${attr.topSymbols.map((s) => `${s.symbol}(${s.count})`).join(', ')}.`
+      const severity: SelfLearningSeverity =
+        attr.primaryBottleneck === 'LIVE_EVIDENCE' || attr.primaryBottleneck === 'PRIOR_HISTORY'
+          ? 'ACTION_REQUIRED'
+          : 'WATCH'
+      signals.push({
+        code: 'XENON_COVERAGE_BOTTLENECK',
+        severity,
+        subject: `${parity.sessionDate}:${attr.primaryBottleneck}`,
+        observedValue: parity.coverageGaps.length,
+        threshold: 0,
+        recommendation: `Parity INCOMPLETE (${parity.marketDataCoverage.signal.feed}->${parity.marketDataCoverage.execution.feed} feeds); primary bottleneck ${attr.primaryBottleneck}.${topSymbolText}`,
+      })
+    }
     const missedRatio = parity.theoreticalLegCount > 0 ? parity.missedLegCount / parity.theoreticalLegCount : 0
     if (parity.extraLiveLegCount > 0 || missedRatio >= 0.25) {
       signals.push({

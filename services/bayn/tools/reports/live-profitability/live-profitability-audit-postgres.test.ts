@@ -239,6 +239,7 @@ test.each([
       const evidence = Result.getOrThrow(decodeAuditInput(input))
       expect(clocks.get(date)?.decisions.get(document.orderedIntentIds[0]!)).toBe(document.createdAt)
       expect(clocks.get(date)?.strategyProtocol).toBe(document.bindings.strategyProtocolHash)
+      expect(evidence.sessions[0]?.strategyProtocolHashes).toEqual([document.bindings.strategyProtocolHash])
       const levels = target.exitPolicy.plans[leg.symbol]!.levels
       expect(clocks.get(date)?.v53ExitPlans.get(document.orderedIntentIds[0]!)).toEqual(
         sleeve === 'JEV_V53'
@@ -321,7 +322,9 @@ test('samples distinct protocols across NO_TRADE cycles and returns null strateg
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
     ),
   )
-  const { clocks } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const { input, clocks } = await Effect.runPromise(
+    readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox),
+  )
   expect(cycleQueries.length).toBeGreaterThanOrEqual(2)
   for (const query of cycleQueries) {
     expect(query).toContain('DISTINCT ON (c.strategy_protocol_hash)')
@@ -329,6 +332,9 @@ test('samples distinct protocols across NO_TRADE cycles and returns null strateg
   }
   expect(firstDoc.bindings.strategyProtocolHash).not.toBe(secondDoc.bindings.strategyProtocolHash)
   expect(clocks.get(date)?.strategyProtocol).toBeNull()
+  expect(input.sessions[0]?.strategyProtocolHashes).toEqual(
+    [firstDoc.bindings.strategyProtocolHash, secondDoc.bindings.strategyProtocolHash].sort(),
+  )
 })
 
 test('measures timed and regular-close fills against separate benchmarks when a replan reuses the strategy hash', async () => {
@@ -848,6 +854,7 @@ test('retained Jev marks use the existing controller page and cannot affect the 
     { ...pass, positionMarks: [] },
     { ...pass, positionMarks: [tick, tick] },
     { ...pass, positionMarks: [{ ...tick, priceMicros: '100000001' }] },
+    { ...pass, positionMarks: [{ ...tick, oppositePriceMicros: '99999999' }] },
     { ...pass, positionMarks: [{ ...tick, displayedShares: 0 }] },
     { ...pass, positionMarks: [{ ...tick, ingestedAt: `${date}T15:01:00.999000001Z` }] },
     { ...pass, positionMarks: [{ ...tick, eventAt: `${date}T04:59:59.999999999Z` }] },

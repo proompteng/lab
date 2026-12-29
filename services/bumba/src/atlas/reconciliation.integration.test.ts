@@ -1058,6 +1058,13 @@ integrationTest(
     expect(notes).toEqual([fixture.older, fixture.indexed])
     const rows = await db`SELECT metadata FROM atlas.repositories WHERE name = ${fixture.repository};`
     expect(rows[0].metadata).toEqual(fixture.metadata)
+    expect(
+      Bun.spawnSync(['git', 'config', '--get', 'remote.origin.promisor'], { cwd: checkout, stdout: 'pipe' }).exitCode,
+    ).not.toBe(0)
+    expect(
+      Bun.spawnSync(['git', 'config', '--get', 'remote.origin.partialclonefilter'], { cwd: checkout, stdout: 'pipe' })
+        .exitCode,
+    ).not.toBe(0)
   },
   30_000,
 )

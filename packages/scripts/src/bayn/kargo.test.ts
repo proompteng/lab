@@ -169,7 +169,8 @@ test('discovers only immutable main-published Bayn images with matching source a
   )
   const warehouse = warehouses.find((document) => document.getIn(['metadata', 'name']) === 'bayn')?.toJSON()
   expect(build.on.push.branches).toEqual(['main'])
-  expect(build.concurrency['cancel-in-progress']).toBe(false)
+  expect(build.concurrency).toBeUndefined()
+  expect(build.jobs['publish-cohort'].concurrency['cancel-in-progress']).toBe(false)
   expect(build.jobs.image.with).toMatchObject({
     publish_index: false,
     publish_kargo_tag: false,

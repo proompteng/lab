@@ -120,6 +120,7 @@ export const TradeAnchoredEntryPolicyV2Schema = Schema.Struct({
   minimumPrior1mVolumeSharesForBypass: PositiveIntegerSchema,
   maximumEntryLimitOffsetBps: OffsetBpsSchema,
   minimumEffectiveStopDistanceBps: MinimumStopDistanceBpsSchema,
+  clampTightQuoteToDisplayedTouch: Schema.optionalKey(Schema.Boolean),
 }).check(
   Schema.makeFilter((policy) => {
     const issues: Schema.FilterIssue[] = []
@@ -640,8 +641,21 @@ const computeTradeAnchoredEntryLimit = (
   ask: bigint,
   anchor: bigint,
   policy: AnyTradeAnchoredEntryPolicy,
+  wideIexSpread: boolean,
 ): { readonly entryLimit: bigint; readonly clampedToDisplayedQuote: boolean } => {
   const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
+  if (isTradeAnchoredEntryPolicyV2(policy) && policy.clampTightQuoteToDisplayedTouch === false && !wideIexSpread) {
+    if (side === TradeAnchoredEntrySide.Long) {
+      return {
+        entryLimit: quantizeInstrumentPriceMicros(symbol, (ask * (BPS + offsetBps)) / BPS, 'DOWN'),
+        clampedToDisplayedQuote: false,
+      }
+    }
+    return {
+      entryLimit: quantizeInstrumentPriceMicros(symbol, (bid * (BPS - offsetBps) + BPS - 1n) / BPS, 'UP'),
+      clampedToDisplayedQuote: false,
+    }
+  }
   if (side === TradeAnchoredEntrySide.Long) {
     const rawLimit = (anchor * (BPS + offsetBps)) / BPS
     const quantizedLimit = quantizeInstrumentPriceMicros(symbol, rawLimit, 'UP')
@@ -751,6 +765,7 @@ const evaluateDecoded = (
     ask,
     anchor,
     policy,
+    wideIexSpread,
   )
 
   if (entryLimit <= 0n) {
@@ -832,9 +847,17 @@ export const prepareTradeAnchoredBracketEvaluator = (input: {
     }
     return () => failed
   }
-  const { bid, ask, anchor } = preBracket
+  const { bid, ask, anchor, wideIexSpread } = preBracket
   const anchorPriceMicros = anchor.toString()
-  const { entryLimit } = computeTradeAnchoredEntryLimit(observation.symbol, input.side, bid, ask, anchor, policy)
+  const { entryLimit } = computeTradeAnchoredEntryLimit(
+    observation.symbol,
+    input.side,
+    bid,
+    ask,
+    anchor,
+    policy,
+    wideIexSpread,
+  )
   if (entryLimit <= 0n) {
     return (stop: bigint, takeProfit: bigint) => {
       const validBracketOrder =

@@ -516,7 +516,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             writerFence: fence,
             persistedCapitalGrants,
             readFinalExecutionRiskContext: (observedAt) =>
-              readFinalExecutionRiskContext(sql, identity.accountId, observedAt, input.openingRisk?.peakEquityMicros),
+              readFinalExecutionRiskContext(sql, identity.accountId, observedAt, input.openingRisk),
             readProtectionSubmit: (intentId, proofId) =>
               readProtectionSubmit(intentId, proofId, 'transmission').pipe(
                 Effect.provideService(PgClient.PgClient, sql),

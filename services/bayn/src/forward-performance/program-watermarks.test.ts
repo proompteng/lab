@@ -1,6 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { ClickhouseClient } from '@effect/sql-clickhouse'
-import { Cause, Deferred, Effect, Exit, Fiber, Option, Result } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, ManagedRuntime, Option, Result } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import type { ForwardPerformanceIntradayMarketVolumeRequest } from './model'
@@ -11,7 +11,7 @@ import {
 } from './intraday-cycle.test-support'
 import { intradayPerformanceDecisionRequest, intradayPerformanceSessionQuery } from './intraday-volume'
 import { ForwardPerformanceMarketVolumeError, readForwardPerformanceMarketVolumeWithClient } from './program'
-import { ReportVerificationLive } from './verification'
+import { ReportVerificationLive, type ReportVerification } from './verification'
 
 const config = { operationTimeoutMs: 30_000 } as Parameters<typeof readForwardPerformanceMarketVolumeWithClient>[0]
 type Fixture = ReturnType<typeof makeIntradayPerformanceFixture>
@@ -59,14 +59,6 @@ const client = (
   }) as unknown as ClickhouseClient.ClickhouseClient
 }
 
-const report = (workers: boolean, fixtures: readonly Fixture[], sql: ClickhouseClient.ClickhouseClient) => {
-  const read = readForwardPerformanceMarketVolumeWithClient(
-    config,
-    fixtures.map(({ request }) => request),
-  ).pipe(Effect.provideService(ClickhouseClient.ClickhouseClient, sql))
-  return workers ? read.pipe(Effect.provide(ReportVerificationLive)) : read
-}
-
 const fixtureReader = (fixtures: readonly Fixture[], counts: { watermarks: number; bars: number }) =>
   client((kind, parameters) =>
     Effect.sync(() => {
@@ -83,6 +75,33 @@ const fixtureReader = (fixtures: readonly Fixture[], counts: { watermarks: numbe
   )
 
 describe.each([false, true])('report-local watermark capture (native workers: %s)', (workers) => {
+  let verificationRuntime: ManagedRuntime.ManagedRuntime<ReportVerification, never> | undefined
+  beforeAll(async () => {
+    if (workers) {
+      verificationRuntime = ManagedRuntime.make(ReportVerificationLive)
+      await verificationRuntime.runPromise(Effect.void)
+    }
+  })
+  afterAll(async () => {
+    if (verificationRuntime !== undefined) {
+      await verificationRuntime.dispose()
+      verificationRuntime = undefined
+    }
+  })
+  const run = (fixtures: readonly Fixture[], sql: ClickhouseClient.ClickhouseClient) =>
+    readForwardPerformanceMarketVolumeWithClient(
+      config,
+      fixtures.map(({ request }) => request),
+    ).pipe(Effect.provideService(ClickhouseClient.ClickhouseClient, sql))
+  const exec = <A, E>(eff: Effect.Effect<A, E, ReportVerification>) =>
+    verificationRuntime === undefined
+      ? Effect.runPromise(eff as Effect.Effect<A, E, never>)
+      : verificationRuntime.runPromise(eff)
+  const execExit = <A, E>(eff: Effect.Effect<A, E, ReportVerification>) =>
+    verificationRuntime === undefined
+      ? Effect.runPromiseExit(eff as Effect.Effect<A, E, never>)
+      : verificationRuntime.runPromiseExit(eff)
+
   test.each([
     makeIntradayPerformanceFixture,
     makeStreamingPerformanceFixture,
@@ -90,15 +109,15 @@ describe.each([false, true])('report-local watermark capture (native workers: %s
   ])('shares one capture between symbols without sharing their bar reads: %p', async (makeFixture) => {
     const fixtures = pair(makeFixture())
     const counts = { watermarks: 0, bars: 0 }
-    const read = report(workers, fixtures, fixtureReader(fixtures, counts))
-    const evidence = await Effect.runPromise(read)
+    const read = run(fixtures, fixtureReader(fixtures, counts))
+    const evidence = await exec(read)
     expect(counts).toEqual({ watermarks: 1, bars: 2 })
     expect(evidence.map(({ symbol }) => symbol).toSorted()).toEqual(
       fixtures.map(({ request }) => request.symbol).toSorted(),
     )
     expect(evidence.every(({ quantityAtoms }) => quantityAtoms === '39000000000000')).toBe(true)
     // Re-running the same Effect must capture a fresh report cut through the same client.
-    expect(await Effect.runPromise(read)).toEqual(evidence)
+    expect(await exec(read)).toEqual(evidence)
     expect(counts).toEqual({ watermarks: 2, bars: 4 })
   })
 
@@ -160,7 +179,7 @@ describe.each([false, true])('report-local watermark capture (native workers: %s
           query === 'bars' ? [] : rawWatermarks(parameters.includes(archive.sourceTopics.bars) ? second : first),
         )
       })
-      expect(await Effect.runPromise(report(workers, fixtures, sql))).toEqual([])
+      expect(await exec(run(fixtures, sql))).toEqual([])
       expect(counts).toEqual({ watermarks: 2, bars: 2 })
     },
   )
@@ -184,9 +203,7 @@ describe.each([false, true])('report-local watermark capture (native workers: %s
     const changed = { ...hashed, snapshotId: Result.getOrThrow(canonicalHashV1Result(hashed)) }
     const request = { ...second.request, decisionManifest: changed, decisionSnapshotId: changed.snapshotId }
     const counts = { watermarks: 0, bars: 0 }
-    const exit = await Effect.runPromiseExit(
-      report(workers, [first, { ...second, request }], fixtureReader(fixtures, counts)),
-    )
+    const exit = await execExit(run([first, { ...second, request }], fixtureReader(fixtures, counts)))
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) {
       const error = Cause.findErrorOption(exit.cause)
@@ -207,7 +224,7 @@ describe.each([false, true])('report-local watermark capture (native workers: %s
       let active = 0
       let finalized = 0
       let bars = 0
-      const exit = await Effect.runPromise(
+      const exit = await exec(
         Effect.gen(function* () {
           const started = yield* Deferred.make<void>()
           const release = yield* Deferred.make<void>()
@@ -235,7 +252,7 @@ describe.each([false, true])('report-local watermark capture (native workers: %s
                   ),
                 ),
           )
-          const fiber = yield* report(workers, fixtures, sql).pipe(Effect.forkChild)
+          const fiber = yield* run(fixtures, sql).pipe(Effect.forkChild)
           yield* Deferred.await(started)
           yield* Effect.yieldNow
           yield* Effect.yieldNow

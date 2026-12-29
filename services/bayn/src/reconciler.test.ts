@@ -60,7 +60,10 @@ import {
 } from './reconciliation/broker-history'
 import { decideAccountBaseline } from './reconciliation/broker-normalization'
 import { normalizeTimestamp } from './reconciliation/broker-reconciler-model'
-import { reconciliationObservationCut } from './reconciliation/broker-reconciler-program'
+import {
+  reconciliationLastEquityMicros,
+  reconciliationObservationCut,
+} from './reconciliation/broker-reconciler-program'
 import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -944,7 +947,10 @@ describe('execution reconciliation loop', () => {
           }
       const fresh = emptyRead()
       const stable = {
-        account: { value: account, evidence: evidence('projected-account') },
+        account: {
+          value: { ...account, lastEquityMicros: '1234567890' },
+          evidence: evidence('projected-account'),
+        },
         positions: { value: [], evidence: evidence('projected-positions') },
         history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
       }
@@ -971,6 +977,7 @@ describe('execution reconciliation loop', () => {
       const result = await Effect.runPromise(provide(read, store))
       expect(completions).toBe(accountingExact ? 1 : 0)
       expect(reconciliationObservationCut(result)).toBe(cut)
+      expect(reconciliationLastEquityMicros(result)).toBe('1234567890')
       expect(Result.isSuccess(canonicalHashV1Result(result))).toBe(true)
     },
   )
@@ -2084,17 +2091,25 @@ describe('cursor-hint parallel order pagination', () => {
     const read: BrokerReadShape = {
       ...emptyRead(),
       orders: (query = {}) =>
-        Effect.gen(function* () {
-          stats.inFlight += 1
-          stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight)
-          stats.requestedUntils.push(query.until)
-          if (delayMs > 0) yield* Effect.sleep(delayMs)
-          const rows = getOrders()
-            .filter((row) => query.until === undefined || (row.submittedAt ?? '') < query.until)
-            .slice(0, query.limit ?? 500)
-          stats.inFlight -= 1
-          return { value: rows, evidence: evidence(`orders-${stats.requestedUntils.length}`) }
-        }),
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            stats.inFlight += 1
+            stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight)
+            stats.requestedUntils.push(query.until)
+          }),
+          () =>
+            Effect.gen(function* () {
+              if (delayMs > 0) yield* Effect.sleep(delayMs)
+              const rows = getOrders()
+                .filter((row) => query.until === undefined || (row.submittedAt ?? '') < query.until)
+                .slice(0, query.limit ?? 500)
+              return { value: rows, evidence: evidence(`orders-${stats.requestedUntils.length}`) }
+            }),
+          () =>
+            Effect.sync(() => {
+              stats.inFlight -= 1
+            }),
+        ),
     }
     return { read, stats }
   }
@@ -2139,9 +2154,9 @@ describe('cursor-hint parallel order pagination', () => {
     expect(stats.requestedUntils).toHaveLength(10)
   })
 
-  test('issues zero speculative requests when page 0 boundary shifts, then parallelizes after-cut', async () => {
+  test('reuses stable head anchors when page 0 shifts by 1 or 50 orders, and re-anchors cleanly past headroom', async () => {
     const initialOrders = makeOrderList(2_100)
-    let activeOrders = initialOrders
+    let activeOrders: readonly BrokerOrder[] = initialOrders
     const { read, stats } = makePaginatedRead(() => activeOrders, 50)
     const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
       Effect.runPromise(
@@ -2160,36 +2175,69 @@ describe('cursor-hint parallel order pagination', () => {
     )
 
     const original = hints.orders
-    const newestOrder: BrokerOrder = {
-      ...initialOrders[0],
-      brokerOrderId: 'ord-newest',
-      clientOrderId: 'client-ord-newest',
-      createdAt: '2026-12-10T21:05:00.000Z',
-      submittedAt: '2026-12-10T21:05:00.000Z',
-      observedAt: '2026-12-10T21:05:00.000Z',
-    }
-    activeOrders = [newestOrder, ...initialOrders]
-    stats.reset()
+    const makePrepended = (count: number): readonly BrokerOrder[] => [
+      ...Array.from({ length: count }, (_, idx) => {
+        const at = new Date(Date.parse('2026-12-10T21:05:00.000Z') + (count - idx) * 1_000).toISOString()
+        return {
+          ...initialOrders[0],
+          brokerOrderId: `ord-newest-${count}-${idx}`,
+          clientOrderId: `client-ord-newest-${count}-${idx}`,
+          createdAt: at,
+          submittedAt: at,
+          observedAt: at,
+        }
+      }),
+      ...initialOrders,
+    ]
 
-    const shifted = await runWithClock(
+    // +1 new order: anchor[0] stays valid, both `before` and `after` run in 1 concurrent wave (0 wasted calls).
+    activeOrders = makePrepended(1)
+    stats.reset()
+    const shifted1 = await runWithClock(
       TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
         Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, hints)),
       ),
     )
-    expect(shifted.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+    expect(shifted1.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      activeOrders.map((order) => order.brokerOrderId),
+    )
+    expect(hints.orders).toEqual(original)
+    expect(stats.requestedUntils).toHaveLength(10)
+    expect(stats.maxInFlight).toBe(5)
+
+    // +50 new orders (still within 80-order headroom): anchor[0] still splices with zero gaps/duplicates.
+    activeOrders = makePrepended(50)
+    stats.reset()
+    const shifted50 = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, hints)),
+      ),
+    )
+    expect(shifted50.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      activeOrders.map((order) => order.brokerOrderId),
+    )
+    expect(hints.orders).toEqual(original)
+    expect(stats.requestedUntils).toHaveLength(10)
+    expect(stats.maxInFlight).toBe(5)
+
+    // +100 new orders (exceeds 80-order headroom): safely falls back, re-anchors, and parallelizes `after`.
+    activeOrders = makePrepended(100)
+    stats.reset()
+    const shifted100 = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, hints)),
+      ),
+    )
+    expect(shifted100.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
       activeOrders.map((order) => order.brokerOrderId),
     )
     expect(hints.orders[0]).not.toBe(original[0])
-    // Exact 5 pages for before + 5 pages for after = 10 total requests (0 wasted speculative calls).
-    expect(stats.requestedUntils).toHaveLength(10)
-    expect(stats.requestedUntils).not.toContain(original[0])
-    // `after` still ran concurrently using `before`'s newly discovered cursors.
     expect(stats.maxInFlight).toBe(5)
   })
 
   test('falls back sequentially on mid-list cursor divergence and tail continuation beyond hint length', async () => {
     const initialOrders = makeOrderList(2_100)
-    let activeOrders = initialOrders
+    let activeOrders: readonly BrokerOrder[] = initialOrders
     const { read } = makePaginatedRead(() => activeOrders)
 
     const hints = { orders: [] as readonly string[] }

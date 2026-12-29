@@ -51,7 +51,10 @@ export const selectFundedXenonBasket = (
   capacity: Capacity,
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
   lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
-  options?: { readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy },
+  options?: {
+    readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
+    readonly plannedF1DirNotionalMicros?: bigint
+  },
 ) =>
   Result.gen(function* () {
     const { equityMicros, heldSymbols } = capacity
@@ -81,6 +84,10 @@ export const selectFundedXenonBasket = (
           if (held !== order.side || !filledSet.has(symbol)) return { entryPlanRejections, selected: [] }
           continue
         }
+      } else if (held !== undefined && held !== order.side) {
+        // Opposite-side open position cannot be entered and must not occupy a basket slot.
+        entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+        continue
       } else if (filledSet.has(symbol) || held === order.side) {
         // Retained protocols ranked held legs as perfect scores.
         decisionsBySymbol[symbol] = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
@@ -118,12 +125,27 @@ export const selectFundedXenonBasket = (
               .map((order) => order.symbol),
           )
         : undefined
+    const fullOriginatingEnters = plan.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
+    const isF1Plan = fullOriginatingEnters.some((order) => order.tag.startsWith('F1_'))
+    const filteredF1DirNotionalMicros = isF1Plan
+      ? fullOriginatingEnters
+          .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
+          .reduce((sum, order) => sum + order.notionalMicros, 0n)
+      : undefined
+    const suppliedF1DirNotionalMicros = options?.plannedF1DirNotionalMicros
+    const plannedF1DirNotionalMicros =
+      filteredF1DirNotionalMicros !== undefined
+        ? suppliedF1DirNotionalMicros !== undefined && suppliedF1DirNotionalMicros > filteredF1DirNotionalMicros
+          ? suppliedF1DirNotionalMicros
+          : filteredF1DirNotionalMicros
+        : undefined
     const selectBasket = () =>
       applyV59BasketHedgePolicy({
         orders,
         decisionsBySymbol,
         mode: 'STRICT_HEDGE_PRESERVING',
         equityMicros,
+        ...(isF1Plan && plannedF1DirNotionalMicros !== undefined ? { plannedF1DirNotionalMicros } : {}),
         ...(p2ConcentrationPolicy === undefined ? {} : { p2ConcentrationPolicy }),
         ...(reconciled
           ? { reconciledFills: filledSet }

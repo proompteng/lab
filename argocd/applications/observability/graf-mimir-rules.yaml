@@ -47,7 +47,15 @@ data:
             annotations:
               summary: Retained Bayn research attempts lack verified prices
               description: >-
-                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }}
+                (missing_allocation: {{ with query `max(bayn_research_unpriced_by_reason{reason="missing_allocation"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                incomplete: {{ with query `max(bayn_research_unpriced_by_reason{reason="incomplete"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                unexplained: {{ with query `max(bayn_research_unpriced_by_reason{reason="unexplained"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                active: {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical: {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }});
+                verified priced attempts: active {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                newest unpriced timestamp: {{ with query "max(bayn_research_last_unpriced_timestamp_seconds)" }}{{ . | first | value | printf "%.0f" }}{{ else }}unavailable{{ end }};
                 ambiguous claims: {{ with query "max(bayn_research_ambiguous_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
                 oldest pending priced expense: {{ with query "max(bayn_research_oldest_pending_expense_seconds)" }}{{ . | first | value }}{{ else }}unavailable{{ end }} seconds.
                 Unpriced evidence can be historical and is not an expense-projection backlog. Unknown costs prevent a fully costed comparison; inspect immutable run allocation and receipt evidence before any recovery.
@@ -55,6 +63,7 @@ data:
           - alert: BaynResearchCostCoverageDegraded
             expr: |
               max(bayn_research_unpriced_attempts) > min_over_time((max(bayn_research_unpriced_attempts))[1h:])
+              or max(bayn_research_unpriced_by_reason{reason="unexplained"}) > 0
               or max(bayn_research_ambiguous_attempts) > 0
               or max(bayn_research_oldest_pending_expense_seconds) > 300
             for: 10m
@@ -66,10 +75,18 @@ data:
             annotations:
               summary: Bayn research cost coverage is deteriorating
               description: >-
-                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }}
+                (missing_allocation: {{ with query `max(bayn_research_unpriced_by_reason{reason="missing_allocation"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                incomplete: {{ with query `max(bayn_research_unpriced_by_reason{reason="incomplete"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                unexplained: {{ with query `max(bayn_research_unpriced_by_reason{reason="unexplained"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                active: {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical: {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }});
+                verified priced attempts: active {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                newest unpriced timestamp: {{ with query "max(bayn_research_last_unpriced_timestamp_seconds)" }}{{ . | first | value | printf "%.0f" }}{{ else }}unavailable{{ end }};
                 ambiguous claims: {{ with query "max(bayn_research_ambiguous_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
                 oldest pending priced expense: {{ with query "max(bayn_research_oldest_pending_expense_seconds)" }}{{ . | first | value }}{{ else }}unavailable{{ end }} seconds.
-                Unpriced attempts increased within the last hour, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.
+                Unpriced attempts increased within the last hour, unexplained unpriced receipts exist, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.
               runbook_url: docs/bayn/jev-optimization.md#research-cost-coverage-triage
       - name: flamingo.rules
         rules:
