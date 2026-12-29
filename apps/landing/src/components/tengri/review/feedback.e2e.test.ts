@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { mockTengri, composerInput, desktopWindow, exactButton } from '../tengri-desktop.fixture'
+import { mockTengri, composerInput, desktopWindow, exactButton, terminalOrigin } from '../tengri-desktop.fixture'
 import { reviewEndpoint, type ReviewPart } from '@/lib/tengri/review-api'
 import { fixture, pr, headSha, fileSha } from './sample.fixture'
 
@@ -18,7 +18,7 @@ async function connected(page: Page) {
   reads.set('user', { id: 12345, login: 'viewer' })
   // Real ticket, ready, frame, and byte framing code, with a simulated
   // workspace. Never run shell commands or send a live GitHub request.
-  await page.routeWebSocket('ws://127.0.0.1:8080/**', (socket) => {
+  await page.routeWebSocket(terminalOrigin + '/**', (socket) => {
     let seq = 0,
       input = ''
     const send = (message: string) => {
@@ -92,7 +92,7 @@ async function connected(page: Page) {
   return { mock, control, mutations, searches, panel, win, connect }
 }
 
-test('matching CLI identity gates inbox filters, review decisions, stale head and explicit GitHub posts', async ({
+test('matching CLI identity gates inbox filters, review decisions, stale head and explicit GitHub posts @workspace-review', async ({
   page,
 }) => {
   const { control, mutations, searches, panel, mock, win, connect } = await connected(page)
