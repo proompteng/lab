@@ -100,13 +100,14 @@ describe('jevProtocolRegistry', () => {
     expect(jevProtocolDescriptor({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBeUndefined()
   })
 
-  test('classifies executionRiskEnvelope explicitly across standard and V7 protocols', () => {
+  test('classifies executionRiskEnvelope explicitly across standard, V7, and v60 V8 protocols', () => {
     for (const version of JEV_PROTOCOL_VERSIONS) {
       const descriptor = jevProtocolRegistry[version]
       const expected = descriptor.versionNumber >= 56 ? 'v7' : 'standard'
       expect(descriptor.executionRiskEnvelope).toBe(expected)
       expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: version })).toBe(expected)
     }
+    expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.v60' })).toBe('v8')
     expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe('standard')
     expect(jevProtocolExecutionRiskEnvelope(undefined)).toBe('standard')
   })

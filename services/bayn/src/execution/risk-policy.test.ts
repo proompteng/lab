@@ -31,7 +31,7 @@ import {
   type State,
 } from '../risk'
 import { strictParseOptions } from '../schemas'
-import { activeStrategyName, makeJevStrategyRuntime } from '../strategy'
+import { activeStrategyName, makeJevStrategyRuntime, type StrategyRuntime } from '../strategy'
 import { withProviderSessions } from '../testing/market-calendar-fixture'
 import { fixtureProtocol, fixtureRuntime, provenance } from '../testing/runtime-fixtures'
 import {
@@ -84,6 +84,9 @@ const makeScenario = (input: {
   }>
   readonly orderNotionalMicros: bigint
   readonly referencePriceMicros?: bigint
+  readonly equityMicros?: bigint
+  readonly dayStartEquityMicros?: bigint
+  readonly peakEquityMicros?: bigint
   readonly dailyLossMicros?: bigint
   readonly drawdownMicros?: bigint
   readonly buyingPowerMicros?: bigint
@@ -93,9 +96,9 @@ const makeScenario = (input: {
   const orderQuantityAtoms = (input.orderNotionalMicros * 1_000_000_000n) / referencePriceMicros
   const dailyLossMicros = input.dailyLossMicros ?? 0n
   const drawdownMicros = input.drawdownMicros ?? dailyLossMicros
-  const equityMicros = 92_905_770_000n
-  const dayStartEquityMicros = equityMicros + dailyLossMicros
-  const peakEquityMicros = equityMicros + drawdownMicros
+  const equityMicros = input.equityMicros ?? 92_905_770_000n
+  const dayStartEquityMicros = input.dayStartEquityMicros ?? equityMicros + dailyLossMicros
+  const peakEquityMicros = input.peakEquityMicros ?? equityMicros + drawdownMicros
   const buyingPowerMicros = input.buyingPowerMicros ?? 400_000_000_000n
 
   const account = {
@@ -244,8 +247,8 @@ describe('V8 sandbox paper execution risk policy', () => {
       maxGrossExposureMicros: '278717000000',
       maxNetExposureMicros: '278717000000',
       maxDailyTradedNotionalMicros: null,
-      maxDailyLossMicros: '10000000000',
-      maxDrawdownMicros: '10000000000',
+      maxDailyLossMicros: '12000000000',
+      maxDrawdownMicros: '16867370000',
       maxIntentAgeMs: 300_000,
       maxBrokerStateAgeMs: 300_000,
       maxMarketDataAgeMs: 300_000,
@@ -278,42 +281,114 @@ describe('V8 sandbox paper execution risk policy', () => {
     expect(Result.isFailure(Schema.decodeUnknownResult(PolicySchema, strictParseOptions)(missingField))).toBe(true)
   })
 
-  test('risk engine approves 3x NVDA/SMH/QQQ scenario under V8 where V7 blocks, and enforces exact V8 ceilings', () => {
+  test('risk engine approves real-valuation 3x NVDA/SMH/QQQ snapshot under V8 where V7 blocks, and enforces exact V8 ceilings', () => {
     const symbols = ['NVDA', 'QQQ', 'SMH'] as const
     const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, symbols))
     const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, symbols))
 
-    // Existing: QQQ $135,000 + SMH $23,388 = $158,388. New BUY NVDA $108,000 -> total $266,388 gross & net.
-    // Daily loss and drawdown: $4,555 (3x $1,518 stop-limit risk).
+    // Official peakEquityQuery = $100,080.975, last settled opening equity = $93,514.66.
+    // Incurred drawdown = $6,566.315; V7 remaining headroom = $3,433.685; V8 remaining = 3 * $3,433.685 = $10,301.055.
+    // Existing: QQQ $135,000.00 + SMH $23,388.09 = $158,388.09. New BUY NVDA $108,000.00 -> total $266,388.09 gross & net.
+    const peakEquityMicros = 100_080_975_000n
+    const openingEquityMicros = 93_514_660_000n
+    const remainingBuyingPowerMicros = 215_670_550_000n
     const basePositions = [
       { symbol: 'QQQ', quantityAtoms: '1350000000000', marketValueMicros: '135000000000' },
-      { symbol: 'SMH', quantityAtoms: '233880000000', marketValueMicros: '23388000000' },
+      { symbol: 'SMH', quantityAtoms: '233880900000', marketValueMicros: '23388090000' },
     ]
-    const v7Scenario = makeScenario({
-      policy: v7,
-      symbol: 'NVDA',
-      positions: basePositions,
-      orderNotionalMicros: 108_000_000_000n,
-      dailyLossMicros: 4_555_000_000n,
-      drawdownMicros: 4_555_000_000n,
-    })
-    const v7Eval = Result.getOrThrow(evaluate(v7Scenario))
+
+    // 1) At opening equity ($93,514.66, dd=$6,566.315): V7 blocks gross+net; V8 approves.
+    const v7OpenEval = Result.getOrThrow(
+      evaluate(
+        makeScenario({
+          policy: v7,
+          symbol: 'NVDA',
+          positions: basePositions,
+          orderNotionalMicros: 108_000_000_000n,
+          equityMicros: openingEquityMicros,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
+          buyingPowerMicros: remainingBuyingPowerMicros,
+        }),
+      ),
+    )
+    expect(v7OpenEval.decision.outcome).toBe(RiskOutcome.Blocked)
+    expect(v7OpenEval.decision.reasonCodes).toEqual([Reason.GrossExposureExceeded, Reason.NetExposureExceeded])
+
+    const v8OpenEval = Result.getOrThrow(
+      evaluate(
+        makeScenario({
+          policy: v8,
+          symbol: 'NVDA',
+          positions: basePositions,
+          orderNotionalMicros: 108_000_000_000n,
+          equityMicros: openingEquityMicros,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
+          buyingPowerMicros: remainingBuyingPowerMicros,
+        }),
+      ),
+    )
+    expect(v8OpenEval.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(v8OpenEval.decision.reasonCodes).toEqual([])
+
+    // 2) Buying power guard stays strict under V8.
+    const v8InsufficientBp = Result.getOrThrow(
+      evaluate(
+        makeScenario({
+          policy: v8,
+          symbol: 'NVDA',
+          positions: basePositions,
+          orderNotionalMicros: 108_000_000_000n,
+          equityMicros: openingEquityMicros,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
+          buyingPowerMicros: 107_999_999_999n,
+        }),
+      ),
+    )
+    expect(v8InsufficientBp.decision.outcome).toBe(RiskOutcome.Blocked)
+    expect(v8InsufficientBp.decision.reasonCodes).toEqual([Reason.BuyingPowerExceeded])
+
+    // 3) After $4,555.47 planned risk ($88,959.19 equity, daily loss $4,555.47, dd $11,121.785):
+    // V7 blocks ALL FOUR caps; V8 approves.
+    const afterRiskEquityMicros = openingEquityMicros - 4_555_470_000n
+    const v7Eval = Result.getOrThrow(
+      evaluate(
+        makeScenario({
+          policy: v7,
+          symbol: 'NVDA',
+          positions: basePositions,
+          orderNotionalMicros: 108_000_000_000n,
+          equityMicros: afterRiskEquityMicros,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
+          buyingPowerMicros: remainingBuyingPowerMicros,
+        }),
+      ),
+    )
     expect(v7Eval.decision.outcome).toBe(RiskOutcome.Blocked)
     expect(v7Eval.decision.reasonCodes).toEqual([
       Reason.GrossExposureExceeded,
       Reason.NetExposureExceeded,
       Reason.DailyLossExceeded,
+      Reason.DrawdownExceeded,
     ])
 
-    const v8Scenario = makeScenario({
-      policy: v8,
-      symbol: 'NVDA',
-      positions: basePositions,
-      orderNotionalMicros: 108_000_000_000n,
-      dailyLossMicros: 4_555_000_000n,
-      drawdownMicros: 4_555_000_000n,
-    })
-    const v8Eval = Result.getOrThrow(evaluate(v8Scenario))
+    const v8Eval = Result.getOrThrow(
+      evaluate(
+        makeScenario({
+          policy: v8,
+          symbol: 'NVDA',
+          positions: basePositions,
+          orderNotionalMicros: 108_000_000_000n,
+          equityMicros: afterRiskEquityMicros,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
+          buyingPowerMicros: remainingBuyingPowerMicros,
+        }),
+      ),
+    )
     expect(v8Eval.decision.outcome).toBe(RiskOutcome.Approved)
     expect(v8Eval.decision.reasonCodes).toEqual([])
 
@@ -375,14 +450,14 @@ describe('V8 sandbox paper execution risk policy', () => {
     expect(overSymbolCap.decision.outcome).toBe(RiskOutcome.Blocked)
     expect(overSymbolCap.decision.reasonCodes).toEqual([Reason.OrderNotionalExceeded, Reason.SymbolExposureExceeded])
 
-    // Exact daily loss ceiling: $10,000 passes; $10,000.000001 blocks.
+    // Exact daily loss ceiling: $12,000 passes; $12,000.000001 blocks daily loss alone.
     const atDailyLossCap = Result.getOrThrow(
       evaluate(
         makeScenario({
           policy: v8,
           orderNotionalMicros: 10_000_000_000n,
-          dailyLossMicros: 10_000_000_000n,
-          drawdownMicros: 10_000_000_000n,
+          dailyLossMicros: 12_000_000_000n,
+          drawdownMicros: 12_000_000_000n,
         }),
       ),
     )
@@ -393,22 +468,37 @@ describe('V8 sandbox paper execution risk policy', () => {
         makeScenario({
           policy: v8,
           orderNotionalMicros: 10_000_000_000n,
-          dailyLossMicros: 10_000_000_001n,
-          drawdownMicros: 10_000_000_000n,
+          dailyLossMicros: 12_000_000_001n,
+          drawdownMicros: 12_000_000_000n,
         }),
       ),
     )
     expect(overDailyLossCap.decision.outcome).toBe(RiskOutcome.Blocked)
     expect(overDailyLossCap.decision.reasonCodes).toEqual([Reason.DailyLossExceeded])
 
-    // Exact drawdown ceiling: $10,000.000001 blocks drawdown alone.
+    // Exact drawdown ceiling: $16,867.37 from $100,080.975 peak (equity $83,213.605, daily loss $10,301.055) passes;
+    // $16,867.370001 blocks drawdown alone.
+    const atDrawdownCap = Result.getOrThrow(
+      evaluate(
+        makeScenario({
+          policy: v8,
+          orderNotionalMicros: 10_000_000_000n,
+          equityMicros: peakEquityMicros - 16_867_370_000n,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
+        }),
+      ),
+    )
+    expect(atDrawdownCap.decision.outcome).toBe(RiskOutcome.Approved)
+
     const overDrawdownCap = Result.getOrThrow(
       evaluate(
         makeScenario({
           policy: v8,
           orderNotionalMicros: 10_000_000_000n,
-          dailyLossMicros: 0n,
-          drawdownMicros: 10_000_000_001n,
+          equityMicros: peakEquityMicros - 16_867_370_001n,
+          dayStartEquityMicros: openingEquityMicros,
+          peakEquityMicros,
         }),
       ),
     )
@@ -593,5 +683,83 @@ describe('V8 sandbox paper execution risk policy', () => {
     )
     expect(approved).toContain(accountV8Hash)
     expect(approved).toContain(accountV7Hash)
+
+    // bayn.jev.protocol.v60 selects V8 for build contract and Sandbox runtime, rejects Live and old V7 hash.
+    const v60Contract = Result.getOrThrow(makeBuildContractRiskPolicy(universe, { schemaVersion: 'bayn.jev.protocol.v60' }))
+    expect(v60Contract).toEqual(v8Contract)
+    expect(
+      Result.getOrThrow(
+        strategyExecutionRiskPolicyForDescriptor(
+          accountId,
+          universe,
+          undefined,
+          BrokerEnvironment.Sandbox,
+          undefined,
+          'bayn.jev.protocol.v60',
+        ),
+      ).schemaVersion,
+    ).toBe('bayn.execution-risk-policy.v8')
+    expect(
+      Result.getOrThrow(
+        strategyExecutionRiskPolicyForDescriptor(
+          accountId,
+          universe,
+          undefined,
+          BrokerEnvironment.Sandbox,
+          accountV8Hash,
+          'bayn.jev.protocol.v60',
+        ),
+      ).schemaVersion,
+    ).toBe('bayn.execution-risk-policy.v8')
+    for (const rejectedHash of [accountV7Hash, v8Hash, hash('f')]) {
+      expect(
+        Result.isFailure(
+          strategyExecutionRiskPolicyForDescriptor(
+            accountId,
+            universe,
+            undefined,
+            BrokerEnvironment.Sandbox,
+            rejectedHash,
+            'bayn.jev.protocol.v60',
+          ),
+        ),
+      ).toBe(true)
+    }
+    expect(
+      Result.isFailure(
+        strategyExecutionRiskPolicyForDescriptor(
+          accountId,
+          universe,
+          undefined,
+          BrokerEnvironment.Live,
+          undefined,
+          'bayn.jev.protocol.v60',
+        ),
+      ),
+    ).toBe(true)
+
+    const v59Runtime = makeV59Runtime()
+    const syntheticV60Runtime = {
+      ...v59Runtime,
+      definition: {
+        ...v59Runtime.definition,
+        parameters: {
+          ...v59Runtime.definition.parameters,
+          schemaVersion: 'bayn.jev.protocol.v60',
+        },
+      },
+    } as unknown as StrategyRuntime
+    expect(
+      Result.getOrThrow(strategyExecutionRiskPolicy(accountId, syntheticV60Runtime, BrokerEnvironment.Sandbox))
+        .schemaVersion,
+    ).toBe('bayn.execution-risk-policy.v8')
+    expect(
+      Result.isFailure(strategyExecutionRiskPolicy(accountId, syntheticV60Runtime, BrokerEnvironment.Live)),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        strategyExecutionRiskPolicy(accountId, syntheticV60Runtime, BrokerEnvironment.Sandbox, accountV7Hash),
+      ),
+    ).toBe(true)
   })
 })

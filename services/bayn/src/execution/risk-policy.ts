@@ -7,6 +7,7 @@ import { BrokerMode, PolicySchema, V8LeveragedPaperRiskPolicySchema, executionRi
 import { strictParseOptions } from '../schemas'
 import { OrderType, TimeInForce } from './contracts'
 import {
+  V8_PAPER_PROTOCOL_SCHEMA_VERSION,
   jevProtocolDescriptor,
   jevProtocolExecutionRiskEnvelope,
   type JevExecutionRiskEnvelope,
@@ -147,8 +148,10 @@ export const makeV8PaperExecutionRiskPolicy = (accountId: string, allowedSymbols
     maxGrossExposureMicros: dollarsToMicros(278_717n),
     maxNetExposureMicros: dollarsToMicros(278_717n),
     maxDailyTradedNotionalMicros: null,
-    maxDailyLossMicros: dollarsToMicros(10_000n),
-    maxDrawdownMicros: dollarsToMicros(10_000n),
+    maxDailyLossMicros: dollarsToMicros(12_000n),
+    // Official peakEquityQuery $100,080.975 - last settled equity $93,514.66 = $6,566.315 incurred
+    // + 3 * $3,433.685 remaining headroom = $16,867.37 (not a peak reset).
+    maxDrawdownMicros: '16867370000',
     maxAdverseSlippageBps: pureEtfEntryCollarBps,
   })
 
@@ -251,8 +254,11 @@ export const strategyExecutionRiskPolicyForDescriptor = (
   riskPolicyHash?: string,
   schemaVersion?: string,
 ) => {
-  const envelope: JevExecutionRiskEnvelope = descriptor?.executionRiskEnvelope ?? 'standard'
-  if (envelope === 'v8' && descriptor?.sandboxOnly !== true)
+  const envelope: JevExecutionRiskEnvelope =
+    schemaVersion === V8_PAPER_PROTOCOL_SCHEMA_VERSION
+      ? 'v8'
+      : (descriptor?.executionRiskEnvelope ?? 'standard')
+  if (envelope === 'v8' && descriptor !== undefined && descriptor.sandboxOnly !== true)
     return Result.fail(
       operationalError({
         component: 'strategy',

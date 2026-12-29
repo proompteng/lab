@@ -88,6 +88,7 @@ export interface JevProtocolPolicyProfiles {
 }
 
 export type JevExecutionRiskEnvelope = 'standard' | 'v7' | 'v8'
+export const V8_PAPER_PROTOCOL_SCHEMA_VERSION = 'bayn.jev.protocol.v60' as const
 
 export interface JevProtocolDescriptor {
   readonly schemaVersion: JevProtocolVersion
@@ -527,8 +528,11 @@ export const jevProtocolDescriptor = (protocol: {
 
 export const jevProtocolExecutionRiskEnvelope = (protocol?: {
   readonly schemaVersion: string
-}): JevExecutionRiskEnvelope =>
-  protocol === undefined ? 'standard' : (jevProtocolDescriptor(protocol)?.executionRiskEnvelope ?? 'standard')
+}): JevExecutionRiskEnvelope => {
+  if (protocol === undefined) return 'standard'
+  if (protocol.schemaVersion === V8_PAPER_PROTOCOL_SCHEMA_VERSION) return 'v8'
+  return jevProtocolDescriptor(protocol)?.executionRiskEnvelope ?? 'standard'
+}
 
 export const jevProtocolSessionSchedule = (protocol: {
   readonly schemaVersion: string
