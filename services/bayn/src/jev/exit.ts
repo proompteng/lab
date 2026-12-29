@@ -4,7 +4,7 @@ import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/
 import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
-import { usesReconciledXenonBaskets } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonDirectionalWinnerHold } from './protocol-schema'
 import { OrderStatus, OrderType } from '../execution/contracts'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -39,6 +39,11 @@ import { intradayAlphaCandidateSymbols } from '../strategy/intraday-alpha/consta
 import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
+import {
+  evaluateXenonWinnerHoldExtension,
+  isXenonDirectionalWinnerHoldTag,
+  xenonDirectionalWinnerHoldPolicy,
+} from './exit-economics'
 
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
@@ -291,6 +296,161 @@ export const jevBrokerEvidenceFreshUntilMs = (state: {
     Date.parse(state.ordersObservedAt),
     Date.parse(state.reconciliation.reconciledAt),
   ) + maximumBrokerObservationAgeMs
+export interface XenonWinnerHoldWindow {
+  readonly openAt: string
+  readonly closeAt: string
+  readonly flattenMinute: number
+  readonly flattenAtMs: number
+  readonly nominalDeadlineMs: number
+  readonly checkpointBarEndMs: number
+  readonly checkpointMinute: number
+}
+
+export const xenonWinnerHoldWindow = (
+  protocol: Partial<JevExitEvidenceMaterial['protocol']>,
+  plan: FundedEntryExitPlan,
+  firstFillOccurredAt: string,
+  calendar: MarketHours,
+  sessionDate: string,
+): XenonWinnerHoldWindow | undefined => {
+  const source = plan.levels.source
+  if (
+    protocol.schemaVersion === undefined ||
+    !usesXenonDirectionalWinnerHold({
+      schemaVersion: protocol.schemaVersion,
+      ...(protocol.equityPolicyHash !== undefined ? { equityPolicyHash: protocol.equityPolicyHash } : {}),
+    }) ||
+    !('setup' in source) ||
+    source.setup !== 'XENON_V2D' ||
+    !isXenonDirectionalWinnerHoldTag(source.tag) ||
+    isContinuousMarket(calendar)
+  )
+    return undefined
+  const session = regularEquitySessions(calendar).find(({ date }) => date === sessionDate)
+  if (session === undefined) return undefined
+  const openMs = Date.parse(session.openAt)
+  const closeMs = Date.parse(session.closeAt)
+  const totalMinutes = (closeMs - openMs) / 60_000
+  const flattenMinute = totalMinutes - xenonDirectionalWinnerHoldPolicy.flattenBeforeCloseMinutes
+  if (!Number.isSafeInteger(flattenMinute) || flattenMinute <= 0) return undefined
+  const flattenAtMs = openMs + flattenMinute * 60_000
+  const schedule = jevMaximumHoldSchedule(firstFillOccurredAt, plan, protocol)
+  const holdExitMs = Date.parse(schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt)
+  const phaseCloseMinute = Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flattenMinute - 5)
+  const phaseCloseMs = openMs + (phaseCloseMinute + 1) * 60_000
+  const nominalDeadlineMs = source.tag.startsWith('P2_') ? Math.min(holdExitMs, phaseCloseMs) : holdExitMs
+  const checkpointBarEndMs = Math.floor(nominalDeadlineMs / 60_000) * 60_000
+  const checkpointMinute = Math.floor((checkpointBarEndMs - openMs) / 60_000) - 1
+  if (!Number.isFinite(holdExitMs) || !Number.isFinite(nominalDeadlineMs) || checkpointMinute < 0) return undefined
+  return {
+    openAt: session.openAt,
+    closeAt: session.closeAt,
+    flattenMinute,
+    flattenAtMs,
+    nominalDeadlineMs,
+    checkpointBarEndMs,
+    checkpointMinute,
+  }
+}
+
+export const evaluateLiveXenonWinnerHold = (
+  input: {
+    readonly protocol: JevExitEvidenceMaterial['protocol']
+    readonly sessionDate: string
+    readonly observedAt: string
+    readonly position: { readonly symbol: string; readonly averageEntryPriceMicros: string }
+    readonly entryPlan: FundedEntryExitPlan
+    readonly firstFillOccurredAt: string
+  },
+  source: PriceExitSource,
+): Result.Result<{ readonly extended: boolean; readonly flattenAtMs: number }, JevContractError> =>
+  Result.gen(function* () {
+    const snapshot = yield* reproduceStrategySnapshot(source.manifest, source.rows)
+    const m = snapshot.manifest
+    const window = xenonWinnerHoldWindow(
+      input.protocol,
+      input.entryPlan,
+      input.firstFillOccurredAt,
+      m.calendar,
+      input.sessionDate,
+    )
+    if (window === undefined) return yield* invalid('Winner hold requires an active v59 directional Xenon plan')
+    const market = jevMarketForSymbol(
+      input.position.symbol,
+      input.protocol.marketProfiles?.find((profile) => profile.feed === m.feed)?.universeId ?? m.universeId,
+    )
+    const observedMs = Date.parse(input.observedAt)
+    const minuteEndMs = Math.floor(observedMs / 60_000) * 60_000
+    if (
+      m.purpose !== IntradaySnapshotPurpose.BreadthRegime ||
+      m.observedAt !== input.observedAt ||
+      m.sessionDate !== input.sessionDate ||
+      m.symbols.length !== 1 ||
+      m.symbols[0] !== input.position.symbol ||
+      m.feed !== market.feed ||
+      m.delayClass !== market.delayClass ||
+      m.universeId !== market.universeId ||
+      m.universeSymbolHash !== market.universeSymbolHash ||
+      !equal(m.universe, market.universe) ||
+      !equal(m.sourceTopics, market.sourceTopics) ||
+      m.rangeStartAt !== window.openAt ||
+      Date.parse(m.rangeEndAt) !== minuteEndMs
+    )
+      return yield* invalid('Winner hold requires a fresh full-session single-symbol IEX bar snapshot')
+    if (observedMs >= window.flattenAtMs || observedMs < window.nominalDeadlineMs) {
+      return { extended: false, flattenAtMs: window.flattenAtMs }
+    }
+    const firstFillMs = Date.parse(input.firstFillOccurredAt)
+    let checkpointBar: (typeof snapshot.bars)[number] | undefined
+    let checkpointBarEnd = -1
+    for (const bar of snapshot.bars) {
+      if (bar.symbol !== input.position.symbol) continue
+      const barEndMs = Date.parse(bar.eventAt) + 60_000
+      if (
+        !Number.isFinite(bar.close) ||
+        bar.close <= 0 ||
+        !Number.isFinite(barEndMs) ||
+        barEndMs <= firstFillMs ||
+        barEndMs > window.checkpointBarEndMs ||
+        intradayAgeNanos(bar.ingestedAt, bar.eventAt) < 0n
+      )
+        continue
+      if (barEndMs > checkpointBarEnd) {
+        checkpointBar = bar
+        checkpointBarEnd = barEndMs
+      }
+    }
+    if (checkpointBar === undefined) {
+      return { extended: false, flattenAtMs: window.flattenAtMs }
+    }
+    const planSource = input.entryPlan.levels.source
+    if (!('setup' in planSource) || planSource.setup !== 'XENON_V2D') {
+      return { extended: false, flattenAtMs: window.flattenAtMs }
+    }
+    const short = isShortExitPlan(input.entryPlan)
+    const completedBarCloseMicros = yield* priceNumberToMicros(checkpointBar.close, 'close', short ? 'UP' : 'DOWN')
+    const entryPriceMicros = BigInt(input.position.averageEntryPriceMicros)
+    const decision = evaluateXenonWinnerHoldExtension(
+      {
+        tag: planSource.tag,
+        side: short ? 'SHORT' : 'LONG',
+        entryPriceMicros,
+        completedBarCloseMicros,
+        currentMinute: window.checkpointMinute,
+        flattenMinute: window.flattenMinute,
+        alreadyExtended: false,
+      },
+      xenonDirectionalWinnerHoldPolicy,
+    )
+    return { extended: decision.extendToFlatten, flattenAtMs: window.flattenAtMs }
+  }).pipe(
+    Result.mapError((cause) =>
+      cause instanceof JevContractError
+        ? cause
+        : new JevContractError({ message: 'Winner hold evidence does not reproduce', cause }),
+    ),
+  )
+
 const equal = canonicalJsonEqualV1
 
 type PriceExitSource = {

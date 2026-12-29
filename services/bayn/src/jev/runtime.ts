@@ -124,8 +124,10 @@ import { JevAvailabilityReason, jevAvailabilityMessage } from './evidence'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './decision'
 import {
   decideJevExit,
+  evaluateLiveXenonWinnerHold,
   jevBasketExitReason,
   xenonExitCheckpoint,
+  xenonWinnerHoldWindow,
   jevBrokerEvidenceFreshUntilMs,
   jevMaximumHoldSchedule,
   jevProtectiveQuoteIsFresh,
@@ -261,6 +263,21 @@ export const jevBreadthRegimeQuery = (
     maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
     minimumWatermarkLagMs: 0,
   })
+}
+
+export const jevWinnerHoldQuery = (
+  cycle: Pick<AutonomousCycle, 'identity' | 'window'>,
+  protocol: JevProtocol,
+  calendar: MarketHours,
+  observedAt: string,
+  symbol: string,
+): Result.Result<IntradaySnapshotQuery, JevContractError | JevAwaitingEvidence> => {
+  if (!protocol.candidateSymbols.includes(symbol)) {
+    return Result.fail(new JevContractError({ message: 'Winner hold query requires a canonical candidate symbol' }))
+  }
+  return jevBreadthRegimeQuery(cycle, protocol, calendar, observedAt).pipe(
+    Result.map((query) => ({ ...query, symbols: [symbol] })),
+  )
 }
 
 export const jevPricingQuery = (
@@ -1628,6 +1645,13 @@ export const evaluateJevPositionManagement = (input: {
     const timing = { ...schedule, maximumHoldEvaluatedAt: evidence.observedAt }
     const exitAt = schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt
     const freshUntil = jevBrokerEvidenceFreshUntilMs(portfolio.brokerState)
+    const winnerHoldWindow = xenonWinnerHoldWindow(
+      input.protocol,
+      exitPlan,
+      firstFill.occurredAt,
+      input.calendar,
+      evidence.sessionDate,
+    )
 
     const resolveMaximumHoldDue = (checkedAt: string) =>
       Effect.gen(function* () {
@@ -1660,8 +1684,148 @@ export const evaluateJevPositionManagement = (input: {
         return positionExitResult(target)
       })
 
+    const loadFreshPositionPricing = (at: string) =>
+      Effect.gen(function* () {
+        const pricingQuery = yield* Effect.fromResult(
+          jevPricingQuery(
+            input.cycle,
+            input.protocol,
+            input.calendar,
+            at,
+            [position.symbol],
+            IntradaySnapshotPurpose.Liquidation,
+          ),
+        )
+        const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
+        const quote = pricing.latestQuotes[position.symbol]
+        if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, at, input.protocol.maximumQuoteAgeMs))
+          return yield* new JevAwaitingEvidence({
+            message: 'Held position has no verified current quote',
+            readiness: DecisionReadinessReason.SnapshotStale,
+          })
+        const short = isShortExitPlan(exitPlan)
+        const bid = yield* Effect.fromResult(
+          priceNumberToMicros(short ? quote.askPrice : quote.bidPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN'),
+        )
+        if (short ? quote.askSize <= 0 : quote.bidSize <= 0)
+          return yield* new JevAwaitingEvidence({
+            message: 'Held position has no executable bid quantity',
+            readiness: DecisionReadinessReason.SnapshotStale,
+          })
+        return { pricing, quote, bid }
+      })
+
+    const tryWinnerHold = (
+      pricing: Effect.Success<ReturnType<typeof loadFreshPositionPricing>>['pricing'],
+      quote: Effect.Success<ReturnType<typeof loadFreshPositionPricing>>['quote'],
+      bid: bigint,
+      at: string,
+    ) =>
+      Effect.gen(function* () {
+        if (winnerHoldWindow === undefined || Date.parse(at) >= winnerHoldWindow.flattenAtMs) return undefined
+        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
+        const targetCrossed = stopped ? false : yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol))
+        if (stopped || targetCrossed) {
+          const target = yield* Effect.fromResult(
+            decideJevExit({
+              ...evidence,
+              observedAt: at,
+              trigger: {
+                reason: stopped ? JevExitReason.ProtectiveStop : JevExitReason.ProfitTarget,
+                manifest: pricing.manifest,
+                rows: yield* Effect.fromResult(persistIntradayRecordRows(pricing)),
+              },
+            }),
+          )
+          yield* Effect.logInfo('Entry-bound position exit').pipe(
+            Effect.annotateLogs({
+              ...jevProtectiveQuoteDiagnostics(quote, jevMarketForSymbol(quote.symbol).maximumEntrySpreadBps),
+              cycleId: input.cycle.identity.cycleId,
+              reason: target.reason,
+              observedAt: at,
+            }),
+          )
+          return { kind: 'Exit' as const, target }
+        }
+        const winnerHoldSnapshot = yield* Effect.gen(function* () {
+          const winnerQuery = yield* Effect.fromResult(
+            jevWinnerHoldQuery(input.cycle, input.protocol, input.calendar, at, position.symbol),
+          )
+          return yield* loadIntradaySnapshot(input.marketData, winnerQuery)
+        }).pipe(
+          Effect.catch((cause) =>
+            cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))
+              ? Effect.void
+              : Effect.fail(cause),
+          ),
+        )
+        if (winnerHoldSnapshot === undefined) return undefined
+        const winnerHoldSource = {
+          manifest: winnerHoldSnapshot.manifest,
+          rows: yield* Effect.fromResult(persistIntradayRecordRows(winnerHoldSnapshot)),
+        }
+        const decision = yield* Effect.fromResult(
+          evaluateLiveXenonWinnerHold(
+            {
+              protocol: input.protocol,
+              sessionDate: evidence.sessionDate,
+              observedAt: at,
+              position,
+              entryPlan: exitPlan,
+              firstFillOccurredAt: firstFill.occurredAt,
+            },
+            winnerHoldSource,
+          ),
+        )
+        if (!decision.extended) return undefined
+        const positionHold = yield* Effect.fromResult(
+          decideJevPositionHold({
+            ...evidence,
+            observedAt: at,
+            authorityGenerationHash: input.authorityGenerationHash,
+            source: {
+              manifest: pricing.manifest,
+              rows: yield* Effect.fromResult(persistIntradayRecordRows(pricing)),
+            },
+            winnerHoldSource,
+          }),
+        )
+        return { kind: 'Held' as const, positionHold }
+      })
+
     if (observedAt >= exitAt) {
-      return yield* resolveMaximumHoldDue(observedAt)
+      if (winnerHoldWindow !== undefined && Date.parse(observedAt) < winnerHoldWindow.flattenAtMs) {
+        const winnerBudgetMs = Math.max(
+          0,
+          Math.min(
+            winnerHoldWindow.flattenAtMs - Date.parse(observedAt),
+            input.protocol.maximumQuoteAgeMs,
+            freshUntil - Date.parse(observedAt) - 1,
+          ),
+        )
+        const outcome = yield* Effect.gen(function* () {
+          const { pricing, quote, bid } = yield* loadFreshPositionPricing(observedAt)
+          return yield* tryWinnerHold(pricing, quote, bid, observedAt)
+        }).pipe(
+          Effect.timeoutOption(Duration.millis(winnerBudgetMs)),
+          Effect.map((option) => (Option.isSome(option) ? option.value : undefined)),
+          Effect.catchTags({
+            JevAwaitingEvidence: () => Effect.void,
+            OperationalError: (cause) =>
+              isIntradaySnapshotPending(cause.cause) || cause.retryable ? Effect.void : Effect.fail(cause),
+          }),
+        )
+        if (outcome?.kind === 'Exit') return positionExitResult(outcome.target)
+        if (outcome?.kind === 'Held') {
+          return positionWaitResult({
+            waitReason: 'JEV_POSITION_HELD',
+            positionHold: outcome.positionHold,
+            ...timing,
+          })
+        }
+      }
+      const checkedAt = yield* currentUtcInstant
+      return yield* resolveMaximumHoldDue(checkedAt)
     }
 
     const timeToExitMs = Date.parse(exitAt) - Date.parse(observedAt)
@@ -1735,37 +1899,7 @@ export const evaluateJevPositionManagement = (input: {
           )
         })
 
-      const pricingResult = yield* Effect.result(
-        Effect.gen(function* () {
-          const pricingQuery = yield* Effect.fromResult(
-            jevPricingQuery(
-              input.cycle,
-              input.protocol,
-              input.calendar,
-              observedAt,
-              [position.symbol],
-              IntradaySnapshotPurpose.Liquidation,
-            ),
-          )
-          const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
-          const quote = pricing.latestQuotes[position.symbol]
-          if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, observedAt, input.protocol.maximumQuoteAgeMs))
-            return yield* new JevAwaitingEvidence({
-              message: 'Held position has no verified current quote',
-              readiness: DecisionReadinessReason.SnapshotStale,
-            })
-          const short = isShortExitPlan(exitPlan)
-          const bid = yield* Effect.fromResult(
-            priceNumberToMicros(short ? quote.askPrice : quote.bidPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN'),
-          )
-          if (short ? quote.askSize <= 0 : quote.bidSize <= 0)
-            return yield* new JevAwaitingEvidence({
-              message: 'Held position has no executable bid quantity',
-              readiness: DecisionReadinessReason.SnapshotStale,
-            })
-          return { pricing, quote, bid }
-        }),
-      )
+      const pricingResult = yield* Effect.result(loadFreshPositionPricing(observedAt))
       if (Result.isFailure(pricingResult)) {
         const cause = pricingResult.failure
         if (
@@ -1790,6 +1924,12 @@ export const evaluateJevPositionManagement = (input: {
           : checkpoint === JevExitReason.XenonPhaseClose || checkpoint === JevExitReason.XenonUnmatchedOpening
             ? checkpoint
             : undefined
+      if (reason === JevExitReason.XenonPhaseClose) {
+        const winnerHold = yield* tryWinnerHold(pricing, quote, bid, observedAt)
+        if (winnerHold?.kind === 'Held') {
+          return winnerHold satisfies EvaluationOutcome
+        }
+      }
       if (reason === undefined) {
         const basketExit = yield* tryBasketExit(true)
         if (basketExit !== undefined) {

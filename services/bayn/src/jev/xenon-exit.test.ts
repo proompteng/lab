@@ -16,8 +16,15 @@ import { regularEquitySessions } from '../market-hours'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { decideJevExit, JevExitReason, JevExitTargetSchema, jevMaximumHoldSchedule, xenonExitCheckpoint } from './exit'
-import { decideJevPositionHold } from './hold'
+import {
+  decideJevExit,
+  JevExitReason,
+  JevExitTargetSchema,
+  jevMaximumHoldSchedule,
+  xenonExitCheckpoint,
+  xenonWinnerHoldWindow,
+} from './exit'
+import { decideJevPositionHold, JevPositionHoldSchema } from './hold'
 import { nativeJevFixture } from './native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose } from './portfolio'
 import {
@@ -25,9 +32,10 @@ import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
   decodeJevProtocol,
+  retainedReconciledV59Document,
   retainedVetoV59Document,
 } from './protocol'
-import { evaluateJevPositionManagement, jevBreadthRegimeQuery, jevPricingQuery } from './runtime'
+import { evaluateJevPositionManagement, jevBreadthRegimeQuery, jevPricingQuery, jevWinnerHoldQuery } from './runtime'
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 
 const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
@@ -683,4 +691,215 @@ test('F3_W1A prioritizes ProtectiveStop over XenonRebalance when a fresh quote c
   if (result._tag !== 'Exit') throw new Error('Expected ProtectiveStop exit')
   expect(result.target.reason).toBe(JevExitReason.ProtectiveStop)
   expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
+})
+
+const makeWinnerHoldSnapshot = (
+  fixture: ReturnType<typeof managed>['fixture'],
+  observedAt: string,
+  checkpointClose: number,
+  laterClose = checkpointClose,
+) => {
+  const q = Result.getOrThrow(jevWinnerHoldQuery(fixture.draft, v59, calendar, observedAt, 'AAPL'))
+  const raw = makeIntradayMomentumTestSnapshot(v59, { ...q, archiveWatermarks: [] })
+  const bars = raw.bars.map((bar) => {
+    const minuteEndMs = Date.parse(bar.eventAt) + 60_000
+    const isLater = minuteEndMs > Date.parse(at(121, 0))
+    const close = isLater ? laterClose : checkpointClose
+    return {
+      ...bar,
+      open: close,
+      close,
+      high: Math.max(close, bar.open),
+      low: Math.min(close, bar.open),
+    }
+  })
+  return streamingFixtureFromRaw({ ...raw, bars }, q).snapshot
+}
+
+test('active v59 extends profitable F1_DIR_SEMI past MaximumHold, keeps stop active, and stays held after pullback', async () => {
+  const entry = managed(122, 'F1_DIR_SEMI', 119, 2, 10)
+  const entryPx = Number(entry.portfolio.brokerState.positions[0]!.averageEntryPriceMicros) / 1_000_000
+  const profitableClose = entryPx + 0.5
+  const pullbackClose = entryPx - 0.1
+  const winnerSnap = makeWinnerHoldSnapshot(entry.fixture, entry.observedAt, profitableClose, pullbackClose)
+  const pricing = makePricingSnapshotAt(
+    entry.fixture,
+    entry.observedAt,
+    (raw) => ({
+      ...raw,
+      quotes: raw.quotes.map((quote) =>
+        quote.symbol === 'AAPL' ? { ...quote, bidPrice: pullbackClose, askPrice: pullbackClose + 0.02 } : quote,
+      ),
+      latestQuotes: {
+        ...raw.latestQuotes,
+        AAPL: { ...raw.latestQuotes['AAPL']!, bidPrice: pullbackClose, askPrice: pullbackClose + 0.02 },
+      },
+    }),
+    v59,
+  )
+  const result = await runPositionManagement(
+    entry.fixture,
+    entry.portfolio,
+    entry.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? winnerSnap : pricing),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(result._tag).toBe('Wait')
+  if (result._tag !== 'Wait') throw new Error('Expected extended hold')
+  expect(result.details.waitReason).toBe('JEV_POSITION_HELD')
+  const hold = result.details.positionHold
+  if (hold === undefined) throw new Error('Expected positionHold receipt')
+  expect(hold.evidence.winnerHoldSource).toBeDefined()
+  expect(Result.getOrThrow(Schema.decodeUnknownResult(JevPositionHoldSchema)(hold))).toEqual(hold)
+  expect(Date.parse(hold.validUntil)).toBeLessThanOrEqual(Date.parse(at(385, 0)))
+
+  const stopPrice = Number(entry.plan.levels.stopPriceMicros) / 1_000_000
+  const stoppedQuote = makePricingSnapshotAt(
+    entry.fixture,
+    entry.observedAt,
+    (raw) => ({
+      ...raw,
+      quotes: raw.quotes.map((quote) =>
+        quote.symbol === 'AAPL' ? { ...quote, bidPrice: stopPrice - 0.1, askPrice: stopPrice } : quote,
+      ),
+      latestQuotes: {
+        ...raw.latestQuotes,
+        AAPL: { ...raw.latestQuotes['AAPL']!, bidPrice: stopPrice - 0.1, askPrice: stopPrice },
+      },
+    }),
+    v59,
+  )
+  const stopped = await runPositionManagement(
+    entry.fixture,
+    entry.portfolio,
+    entry.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        q.purpose === IntradaySnapshotPurpose.BreadthRegime
+          ? Effect.die('ProtectiveStop must win before winner hold bar lookup')
+          : Effect.succeed(stoppedQuote),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(stopped._tag).toBe('Exit')
+  if (stopped._tag !== 'Exit') throw new Error('Expected ProtectiveStop exit')
+  expect(stopped.target.reason).toBe(JevExitReason.ProtectiveStop)
+})
+
+test('active v59 extends profitable P2_MID_SEMI at XenonPhaseClose and exits unprofitable or missing-bar legs', async () => {
+  const p2 = managed(330, 'P2_MID_SEMI', 149, 181, 6)
+  const entryPx = Number(p2.portfolio.brokerState.positions[0]!.averageEntryPriceMicros) / 1_000_000
+  const pricing = makePricingSnapshotAt(p2.fixture, p2.observedAt, undefined, v59)
+  const profitableBars = makeWinnerHoldSnapshot(p2.fixture, p2.observedAt, entryPx + 0.5)
+  const held = await runPositionManagement(
+    p2.fixture,
+    p2.portfolio,
+    p2.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? profitableBars : pricing),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(held._tag).toBe('Wait')
+  if (held._tag !== 'Wait') throw new Error('Expected P2_MID_SEMI winner hold')
+  const p2Hold = held.details.positionHold
+  if (p2Hold === undefined) throw new Error('Expected P2_MID_SEMI positionHold receipt')
+  expect(Result.getOrThrow(Schema.decodeUnknownResult(JevPositionHoldSchema)(p2Hold))).toEqual(p2Hold)
+
+  const losingBars = makeWinnerHoldSnapshot(p2.fixture, p2.observedAt, entryPx)
+  const exitedPhase = await runPositionManagement(
+    p2.fixture,
+    p2.portfolio,
+    p2.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? losingBars : pricing),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(exitedPhase._tag).toBe('Exit')
+  if (exitedPhase._tag !== 'Exit') throw new Error('Expected XenonPhaseClose exit for flat/losing P2 leg')
+  expect(exitedPhase.target.reason).toBe(JevExitReason.XenonPhaseClose)
+
+  const f1Loss = managed(122, 'F1_DIR_SEMI', 119, 2, 10)
+  const f1Pricing = makePricingSnapshotAt(f1Loss.fixture, f1Loss.observedAt, undefined, v59)
+  const f1LosingBars = makeWinnerHoldSnapshot(f1Loss.fixture, f1Loss.observedAt, entryPx - 0.01)
+  const exitedMaxHold = await runPositionManagement(
+    f1Loss.fixture,
+    f1Loss.portfolio,
+    f1Loss.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? f1LosingBars : f1Pricing),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(exitedMaxHold._tag).toBe('Exit')
+  if (exitedMaxHold._tag !== 'Exit') throw new Error('Expected MaximumHold exit for losing directional leg')
+  expect(exitedMaxHold.target.reason).toBe(JevExitReason.MaximumHold)
+
+  const staleFailClosed = await runPositionManagement(
+    f1Loss.fixture,
+    f1Loss.portfolio,
+    f1Loss.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        q.purpose === IntradaySnapshotPurpose.BreadthRegime
+          ? Effect.fail(
+              retryableOperationalError({
+                component: 'market-data',
+                operation: 'load-snapshot',
+                message: 'bar snapshot missing',
+                cause: new IntradaySnapshotFailure({ reason: 'not-ready', message: 'missing bar' }),
+              }),
+            )
+          : Effect.succeed(mutatePricingSnapshotQuote(f1Pricing, f1Loss.observedAt, 'stale')),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(staleFailClosed._tag).toBe('Exit')
+  if (staleFailClosed._tag !== 'Exit') throw new Error('Expected fail-closed MaximumHold exit')
+  expect(staleFailClosed.target.reason).toBe(JevExitReason.MaximumHold)
+})
+
+test('non-directional tags, EOD flatten, and retained protocols never activate winner hold', async () => {
+  const reconciled = Result.getOrThrow(decodeJevProtocol(retainedReconciledV59Document))
+  const f1 = managed(122, 'F1_DIR_SEMI', 119, 2, 10)
+  expect(xenonWinnerHoldWindow(v58, f1.plan, at(2, 40), calendar, sessionDate)).toBeUndefined()
+  expect(xenonWinnerHoldWindow(reconciled, f1.plan, at(2, 40), calendar, sessionDate)).toBeUndefined()
+  for (const tag of ['F1_MEGA_HEDGE', 'F3_W1A_L', 'F3_W1B_ETF'] as const) {
+    const leg = managed(122, tag, tag === 'F3_W1B_ETF' ? 90 : 119, 2, 10)
+    expect(xenonWinnerHoldWindow(v59, leg.plan, at(2, 40), calendar, sessionDate)).toBeUndefined()
+  }
+  const atFlatten = managed(384, 'F1_DIR_SEMI', 119, 2, 50)
+  const exitedAtFlatten = await runPositionManagement(
+    atFlatten.fixture,
+    atFlatten.portfolio,
+    at(385, 0),
+    {
+      check: Effect.void,
+      loadSnapshot: () => Effect.die('EOD flatten must bypass snapshot loading'),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(exitedAtFlatten._tag).toBe('Exit')
+  if (exitedAtFlatten._tag !== 'Exit') throw new Error('Expected MaximumHold at flatten boundary')
+  expect(exitedAtFlatten.target.reason).toBe(JevExitReason.MaximumHold)
 })

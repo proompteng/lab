@@ -1116,7 +1116,7 @@ postgresTest(
           expect(byCycleNoReq.get(c7)).toMatchObject({
             protocolSchemaVersion: 'bayn.jev.protocol.v59',
             equityPolicyHash: v59EquityPolicyHash,
-            v59PolicyProfile: 'RECONCILED_BASKET_VETO_ONLY',
+            v59PolicyProfile: 'DIRECTIONAL_WINNER_HOLD_VETO_ONLY',
             v59AdmissionMode: 'VETO_ONLY',
             jevApprovalStatus: 'MISSING_DECISION',
             pairingOutcome: 'MISSING_DECISION',

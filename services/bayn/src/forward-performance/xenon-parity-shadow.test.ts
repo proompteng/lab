@@ -19,9 +19,7 @@ import {
   xenonV59P2SingleLegWinnerHoldChallengerId,
   xenonV59ReentryGatedChallengerId,
   xenonV59ReentryGatedToShadowChallengerReceipt,
-  xenonV59RetireRollingWinnerProtectChallengerId,
   xenonV59StrongRollingChallengerId,
-  xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
   type XenonMinuteBar,
   type XenonParityShadowReceipt,
@@ -1995,18 +1993,8 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
     expect(suite.winnerHoldChallenger.challengerId).toBe(xenonV59WinnerHoldChallengerId)
     expect(suite.p2SingleLegWinnerHoldChallenger.challengerId).toBe(xenonV59P2SingleLegWinnerHoldChallengerId)
     expect(suite.strongRollingChallenger.challengerId).toBe(xenonV59StrongRollingChallengerId)
-    expect(suite.strongRollingWinnerProtectChallenger.challengerId).toBe(xenonV59StrongRollingWinnerProtectChallengerId)
-    expect(suite.retireRollingWinnerProtectChallenger.challengerId).toBe(xenonV59RetireRollingWinnerProtectChallengerId)
-    expect(suite.retireRollingWinnerProtectLegs.filter((l) => l.tag.startsWith('P2_'))).toHaveLength(0)
-    expect(suite.retireRollingBlockedWindows).toBeGreaterThan(0)
     expect(suite.strongRollingNetDeltaMicros).toBe(
       (BigInt(suite.strongRollingNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
-    )
-    expect(suite.strongRollingWinnerProtectNetDeltaMicros).toBe(
-      (BigInt(suite.strongRollingWinnerProtectNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
-    )
-    expect(suite.retireRollingWinnerProtectNetDeltaMicros).toBe(
-      (BigInt(suite.retireRollingWinnerProtectNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
     )
 
     for (const c of [
@@ -2015,8 +2003,6 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
       suite.winnerHoldChallenger,
       suite.p2SingleLegWinnerHoldChallenger,
       suite.strongRollingChallenger,
-      suite.strongRollingWinnerProtectChallenger,
-      suite.retireRollingWinnerProtectChallenger,
     ]) {
       expect(c.status === 'MEASURED' || c.status === 'NO_FILLS').toBe(true)
       expect(c.grantsLiveCapitalAuthority).toBe(false)
@@ -3432,11 +3418,7 @@ describe('v59 strong-rolling and mature-giveback causal shadow arms', () => {
     return { base, sessionOpenMs }
   }
 
-  test('strongRolling admits strong early wave (|rq| >= max(30, 0.25*ATR10), m <= 240) and blocks late/2nd waves while mature giveback exits at next open', () => {
-    // At m=45: QQQ jumped from 100.00 (m=15) to 100.60 (m=45) => rq = +60bp >= max(30, 0.25*100=25).
-    // Entry fills at m=46 open = 100.60. Peak hits 101.30 (+69.6bp) at m=100.
-    // At m=121 (hold=75m): close drops to 100.90 (+29.8bp => giveback 39.8bp / 69.6bp = 57% >= 50%)!
-    // Must exit strictly at m=122 open (100.85), NOT m=121 close (100.90).
+  test('strongRolling admits strong early wave (|rq| >= max(30, 0.25*ATR10), m <= 240) and blocks late/2nd waves', () => {
     const { base, sessionOpenMs } = buildSingleDriverP2Input({
       atrBps: 100,
       driverCloses: (m) => {
@@ -3452,7 +3434,7 @@ describe('v59 strong-rolling and mature-giveback causal shadow arms', () => {
     })
     const det = Result.getOrThrow(simulateXenonParityShadow(base))
     const jevEvaluations = det.theoreticalLegs.map((leg, i) => ({
-      id: `mg-${i}`,
+      id: `sr-${i}`,
       decisionStatus: 'PLANNED' as const,
       symbol: leg.symbol,
       side: leg.side,
@@ -3471,133 +3453,12 @@ describe('v59 strong-rolling and mature-giveback causal shadow arms', () => {
     const input = { ...base, jevEvaluations }
     const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(input))
 
-    // Strong-rolling admits m=45 wave and blocks subsequent rolling windows.
     expect(suite.strongRollingLegs.some((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))).toBe(true)
     expect(suite.strongRollingLegs.every((l) => !l.tag.startsWith('P2_') || l.signalMinute === 45)).toBe(true)
     expect(suite.strongRollingBlockedWindows).toBeGreaterThan(0)
-
-    // Retire-rolling blocks every P2 wave.
-    expect(suite.retireRollingWinnerProtectLegs.filter((l) => l.tag.startsWith('P2_'))).toHaveLength(0)
-
-    // Isolated current-entry winner-protect challenger preserves post-m240 rolling waves while applying MATURE_GIVEBACK.
-    expect(suite.winnerProtectChallenger.challengerId).toBe('xenon-v59-jev-winner-protect-shadow')
-    expect(suite.winnerProtectLegs.some((l) => l.signalMinute > 240 && l.tag.startsWith('P2_'))).toBe(true)
-    expect(suite.winnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK').length).toBeGreaterThanOrEqual(1)
-    expect(suite.winnerProtectMatureGivebackExitCount).toBe(
-      suite.winnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK').length,
-    )
-
-    // Mature-giveback triggers at m=121 close and fills strictly at m=122 open (100.85).
-    const mgLegs = suite.strongRollingWinnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK')
-    expect(mgLegs.length).toBeGreaterThanOrEqual(1)
-    expect(suite.strongRollingWinnerProtectMatureGivebackExitCount).toBe(mgLegs.length)
-    for (const leg of mgLegs) {
-      expect(leg.exitMinute).toBe(122)
-      expect(leg.exitPriceMicros).toBe('100850000')
-      expect(leg.exitBenchmarkMicros).toBe('100900000')
-    }
-
-    // Causality invariance: scrambling bars strictly after m=122 must not alter the MATURE_GIVEBACK exit at m=122.
-    const scrambledBars = {
-      ...base.minuteBarsBySymbol,
-      QQQ: base.minuteBarsBySymbol['QQQ']!.map((b, m) =>
-        m > 122 ? { open: 150, high: 155, low: 145, close: 150, volume: 10_000 } : b,
-      ),
-      NVDA: base.minuteBarsBySymbol['NVDA']!.map((b, m) =>
-        m > 122 ? { open: 50, high: 55, low: 45, close: 50, volume: 10_000 } : b,
-      ),
-    }
-    const scrambledSuite = Result.getOrThrow(
-      simulateXenonV59CausalShadowSuite({ ...input, minuteBarsBySymbol: scrambledBars }),
-    )
-    expect(scrambledSuite.strongRollingWinnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK')).toEqual(
-      mgLegs,
-    )
-  })
-
-  test('opening-gap stop takes priority over scheduled MATURE_GIVEBACK exit on bar m+1 open', () => {
-    // Same trigger at m=121 close (100.90), but m=122 opens below the 150bp stop (99.091).
-    const { base, sessionOpenMs } = buildSingleDriverP2Input({
-      atrBps: 100,
-      driverCloses: (m) => {
-        if (m < 30) return { open: 100, high: 100, low: 100, close: 100 }
-        if (m < 100) return { open: 100.6, high: 100.6, low: 100.6, close: 100.6 }
-        if (m < 121) return { open: 101.3, high: 101.3, low: 101.3, close: 101.3 }
-        if (m === 121) return { open: 101.1, high: 101.1, low: 100.9, close: 100.9 }
-        if (m === 122) return { open: 98.5, high: 98.5, low: 98.5, close: 98.5 }
-        return { open: 98.5, high: 98.5, low: 98.5, close: 98.5 }
-      },
-    })
-    const det = Result.getOrThrow(simulateXenonParityShadow(base))
-    const jevEvaluations = det.theoreticalLegs.map((leg, i) => ({
-      id: `gap-${i}`,
-      decisionStatus: 'PLANNED' as const,
-      symbol: leg.symbol,
-      side: leg.side,
-      tag: leg.tag,
-      admissionMode: 'VETO_ONLY' as const,
-      usable: true,
-      activeAdmitted: true,
-      activeReason: null,
-      convictionAdmitted: true,
-      convictionReason: null,
-      basketDroppedReason: null,
-      signalMinute: leg.signalMinute,
-      barCloseAt: new Date(sessionOpenMs + (leg.signalMinute + 1) * 60_000).toISOString(),
-      decisionDelayMs: 0,
-    }))
-    const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite({ ...base, jevEvaluations }))
-    const m45Legs = suite.strongRollingWinnerProtectLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
-    expect(m45Legs.length).toBeGreaterThanOrEqual(1)
-    for (const leg of m45Legs) {
-      expect(leg.exitMinute).toBe(122)
-      expect(leg.exitReason).toBe('STOP')
-      expect(leg.exitPriceMicros).toBe('98500000')
-    }
-  })
-
-  test('measures MATURE_GIVEBACK hold age at completed-bar close (75m at m=120 for entryMinute=46)', () => {
-    const { base, sessionOpenMs } = buildSingleDriverP2Input({
-      atrBps: 100,
-      driverCloses: (m) => {
-        if (m < 30) return { open: 100, high: 100, low: 100, close: 100 }
-        if (m < 100) return { open: 100.6, high: 100.6, low: 100.6, close: 100.6 }
-        if (m < 119) return { open: 101.3, high: 101.3, low: 101.3, close: 101.3 }
-        // At m=119 close (74m held), giveback reaches 50% but must NOT trigger yet.
-        if (m === 119) return { open: 101.3, high: 101.3, low: 100.9, close: 100.9 }
-        // At m=120 close (closes at m=121 -> 75m held), giveback triggers and fills at m=121 open.
-        if (m === 120) return { open: 101.1, high: 101.1, low: 100.9, close: 100.9 }
-        if (m === 121) return { open: 100.85, high: 100.85, low: 100.85, close: 100.85 }
-        return { open: 101.2, high: 101.2, low: 101.2, close: 101.2 }
-      },
-    })
-    const det = Result.getOrThrow(simulateXenonParityShadow(base))
-    const jevEvaluations = det.theoreticalLegs.map((leg, i) => ({
-      id: `hold75-${i}`,
-      decisionStatus: 'PLANNED' as const,
-      symbol: leg.symbol,
-      side: leg.side,
-      tag: leg.tag,
-      admissionMode: 'VETO_ONLY' as const,
-      usable: true,
-      activeAdmitted: true,
-      activeReason: null,
-      convictionAdmitted: true,
-      convictionReason: null,
-      basketDroppedReason: null,
-      signalMinute: leg.signalMinute,
-      barCloseAt: new Date(sessionOpenMs + (leg.signalMinute + 1) * 60_000).toISOString(),
-      decisionDelayMs: 0,
-    }))
-    const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite({ ...base, jevEvaluations }))
-    const mgLegs = suite.strongRollingWinnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK')
-    expect(mgLegs.length).toBeGreaterThanOrEqual(1)
-    for (const leg of mgLegs) {
-      expect(leg.entryMinute).toBe(46)
-      expect(leg.exitMinute).toBe(121)
-      expect(leg.exitPriceMicros).toBe('100850000')
-      expect(leg.exitBenchmarkMicros).toBe('100900000')
-    }
+    expect('winnerProtectChallenger' in suite).toBe(false)
+    expect('strongRollingWinnerProtectChallenger' in suite).toBe(false)
+    expect('retireRollingWinnerProtectChallenger' in suite).toBe(false)
   })
 })
 

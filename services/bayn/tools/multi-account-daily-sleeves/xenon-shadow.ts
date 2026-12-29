@@ -29,11 +29,8 @@ import {
   xenonV59P2SingleLegWinnerHoldChallengerId,
   xenonV59ReentryGatedChallengerId,
   xenonV59ReentryGatedToShadowChallengerReceipt,
-  xenonV59RetireRollingWinnerProtectChallengerId,
   xenonV59StrongRollingChallengerId,
-  xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
-  xenonV59WinnerProtectChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
   type XenonMinuteBar,
@@ -82,17 +79,13 @@ export {
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
   xenonV59ReentryGatedChallengerId,
-  xenonV59RetireRollingWinnerProtectChallengerId,
   xenonV59StrongRollingChallengerId,
-  xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
-  xenonV59WinnerProtectChallengerId,
 }
 
-// v6 adds empirically backed strong-rolling and mature-giveback-protected shadow arms
-// and decouples signal bars (IEX 1m) from execution/mark bars (post-embargo SIP 1m).
+// v7 promotes directional winner hold into active v59 and retires mature-giveback/winner-protect shadows.
 export const xenonShadowPolicy = {
-  version: 'bayn.xenon.shadow.v6',
+  version: 'bayn.xenon.shadow.v7',
   signalBarFeed: 'iex' as const,
   executionBarFeed: 'sip' as const,
   regulatoryFees: intradayExecutionModel.fees,
@@ -150,11 +143,8 @@ export type XenonParityMeasurement =
       readonly v59CausalControlChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegChallenger?: XenonShadowChallengerReceipt
       readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
-      readonly v59WinnerProtectChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegWinnerHoldChallenger?: XenonShadowChallengerReceipt
       readonly v59StrongRollingChallenger?: XenonShadowChallengerReceipt
-      readonly v59StrongRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
-      readonly v59RetireRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
       readonly v59ReentryGatedChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
@@ -166,10 +156,7 @@ const v59CausalSuiteChallengerIds = new Set<string>([
   xenonV59P2SingleLegWinnerHoldChallengerId,
 ])
 
-const v59StrongRollingPairChallengerIds = new Set<string>([
-  xenonV59StrongRollingChallengerId,
-  xenonV59StrongRollingWinnerProtectChallengerId,
-])
+const v59StrongRollingPairChallengerIds = new Set<string>([xenonV59StrongRollingChallengerId])
 
 /**
  * Returns the shadow challengers attached to a measured Xenon session.
@@ -184,15 +171,8 @@ export const collectXenonShadowChallengers = (
     ...(parity.v59CausalControlChallenger !== undefined ? [parity.v59CausalControlChallenger] : []),
     ...(parity.v59P2SingleLegChallenger !== undefined ? [parity.v59P2SingleLegChallenger] : []),
     ...(parity.v59WinnerHoldChallenger !== undefined ? [parity.v59WinnerHoldChallenger] : []),
-    ...(parity.v59WinnerProtectChallenger !== undefined ? [parity.v59WinnerProtectChallenger] : []),
     ...(parity.v59P2SingleLegWinnerHoldChallenger !== undefined ? [parity.v59P2SingleLegWinnerHoldChallenger] : []),
     ...(parity.v59StrongRollingChallenger !== undefined ? [parity.v59StrongRollingChallenger] : []),
-    ...(parity.v59StrongRollingWinnerProtectChallenger !== undefined
-      ? [parity.v59StrongRollingWinnerProtectChallenger]
-      : []),
-    ...(parity.v59RetireRollingWinnerProtectChallenger !== undefined
-      ? [parity.v59RetireRollingWinnerProtectChallenger]
-      : []),
     ...(parity.v59ReentryGatedChallenger !== undefined ? [parity.v59ReentryGatedChallenger] : []),
   ]
 }
@@ -631,6 +611,7 @@ export const measureXenonParity = <E, R>(
       feeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
       protocolSchemaVersion,
       rollingEntries,
+      winnerHoldExtension: strategyProtocol === jevPrograms.JEV_V59.strategyProtocol,
       applyRegulatoryFees: true,
       liveLegs: extractXenonLiveLegs(analyzed, episodes, calendarWindow),
       liveSkips: extractXenonLiveSkips(analyzed, calendarWindow),
@@ -679,11 +660,8 @@ export const measureXenonParity = <E, R>(
         v59CausalControlChallenger: suiteResult.success.matchedControlChallenger,
         v59P2SingleLegChallenger: suiteResult.success.p2SingleLegChallenger,
         v59WinnerHoldChallenger: suiteResult.success.winnerHoldChallenger,
-        v59WinnerProtectChallenger: suiteResult.success.winnerProtectChallenger,
         v59P2SingleLegWinnerHoldChallenger: suiteResult.success.p2SingleLegWinnerHoldChallenger,
         v59StrongRollingChallenger: suiteResult.success.strongRollingChallenger,
-        v59StrongRollingWinnerProtectChallenger: suiteResult.success.strongRollingWinnerProtectChallenger,
-        v59RetireRollingWinnerProtectChallenger: suiteResult.success.retireRollingWinnerProtectChallenger,
         v59ReentryGatedChallenger: v59ReentryResult.success,
       }
     }

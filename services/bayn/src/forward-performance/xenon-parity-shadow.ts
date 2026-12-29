@@ -4,11 +4,9 @@ import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { compareCodePoint } from '../compare'
 import { canonicalHashV1Result } from '../hash'
 import {
-  evaluateXenonMatureGivebackExit,
   evaluateXenonWinnerHoldExtension,
   isXenonDirectionalWinnerHoldTag,
   xenonDirectionalWinnerHoldPolicyHash,
-  xenonMatureGivebackPolicyHash,
 } from '../jev/exit-economics'
 import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
 import {
@@ -20,8 +18,6 @@ import { v52CandidateSymbols } from '../jev/v47-equity-policy'
 import {
   defaultV59RollingOpportunityGatePolicy,
   evaluateV59RollingOpportunityGate,
-  retireRollingV59OpportunityGatePolicy,
-  retireRollingV59OpportunityGatePolicyHash,
   strongRollingV59OpportunityGatePolicy,
   strongRollingV59OpportunityGatePolicyHash,
   type V59RollingOpportunityGatePolicy,
@@ -143,6 +139,8 @@ export interface XenonParityInput {
   readonly protocolSchemaVersion?: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59'
   /** Enable rolling v59 P2_MID checkpoints (m = 45..315 for 390m, 45..165 for 210m). */
   readonly rollingEntries?: boolean
+  /** Extend profitable directional Xenon legs past nominal time exit to session flatten. */
+  readonly winnerHoldExtension?: boolean
   /** When true and feeBpsPerSide === 0, apply matched-date SEC/TAF/CAT regulatory equity fees. */
   readonly applyRegulatoryFees?: boolean
   readonly liveLegs: readonly XenonLiveLegObservation[]
@@ -159,7 +157,7 @@ export interface XenonTheoreticalLeg {
   readonly entryMinute: number
   readonly entryPriceSource: 'NEXT_OPEN'
   readonly exitMinute: number
-  readonly exitReason: 'STOP' | 'MAX_HOLD' | 'MATURE_GIVEBACK' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
+  readonly exitReason: 'STOP' | 'MAX_HOLD' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
   readonly shares: string
   readonly entryPriceMicros: string
   readonly signalPriceMicros: string | null
@@ -345,13 +343,8 @@ export interface XenonParityShadowReceipt {
 export const xenonV59CausalControlChallengerId = 'xenon-v59-jev-approved-causal-control' as const
 export const xenonV59P2SingleLegChallengerId = 'xenon-v59-jev-p2-single-leg-shadow' as const
 export const xenonV59WinnerHoldChallengerId = 'xenon-v59-jev-winner-hold-shadow' as const
-export const xenonV59WinnerProtectChallengerId = 'xenon-v59-jev-winner-protect-shadow' as const
 export const xenonV59P2SingleLegWinnerHoldChallengerId = 'xenon-v59-jev-p2-single-leg-winner-hold-shadow' as const
 export const xenonV59StrongRollingChallengerId = 'xenon-v59-jev-strong-rolling-1x-shadow' as const
-export const xenonV59StrongRollingWinnerProtectChallengerId =
-  'xenon-v59-jev-strong-rolling-1x-winner-protect-shadow' as const
-export const xenonV59RetireRollingWinnerProtectChallengerId =
-  'xenon-v59-jev-retire-rolling-winner-protect-shadow' as const
 export const xenonV59ReentryGatedChallengerId = 'xenon-v59-jev-reentry-gated-parity' as const
 
 export interface XenonShadowChallengerReceipt {
@@ -364,11 +357,8 @@ export interface XenonShadowChallengerReceipt {
     | 'xenon-v59-jev-approved-causal-control'
     | 'xenon-v59-jev-p2-single-leg-shadow'
     | 'xenon-v59-jev-winner-hold-shadow'
-    | 'xenon-v59-jev-winner-protect-shadow'
     | 'xenon-v59-jev-p2-single-leg-winner-hold-shadow'
     | 'xenon-v59-jev-strong-rolling-1x-shadow'
-    | 'xenon-v59-jev-strong-rolling-1x-winner-protect-shadow'
-    | 'xenon-v59-jev-retire-rolling-winner-protect-shadow'
     | 'xenon-v59-jev-reentry-gated-parity'
   readonly strategyName: 'xenon-intraday-core'
   readonly protocolSchemaVersion: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59'
@@ -468,7 +458,6 @@ const symbolBearingGapReasons = new Set<string>([
   'MISSING_EXIT_BAR',
   'MISSING_FLATTEN_BAR',
   'MISSING_WINNER_HOLD_DECISION_BAR',
-  'MISSING_MATURE_GIVEBACK_DECISION_BAR',
   'EXIT_CLOSE_FALLBACK',
   'FORCE_CLOSE_EOD',
   'UNCLOSED_POSITION',
@@ -485,7 +474,6 @@ const classifyGapReason = (reason: string): XenonGapCategory => {
     reason === 'MISSING_EXIT_BAR' ||
     reason === 'MISSING_FLATTEN_BAR' ||
     reason === 'MISSING_WINNER_HOLD_DECISION_BAR' ||
-    reason === 'MISSING_MATURE_GIVEBACK_DECISION_BAR' ||
     reason === 'EXIT_CLOSE_FALLBACK' ||
     reason === 'FORCE_CLOSE_EOD' ||
     reason === 'UNCLOSED_POSITION'
@@ -627,7 +615,7 @@ export const summarizeFeedBarCoverage = (
   }
 }
 
-type PendingExitReason = 'MAX_HOLD' | 'MATURE_GIVEBACK' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
+type PendingExitReason = 'MAX_HOLD' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
 
 interface PendingSimEntry {
   readonly order: XenonPlannedEnterOrder
@@ -640,7 +628,6 @@ interface PendingSimEntry {
 interface ActiveSimPosition extends PendingSimEntry {
   readonly entryPriceMicros: bigint
   readonly stopPriceMicros: bigint
-  readonly peakCompletedCloseMicros: bigint
   readonly exitDeadlineMinute: number
   readonly winnerExtended: boolean
   readonly pendingExitReason: PendingExitReason | null
@@ -977,7 +964,6 @@ interface TrajectoryParams {
   ) => AdmissionDecision
   readonly causalNextOpenMaxHold?: boolean
   readonly winnerHoldExtension?: boolean
-  readonly matureGivebackExit?: boolean
   readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
   readonly rollingOpportunityGatePolicy?: V59RollingOpportunityGatePolicy
 }
@@ -993,7 +979,6 @@ interface TrajectoryResult {
   readonly coverageGaps: readonly string[]
   readonly netPnlMicros: bigint
   readonly extendedLegCount: number
-  readonly matureGivebackExitCount: number
   readonly p2ConcentrationDroppedCount: number
   readonly occupiedDecisionMinutes: ReadonlySet<number>
   readonly attemptedCandidateKeys: ReadonlySet<string>
@@ -1028,11 +1013,10 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     admitEnterOrder,
     causalNextOpenMaxHold = false,
     winnerHoldExtension = false,
-    matureGivebackExit = false,
     p2ConcentrationPolicy = 'UNBOUNDED',
     rollingOpportunityGatePolicy,
   } = params
-  const useCausalNextOpenMaxHold = causalNextOpenMaxHold || winnerHoldExtension || matureGivebackExit
+  const useCausalNextOpenMaxHold = causalNextOpenMaxHold || winnerHoldExtension
   const policy = defaultXenonIntradayCorePolicy
   const flattenMinute = input.totalMinutes - policy.hardFlatBeforeCloseMinutes
   // A hold starts at the modeled entry open. Bar t closes at t+1, the same
@@ -1088,7 +1072,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           return admitEnterOrder(order, minute, closedLegsBySymbol.get(order.symbol) ?? [])
         }
   let extendedLegCount = 0
-  let matureGivebackExitCount = 0
   let p2ConcentrationDroppedCount = 0
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
     coverageGaps.push('INCOMPLETE_PRIOR_HISTORY')
@@ -1151,7 +1134,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           ...pending,
           entryPriceMicros,
           stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
-          peakCompletedCloseMicros: entryPriceMicros,
           exitDeadlineMinute: lastHoldBar(m, pending.order.maxHoldMinutes),
           winnerExtended: false,
           pendingExitReason: null,
@@ -1251,42 +1233,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         openPositions.delete(symbol)
         continue
       }
-      let currentPos = pos
-      if (matureGivebackExit && useCausalNextOpenMaxHold) {
-        if (!finitePositive(bar.close)) {
-          if (isXenonDirectionalWinnerHoldTag(pos.order.tag)) {
-            coverageGaps.push(`MISSING_MATURE_GIVEBACK_DECISION_BAR:${symbol}:m${m}`)
-          }
-        } else {
-          const closeMicros = toMicros(bar.close)
-          const updatedPeakMicros = (
-            isLong ? closeMicros > pos.peakCompletedCloseMicros : closeMicros < pos.peakCompletedCloseMicros
-          )
-            ? closeMicros
-            : pos.peakCompletedCloseMicros
-          currentPos = { ...pos, peakCompletedCloseMicros: updatedPeakMicros }
-          openPositions.set(symbol, currentPos)
-          const mgDecision = evaluateXenonMatureGivebackExit({
-            tag: pos.order.tag,
-            side: pos.order.side,
-            entryPriceMicros: pos.entryPriceMicros,
-            peakCompletedCloseMicros: updatedPeakMicros,
-            completedBarCloseMicros: closeMicros,
-            holdMinutes: m + 1 - pos.entryMinute,
-            currentMinute: m,
-            flattenMinute,
-          })
-          if (mgDecision.shouldExit) {
-            openPositions.set(symbol, {
-              ...currentPos,
-              pendingExitReason: 'MATURE_GIVEBACK',
-              pendingExitBenchmarkMicros: closeMicros,
-            })
-            matureGivebackExitCount += 1
-            continue
-          }
-        }
-      }
+      const currentPos = pos
       if (m >= currentPos.exitDeadlineMinute) {
         if (useCausalNextOpenMaxHold) {
           if (!finitePositive(bar.close)) {
@@ -1656,7 +1603,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     coverageGaps: [...new Set(coverageGaps)].sort(),
     netPnlMicros,
     extendedLegCount,
-    matureGivebackExitCount,
     p2ConcentrationDroppedCount,
     occupiedDecisionMinutes,
     attemptedCandidateKeys,
@@ -1742,6 +1688,7 @@ export const simulateXenonParityShadow = (
     feeBpsPerSide,
     rollingEntries,
     sessionDateForRegulatoryFees,
+    winnerHoldExtension: input.winnerHoldExtension ?? false,
   })
   if (Result.isFailure(sim1)) return Result.fail(sim1.failure)
   const theoreticalLegs = sim1.success.legs
@@ -1812,6 +1759,7 @@ export const simulateXenonParityShadow = (
       feeBpsPerSide,
       rollingEntries,
       sessionDateForRegulatoryFees,
+      winnerHoldExtension: input.winnerHoldExtension ?? false,
       admitEnterOrder: makeV59AdmitEnterOrder(evaluationsByKey, flattenMinute, sim2ConsumedEvalIds, sim2Gaps),
     })
     if (Result.isFailure(sim2)) return Result.fail(sim2.failure)
@@ -2050,6 +1998,7 @@ export const simulateXenonParityShadow = (
       feeBpsPerSide,
       rollingEntries,
       sessionDateForRegulatoryFees,
+      winnerHoldExtension: input.winnerHoldExtension ?? false,
       admitEnterOrder: (order, signalMinute, closedLegsForSymbol) => {
         // Evaluate Jev first so Jev vetoes are never miscounted as reentry blocks and
         // missing/unusable/late Jev evaluations on counterfactual paths still fail closed.
@@ -2477,52 +2426,31 @@ export interface XenonV59CausalShadowSuiteResult {
   readonly matchedControlChallenger: XenonShadowChallengerReceipt
   readonly p2SingleLegChallenger: XenonShadowChallengerReceipt
   readonly winnerHoldChallenger: XenonShadowChallengerReceipt
-  readonly winnerProtectChallenger: XenonShadowChallengerReceipt
   readonly p2SingleLegWinnerHoldChallenger: XenonShadowChallengerReceipt
   readonly strongRollingChallenger: XenonShadowChallengerReceipt
-  readonly strongRollingWinnerProtectChallenger: XenonShadowChallengerReceipt
-  readonly retireRollingWinnerProtectChallenger: XenonShadowChallengerReceipt
   readonly winnerHoldPolicyHash: string
-  readonly matureGivebackPolicyHash: string
   readonly p2SelectionPolicyHash: string
   readonly strongRollingGatePolicyHash: string
-  readonly retireRollingGatePolicyHash: string
   readonly matchedControlLegs: readonly XenonTheoreticalLeg[]
   readonly p2SingleLegLegs: readonly XenonTheoreticalLeg[]
   readonly winnerHoldLegs: readonly XenonTheoreticalLeg[]
-  readonly winnerProtectLegs: readonly XenonTheoreticalLeg[]
   readonly p2SingleLegWinnerHoldLegs: readonly XenonTheoreticalLeg[]
   readonly strongRollingLegs: readonly XenonTheoreticalLeg[]
-  readonly strongRollingWinnerProtectLegs: readonly XenonTheoreticalLeg[]
-  readonly retireRollingWinnerProtectLegs: readonly XenonTheoreticalLeg[]
   readonly winnerHoldExtendedLegCount: number
-  readonly winnerProtectExtendedLegCount: number
   readonly combinedExtendedLegCount: number
-  readonly strongRollingWinnerProtectExtendedLegCount: number
-  readonly retireRollingWinnerProtectExtendedLegCount: number
-  readonly winnerProtectMatureGivebackExitCount: number
-  readonly strongRollingWinnerProtectMatureGivebackExitCount: number
-  readonly retireRollingWinnerProtectMatureGivebackExitCount: number
   readonly strongRollingBlockedWindows: number
-  readonly retireRollingBlockedWindows: number
   readonly p2SingleLegDroppedCount: number
   readonly combinedP2DroppedCount: number
   readonly coverageGaps: readonly string[]
   readonly controlNetPnlMicros: string | null
   readonly p2SingleLegNetPnlMicros: string | null
   readonly winnerHoldNetPnlMicros: string | null
-  readonly winnerProtectNetPnlMicros: string | null
   readonly p2SingleLegWinnerHoldNetPnlMicros: string | null
   readonly strongRollingNetPnlMicros: string | null
-  readonly strongRollingWinnerProtectNetPnlMicros: string | null
-  readonly retireRollingWinnerProtectNetPnlMicros: string | null
   readonly p2SingleLegNetDeltaMicros: string | null
   readonly winnerHoldNetDeltaMicros: string | null
-  readonly winnerProtectNetDeltaMicros: string | null
   readonly p2SingleLegWinnerHoldNetDeltaMicros: string | null
   readonly strongRollingNetDeltaMicros: string | null
-  readonly strongRollingWinnerProtectNetDeltaMicros: string | null
-  readonly retireRollingWinnerProtectNetDeltaMicros: string | null
   readonly combinedVsP2SingleLegNetDeltaMicros: string | null
   readonly combinedVsWinnerHoldNetDeltaMicros: string | null
 }
@@ -2531,11 +2459,8 @@ type V59CausalShadowChallengerId =
   | typeof xenonV59CausalControlChallengerId
   | typeof xenonV59P2SingleLegChallengerId
   | typeof xenonV59WinnerHoldChallengerId
-  | typeof xenonV59WinnerProtectChallengerId
   | typeof xenonV59P2SingleLegWinnerHoldChallengerId
   | typeof xenonV59StrongRollingChallengerId
-  | typeof xenonV59StrongRollingWinnerProtectChallengerId
-  | typeof xenonV59RetireRollingWinnerProtectChallengerId
 
 type V59ShadowChallengerId =
   | 'xenon-v59-jev-approved-parity'
@@ -2714,7 +2639,6 @@ const runV59CausalArm = (
   ctx: V59CausalShadowContext,
   options: {
     readonly winnerHoldExtension: boolean
-    readonly matureGivebackExit?: boolean
     readonly p2ConcentrationPolicy: V59P2ConcentrationPolicy
     readonly rollingOpportunityGatePolicy?: V59RollingOpportunityGatePolicy
   },
@@ -2731,7 +2655,6 @@ const runV59CausalArm = (
       sessionDateForRegulatoryFees: ctx.sessionDateForRegulatoryFees,
       causalNextOpenMaxHold: true,
       winnerHoldExtension: options.winnerHoldExtension,
-      ...(options.matureGivebackExit === undefined ? {} : { matureGivebackExit: options.matureGivebackExit }),
       p2ConcentrationPolicy: options.p2ConcentrationPolicy,
       ...(options.rollingOpportunityGatePolicy === undefined
         ? {}
@@ -2912,10 +2835,6 @@ export const simulateXenonV59CausalShadowSuite = (
         xenonV59WinnerHoldChallengerId,
         input.sessionDate,
       )
-      const winnerProtectChallenger = yield* buildIncompleteV59ChallengerReceipt(
-        xenonV59WinnerProtectChallengerId,
-        input.sessionDate,
-      )
       const p2SingleLegWinnerHoldChallenger = yield* buildIncompleteV59ChallengerReceipt(
         xenonV59P2SingleLegWinnerHoldChallengerId,
         input.sessionDate,
@@ -2924,64 +2843,35 @@ export const simulateXenonV59CausalShadowSuite = (
         xenonV59StrongRollingChallengerId,
         input.sessionDate,
       )
-      const strongRollingWinnerProtectChallenger = yield* buildIncompleteV59ChallengerReceipt(
-        xenonV59StrongRollingWinnerProtectChallengerId,
-        input.sessionDate,
-      )
-      const retireRollingWinnerProtectChallenger = yield* buildIncompleteV59ChallengerReceipt(
-        xenonV59RetireRollingWinnerProtectChallengerId,
-        input.sessionDate,
-      )
       return {
         matchedControlChallenger,
         p2SingleLegChallenger,
         winnerHoldChallenger,
-        winnerProtectChallenger,
         p2SingleLegWinnerHoldChallenger,
         strongRollingChallenger,
-        strongRollingWinnerProtectChallenger,
-        retireRollingWinnerProtectChallenger,
         winnerHoldPolicyHash: xenonDirectionalWinnerHoldPolicyHash,
-        matureGivebackPolicyHash: xenonMatureGivebackPolicyHash,
         p2SelectionPolicyHash: v59P2SingleLegSelectionPolicyHash,
         strongRollingGatePolicyHash: strongRollingV59OpportunityGatePolicyHash,
-        retireRollingGatePolicyHash: retireRollingV59OpportunityGatePolicyHash,
         matchedControlLegs: [],
         p2SingleLegLegs: [],
         winnerHoldLegs: [],
-        winnerProtectLegs: [],
         p2SingleLegWinnerHoldLegs: [],
         strongRollingLegs: [],
-        strongRollingWinnerProtectLegs: [],
-        retireRollingWinnerProtectLegs: [],
         winnerHoldExtendedLegCount: 0,
-        winnerProtectExtendedLegCount: 0,
         combinedExtendedLegCount: 0,
-        strongRollingWinnerProtectExtendedLegCount: 0,
-        retireRollingWinnerProtectExtendedLegCount: 0,
-        winnerProtectMatureGivebackExitCount: 0,
-        strongRollingWinnerProtectMatureGivebackExitCount: 0,
-        retireRollingWinnerProtectMatureGivebackExitCount: 0,
         strongRollingBlockedWindows: 0,
-        retireRollingBlockedWindows: 0,
         p2SingleLegDroppedCount: 0,
         combinedP2DroppedCount: 0,
         coverageGaps: ['V59_SHADOW_SUITE_REQUIRES_V59'],
         controlNetPnlMicros: null,
         p2SingleLegNetPnlMicros: null,
         winnerHoldNetPnlMicros: null,
-        winnerProtectNetPnlMicros: null,
         p2SingleLegWinnerHoldNetPnlMicros: null,
         strongRollingNetPnlMicros: null,
-        strongRollingWinnerProtectNetPnlMicros: null,
-        retireRollingWinnerProtectNetPnlMicros: null,
         p2SingleLegNetDeltaMicros: null,
         winnerHoldNetDeltaMicros: null,
-        winnerProtectNetDeltaMicros: null,
         p2SingleLegWinnerHoldNetDeltaMicros: null,
         strongRollingNetDeltaMicros: null,
-        strongRollingWinnerProtectNetDeltaMicros: null,
-        retireRollingWinnerProtectNetDeltaMicros: null,
         combinedVsP2SingleLegNetDeltaMicros: null,
         combinedVsWinnerHoldNetDeltaMicros: null,
       }
@@ -2999,12 +2889,6 @@ export const simulateXenonV59CausalShadowSuite = (
       winnerHoldExtension: true,
       p2ConcentrationPolicy: 'UNBOUNDED',
     })
-    // Isolated current-entry winner-protection challenger (no rolling entry suppression).
-    const winnerProtectArm = yield* runV59CausalArm(ctx, {
-      winnerHoldExtension: true,
-      matureGivebackExit: true,
-      p2ConcentrationPolicy: 'UNBOUNDED',
-    })
     const combinedArm = yield* runV59CausalArm(ctx, {
       winnerHoldExtension: true,
       p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
@@ -3014,33 +2898,13 @@ export const simulateXenonV59CausalShadowSuite = (
       p2ConcentrationPolicy: 'UNBOUNDED',
       rollingOpportunityGatePolicy: strongRollingV59OpportunityGatePolicy,
     })
-    const strongRollingWinnerProtectArm = yield* runV59CausalArm(ctx, {
-      winnerHoldExtension: true,
-      matureGivebackExit: true,
-      p2ConcentrationPolicy: 'UNBOUNDED',
-      rollingOpportunityGatePolicy: strongRollingV59OpportunityGatePolicy,
-    })
-    const retireRollingWinnerProtectArm = yield* runV59CausalArm(ctx, {
-      winnerHoldExtension: true,
-      matureGivebackExit: true,
-      p2ConcentrationPolicy: 'UNBOUNDED',
-      rollingOpportunityGatePolicy: retireRollingV59OpportunityGatePolicy,
-    })
 
     const legacyFourArmGaps = [
       ...new Set([...controlArm.gaps, ...p2SingleLegArm.gaps, ...winnerHoldArm.gaps, ...combinedArm.gaps]),
     ].sort()
-    const winnerProtectGaps = [...new Set([...legacyFourArmGaps, ...winnerProtectArm.gaps])].sort()
-    const retireRollingGaps = [...new Set([...legacyFourArmGaps, ...retireRollingWinnerProtectArm.gaps])].sort()
-    const strongRollingPairGaps = [
-      ...new Set([...legacyFourArmGaps, ...strongRollingArm.gaps, ...strongRollingWinnerProtectArm.gaps]),
-    ].sort()
-    // Preserve strict 4-arm completeness for the legacy suite without letting counterfactual
-    // path-divergence gaps on winnerProtect / strongRolling* poison unrelated arms.
+    const strongRollingGaps = [...new Set([...legacyFourArmGaps, ...strongRollingArm.gaps])].sort()
     const legacyIncomplete = isContextIncomplete(ctx, legacyFourArmGaps)
-    const winnerProtectIncomplete = isContextIncomplete(ctx, winnerProtectGaps)
-    const retireRollingIncomplete = isContextIncomplete(ctx, retireRollingGaps)
-    const strongRollingIncomplete = isContextIncomplete(ctx, strongRollingPairGaps)
+    const strongRollingIncomplete = isContextIncomplete(ctx, strongRollingGaps)
 
     const matchedControlChallenger = yield* buildReceiptFromArm(
       xenonV59CausalControlChallengerId,
@@ -3060,12 +2924,6 @@ export const simulateXenonV59CausalShadowSuite = (
       winnerHoldArm,
       legacyIncomplete,
     )
-    const winnerProtectChallenger = yield* buildReceiptFromArm(
-      xenonV59WinnerProtectChallengerId,
-      input.sessionDate,
-      winnerProtectArm,
-      winnerProtectIncomplete,
-    )
     const p2SingleLegWinnerHoldChallenger = yield* buildReceiptFromArm(
       xenonV59P2SingleLegWinnerHoldChallengerId,
       input.sessionDate,
@@ -3078,77 +2936,36 @@ export const simulateXenonV59CausalShadowSuite = (
       strongRollingArm,
       strongRollingIncomplete,
     )
-    const strongRollingWinnerProtectChallenger = yield* buildReceiptFromArm(
-      xenonV59StrongRollingWinnerProtectChallengerId,
-      input.sessionDate,
-      strongRollingWinnerProtectArm,
-      strongRollingIncomplete,
-    )
-    const retireRollingWinnerProtectChallenger = yield* buildReceiptFromArm(
-      xenonV59RetireRollingWinnerProtectChallengerId,
-      input.sessionDate,
-      retireRollingWinnerProtectArm,
-      retireRollingIncomplete,
-    )
 
     return {
       matchedControlChallenger,
       p2SingleLegChallenger,
       winnerHoldChallenger,
-      winnerProtectChallenger,
       p2SingleLegWinnerHoldChallenger,
       strongRollingChallenger,
-      strongRollingWinnerProtectChallenger,
-      retireRollingWinnerProtectChallenger,
       winnerHoldPolicyHash: xenonDirectionalWinnerHoldPolicyHash,
-      matureGivebackPolicyHash: xenonMatureGivebackPolicyHash,
       p2SelectionPolicyHash: v59P2SingleLegSelectionPolicyHash,
       strongRollingGatePolicyHash: strongRollingV59OpportunityGatePolicyHash,
-      retireRollingGatePolicyHash: retireRollingV59OpportunityGatePolicyHash,
       matchedControlLegs: controlArm.sim.legs,
       p2SingleLegLegs: p2SingleLegArm.sim.legs,
       winnerHoldLegs: winnerHoldArm.sim.legs,
-      winnerProtectLegs: winnerProtectArm.sim.legs,
       p2SingleLegWinnerHoldLegs: combinedArm.sim.legs,
       strongRollingLegs: strongRollingArm.sim.legs,
-      strongRollingWinnerProtectLegs: strongRollingWinnerProtectArm.sim.legs,
-      retireRollingWinnerProtectLegs: retireRollingWinnerProtectArm.sim.legs,
       winnerHoldExtendedLegCount: winnerHoldArm.sim.extendedLegCount,
-      winnerProtectExtendedLegCount: winnerProtectArm.sim.extendedLegCount,
       combinedExtendedLegCount: combinedArm.sim.extendedLegCount,
-      strongRollingWinnerProtectExtendedLegCount: strongRollingWinnerProtectArm.sim.extendedLegCount,
-      retireRollingWinnerProtectExtendedLegCount: retireRollingWinnerProtectArm.sim.extendedLegCount,
-      winnerProtectMatureGivebackExitCount: winnerProtectArm.sim.matureGivebackExitCount,
-      strongRollingWinnerProtectMatureGivebackExitCount: strongRollingWinnerProtectArm.sim.matureGivebackExitCount,
-      retireRollingWinnerProtectMatureGivebackExitCount: retireRollingWinnerProtectArm.sim.matureGivebackExitCount,
       strongRollingBlockedWindows: strongRollingArm.sim.rollingGateStats?.blockedWindows ?? 0,
-      retireRollingBlockedWindows: retireRollingWinnerProtectArm.sim.rollingGateStats?.blockedWindows ?? 0,
       p2SingleLegDroppedCount: p2SingleLegArm.sim.p2ConcentrationDroppedCount,
       combinedP2DroppedCount: combinedArm.sim.p2ConcentrationDroppedCount,
       coverageGaps: legacyFourArmGaps,
       controlNetPnlMicros: legacyIncomplete ? null : controlArm.net.toString(),
       p2SingleLegNetPnlMicros: legacyIncomplete ? null : p2SingleLegArm.net.toString(),
       winnerHoldNetPnlMicros: legacyIncomplete ? null : winnerHoldArm.net.toString(),
-      winnerProtectNetPnlMicros: winnerProtectIncomplete ? null : winnerProtectArm.net.toString(),
       p2SingleLegWinnerHoldNetPnlMicros: legacyIncomplete ? null : combinedArm.net.toString(),
       strongRollingNetPnlMicros: strongRollingIncomplete ? null : strongRollingArm.net.toString(),
-      strongRollingWinnerProtectNetPnlMicros: strongRollingIncomplete
-        ? null
-        : strongRollingWinnerProtectArm.net.toString(),
-      retireRollingWinnerProtectNetPnlMicros: retireRollingIncomplete
-        ? null
-        : retireRollingWinnerProtectArm.net.toString(),
       p2SingleLegNetDeltaMicros: legacyIncomplete ? null : (p2SingleLegArm.net - controlArm.net).toString(),
       winnerHoldNetDeltaMicros: legacyIncomplete ? null : (winnerHoldArm.net - controlArm.net).toString(),
-      winnerProtectNetDeltaMicros: winnerProtectIncomplete ? null : (winnerProtectArm.net - controlArm.net).toString(),
       p2SingleLegWinnerHoldNetDeltaMicros: legacyIncomplete ? null : (combinedArm.net - controlArm.net).toString(),
       strongRollingNetDeltaMicros: strongRollingIncomplete ? null : (strongRollingArm.net - controlArm.net).toString(),
-      strongRollingWinnerProtectNetDeltaMicros: strongRollingIncomplete
-        ? null
-        : (strongRollingWinnerProtectArm.net - controlArm.net).toString(),
-      retireRollingWinnerProtectNetDeltaMicros: retireRollingIncomplete
-        ? null
-        : (retireRollingWinnerProtectArm.net - controlArm.net).toString(),
       combinedVsP2SingleLegNetDeltaMicros: legacyIncomplete ? null : (combinedArm.net - p2SingleLegArm.net).toString(),
       combinedVsWinnerHoldNetDeltaMicros: legacyIncomplete ? null : (combinedArm.net - winnerHoldArm.net).toString(),
     }

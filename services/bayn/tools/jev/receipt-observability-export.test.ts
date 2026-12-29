@@ -10,6 +10,7 @@ import {
   candidateJevProtocolV59Identity,
   jevBehaviorHash,
   retainedMorningV59Document,
+  retainedReconciledV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
@@ -17,6 +18,7 @@ import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import {
   morningV59EquityPolicyHash,
+  retainedReconciledV59EquityPolicyHash,
   retainedRollingV59EquityPolicyHash,
   retainedVetoV59EquityPolicyHash,
   v59EquityPolicyHash,
@@ -605,7 +607,7 @@ describe('Jev receipt observability exporter', () => {
       }),
     })
 
-    expect(reconciledRow.v59PolicyProfile).toBe('RECONCILED_BASKET_VETO_ONLY')
+    expect(reconciledRow.v59PolicyProfile).toBe('DIRECTIONAL_WINNER_HOLD_VETO_ONLY')
     expect(reconciledRow.v59AdmissionMode).toBe('VETO_ONLY')
     expect(reconciledRow.handoffSchemaVersion).toBe('bayn.entry-handoff.v6')
     expect(reconciledRow.v59Candidate?.tag).toBe('P2_MID_SEMI')
@@ -1047,11 +1049,17 @@ describe('Jev receipt observability exporter', () => {
       [retainedRollingV59Document, 'ROLLING_CONVICTION', 'CONVICTION', retainedRollingV59EquityPolicyHash],
       [retainedVetoV59Document, 'ROLLING_VETO_ONLY', 'VETO_ONLY', retainedVetoV59EquityPolicyHash],
       [
+        retainedReconciledV59Document,
+        'RECONCILED_BASKET_VETO_ONLY',
+        'VETO_ONLY',
+        retainedReconciledV59EquityPolicyHash,
+      ],
+      [
         {
           schemaVersion: 'bayn.jev.protocol.v59',
           strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
         },
-        'RECONCILED_BASKET_VETO_ONLY',
+        'DIRECTIONAL_WINNER_HOLD_VETO_ONLY',
         'VETO_ONLY',
         v59EquityPolicyHash,
       ],
@@ -1583,7 +1591,7 @@ describe('Jev receipt observability exporter', () => {
         requestRowCount: 1,
         cycleWithoutRequestRowCount: 1,
         cyclesWithMissingDecision: 1,
-        v59PolicyProfileCounts: { RECONCILED_BASKET_VETO_ONLY: 1 },
+        v59PolicyProfileCounts: { DIRECTIONAL_WINNER_HOLD_VETO_ONLY: 1 },
         privateIdsRedacted: true,
       })
     } finally {
@@ -1767,7 +1775,7 @@ describe('Jev receipt observability exporter', () => {
       cyclesWithoutRequests: 1,
       receiptsPresentCount: 1,
       receiptsMissingCount: 0,
-      v59PolicyProfileCounts: { RECONCILED_BASKET_VETO_ONLY: 2 },
+      v59PolicyProfileCounts: { DIRECTIONAL_WINNER_HOLD_VETO_ONLY: 2 },
       pairingOutcomeCounts: { APPROVED_FILLED: 1, MISSING_DECISION: 1 },
       decisionCoverageComplete: true,
       executionCoverageComplete: true,

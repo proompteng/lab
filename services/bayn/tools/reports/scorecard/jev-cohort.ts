@@ -7,6 +7,7 @@ import {
   jevDocumentsByVersion,
   retainedMorningV59Document,
   retainedRollingV59Document,
+  retainedReconciledV59Document,
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
 import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
@@ -81,6 +82,7 @@ export const morningV59 = jevProgram(59, retainedMorningV59Document)
 const rollingPrograms = [
   jevProgram(59, retainedRollingV59Document),
   jevProgram(59, retainedVetoV59Document),
+  jevProgram(59, retainedReconciledV59Document),
   jevPrograms.JEV_V59,
 ]
 export const rollingXenonProgram = (hash: string | null) =>

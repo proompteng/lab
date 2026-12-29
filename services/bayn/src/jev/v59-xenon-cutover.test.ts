@@ -54,10 +54,12 @@ import {
   candidateJevProtocolV59Identity,
   decodeJevProtocol,
   jevBehaviorHash,
+  retainedReconciledV59Document,
   retainedVetoV59Document,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
 } from './protocol'
+import { retainedReconciledV59EquityPolicyHash } from './protocol-schema'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import {
   compareJevEntryWithEvidenceShadow,
@@ -679,12 +681,16 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV58Document))).toBe(true)
 
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
-    expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
+    expect(retainedReconciledV59EquityPolicyHash).toBe(
+      '4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89',
+    )
+    expect(Result.isSuccess(decodeJevProtocol(retainedReconciledV59Document))).toBe(true)
+    expect(v59EquityPolicyHash).toBe('e7eaacfe304e726a994959e0e2ef271c1fb2ef371dc0413be8c33fed8b72fbb0')
     expect(candidateJevProtocolV59Identity.parameterHash).toBe(
-      'e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72',
+      '2fb0ae627daa88b01dec72c0dcee86907d32a2af06b6495b798301643da33627',
     )
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+      '8a64dbba6a727ab5cf63cce6f9d951059e11566126f64edbd1902fc8d7a0fca5',
     )
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV59Document))).toBe(true)
     expect(candidateJevProtocolV59Document.maximumEntryQuoteDriftBps).toBe(10)

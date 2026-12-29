@@ -4,6 +4,7 @@ import { Result, Schema } from 'effect'
 import { inspectIndexedPng, PaletteIndex, renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import { candidateJevProtocolV58Document, candidateJevProtocolV59Identity, v59EquityPolicyHash } from './protocol'
+import { retainedReconciledV59EquityPolicyHash } from './protocol-schema'
 import { xenonV59RequestFromObservation } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
@@ -91,9 +92,12 @@ describe('v59-shadow-context', () => {
   test('preserves all golden production v59 hashes and leaves control requestHash untouched', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
-    expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
+    expect(retainedReconciledV59EquityPolicyHash).toBe(
+      '4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89',
+    )
+    expect(v59EquityPolicyHash).toBe('e7eaacfe304e726a994959e0e2ef271c1fb2ef371dc0413be8c33fed8b72fbb0')
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+      '8a64dbba6a727ab5cf63cce6f9d951059e11566126f64edbd1902fc8d7a0fca5',
     )
     expect(v59ShadowContextPolicy.schemaVersion).toBe(V59_SHADOW_CONTEXT_POLICY_SCHEMA_VERSION)
     expect(v59ShadowContextPolicy.mode).toBe('SHADOW_ONLY')

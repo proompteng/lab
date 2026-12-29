@@ -10,6 +10,7 @@ import {
   jevBehaviorHash,
   jevDocumentsByVersion,
   retainedMorningV59Document,
+  retainedReconciledV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
@@ -17,6 +18,7 @@ import { isJevProtocolV58 } from '@/src/jev/protocol-features'
 import { JEV_PROTOCOL_VERSIONS } from '@/src/jev/protocol-registry'
 import {
   morningV59EquityPolicyHash,
+  retainedReconciledV59EquityPolicyHash,
   retainedRollingV59EquityPolicyHash,
   retainedVetoV59EquityPolicyHash,
   v59EquityPolicyHash,
@@ -41,6 +43,7 @@ export type V59PolicyProfile =
   | 'ROLLING_CONVICTION'
   | 'ROLLING_VETO_ONLY'
   | 'RECONCILED_BASKET_VETO_ONLY'
+  | 'DIRECTIONAL_WINNER_HOLD_VETO_ONLY'
   | 'UNKNOWN_V59_POLICY'
 
 export type V59AdmissionMode = 'VETO_ONLY' | 'CONVICTION'
@@ -380,7 +383,8 @@ export const classifyV59PolicyProfile = (
   if (equityPolicyHash === morningV59EquityPolicyHash) return 'MORNING_CONVICTION'
   if (equityPolicyHash === retainedRollingV59EquityPolicyHash) return 'ROLLING_CONVICTION'
   if (equityPolicyHash === retainedVetoV59EquityPolicyHash) return 'ROLLING_VETO_ONLY'
-  if (equityPolicyHash === v59EquityPolicyHash) return 'RECONCILED_BASKET_VETO_ONLY'
+  if (equityPolicyHash === retainedReconciledV59EquityPolicyHash) return 'RECONCILED_BASKET_VETO_ONLY'
+  if (equityPolicyHash === v59EquityPolicyHash) return 'DIRECTIONAL_WINNER_HOLD_VETO_ONLY'
   return 'UNKNOWN_V59_POLICY'
 }
 
@@ -395,6 +399,7 @@ export const resolveV59AdmissionMode = (
       return 'CONVICTION'
     case 'ROLLING_VETO_ONLY':
     case 'RECONCILED_BASKET_VETO_ONLY':
+    case 'DIRECTIONAL_WINNER_HOLD_VETO_ONLY':
       return 'VETO_ONLY'
     case 'UNKNOWN_V59_POLICY':
     case null:
@@ -432,6 +437,7 @@ const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtoco
     retainedMorningV59Document,
     retainedRollingV59Document,
     retainedVetoV59Document,
+    retainedReconciledV59Document,
   ]
   for (const doc of documents) {
     const paramHash = canonicalHashV1Result(doc)

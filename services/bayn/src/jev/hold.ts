@@ -8,6 +8,7 @@ import {
   JevPositionEvidenceSchema,
   JevExitReason,
   type JevExitEvidenceMaterial,
+  evaluateLiveXenonWinnerHold,
   jevBrokerEvidenceFreshUntilMs,
   jevProtectiveStopCrossed,
   validateJevPositionEvidence,
@@ -25,6 +26,12 @@ export const JevPositionHoldEvidenceSchema = Schema.Struct({
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
   }),
+  winnerHoldSource: Schema.optionalKey(
+    Schema.Struct({
+      manifest: JevObservationSchema.fields.manifest,
+      rows: JevObservationSchema.fields.rows,
+    }),
+  ),
 })
 
 type JevPositionHoldEvidenceMaterial = Omit<typeof JevPositionHoldEvidenceSchema.Type, 'protocol'> &
@@ -40,7 +47,7 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
     )
       return yield* Result.fail(new JevContractError({ message: 'BE30 protection belongs to a different generation' }))
     const exitAtMs = parseUtcMillis(exitAt)
-    if (portfolio.exitRequestedAt !== null || exitAtMs === undefined || now >= exitAtMs)
+    if (portfolio.exitRequestedAt !== null || exitAtMs === undefined)
       return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
     const short = isShortExitPlan(entryPlan)
     const { bid, ask, quote, snapshot } = yield* verifiedPositionQuote(
@@ -48,19 +55,47 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       evidence.source,
     )
     const exitPrice = short ? ask : bid
+    const checkpoint = xenonExitCheckpoint(
+      evidence.protocol,
+      entryPlan,
+      snapshot.manifest.calendar,
+      evidence.sessionDate,
+      evidence.observedAt,
+      portfolio,
+    )
     if (
       jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio) ||
-      xenonExitCheckpoint(
-        evidence.protocol,
-        entryPlan,
-        snapshot.manifest.calendar,
-        evidence.sessionDate,
-        evidence.observedAt,
-        portfolio,
-      ) === JevExitReason.XenonUnmatchedOpening ||
+      checkpoint === JevExitReason.XenonUnmatchedOpening ||
       (yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol))
     )
       return yield* Result.fail(new JevContractError({ message: 'An executable exit threshold forbids a hold' }))
+    const winnerHoldActive = now >= exitAtMs || checkpoint === JevExitReason.XenonPhaseClose
+    let holdLimitMs = exitAtMs
+    if (winnerHoldActive) {
+      if (evidence.winnerHoldSource === undefined)
+        return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
+      const firstFill = portfolio.entryFills.find((fill) => fill.symbol === position.symbol) ?? portfolio.entryFills[0]
+      if (firstFill === undefined)
+        return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
+      const winnerHold = yield* evaluateLiveXenonWinnerHold(
+        {
+          protocol: evidence.protocol,
+          sessionDate: evidence.sessionDate,
+          observedAt: evidence.observedAt,
+          position,
+          entryPlan,
+          firstFillOccurredAt: firstFill.occurredAt,
+        },
+        evidence.winnerHoldSource,
+      )
+      if (!winnerHold.extended || now >= winnerHold.flattenAtMs)
+        return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
+      holdLimitMs = winnerHold.flattenAtMs
+    } else if (evidence.winnerHoldSource !== undefined) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Winner hold evidence is only valid at a nominal timed exit checkpoint' }),
+      )
+    }
     const quoteEventMs = parseUtcMillis(quote.eventAt)
     if (quoteEventMs === undefined)
       return yield* Result.fail(new JevContractError({ message: 'Position quote has an invalid timestamp' }))
@@ -69,7 +104,7 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       entryDecisionHash: portfolio.entryDecisionHash,
       validUntil: new Date(
         Math.min(
-          exitAtMs,
+          holdLimitMs,
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
           quoteEventMs + evidence.protocol.maximumQuoteAgeMs,
         ),
