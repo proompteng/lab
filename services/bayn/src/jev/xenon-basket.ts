@@ -29,6 +29,7 @@ import {
 } from './xenon-signals'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 
 export const resolveV59XenonAdmissionMode = (input: {
@@ -73,7 +74,7 @@ export const fundV59Order = (
   capacity: Capacity,
   order: XenonCandidateFeatureContext['order'],
   ctx?: XenonCandidateFeatureContext,
-  options?: { readonly featureFlags?: BaynFeatureFlags },
+  _options?: { readonly featureFlags?: BaynFeatureFlags },
 ) => {
   const cluster = portfolioRiskClusterForSymbol(order.symbol)
   if (
@@ -95,7 +96,6 @@ export const fundV59Order = (
         }),
     ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
     ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy } : {}),
-    ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
   })
 }
 

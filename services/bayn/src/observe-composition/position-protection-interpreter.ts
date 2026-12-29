@@ -59,7 +59,7 @@ import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
 import {
   decideJevExit,
-  effectiveMaximumHoldScheduleFromEvidence,
+  jevMaximumHoldSchedule,
   oppositeAlphaBandCrossed,
   JevExitReason,
   type JevExitTarget,
@@ -1197,7 +1197,7 @@ export const advancePositionProtection = (request: {
             : undefined
         const schedule =
           firstFill !== undefined && targetPortfolio.purpose === JevPurpose.Manage
-            ? effectiveMaximumHoldScheduleFromEvidence(management.target.evidence, firstFill.occurredAt, plan, protocol)
+            ? jevMaximumHoldSchedule(firstFill.occurredAt, plan, protocol)
             : undefined
         yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
           Effect.annotateLogs({

@@ -74,7 +74,11 @@ import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
 import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
-import { recordedEntryFeatureFlagsToSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
+import {
+  hasEnabledBaynFeatureFlag,
+  recordedEntryFeatureFlagsToSnapshot,
+  type BaynFeatureFlags,
+} from '../feature-flags/catalog'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -921,7 +925,16 @@ export const compileJevEntry = (
       decision.schemaVersion === 'bayn.jev-entry-target.v7' && decision.featureFlags !== undefined
         ? recordedEntryFeatureFlagsToSnapshot(decision.featureFlags)
         : undefined
-    const featureFlags = options?.featureFlags ?? committed
+    const v60FlagsApply =
+      decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
+      isV60PaperXenonProtocol(decision.evidence.observation.protocol)
+    if (!v60FlagsApply && hasEnabledBaynFeatureFlag(committed)) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Jev entry feature flags apply only to bayn.jev.protocol.v60' }),
+      )
+    }
+    const effectiveOptionsFlags = v60FlagsApply ? options?.featureFlags : undefined
+    const featureFlags = effectiveOptionsFlags ?? committed
     if (
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
       (Boolean(committed?.xenonTripleRisk) !== Boolean(featureFlags?.xenonTripleRisk) ||
@@ -1627,7 +1640,6 @@ export const evaluateJevPositionManagement = (input: {
     const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, exitPlan, input.protocol)
     const freshUntil = jevBrokerEvidenceFreshUntilMs(portfolio.brokerState)
     const activeEvidence: Omit<JevExitEvidence, 'trigger'> = evidence
-    const observedMs = Date.parse(observedAt)
     const timing = { ...schedule, maximumHoldEvaluatedAt: evidence.observedAt }
     const exitAt = schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt
 
