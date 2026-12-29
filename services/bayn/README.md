@@ -175,6 +175,26 @@ opening equity and fees in microdollars, the feed, completed trades, minute bars
 price ranges. Use matching trade conditions for the partial minutes and bars. The tool preserves actual fill
 prices and all fees when shrinking sizes or excluding shorts. A price crossing alone cannot establish a fill.
 
+Run `bun services/bayn/tools/research/execution/rolling-markouts.ts /private/tape.json` to measure the
+price move after each rolling proposal. Keep the input and output private. The [test fixture](tools/research/execution/rolling-markouts.test.ts)
+shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps with up to nine fractional digits.
+
+- Choose one `feed` (`iex` or `sip`), a per-proposal `capMicros` (null uses the target), `delayMs` from
+  the signal bar close to entry, `holdMs` from entry to exit and `maxAgeMs` for both price samples.
+- Supply ordered `sessions` with regular `openAt`, `closeAt` and `windows`. Include one slot per rolling
+  checkpoint in order, including on early closes. Use null for no signal, `"MISSING"` for absent evidence
+  or null for the entire windows array if the session is unavailable.
+- Supply the first proposed leg from the first nonempty attempt in each window. Use its zero-based
+  `minute` from the open, `observedAt`, `symbol`, `side`, `originCloseMicros`, `targetMicros` and the
+  same symbol's `quotes`. Include withdrawals and the most recent book available at each cut. Each
+  quote carries `symbol`, `eventAt`, `ingestedAt`, `bidMicros`, `bidShares`, `askMicros` and `askShares`.
+
+The study sets the limit at the displayed touch seen at proposal time and checks the grace price guard.
+It requires sufficient displayed shares at both samples and a new exchange event after entry. `matchedOnly`
+includes midpoint movement, spread crossing, turnover and modeled session fees for pairs it could price.
+Inspect every rejection count before interpreting it. The study assumes independent proposals and cannot
+establish fills, borrow availability, Jev approval, portfolio returns or prospective profitability.
+
 Run the intraday weekly attribution report offline against the retained [intraday audit](../../docs/bayn/live-profitability-audit-runbook.md).
 Supply one audit JSON for a Monday–Sunday week (schema `bayn.weekly-attribution-report.v2`).
 
