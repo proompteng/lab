@@ -533,6 +533,8 @@ patches:
       kind: UserVolumeConfig
       name: tigerbeetle
       volumeType: directory
+kernelArgs:
+  - pcie_ports=compat
 ---
 kind: Machine
 name: ff115a00-c307-11f0-a28f-648eab3e4100

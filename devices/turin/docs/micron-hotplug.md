@@ -50,7 +50,23 @@ This distinguishes a hotplug power event from a drive that never trained. The so
 signals is unresolved. If POST never saw a drive, the map differs, or link/AER errors dominate, stop.
 Check cabling, power and firmware during a powered-down window.
 
-## Temporary intervention for unused drives
+## Check the running boot mode
+
+Turin's [Omni template](../../galactic/omni/cluster-template.yaml) requests `pcie_ports=compat` to
+prevent native PCIe hotplug from processing phantom button presses. A Git merge leaves the current
+boot unchanged. Schedule the [Omni rollout](../../galactic/omni/README.md) for maintenance. Verify
+the new installer and fence the Tengri workspaces before sync, which can drain and reboot Turin.
+
+On a compatibility boot, require `pciehp compat` on all five drives and `micron status verified`.
+Only `status` is available in this mode. The flag disables [native port services](https://github.com/gregkh/linux/blob/v6.18.58/drivers/pci/pcie/portdrv.c#L768-L787)
+across Turin, including power management events and bandwidth control. Before admitting workloads,
+verify both NICs, GPU, all nine NVMe namespaces, SAS and SATA disks, and Ceph health. Recheck for
+loss after cold boots and sustained reads. Firmware can still handle events.
+
+To roll back, remove the argument from Turin's Machine, repeat the reviewed rollout and verify the
+native bindings after reboot. The original button events may return.
+
+## Temporary intervention for unused drives on native boots
 
 Require a supervised maintenance window, unchanged physical wiring and no users, mounts, OSDs or local
 volumes on the target. Compare the printed boot ID to `turin read /proc/sys/kernel/random/boot_id`.
@@ -78,11 +94,11 @@ A failed check after a write can leave that change in place. Inspect the last sl
 
 Record held services with the boot ID. Require `micron status verified`, all five reads, nine NVMe
 namespaces total, and no new errors over a period longer than the observed recurrence. Recheck on every
-boot. This is a single-boot Linux workaround. No Talos schematic, kernel argument or GitOps setting persists it.
+boot. Each per-port hold lasts only for the current boot.
 
-## Rollback
+## Release a hold on a native boot
 
 With all consumers fenced and the slot still live, run `"$micron" release 1-1 "$boot"` for that held
-slot and verify `pciehp bound`. Repeat only for ports held in this boot. A normal maintenance reboot
+slot and verify `pciehp bound`. Repeat only for ports held in this boot. Rebooting into native mode
 also restores driver binding. Either route can restore the unexpected power events. Check the inventory
-again before admitting workloads. Avoid unattended retries, power-off writes and global hotplug overrides.
+again before admitting workloads. Avoid unattended retries and power-off writes.

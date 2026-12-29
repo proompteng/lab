@@ -307,6 +307,7 @@ const historyQuery = {
 test('a slow nested history retry can finish inside the original three-attempt header budget', async () => {
   const { client, stats } = makeScriptedClient([
     stall(),
+    stall(),
     resp({ afterMs: 9_999, body: JSON.stringify([orderResponse]), headers: { 'x-request-id': 'slow-page' } }),
   ])
   await run(
@@ -318,20 +319,20 @@ test('a slow nested history retry can finish inside the original three-attempt h
       const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
       yield* TestClock.adjust(5_000)
       expect(stats).toMatchObject({ calls: 2, canceled: 1, maxInFlight: 1 })
-      yield* TestClock.adjust(5_000)
-      expect(stats.calls).toBe(2)
-      yield* TestClock.adjust(4_999)
+      yield* TestClock.adjust(8_000)
+      expect(stats).toMatchObject({ calls: 3, canceled: 2, maxInFlight: 1 })
+      yield* TestClock.adjust(9_999)
       const result = yield* Fiber.join(pending)
       expect(result.evidence.requestId).toBe('slow-page')
       expect(result.value.map((order) => order.brokerOrderId)).toEqual([orderResponse.id])
-      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_200)
+      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_800)
     }),
     client,
   )
 })
 
 test.each([
-  ['history', historyQuery, 30_000, 15_000, 2, BrokerReadErrorKind.Transport],
+  ['history', historyQuery, 30_000, 23_000, 3, BrokerReadErrorKind.Transport],
   ['short read', historyQuery, 12_000, 12_000, 2, BrokerReadErrorKind.Timeout],
   ['open orders', { status: OrderCollection.Open, limit: 500 }, 30_000, 15_000, 3, BrokerReadErrorKind.Transport],
   ['health probe', { status: OrderCollection.All, limit: 1 }, 30_000, 15_000, 3, BrokerReadErrorKind.Transport],
@@ -1191,6 +1192,174 @@ describe('market-calendar single-stall header recovery', () => {
         const result = yield* Fiber.join(pending)
         expect(calls).toBe(2)
         expect(result.evidence.requestId).toBe('calendar-after-fast-timeout')
+      }),
+      client,
+    )
+  })
+})
+
+describe('order-history 3-attempt header retry and isolated pool rotation', () => {
+  const historyQuery = {
+    status: OrderCollection.All,
+    direction: SortDirection.Descending,
+    limit: 500,
+    until: '2026-12-28T20:00:08.192Z',
+  } as const
+
+  test('stalled attempt 2 poisons isolated pool #1 and rotates to fresh isolated pool #2 for attempt 3', async () => {
+    const pools: string[] = []
+    let created = 0
+    const makeHangingDispatcher = (label: string) =>
+      ({
+        request: (opts: { readonly signal?: AbortSignal | null }, _body?: unknown) =>
+          new Promise<never>((_resolve, reject) => {
+            pools.push(label)
+            opts.signal?.addEventListener('abort', () => reject(opts.signal?.reason ?? new Error('aborted')), {
+              once: true,
+            })
+          }),
+        close: async () => {},
+        destroy: async () => {},
+      }) as unknown as Undici.Dispatcher
+    const primaryDispatcher = makeHangingDispatcher('primary')
+    const isolatedOne = makeHangingDispatcher('isolated-1')
+    const isolatedTwo = {
+      request: async () => {
+        pools.push('isolated-2')
+        const body = '[]'
+        const raw = Buffer.from(body, 'utf8')
+        return {
+          statusCode: 200,
+          headers: { 'x-request-id': 'history-attempt-3', 'content-type': 'application/json' },
+          body: Object.assign(Readable.from([raw]), {
+            json: async () => JSON.parse(body) as unknown,
+            text: async () => body,
+            arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
+            dump: async () => {},
+          }),
+        }
+      },
+      close: async () => {},
+      destroy: async () => {},
+    } as unknown as Undici.Dispatcher
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make(connection)
+          const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* TestClock.adjust(5_000)
+          yield* TestClock.adjust(8_000)
+          const result = yield* Fiber.join(pending)
+          expect(result.evidence.requestId).toBe('history-attempt-3')
+          expect(pools).toEqual(['primary', 'isolated-1', 'isolated-2'])
+          expect(created).toBe(3)
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(connection, {
+              create: () => {
+                created += 1
+                if (created === 1) return primaryDispatcher
+                if (created === 2) return isolatedOne
+                return isolatedTwo
+              },
+              destroy: async () => {},
+            }),
+          ),
+          Effect.provide(TestClock.layer()),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+  })
+
+  test('slow 7.5s attempt 2 succeeds without firing attempt 3', async () => {
+    const { client, stats } = makeScriptedClient([
+      stall(),
+      resp({ afterMs: 7_500, body: '[]' }),
+      resp({ afterMs: 50, body: '[]' }),
+    ])
+    await run(
+      Effect.gen(function* () {
+        const broker = yield* make(connection)
+        const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(5_000)
+        yield* TestClock.adjust(7_500)
+        const result = yield* Fiber.join(pending)
+        expect(result.evidence.requestId).toBe('cal-2')
+        expect(stats.calls).toBe(2)
+        expect(stats.canceled).toBe(1)
+      }),
+      client,
+    )
+  })
+
+  test('slow 9.5s attempt 3 succeeds within 23s header budget leaving room for body decode', async () => {
+    const { client, stats } = makeScriptedClient([
+      stall(),
+      stall(),
+      resp({ afterMs: 9_500, bodyDelayMs: 1_000, body: '[]' }),
+    ])
+    await run(
+      Effect.gen(function* () {
+        const broker = yield* make(connection)
+        const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(5_000)
+        yield* TestClock.adjust(8_000)
+        yield* TestClock.adjust(9_500)
+        yield* TestClock.adjust(1_000)
+        const result = yield* Fiber.join(pending)
+        expect(result.evidence.requestId).toBe('cal-3')
+        expect(stats.calls).toBe(3)
+        expect(stats.canceled).toBe(2)
+      }),
+      client,
+    )
+  })
+
+  test('exhausted 3 stalls fail at 23s with Transport and 3 canceled attempts', async () => {
+    const { client, stats } = makeScriptedClient([stall()])
+    await run(
+      Effect.gen(function* () {
+        const broker = yield* make(connection)
+        const pending = yield* broker
+          .orders(historyQuery)
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(5_000)
+        expect(stats.calls).toBe(2)
+        yield* TestClock.adjust(7_999)
+        expect(stats.calls).toBe(2)
+        yield* TestClock.adjust(1)
+        expect(stats.calls).toBe(3)
+        yield* TestClock.adjust(9_999)
+        expect(stats.canceled).toBe(2)
+        yield* TestClock.adjust(1)
+        const error = yield* Fiber.join(pending)
+        expect(error.kind).toBe(BrokerReadErrorKind.Transport)
+        expect(stats).toMatchObject({ calls: 3, canceled: 3, inFlight: 0 })
+      }),
+      client,
+    )
+  })
+
+  test('fast 503 on attempt 1 plus 5s primary stall on attempt 2 still allows isolated attempt 3 within 23s header budget', async () => {
+    const { client, stats } = makeScriptedClient([
+      resp({ afterMs: 100, status: 503, body: err503 }),
+      stall(),
+      resp({ afterMs: 9_500, body: '[]' }),
+    ])
+    await run(
+      Effect.gen(function* () {
+        const broker = yield* make(connection)
+        const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(100)
+        expect(stats.calls).toBe(2)
+        yield* TestClock.adjust(5_000)
+        expect(stats.calls).toBe(3)
+        yield* TestClock.adjust(9_500)
+        const result = yield* Fiber.join(pending)
+        expect(result.evidence.requestId).toBe('cal-3')
+        expect(stats.calls).toBe(3)
+        expect(stats.canceled).toBe(1)
       }),
       client,
     )

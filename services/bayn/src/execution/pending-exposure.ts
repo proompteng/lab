@@ -39,7 +39,7 @@ const sideExposure = (orders: readonly PendingOrderAmount[], heldAtoms: bigint, 
   if (heldAtoms <= 0n || heldMicros <= 0n) return opening()
   const quantities: GroupedAmount[] = []
   for (const { group, remainingAtoms } of orders) {
-    if (group === undefined || remainingAtoms === undefined || remainingAtoms <= 0n) return opening()
+    if (remainingAtoms === undefined || remainingAtoms <= 0n) return opening()
     quantities.push({ group, amount: remainingAtoms })
   }
   const covered = sumGroupedWorstCase(quantities)
