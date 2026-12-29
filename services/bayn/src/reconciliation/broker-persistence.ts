@@ -13,6 +13,7 @@ import {
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
+import { canonicalSessionFills } from '../jev/xenon-rolling-flags'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -66,14 +67,16 @@ const makePassResult = (
     reconciliation: persisted.reconciliation,
     metrics: persisted.metrics,
   }
+  const sessionDate = accountTradingDate(decision.snapshot.reconciledAt)
   const sessionStoppedSides = deriveSessionStoppedSides({
     orders: decision.snapshot.orders,
     fills: decision.snapshot.fills,
-    sessionDate: accountTradingDate(decision.snapshot.reconciledAt),
+    sessionDate,
     ...(persisted.protectiveStopIntentIds !== undefined && persisted.protectiveStopIntentIds.length > 0
       ? { protectiveStopIntentIds: persisted.protectiveStopIntentIds }
       : {}),
   })
+  const sessionFills = canonicalSessionFills(decision.snapshot.fills, sessionDate)
   return {
     report,
     brokerState: {
@@ -89,6 +92,7 @@ const makePassResult = (
     riskContext: persisted.riskContext,
     protectionGroups,
     ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
+    sessionFills,
   }
 }
 

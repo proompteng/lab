@@ -3,7 +3,7 @@ import { Cause, Data, Result, pipe } from 'effect'
 import type { RatchetedStopLineage, VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import type { BrokerReadError } from '../broker/alpaca/failures'
 import type { Observed, Order as BrokerOrder, ReadEvidence } from '../broker/alpaca/model'
-import type { NativeProtection, OrderStatus } from '../execution/contracts'
+import type { Fill, NativeProtection, OrderStatus } from '../execution/contracts'
 import {
   renderBrokerObservationError,
   sourceTimestamp,
@@ -75,6 +75,8 @@ export interface ReconciliationPassResult {
   readonly protectionGroups?: readonly ReconciledProtectionGroup[]
   /** Protective stop-out `(symbol, side)` pairs observed earlier in the current ET trading session. */
   readonly sessionStoppedSides?: readonly SessionStoppedSide[]
+  /** Canonical positive-quantity reconciled broker fills in the current ET trading session. */
+  readonly sessionFills?: readonly Fill[]
 }
 
 export type PaginationFailureReason =

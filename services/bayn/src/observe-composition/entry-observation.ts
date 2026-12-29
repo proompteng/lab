@@ -8,9 +8,10 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCycle } from '../cycle/model'
 import { operationalError, type OperationalError } from '../errors'
+import type { Fill } from '../execution/contracts'
 import type { ExecutionSessionBinding } from '../execution-session'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
+import type { XenonRollingFeatureFlags } from '../jev/xenon-rolling-flags'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import type { JevContractError } from '../jev/contract'
@@ -51,7 +52,8 @@ export interface EntryObservationContext {
   readonly sessionDate: AutonomousCycle['identity']['executionSessionDate']
   readonly observedAt: string
   readonly admissionExpiresAt: number
-  readonly featureFlags?: BaynFeatureFlags
+  readonly featureFlags?: XenonRollingFeatureFlags
+  readonly sessionFills?: readonly Fill[]
   readonly hasEntryFeature?: NonNullable<IntradayMarketDataService['hasEntryFeature']>
   readonly loadSnapshot: (
     query: IntradaySnapshotQuery,
@@ -127,6 +129,7 @@ export const observeChartEntry = (
         admissionDeadlineAt: context.admissionExpiresAt,
         sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
         featureFlags,
+        ...(context.sessionFills === undefined ? {} : { sessionFills: context.sessionFills }),
       },
       loadEligibility,
     ).pipe(
@@ -174,7 +177,13 @@ export const observeChartEntry = (
           message: 'Entry admission expired before its decision evidence completed',
           readiness: DecisionReadinessReason.NoEligibleCandidate,
         })
-      return yield* Effect.fromResult(strategy.definition.decide({ market: evidence, featureFlags }))
+      return yield* Effect.fromResult(
+        strategy.definition.decide({
+          market: evidence,
+          featureFlags,
+          ...(context.sessionFills === undefined ? {} : { sessionFills: context.sessionFills }),
+        }),
+      )
     }).pipe(
       withObservedStage('bayn.jev.entry-selection', { operation: preparation === undefined ? 'replay' : 'retained' }),
     )

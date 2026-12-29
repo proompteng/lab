@@ -427,6 +427,9 @@ export const compileObserveStrategyDecision = <R>(
       observedAt: initialFacts.evaluatedAt,
       admissionExpiresAt,
       featureFlags,
+      ...(initialFacts.reconciliation.sessionFills === undefined
+        ? {}
+        : { sessionFills: initialFacts.reconciliation.sessionFills }),
       ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
       loadSnapshot,
     })

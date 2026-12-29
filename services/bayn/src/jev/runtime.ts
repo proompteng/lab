@@ -44,7 +44,11 @@ import {
   type Trailing5sTradeBucket,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
-import { prior1mBarVolumeWholeShares, trailing5sTradeBucketForSymbol } from './trading-signals'
+import {
+  prior1mBarVolumeWholeShares,
+  trailing5sTradeBucketForSymbol,
+  type JevTradingSignalOptions,
+} from './trading-signals'
 import {
   evaluateJevEntryEvidenceDrift,
   isXenonMiddayContinuationPlan,
@@ -69,8 +73,8 @@ import {
 } from './observation-query'
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
-import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
+import { xenonRollingFeatureFlagsMatch, type XenonRollingFeatureFlags } from './xenon-rolling-flags'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -328,7 +332,9 @@ export type JevEntrySessionContext = {
 
 export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
   readonly sessionContext?: JevEntrySessionContext
-  readonly featureFlags?: BaynFeatureFlags
+  readonly featureFlags?: XenonRollingFeatureFlags
+  readonly completedP2Baskets?: number
+  readonly sessionFills?: readonly Fill[]
 }
 
 export type JevEntryEligibilityLoader<E, R> =
@@ -343,7 +349,7 @@ export const loadNativeEntryObservation = <E, R>(
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   loadEligibility?: JevEntryEligibilityLoader<E, R>,
   sessionContext?: JevEntrySessionContext,
-  featureFlags?: BaynFeatureFlags,
+  signalOptions?: JevTradingSignalOptions,
 ) =>
   Effect.gen(function* () {
     const store = yield* CandidateObservationStore
@@ -467,8 +473,12 @@ export const loadNativeEntryObservation = <E, R>(
               ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
             },
             {
-              graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
-              ...(featureFlags === undefined ? {} : { featureFlags }),
+              graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
+              ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
+              ...(signalOptions?.completedP2Baskets === undefined
+                ? {}
+                : { completedP2Baskets: signalOptions.completedP2Baskets }),
+              ...(signalOptions?.sessionFills === undefined ? {} : { sessionFills: signalOptions.sessionFills }),
               eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
             },
           )
@@ -719,13 +729,23 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           availableAt: utcInstantFromEpochMillis(options.admissionDeadlineAt),
         })
       }
+      const signalOptions: JevTradingSignalOptions | undefined =
+        options.featureFlags === undefined &&
+        options.completedP2Baskets === undefined &&
+        options.sessionFills === undefined
+          ? undefined
+          : {
+              ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+              ...(options.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+              ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+            }
       const { snapshot, observation, source, inputAvailableAt } = yield* loadNativeEntryObservation(
         input,
         rangeEndAt,
         loadSnapshot,
         loadEligibility,
         options.sessionContext,
-        options.featureFlags,
+        signalOptions,
       )
       if (
         options.admissionDeadlineAt !== undefined &&
@@ -750,7 +770,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             source,
             utcInstantFromEpochMillis(inferenceExpiresAt),
             planVersion,
-            options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+            signalOptions,
           ),
         ),
       ).pipe(
@@ -902,13 +922,13 @@ export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
-  options?: { readonly featureFlags?: BaynFeatureFlags },
+  options?: { readonly featureFlags?: XenonRollingFeatureFlags },
 ) =>
   Result.gen(function* () {
     if (
       options?.featureFlags !== undefined &&
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      Boolean(decision.featureFlags?.xenonTripleRisk) !== options.featureFlags.xenonTripleRisk
+      !xenonRollingFeatureFlagsMatch(decision.featureFlags, options.featureFlags)
     ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),

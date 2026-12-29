@@ -3,6 +3,7 @@ import {
   isJevProtocolV56OrNewer,
   isJevProtocolV57,
   isJevProtocolV58,
+  usesRollingXenon,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
   usesXenonJevSystemOneFilter,
@@ -17,9 +18,15 @@ import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
-import { BaynFeatureFlagsSchema, hasEnabledBaynFeatureFlag, type BaynFeatureFlags } from '../feature-flags/catalog'
+import { FillSchema } from '../execution/contracts'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
+import {
+  hasEnabledXenonRollingFeatureFlag,
+  isPaperRollingXenonProtocol,
+  verifySessionFillsForObservation,
+  XenonRollingFeatureFlagsSchema,
+} from './xenon-rolling-flags'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { attachVerifiedFrozenCanonicalBytes, canonicalHashV1Result, sha256 } from '../hash'
@@ -53,6 +60,7 @@ import {
   reproduceJevTradingSignalBatchEvidence,
   resolveXenonV59LiveSignalOptions,
   signalPriceMicros,
+  type JevTradingSignalOptions,
   type PreparedJevBatch,
 } from './trading-signals'
 import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
@@ -308,11 +316,21 @@ const finalizeVerifiedDecisionEvidence = (
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
 
-export interface JevEntryDecisionOptions {
+export interface JevEntryDecisionOptions extends JevTradingSignalOptions {
   readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy
   readonly legacyXenonPlan?: boolean
-  readonly featureFlags?: BaynFeatureFlags
 }
+
+const tradingSignalOptionsFrom = (options?: JevEntryDecisionOptions): JevTradingSignalOptions | undefined =>
+  options?.featureFlags === undefined &&
+  options?.completedP2Baskets === undefined &&
+  options?.sessionFills === undefined
+    ? undefined
+    : {
+        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        ...(options?.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+        ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+      }
 
 const reproduceDecodedDecisionEvidence = (
   evidence: JevDecisionEvidence,
@@ -322,7 +340,7 @@ const reproduceDecodedDecisionEvidence = (
   reproduceDecodedJevTradingSignalBatchEvidence(
     evidence.observation,
     evidence.batchPlan,
-    options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+    tradingSignalOptionsFrom(options),
   ).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
     Result.flatMap(({ observation, plan, preparedPlan }) =>
@@ -350,7 +368,7 @@ export const reproduceDecisionEvidence = (
         ? yield* reproduceJevTradingSignalBatchEvidence(
             evidence.observation,
             evidence.batchPlan,
-            options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+            tradingSignalOptionsFrom(options),
           )
         : {
             observation: prepared.batch.source.verified,
@@ -872,10 +890,8 @@ export const selectJevEntryCandidates = (
         options?.legacyXenonPlan === true
           ? { graceMinutes: 2 as const }
           : yield* resolveXenonV59LiveSignalOptions(observation)
-      const xenonOptions =
-        options?.featureFlags === undefined
-          ? baseXenonOptions
-          : { ...baseXenonOptions, featureFlags: options.featureFlags }
+      const signalOptions = tradingSignalOptionsFrom(options)
+      const xenonOptions = signalOptions === undefined ? baseXenonOptions : { ...baseXenonOptions, ...signalOptions }
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const isLiveF1Plan =
         options?.legacyXenonPlan !== true &&
@@ -895,15 +911,20 @@ export const selectJevEntryCandidates = (
           )
         : undefined
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+      const effectiveP2ConcentrationPolicy =
+        options?.v59P2ConcentrationPolicy ??
+        (isPaperRollingXenonProtocol(observation.protocol) && options?.featureFlags?.xenonP2SingleLegPerWindow === true
+          ? 'SINGLE_LEG_PER_WINDOW'
+          : undefined)
       const basketOptions =
-        options?.v59P2ConcentrationPolicy === undefined &&
+        effectiveP2ConcentrationPolicy === undefined &&
         plannedF1DirNotionalMicros === undefined &&
         options?.featureFlags === undefined
           ? undefined
           : {
-              ...(options?.v59P2ConcentrationPolicy === undefined
+              ...(effectiveP2ConcentrationPolicy === undefined
                 ? {}
-                : { p2ConcentrationPolicy: options.v59P2ConcentrationPolicy }),
+                : { p2ConcentrationPolicy: effectiveP2ConcentrationPolicy }),
               ...(plannedF1DirNotionalMicros === undefined ? {} : { plannedF1DirNotionalMicros }),
               ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
             }
@@ -1268,11 +1289,27 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
   Result.gen(function* () {
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
+    const activeFlags = hasEnabledXenonRollingFeatureFlag(options?.featureFlags) ? options.featureFlags : undefined
+    const needsRollingSessionFills =
+      isPaperRollingXenonProtocol(source.observation.protocol) &&
+      usesRollingXenon(source.observation.protocol) &&
+      activeFlags?.xenonStrongRollingGate === true &&
+      activeFlags?.xenonRetireRollingEntries !== true
+    const recordedSessionFills =
+      needsRollingSessionFills && options?.sessionFills !== undefined
+        ? yield* verifySessionFillsForObservation(options.sessionFills, source.observation)
+        : undefined
+    const effectiveSessionFills = recordedSessionFills ?? options?.sessionFills
     const selectionOptions: JevEntryDecisionOptions | undefined =
-      isLegacyXenonBatchPlan(source.preparedPlan) || options?.featureFlags !== undefined
+      isLegacyXenonBatchPlan(source.preparedPlan) ||
+      options?.featureFlags !== undefined ||
+      options?.completedP2Baskets !== undefined ||
+      effectiveSessionFills !== undefined
         ? {
             ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
             ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+            ...(options?.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+            ...(effectiveSessionFills === undefined ? {} : { sessionFills: effectiveSessionFills }),
           }
         : undefined
     const selection = yield* selectJevEntryCandidates(
@@ -1285,12 +1322,12 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       ),
       selectionOptions,
     )
-    const activeFlags = hasEnabledBaynFeatureFlag(options?.featureFlags) ? options.featureFlags : undefined
     const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,
       ...(yield* makeChartEntryTargetMaterial(source, selection)),
       ...(activeFlags === undefined ? {} : { featureFlags: activeFlags }),
+      ...(recordedSessionFills === undefined ? {} : { sessionFills: recordedSessionFills }),
     }
     ownedEntryTargetFlag.mark(target)
     return freezeEvidence(target)
@@ -1371,7 +1408,8 @@ export const ChartEntryTargetFields = {
   ),
   hftOfiGateDecisions: Schema.optionalKey(Schema.Array(HftOfiGateDecisionSchema)),
   shortLiquidityGateDecisions: Schema.optionalKey(Schema.Array(ShortLiquidityGateDecisionSchema)),
-  featureFlags: Schema.optionalKey(BaynFeatureFlagsSchema),
+  featureFlags: Schema.optionalKey(XenonRollingFeatureFlagsSchema),
+  sessionFills: Schema.optionalKey(Schema.Array(FillSchema)),
   evidence: JevDecisionEvidenceSchema,
 }
 
@@ -1486,7 +1524,12 @@ export const JevEntryTargetSchema = TargetBase.check(
     // The schema decoded these orders. Reuse their canonical bytes for the observation, target and planner checks.
     if (capture !== undefined) freezeEvidence(evidence.observation.portfolio.brokerState.orders)
     const replayOptions: JevEntryDecisionOptions | undefined =
-      target.featureFlags === undefined ? undefined : { featureFlags: target.featureFlags }
+      target.featureFlags === undefined && target.sessionFills === undefined
+        ? undefined
+        : {
+            ...(target.featureFlags === undefined ? {} : { featureFlags: target.featureFlags }),
+            ...(target.sessionFills === undefined ? {} : { sessionFills: target.sessionFills }),
+          }
     const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8, replayOptions)
     const reproduced = verifiedSource.pipe(
       Result.flatMap((source) => deriveEntryTargetFromSource(source, replayOptions)),
@@ -1532,12 +1575,19 @@ const makeChartDefinition = (
   name: 'jev',
   holdingPeriod: 'INTRADAY',
   parameters: protocol,
-  decide: ({ market, featureFlags }) =>
+  decide: ({ market, featureFlags, sessionFills }) =>
     Result.gen(function* () {
       const expected = yield* canonicalHashV1Result(protocol)
       const actual = yield* canonicalHashV1Result(market.observation.protocol)
       if (expected !== actual) return yield* unavailable('Jev observation protocol differs from the active strategy')
-      return yield* decideJevEntry(market, featureFlags === undefined ? undefined : { featureFlags })
+      const options: JevEntryDecisionOptions | undefined =
+        featureFlags === undefined && sessionFills === undefined
+          ? undefined
+          : {
+              ...(featureFlags === undefined ? {} : { featureFlags }),
+              ...(sessionFills === undefined ? {} : { sessionFills }),
+            }
+      return yield* decideJevEntry(market, options)
     }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev strategy decision failed', cause }))),
 })
 

@@ -23,8 +23,9 @@ import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import type { Fill } from '../execution/contracts'
 import { jevMarketForSymbol } from './markets'
+import type { XenonRollingFeatureFlags } from './xenon-rolling-flags'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
 import { missingMinuteBars } from '../market-data/streaming/inputs'
@@ -1180,10 +1181,7 @@ const xenonV59RequestForSymbol = (
     : resolveXenonV59LiveSignalOptions(observation)
   ).pipe(
     Result.flatMap((xenonOptions) =>
-      xenonEntryOrdersWithFeatures(observation, {
-        ...xenonOptions,
-        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-      }),
+      xenonEntryOrdersWithFeatures(observation, { ...xenonOptions, ...xenonSignalOptionsFrom(options) }),
     ),
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
@@ -1246,8 +1244,16 @@ export const reproduceJevRequestFromVerifiedObservation = (
   })
 
 export interface JevTradingSignalOptions {
-  readonly featureFlags?: BaynFeatureFlags
+  readonly featureFlags?: XenonRollingFeatureFlags
+  readonly completedP2Baskets?: number
+  readonly sessionFills?: readonly Fill[]
 }
+
+const xenonSignalOptionsFrom = (options?: JevTradingSignalOptions) => ({
+  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+  ...(options?.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+  ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+})
 
 const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
@@ -1288,11 +1294,11 @@ const batchFromObservation = (
             xenonMode === 'legacy'
               ? {
                   graceMinutes: 2 as const,
-                  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+                  ...xenonSignalOptionsFrom(options),
                 }
               : {
                   ...(yield* resolveXenonV59LiveSignalOptions(observation, index)),
-                  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+                  ...xenonSignalOptionsFrom(options),
                 },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
@@ -1497,9 +1503,12 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
+  readonly options?: JevTradingSignalOptions
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
+    Result.flatMap((observation) =>
+      batchFromObservation(observation, input.expiresAt, input.planVersion, 'live', input.options),
+    ),
     Result.map(({ plan }) => plan),
   )
 

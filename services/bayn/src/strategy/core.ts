@@ -1,6 +1,7 @@
 import type { Result } from 'effect'
 
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import type { Fill } from '../execution/contracts'
+import type { XenonRollingFeatureFlags } from '../jev/xenon-rolling-flags'
 
 /** A concrete strategy closes this to its finite tagged decision-failure union. */
 export interface StrategyDecisionFailure {
@@ -15,7 +16,8 @@ export interface TargetPortfolio {
 /** Inputs verified by the caller before a pure strategy decision is requested. */
 export interface VerifiedStrategyContext<TMarket> {
   readonly market: TMarket
-  readonly featureFlags?: BaynFeatureFlags
+  readonly featureFlags?: XenonRollingFeatureFlags
+  readonly sessionFills?: readonly Fill[]
 }
 
 /** Pure strategy identity and decision boundary shared by development and runtimes. */
