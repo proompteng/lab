@@ -12,6 +12,9 @@ import {
   decodeXenonIntradayCorePolicy,
   makeXenonIntradayCorePolicy,
   prenoonXenonIntradayCorePolicy,
+  resolveXenonEffectiveSizingLimits,
+  XENON_BASE_RISK_MULTIPLIER,
+  XENON_TRIPLE_RISK_MULTIPLIER,
   xenonIntradayCoreIdentity,
   xenonIntradayCorePolicyHash,
   xenonIntradayCoreSchemaVersion,
@@ -1010,5 +1013,194 @@ describe('bayn.xenon-intraday-core-policy.v1 — Causality, Continuity, SPY Excl
     expect(noSemisOrders.map((o) => o.symbol)).toEqual(['QQQ'])
     const qqqOrder = noSemisOrders[0]!
     expect(qqqOrder.action === 'ENTER' ? qqqOrder.notionalUsd : 0).toBe(24_000)
+  })
+
+  test('riskMultiplier=3 triples riskBudgetBps and pre-funding notionals once across all 8 live v59 tags without mutating policy hashes or stop geometry', () => {
+    const policy = Result.getOrThrow(makeXenonIntradayCorePolicy('v2d_2phase'))
+    const baseIdentity = Result.getOrThrow(xenonIntradayCoreIdentity(policy))
+    const baseLimits = resolveXenonEffectiveSizingLimits(policy, XENON_BASE_RISK_MULTIPLIER)
+    const tripleLimits = resolveXenonEffectiveSizingLimits(policy, XENON_TRIPLE_RISK_MULTIPLIER)
+
+    expect(baseLimits.riskBudgetBps).toBe(70)
+    expect(tripleLimits.riskBudgetBps).toBe(210)
+    expect(tripleLimits.f1EquityCapUsd).toBe(108_000)
+    expect(tripleLimits.p2EquityCapUsd).toBe(108_000)
+    expect(tripleLimits.f3EquityCapUsd).toBe(63_000)
+    expect(tripleLimits.etfCapUsd).toBe(135_000)
+    expect(tripleLimits.f1NetBudgetEquityFraction).toBeCloseTo(2.88, 12)
+    expect(tripleLimits.f1GrossBudgetEquityFraction).toBeCloseTo(5.25, 12)
+    expect(tripleLimits.f3W1bGrossBudgetEquityFraction).toBeCloseTo(5.25, 12)
+    expect(tripleLimits.f3W1bNetBudgetEquityFraction).toBeCloseTo(2.85, 12)
+    expect(tripleLimits.p2NetBudgetEquityFraction).toBeCloseTo(2.88, 12)
+    // Immutable policy & identity remain untouched.
+    expect(policy.riskBudgetBps).toBe(70)
+    expect(policy.f1EquityCapUsd).toBe(36_000)
+    expect(Result.getOrThrow(xenonIntradayCoreIdentity(policy))).toEqual(baseIdentity)
+
+    // Exercise F1 (F1_MEGA_HEDGE, F1_DIR_SEMI, F1_DIR_ETF), F3 (F3_W1A_L, F3_W1A_S, F3_W1B_ETF),
+    // and P2 (P2_MID_SEMI, P2_MID_ETF) on $93,005.28 equity (Paper Account #1 scale).
+    const nSym = SYNTHETIC_SYMBOLS.length
+    const allValid = Array.from({ length: nSym }, () => true)
+    const equityUsd = 93_005.28
+
+    const runMultiSession = (riskMultiplier: 1 | 3) => {
+      const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+      const byTag = new Map<string, { notionalUsd: number; stopPrice: number; stopDistanceBps: number }[]>()
+      const record = (orders: ReturnType<XenonIntradayCorePlanner['onBar']>) => {
+        for (const o of orders) {
+          if (o.action !== 'ENTER') continue
+          const list = byTag.get(o.tag) ?? []
+          list.push({
+            notionalUsd: o.notionalUsd,
+            stopPrice: o.stopPrice,
+            stopDistanceBps: o.bracketMicros.stopDistanceBps,
+          })
+          byTag.set(o.tag, list)
+        }
+      }
+
+      // Build 5 trending history sessions for F1 (|mac| >= 12bp).
+      for (let d = 0; d < 5; d++) {
+        planner.onSessionStart({
+          date: `2026-12-${String(14 + d).padStart(2, '0')}`,
+          equityUsd,
+          totalMinutes: 390,
+          flattenBeforeCloseMinutes: 5,
+          symbols: SYNTHETIC_SYMBOLS,
+          hasPrevDay: d > 0,
+          prevDay:
+            d > 0
+              ? {
+                  close: Array.from({ length: nSym }, () => 100 + (d - 1)),
+                  rangeBps: Array.from({ length: nSym }, () => 180),
+                }
+              : null,
+        })
+        planner.onSessionEnd({
+          closes: Array.from({ length: nSym }, () => 100 + d),
+          rangeBps: Array.from({ length: nSym }, () => 180),
+          volumes: Array.from({ length: nSym }, () => 100_000),
+        })
+      }
+
+      // Session A: F1 + P2_MID
+      const o0 = Array.from({ length: nSym }, () => 100)
+      const c1 = Array.from({ length: nSym }, () => 100.3)
+      const v1 = Array.from({ length: nSym }, () => 10_000)
+      planner.onSessionStart({
+        date: '2026-12-21',
+        equityUsd,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols: SYNTHETIC_SYMBOLS,
+        hasPrevDay: true,
+        prevDay: { close: Array.from({ length: nSym }, () => 104), rangeBps: Array.from({ length: nSym }, () => 180) },
+      })
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0: c1, val0: allValid })
+      record(planner.onBar(1, { totalMinutes: 390, positions: [], o0, cm: c1, vm: v1, val0: allValid, valM: allValid }))
+      const c150 = Array.from({ length: nSym }, () => 100)
+      const c180 = Array.from({ length: nSym }, () => 100.4)
+      record(
+        planner.onBar(180, {
+          totalMinutes: 390,
+          positions: [],
+          cm: c180,
+          vm: v1,
+          c150,
+          valM: allValid,
+          val150: allValid,
+        }),
+      )
+
+      // Session B: Flat macro -> F3_W1A + F3_W1B
+      const flatPlanner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+      for (let d = 0; d < 5; d++) {
+        flatPlanner.onSessionStart({
+          date: `2026-12-${String(14 + d).padStart(2, '0')}`,
+          equityUsd,
+          totalMinutes: 390,
+          flattenBeforeCloseMinutes: 5,
+          symbols: SYNTHETIC_SYMBOLS,
+          hasPrevDay: d > 0,
+          prevDay:
+            d > 0
+              ? { close: Array.from({ length: nSym }, () => 100), rangeBps: Array.from({ length: nSym }, () => 180) }
+              : null,
+        })
+        flatPlanner.onSessionEnd({
+          closes: Array.from({ length: nSym }, () => 100),
+          rangeBps: Array.from({ length: nSym }, () => 180),
+          volumes: Array.from({ length: nSym }, () => 100_000),
+        })
+      }
+      flatPlanner.onSessionStart({
+        date: '2026-12-22',
+        equityUsd,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols: SYNTHETIC_SYMBOLS,
+        hasPrevDay: true,
+        prevDay: { close: Array.from({ length: nSym }, () => 100), rangeBps: Array.from({ length: nSym }, () => 180) },
+      })
+      const c0Spread = Array.from({ length: nSym }, (_, i) => 100 + (i - 8) * 0.25)
+      flatPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0: c0Spread, val0: allValid })
+      const w1aOrders = flatPlanner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        cm: c0Spread,
+        vm: v1,
+        val0: allValid,
+        valM: allValid,
+      })
+      record(w1aOrders)
+      const closes0to29 = Array.from({ length: nSym }, (_, i) =>
+        Array.from({ length: 30 }, (_, t) => (c0Spread[i] ?? 100) + t * 0.01),
+      )
+      const w1aPositions: XenonOpenPosition[] = w1aOrders
+        .filter((o) => o.action === 'ENTER')
+        .map((o) => ({ symbol: o.symbol, side: o.side, shares: Math.floor(o.notionalUsd / 100), markPrice: 100 }))
+      record(
+        flatPlanner.onBar(29, {
+          totalMinutes: 390,
+          positions: w1aPositions,
+          o0,
+          closes0to29,
+          vm: v1,
+          val0: allValid,
+          valM: allValid,
+        }),
+      )
+      return byTag
+    }
+
+    const base = runMultiSession(1)
+    const triple = runMultiSession(3)
+    const expectedTags = [
+      'F1_MEGA_HEDGE',
+      'F1_DIR_SEMI',
+      'F1_DIR_ETF',
+      'F3_W1A_L',
+      'F3_W1A_S',
+      'F3_W1B_ETF',
+      'P2_MID_SEMI',
+      'P2_MID_ETF',
+    ] as const
+    for (const tag of expectedTags) {
+      const bList = base.get(tag)
+      const tList = triple.get(tag)
+      expect(bList?.length).toBeGreaterThan(0)
+      expect(tList?.length).toBe(bList!.length)
+      for (let i = 0; i < bList!.length; i++) {
+        const b = bList![i]!
+        const t = tList![i]!
+        // Exact 3x scaling ONCE (never 9x), rounded to cents.
+        expect(t.notionalUsd).toBeCloseTo(b.notionalUsd * 3, 1)
+        expect(t.notionalUsd).toBeLessThan(b.notionalUsd * 3.01)
+        // Stop geometry is preserved identically.
+        expect(t.stopPrice).toBe(b.stopPrice)
+        expect(t.stopDistanceBps).toBe(b.stopDistanceBps)
+      }
+    }
   })
 })

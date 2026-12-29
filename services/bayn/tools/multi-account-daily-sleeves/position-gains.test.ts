@@ -79,6 +79,7 @@ test('locks a decision to the first mature reversal, independent of later highs 
       ],
     },
   })
+  expect(before).not.toHaveProperty('profitLock')
   expect(after?.reversal).toEqual(before?.reversal)
   expect(after?.peak?.grossMicros).toBe('14000000')
 })
@@ -371,82 +372,5 @@ test('excludes partial inventory, distinguishes no overlap, and never counts the
   expect(measureJointExposure([first, { ...second, entry: { ...second.entry, symbol: 'NVDA' } }], quotes)).toEqual({
     status: 'UNAVAILABLE',
     reason: 'OVERLAPPING_SYMBOL',
-  })
-})
-
-test('tracks spread-guarded sustained-peak profit lock across archive and controller holds', () => {
-  const quoteWithOpp = (
-    second: number,
-    priceMicros: number,
-    oppositePriceMicros: number,
-    displayedShares = 2,
-  ): GainQuote => ({
-    ...mark(second, priceMicros),
-    oppositePriceMicros: String(oppositePriceMicros),
-    displayedShares,
-  })
-  const holdWithOpp = (second: number, priceMicros: number, oppositePriceMicros: number, displayedShares = 2) => ({
-    ...hold(second, priceMicros),
-    oppositePriceMicros: String(oppositePriceMicros),
-    displayedShares,
-  })
-  const archiveQuotes: GainQuote[] = [
-    quoteWithOpp(4500, 101_000_000, 101_020_000),
-    quoteWithOpp(4506, 101_000_000, 101_020_000),
-    quoteWithOpp(4512, 101_000_000, 101_020_000),
-    quoteWithOpp(4518, 101_000_000, 101_020_000),
-    quoteWithOpp(4530, 99_000_000, 100_000_000), // 100.5bp wide stub — rejected
-    quoteWithOpp(4560, 100_400_000, 100_420_000, 1), // shallow (1 < 2) tight stop cross
-  ]
-  const holds = [
-    holdWithOpp(4500, 101_000_000, 101_020_000),
-    holdWithOpp(4506, 101_000_000, 101_020_000),
-    holdWithOpp(4512, 101_000_000, 101_020_000),
-    holdWithOpp(4518, 101_000_000, 101_020_000),
-    holdWithOpp(4530, 99_000_000, 100_000_000), // wide stub — rejected
-    holdWithOpp(4560, 100_400_000, 100_420_000, 1),
-  ]
-  const fullOnly = archiveQuotes.filter((q) => q.displayedShares >= 2)
-  const before = replayPositionGains(position(), fullOnly, holds, [], undefined, archiveQuotes)
-  const after = replayPositionGains(position(), fullOnly, holds, [], undefined, [
-    ...archiveQuotes,
-    quoteWithOpp(4620, 108_000_000, 108_020_000),
-  ])
-  expect(before?.profitLock.archive).toMatchObject({
-    tightSamples: 5,
-    rejectedWideSpreadSamples: 1,
-    armed: { tickAt: at(4518), stopPriceMicros: '100500000' },
-    triggered: {
-      tickAt: at(4560),
-      stopPriceMicros: '100500000',
-      fillPriceMicros: '100400000',
-      displayedShares: 1,
-      fullSizeConfirmed: false,
-      grossMicros: '800000',
-    },
-  })
-  expect(before?.profitLock.controller).toMatchObject({
-    status: 'OBSERVED',
-    tightSamples: 5,
-    rejectedWideSpreadSamples: 1,
-    armed: { stopPriceMicros: '100500000' },
-    triggered: { fillPriceMicros: '100400000', fullSizeConfirmed: false },
-  })
-  expect(after?.profitLock.archive).toEqual(
-    before?.profitLock.archive == null
-      ? null
-      : { ...before.profitLock.archive, samples: before.profitLock.archive.samples + 1 },
-  )
-
-  const shortResult = replayPositionGains(position(false), [
-    quoteWithOpp(4500, 99_000_000, 98_980_000),
-    quoteWithOpp(4506, 99_000_000, 98_980_000),
-    quoteWithOpp(4512, 99_000_000, 98_980_000),
-    quoteWithOpp(4518, 99_000_000, 98_980_000),
-    quoteWithOpp(4560, 99_600_000, 99_580_000),
-  ])
-  expect(shortResult?.profitLock.archive).toMatchObject({
-    armed: { stopPriceMicros: '99500000' },
-    triggered: { fillPriceMicros: '99600000', grossMicros: '800000', fullSizeConfirmed: true },
   })
 })

@@ -1,6 +1,14 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
-import { isRollingXenonMinute, rollingXenonSchedule, type XenonIntradayCorePolicy } from './policy'
+import {
+  isRollingXenonMinute,
+  resolveXenonEffectiveSizingLimits,
+  rollingXenonSchedule,
+  XENON_BASE_RISK_MULTIPLIER,
+  type XenonEffectiveSizingLimits,
+  type XenonIntradayCorePolicy,
+  type XenonRiskMultiplier,
+} from './policy'
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -456,6 +464,7 @@ const arraysEqual = (a: readonly string[] | null, b: readonly string[]): boolean
  */
 export class XenonIntradayCorePlanner {
   readonly policy: XenonIntradayCorePolicy
+  private readonly sizing: XenonEffectiveSizingLimits
   private readonly candidateSymbolSet: ReadonlySet<string>
   private histCloses: number[][] = []
   private histRanges: number[][] = []
@@ -477,8 +486,9 @@ export class XenonIntradayCorePlanner {
   private lastRqBps: number | null = null
   private lastRqBenchmarkAtr10Bps: number | null = null
 
-  constructor(policy: XenonIntradayCorePolicy) {
+  constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
     this.policy = policy
+    this.sizing = resolveXenonEffectiveSizingLimits(policy, options?.riskMultiplier ?? XENON_BASE_RISK_MULTIPLIER)
     this.candidateSymbolSet = new Set(policy.candidateSymbols)
   }
 
@@ -714,7 +724,7 @@ export class XenonIntradayCorePlanner {
     if (!Number.isFinite(refPx) || refPx <= 0.0) return null
     const stopPct = stopBps / 10_000
     const stopPrice = roundHalfToEven(refPx * (1.0 - sideNum * stopPct), 4)
-    const riskCap = ((this.policy.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
+    const riskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
     const capped = Math.min(notionalUsd, riskCap)
     if (capped < this.policy.minOrderNotionalUsd) return null
     const side: XenonOrderSide = sideNum > 0 ? 'LONG' : 'SHORT'
@@ -933,7 +943,7 @@ export class XenonIntradayCorePlanner {
           const hedge = this.makeEnterOrder(
             mega.sym,
             dm === 1 ? -1 : 1,
-            this.policy.f1EquityCapUsd * vsc,
+            this.sizing.f1EquityCapUsd * vsc,
             mega.px,
             this.policy.preNoonHoldMinutes,
             'F1_MEGA_HEDGE',
@@ -951,11 +961,15 @@ export class XenonIntradayCorePlanner {
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
         const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
         const etfs = selectRankedLegs(this.rankEtfs(cm, vm, valM, dv), 1, input.eligibleCandidate, input.pinnedSymbols)
-        const budget = 0.96 * this.equityUsd + counter
+        const budget = this.sizing.f1NetBudgetEquityFraction * this.equityUsd + counter
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
-          const capS = this.policy.f1EquityCapUsd * vsc
-          const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const capS = this.sizing.f1EquityCapUsd * vsc
+          const nU = Math.min(
+            capS,
+            budget - used,
+            this.sizing.f1GrossBudgetEquityFraction * this.equityUsd - counter - used,
+          )
           const selected = semis[slot]
           const leg = selected ?? unfilteredSemiSlots[slot]
           if (leg === undefined) continue
@@ -976,8 +990,12 @@ export class XenonIntradayCorePlanner {
         }
         const topEtf = etfs[0]
         if (topEtf !== undefined) {
-          const capS = this.policy.etfCapUsd * vsc
-          const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const capS = this.sizing.etfCapUsd * vsc
+          const nU = Math.min(
+            capS,
+            budget - used,
+            this.sizing.f1GrossBudgetEquityFraction * this.equityUsd - counter - used,
+          )
           const o = this.makeEnterOrder(
             topEtf.sym,
             dm,
@@ -1077,7 +1095,7 @@ export class XenonIntradayCorePlanner {
                 const o = this.makeEnterOrder(
                   sym,
                   sd,
-                  this.policy.f3EquityCapUsd,
+                  this.sizing.f3EquityCapUsd,
                   px,
                   this.policy.preNoonHoldMinutes,
                   tag,
@@ -1158,8 +1176,8 @@ export class XenonIntradayCorePlanner {
             const p = activeBySym.get(s)
             if (p !== undefined) oppV += Math.abs(p.shares * p.markPrice)
           }
-          const remG = Math.max(0.0, 1.75 * this.equityUsd - (domV + oppV))
-          const remN = Math.max(0.0, 0.95 * this.equityUsd - (domV - oppV))
+          const remG = Math.max(0.0, this.sizing.f3W1bGrossBudgetEquityFraction * this.equityUsd - (domV + oppV))
+          const remN = Math.max(0.0, this.sizing.f3W1bNetBudgetEquityFraction * this.equityUsd - (domV - oppV))
           const dv = this.dvol10(nSym)
           const etfs = selectRankedLegs(
             this.rankEtfs(cm29, vm, valM, dv).filter((e) => !activeBySym.has(e.sym)),
@@ -1169,7 +1187,7 @@ export class XenonIntradayCorePlanner {
           )
           const topEtf = etfs[0]
           if (topEtf !== undefined) {
-            const qNot = Math.min(this.policy.etfCapUsd, remG, remN)
+            const qNot = Math.min(this.sizing.etfCapUsd, remG, remN)
             const o = this.makeEnterOrder(
               topEtf.sym,
               dAm,
@@ -1242,10 +1260,10 @@ export class XenonIntradayCorePlanner {
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
         const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
         const execEtf = selectRankedLegs(etfs, 1, input.eligibleCandidate, input.pinnedSymbols)[0]
-        const budget = 0.96 * this.equityUsd
+        const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
-          const nU = Math.min(this.policy.p2EquityCapUsd * vsc, budget - used)
+          const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
           const selected = semis[slot]
           const s = selected ?? unfilteredSemiSlots[slot]
           if (s === undefined) continue
@@ -1265,7 +1283,7 @@ export class XenonIntradayCorePlanner {
           }
         }
         if (execEtf !== undefined) {
-          const nU = Math.min(this.policy.etfCapUsd * vsc, budget - used)
+          const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
           const o = this.makeEnterOrder(
             execEtf.sym,
             side,

@@ -153,12 +153,19 @@ export const jevEntryEvidenceIssues = (
       usesTimedAlphaFilter(observation.protocol) &&
       target.selectedSymbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
     const enforceTargetWeightCap = !isIntradayAlphaTarget(target) && isJevProtocolV52OrNewer(observation.protocol)
+    const leveragedMaximumWeight =
+      !isIntradayAlphaTarget(target) &&
+      isJevProtocolV56OrNewer(observation.protocol) &&
+      observation.protocol.maximumSymbolWeight > 1
+        ? observation.protocol.maximumSymbolWeight
+        : undefined
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
       askPriceMicros: plannerInput.referencePrices.askPriceMicros,
       targetWeights: jevPlanningTargetWeights(target),
       capitalMicros: observation.portfolio.brokerState.account.equityMicros,
       precision: observation.protocol.executionModel.precision,
+      ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(useRiskParity
         ? {
             sizingMode: executionRiskParityMode(observation.protocol),
@@ -193,6 +200,7 @@ export const jevEntryEvidenceIssues = (
             targetWeights: jevPlanningTargetWeights(target),
             capitalMicros: observation.portfolio.brokerState.account.equityMicros,
             precision: observation.protocol.executionModel.precision,
+            ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
             ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
