@@ -426,17 +426,11 @@ describe('observed V60 point-in-time sources', () => {
     Object.assign(spy, { close: 1, low: 1 })
     expect(facts().marketContext?.benchmarkRegime).toBe('STRONG_HEADWIND')
     const { universeSymbolHash } = spy
-    const excluded = {
-      ...snapshot,
-      manifest: { ...snapshot.manifest, symbols: snapshot.manifest.symbols.filter((symbol) => symbol !== 'SPY') },
-    }
-    const excludedEntry = Result.getOrThrow(
-      xenonV59RequestFromObservation({ ...verified, snapshot: excluded }, context),
-    )
-    const excludedFacts = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(excludedEntry.input)).jevRequest.state
-      .candidate
-    expect(excludedFacts.peerContext?.coverage).toBe('SPARSE')
-    expect(excludedFacts.marketContext?.benchmarkRegime).toBe('UNAVAILABLE')
+    const { symbols } = snapshot.manifest
+    Object.assign(snapshot.manifest, { symbols: symbols.filter((symbol) => symbol !== 'SPY') })
+    expect(facts().peerContext?.coverage).toBe('SPARSE')
+    expect(facts().marketContext?.benchmarkRegime).toBe('UNAVAILABLE')
+    Object.assign(snapshot.manifest, { symbols })
     Object.assign(spy, { universeSymbolHash: '0'.repeat(64) })
     expect(facts().peerContext?.coverage).toBe('SPARSE')
     expect(facts().marketContext?.benchmarkRegime).not.toBe('STRONG_HEADWIND')
