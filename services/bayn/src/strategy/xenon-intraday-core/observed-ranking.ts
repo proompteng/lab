@@ -78,21 +78,32 @@ const medianFinite = (values: readonly number[]): number => {
   return lo === undefined ? hi : 0.5 * (lo + hi)
 }
 
-const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefined): quote is XenonObservedQuote =>
-  quote !== null &&
-  quote !== undefined &&
-  Number.isFinite(quote.bidPrice) &&
-  quote.bidPrice > 0 &&
-  Number.isFinite(quote.askPrice) &&
-  quote.askPrice >= quote.bidPrice &&
-  Number.isFinite(quote.midPrice) &&
-  quote.midPrice > 0 &&
-  Number.isFinite(quote.spreadBps) &&
-  quote.spreadBps >= 0 &&
-  Number.isFinite(quote.bidNotionalUsd) &&
-  quote.bidNotionalUsd >= 0 &&
-  Number.isFinite(quote.askNotionalUsd) &&
-  quote.askNotionalUsd >= 0
+const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefined): quote is XenonObservedQuote => {
+  if (
+    quote === null ||
+    quote === undefined ||
+    !Number.isFinite(quote.bidPrice) ||
+    quote.bidPrice <= 0 ||
+    !Number.isFinite(quote.askPrice) ||
+    quote.askPrice < quote.bidPrice ||
+    !Number.isFinite(quote.midPrice) ||
+    quote.midPrice <= 0 ||
+    !Number.isFinite(quote.spreadBps) ||
+    quote.spreadBps < 0 ||
+    !Number.isFinite(quote.bidNotionalUsd) ||
+    quote.bidNotionalUsd <= 0 ||
+    !Number.isFinite(quote.askNotionalUsd) ||
+    quote.askNotionalUsd <= 0
+  ) {
+    return false
+  }
+  const expectedMid = 0.5 * (quote.bidPrice + quote.askPrice)
+  if (!Number.isFinite(expectedMid) || expectedMid <= 0) return false
+  if (Math.abs(quote.midPrice - expectedMid) > 1e-6 * expectedMid) return false
+  const expectedSpreadBps = ((quote.askPrice - quote.bidPrice) / expectedMid) * 1e4
+  if (!Number.isFinite(expectedSpreadBps) || Math.abs(quote.spreadBps - expectedSpreadBps) > 1e-4) return false
+  return true
+}
 
 const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObservedRankedCandidate): number => {
   if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
@@ -132,6 +143,8 @@ export const selectObservedP2Candidates = (input: {
   const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
   const nSym = symbols.length
   if (
+    !Number.isFinite(policy.minOrderNotionalUsd) ||
+    policy.minOrderNotionalUsd <= 0 ||
     cm.length !== nSym ||
     c150.length !== nSym ||
     valM.length !== nSym ||
@@ -148,11 +161,21 @@ export const selectObservedP2Candidates = (input: {
     const meta = symbols[si]
     const px = cm[si]
     const prevPx = c150[si]
+    const stats = observed.windowStats[si]
     if (meta === undefined || meta.candidateSymbol === false) continue
     if (valM[si] !== true || val150[si] !== true) continue
     if (px === undefined || prevPx === undefined || !Number.isFinite(px) || !Number.isFinite(prevPx)) continue
     if (px <= 0 || prevPx <= 0) continue
+    if (
+      stats === null ||
+      stats === undefined ||
+      !Number.isFinite(stats.windowDollarVolumeUsd) ||
+      stats.windowDollarVolumeUsd <= 0
+    ) {
+      continue
+    }
     const ret = (px / prevPx - 1) * 1e4
+    if (!Number.isFinite(ret)) continue
     ret30ByIndex[si] = ret
     validReturns.push(ret)
   }
@@ -167,7 +190,6 @@ export const selectObservedP2Candidates = (input: {
 
   const benchCands: {
     readonly si: number
-    readonly hasQuote: boolean
     readonly spreadBps: number
     readonly liq: number
     readonly retBps: number
@@ -176,11 +198,23 @@ export const selectObservedP2Candidates = (input: {
   for (let si = 0; si < nSym; si++) {
     const meta = symbols[si]
     const retBps = ret30ByIndex[si]
+    const px = cm[si]
     if (meta === undefined || meta.cluster !== 'BROAD_INDEX' || meta.candidateSymbol === false) continue
     if (retBps === undefined || !Number.isFinite(retBps)) continue
+    if (px === undefined || !Number.isFinite(px) || px <= 0) continue
     const q = observed.quotes[si]
-    const hasQuote = isValidPositiveQuote(q)
-    const dv = dvol[si] ?? 0
+    if (!isValidPositiveQuote(q)) continue
+    if (q.spreadBps > OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) continue
+    const benchSideTobUsd =
+      retBps > 0 ? q.askNotionalUsd : retBps < 0 ? q.bidNotionalUsd : Math.min(q.bidNotionalUsd, q.askNotionalUsd)
+    if (benchSideTobUsd < OBSERVED_P2_RANKING_CONFIG.minObservedSideTobUsd) continue
+    const quoteBarRetBps = (q.midPrice / px - 1) * 1e4
+    if (!Number.isFinite(quoteBarRetBps)) continue
+    if (Math.abs(quoteBarRetBps) > OBSERVED_P2_RANKING_CONFIG.maxQuoteToBarDriftBps) continue
+    if (retBps !== 0 && Math.sign(retBps) * quoteBarRetBps < -OBSERVED_P2_RANKING_CONFIG.maxAdverseQuoteDriftBps) {
+      continue
+    }
+    const dvRaw = dvol[si]
     const stats = observed.windowStats[si]
     const winDv =
       stats !== null && stats !== undefined && Number.isFinite(stats.windowDollarVolumeUsd)
@@ -189,16 +223,14 @@ export const selectObservedP2Candidates = (input: {
     const atrVal = atr[si]
     benchCands.push({
       si,
-      hasQuote,
-      spreadBps: hasQuote ? q.spreadBps : Number.POSITIVE_INFINITY,
-      liq: dv > 0 ? dv : winDv,
+      spreadBps: q.spreadBps,
+      liq: dvRaw !== undefined && Number.isFinite(dvRaw) && dvRaw > 0 ? dvRaw : winDv,
       retBps,
-      atrBps: atrVal !== undefined && Number.isFinite(atrVal) ? atrVal : null,
+      atrBps: atrVal !== undefined && Number.isFinite(atrVal) && atrVal > 0 ? atrVal : null,
     })
   }
   benchCands.sort((a, b) => {
-    if (a.hasQuote !== b.hasQuote) return a.hasQuote ? -1 : 1
-    if (a.hasQuote && a.spreadBps !== b.spreadBps) return a.spreadBps - b.spreadBps
+    if (a.spreadBps !== b.spreadBps) return a.spreadBps - b.spreadBps
     if (b.liq !== a.liq) return b.liq - a.liq
     return a.si - b.si
   })
@@ -266,6 +298,7 @@ export const selectObservedP2Candidates = (input: {
     if (sideTobUsd < OBSERVED_P2_RANKING_CONFIG.minObservedSideTobUsd) continue
 
     const quoteBarRetBps = (validQuote.midPrice / px - 1) * 1e4
+    if (!Number.isFinite(quoteBarRetBps)) continue
     if (Math.abs(quoteBarRetBps) > OBSERVED_P2_RANKING_CONFIG.maxQuoteToBarDriftBps) continue
     if (side * quoteBarRetBps < -OBSERVED_P2_RANKING_CONFIG.maxAdverseQuoteDriftBps) continue
 
@@ -274,7 +307,8 @@ export const selectObservedP2Candidates = (input: {
     const netRet30Bps = dirRet30Bps - 2 * validQuote.spreadBps
     if (netRet30Bps < OBSERVED_P2_RANKING_CONFIG.minNetSignalBps) continue
 
-    const volBps = Math.max(atr[si] ?? 240, 50)
+    const atrRaw = atr[si]
+    const volBps = Math.max(atrRaw !== undefined && Number.isFinite(atrRaw) && atrRaw > 0 ? atrRaw : 240, 50)
     const volNormNetSignal = netRet30Bps / volBps
     if (volNormNetSignal < OBSERVED_P2_RANKING_CONFIG.minVolNormNetSignal) continue
 
@@ -297,11 +331,12 @@ export const selectObservedP2Candidates = (input: {
     if (meta.cluster !== 'BROAD_INDEX' && relRet30Bps < 0) continue
 
     const rsVolNorm = meta.cluster === 'BROAD_INDEX' ? 0 : Math.max(0, relRet30Bps / volBps)
-    const eff =
-      stats.pathEfficiency !== null && Number.isFinite(stats.pathEfficiency) ? clip(stats.pathEfficiency, 0, 1) : 0.5
+    if (stats.pathEfficiency !== null && !Number.isFinite(stats.pathEfficiency)) continue
+    const eff = stats.pathEfficiency !== null ? clip(stats.pathEfficiency, 0, 1) : 0.5
     const effFactor = 0.5 + 0.5 * eff
     const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
     const score = (volNormNetSignal + 0.5 * rsVolNorm) * effFactor * liqFactor
+    if (!Number.isFinite(score) || score <= 0) continue
 
     const candidate: XenonObservedRankedCandidate = {
       si,

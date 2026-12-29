@@ -448,4 +448,256 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(amd3x.symbol).toBe('AMD')
     expect(amd3x.notionalUsd).toBeGreaterThan(amd1x.notionalUsd * 2.5)
   })
+
+  test('rejects one-sided and internally inconsistent quotes for both benchmark ETFs and candidates', () => {
+    const scenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: {
+        QQQ: 40, // one-sided quote (bidNotionalUsd === 0) -> must not be benchmark
+        IWM: -20, // healthy priced benchmark
+        AMD: 90, // one-sided quote (askNotionalUsd === 0) -> must be rejected
+        NVDA: 85, // tampered midPrice inconsistent with bid/ask -> must be rejected
+        AVGO: 80, // tampered spreadBps inconsistent with bid/ask -> must be rejected
+        INTC: -80,
+        MSFT: -70,
+      },
+      quotes: {
+        QQQ: { ...makeQuote(100.4, 2, 0, 80_000) },
+        IWM: makeQuote(99.8, 2, 80_000, 80_000),
+        AMD: { ...makeQuote(100.9, 2, 80_000, 0) },
+        NVDA: { ...makeQuote(100.85, 2, 80_000, 80_000), midPrice: 100.95 },
+        AVGO: { ...makeQuote(100.8, 2, 80_000, 80_000), spreadBps: 0.5 },
+      },
+    })
+
+    // Flip default returns slightly negative so universe median agrees with priced IWM (-20bp)
+    const medNeg = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: {
+        QQQ: 40,
+        IWM: -20,
+        AMD: -90,
+        NVDA: -85,
+        AVGO: -80,
+        INTC: -60,
+        MSFT: -55,
+      },
+      quotes: {
+        QQQ: { ...makeQuote(100.4, 2, 0, 80_000) },
+        IWM: makeQuote(99.8, 2, 80_000, 80_000),
+        AMD: { ...makeQuote(99.1, 2, 0, 80_000) }, // one-sided bid=0 -> rejected for SHORT
+        NVDA: { ...makeQuote(99.15, 2, 80_000, 80_000), midPrice: 99.25 }, // inconsistent midPrice -> rejected
+        AVGO: { ...makeQuote(99.2, 2, 80_000, 80_000), spreadBps: 0.5 }, // inconsistent spreadBps -> rejected
+      },
+    })
+
+    const selection = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: medNeg.cm,
+      c150: medNeg.c150,
+      valM: medNeg.valM,
+      val150: medNeg.val150,
+      atr: medNeg.atr,
+      dvol: medNeg.dvol,
+      observed: { quotes: medNeg.quotes, windowStats: medNeg.windowStats },
+    })
+    expect(selection.rqBps).toBeCloseTo(-20, 6)
+    expect(selection.side).toBe(-1)
+    expect(selection.coreLegs.map((c) => c.sym)).toEqual(['INTC', 'MSFT'])
+    expect(selection.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+
+    // Even when QQQ is the only ETF and has a tampered midPrice, candidate selection must reject tampered candidates
+    const candOnly = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: scenario.cm,
+      c150: scenario.c150,
+      valM: scenario.valM,
+      val150: scenario.val150,
+      atr: scenario.atr,
+      dvol: scenario.dvol,
+      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+    })
+    expect(candOnly.coreLegs.map((c) => c.sym)).not.toContain('AMD')
+    expect(candOnly.coreLegs.map((c) => c.sym)).not.toContain('NVDA')
+    expect(candOnly.coreLegs.map((c) => c.sym)).not.toContain('AVGO')
+  })
+
+  test('never lets an unpriced, drifted, wide-spread, thin-depth, or zero-volume preferred ETF force direction', () => {
+    // 1. Unpriced QQQ (+40bp) must rotate benchmark to freshly priced IWM (-20bp)
+    const unpricedQqq = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 40, IWM: -20, AMD: -80, MSFT: -70 },
+      quotes: { QQQ: null, IWM: makeQuote(99.8, 2, 80_000, 80_000) },
+    })
+    const sel1 = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: unpricedQqq.cm,
+      c150: unpricedQqq.c150,
+      valM: unpricedQqq.valM,
+      val150: unpricedQqq.val150,
+      atr: unpricedQqq.atr,
+      dvol: unpricedQqq.dvol,
+      observed: { quotes: unpricedQqq.quotes, windowStats: unpricedQqq.windowStats },
+    })
+    expect(sel1.rqBps).toBeCloseTo(-20, 6)
+    expect(sel1.side).toBe(-1)
+    expect(sel1.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+
+    // 2. Both ETFs unpriced: fall back to universe median (+5bp < 10bp) -> flat
+    const bothUnpriced = baseScenario({
+      defaultRet30Bps: 5,
+      ret30Bps: { QQQ: 40, IWM: 35, AMD: 80, MSFT: 70 },
+      quotes: { QQQ: null, IWM: null },
+    })
+    const sel2 = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: bothUnpriced.cm,
+      c150: bothUnpriced.c150,
+      valM: bothUnpriced.valM,
+      val150: bothUnpriced.val150,
+      atr: bothUnpriced.atr,
+      dvol: bothUnpriced.dvol,
+      observed: { quotes: bothUnpriced.quotes, windowStats: bothUnpriced.windowStats },
+    })
+    expect(sel2.rqBps).toBeCloseTo(5, 6)
+    expect(sel2.side).toBeNull()
+    expect(sel2.coreLegs).toEqual([])
+    expect(sel2.etfLegs).toEqual([])
+
+    // 3. Adverse quote-to-bar drift, wide spread, thin depth disqualify QQQ as benchmark
+    const driftedQqq = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
+      quotes: {
+        QQQ: makeQuote(100.35 * (1 - 15 / 10_000), 2, 80_000, 80_000),
+        IWM: makeQuote(99.8, 2, 80_000, 80_000),
+      },
+    })
+    const wideQqq = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
+      quotes: {
+        QQQ: makeQuote(100.35, 40, 80_000, 80_000),
+        IWM: makeQuote(99.8, 2, 80_000, 80_000),
+      },
+    })
+    const thinQqq = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
+      quotes: {
+        QQQ: makeQuote(100.35, 2, 80_000, 4_000), // thin ask for +35bp QQQ
+        IWM: makeQuote(99.8, 2, 80_000, 80_000),
+      },
+    })
+    for (const s of [driftedQqq, wideQqq, thinQqq]) {
+      const sel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: s.cm,
+        c150: s.c150,
+        valM: s.valM,
+        val150: s.val150,
+        atr: s.atr,
+        dvol: s.dvol,
+        observed: { quotes: s.quotes, windowStats: s.windowStats },
+      })
+      expect(sel.rqBps).toBeCloseTo(-20, 6)
+      expect(sel.side).toBe(-1)
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+    }
+
+    // 4. Zero-volume or null windowStats QQQ cannot enter validReturns or benchCands
+    const zeroVolQqq = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 40, IWM: -20, AMD: -80, MSFT: -70 },
+      stats: { QQQ: makeStats({ windowDollarVolumeUsd: 0 }) },
+    })
+    const nullStatsQqq = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 40, IWM: -20, AMD: -80, MSFT: -70 },
+      stats: { QQQ: null },
+    })
+    for (const s of [zeroVolQqq, nullStatsQqq]) {
+      const sel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: s.cm,
+        c150: s.c150,
+        valM: s.valM,
+        val150: s.val150,
+        atr: s.atr,
+        dvol: s.dvol,
+        observed: { quotes: s.quotes, windowStats: s.windowStats },
+      })
+      expect(sel.rqBps).toBeCloseTo(-20, 6)
+      expect(sel.side).toBe(-1)
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+    }
+  })
+
+  test('handles non-finite/non-positive atr, dvol, and malformed pathEfficiency without NaN bypass', () => {
+    const scenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 30, IWM: 25, AMD: 15, NVDA: 80, AVGO: 75, MSFT: 70, AAPL: 65, AMZN: 60 },
+      stats: {
+        // Higher windowDollarVolumeUsd lets QQQ win tie-break over IWM when both dvols are non-finite
+        QQQ: makeStats({ retRecentBps: 10, windowVwap: 100.2, windowDollarVolumeUsd: 5_000_000, pathEfficiency: 0.75 }),
+        IWM: makeStats({
+          retRecentBps: 10,
+          windowVwap: 100.15,
+          windowDollarVolumeUsd: 2_000_000,
+          pathEfficiency: 0.75,
+        }),
+        // Malformed NaN / Infinity pathEfficiency must reject the candidate
+        NVDA: makeStats({ retRecentBps: 10, windowVwap: 100.7, pathEfficiency: Number.NaN }),
+        AVGO: makeStats({ retRecentBps: 10, windowVwap: 100.6, pathEfficiency: Number.POSITIVE_INFINITY }),
+        // Tiny float overshoot 1 + 1e-12 clips cleanly to 1
+        MSFT: makeStats({ retRecentBps: 10, windowVwap: 100.6, pathEfficiency: 1 + 1e-12 }),
+      },
+    })
+    const badAtr = [...scenario.atr]
+    const amdIdx = symbols.findIndex((s) => s.symbol === 'AMD')
+    const qqqIdx = symbols.findIndex((s) => s.symbol === 'QQQ')
+    const iwmIdx = symbols.findIndex((s) => s.symbol === 'IWM')
+    const aaplIdx = symbols.findIndex((s) => s.symbol === 'AAPL')
+    const amznIdx = symbols.findIndex((s) => s.symbol === 'AMZN')
+    // AMD has netRet30 = 15 - 4 = 11bp -> 11 / 240 = 0.0458 < minVolNormNetSignal (0.05) -> MUST be rejected even with NaN/0/neg atr!
+    badAtr[amdIdx] = Number.NaN
+    badAtr[qqqIdx] = -50
+    badAtr[aaplIdx] = Number.POSITIVE_INFINITY
+    badAtr[amznIdx] = 0
+
+    const badDvol: number[] = [...scenario.dvol]
+    badDvol[qqqIdx] = Number.NaN
+    badDvol[iwmIdx] = Number.POSITIVE_INFINITY
+
+    const sel = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: scenario.cm,
+      c150: scenario.c150,
+      valM: scenario.valM,
+      val150: scenario.val150,
+      atr: badAtr,
+      dvol: badDvol,
+      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+    })
+
+    // Non-positive/non-finite QQQ ATR is reported as null rather than -50
+    expect(sel.rqBenchmarkAtr10Bps).toBeNull()
+    expect(sel.side).toBe(1)
+    // AMD must NOT bypass minVolNormNetSignal via NaN atr; NVDA/AVGO rejected for non-finite pathEfficiency
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('NVDA')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AVGO')
+    expect(sel.coreLegs.map((c) => c.sym)).toContain('MSFT')
+    for (const leg of [...sel.coreLegs, ...sel.etfLegs]) {
+      expect(Number.isFinite(leg.score)).toBe(true)
+      expect(leg.score).toBeGreaterThan(0)
+    }
+  })
 })
