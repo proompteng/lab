@@ -42,7 +42,11 @@ import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
 import { usesReconciledXenonBaskets } from '@/src/jev/protocol-schema'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
-import { reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
+import {
+  pickJevTradingSignalOptions,
+  reproduceJevTradingSignalBatchEvidence,
+  type JevTradingSignalOptions,
+} from '@/src/jev/trading-signals'
 import {
   portfolioRiskPolicyForProtocol,
   protectiveStopLimitSlippageBps,
@@ -56,7 +60,13 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
-import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from '@/src/jev/xenon-signals'
+import { isPaperRollingXenonProtocol } from '@/src/jev/xenon-rolling-flags'
+import {
+  evaluateXenonPlanWithFullBasket,
+  xenonEntryOrders,
+  type XenonGraceMinutes,
+  type XenonSignalOptions,
+} from '@/src/jev/xenon-signals'
 import { evaluateShortLiquidityGateV2 } from '@/src/jev/short-liquidity-gate'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
@@ -317,7 +327,23 @@ const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): En
   }
 }
 
-interface V59DecisionAuditContext {
+type XenonReplayTarget = Pick<JevEntryTarget, 'featureFlags' | 'sessionFills' | 'sessionClosedRoundTrips'>
+
+const xenonReplayOptions = (target: XenonReplayTarget): JevTradingSignalOptions | undefined =>
+  pickJevTradingSignalOptions({
+    ...(target.featureFlags === undefined ? {} : { featureFlags: target.featureFlags }),
+    ...(target.sessionFills === undefined ? {} : { sessionFills: target.sessionFills }),
+    ...(target.sessionClosedRoundTrips === undefined
+      ? {}
+      : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
+  })
+
+const xenonSignalOptionsFor = (
+  graceMinutes: XenonGraceMinutes,
+  replayOptions?: JevTradingSignalOptions,
+): XenonSignalOptions => (replayOptions === undefined ? { graceMinutes } : { graceMinutes, ...replayOptions })
+
+export interface V59DecisionAuditContext {
   readonly jevEvaluations: readonly AuditJevEvaluation[]
   readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
   readonly usableBySymbol: ReadonlySet<string>
@@ -331,10 +357,13 @@ interface V59DecisionAuditContext {
   >
 }
 
-const extractXenonV59DecisionAudit = (
+export const extractXenonV59DecisionAudit = (
   cycleId: string,
   decisionHash: string,
-  target: Pick<JevEntryTarget, 'featureFlags' | 'decidedAt' | 'selectedSymbols'> & {
+  target: Pick<
+    JevEntryTarget,
+    'featureFlags' | 'sessionFills' | 'sessionClosedRoundTrips' | 'decidedAt' | 'selectedSymbols'
+  > & {
     readonly evidence: {
       readonly observation: unknown
       readonly batchPlan: unknown
@@ -345,6 +374,7 @@ const extractXenonV59DecisionAudit = (
   targetPlanStatus: string,
   verifiedJevEvidence?: VerifiedJevDecisionEvidence,
 ): V59DecisionAuditContext | null => {
+  const replayOptions = xenonReplayOptions(target)
   const reproduced =
     verifiedJevEvidence !== undefined
       ? Result.succeed({
@@ -352,10 +382,11 @@ const extractXenonV59DecisionAudit = (
           plan: verifiedJevEvidence.plan,
           preparedPlan: verifiedJevEvidence.preparedPlan,
         })
-      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan, replayOptions)
   if (Result.isFailure(reproduced)) return null
   const { observation, plan, preparedPlan } = reproduced.success
-  const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+  // Intentionally omit live quote eligibility so source-gap/spread-excluded legs remain auditable skips.
+  const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, xenonSignalOptionsFor(2, replayOptions))
   if (Result.isFailure(evaluatedPlan)) return null
   const fullOrders = evaluatedPlan.success.fullOriginatingOrders.filter(
     (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
@@ -490,12 +521,38 @@ const extractXenonV59DecisionAudit = (
 
   const equityMicros =
     observation.portfolio !== undefined ? BigInt(observation.portfolio.brokerState.account.equityMicros) : 0n
+  const paperRollingFlags = isPaperRollingXenonProtocol(observation.protocol) ? target.featureFlags : undefined
+  const p2ConcentrationPolicy =
+    paperRollingFlags?.xenonP2SingleLegPerWindow === true ? ('SINGLE_LEG_PER_WINDOW' as const) : undefined
+  const hasP2Mid = ordersForBasket.some((order) => order.tag.startsWith('P2_'))
+  const p2OccupiedFills =
+    !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid
+      ? new Set(
+          ordersForBasket
+            .filter(
+              (order) =>
+                order.tag.startsWith('P2_') &&
+                (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
+            )
+            .map((order) => order.symbol),
+        )
+      : undefined
+  const isF1Plan = fullOrders.some((order) => order.tag.startsWith('F1_'))
+  const plannedF1DirNotionalMicros = isF1Plan
+    ? fullOrders.reduce((sum, order) => (order.tag !== 'F1_MEGA_HEDGE' ? sum + order.notionalMicros : sum), 0n)
+    : undefined
   const basketResult = applyV59BasketHedgePolicy({
     orders: ordersForBasket,
     decisionsBySymbol,
     mode: 'STRICT_HEDGE_PRESERVING',
     equityMicros,
-    ...(reconciled ? { reconciledFills: filledSet } : {}),
+    ...(isF1Plan && plannedF1DirNotionalMicros !== undefined ? { plannedF1DirNotionalMicros } : {}),
+    ...(p2ConcentrationPolicy === undefined ? {} : { p2ConcentrationPolicy }),
+    ...(reconciled
+      ? { reconciledFills: filledSet }
+      : p2OccupiedFills !== undefined && p2OccupiedFills.size > 0
+        ? { reconciledFills: p2OccupiedFills }
+        : {}),
   })
 
   const jevEvaluations: AuditJevEvaluation[] = []
@@ -506,7 +563,10 @@ const extractXenonV59DecisionAudit = (
     const usable = usableBySymbol.has(order.symbol)
     const requestHash = requestHashBySymbol.get(order.symbol)
     const activeAdmitted = active?.admitted ?? false
-    const basketDroppedReason = activeAdmitted ? (basketResult.droppedReasons[order.symbol] ?? null) : null
+    const basketDroppedReason =
+      activeAdmitted && !target.selectedSymbols.includes(order.symbol)
+        ? (basketResult.droppedReasons[order.symbol] ?? null)
+        : null
     jevEvaluations.push({
       id: `${decisionHash}:${order.symbol}:${order.tag}:jev`,
       cycleId,
@@ -541,12 +601,17 @@ const extractXenonV59DecisionAudit = (
   }
 }
 
-const extractXenonSkippedEntries = (
+export const extractXenonSkippedEntries = (
   decisionHash: string,
-  target: {
-    readonly selectedSymbols: readonly string[]
-    readonly entryPlanRejections: Readonly<Record<string, string>>
-    readonly decidedAt: string
+  target: Pick<
+    JevEntryTarget,
+    | 'featureFlags'
+    | 'sessionFills'
+    | 'sessionClosedRoundTrips'
+    | 'selectedSymbols'
+    | 'entryPlanRejections'
+    | 'decidedAt'
+  > & {
     readonly evidence: { readonly observation: unknown; readonly batchPlan: unknown }
   },
   targetPlanStatus: string,
@@ -560,23 +625,25 @@ const extractXenonSkippedEntries = (
   const isNoTrade = target.selectedSymbols.length === 0
   if (!hasRejections && !isBlocked && !isNoTrade) return []
 
+  const replayOptions = xenonReplayOptions(target)
+  const featureFlagOptions = target.featureFlags === undefined ? undefined : { featureFlags: target.featureFlags }
   const reproduced =
     v59Context != null
       ? Result.succeed({ observation: v59Context.observation, plan: v59Context.plan })
-      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan, replayOptions)
   if (Result.isFailure(reproduced)) return []
   const { observation, plan } = reproduced.success
   const plannedOrders =
     v59Context != null
       ? Result.succeed(v59Context.skipCandidates)
-      : xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
+      : xenonEntryOrders(observation, xenonSignalOptionsFor(sleeve === 'JEV_V59' ? 2 : 0, replayOptions))
   if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
 
   const portfolio = observation.portfolio
   const { observedAt, rangeEndAt } = observation.snapshot.manifest
   const barCloseAt = rangeEndAt
   const riskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
-  const v59Capacity = sleeve === 'JEV_V59' ? entryCapacity(observation) : null
+  const v59Capacity = sleeve === 'JEV_V59' ? entryCapacity(observation, featureFlagOptions) : null
   const shortLiquidityPolicyV2 =
     sleeve === 'JEV_V59' ? shortLiquidityGatePolicyForProtocol(observation.protocol) : undefined
   const positions =
@@ -749,7 +816,9 @@ const extractXenonSkippedEntries = (
         const basketDropped = v59Context.basketDroppedReasons[order.symbol]
         const ctx = v59Context.featureContextBySymbol.get(order.symbol)
         const selfFunded =
-          v59Capacity !== null && ctx !== undefined ? fundV59Order(observation, v59Capacity, order, ctx) : null
+          v59Capacity !== null && ctx !== undefined
+            ? fundV59Order(observation, v59Capacity, order, ctx, featureFlagOptions)
+            : null
         if (
           basketDropped !== undefined &&
           selfFunded !== null &&
@@ -805,7 +874,7 @@ const extractXenonSkippedEntries = (
               } else {
                 const bidAtoms = quantityFromNumber(quote.bidSize)
                 const refPriceMicros = usdToMicros(lastBar.close)
-                const plannedNotionalMicros = usdToMicros(order.notionalUsd)
+                const plannedNotionalMicros = order.notionalMicros
                 const plannedShares = refPriceMicros > 0n ? plannedNotionalMicros / refPriceMicros : 0n
                 const gateV2 =
                   shortLiquidityPolicyV2 !== undefined && plannedShares > 0n
@@ -930,7 +999,7 @@ const extractXenonSkippedEntries = (
       }
     }
 
-    const plannedNotionalMicros = usdToMicros(order.notionalUsd)
+    const plannedNotionalMicros = order.notionalMicros
     const entryTag = order.tag as NonNullable<AuditSkippedEntry['xenonTag']>
     results.push({
       id: `${decisionHash}:${order.symbol}:${order.tag}`,

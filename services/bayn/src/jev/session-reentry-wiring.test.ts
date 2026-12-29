@@ -6,13 +6,14 @@ import { BrokerRead, MarketCalendarObservationSchema } from '../broker/alpaca/mo
 import { AutonomousCycleSchema, CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { BrokerEnvironment } from '../execution/authority'
-import { Authority, type Fill, OrderSide } from '../execution/contracts'
-import { legacyFillSchemaVersion } from '../execution/legacy-wire'
+import { Authority, type Fill, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { legacyFillSchemaVersion, legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { defaultBaynFeatureFlags, featureFlagValueFromSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { prepareObserveDecisionReads, readObserveDecisionFacts } from '../observe-composition/decision-builder'
@@ -41,7 +42,7 @@ import { JevEvaluationStore } from './evaluation'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose } from './portfolio'
+import { JevPurpose, decodeJevPortfolio } from './portfolio'
 import { candidateJevProtocolV58Document, candidateJevProtocolV59Document } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { prepareJevTradingSignalBatch, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
@@ -57,6 +58,7 @@ const reentryFlagsOn: BaynFeatureFlags = {
 
 const makeFill = (overrides: {
   readonly fillId: string
+  readonly accountId?: string
   readonly symbol: string
   readonly side: OrderSide
   readonly shares: string
@@ -64,7 +66,7 @@ const makeFill = (overrides: {
   readonly occurredAt: string
 }): Fill => ({
   schemaVersion: legacyFillSchemaVersion,
-  accountId: harnessAccountId,
+  accountId: overrides.accountId ?? harnessAccountId,
   fillId: overrides.fillId,
   brokerOrderId: `order-${overrides.fillId}`,
   clientOrderId: `client-${overrides.fillId}`,
@@ -500,7 +502,8 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       {
         symbol: enterOrder.symbol,
         side: enterOrder.side,
-        netPnlMicros: '-20000000',
+        // 10 sh @ $100 <-> $98/$102 on 2026-09-04: gross -20_000_000 minus SEC 30_000 + TAF 10_000 + CAT 10_000.
+        netPnlMicros: '-20050000',
         closedAt: new Date(rangeEndMs + 500).toISOString(),
       },
     ])
@@ -567,7 +570,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
         {
           symbol: enterOrder.symbol,
           side: enterOrder.side,
-          netPnlMicros: '-20000000',
+          netPnlMicros: '-20050000',
           closedAt: fx.snapshot.manifest.observedAt,
         },
       ],
@@ -828,5 +831,306 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     expect(Result.isFailure(postWin) && postWin.failure.message.includes('blocked by same-session reentry gate')).toBe(
       false,
     )
+  })
+
+  test('gross-win / net-loss zero-fee production fills block reentry across signal, target replay, combined strong gate, and post-inference compile', async () => {
+    const fx = makeXenonFixture({ minute: 90 })
+    const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fx.owned.verified, { graceMinutes: 2 }))
+    const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
+    const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
+    const openAt = new Date(rangeEndMs - 10 * 60_000).toISOString()
+    const closeAt = new Date(rangeEndMs + 500).toISOString()
+    const openSide = enterOrder.side === 'LONG' ? OrderSide.Buy : OrderSide.Sell
+    const closeSide = enterOrder.side === 'LONG' ? OrderSide.Sell : OrderSide.Buy
+    // 100 sh @ $100.000 -> $100.001 on 2026-09-04: gross +$0.10 (+100_000),
+    // modeled SEC $0.21 + TAF $0.02 + CAT $0.01 = $0.24 (240_000), net -$0.14 (-140_000).
+    const grossWinNetLossFills: readonly Fill[] = [
+      makeFill({
+        fillId: 'gwnl-open',
+        symbol: enterOrder.symbol,
+        side: openSide,
+        shares: '100',
+        priceMicros: enterOrder.side === 'LONG' ? '100000000' : '100001000',
+        occurredAt: openAt,
+      }),
+      makeFill({
+        fillId: 'gwnl-close',
+        symbol: enterOrder.symbol,
+        side: closeSide,
+        shares: '100',
+        priceMicros: enterOrder.side === 'LONG' ? '100001000' : '100000000',
+        occurredAt: closeAt,
+      }),
+    ]
+
+    // Flag OFF leaves entry untouched.
+    const flagOff = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fx.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: defaultBaynFeatureFlags,
+        sessionFills: grossWinNetLossFills,
+      }),
+    )
+    expect(flagOff.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(true)
+
+    // Flag ON blocks reentry in evaluateXenonPlanWithFullBasket.
+    const flagOn = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fx.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: reentryFlagsOn,
+        sessionFills: grossWinNetLossFills,
+      }),
+    )
+    expect(flagOn.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(false)
+
+    // Reentry-only decideJevEntry binds negative cost-adjusted round trip and rejects tampering to gross gain.
+    const reentryEv = makeV59DecisionEvidence(fx, { featureFlags: reentryFlagsOn, sessionFills: grossWinNetLossFills })
+    const reentryTarget = Result.getOrThrow(
+      decideJevEntry(reentryEv.evidence, { featureFlags: reentryFlagsOn, sessionFills: grossWinNetLossFills }),
+    )
+    expect(reentryTarget.selectedSymbols.includes(enterOrder.symbol)).toBe(false)
+    expect(reentryTarget.sessionClosedRoundTrips).toEqual([
+      {
+        symbol: enterOrder.symbol,
+        side: enterOrder.side,
+        netPnlMicros: '-140000',
+        closedAt: closeAt,
+      },
+    ])
+    const coldReentryTarget = JSON.parse(JSON.stringify(reentryTarget)) as Record<string, unknown>
+    expect(
+      Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldReentryTarget)),
+    ).toBe(true)
+    const tamperedGrossWin = {
+      ...coldReentryTarget,
+      sessionClosedRoundTrips: [
+        {
+          symbol: enterOrder.symbol,
+          side: enterOrder.side,
+          netPnlMicros: '100000',
+          closedAt: closeAt,
+        },
+      ],
+    }
+    expect(
+      Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tamperedGrossWin)),
+    ).toBe(true)
+
+    // Combined strong rolling + reentry persists zero-fee sessionFills without sessionClosedRoundTrips,
+    // blocks reentry, and reproduces identically on cold JSON replay through JevEntryTargetSchema.
+    const combinedFlags: BaynFeatureFlags = {
+      ...defaultBaynFeatureFlags,
+      xenonStrongRollingGate: true,
+      xenonSessionReentryGate: true,
+    }
+    const orderFromFill = (fill: Fill) => ({
+      schemaVersion: legacyOrderV2SchemaVersion,
+      accountId: fill.accountId,
+      brokerOrderId: fill.brokerOrderId,
+      clientOrderId: fill.clientOrderId,
+      symbol: fill.symbol,
+      side: fill.side,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: fill.quantityAtoms,
+      filledQuantityAtoms: fill.quantityAtoms,
+      limitPriceMicros: '100000000',
+      status: OrderStatus.Filled,
+      observedAt: fill.occurredAt,
+    })
+    const fxWithOrders = makeXenonFixture({ minute: 90 })
+    const fxAccountId = fxWithOrders.portfolio.brokerState.account.accountId
+    const combinedFills = grossWinNetLossFills.map((fill) => ({ ...fill, accountId: fxAccountId }))
+    const rawState = {
+      ...fxWithOrders.portfolio.brokerState,
+      orders: [...fxWithOrders.portfolio.brokerState.orders, ...combinedFills.map(orderFromFill)],
+    }
+    const stateHash = Result.getOrThrow(reconciledStateHash(rawState))
+    const portfolioWithOrders = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        ...(fxWithOrders.portfolio.concurrentDisjointPositions === true
+          ? { concurrentDisjointPositions: true as const }
+          : {}),
+        brokerState: {
+          ...rawState,
+          reconciliation: {
+            ...rawState.reconciliation,
+            expectedHash: stateHash,
+            observedHash: stateHash,
+          },
+        },
+      }),
+    )
+    const obsWithOrders = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: fxWithOrders.draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio: portfolioWithOrders,
+        protocol: fxWithOrders.protocol,
+        snapshot: fxWithOrders.snapshot,
+        xenonHistory: fxWithOrders.xenonHistory,
+        equityShortEligibility: v59SessionFixture(
+          fxWithOrders.snapshot.manifest.candidateSymbols!,
+          portfolioWithOrders.brokerState.account.accountId,
+          fxWithOrders.observedAt,
+          fxWithOrders.openMs,
+          true,
+          true,
+        ).equityShortEligibility,
+      }),
+    )
+    const fxCombined = {
+      ...fxWithOrders,
+      portfolio: portfolioWithOrders,
+      observation: obsWithOrders,
+      owned: Result.getOrThrow(ownJevObservation(obsWithOrders.payload)),
+    }
+    const combinedEv = makeV59DecisionEvidence(fxCombined, {
+      featureFlags: combinedFlags,
+      sessionFills: combinedFills,
+    })
+    const combinedTarget = Result.getOrThrow(
+      decideJevEntry(combinedEv.evidence, { featureFlags: combinedFlags, sessionFills: combinedFills }),
+    )
+    expect(combinedTarget.selectedSymbols.includes(enterOrder.symbol)).toBe(false)
+    expect(combinedTarget.sessionClosedRoundTrips).toBeUndefined()
+    expect(combinedTarget.sessionFills?.every((fill) => fill.feeMicros === '0')).toBe(true)
+    const coldCombined = JSON.parse(JSON.stringify(combinedTarget)) as Record<string, unknown>
+    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldCombined))).toBe(
+      true,
+    )
+
+    // Post-inference compileObserveStrategyDecision blocks reentry from refreshed zero-fee sessionFills.
+    const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(fx.snapshot.manifest.calendar)
+    const strategy = makeJevStrategyRuntime(candidateJevProtocolV59Document, provenance)
+    const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
+    const evaluatedAtMs = Date.parse(fx.observedAt)
+    const evaluatedAt = fx.observedAt
+    const refreshedAt = new Date(evaluatedAtMs + 1_000).toISOString()
+    const baselineEv = makeV59DecisionEvidence(fx)
+    const selectedTarget = Result.getOrThrow(decideJevEntry(baselineEv.evidence))
+    const selectedSymbol = selectedTarget.selectedSymbols[0]!
+    const selectedPlan = selectedTarget.exitPolicy.plans[selectedSymbol]!
+    const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
+    const refreshedFills: readonly Fill[] = [
+      makeFill({
+        fillId: 'pi-gwnl-open',
+        symbol: selectedSymbol,
+        side: selectedSide === 'LONG' ? OrderSide.Buy : OrderSide.Sell,
+        shares: '100',
+        priceMicros: selectedSide === 'LONG' ? '100000000' : '100001000',
+        occurredAt: new Date(evaluatedAtMs - 10 * 60_000).toISOString(),
+      }),
+      makeFill({
+        fillId: 'pi-gwnl-close',
+        symbol: selectedSymbol,
+        side: selectedSide === 'LONG' ? OrderSide.Sell : OrderSide.Buy,
+        shares: '100',
+        priceMicros: selectedSide === 'LONG' ? '100001000' : '100000000',
+        occurredAt: new Date(evaluatedAtMs - 500).toISOString(),
+      }),
+    ]
+    const testCycle = Schema.decodeUnknownSync(
+      AutonomousCycleSchema,
+      strictParseOptions,
+    )({
+      ...nativeJevCycleDraft(candidateJevProtocolV59Document, calendar, harnessAccountId, 'a'.repeat(64)),
+      state: CycleState.Active,
+      bindings: {},
+      stateVersion: 1,
+      createdAt: evaluatedAt,
+      updatedAt: evaluatedAt,
+    })
+    const initialRecBase = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
+    const initialRec = {
+      ...initialRecBase,
+      riskContext: { ...initialRecBase.riskContext, tradingDate: fx.sessionDate },
+    }
+    const refreshedRecBase = reconciliationResultAt(refreshedAt, 0, 0, [], [], Authority.Execution)
+    const refreshedRec = {
+      ...refreshedRecBase,
+      riskContext: { ...refreshedRecBase.riskContext, tradingDate: fx.sessionDate },
+      sessionFills: refreshedFills,
+    }
+    const compileInput = {
+      authorityGenerationHash: 'a'.repeat(64),
+      cycle: testCycle,
+      executionModel: candidateJevProtocolV59Document.executionModel,
+      policy,
+      strategy,
+      reconcile: Effect.succeed(initialRec),
+      reconcileForPricing: () => Effect.succeed({ reconciliation: refreshedRec, freshUntil: evaluatedAtMs + 30_000 }),
+      intradayMarketData: {
+        check: Effect.void,
+        loadSnapshot: () => Effect.succeed(fx.snapshot),
+        verifyReference: () => Effect.die('unused'),
+      },
+    }
+    const prep = Result.getOrThrow(prepareObserveDecisionReads(compileInput))
+    const postResult = await Effect.runPromise(
+      TestClock.setTime(evaluatedAtMs).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const read = yield* readObserveDecisionFacts(compileInput, prep, Authority.Execution)
+            const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(compileInput, read.facts))
+            return yield* compileObserveStrategyDecision(
+              compileInput,
+              read.facts,
+              sessionBinding,
+              Authority.Execution,
+              read.portfolio,
+              () => Effect.succeed({ snapshot: fx.snapshot, decision: selectedTarget }),
+            )
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(BrokerRead, {
+          ...(shortEntryBrokerReads(fx.portfolio.brokerState.account, evaluatedAt) as unknown as BrokerRead['Service']),
+          marketCalendar: (query) =>
+            Effect.succeed({
+              value: calendar,
+              evidence: {
+                requestId: 'cal',
+                status: 200,
+                contentHash: 'f'.repeat(64),
+                observedAt: evaluatedAt,
+                query,
+              },
+            }),
+        }),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        Effect.provide(entryInferenceFixtureLayer),
+        Effect.provideService(JevBatchStore, {
+          read: () => Effect.succeed(null),
+          pending: () => Effect.succeed([]),
+          begin: () => Effect.die('unexpected'),
+          finish: () => Effect.die('unexpected'),
+          complete: () => Effect.die('unexpected'),
+        }),
+        Effect.provideService(JevEvaluationStore, {
+          read: () => Effect.succeed(null),
+          recordAll: () => Effect.die('unexpected'),
+          abandon: () => Effect.die('unexpected'),
+        }),
+        Effect.provideService(JevClient, { evaluate: () => Effect.die('unexpected') }),
+        Effect.provideService(BaynFeatureFlagsService, {
+          evaluateBoolean: (flagKey) => Effect.succeed(featureFlagValueFromSnapshot(reentryFlagsOn, flagKey)),
+          snapshot: Effect.succeed(reentryFlagsOn),
+        }),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    expect(postResult).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      },
+    })
   })
 })
