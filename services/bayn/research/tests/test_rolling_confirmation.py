@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -24,7 +25,9 @@ from bayn_research.jev.rolling_confirmation import (
     evaluate_variants_paired,
     extract_rolling_confirmation_observation,
     make_rolling_confirmation_hook,
+    render_markdown_report,
     replay_rolling_confirmation_1m,
+    run_study,
     score_rolling_continuation,
 )
 from bayn_research.jev.xenon_unseen_regime import XenonPlannedEnterOrder, XenonSessionData
@@ -456,6 +459,28 @@ def test_turnover_cap_and_existing_risk_controls() -> None:
     b0_roll_turn = sum(t.turnover_usd for t in b0.trades if t.sleeve == "P2_ROLLING")
     rc_roll_turn = sum(t.turnover_usd for t in rc.trades if t.sleeve == "P2_ROLLING")
     assert rc_roll_turn <= b0_roll_turn
+
+
+def test_no_complete_sessions_withhold_economics() -> None:
+    panel = evaluate_variants_paired(_make_synthetic_sessions(12), panel_name="EMPTY", scored_dates=frozenset())
+    for summary in panel["summaries"].values():
+        assert summary["completeSessions"] == 0
+        assert summary["costGrid"] is None
+        assert summary["maxDrawdownUsdAt3bp"] is None
+        assert summary["rollingTurnoverRatioVsB0"] is None
+    text = render_markdown_report({"schemaVersion": "test", "referenceEquityUsd": 100, "panels": {"EMPTY": panel}})
+    assert "No complete sessions" in text
+    assert "+0.00" not in text
+
+
+def test_rejects_ambiguous_panels_and_control_overrides() -> None:
+    for panels in ([], ["UNKNOWN"], ["CHRON_SIP_1M_2026"] * 2):
+        with pytest.raises(ValueError, match="panels"):
+            run_study(panels=panels)
+    first = PRESPECIFIED_VARIANTS[0]
+    for variants in ((first, first), (replace(first, variant_id="B0_V59_LIVE"),)):
+        with pytest.raises(ValueError, match="variant"):
+            evaluate_variants_paired([], panel_name="TEST", variants=variants)
 
 
 def test_paired_evaluation_determinism_and_cost_sensitivities() -> None:

@@ -81,7 +81,6 @@ from bayn_research.jev.xenon_unseen_regime import (
 )
 
 SCHEMA_VERSION = "bayn.rolling-confirmation.v1"
-FIXED_GENERATED_AT = "2026-12-29T00:00:00Z"
 SENSITIVITY_COST_BPS: tuple[float, ...] = (2.0, 3.0, 5.0)
 HEADLINE_COST_BPS = 3.0
 BOOTSTRAP_SEED = 20261229
@@ -1359,6 +1358,10 @@ def evaluate_variants_paired(
             source="joint_v59_replay",
         ),
     )
+    variant_ids = [policy.variant_id for policy in variants]
+    if len(set(variant_ids)) != len(variant_ids) or set(variant_ids).intersection(spec.id for spec in controls):
+        raise ValueError("Each variant must have a distinct id outside the control ids")
+
     control_results = {
         spec.id: replay_joint_1m(
             sessions,
@@ -1372,7 +1375,7 @@ def evaluate_variants_paired(
     }
     base_b0 = control_results["B0_V59_LIVE"]
     base_retire = control_results["L1_RETIRE_P2"]
-    b0_roll_turn = _rolling_turnover_usd(base_b0)
+    b0_roll_turn = _rolling_turnover_usd(base_b0) if len(base_b0.dates) > len(base_b0.incomplete_sessions) else 0.0
 
     variant_results = {
         pol.variant_id: replay_rolling_confirmation_1m(
@@ -1393,6 +1396,20 @@ def evaluate_variants_paired(
         roll_turn = _rolling_turnover_usd(res)
         s["rollingTurnoverUsd"] = round(roll_turn, 2)
         s["rollingTurnoverRatioVsB0"] = round(roll_turn / b0_roll_turn, 4) if b0_roll_turn > 0.0 else None
+        if not s["completeSessions"]:
+            # A panel without a complete session has coverage counts but no realized performance.
+            counts = {
+                "contenderId",
+                "panel",
+                "completeSessions",
+                "eligibleSessions",
+                "incompleteSessions",
+                "unpricedExits",
+                "bindingCounts",
+                "entryAttempts",
+                "entryFills",
+            }
+            s = {key: value if key in counts else None for key, value in s.items()}
         s["sensitivityCostDeltas"] = {
             str(int(bps)): {
                 "vsB0": _paired_sensitivity_delta(res, base_b0, bps),
@@ -1403,11 +1420,10 @@ def evaluate_variants_paired(
         summaries[cid] = s
 
     # Holm-Bonferroni adjustment across candidate variants at 2, 3, 5 bp/side.
-    vids = [pol.variant_id for pol in variants]
     for bps_key in (str(int(b)) for b in SENSITIVITY_COST_BPS):
         for ref_key in ("vsB0", "vsRetireP2"):
             valid_vids = [
-                vid for vid in vids if summaries[vid]["sensitivityCostDeltas"][bps_key].get(ref_key) is not None
+                vid for vid in variant_ids if summaries[vid]["sensitivityCostDeltas"][bps_key].get(ref_key) is not None
             ]
             if not valid_vids:
                 continue
@@ -1455,7 +1471,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     lines: list[str] = [
         "# Rolling Xenon Confirmation Counterfactual",
         "",
-        f"- **Schema**: `{report['schemaVersion']}` | **Generated**: `{report['generatedAt']}`",
+        f"- Schema `{report['schemaVersion']}`",
         (
             f"- **Capital & Risk Envelope (UNCHANGED)**: `${report['referenceEquityUsd']:,.2f}`, "
             "`v56PortfolioRiskPolicy` + `bayn.execution-risk-policy.v7` + `#17765` bracket-risk fence."
@@ -1472,6 +1488,9 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         )
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for cid, s in pdata.get("summaries", {}).items():
+            if not s["completeSessions"]:
+                lines.append(f"| `{cid}` | 0/{s['eligibleSessions']} | No complete sessions |" + " — |" * 9)
+                continue
             cg = s["costGrid"]
             rt_ratio = f"{s['rollingTurnoverRatioVsB0']:.2f}x" if s.get("rollingTurnoverRatioVsB0") is not None else "-"
             d_b0 = s["sensitivityCostDeltas"]["3"]["vsB0"]
@@ -1503,6 +1522,8 @@ def run_study(
     variants: Sequence[RollingConfirmationPolicy] = PRESPECIFIED_VARIANTS,
 ) -> dict[str, Any]:
     want = set(panels)
+    if not want or len(want) != len(panels) or want.difference(DEFAULT_PANELS):
+        raise ValueError(f"Choose distinct, supported panels from {DEFAULT_PANELS}")
     required_files: list[str] = []
     if want & {"DEV_SIP_1M_2024_2025", "CHRON_SIP_1M_2026"}:
         required_files.extend(
@@ -1562,7 +1583,6 @@ def run_study(
 
     return {
         "schemaVersion": SCHEMA_VERSION,
-        "generatedAt": FIXED_GENERATED_AT,
         "referenceEquityUsd": REFERENCE_EQUITY_USD,
         "headlineCostBps": HEADLINE_COST_BPS,
         "sensitivityCostBps": list(SENSITIVITY_COST_BPS),
