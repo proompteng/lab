@@ -316,6 +316,7 @@ describe('V60 PAPER combined defaults (conviction + drift + reentry) and two-fla
     // Fee-aware losing round trip on `first` blocks reentry on V60 without any reentry flag.
     const fills: readonly Fill[] = [
       makeFill({
+        accountId: fixture.accountId,
         fillId: 'loss-open',
         brokerOrderId: 'ord-open',
         symbol: first.symbol,
@@ -324,6 +325,7 @@ describe('V60 PAPER combined defaults (conviction + drift + reentry) and two-fla
         priceAtoms: '100000000000',
       }),
       makeFill({
+        accountId: fixture.accountId,
         fillId: 'loss-close',
         brokerOrderId: 'ord-close',
         symbol: first.symbol,

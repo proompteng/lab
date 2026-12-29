@@ -61,7 +61,7 @@ const tripleRiskFlagsOn: BaynFeatureFlags = {
 
 const makeFill = (overrides: {
   readonly fillId: string
-  readonly accountId?: string
+  readonly accountId: string
   readonly symbol: string
   readonly side: OrderSide
   readonly shares: string
@@ -69,7 +69,7 @@ const makeFill = (overrides: {
   readonly occurredAt: string
 }): Fill => ({
   schemaVersion: legacyFillSchemaVersion,
-  accountId: overrides.accountId ?? harnessAccountId,
+  accountId: overrides.accountId,
   fillId: overrides.fillId,
   brokerOrderId: `order-${overrides.fillId}`,
   clientOrderId: `client-${overrides.fillId}`,
@@ -82,6 +82,7 @@ const makeFill = (overrides: {
 })
 
 const makeClosedRoundTripFills = (input: {
+  readonly accountId: string
   readonly prefix: string
   readonly symbol: string
   readonly side: 'LONG' | 'SHORT'
@@ -96,6 +97,7 @@ const makeClosedRoundTripFills = (input: {
     input.side === 'LONG' ? (input.winner ? '102000000' : '98000000') : input.winner ? '98000000' : '102000000'
   return [
     makeFill({
+      accountId: input.accountId,
       fillId: `${input.prefix}-open`,
       symbol: input.symbol,
       side: openSide,
@@ -104,6 +106,7 @@ const makeClosedRoundTripFills = (input: {
       occurredAt: input.openAt,
     }),
     makeFill({
+      accountId: input.accountId,
       fillId: `${input.prefix}-close`,
       symbol: input.symbol,
       side: closeSide,
@@ -291,6 +294,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     const openAt = new Date(Date.parse(fx.snapshot.manifest.rangeEndAt) - 15 * 60_000).toISOString()
     const closeAt = new Date(Date.parse(fx.snapshot.manifest.rangeEndAt) - 5 * 60_000).toISOString()
     const losingFills = makeClosedRoundTripFills({
+      accountId: fx.portfolio.brokerState.account.accountId,
       prefix: 'off',
       symbol: enterOrder.symbol,
       side: enterOrder.side,
@@ -365,6 +369,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
         sessionFills: makeClosedRoundTripFills({
+          accountId: fx.portfolio.brokerState.account.accountId,
           prefix: 'between-loss',
           symbol: enterOrder.symbol,
           side: enterOrder.side,
@@ -471,6 +476,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
     const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
     const losingFills = makeClosedRoundTripFills({
+      accountId: fx.portfolio.brokerState.account.accountId,
       prefix: 'replay-loss',
       symbol: enterOrder.symbol,
       side: enterOrder.side,
@@ -843,6 +849,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     // modeled SEC $0.21 + TAF $0.02 + CAT $0.01 = $0.24 (240_000), net -$0.14 (-140_000).
     const grossWinNetLossFills: readonly Fill[] = [
       makeFill({
+        accountId: fx.portfolio.brokerState.account.accountId,
         fillId: 'gwnl-open',
         symbol: enterOrder.symbol,
         side: openSide,
@@ -851,6 +858,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
         occurredAt: openAt,
       }),
       makeFill({
+        accountId: fx.portfolio.brokerState.account.accountId,
         fillId: 'gwnl-close',
         symbol: enterOrder.symbol,
         side: closeSide,
@@ -924,6 +932,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
     const refreshedFills: readonly Fill[] = [
       makeFill({
+        accountId: harnessAccountId,
         fillId: 'pi-gwnl-open',
         symbol: selectedSymbol,
         side: selectedSide === 'LONG' ? OrderSide.Buy : OrderSide.Sell,
@@ -932,6 +941,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
         occurredAt: new Date(evaluatedAtMs - 10 * 60_000).toISOString(),
       }),
       makeFill({
+        accountId: harnessAccountId,
         fillId: 'pi-gwnl-close',
         symbol: selectedSymbol,
         side: selectedSide === 'LONG' ? OrderSide.Sell : OrderSide.Buy,

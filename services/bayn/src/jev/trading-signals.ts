@@ -14,9 +14,7 @@ import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
-  evaluateXenonSymbolSideReentry,
   originatingXenonDecisionMinute,
-  resolveXenonSessionClosedRoundTrips,
   xenonEntryOrdersWithFeatures,
   type XenonCandidateFeatureContext,
   type XenonSignalOptions,
@@ -30,7 +28,14 @@ import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import type { Fill } from '../execution/contracts'
-import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
+import {
+  defaultSessionReentryPolicy,
+  evaluateResolvedSessionReentryGate,
+  isXenonSessionReentryGateProtocol,
+  resolveCausalSessionClosedRoundTrips,
+  type SessionClosedRoundTrip,
+  type SessionReentryError,
+} from './session-reentry-policy'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
@@ -950,6 +955,14 @@ const hasOpeningHistoryForSymbol = (
   )
 }
 
+const withResolvedSessionRoundTrips = (
+  options: JevTradingSignalOptions | undefined,
+  closedRoundTrips: readonly SessionClosedRoundTrip[],
+): JevTradingSignalOptions => ({
+  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+  sessionClosedRoundTrips: closedRoundTrips,
+})
+
 export const resolveXenonV59LiveSignalOptions = (
   observation: XenonLiveSignalObservation,
   index: SignalIndex = signalIndexFor(observation.snapshot),
@@ -966,8 +979,39 @@ export const resolveXenonV59LiveSignalOptions = (
     const openMs = Date.parse(regularSession.openAt)
     const totalMinutes = (Date.parse(regularSession.closeAt) - openMs) / 60_000
     const signalMinute = (Date.parse(manifest.rangeEndAt) - openMs) / 60_000 - 1
+    const reentryGateActive = isXenonSessionReentryGateProtocol(protocol)
+    const accountId = portfolio.brokerState.account.accountId
+    const resolvedRoundTrips = reentryGateActive
+      ? yield* resolveCausalSessionClosedRoundTrips({
+          sessionDate: manifest.sessionDate,
+          accountId,
+          cutoffAt: manifest.observedAt,
+          cutoffMinute: signalMinute,
+          feeModel: protocol.executionModel,
+          ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+          ...(options?.sessionClosedRoundTrips === undefined
+            ? {}
+            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+          ...(options?.sessionClosedRoundTripsError === undefined
+            ? {}
+            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+        }).pipe(
+          Result.mapError(
+            (cause) =>
+              new JevContractError({
+                message: `Session reentry round-trip resolution failed: ${cause.message}`,
+                cause,
+              }),
+          ),
+        )
+      : undefined
     const originatingMinute = originatingXenonDecisionMinute(signalMinute, 2, protocol, totalMinutes)
-    if (originatingMinute === null) return { graceMinutes: 2 }
+    if (originatingMinute === null) {
+      return {
+        graceMinutes: 2 as const,
+        ...(resolvedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: resolvedRoundTrips }),
+      }
+    }
 
     const filledSymbols = observation.xenonFilledSymbols ?? []
     const filledSet = new Set(filledSymbols)
@@ -1015,21 +1059,6 @@ export const resolveXenonV59LiveSignalOptions = (
     }
 
     const isV60 = isJevProtocolV60(protocol)
-    const v60ClosedRoundTrips = isV60
-      ? yield* resolveXenonSessionClosedRoundTrips({
-          sessionDate: manifest.sessionDate,
-          cutoffAt: manifest.observedAt,
-          cutoffMinute: signalMinute,
-          feeModel: protocol.executionModel,
-          ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-          ...(options?.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-          ...(options?.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-        })
-      : []
     const cooldownWindow =
       isV60 && hasPostStopCooldownProtocol(protocol) && portfolio.purpose === JevPurpose.Entry
         ? postStopCooldownWindowForProtocol(protocol, manifest.observedAt)
@@ -1038,7 +1067,6 @@ export const resolveXenonV59LiveSignalOptions = (
     const regularCloseAt = regularEquitySessionCloseAt(manifest.calendar, manifest.sessionDate)
     const isRegularSession = equityClockSession(manifest.observedAt, regularCloseAt) === 'regular'
     const shortEligibility = observation.equityShortEligibility
-    const accountId = portfolio.brokerState.account.accountId
 
     const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean => {
       if (marketEligible.get(symbol) !== true) return false
@@ -1050,14 +1078,16 @@ export const resolveXenonV59LiveSignalOptions = (
           return false
         }
         if (
-          v60ClosedRoundTrips.length > 0 &&
-          evaluateXenonSymbolSideReentry({
-            closedRoundTrips: v60ClosedRoundTrips,
+          resolvedRoundTrips !== undefined &&
+          resolvedRoundTrips.length > 0 &&
+          !evaluateResolvedSessionReentryGate({
+            closedRoundTrips: resolvedRoundTrips,
             symbol,
             side,
             evaluatedAt: manifest.observedAt,
             evaluatedMinute: signalMinute,
-          })?.admitted === false
+            policy: defaultSessionReentryPolicy,
+          }).admitted
         ) {
           return false
         }
@@ -1076,6 +1106,7 @@ export const resolveXenonV59LiveSignalOptions = (
 
     return {
       graceMinutes: 2 as const,
+      ...(resolvedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: resolvedRoundTrips }),
       eligibleCandidate: (symbol, side) =>
         filledSet.has(symbol)
           ? true
@@ -1259,10 +1290,23 @@ const xenonV59RequestForSymbol = (
     : resolveXenonV59LiveSignalOptions(observation, undefined, options)
   ).pipe(
     Result.flatMap((xenonOptions) =>
-      xenonEntryOrdersWithFeatures(observation, {
-        ...xenonOptions,
-        ...pickJevTradingSignalOptions(options),
-      }),
+      xenonEntryOrdersWithFeatures(
+        observation,
+        mode === 'legacy'
+          ? {
+              ...xenonOptions,
+              ...pickJevTradingSignalOptions(options),
+            }
+          : xenonOptions.sessionClosedRoundTrips !== undefined
+            ? {
+                ...xenonOptions,
+                ...withResolvedSessionRoundTrips(options, xenonOptions.sessionClosedRoundTrips),
+              }
+            : {
+                ...xenonOptions,
+                ...pickJevTradingSignalOptions(options),
+              },
+      ),
     ),
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
@@ -1385,19 +1429,28 @@ const batchFromObservation = (
       observation.portfolio.purpose === JevPurpose.Entry &&
       usesXenonJevSystemOneFilter(protocol)
     const isV60 = isJevProtocolV60(protocol)
+    const resolvedLiveOptions =
+      xenonJevFilter && xenonMode !== 'legacy'
+        ? yield* resolveXenonV59LiveSignalOptions(observation, index, options)
+        : undefined
     const xenonV59Contexts = xenonJevFilter
       ? new Map(
           (yield* xenonEntryOrdersWithFeatures(
             observation,
-            xenonMode === 'legacy'
+            resolvedLiveOptions === undefined
               ? {
                   graceMinutes: 2 as const,
                   ...pickJevTradingSignalOptions(options),
                 }
-              : {
-                  ...(yield* resolveXenonV59LiveSignalOptions(observation, index, options)),
-                  ...pickJevTradingSignalOptions(options),
-                },
+              : resolvedLiveOptions.sessionClosedRoundTrips !== undefined
+                ? {
+                    ...resolvedLiveOptions,
+                    ...withResolvedSessionRoundTrips(options, resolvedLiveOptions.sessionClosedRoundTrips),
+                  }
+                : {
+                    ...resolvedLiveOptions,
+                    ...pickJevTradingSignalOptions(options),
+                  },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined

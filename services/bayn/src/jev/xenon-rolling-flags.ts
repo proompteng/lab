@@ -1,7 +1,3 @@
-import { compareCodePoint } from '../compare'
-import type { Fill } from '../execution/contracts'
-import { compareIntradayInstants } from '../market-data/intraday/time'
-import { accountTradingDate } from '../time'
 import { jevProtocolDescriptor, type JevProtocolDescriptor } from './protocol-registry'
 
 /**
@@ -27,39 +23,4 @@ export const isV60PaperXenonDescriptor = (
 export const isV60PaperXenonProtocol = (protocol: { readonly schemaVersion: string } | undefined): boolean => {
   if (protocol === undefined) return false
   return isV60PaperXenonDescriptor(jevProtocolDescriptor(protocol))
-}
-
-const parseAtoms = (value: string): bigint | null => {
-  if (!/^(?:0|[1-9][0-9]*)$/.test(value)) return null
-  try {
-    return BigInt(value)
-  } catch {
-    return null
-  }
-}
-
-const compareFillsCanonical = (left: Fill, right: Fill): number => {
-  const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
-  return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
-}
-
-/**
- * Filter broker fills to positive-quantity fills occurring in `sessionDate` (ET trading day),
- * optionally restricted to `occurredAt <= reconciledAt`, sorted canonically by `(occurredAt, fillId)`.
- */
-export const canonicalSessionFills = (
-  fills: readonly Fill[],
-  sessionDate: string,
-  reconciledAt?: string,
-): readonly Fill[] => {
-  const selected: Fill[] = []
-  for (const fill of fills) {
-    const qty = parseAtoms(fill.quantityAtoms)
-    if (qty === null || qty <= 0n) continue
-    if (accountTradingDate(fill.occurredAt) !== sessionDate) continue
-    if (reconciledAt !== undefined && compareIntradayInstants(fill.occurredAt, reconciledAt) > 0) continue
-    selected.push(fill)
-  }
-  selected.sort(compareFillsCanonical)
-  return selected
 }

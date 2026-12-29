@@ -880,7 +880,14 @@ export const selectJevEntryCandidates = (
         options?.legacyXenonPlan === true
           ? { graceMinutes: 2 as const }
           : yield* resolveXenonV59LiveSignalOptions(observation, undefined, signalOptions)
-      const xenonOptions = signalOptions === undefined ? baseXenonOptions : { ...baseXenonOptions, ...signalOptions }
+      const xenonOptions =
+        options?.legacyXenonPlan === true
+          ? signalOptions === undefined
+            ? baseXenonOptions
+            : { ...baseXenonOptions, ...signalOptions }
+          : signalOptions?.featureFlags === undefined
+            ? baseXenonOptions
+            : { ...baseXenonOptions, featureFlags: signalOptions.featureFlags }
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const isLiveF1Plan =
         options?.legacyXenonPlan !== true &&
@@ -1270,6 +1277,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
     const resolvedRoundTrips = reentryGateActive
       ? yield* resolveCausalSessionClosedRoundTrips({
           sessionDate: source.observation.snapshot.manifest.sessionDate,
+          accountId: source.observation.portfolio.brokerState.account.accountId,
           cutoffAt: source.observation.snapshot.manifest.observedAt,
           feeModel: source.observation.protocol.executionModel,
           ...(effectiveSessionFills === undefined ? {} : { sessionFills: effectiveSessionFills }),
@@ -1294,13 +1302,16 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
     const selectionOptions: JevEntryDecisionOptions | undefined =
       isLegacyXenonBatchPlan(source.preparedPlan) ||
       options?.featureFlags !== undefined ||
-      effectiveSessionFills !== undefined ||
-      recordedRoundTrips !== undefined
+      resolvedRoundTrips !== undefined ||
+      (!reentryGateActive && effectiveSessionFills !== undefined)
         ? {
             ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
             ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-            ...(effectiveSessionFills === undefined ? {} : { sessionFills: effectiveSessionFills }),
-            ...(recordedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: recordedRoundTrips }),
+            ...(resolvedRoundTrips !== undefined
+              ? { sessionClosedRoundTrips: resolvedRoundTrips }
+              : effectiveSessionFills === undefined
+                ? {}
+                : { sessionFills: effectiveSessionFills }),
           }
         : undefined
     const selection = yield* selectJevEntryCandidates(
