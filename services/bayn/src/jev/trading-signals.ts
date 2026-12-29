@@ -66,7 +66,12 @@ import { createInternalSlot } from '../internal-brand'
 import { isFrozenEvidence } from '../immutable-evidence'
 import { Result, Schema } from 'effect'
 
-import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
+import {
+  matchesObservedIexSource,
+  signalIndicatorName,
+  signalPriceMicros,
+  signalWindowStatistics,
+} from './signal-window'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { type StrategyMarketSnapshot, type VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 
@@ -302,11 +307,8 @@ const observedIexTime = (record: IntradayRecordIdentity, symbol: string, index: 
   const cutoff = millisecondsAsNanos(index.observedMs)
   if (
     record.symbol !== symbol ||
-    record.provider !== 'alpaca' ||
-    record.feed !== 'iex' ||
     record.marketSession !== 'regular' ||
-    record.universeId !== manifest.universeId ||
-    record.universeSymbolHash !== manifest.universeSymbolHash ||
+    !matchesObservedIexSource(record, manifest) ||
     event === null ||
     event < millisecondsAsNanos(index.rangeStartMs) ||
     event > cutoff ||
@@ -371,6 +373,7 @@ const indexedPeerContext = (
   let peerIndex = indexes.get(key)
   if (peerIndex === undefined && !indexes.has(key)) {
     peerIndex = buildPeerContextIndex({
+      source: snapshot.manifest,
       sessionOpenAt: params.sessionOpenAt,
       windowEndMs: index.rangeEndMs,
       observedAt: snapshot.manifest.observedAt,

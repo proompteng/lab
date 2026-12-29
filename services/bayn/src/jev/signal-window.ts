@@ -1,7 +1,19 @@
 import { BigDecimal, Result } from 'effect'
 
+import type { IntradayRecordIdentity } from '../market-data/intraday/model'
 import { numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import type { VisualBar } from './chart-evidence'
+
+export type IexSource = Pick<IntradayRecordIdentity, 'universeId' | 'universeSymbolHash' | 'feed' | 'delayClass'>
+
+export const matchesObservedIexSource = (record: IexSource & { readonly provider: string }, source: IexSource) =>
+  record.provider === 'alpaca' &&
+  record.feed === 'iex' &&
+  record.feed === source.feed &&
+  record.delayClass === 'real_time_exchange_only' &&
+  record.delayClass === source.delayClass &&
+  record.universeId === source.universeId &&
+  record.universeSymbolHash === source.universeSymbolHash
 
 export const signalPriceMicros = (value: number, field: string) =>
   Result.gen(function* () {

@@ -368,7 +368,12 @@ describe('observed V60 point-in-time sources', () => {
     const { snapshot } = verified
     const future = verified.observedAt.replace('Z', '000001Z')
     const quote = snapshot.latestQuotes['AMD']!
-    for (const change of [{ ingestedAt: future }, { symbol: 'MSFT' }, { marketSession: 'pre' as const }]) {
+    for (const change of [
+      { ingestedAt: future },
+      { symbol: 'MSFT' },
+      { marketSession: 'pre' as const },
+      { delayClass: 'delayed_15m_consolidated' as const },
+    ]) {
       const latestQuotes = { ...snapshot.latestQuotes, AMD: { ...quote, ...change } }
       expect(
         Result.isFailure(
@@ -398,7 +403,11 @@ describe('observed V60 point-in-time sources', () => {
     expect(facts().peerContext?.coverage).toBe('FULL')
     Object.assign(spy, { close: 1, low: 1 })
     expect(facts().marketContext?.benchmarkRegime).toBe('STRONG_HEADWIND')
-    Object.assign(spy, { ingestedAt: verified.observedAt.replace('Z', '000001Z') })
+    const { universeSymbolHash } = spy
+    Object.assign(spy, { universeSymbolHash: '0'.repeat(64) })
+    expect(facts().peerContext?.coverage).toBe('SPARSE')
+    expect(facts().marketContext?.benchmarkRegime).not.toBe('STRONG_HEADWIND')
+    Object.assign(spy, { universeSymbolHash, ingestedAt: verified.observedAt.replace('Z', '000001Z') })
     const rejected = facts()
     expect(rejected.peerContext?.coverage).toBe('SPARSE')
     expect(rejected.marketContext?.benchmarkRegime).not.toBe('STRONG_HEADWIND')

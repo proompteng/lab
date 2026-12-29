@@ -1,5 +1,6 @@
 import { Schema } from 'effect'
 
+import { matchesObservedIexSource, type IexSource } from './signal-window'
 import { parseUtcNanos } from './xenon-observed-market'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from './portfolio-risk-allocator'
 
@@ -33,7 +34,8 @@ const MS_TO_NANOS = 1_000_000n
 const EPS = 1e-12
 const VAR_EPS = 1e-18
 
-export interface PeerContextBar {
+export interface PeerContextBar extends IexSource {
+  readonly provider: string
   readonly symbol: string
   readonly eventAt: string
   readonly close: number
@@ -43,6 +45,7 @@ export interface PeerContextBar {
 }
 
 export interface PeerContextIndexInput {
+  readonly source: IexSource
   readonly sessionOpenAt: string
   readonly windowEndMs: number
   readonly observedAt: string
@@ -173,7 +176,7 @@ export const buildPeerContextIndex = (input: PeerContextIndexInput): PeerContext
       }
       eventMinuteByString.set(bar.eventAt, minuteIndex)
     }
-    if (minuteIndex === null) continue
+    if (minuteIndex === null || !matchesObservedIexSource(bar, input.source)) continue
     const received = parseUtcNanos(bar.ingestedAt)
     if (received === null || received > cutoff) continue
 
