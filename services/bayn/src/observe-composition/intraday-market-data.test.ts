@@ -124,4 +124,11 @@ test('caches owned execution market data binding with exact schema parity and ow
     }),
   )
   expect(first).toEqual(decoded)
+
+  // Cloned (non-owned, unfrozen) snapshot bypasses the owned cache and provenance flag.
+  const clonedSnapshot = structuredClone(snapshot)
+  const fromClone = Result.getOrThrow(executionMarketDataBinding(clonedSnapshot))
+  expect(fromClone).not.toBe(first)
+  expect(isOwnedExecutionMarketDataBinding(fromClone)).toBe(false)
+  expect(fromClone).toEqual(decoded)
 })

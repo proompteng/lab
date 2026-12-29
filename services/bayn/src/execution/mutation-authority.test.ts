@@ -10,6 +10,7 @@ import { TestClock } from 'effect/testing'
 import {
   AccountStatus,
   AssetClass,
+  AssetReadPurpose,
   AssetStatus,
   AssetExchange,
   OrderClass,
@@ -780,6 +781,54 @@ describe('final broker mutation authority', () => {
     expect(snapshot.positions).toEqual([position()])
     expect(snapshot.account).toEqual(account())
     expect(reads).toBe(1)
+  })
+
+  test('confirms non-short equity instrument from projection.fresh rather than outer brokerRead', async () => {
+    const unusedRead = Effect.die('unexpected read')
+    let outerAssetCalls = 0
+    const freshPurposes: AssetReadPurpose[] = []
+    const fresh: BrokerReadShape = {
+      account: unusedRead,
+      positions: unusedRead,
+      orders: () => unusedRead,
+      accountConfiguration: unusedRead,
+      assetBySymbol: (symbol, purpose) =>
+        Effect.sync(() => {
+          freshPurposes.push(purpose)
+          return readResult({ ...brokerAssetFixture(symbol, activeAt), tradable: false })
+        }),
+      orderById: () => unusedRead,
+      orderByClientId: () => unusedRead,
+      fillActivities: () => unusedRead,
+      feeActivities: () => unusedRead,
+      marketCalendar: () => unusedRead,
+    }
+    const cached: BrokerReadShape = {
+      ...fresh,
+      assetBySymbol: (symbol) =>
+        Effect.sync(() => {
+          outerAssetCalls += 1
+          return readResult({ ...brokerAssetFixture(symbol, activeAt), tradable: true })
+        }),
+      projection: {
+        fresh,
+        reconciliationSnapshot: unusedRead,
+        invalidate: Effect.void,
+        withMutation: (effect) => effect,
+        submissionSnapshot: () =>
+          Effect.succeed({
+            account: readResult(account()),
+            positions: readResult([position()]),
+            openOrders: readResult([]),
+          }),
+      },
+    }
+    const snapshot = await Effect.runPromise(
+      confirmExecutionBrokerState(cachedBrokerStateFixture(account(), [position()]), intent(), cached),
+    )
+    expect(outerAssetCalls).toBe(0)
+    expect(freshPurposes).toEqual([AssetReadPurpose.ExecutionAuthorization])
+    expect(snapshot.asset.tradable).toBe(false)
   })
 
   test('denies submission when its observation projection is absent', async () => {
