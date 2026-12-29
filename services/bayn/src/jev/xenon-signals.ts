@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { BrokerEnvironment } from '../broker/identity'
 import type { IntradayBar } from '../market-data/intraday/model'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -10,9 +11,11 @@ import {
   defaultXenonIntradayCorePolicy as policy,
   rollingXenonSchedule,
   isRollingXenonMinute,
+  XENON_BASE_RISK_MULTIPLIER,
+  type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
 import { usesRollingXenon } from './protocol-features'
-import { usesReconciledXenonBaskets } from './protocol-schema'
+import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
   type XenonOpenPosition,
@@ -60,6 +63,15 @@ const validHistory = Schema.is(XenonHistorySchema)
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
 export type XenonGraceMinutes = 0 | 2
+
+export const effectiveXenonRiskMultiplier = (
+  protocol: Parameters<typeof resolveXenonRiskScaleSelection>[0] | undefined,
+  featureFlags: BaynFeatureFlags | undefined,
+  environment?: BrokerEnvironment,
+): XenonRiskMultiplier =>
+  protocol === undefined || (environment !== undefined && environment !== BrokerEnvironment.Sandbox)
+    ? XENON_BASE_RISK_MULTIPLIER
+    : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
 
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
@@ -203,7 +215,8 @@ const evaluateXenonPlan = (
     histRanges.push(ranges)
     histDvols.push(dollarVolumes)
   }
-  const planner = new XenonIntradayCorePlanner(policy)
+  const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
+  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,

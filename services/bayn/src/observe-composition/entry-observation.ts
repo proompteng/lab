@@ -1,4 +1,4 @@
-import { isJevProtocolV59, isXenonProtocol } from '../jev/protocol-features'
+import { isXenonProtocol, usesXenonExecutionParityV2 } from '../jev/protocol-features'
 import { isXenonDecisionOrGraceMinute } from '../jev/xenon-signals'
 import { loadXenonHistory } from '../market-data/intraday/xenon-history'
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
@@ -247,7 +247,7 @@ export const isXenonEntryEligibilityRequired = (
   const totalMinutes = (Date.parse(session.closeAt) - open) / 60_000
   const minute = (Date.parse(context.query.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes) return true
-  const graceMinutes = isJevProtocolV59(context.observation.protocol) ? 2 : 0
+  const graceMinutes = usesXenonExecutionParityV2(context.observation.protocol) ? 2 : 0
   return isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol, totalMinutes)
 }
 

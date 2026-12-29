@@ -10,7 +10,6 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV58,
-  isJevProtocolV59,
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -467,7 +466,7 @@ export const loadNativeEntryObservation = <E, R>(
               ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
             },
             {
-              graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
+              graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
               ...(featureFlags === undefined ? {} : { featureFlags }),
               eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
             },
@@ -902,9 +901,18 @@ export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
-  _options?: { readonly featureFlags?: BaynFeatureFlags },
+  options?: { readonly featureFlags?: BaynFeatureFlags },
 ) =>
   Result.gen(function* () {
+    if (
+      options?.featureFlags !== undefined &&
+      decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
+      Boolean(decision.featureFlags?.xenonTripleRisk) !== options.featureFlags.xenonTripleRisk
+    ) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),
+      )
+    }
     if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
       return yield* Result.fail(
         new JevContractError({ message: 'Entry pricing must use the same market source as its signal' }),
@@ -1100,6 +1108,10 @@ export const compileJevEntry = (
 
     const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
     const enforceTargetWeightCap = !isIntradayAlpha && isJevProtocolV52OrNewer(protocol)
+    const leveragedMaximumWeight =
+      !isIntradayAlpha && isJevProtocolV56OrNewer(protocol) && protocol.maximumSymbolWeight > 1
+        ? protocol.maximumSymbolWeight
+        : undefined
     const buySizingInput = {
       plans: decision.exitPolicy.plans,
       askPriceMicros: quotePrices.askPriceMicros,
@@ -1108,6 +1120,7 @@ export const compileJevEntry = (
       ),
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
       precision: protocol.executionModel.precision,
+      ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(useRiskParity
         ? {
             sizingMode: effectiveSizingMode,
@@ -1125,6 +1138,7 @@ export const compileJevEntry = (
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
       precision: protocol.executionModel.precision,
       plans: decision.exitPolicy.plans,
+      ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
       ...(enforceShortBidDepth ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps } : {}),
       ...(isJevProtocolV56OrNewer(protocol)
@@ -1343,7 +1357,8 @@ export const compileJevEntry = (
       }
       if (
         ineligibleReason === null &&
-        (isJevProtocolV58(protocol) || (isJevProtocolV59(protocol) && tradeAnchoredDecisions[symbol] === undefined))
+        (isJevProtocolV58(protocol) ||
+          (usesXenonExecutionParityV2(protocol) && tradeAnchoredDecisions[symbol] === undefined))
       ) {
         const original = short
           ? yield* priceNumberToMicros(originalQuote.bidPrice, 'bid', 'DOWN')
@@ -1446,17 +1461,14 @@ export const compareJevEntryWithEvidenceShadow = (
     const verifiedCandidate = yield* verifyJevEntryEvidenceShadowCandidate(candidate)
     const protocol = decision.evidence.observation.protocol
     const isIntradayAlpha = isIntradayAlphaTarget(decision)
-    if (verifiedCandidate.targetScope === 'v59_xenon' && (isIntradayAlpha || !isJevProtocolV59(protocol))) {
+    if (verifiedCandidate.targetScope === 'v59_xenon' && (isIntradayAlpha || !usesXenonExecutionParityV2(protocol))) {
       return yield* Result.fail(
         new JevContractError({
           message: `Shadow candidate ${verifiedCandidate.candidateId} requires a non-alpha bayn.jev.protocol.v59 target`,
         }),
       )
     }
-    if (
-      verifiedCandidate.targetScope === 'composite_non_xenon' &&
-      (isIntradayAlpha || isJevProtocolV58(protocol) || isJevProtocolV59(protocol))
-    ) {
+    if (verifiedCandidate.targetScope === 'composite_non_xenon' && (isIntradayAlpha || isXenonProtocol(protocol))) {
       return yield* Result.fail(
         new JevContractError({
           message: `Shadow candidate ${verifiedCandidate.candidateId} requires a non-Xenon composite target`,
