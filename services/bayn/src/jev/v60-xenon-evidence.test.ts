@@ -1,10 +1,11 @@
 import { beforeAll, describe, expect, test } from 'bun:test'
-import { Result, type Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence } from '../immutable-evidence'
 import { prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
-import { JevCandidatePlanStatus } from './batch'
+import { JevCandidatePlanStatus, makeJevBatchPlan } from './batch'
+import { decideJevEntry, JevEntryTargetSchema, withVerifiedJevTargetCapture } from './decision'
 import { makeJevDispatch } from './evaluation'
 import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { prepareClaimedEntry } from './entry-inference'
@@ -187,10 +188,10 @@ describe('observed V60 entry evidence', () => {
 
 const evaluationFixture = () => {
   const fixture = populated
-  const { plan } = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
+  const { prepared, plan } = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
   const amd = plan.candidates.find((entry) => entry.symbol === 'AMD')
   if (amd?.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected an admitted AMD request')
-  return { fixture, plan, request: amd.request }
+  return { fixture, plan, prepared, request: amd.request }
 }
 
 const reseal = ({ requestId: _, ...rest }: JevEvaluationRequest) => {
@@ -204,11 +205,13 @@ describe('observed V60 evaluation and replay', () => {
     const other = prepareObservedBatchRequests(makeObservedEntryFixture({ minute: 45 }), {
       featureFlags: OBSERVED_ON_FLAGS,
     }).prepared
-    const substituted = xenonDispatches(prepared)
-    substituted[0] = xenonDispatches(other)[0]!
-    const copied = xenonDispatches(prepared)
+    const substituted = xenonDispatches(prepared.plan)
+    substituted[0] = xenonDispatches(other.plan)[0]!
+    const copied = xenonDispatches(prepared.plan)
     copied[0] = { ...copied[0]! }
-    for (const dispatches of [substituted, copied]) {
+    const duplicate = xenonDispatches(prepared.plan)
+    duplicate[1] = duplicate[0]!
+    for (const dispatches of [substituted, copied, duplicate]) {
       const { bodies, outcome } = await captureXenonWire(prepared, dispatches)
       expect(bodies).toHaveLength(0)
       expect(Result.isFailure(outcome)).toBe(true)
@@ -250,31 +253,67 @@ describe('observed V60 evaluation and replay', () => {
     ).toBe(true)
   })
 
-  test('replays cold batches from the original observation even after coordinated edits and rehashing', () => {
-    const { fixture, plan, request } = evaluationFixture()
+  test('a funded decision replays from the actual HTTP receipts, not an unverified target or chart', async () => {
+    const { prepared, fixture, plan } = evaluationFixture()
+    const { outcome, bodies } = await captureXenonWire(prepared)
+    const batchResult = Result.getOrThrow(outcome).result!
+    expect(bodies.length).toBeGreaterThan(0)
+    const evidence = {
+      observation: fixture.observation.payload,
+      batchPlan: plan,
+      batchResult,
+      decidedAt: batchResult.completedAt,
+    }
+    const target = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+    expect(target.selectedSymbols).toContain('AMD')
+    const decode = (input: unknown) =>
+      withVerifiedJevTargetCapture(() => Schema.decodeUnknownResult(JevEntryTargetSchema)(input))
+    expect(Result.isSuccess(decode(structuredClone(target)).result)).toBe(true)
+    const changed = structuredClone(target)
+    const amd = changed.evidence.batchPlan.candidates.find((c) => c.symbol === 'AMD')
+    if (amd?.status !== JevCandidatePlanStatus.Requested) throw new Error('Missing AMD target evidence')
+    const inputs = record(record(amd.request.request.numericalState['xenonCandidate'])['featureInputs'])
+    record(inputs['peerContext'])['marketAlignment'] = 'OPPOSING'
+    expect(Result.isFailure(decode(changed).result)).toBe(true)
+  })
+
+  test('locally consistent edits and fresh hashes cannot replace the admitted observation', async () => {
+    const { fixture, plan, prepared, request } = evaluationFixture()
     const options = { featureFlags: OBSERVED_ON_FLAGS }
     const observation = structuredClone(fixture.observation.payload)
     expect(Result.isSuccess(reproduceJevTradingSignalBatchEvidence(observation, structuredClone(plan), options))).toBe(
       true,
     )
-    const changed = structuredClone(request)
-    const state = changed.request.numericalState
-    const tape = record(record(record(state['xenonCandidate'])['featureInputs'])['tapeContext'])
-    const trade = record(record(state['candidate'])['latestTrade'])
-    expect(tape['latestPrintVsQuote']).toBe('INSIDE_SPREAD')
-    trade['price'] = 102
-    tape['latestPrintVsQuote'] = 'ABOVE_ASK'
-    const forged = reseal(changed)
-    expect(Result.isSuccess(decodeJevEvaluationRequest(forged))).toBe(true)
-    expect(Result.isFailure(reproduceJevRequestFromObservation(forged, observation, options))).toBe(true)
-    const { batchId: _, ...rest } = plan
-    const material = {
-      ...rest,
-      candidates: plan.candidates.map((entry) => (entry.symbol === 'AMD' ? { ...entry, request: forged } : entry)),
+    const { batchId: _, ...material } = plan
+    for (const edit of ['print', 'peer', 'prefix', 'removed']) {
+      const changed = structuredClone(request)
+      const state = changed.request.numericalState
+      const inputs = record(record(state['xenonCandidate'])['featureInputs'])
+      if (edit === 'print') {
+        record(record(state['candidate'])['latestTrade'])['price'] = 102
+        record(inputs['tapeContext'])['latestPrintVsQuote'] = 'ABOVE_ASK'
+      } else if (edit === 'peer') {
+        record(inputs['peerContext'])['marketAlignment'] = 'OPPOSING'
+      } else if (edit === 'prefix') {
+        record(inputs['observedMarket'])['sessionRangeLocation'] = 'AT_LOW'
+      } else {
+        for (const field of ['observedMarket', 'marketContext', 'tapeContext', 'peerContext']) delete inputs[field]
+      }
+      const forged = reseal(changed)
+      const rehashed = Result.getOrThrow(
+        makeJevBatchPlan({
+          ...material,
+          candidates: plan.candidates.map((entry) => (entry.symbol === 'AMD' ? { ...entry, request: forged } : entry)),
+        }),
+      )
+      expect(rehashed.batchId, edit).not.toBe(plan.batchId)
+      expect(Result.isFailure(reproduceJevRequestFromObservation(forged, observation, options)), edit).toBe(true)
+      expect(Result.isFailure(reproduceJevTradingSignalBatchEvidence(observation, rehashed, options)), edit).toBe(true)
+      const { bodies, outcome } = await captureXenonWire(prepared, xenonDispatches(rehashed), rehashed)
+      expect(bodies, edit).toHaveLength(0)
+      expect(Result.isFailure(outcome), edit).toBe(true)
     }
-    const rehashed = { ...material, batchId: Result.getOrThrow(canonicalHashV1Result(material)) }
-    expect(Result.isFailure(reproduceJevTradingSignalBatchEvidence(observation, rehashed, options))).toBe(true)
-  })
+  }, 30_000)
 })
 
 describe('observed V60 point-in-time sources', () => {

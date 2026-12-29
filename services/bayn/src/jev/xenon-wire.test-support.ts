@@ -3,7 +3,7 @@ import { Effect, Layer, Logger, Redacted, Result, Schema } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
-import { JevCandidatePlanStatus } from './batch'
+import { JevCandidatePlanStatus, type JevBatchPlan } from './batch'
 import { JevBatchStore, evaluateAdmittedJevBatch } from './batch-evaluation'
 import { JevClientLive } from './client'
 import { prepareJevRequest } from './contract'
@@ -22,7 +22,7 @@ import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
 const decodeWire = Schema.decodeUnknownSync(V59XenonJevRequestSchema)
 
-export const xenonDispatches = ({ plan }: PreparedJevBatch) =>
+export const xenonDispatches = (plan: JevBatchPlan) =>
   plan.candidates.flatMap((entry) =>
     entry.status === JevCandidatePlanStatus.Requested
       ? [Result.getOrThrow(makeJevDispatch({ request: entry.request, claimedAt: plan.observedAt }))]
@@ -31,9 +31,9 @@ export const xenonDispatches = ({ plan }: PreparedJevBatch) =>
 
 export const captureXenonWire = async (
   batch: PreparedJevBatch,
-  dispatches: readonly JevDispatch[] = xenonDispatches(batch),
+  dispatches: readonly JevDispatch[] = xenonDispatches(batch.plan),
+  plan: JevBatchPlan = batch.plan,
 ) => {
-  const { plan } = batch
   const bodies: string[] = []
   const http = HttpClient.make((request) =>
     Effect.sync(() => {
