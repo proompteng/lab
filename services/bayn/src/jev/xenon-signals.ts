@@ -495,12 +495,13 @@ const evaluateXenonPlan = (
   const rollingEntry =
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
-  const observedRankingActive =
-    phaseTwo && isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
-  const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-  const cutoffNanos = observedRankingActive ? parseUtcNanos(cutoffAt) : null
-  const rangeEndNanos = observedRankingActive ? parseUtcNanos(manifest.rangeEndAt) : null
-  if (observedRankingActive && (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos)) {
+  const observedRankingEnabled =
+    isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+  const observedP2Active = phaseTwo && observedRankingEnabled
+  const observedOpeningActive = !phaseTwo && observedRankingEnabled
+  const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
+  const rangeEndNanos = observedRankingEnabled ? parseUtcNanos(manifest.rangeEndAt) : null
+  if (observedRankingEnabled && (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos)) {
     return invalid('Invalid cutoff timestamp for Xenon observed ranking')
   }
   const openNanos = BigInt(open) * 1_000_000n
@@ -508,15 +509,15 @@ const evaluateXenonPlan = (
   for (const bar of bars) {
     const byMinute = bySymbol.get(bar.symbol)
     if (byMinute === undefined || !bar.final) continue
-    if (observedRankingActive && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
-    if (observedRankingActive && bar.ingestedAt !== undefined) {
+    if (observedRankingEnabled && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    if (observedRankingEnabled && bar.ingestedAt !== undefined) {
       const ingestedNanos = parseUtcNanos(bar.ingestedAt)
       if (ingestedNanos === null || ingestedNanos > cutoffNanos!) continue
     }
     const index = (Date.parse(bar.eventAt) - open) / 60_000
     if (!Number.isInteger(index) || index < 0 || index > minute) continue
-    // Date.parse truncates sub-millisecond fractions. Observed P2 requires an exact minute boundary.
-    if (observedRankingActive && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(index) * 60_000_000_000n) continue
+    // Date.parse truncates sub-millisecond fractions. Observed ranking requires an exact minute boundary.
+    if (observedRankingEnabled && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(index) * 60_000_000_000n) continue
     if (byMinute.has(index)) return invalid('Duplicate Xenon bar for the same symbol and minute')
     byMinute.set(index, bar)
   }
@@ -549,17 +550,49 @@ const evaluateXenonPlan = (
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
   const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
   const pinnedSymbols =
-    (hasEligibilityFilter || observedRankingActive) && xenonFilledSymbols.length > 0
+    (hasEligibilityFilter || observedRankingEnabled) && xenonFilledSymbols.length > 0
       ? new Set(xenonFilledSymbols)
       : undefined
-  const executionEligibility =
-    options?.eligibleCandidate === undefined && pinnedSymbols === undefined
-      ? {}
-      : {
-          ...(options?.eligibleCandidate === undefined ? {} : { eligibleCandidate: options.eligibleCandidate }),
-          ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
-        }
+  const baseEligibleCandidate = options?.eligibleCandidate
+  let eligibleCandidate = baseEligibleCandidate
   let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
+  if (observedRankingEnabled && cutoffNanos !== null) {
+    const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+    if (resolvedClosedRoundTrips.length > 0) {
+      eligibleCandidate = (symbol, side) => {
+        if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
+        return side === undefined || xenonFilledSymbols.includes(symbol) || admitsReentry(symbol, side)
+      }
+    }
+    const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+    observedQuotes = symbols.map(({ symbol }) =>
+      extractObservedQuote(
+        symbol,
+        latestQuotes?.[symbol],
+        cutoffNanos,
+        openNanos,
+        effectiveMaxQuoteAgeMs,
+        excludedSymbols.has(symbol),
+      ),
+    )
+  }
+  const executionEligibility = {
+    ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
+    ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+  }
+  const pinnedSides =
+    observedOpeningActive && pinnedSymbols !== undefined
+      ? new Map(
+          positions.filter((position) => pinnedSymbols.has(position.symbol)).map(({ symbol, side }) => [symbol, side]),
+        )
+      : undefined
+  const observedOpeningInput =
+    observedOpeningActive && observedQuotes !== undefined
+      ? {
+          observedOpeningQuotes: observedQuotes,
+          ...(pinnedSides === undefined ? {} : { pinnedSides }),
+        }
+      : {}
   if (phaseTwo) {
     let observedRankingInput:
       | {
@@ -567,44 +600,15 @@ const evaluateXenonPlan = (
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
         }
       | undefined
-    const baseEligibleCandidate = options?.eligibleCandidate
-    let phaseTwoEligibleCandidate = baseEligibleCandidate
-    if (observedRankingActive) {
-      const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-      if (resolvedClosedRoundTrips.length > 0) {
-        phaseTwoEligibleCandidate = (symbol, side) => {
-          if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
-          if (side === undefined || xenonFilledSymbols.includes(symbol)) return true
-          return admitsReentry(symbol, side)
-        }
-      }
-      const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
-      const quotes = symbols.map(({ symbol }) =>
-        extractObservedQuote(
-          symbol,
-          latestQuotes?.[symbol],
-          cutoffNanos!,
-          openNanos,
-          effectiveMaxQuoteAgeMs,
-          excludedSymbols.has(symbol),
-        ),
-      )
+    if (observedP2Active && observedQuotes !== undefined) {
       const windowStats = symbols.map(({ symbol }) => {
         const symbolBars = bySymbol.get(symbol)
         return symbolBars === undefined
           ? null
           : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
       })
-      observedQuotes = quotes
-      observedRankingInput = { quotes, windowStats }
+      observedRankingInput = { quotes: observedQuotes, windowStats }
     }
-    const phaseTwoEligibility =
-      phaseTwoEligibleCandidate === undefined && pinnedSymbols === undefined
-        ? {}
-        : {
-            ...(phaseTwoEligibleCandidate === undefined ? {} : { eligibleCandidate: phaseTwoEligibleCandidate }),
-            ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
-          }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
     const val150 = valid(signalLookbackStartMinute)
@@ -615,7 +619,7 @@ const evaluateXenonPlan = (
       val150,
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
-      ...phaseTwoEligibility,
+      ...executionEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
   } else {
@@ -633,6 +637,7 @@ const evaluateXenonPlan = (
         ? { eligibleF1Hedge: options.eligibleF1Hedge }
         : {}),
       ...(originatingMinute === 1 ? executionEligibility : {}),
+      ...(originatingMinute === 1 ? observedOpeningInput : {}),
     })
     bar0ScArray = planner.exportSessionState().bar0Sc
     if (originatingMinute === 1) {
@@ -677,6 +682,7 @@ const evaluateXenonPlan = (
           positions,
           closes0to29,
           ...executionEligibility,
+          ...observedOpeningInput,
         })
         orders = fullOriginatingOrders
       } else {
@@ -700,6 +706,7 @@ const evaluateXenonPlan = (
               positions: preWindowPositions,
               closes0to29,
               ...executionEligibility,
+              ...observedOpeningInput,
             })
             const reconciled = filledPositions.every((position) =>
               planned.some(
@@ -716,11 +723,7 @@ const evaluateXenonPlan = (
     }
   }
 
-  if (
-    !observedRankingActive &&
-    resolvedClosedRoundTrips.length > 0 &&
-    orders.some((order) => order.action === 'ENTER')
-  ) {
+  if (!observedP2Active && resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
     const admitsOrder = (order: XenonPlannedOrder): boolean =>
       order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
     fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
@@ -742,46 +745,35 @@ const evaluateXenonPlan = (
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
       const bar0Sc = bar0ScRaw !== undefined && Number.isFinite(bar0ScRaw) ? bar0ScRaw : null
-      const isObservedP2Leg = observedRankingActive && order.tag.startsWith('P2_MID')
-      if (isObservedP2Leg) {
-        const obsQuote = observedQuotes?.[symbolIndex]
-        if (obsQuote === null || obsQuote === undefined) {
-          return invalid(`Missing verified observed quote for ${order.symbol} under observed P2 ranking`)
+      const isObservedP2Leg = observedP2Active && order.tag.startsWith('P2_MID')
+      let tobUsd = meta.tobUsd
+      let rawSignalValue = rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps })
+      if (observedRankingEnabled) {
+        const quote = observedQuotes?.[symbolIndex]
+        if (quote === null || quote === undefined) {
+          return invalid(`Missing verified observed quote for ${order.symbol} under observed ranking`)
         }
-        const observedTobUsd = order.side === 'LONG' ? obsQuote.askNotionalUsd : obsQuote.bidNotionalUsd
-        const observedRawSignal = observedNetSignals.get(order.symbol)
-        featureContexts.push({
-          observedRanking: true,
-          order,
-          mac,
-          bar0Sc,
-          mktEr,
-          rqBps,
-          rawSignalValue:
-            observedRawSignal !== undefined && Number.isFinite(observedRawSignal) ? observedRawSignal : (rqBps ?? 0),
-          atr10Bps: atr[symbolIndex] ?? 240.0,
-          volScale,
-          dvol10Usd: dvol[symbolIndex] ?? 0.0,
-          tobUsd: observedTobUsd,
-          stopBps: order.bracketMicros.stopDistanceBps,
-          signalLookbackStartMinute,
-          signalMinute: minute,
-          originatingMinute,
-          originatingBarCloseMicros: usdToMicros(originatingBar.close),
-        })
-        continue
+        tobUsd = order.side === 'LONG' ? quote.askNotionalUsd : quote.bidNotionalUsd
+        if (isObservedP2Leg) {
+          const netSignal = observedNetSignals.get(order.symbol)
+          if (netSignal === undefined || !Number.isFinite(netSignal)) {
+            return invalid(`Missing observed signal for ${order.symbol} under observed ranking`)
+          }
+          rawSignalValue = netSignal
+        }
       }
       featureContexts.push({
+        ...(observedRankingEnabled ? { observedRanking: true as const } : {}),
         order,
         mac,
         bar0Sc,
         mktEr,
         rqBps,
-        rawSignalValue: rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps }),
+        rawSignalValue,
         atr10Bps: atr[symbolIndex] ?? 240.0,
         volScale,
         dvol10Usd: dvol[symbolIndex] ?? 0.0,
-        tobUsd: meta.tobUsd,
+        tobUsd,
         stopBps: order.bracketMicros.stopDistanceBps,
         signalLookbackStartMinute,
         signalMinute: minute,

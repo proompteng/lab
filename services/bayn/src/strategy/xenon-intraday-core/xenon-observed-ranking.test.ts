@@ -808,4 +808,207 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(clusterExhausted.coreLegs.map((c) => c.sym)).toEqual(['MSFT'])
     expect(clusterExhausted.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
   })
+
+  const makeOpeningPlanner = (trending: boolean) => {
+    const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+    planner.importHistory({
+      histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (trending ? 91 + d : 100))),
+      histRanges: Array.from({ length: 10 }, () => symbols.map(() => 200)),
+      histDvols: Array.from({ length: 10 }, () =>
+        symbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
+      ),
+      lastSymbols: v52CandidateSymbols,
+    })
+    planner.onSessionStart({
+      date: '2026-09-04',
+      equityUsd: 93_005.28,
+      totalMinutes: 390,
+      flattenBeforeCloseMinutes: 5,
+      symbols,
+      hasPrevDay: true,
+      prevDay: { close: symbols.map(() => 100), rangeBps: symbols.map(() => 200) },
+    })
+    return planner
+  }
+
+  const openingQuotes = (
+    overrides: Readonly<Record<string, XenonObservedQuote | null>> = {},
+    defaultSpreadBps = 2,
+    defaultBidUsd = 40_000,
+    defaultAskUsd = 40_000,
+  ): readonly (XenonObservedQuote | null)[] =>
+    symbols.map((s) => {
+      if (Object.hasOwn(overrides, s.symbol)) return overrides[s.symbol] ?? null
+      return makeQuote(100, defaultSpreadBps, defaultBidUsd, defaultAskUsd)
+    })
+
+  test('F1 opening rotates hedge, semis, and ETF using side-aware observed quotes with no frozen fallback', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.symbol === 'AAPL' ? 99.8 : s.symbol === 'META' ? 99.9 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+
+    const runF1 = (quotes: readonly (XenonObservedQuote | null)[]) => {
+      const planner = makeOpeningPlanner(true)
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      return planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+      })
+    }
+
+    // Legacy frozen bias prefers AAPL hedge, NVDA/INTC semis, QQQ ETF.
+    const legacyPlanner = makeOpeningPlanner(true)
+    legacyPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+    const legacy = legacyPlanner.onBar(1, { totalMinutes: 390, positions: [], o0, c0, cm, vm, val0: val, valM: val })
+    expect(legacy.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F1_MEGA_HEDGE:AAPL',
+      'F1_DIR_SEMI:NVDA',
+      'F1_DIR_SEMI:INTC',
+      'F1_DIR_ETF:QQQ',
+    ])
+
+    // Changing only observedOpeningQuotes rotates every slot:
+    // - AAPL SHORT hedge disqualified by thin bid depth (even with huge ask depth); META qualifies with tight spread.
+    // - AMD/MU beat NVDA/INTC via deeper ask depth and tighter spread; COHR missing quote excluded.
+    // - IWM beats QQQ on ask depth/spread.
+    const rotated = runF1(
+      openingQuotes({
+        AAPL: makeQuote(100, 1.0, 5_000, 200_000),
+        META: makeQuote(100, 1.0, 80_000, 15_000),
+        AMD: makeQuote(100, 0.8, 15_000, 120_000),
+        MU: makeQuote(100, 1.0, 15_000, 110_000),
+        NVDA: null,
+        INTC: makeQuote(100, 2.0, 200_000, 5_000),
+        COHR: null,
+        QQQ: makeQuote(100, 4.0, 200_000, 20_000),
+        IWM: makeQuote(100, 0.8, 15_000, 200_000),
+      }),
+    )
+    expect(rotated.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F1_MEGA_HEDGE:META',
+      'F1_DIR_SEMI:AMD',
+      'F1_DIR_SEMI:MU',
+      'F1_DIR_ETF:IWM',
+    ])
+
+    // When all megacap quotes are missing/stale, F1 emits no hedge (zero frozen fallback).
+    const noMegaQuotes = runF1(
+      openingQuotes(
+        Object.fromEntries(symbols.filter((s) => s.cluster === 'MEGACAP_TECH').map((s) => [s.symbol, null])),
+      ),
+    )
+    expect(noMegaQuotes.some((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')).toBe(false)
+  })
+
+  test('F3 opening pair uses side-aware observed quotes, admits live COHR, and honors pinnedSides', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map((s) => {
+      if (s.symbol === 'COHR') return 100.9
+      if (s.symbol === 'AAPL') return 100.7
+      if (s.symbol === 'NVDA') return 100.5
+      if (s.symbol === 'TSLA') return 99.1
+      if (s.symbol === 'AMD') return 99.3
+      if (s.symbol === 'MSFT') return 99.5
+      return 100
+    })
+    const cm = c0
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+
+    const runF3 = (
+      quotes: readonly (XenonObservedQuote | null)[],
+      pinnedSymbols?: ReadonlySet<string>,
+      pinnedSides?: ReadonlyMap<string, 'LONG' | 'SHORT'>,
+    ) => {
+      const planner = makeOpeningPlanner(false)
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      return planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+        ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+        ...(pinnedSides === undefined ? {} : { pinnedSides }),
+      })
+    }
+
+    // COHR (frozen halfSpread=2.5 > maxF3HalfSpreadBps=2.05) enters LONG when live spread is tight & ask deep.
+    // TSLA fails SHORT due to thin bid depth (despite deep ask), so AMD takes the SHORT leg.
+    const res = runF3(
+      openingQuotes({
+        COHR: makeQuote(100, 1.5, 5_000, 60_000),
+        TSLA: makeQuote(100, 1.5, 4_000, 100_000),
+        AMD: makeQuote(100, 1.5, 60_000, 4_000),
+        MRVL: null,
+      }),
+    )
+    expect(res.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1A_L:COHR',
+      'F3_W1A_L:AAPL',
+      'F3_W1A_S:AMD',
+      'F3_W1A_S:MSFT',
+    ])
+
+    // Pinned side retains committed fill even when live quote is missing.
+    const pinnedRes = runF3(openingQuotes({ COHR: null, TSLA: null }), new Set(['COHR']), new Map([['COHR', 'LONG']]))
+    expect(pinnedRes.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1A_L:COHR',
+      'F3_W1A_L:AAPL',
+      'F3_W1A_S:AMD',
+      'F3_W1A_S:MSFT',
+    ])
+  })
+
+  test('F3_W1B_ETF at m=29 rotates ETF on execution-side observed quotes with no frozen fallback', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100)
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const closes0to29 = symbols.map(() => Array.from({ length: 30 }, (_, t) => 100 + (0.3 * (t + 1)) / 30))
+
+    const runW1b = (quotes: readonly (XenonObservedQuote | null)[]) => {
+      const planner = makeOpeningPlanner(false)
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      planner.onBar(1, { totalMinutes: 390, positions: [], o0, c0, cm: c0, vm, val0: val, valM: val })
+      return planner.onBar(29, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        closes0to29,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+      })
+    }
+
+    // mktEr > 0 => dAm = -1 (SHORT ETF): bid depth governs. QQQ has thin bid despite huge ask; IWM wins.
+    const rotated = runW1b(
+      openingQuotes({
+        QQQ: makeQuote(100, 0.8, 5_000, 300_000),
+        IWM: makeQuote(100, 0.8, 90_000, 5_000),
+      }),
+    )
+    expect(rotated.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1B_ETF:SHORT:IWM',
+    ])
+
+    // Both ETF quotes missing -> no ETF order emitted (zero frozen fallback).
+    const missing = runW1b(openingQuotes({ QQQ: null, IWM: null }))
+    expect(missing).toEqual([])
+  })
 })

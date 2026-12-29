@@ -1248,7 +1248,7 @@ const buildXenonV59CandidateContext = (
     const latestMinute = orderedMinutes.at(-1)!
     const technicalReceipt = index.technicalBySymbol.get(ctx.order.symbol)
     const observedMarket =
-      ctx.observedRanking === true
+      ctx.observedRanking === true && ctx.order.tag.startsWith('P2_MID')
         ? observedMarketForCandidate({
             technical: technicalReceipt?.value,
             technicalAvailableAtMs: technicalReceipt?.availableAtMs,
