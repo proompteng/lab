@@ -93,6 +93,8 @@ const valuation: Valuation = {
 }
 
 const writeResult = (persisted: BrokerSnapshot): ReconciliationWriteResult => ({
+  equityFees: [],
+  reentryFills: persisted.fills,
   reconciliation: {
     schemaVersion: 'bayn.paper-reconciliation.v1',
     reconciliationId,

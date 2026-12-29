@@ -5,7 +5,6 @@ import { compareCodePoint } from '../compare'
 import { type Fill, type Order, OrderSide, OrderStatus, type Position } from '../execution/contracts'
 import type { ExecutionModel } from '../execution-model-contract'
 import { canonicalHashV1Result } from '../hash'
-import { instrumentMarket, MarketKind } from '../instruments'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import {
@@ -17,7 +16,7 @@ import {
   SymbolSchema,
   UtcSourceTimestampSchema,
 } from '../schemas'
-import { calculateSessionFees, type FeeInput } from '../strategy/execution-model/fees'
+import { sessionFeeBounds, type SessionEquityFee, type SessionFeeLeg } from './session-reentry-fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import { newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
@@ -25,13 +24,19 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export type SessionReentryFeeModel = Pick<ExecutionModel, 'fees'>
 
+export interface SessionFill extends Fill {
+  readonly availableAt?: string
+}
+
 export interface SessionReentrySourceOptions extends Partial<SessionReentryHistory> {
-  readonly sessionFills?: readonly Fill[]
-  readonly sessionCarryFills?: readonly Fill[]
+  readonly sessionFills?: readonly SessionFill[]
+  readonly sessionCarryFills?: readonly SessionFill[]
+  readonly sessionEquityFees?: readonly SessionEquityFee[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
 }
 
 export const pickSessionReentrySourceOptions = (source?: SessionReentrySourceOptions): SessionReentrySourceOptions => ({
+  ...(source?.sessionEquityFees === undefined ? {} : { sessionEquityFees: source.sessionEquityFees }),
   ...(source?.sessionFills === undefined ? {} : { sessionFills: source.sessionFills }),
   ...(source?.sessionCarryFills === undefined ? {} : { sessionCarryFills: source.sessionCarryFills }),
   ...(source?.sessionIncompleteSymbols === undefined
@@ -242,12 +247,12 @@ const validateBrokerOrders = (
 }
 
 interface ExtractedFillEntry {
-  readonly fill: Fill
+  readonly fill: SessionFill
   readonly tradingDate: string
 }
 
 const extractValidatedFills = (input: {
-  readonly fills: readonly Fill[]
+  readonly fills: readonly SessionFill[]
   readonly sessionDate: string
   readonly accountId?: string
   readonly asOf?: string
@@ -275,34 +280,10 @@ const extractValidatedFills = (input: {
   const selected: ExtractedFillEntry[] = []
 
   for (const fill of input.fills) {
-    if (fill.fillId.trim().length === 0) {
-      return fail('Missing fillId in session fill extraction')
-    }
-    if (seenFillIds.has(fill.fillId)) {
-      return fail(`Duplicate fillId in session round-trip derivation: ${fill.fillId}`)
-    }
-    seenFillIds.add(fill.fillId)
-
-    if (fill.accountId.trim().length === 0) {
-      return fail(`Missing accountId for fillId: ${fill.fillId}`)
-    }
-    if (fill.brokerOrderId.trim().length === 0) {
-      return fail(`Missing brokerOrderId for fillId: ${fill.fillId}`)
-    }
-
+    if (fill.accountId.trim().length === 0) return fail('Missing accountId for session fill')
+    if (input.accountId !== undefined && fill.accountId !== input.accountId) continue
     const parsedOccurred = parseCausalInstant(fill.occurredAt)
-    if (parsedOccurred === null) {
-      return fail(`Invalid occurredAt UTC timestamp for fillId: ${fill.fillId}`)
-    }
-
-    const qty = parseUnsignedBigIntStrict(fill.quantityAtoms)
-    const price = parseUnsignedBigIntStrict(fill.priceAtoms)
-    const fee = parseUnsignedBigIntStrict(fill.feeMicros)
-    if (qty === null || price === null || fee === null || price <= 0n) {
-      return fail(`Invalid fill numeric fields for fillId: ${fill.fillId}`)
-    }
-    if (qty === 0n) continue
-
+    if (parsedOccurred === null) return fail(`Invalid occurredAt UTC timestamp for fillId: ${fill.fillId}`)
     const matchesDate =
       input.dateFilter === 'equal'
         ? parsedOccurred.tradingDate === input.sessionDate
@@ -310,18 +291,28 @@ const extractValidatedFills = (input: {
           ? parsedOccurred.tradingDate < input.sessionDate
           : parsedOccurred.tradingDate <= input.sessionDate
     if (!matchesDate) continue
-
-    if (input.accountId !== undefined) {
-      if (fill.accountId !== input.accountId) continue
-    } else if (seenSessionAccountId === undefined) {
-      seenSessionAccountId = fill.accountId
-    } else if (fill.accountId !== seenSessionAccountId) {
-      return fail(`Mixed accountIds in session fills without explicit accountId: ${fill.fillId}`)
-    }
-
     if (input.asOf !== undefined) {
       const cmp = compareIntradayInstants(fill.occurredAt, input.asOf)
       if (input.asOfInclusive === true ? cmp > 0 : cmp >= 0) continue
+    }
+    if (fill.availableAt !== undefined) {
+      if (parseCausalInstant(fill.availableAt) === null) return fail('Invalid fill availability timestamp')
+      if (input.asOf !== undefined && compareIntradayInstants(fill.availableAt, input.asOf) > 0) continue
+    }
+    if (fill.fillId.trim().length === 0) return fail('Missing fillId in session fill extraction')
+    if (fill.brokerOrderId.trim().length === 0) return fail(`Missing brokerOrderId for fillId: ${fill.fillId}`)
+    const qty = parseUnsignedBigIntStrict(fill.quantityAtoms)
+    const price = parseUnsignedBigIntStrict(fill.priceAtoms)
+    const fee = parseUnsignedBigIntStrict(fill.feeMicros)
+    if (qty === null || price === null || fee === null || price <= 0n) {
+      return fail(`Invalid fill numeric fields for fillId: ${fill.fillId}`)
+    }
+    if (qty === 0n) continue
+    if (seenFillIds.has(fill.fillId)) return fail(`Duplicate fillId in session round-trip derivation: ${fill.fillId}`)
+    seenFillIds.add(fill.fillId)
+    if (seenSessionAccountId === undefined) seenSessionAccountId = fill.accountId
+    else if (fill.accountId !== seenSessionAccountId) {
+      return fail(`Mixed accountIds in session fills without explicit accountId: ${fill.fillId}`)
     }
 
     selected.push({ fill, tradingDate: parsedOccurred.tradingDate })
@@ -338,12 +329,12 @@ const extractValidatedFills = (input: {
  * `accountId` is omitted.
  */
 export const extractCanonicalSessionFills = (input: {
-  readonly fills: readonly Fill[]
+  readonly fills: readonly SessionFill[]
   readonly sessionDate: string
   readonly accountId?: string
   readonly asOf?: string
   readonly asOfInclusive?: boolean
-}): Result.Result<readonly Fill[], SessionReentryError> =>
+}): Result.Result<readonly SessionFill[], SessionReentryError> =>
   extractValidatedFills({ ...input, dateFilter: 'equal' }).pipe(
     Result.map((entries) => entries.map((entry) => entry.fill)),
   )
@@ -380,12 +371,12 @@ const checkNoAmbiguousSameInstantFills = (
  * symbols entering `sessionDate` non-flat. Prior-day completed round trips are omitted.
  */
 export const extractCanonicalSessionCarryFills = (input: {
-  readonly fills: readonly Fill[]
+  readonly fills: readonly SessionFill[]
   readonly sessionDate: string
   readonly accountId?: string
   readonly asOf?: string
   readonly asOfInclusive?: boolean
-}): Result.Result<readonly Fill[], SessionReentryError> => {
+}): Result.Result<readonly SessionFill[], SessionReentryError> => {
   const extracted = extractValidatedFills({ ...input, dateFilter: 'before' })
   if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
 
@@ -396,7 +387,7 @@ export const extractCanonicalSessionCarryFills = (input: {
     else list.push(entry)
   }
 
-  const carryFills: Fill[] = []
+  const carryFills: SessionFill[] = []
   const orderedSymbols = [...fillsBySymbol.keys()].toSorted(compareCodePoint)
   for (const symbol of orderedSymbols) {
     const symbolFills = fillsBySymbol.get(symbol)!
@@ -404,7 +395,7 @@ export const extractCanonicalSessionCarryFills = (input: {
     if (Result.isFailure(ambiguityCheck)) return Result.fail(ambiguityCheck.failure)
 
     let positionAtoms = 0n
-    let activeLotFills: Fill[] = []
+    let activeLotFills: SessionFill[] = []
     for (const { fill } of symbolFills) {
       const qty = BigInt(fill.quantityAtoms)
       const signedQty = fill.side === OrderSide.Buy ? qty : -qty
@@ -433,62 +424,6 @@ export const extractCanonicalSessionCarryFills = (input: {
   return Result.succeed(carryFills)
 }
 
-interface RoundTripFeeLeg {
-  readonly tradingDate: string
-  readonly brokerOrderId: string
-  readonly symbol: string
-  readonly side: 'buy' | 'sell'
-  readonly quantityAtoms: bigint
-  readonly notionalMicros: bigint
-}
-
-const buildRoundTripFeeInputsByDate = (legs: readonly RoundTripFeeLeg[]): ReadonlyMap<string, readonly FeeInput[]> => {
-  const byDate = new Map<string, RoundTripFeeLeg[]>()
-  for (const leg of legs) {
-    const list = byDate.get(leg.tradingDate)
-    if (list === undefined) byDate.set(leg.tradingDate, [leg])
-    else list.push(leg)
-  }
-  const result = new Map<string, readonly FeeInput[]>()
-  for (const tradingDate of [...byDate.keys()].toSorted(compareCodePoint)) {
-    const dateLegs = byDate.get(tradingDate)!
-    const equityByOrderSide = new Map<
-      string,
-      { symbol: string; side: 'buy' | 'sell'; quantityAtoms: bigint; notionalMicros: bigint }
-    >()
-    const feeInputs: FeeInput[] = []
-    for (const leg of dateLegs) {
-      if (instrumentMarket(leg.symbol) === MarketKind.Equity) {
-        const key = `${leg.brokerOrderId}\0${leg.side}`
-        const existing = equityByOrderSide.get(key)
-        if (existing === undefined) {
-          equityByOrderSide.set(key, {
-            symbol: leg.symbol,
-            side: leg.side,
-            quantityAtoms: leg.quantityAtoms,
-            notionalMicros: leg.notionalMicros,
-          })
-        } else {
-          existing.quantityAtoms += leg.quantityAtoms
-          existing.notionalMicros += leg.notionalMicros
-        }
-      } else {
-        feeInputs.push({
-          symbol: leg.symbol,
-          side: leg.side,
-          quantityAtoms: leg.quantityAtoms,
-          notionalMicros: leg.notionalMicros,
-        })
-      }
-    }
-    for (const aggregated of equityByOrderSide.values()) {
-      feeInputs.push(aggregated)
-    }
-    result.set(tradingDate, feeInputs)
-  }
-  return result
-}
-
 /**
  * Derive completed flat-to-flat round trips per symbol from reconciled broker fills
  * closing during `sessionDate` (optionally capped before/at `asOf` for causal evaluation).
@@ -506,8 +441,9 @@ const buildRoundTripFeeInputsByDate = (legs: readonly RoundTripFeeLeg[]): Readon
  * position/fill divergences fail closed.
  */
 const deriveSessionReentryHistory = (input: {
-  readonly fills: readonly Fill[]
-  readonly priorSessionFills?: readonly Fill[]
+  readonly fills: readonly SessionFill[]
+  readonly priorSessionFills?: readonly SessionFill[]
+  readonly sessionEquityFees?: readonly SessionEquityFee[]
   readonly expectedPositions?: readonly SessionReentryExpectedPosition[]
   readonly requireCompletePositionCoverage?: boolean
   readonly brokerOrders?: readonly SessionReentryBrokerOrder[]
@@ -537,18 +473,39 @@ const deriveSessionReentryHistory = (input: {
   })
   if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
 
-  const fillsBySymbol = new Map<string, ExtractedFillEntry[]>()
+  const priced: (ExtractedFillEntry & { feeLeg: SessionFeeLeg })[] = []
   const replayedQtyByOrder = new Map<string, bigint>()
   for (const entry of extracted.success) {
-    const list = fillsBySymbol.get(entry.fill.symbol)
-    if (list === undefined) fillsBySymbol.set(entry.fill.symbol, [entry])
-    else list.push(entry)
-    replayedQtyByOrder.set(
-      entry.fill.brokerOrderId,
-      (replayedQtyByOrder.get(entry.fill.brokerOrderId) ?? 0n) + BigInt(entry.fill.quantityAtoms),
-    )
+    const { fill, tradingDate } = entry
+    const qty = BigInt(fill.quantityAtoms)
+    const notional = roundUnsignedHalfUp(qty * BigInt(fill.priceAtoms), CASH_DENOMINATOR)
+    if (Result.isFailure(notional) || notional.success <= 0n)
+      return fail(`Missing or zero fill proceeds for fillId: ${fill.fillId}`)
+    priced.push({
+      ...entry,
+      feeLeg: {
+        tradingDate,
+        brokerOrderId: fill.brokerOrderId,
+        symbol: fill.symbol,
+        side: fill.side === OrderSide.Buy ? 'buy' : 'sell',
+        quantityAtoms: qty,
+        notionalMicros: notional.success,
+        explicitFeeMicros: BigInt(fill.feeMicros),
+      },
+    })
+    replayedQtyByOrder.set(fill.brokerOrderId, (replayedQtyByOrder.get(fill.brokerOrderId) ?? 0n) + qty)
   }
-
+  const fillsBySymbol = Map.groupBy(priced, ({ fill }) => fill.symbol)
+  const bounds = sessionFeeBounds(
+    priced.map(({ feeLeg }) => feeLeg),
+    input.sessionEquityFees ?? [],
+    input.accountId ?? priced[0]?.fill.accountId,
+    input.asOf,
+    feeModel,
+    takerFeeBps,
+  )
+  if (Result.isFailure(bounds)) return Result.fail(bounds.failure)
+  const incomplete = new Set<string>()
   if (orderFilledById.success !== undefined) {
     for (const [brokerOrderId, replayedQty] of replayedQtyByOrder) {
       const orderQty = orderFilledById.success.get(brokerOrderId)
@@ -570,37 +527,17 @@ const deriveSessionReentryHistory = (input: {
     let positionAtoms = 0n
     let openingSide: SessionReentrySide | null = null
     let grossCashMicros = 0n
-    let explicitFeeMicros = 0n
-    let roundTripLegs: RoundTripFeeLeg[] = []
+    let roundTripLegs: SessionFeeLeg[] = []
 
-    for (const { fill, tradingDate } of symbolFills) {
-      const qty = BigInt(fill.quantityAtoms)
-      const price = BigInt(fill.priceAtoms)
-      const fee = BigInt(fill.feeMicros)
-      const notional = roundUnsignedHalfUp(qty * price, CASH_DENOMINATOR)
-      if (Result.isFailure(notional)) {
-        return fail(`Failed to round fill notional for fillId: ${fill.fillId}`)
-      }
-      if (notional.success <= 0n) {
-        return fail(`Missing or zero fill proceeds for fillId: ${fill.fillId}`)
-      }
+    for (const { fill, tradingDate, feeLeg } of symbolFills) {
       const isBuy = fill.side === OrderSide.Buy
-      const signedQty = isBuy ? qty : -qty
-      const signedGrossCash = isBuy ? -notional.success : notional.success
-      const feeLeg: RoundTripFeeLeg = {
-        tradingDate,
-        brokerOrderId: fill.brokerOrderId,
-        symbol,
-        side: isBuy ? 'buy' : 'sell',
-        quantityAtoms: qty,
-        notionalMicros: notional.success,
-      }
+      const signedQty = isBuy ? feeLeg.quantityAtoms : -feeLeg.quantityAtoms
+      const signedGrossCash = isBuy ? -feeLeg.notionalMicros : feeLeg.notionalMicros
 
       if (positionAtoms === 0n) {
         openingSide = isBuy ? 'LONG' : 'SHORT'
         positionAtoms = signedQty
         grossCashMicros = signedGrossCash
-        explicitFeeMicros = fee
         roundTripLegs = [feeLeg]
         continue
       }
@@ -612,7 +549,6 @@ const deriveSessionReentryHistory = (input: {
 
       positionAtoms = nextPosition
       grossCashMicros += signedGrossCash
-      explicitFeeMicros += fee
       roundTripLegs.push(feeLeg)
 
       if (positionAtoms === 0n) {
@@ -620,32 +556,24 @@ const deriveSessionReentryHistory = (input: {
           return fail(`Missing opening side when closing position for ${symbol}`)
         }
         if (tradingDate === input.sessionDate) {
-          let modeledFeeMicros = 0n
-          for (const [feeDate, feeInputs] of buildRoundTripFeeInputsByDate(roundTripLegs)) {
-            const modeled = calculateSessionFees(feeInputs, feeModel, 1_000_000n, takerFeeBps, feeDate)
-            if (Result.isFailure(modeled)) {
-              return fail(`Failed to calculate session trading fees for ${symbol}: ${modeled.failure._tag}`)
-            }
-            modeledFeeMicros += modeled.success.totalMicros
-          }
-          if (explicitFeeMicros === 0n && modeledFeeMicros <= 0n) {
-            return fail(`Missing trading fee evidence for closed round trip on ${symbol}`)
-          }
-          const effectiveFeeMicros = explicitFeeMicros > modeledFeeMicros ? explicitFeeMicros : modeledFeeMicros
+          const fees = bounds.success(roundTripLegs)
+          if (Result.isFailure(fees)) return Result.fail(fees.failure)
+          const net = grossCashMicros - fees.success.total
+          if (net > 0n && net <= fees.success.unresolved) incomplete.add(symbol)
           closedTrips.push({
             symbol,
             side: openingSide,
-            netPnlMicros: (grossCashMicros - effectiveFeeMicros).toString(),
+            netPnlMicros: net.toString(),
             closedAt: fill.occurredAt,
           })
         }
         openingSide = null
         grossCashMicros = 0n
-        explicitFeeMicros = 0n
         roundTripLegs = []
       }
     }
     derivedPositionBySymbol.set(symbol, positionAtoms)
+    if (positionAtoms !== 0n) incomplete.add(symbol)
   }
 
   if (input.expectedPositions !== undefined) {
@@ -672,7 +600,7 @@ const deriveSessionReentryHistory = (input: {
 
   return Result.succeed({
     sessionClosedRoundTrips: closedTrips,
-    sessionIncompleteSymbols: orderedSymbols.filter((symbol) => derivedPositionBySymbol.get(symbol) !== 0n),
+    sessionIncompleteSymbols: [...incomplete].sort(compareCodePoint),
   })
 }
 
@@ -722,6 +650,7 @@ export const resolveCausalSessionReentry = (
     }
     return deriveSessionReentryHistory({
       fills: input.sessionFills,
+      ...(input.sessionEquityFees === undefined ? {} : { sessionEquityFees: input.sessionEquityFees }),
       sessionDate: input.sessionDate,
       ...(input.sessionCarryFills === undefined ? {} : { priorSessionFills: input.sessionCarryFills }),
       ...(input.expectedPositions === undefined ? {} : { expectedPositions: input.expectedPositions }),

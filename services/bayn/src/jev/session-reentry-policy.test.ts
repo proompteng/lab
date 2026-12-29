@@ -708,6 +708,100 @@ describe('session-reentry-policy', () => {
     }
   })
 
+  test('late observed fills and dated USD fees only change the affected trade at a causal cut', () => {
+    const open = makeFill({
+      fillId: 'open',
+      side: OrderSide.Buy,
+      shares: '100',
+      priceMicros: '100000000',
+      occurredAt: '2026-12-29T15:00:00.000Z',
+    })
+    const close = {
+      ...makeFill({
+        fillId: 'close',
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros: '100010000',
+        occurredAt: '2026-12-29T15:01:00.000Z',
+      }),
+      availableAt: '2026-12-29T15:02:00.000Z',
+    }
+    const fee = {
+      accountId: open.accountId,
+      date: '2026-12-29',
+      activityId: '1',
+      netAmountMicros: '-1000000',
+      availableAt: '2026-12-29T15:03:00.000Z',
+    }
+    const source = {
+      sessionDate: fee.date,
+      accountId: open.accountId,
+      sessionFills: [close, open, { ...open, accountId: 'foreign' }],
+      sessionEquityFees: [fee, { ...fee, accountId: 'foreign' }, { ...fee, activityId: 'prior', date: '2026-12-28' }],
+    }
+    const at = (cutoffAt: string) => Result.getOrThrow(resolveCausalSessionReentry({ ...source, cutoffAt }))
+    expect(at('2026-12-29T15:01:59.999Z')).toEqual({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: ['NVDA'] })
+    expect(at(close.availableAt).sessionClosedRoundTrips[0]?.netPnlMicros).toBe('780000')
+    expect(at(fee.availableAt).sessionClosedRoundTrips[0]?.netPnlMicros).toBe('0')
+    const repeated = resolveCausalSessionReentry({
+      ...source,
+      cutoffAt: fee.availableAt,
+      sessionEquityFees: [fee, fee],
+    })
+    expect(Result.isFailure(repeated)).toBe(true)
+    const buyFee = Result.getOrThrow(
+      resolveCausalSessionReentry({
+        ...source,
+        cutoffAt: close.availableAt,
+        sessionFills: [{ ...open, feeMicros: '800000' }, close],
+      }),
+    )
+    expect(BigInt(buyFee.sessionClosedRoundTrips[0]!.netPnlMicros)).toBeLessThan(0n)
+  })
+
+  test('unattributed session fees cannot certify a marginal win or block an unrelated proved win', () => {
+    const pair = (symbol: string, priceMicros: string) => [
+      makeFill({
+        fillId: symbol + '-open',
+        symbol,
+        side: OrderSide.Buy,
+        shares: '100',
+        priceMicros: '100000000',
+        occurredAt: '2026-12-29T15:00:00.000Z',
+      }),
+      makeFill({
+        fillId: symbol + '-close',
+        symbol,
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros,
+        occurredAt: '2026-12-29T15:01:00.000Z',
+      }),
+    ]
+    const sessionFills = [...pair('SMH', '100010000'), ...pair('QQQ', '101000000')]
+    const source = {
+      sessionFills,
+      sessionDate: '2026-12-29',
+      accountId: 'paper-account-1',
+      cutoffAt: '2026-12-29T15:02:00.000Z',
+    }
+    const fee = {
+      accountId: source.accountId,
+      date: source.sessionDate,
+      activityId: 'fee',
+      netAmountMicros: '-2000000',
+      availableAt: source.cutoffAt,
+    }
+    const before = Result.getOrThrow(resolveCausalSessionReentry(source))
+    const after = Result.getOrThrow(resolveCausalSessionReentry({ ...source, sessionEquityFees: [fee] }))
+    expect(after.sessionClosedRoundTrips).toEqual(before.sessionClosedRoundTrips)
+    expect(after.sessionIncompleteSymbols).toEqual(['SMH'])
+    const covered = Result.getOrThrow(
+      resolveCausalSessionReentry({ ...source, sessionEquityFees: [{ ...fee, netAmountMicros: '-430000' }] }),
+    )
+    expect(covered).toEqual(before)
+  })
+
   test('does not double-charge explicit fees, enforces modeled floor, and fails closed on missing/unsupported fee evidence', () => {
     // Explicit fee >= modeled fee (500_000 > 220_000): deduct 500_000 once, not 720_000.
     const explicitHigh: readonly Fill[] = [

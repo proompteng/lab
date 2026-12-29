@@ -3,7 +3,7 @@ import { Cause, Data, Result, pipe } from 'effect'
 import type { RatchetedStopLineage, VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import type { BrokerReadError } from '../broker/alpaca/failures'
 import type { Observed, Order as BrokerOrder, ReadEvidence } from '../broker/alpaca/model'
-import type { Fill, NativeProtection, OrderStatus } from '../execution/contracts'
+import type { NativeProtection, OrderStatus } from '../execution/contracts'
 import {
   renderBrokerObservationError,
   sourceTimestamp,
@@ -14,11 +14,11 @@ import {
 } from '../broker/observations'
 import type { ExecutionStoreError } from '../db/execution-store/contract'
 import { reconciliationIncompleteRestrictionReason } from '../execution/authority'
-import type { BrokerSnapshot, ReconciliationReport } from '../db/reconciliation'
+import type { ReconciliationReport } from '../db/reconciliation'
 import type { WriterFenceError } from '../execution/writer-fence'
 import type { CanonicalHashFailure } from '../hash'
 import type { ReconciledBrokerState, ReconciliationRiskContext } from './broker-model'
-import type { SessionClosedRoundTrip, SessionReentryError } from '../jev/session-reentry-policy'
+import type { SessionReentrySourceOptions } from '../jev/session-reentry-policy'
 import type { SessionStoppedSide } from '../jev/session-stop-cooldown'
 
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
@@ -61,14 +61,7 @@ export interface NormalizedBrokerSnapshot {
   readonly fees: readonly Observed<import('../broker/alpaca/model').FeeActivity>[]
 }
 
-export interface ReconciliationWriteDecision {
-  readonly snapshot: BrokerSnapshot
-  readonly unknownOrderCount: number
-  readonly orderCount: number
-  readonly fillCount: number
-}
-
-export interface ReconciliationPassResult {
+export interface ReconciliationPassResult extends SessionReentrySourceOptions {
   readonly report: ReconciliationReport
   readonly brokerState: ReconciledBrokerState
   readonly riskContext: ReconciliationRiskContext
@@ -76,14 +69,6 @@ export interface ReconciliationPassResult {
   readonly protectionGroups?: readonly ReconciledProtectionGroup[]
   /** Protective stop-out `(symbol, side)` pairs observed earlier in the current ET trading session. */
   readonly sessionStoppedSides?: readonly SessionStoppedSide[]
-  /** Completed flat-to-flat round trips derived from reconciled broker fills strictly before `reconciledAt`. */
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  /** Failure from deriving session closed round trips (never swallowed to `[]`). */
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  /** Canonical positive-quantity same-session reconciled broker fills with `occurredAt <= reconciledAt` (including `[]` when flat). */
-  readonly sessionFills?: readonly Fill[]
-  /** Unclosed prior-session carry fills (`tradingDate < sessionDate`) entering the session non-flat. */
-  readonly sessionCarryFills?: readonly Fill[]
 }
 
 export type PaginationFailureReason =
