@@ -44,7 +44,11 @@ import {
   transportError,
   type BrokerReadOperation,
 } from './failures'
-import { brokerReadBackoffUntil } from './poll-budget'
+import {
+  makeEntryEligibilityCache,
+  type EntryEligibilityCache,
+} from './entry-eligibility-cache'
+import { brokerReadBackoffUntil, entryAssetReserveCooldownUntil } from './poll-budget'
 import {
   AssetReadPurpose,
   OrderCollection,
@@ -160,13 +164,17 @@ const marketCalendarHeaderAttemptTimeoutMs = 2_500
 const marketCalendarRetryReserveMs = 2_000
 // Retry a stuck read before it consumes the observation's whole freshness lead.
 // The read below still bounds headers, retries, body decoding and validation together.
+// Bound entry-asset reads so a stalled peer cannot burn the 15s short-eligibility window before inference.
+export const entryAssetTimeoutMs = 4_000
+export const entryAssetHeaderAttemptTimeoutMs = 2_000
 const readAttemptTimeoutMs = 5_000
 const orderHistoryRetryAttemptTimeoutMs = 8_000
 const orderHistoryFinalAttemptTimeoutMs = 10_000
 const assetReadRetrySchedule = Schedule.forever.pipe(
-  Schedule.while(
-    ({ input }) => typeof input !== 'object' || input === null || !('status' in input) || input.status !== 429,
-  ),
+  Schedule.while(({ input, now }) => {
+    const response = responseFromRetryInput(input)
+    return response === undefined || !isQuotaOrBackoffResponse(response, now)
+  }),
 )
 
 const parseNonNegativeInteger = (value: string | undefined): number | undefined => {
@@ -335,7 +343,11 @@ const retryingRead = (
   observeAttempt: AttemptObserver,
 ) => {
   // Shorter whole-read deadlines own cancellation. An equal attempt timer can race them into another retry.
-  const initial = timeoutMs > readAttemptTimeoutMs ? HttpClient.timeout(client, readAttemptTimeoutMs) : client
+  const initialTimeoutMs =
+    policy === 'entry-asset' && retryAttempts > 0 && timeoutMs > entryAssetHeaderAttemptTimeoutMs
+      ? entryAssetHeaderAttemptTimeoutMs
+      : readAttemptTimeoutMs
+  const initial = timeoutMs > initialTimeoutMs ? HttpClient.timeout(client, initialTimeoutMs) : client
   const shareHistoryHeaderBudget = policy === 'order-history' && retryAttempts > 1
   const intermediateRetry =
     shareHistoryHeaderBudget && timeoutMs > orderHistoryRetryAttemptTimeoutMs
@@ -343,7 +355,7 @@ const retryingRead = (
       : shareHistoryHeaderBudget
         ? client
         : initial
-  const finalRetry = shareHistoryHeaderBudget ? client : initial
+  const finalRetry = shareHistoryHeaderBudget || policy === 'entry-asset' ? client : initial
   const attempts = HttpClient.makeWith((request) => {
     // Local to this GET. The outer retry policy still owns the count, backoff and deadline.
     let attemptState: SnapshotFrom<typeof alpacaReadAttemptMachine> = initialTransition(alpacaReadAttemptMachine)[0]
@@ -480,9 +492,19 @@ const entryAssetCooldownSlot = createInternalSlot<Effect.Effect<void, BrokerRead
   'bayn.broker.entryAssetCooldown',
 )
 
+const entryEligibilityCacheSlot = createInternalSlot<EntryEligibilityCache>('bayn.broker.entryEligibilityCache')
+
 /** Returns the local entry-asset cooldown check for an Alpaca adapter without altering BrokerRead keys. */
 export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void, BrokerReadError> | undefined =>
   entryAssetCooldownSlot.get(read.projection?.fresh ?? read)
+
+/** Returns the per-adapter short-TTL EntryEligibility cache without altering BrokerRead keys. */
+export const entryEligibilityCacheFor = (read: BrokerReadShape): EntryEligibilityCache | undefined =>
+  entryEligibilityCacheSlot.get(read.projection?.fresh ?? read)
+
+/** Invalidates the per-adapter short-TTL EntryEligibility cache when attached. */
+export const invalidateEntryEligibilityCacheFor = (read: BrokerReadShape): Effect.Effect<void> =>
+  entryEligibilityCacheFor(read)?.invalidate ?? Effect.void
 
 const decodeInput = <A>(
   operation: BrokerReadOperation,
@@ -670,6 +692,7 @@ export const make = (connection: BrokerConnection) =>
     const baseClient = yield* HttpClient.HttpClient
     const observeDiagnostic = yield* makeReadDiagnostics(connection.identity)
     const assetReadNotBefore = yield* Ref.make(0)
+    let invalidateEntryCache: Effect.Effect<void> = Effect.void
     const checkEntryAssetCooldown: Effect.Effect<void, BrokerReadError> = Effect.gen(function* () {
       const notBefore = yield* Ref.get(assetReadNotBefore)
       const now = yield* Clock.currentTimeMillis
@@ -909,9 +932,17 @@ export const make = (connection: BrokerConnection) =>
                       Math.max(current, brokerReadBackoffUntil(response, now)),
                     ),
                   ),
+                  Effect.tap(() => invalidateEntryCache),
                   Effect.map(utcInstantFromEpochMillis),
                 )
               : undefined
+          if (retryPolicy === 'entry-asset' && response.status >= 200 && response.status < 300) {
+            const now = yield* Clock.currentTimeMillis
+            const reserveUntil = entryAssetReserveCooldownUntil(response, now)
+            if (reserveUntil > now) {
+              yield* Ref.update(assetReadNotBefore, (current) => Math.max(current, reserveUntil))
+            }
+          }
           const headers = yield* decodeResponseHeaders(response).pipe(
             Effect.mapError((cause) =>
               invalidResponse({
@@ -1184,6 +1215,9 @@ export const make = (connection: BrokerConnection) =>
         Effect.flatMap((decoded) =>
           readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
             retryPolicy: purpose === AssetReadPurpose.EntryEligibility ? 'entry-asset' : 'ordinary',
+            ...(purpose === AssetReadPurpose.EntryEligibility
+              ? { timeoutMs: Math.min(connection.operationTimeoutMs, entryAssetTimeoutMs) }
+              : {}),
           }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
@@ -1408,6 +1442,13 @@ export const make = (connection: BrokerConnection) =>
       marketCalendar,
       nonTradeActivityStatement,
     } satisfies BrokerReadShape & { readonly nonTradeActivityStatement: typeof nonTradeActivityStatement }
+    const entryEligibilityCache = makeEntryEligibilityCache({
+      assetBySymbol: (symbol) => assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
+      account,
+      accountConfiguration,
+    })
+    invalidateEntryCache = entryEligibilityCache.invalidate
     entryAssetCooldownSlot.attach(read, checkEntryAssetCooldown)
+    entryEligibilityCacheSlot.attach(read, entryEligibilityCache)
     return read
   })

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { Effect, Fiber, Logger, Metric, Redacted, Result } from 'effect'
+import { Effect, Fiber, Layer, Logger, Metric, Redacted, Result } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
@@ -8,6 +8,8 @@ import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../broker/connecti
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { make as makeAlpacaBrokerRead } from '../broker/alpaca/http'
+import { BrokerObservations } from '../broker/alpaca/observed-snapshot'
+import { makeProjectedBrokerRead } from '../broker/alpaca/snapshot-cache'
 import {
   AccountStatus,
   AssetClass,
@@ -391,44 +393,11 @@ test('readEquityShortEligibility falls back safely when BrokerRead lacks checkEn
   )
 })
 
-test('readEquityShortEligibility returns empty map for empty symbol list', async () => {
+test('readEquityShortEligibility returns empty map for empty symbol list without calling broker', async () => {
   const unused = Effect.die('unexpected broker read')
-  const at = '2026-11-13T15:00:05.000Z'
-  const evidence = { requestId: 'empty', status: 200, contentHash: 'a'.repeat(64), observedAt: at }
   const mockBroker: BrokerReadShape = {
-    account: Effect.succeed({
-      value: {
-        id: accountId,
-        status: AccountStatus.Active,
-        currency: 'USD' as const,
-        cashMicros: '100000000000',
-        cashReportingQuantumMicros: '1' as const,
-        equityMicros: '100000000000',
-        lastEquityMicros: '100000000000',
-        cryptoStatus: null,
-        cryptoFeeTier: null,
-        nonMarginableBuyingPowerMicros: null,
-        buyingPowerMicros: '400000000000',
-        accountBlocked: false,
-        tradingBlocked: false,
-        tradeSuspendedByUser: false,
-        shortingEnabled: true,
-        observedAt: at,
-      },
-      evidence,
-    }),
-    accountConfiguration: Effect.succeed({
-      value: {
-        schemaVersion: accountConfigurationObservationSchemaVersion,
-        source: accountConfigurationObservationSource,
-        requestHash: 'b'.repeat(64),
-        fractionalTrading: true,
-        noShorting: false,
-        observedAt: at,
-        normalizedResponseHash: 'c'.repeat(64),
-      },
-      evidence,
-    }),
+    account: unused,
+    accountConfiguration: unused,
     assetBySymbol: () => unused,
     positions: unused,
     orders: () => unused,
@@ -442,4 +411,252 @@ test('readEquityShortEligibility returns empty map for empty symbol list', async
     readEquityShortEligibility([]).pipe(Effect.provideService(BrokerRead, mockBroker)),
   )
   expect(result).toEqual({})
+})
+
+test('readEquityShortEligibility deduplicates symbols and coalesces concurrent/burst 17-symbol calls within TTL', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  const calls: string[] = []
+  const client = HttpClient.make((request, url) => {
+    calls.push(url.pathname)
+    return Effect.sleep(80).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          if (url.pathname === '/v2/account') return jsonResponse(request, accountBody)
+          if (url.pathname === '/v2/account/configurations') return jsonResponse(request, configBody)
+          const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+          return jsonResponse(request, assetBody(symbol))
+        }),
+      ),
+    )
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(connection)
+      const withDuplicates = [...testSymbols, 'AAPL', 'MSFT', 'NVDA']
+      const f1 = yield* readEquityShortEligibility(withDuplicates).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      const f2 = yield* readEquityShortEligibility(testSymbols).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(80)
+      const [r1, r2] = yield* Effect.all([Fiber.join(f1), Fiber.join(f2)], { concurrency: 2 })
+      expect(calls).toHaveLength(testSymbols.length + 2)
+      expect(Object.keys(r1).sort()).toEqual([...testSymbols].sort())
+      expect(Object.keys(r2).sort()).toEqual([...testSymbols].sort())
+
+      // Repeat inside 2s TTL -> zero additional HTTP calls.
+      yield* TestClock.setTime(startMs + 500)
+      const r3 = yield* readEquityShortEligibility(testSymbols).pipe(Effect.provideService(BrokerRead, broker))
+      expect(calls).toHaveLength(testSymbols.length + 2)
+      expect(Object.keys(r3).sort()).toEqual([...testSymbols].sort())
+
+      // Past 2s TTL -> refreshes all 19 calls.
+      yield* TestClock.setTime(startMs + 2_080)
+      const f4 = yield* readEquityShortEligibility(testSymbols).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(80)
+      yield* Fiber.join(f4)
+      expect(calls).toHaveLength((testSymbols.length + 2) * 2)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
+
+test('readEquityShortEligibility fails closed per symbol on partial non-429 errors and fails whole call when all fail', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let failAll = false
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountBody))
+    if (url.pathname === '/v2/account/configurations') return Effect.succeed(jsonResponse(request, configBody))
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    if (failAll) return Effect.succeed(jsonResponse(request, { code: 50010000, message: 'server error' }, 500))
+    if (symbol === 'SMCI') return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'not found' }, 404))
+    if (symbol === 'ARM') return Effect.succeed(jsonResponse(request, { code: 50010000, message: 'server error' }, 500))
+    if (symbol === 'INTC') return Effect.never
+    return Effect.succeed(jsonResponse(request, assetBody(symbol)))
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(connection)
+      const fiber = yield* readEquityShortEligibility(testSymbols).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(4_000)
+      const partial = yield* Fiber.join(fiber)
+      expect(partial['SMCI']).toBeUndefined()
+      expect(partial['ARM']).toBeUndefined()
+      expect(partial['INTC']).toBeUndefined()
+      const expectedSymbols = testSymbols.filter((symbol) => symbol !== 'SMCI' && symbol !== 'ARM' && symbol !== 'INTC')
+      expect(Object.keys(partial).sort()).toEqual([...expectedSymbols].sort())
+
+      failAll = true
+      yield* TestClock.setTime(startMs + 10_000)
+      const totalFailure = yield* Effect.result(
+        readEquityShortEligibility(['SMCI', 'ARM']).pipe(Effect.provideService(BrokerRead, broker)),
+      )
+      expect(Result.isFailure(totalFailure)).toBe(true)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
+
+test('readEquityShortEligibility fails fast on 429 or 401 without returning partial peers', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let mode: 'rate-limit' | 'auth' = 'rate-limit'
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountBody))
+    if (url.pathname === '/v2/account/configurations') return Effect.succeed(jsonResponse(request, configBody))
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    if (symbol === 'NVDA') {
+      if (mode === 'rate-limit') {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limited' }, 429, {
+            'x-ratelimit-reset': String((startMs + 30_000) / 1_000),
+          }),
+        )
+      }
+      return Effect.succeed(jsonResponse(request, { code: 40110000, message: 'unauthorized' }, 401))
+    }
+    return Effect.sleep(50).pipe(Effect.as(jsonResponse(request, assetBody(symbol))))
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(connection)
+      const rl = yield* Effect.result(
+        readEquityShortEligibility(testSymbols).pipe(Effect.provideService(BrokerRead, broker)),
+      )
+      expect(Result.isFailure(rl)).toBe(true)
+      if (Result.isFailure(rl)) {
+        expect(rl.failure).toMatchObject({
+          kind: BrokerReadErrorKind.RateLimited,
+          retryNotBefore: new Date(startMs + 30_000).toISOString(),
+        })
+      }
+
+      mode = 'auth'
+      yield* TestClock.setTime(startMs + 30_000)
+      const auth = yield* Effect.result(
+        readEquityShortEligibility(testSymbols).pipe(Effect.provideService(BrokerRead, broker)),
+      )
+      expect(Result.isFailure(auth)).toBe(true)
+      if (Result.isFailure(auth)) {
+        expect(auth.failure).toMatchObject({ kind: BrokerReadErrorKind.Authentication })
+      }
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
+
+test('readEquityShortEligibility refreshes aged cached account and config after slow peer asset read', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let accountCalls = 0
+  let configCalls = 0
+  let slowPeer = false
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') {
+      accountCalls += 1
+      return Effect.succeed(jsonResponse(request, accountBody))
+    }
+    if (url.pathname === '/v2/account/configurations') {
+      configCalls += 1
+      return Effect.succeed(jsonResponse(request, configBody))
+    }
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    if (slowPeer && symbol === 'TSLA') {
+      return Effect.sleep(1_200).pipe(Effect.as(jsonResponse(request, assetBody(symbol))))
+    }
+    return Effect.succeed(jsonResponse(request, assetBody(symbol)))
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(connection)
+      // Prime cache at t=0.
+      yield* readEquityShortEligibility(['AAPL']).pipe(Effect.provideService(BrokerRead, broker))
+      expect(accountCalls).toBe(1)
+      expect(configCalls).toBe(1)
+
+      // Advance 1.5s (still inside 2s TTL), then read slow TSLA taking 1.2s -> account/config aged to 2.7s >= 2s.
+      slowPeer = true
+      yield* TestClock.setTime(startMs + 1_500)
+      const fiber = yield* readEquityShortEligibility(['AAPL', 'TSLA']).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(1_200)
+      const result = yield* Fiber.join(fiber)
+      expect(accountCalls).toBe(2)
+      expect(configCalls).toBe(2)
+      const expectedRefreshedAt = new Date(startMs + 2_700).toISOString()
+      expect(result['TSLA']?.accountObservedAt).toBe(expectedRefreshedAt)
+      expect(result['TSLA']?.configurationObservedAt).toBe(expectedRefreshedAt)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
+
+test('makeProjectedBrokerRead withMutation invalidates entry-eligibility cache while ExecutionAuthorization stays live', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let assetCalls = 0
+  let execCalls = 0
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountBody))
+    if (url.pathname === '/v2/account/configurations') return Effect.succeed(jsonResponse(request, configBody))
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    assetCalls += 1
+    return Effect.succeed(jsonResponse(request, assetBody(symbol)))
+  })
+  const unused = Effect.die('unused observation read')
+  const observationsLayer = Layer.succeed(BrokerObservations, {
+    read: unused,
+    readState: unused,
+    readForReconciliation: unused,
+    readForSubmit: () => unused,
+    invalidate: Effect.void,
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const fresh = yield* makeAlpacaBrokerRead(connection)
+      const projected = yield* makeProjectedBrokerRead(fresh)
+      yield* readEquityShortEligibility(['AAPL']).pipe(Effect.provideService(BrokerRead, projected))
+      expect(assetCalls).toBe(1)
+
+      // ExecutionAuthorization must hit HTTP even inside the 2s eligibility cache TTL.
+      yield* projected.assetBySymbol('AAPL', AssetReadPurpose.ExecutionAuthorization)
+      execCalls += 1
+      expect(assetCalls).toBe(1 + execCalls)
+
+      // Broker mutation must invalidate the entry-eligibility cache.
+      yield* projected.projection!.withMutation(Effect.void)
+      yield* readEquityShortEligibility(['AAPL']).pipe(Effect.provideService(BrokerRead, projected))
+      expect(assetCalls).toBe(2 + execCalls)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(observationsLayer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
 })
