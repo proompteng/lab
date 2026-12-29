@@ -812,6 +812,43 @@ describe('execution controller decisions', () => {
       sourceRevision: nextSourceRevision,
     })
   })
+
+  test('round-trips pendingRetry and clears it on tick completion and deactivation', () => {
+    const withRetry = {
+      ...activated(),
+      pendingRetry: {
+        sequence: 0,
+        invocationId: 'inv_1gKRBjlkpYmK3HG1xrb24aCNaWnykNLA9F',
+        attempt: 1,
+        issuedAt: '2026-08-13T18:00:00.000Z',
+        retryWindowHash: 'a'.repeat(64),
+        recoveryWindow: 2,
+      },
+    }
+    const decoded = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(withRetry))))
+    expect(decoded).toEqual(withRetry)
+
+    const completed = Result.getOrThrow(
+      completeExecutionControllerTick(
+        decoded,
+        { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+        completedResult,
+        sourceRevision,
+      ),
+    )
+    expect('pendingRetry' in completed).toBe(false)
+
+    const inactive = Result.getOrThrow(
+      decideExecutionControllerDeactivation(decoded, {
+        schemaVersion: 'bayn.execution-controller-deactivation.v1',
+        controllerKey,
+        epoch: 1,
+        planHash,
+        sourceRevision,
+      }),
+    ).state
+    expect('pendingRetry' in inactive).toBe(false)
+  })
 })
 
 test('only the active epoch can complete, rotate, and deactivate; the exact handoff can replay', () => {
