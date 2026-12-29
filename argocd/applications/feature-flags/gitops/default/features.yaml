@@ -239,7 +239,7 @@ flags:
     name: Bayn Xenon Retire Rolling Entries
     description: "Disables all rolling P2_MID Xenon entries (maxP2BasketsPerSession: 0) while preserving opening F1/F3 sleeves."
     type: BOOLEAN_FLAG_TYPE
-    enabled: false
+    enabled: true
   - key: bayn_xenon_rolling_conviction_mode_enabled
     name: Bayn Xenon Rolling Conviction Mode
     description: Evaluates rolling P2_MID Xenon legs in CONVICTION Jev admission mode instead of VETO_ONLY.
