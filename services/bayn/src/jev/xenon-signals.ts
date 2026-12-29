@@ -50,7 +50,8 @@ const symbols = v52CandidateSymbols.map((symbol) => {
   return { symbol, baseHalfSpreadBps, tobUsd, cluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER' } as const
 })
 
-type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'>
+type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'> &
+  Partial<Pick<IntradayBar, 'high' | 'low' | 'vwap' | 'ingestedAt' | 'marketSession'>>
 type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
   Partial<Pick<IntradayQuote, 'symbol' | 'ingestedAt'>>
 
@@ -268,8 +269,11 @@ const extractObservedWindowStats = (
   endMinute: number,
 ): XenonObservedBarWindowStats | null => {
   if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || endMinute < startMinute) return null
+  const volumeStartMinute = endMinute > startMinute ? startMinute + 1 : startMinute
   let dollarVolumeUsd = 0
+  let vwapDollarVolumeUsd = 0
   let totalVolume = 0
+  let vwapComplete = true
   const closesInWindow: number[] = []
   for (let t = startMinute; t <= endMinute; t++) {
     const bar = byMinute.get(t)
@@ -284,9 +288,46 @@ const extractObservedWindowStats = (
     ) {
       return null
     }
-    dollarVolumeUsd += bar.close * bar.volume
-    totalVolume += bar.volume
-    if (!Number.isFinite(dollarVolumeUsd) || !Number.isFinite(totalVolume)) return null
+    if (
+      bar.low !== undefined &&
+      (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))
+    ) {
+      return null
+    }
+    if (
+      bar.high !== undefined &&
+      (!Number.isFinite(bar.high) ||
+        bar.high <= 0 ||
+        bar.high < Math.max(bar.open, bar.close) ||
+        (bar.low !== undefined && bar.high < bar.low))
+    ) {
+      return null
+    }
+    if (
+      bar.vwap !== undefined &&
+      bar.vwap !== null &&
+      (!Number.isFinite(bar.vwap) ||
+        bar.vwap <= 0 ||
+        (bar.low !== undefined && bar.vwap < bar.low) ||
+        (bar.high !== undefined && bar.vwap > bar.high))
+    ) {
+      return null
+    }
+    if (t >= volumeStartMinute) {
+      totalVolume += bar.volume
+      if (bar.volume > 0) {
+        if (bar.vwap !== undefined && bar.vwap !== null) {
+          vwapDollarVolumeUsd += bar.vwap * bar.volume
+          dollarVolumeUsd += bar.vwap * bar.volume
+        } else {
+          vwapComplete = false
+          dollarVolumeUsd += bar.close * bar.volume
+        }
+      }
+      if (!Number.isFinite(dollarVolumeUsd) || !Number.isFinite(vwapDollarVolumeUsd) || !Number.isFinite(totalVolume)) {
+        return null
+      }
+    }
     closesInWindow.push(bar.close)
   }
   let retRecentBps: number | null = null
@@ -320,7 +361,7 @@ const extractObservedWindowStats = (
       if (Number.isFinite(rawEff)) pathEfficiency = rawEff
     }
   }
-  const windowVwap = totalVolume > 0 ? dollarVolumeUsd / totalVolume : null
+  const windowVwap = totalVolume > 0 && vwapComplete ? vwapDollarVolumeUsd / totalVolume : null
   return {
     retRecentBps,
     windowVwap: windowVwap !== null && Number.isFinite(windowVwap) && windowVwap > 0 ? windowVwap : null,
@@ -456,11 +497,22 @@ const evaluateXenonPlan = (
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingActive =
     phaseTwo && isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+  const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+  const cutoffNanos = observedRankingActive ? parseUtcNanos(cutoffAt) : null
+  const rangeEndNanos = observedRankingActive ? parseUtcNanos(manifest.rangeEndAt) : null
+  if (observedRankingActive && (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos)) {
+    return invalid('Invalid cutoff timestamp for Xenon observed ranking')
+  }
   const openNanos = BigInt(open) * 1_000_000n
   const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
   for (const bar of bars) {
     const byMinute = bySymbol.get(bar.symbol)
     if (byMinute === undefined || !bar.final) continue
+    if (observedRankingActive && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    if (observedRankingActive && bar.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > cutoffNanos!) continue
+    }
     const index = (Date.parse(bar.eventAt) - open) / 60_000
     if (!Number.isInteger(index) || index < 0 || index > minute) continue
     // Date.parse truncates sub-millisecond fractions. Observed P2 requires an exact minute boundary.
@@ -518,12 +570,6 @@ const evaluateXenonPlan = (
     const baseEligibleCandidate = options?.eligibleCandidate
     let phaseTwoEligibleCandidate = baseEligibleCandidate
     if (observedRankingActive) {
-      const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-      const cutoffNanos = parseUtcNanos(cutoffAt)
-      const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
-      if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
-        return invalid('Invalid cutoff timestamp for Xenon observed ranking')
-      }
       const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
       if (resolvedClosedRoundTrips.length > 0) {
         phaseTwoEligibleCandidate = (symbol, side) => {
@@ -537,7 +583,7 @@ const evaluateXenonPlan = (
         extractObservedQuote(
           symbol,
           latestQuotes?.[symbol],
-          cutoffNanos,
+          cutoffNanos!,
           openNanos,
           effectiveMaxQuoteAgeMs,
           excludedSymbols.has(symbol),

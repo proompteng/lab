@@ -7,6 +7,12 @@ import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
+import { featureBarContentHash } from '../market-data/features/contract'
+import technicalFixture from '../market-data/features/fixtures/technical-indicators-v1.json'
+import { decodeTechnicalMarketFeature, TechnicalReadiness } from '../market-data/features/technical-contract'
+import type { IntradayBar } from '../market-data/intraday/model'
+import { incorporateMarketRecord } from '../market-data/streaming/projection'
+import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -140,8 +146,14 @@ const makeObservation = (options: {
   readonly barOverrides?: readonly {
     readonly symbol: string
     readonly minute: number
+    readonly open?: number
+    readonly high?: number
+    readonly low?: number
     readonly close: number
     readonly volume?: number
+    readonly vwap?: number | null
+    readonly ingestedAt?: string
+    readonly marketSession?: 'pre' | 'regular' | 'post'
   }[]
   readonly positions?: readonly {
     readonly symbol: string
@@ -188,9 +200,14 @@ const makeObservation = (options: {
           symbol,
           final: true,
           eventAt: options.barEventAtOverrides?.[symbol]?.[t] ?? at(t),
-          open: openOv?.open ?? (t === 0 ? 100 : close * 0.9999),
+          open: openOv?.open ?? ov?.open ?? (t === 0 ? 100 : close * 0.9999),
+          ...(ov?.high === undefined ? {} : { high: ov.high }),
+          ...(ov?.low === undefined ? {} : { low: ov.low }),
           close,
           volume: volOv?.volume ?? ov?.volume ?? 1_000,
+          ...(ov?.vwap === undefined ? {} : { vwap: ov.vwap }),
+          ...(ov?.ingestedAt === undefined ? {} : { ingestedAt: ov.ingestedAt }),
+          ...(ov?.marketSession === undefined ? {} : { marketSession: ov.marketSession }),
         }
       })
   })
@@ -907,6 +924,447 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90 },
     })
     expect(Result.isFailure(xenonEntryOrdersWithFeatures(nonCausal, { featureFlags: flags }))).toBe(true)
+  })
+
+  test('uses reported bar.vwap over close*volume, preserves null honestly, fails closed on malformed vwap, and enforces exact 30m window and causality', () => {
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const ret30Bps = { QQQ: 30, AMD: 100, NVDA: 90, AVGO: 80, INTC: 70, MU: 60, MRVL: 50, MSFT: 85 }
+    const closeAt = (ret: number, t: number) => 100 * (1 + (ret * Math.min(1, Math.max(0, (t - 150) / 30))) / 10_000)
+
+    // 1. AMD: close is ABOVE sum(close*volume)/sum(volume) (~100.50), but reported bar.vwap is near the high (~101.20),
+    //    so close (101.00) is ~20bp BELOW true reported VWAP (>5bp adverse) -> AMD must be rejected.
+    //    NVDA: positive-volume bar has vwap: null -> windowVwap must stay null (no close substitution).
+    //    AVGO: zero-volume bar has vwap: null -> does not taint windowVwap.
+    const amdVwapOverrides = Array.from({ length: 30 }, (_, i) => {
+      const t = 151 + i
+      const c = closeAt(100, t)
+      return {
+        symbol: 'AMD',
+        minute: t,
+        open: c * 0.9999,
+        high: 101.4,
+        low: Math.min(c * 0.9999, 100),
+        close: c,
+        volume: 1_000,
+        vwap: 101.2,
+      }
+    })
+    const avgoZeroVol = {
+      symbol: 'AVGO',
+      minute: 165,
+      close: closeAt(80, 165),
+      volume: 0,
+      vwap: null as number | null,
+    }
+    const nvdaNullVwap = {
+      symbol: 'NVDA',
+      minute: 165,
+      close: closeAt(90, 165),
+      volume: 1_000,
+      vwap: null as number | null,
+    }
+    const vwapObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps,
+      barOverrides: [...amdVwapOverrides, nvdaNullVwap, avgoZeroVol],
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(vwapObs, { featureFlags: flags })).map((c) => c.order.symbol),
+    ).toEqual(['NVDA', 'MSFT', 'QQQ'])
+
+    // 2. When AMD's positive-volume bar has vwap: null at minute 165 (rest above close), windowVwap is null rather than substituting close.
+    //    NVDA has true reported vwap below close (admitted).
+    //    Also test malformed vwap (<= 0, NaN, outside [low, high]) fails closed per symbol.
+    const malformedVwapObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps,
+      barOverrides: [
+        { symbol: 'AMD', minute: 170, close: closeAt(100, 170), vwap: 0 },
+        { symbol: 'NVDA', minute: 170, close: closeAt(90, 170), vwap: Number.NaN },
+        {
+          symbol: 'AVGO',
+          minute: 170,
+          open: 100.6,
+          high: 100.8,
+          low: 100.4,
+          close: closeAt(80, 170),
+          vwap: 101.0, // > high
+        },
+        // Non-regular session bar at minute 180 for INTC -> ignored
+        { symbol: 'INTC', minute: 180, close: closeAt(70, 180), marketSession: 'pre' },
+        // Lookahead bar (ingestedAt > observedAt) at minute 180 for MU -> ignored
+        { symbol: 'MU', minute: 180, close: closeAt(60, 180), ingestedAt: at(181, 2_000) },
+      ],
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(malformedVwapObs, { featureFlags: flags })).map(
+        (c) => c.order.symbol,
+      ),
+    ).toEqual(['MSFT', 'MRVL', 'QQQ'])
+
+    // 3. Exact 30m trading window duration (151..180): bar 150 reference bar's huge volume and adverse vwap must NOT leak into windowVwap.
+    const refLeakObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 80, MSFT: 85 },
+      barOverrides: [
+        {
+          symbol: 'AMD',
+          minute: 150,
+          open: 100,
+          high: 105,
+          low: 100,
+          close: 100,
+          volume: 100_000_000,
+          vwap: 104,
+        },
+        ...Array.from({ length: 30 }, (_, i) => {
+          const t = 151 + i
+          const c = closeAt(100, t)
+          return {
+            symbol: 'AMD',
+            minute: t,
+            open: c * 0.9999,
+            high: c * 1.0005,
+            low: c * 0.9995,
+            close: c,
+            volume: 1_000,
+            vwap: c,
+          }
+        }),
+      ],
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(refLeakObs, { featureFlags: flags })).map((c) => c.order.symbol),
+    ).toEqual(['AMD', 'MSFT', 'QQQ'])
+
+    // 4. Positive-volume bar at minute 150 with zero volume in (151..180]: windowDollarVolumeUsd must be 0 so AMD is excluded.
+    const zeroTradingVolObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 80, MSFT: 85 },
+      barOverrides: Array.from({ length: 30 }, (_, i) => ({
+        symbol: 'AMD',
+        minute: 151 + i,
+        close: closeAt(100, 151 + i),
+        volume: 0,
+      })),
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(zeroTradingVolObs, { featureFlags: flags })).map(
+        (c) => c.order.symbol,
+      ),
+    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+  })
+
+  test('threads real verified TechnicalMarketFeature from source bars into Jev observedMarket and preserves V59 replay', () => {
+    const technicalMicros = (value: number): string => {
+      const scaled = value * 1_000_000
+      const integral = Math.floor(scaled)
+      return String(scaled - integral >= 0.5 ? integral + 1 : integral)
+    }
+    const buildTechnicalForBars = (
+      symbolBars: readonly IntradayBar[],
+      universeId: string,
+      universeSymbolHash: string,
+      sessionDateValue: string,
+      windowStartMs: number,
+      windowEndMs: number,
+      computedAtMs: number,
+    ) => {
+      const ordered = symbolBars.toSorted((a, b) => Date.parse(a.eventAt) - Date.parse(b.eventAt))
+      let ema12 = 0
+      let ema26 = 0
+      let macdSignal = 0
+      let gain14 = 0
+      let loss14 = 0
+      let sumVol = 0
+      let sumCloseVol = 0
+      let sumVwapVol = 0
+      ordered.forEach((b, i) => {
+        ema12 = i === 0 ? b.close : ema12 + (b.close - ema12) * (2 / 13)
+        ema26 = i === 0 ? b.close : ema26 + (b.close - ema26) * (2 / 27)
+        const macd = ema12 - ema26
+        macdSignal = macdSignal + (macd - macdSignal) * (2 / 10)
+        const change = i === 0 ? 0 : b.close - ordered[i - 1]!.close
+        gain14 = gain14 + (Math.max(change, 0) - gain14) / 14
+        loss14 = loss14 + (Math.max(-change, 0) - loss14) / 14
+        sumVol += b.volume
+        sumCloseVol += b.close * b.volume
+        sumVwapVol += (b.vwap ?? 0) * b.volume
+      })
+      const macd = ema12 - ema26
+      const rsi = loss14 === 0 ? (gain14 === 0 ? 0 : 100) : 100 - 100 / (1 + gain14 / loss14)
+      const tail20 = ordered.slice(-20).map((b) => b.close)
+      const bbMid = tail20.reduce((s, x) => s + x, 0) / tail20.length
+      const bbStd = Math.sqrt(tail20.reduce((s, x) => s + (x - bbMid) ** 2, 0) / tail20.length)
+      const tail5 = ordered.slice(-5)
+      const vol5 = tail5.reduce((s, b) => s + b.volume, 0)
+      const wc5 = tail5.reduce((s, b) => s + b.close * b.volume, 0) / vol5
+      const vwap5 = tail5.reduce((s, b) => s + (b.vwap ?? 0) * b.volume, 0) / vol5
+      const tail61 = ordered.slice(-61)
+      const logRets = tail61.slice(1).map((b, i) => Math.log(b.close / tail61[i]!.close))
+      const retMean = logRets.reduce((s, r) => s + r, 0) / logRets.length
+      const rv = Math.sqrt(logRets.reduce((s, r) => s + (r - retMean) ** 2, 0) / logRets.length)
+      const ready = (v: number) => ({ status: TechnicalReadiness.Ready, value: technicalMicros(v) })
+      const material = {
+        ...technicalFixture.material,
+        universeId,
+        universeSymbolHash,
+        symbol: ordered[0]!.symbol,
+        sessionDate: sessionDateValue,
+        windowStartMs,
+        windowEndMs,
+        inputs: ordered.map((b) => ({
+          eventTimeNanos: String(BigInt(Date.parse(b.eventAt)) * 1_000_000n),
+          ingestionTimeNanos: String(BigInt(Date.parse(b.ingestedAt)) * 1_000_000n),
+          sourceTopic: b.sourceTopic,
+          sourcePartition: b.sourcePartition,
+          sourceOffset: b.sourceOffset,
+          contentHash: Result.getOrThrow(featureBarContentHash(b)),
+        })),
+        values: {
+          ema12PriceMicros: ready(ema12),
+          ema26PriceMicros: ready(ema26),
+          macdPriceMicros: ready(macd),
+          macdSignalPriceMicros: ready(macdSignal),
+          macdHistogramPriceMicros: ready(macd - macdSignal),
+          rsi14Micros: ready(rsi),
+          bollingerMiddlePriceMicros: ready(bbMid),
+          bollingerUpperPriceMicros: ready(bbMid + 2 * bbStd),
+          bollingerLowerPriceMicros: ready(bbMid - 2 * bbStd),
+          weightedClose5mPriceMicros: ready(wc5),
+          weightedCloseSessionPriceMicros: ready(sumCloseVol / sumVol),
+          vwap5mPriceMicros: ready(vwap5),
+          vwapSessionPriceMicros: ready(sumVwapVol / sumVol),
+          realizedVolatility60ReturnsPpm: ready(rv),
+        },
+      }
+      return Result.getOrThrow(
+        decodeTechnicalMarketFeature({
+          material,
+          featureId: Result.getOrThrow(canonicalHashV1Result(material)),
+          producerRevision: 'e2e-signaltruth-test',
+          computedAtMs,
+        }),
+      )
+    }
+
+    const minute = 180
+    const observedAt = at(minute + 1, 1_000)
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV60Document)
+    const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const raw = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 10_000),
+    )
+    const startMs = Date.parse(query.rangeStartAt)
+    const endMs = Date.parse(query.rangeEndAt)
+    const retFor = (symbol: string) =>
+      symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? 2 : 15
+    const closeAtMinute = (symbol: string, t: number) => {
+      const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+      return 100 * (1 + (retFor(symbol) * frac) / 10_000)
+    }
+    const bars = raw.bars.map((bar) => {
+      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
+      const close = closeAtMinute(bar.symbol, t)
+      return {
+        ...bar,
+        open: close * 0.9999,
+        high: close * 1.0005,
+        low: close * 0.9995,
+        close,
+        volume: 2_000,
+        vwap: close,
+      }
+    })
+    const quotes = raw.quotes.map((quote) => {
+      const close = closeAtMinute(quote.symbol, minute)
+      return { ...quote, bidPrice: close - 0.01, askPrice: close + 0.01, bidSize: 500, askSize: 700 }
+    })
+    const trades = raw.trades.map((trade) => ({ ...trade, price: closeAtMinute(trade.symbol, minute) }))
+
+    const { cut } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
+    const rolling = cut.projection.features.get('AMD')![0]!
+    const techTopic = 'torghut.technical-features.v1'
+    const amdTech = buildTechnicalForBars(
+      bars.filter((b) => b.symbol === 'AMD'),
+      query.universeId,
+      query.universeSymbolHash,
+      query.sessionDate,
+      startMs,
+      endMs,
+      Date.parse(observedAt),
+    )
+    const techProjection = incorporateMarketRecord(
+      { ...cut.projection, technicalTopic: techTopic },
+      { topic: techTopic, partition: 0, offset: '0', value: JSON.stringify(amdTech) },
+      {
+        universeId: query.universeId,
+        universeSymbolHash: query.universeSymbolHash,
+        symbols: query.universe,
+        topics: { ...query.sourceTopics, features: rolling.topic, technicalFeatures: techTopic },
+      },
+      Date.parse(observedAt),
+    )
+    const snapshot = Result.getOrThrow(
+      constructStreamingSnapshot(
+        {
+          projection: techProjection,
+          positions: [...cut.positions, { topic: techTopic, partition: 0, offset: '1' }].sort((a, b) =>
+            a.topic.localeCompare(b.topic),
+          ),
+          bootstrap: {
+            ...cut.bootstrap,
+            partitions: [
+              ...cut.bootstrap.partitions,
+              { topic: techTopic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '1' },
+            ].sort((a, b) => a.topic.localeCompare(b.topic)),
+          },
+        },
+        query,
+      ),
+    )
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      portfolio.brokerState.account.accountId,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    const onFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const offFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false })
+
+    // 1. Active path: verified TechnicalMarketFeature reaches Jev with real non-UNAVAILABLE comparisons.
+    const onContexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2, featureFlags: onFlags }),
+    )
+    const amdCtx = onContexts.find((c) => c.order.symbol === 'AMD')!
+    const amdInput = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, amdCtx))
+    const amdBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdInput.input))
+    const amdState = amdBuilt.jevRequest.state as { readonly candidate: { readonly observedMarket?: unknown } }
+    expect(amdState.candidate.observedMarket).toEqual({
+      minuteBars: 'COMPLETE',
+      closeVsFiveMinuteVwap: 'ABOVE',
+      closeVsBollingerBands: 'INSIDE',
+      fastVsSlowEma: 'ABOVE',
+      macdVsSignal: 'ABOVE',
+    })
+
+    // 2. Revising a bar in the verified snapshot without updating the attached TechnicalMarketFeature
+    //    must drop technical fields honestly to UNAVAILABLE.
+    const revisedVerified = {
+      ...owned.verified,
+      snapshot: {
+        ...owned.verified.snapshot,
+        bars: owned.verified.snapshot.bars.map((b) =>
+          b.symbol === 'AMD' && Date.parse(b.eventAt) === endMs - 60_000 ? { ...b, vwap: b.close * 0.9999 } : b,
+        ),
+      },
+    }
+    const revisedInput = Result.getOrThrow(xenonV59RequestFromObservation(revisedVerified, amdCtx))
+    const revisedBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(revisedInput.input))
+    const revisedState = revisedBuilt.jevRequest.state as { readonly candidate: { readonly observedMarket?: unknown } }
+    expect(revisedState.candidate.observedMarket).toEqual({
+      minuteBars: 'COMPLETE',
+      closeVsFiveMinuteVwap: 'UNAVAILABLE',
+      closeVsBollingerBands: 'UNAVAILABLE',
+      fastVsSlowEma: 'UNAVAILABLE',
+      macdVsSignal: 'UNAVAILABLE',
+    })
+
+    // 3. Flag OFF on V60 omits observedMarket completely.
+    const offContexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2, featureFlags: offFlags }),
+    )
+    const offInput = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, offContexts[0]!))
+    const offBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(offInput.input))
+    expect((offBuilt.jevRequest.state as { readonly candidate: Record<string, unknown> }).candidate).not.toHaveProperty(
+      'observedMarket',
+    )
+
+    // 4. Earlier V59 protocol re-evaluates identically with and without technical features (no observedMarket, same hashes).
+    const v59Inputs = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+    const v59Draft = nativeJevCycleDraft(
+      v59Inputs.protocol,
+      calendar,
+      portfolio.brokerState.account.accountId,
+      'c'.repeat(64),
+    )
+    const v59SnapBase = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, v59Inputs.query).snapshot
+    const v59ObsWithTech = Result.getOrThrow(
+      ownJevObservation(
+        Result.getOrThrow(
+          makeJevObservation({
+            cycleId: v59Draft.identity.cycleId,
+            authorityGenerationHash: 'b'.repeat(64),
+            portfolio,
+            protocol: v59Inputs.protocol,
+            snapshot,
+            xenonHistory,
+            equityShortEligibility,
+          }),
+        ).payload,
+      ),
+    )
+    const v59ObsWithoutTech = Result.getOrThrow(
+      ownJevObservation(
+        Result.getOrThrow(
+          makeJevObservation({
+            cycleId: v59Draft.identity.cycleId,
+            authorityGenerationHash: 'b'.repeat(64),
+            portfolio,
+            protocol: v59Inputs.protocol,
+            snapshot: v59SnapBase,
+            xenonHistory,
+            equityShortEligibility,
+          }),
+        ).payload,
+      ),
+    )
+    const v59WithCtx = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(v59ObsWithTech.verified, { graceMinutes: 2, featureFlags: onFlags }),
+    )[0]!
+    const v59WithoutCtx = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(v59ObsWithoutTech.verified, { graceMinutes: 2, featureFlags: onFlags }),
+    )[0]!
+    const v59WithBuilt = Result.getOrThrow(
+      buildV59XenonJevRequestFromEntryInput(
+        Result.getOrThrow(xenonV59RequestFromObservation(v59ObsWithTech.verified, v59WithCtx)).input,
+      ),
+    )
+    const v59WithoutBuilt = Result.getOrThrow(
+      buildV59XenonJevRequestFromEntryInput(
+        Result.getOrThrow(xenonV59RequestFromObservation(v59ObsWithoutTech.verified, v59WithoutCtx)).input,
+      ),
+    )
+    expect(v59WithBuilt.jevRequestHash).toBe(v59WithoutBuilt.jevRequestHash)
+    expect(v59WithBuilt.chartHash).toBe(v59WithoutBuilt.chartHash)
+    expect(
+      (v59WithBuilt.jevRequest.state as { readonly candidate: Record<string, unknown> }).candidate,
+    ).not.toHaveProperty('observedMarket')
   })
 })
 
