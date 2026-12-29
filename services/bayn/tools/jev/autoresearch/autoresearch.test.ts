@@ -107,6 +107,7 @@ test('CLI validates all NDJSON and pins the input bytes', async () => {
     const bytes = JSON.stringify(valid) + '\n'
     writeFileSync(input, bytes)
     expect(await run('lint', input, sha256(bytes))).toMatchObject({ requests: 1 })
+    await rejects(run('chart-pairs', input, sha256(bytes)), /Expected audit, project or lint/)
     await rejects(run('lint', input, sha256(bytes.trim())), /SHA-256/)
     await rejects(run('audit', input, sha256(bytes)), /reproduce/)
     writeFileSync(input, bytes + '{}\n')
