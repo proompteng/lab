@@ -108,6 +108,7 @@ export type FundedXenonEntry = {
   readonly shortLiquidityGateDecision?: ShortLiquidityGateDecision
   readonly tradeAnchoredEntryDecision?: TradeAnchoredEntryDecision
   readonly perOrderMaxShares?: bigint
+  readonly conservativeEconomics?: ConservativeXenonEntryEconomics
 }
 
 export type ConservativeXenonEntryEconomics = {
@@ -488,6 +489,7 @@ export const fundXenonEntry = (
     side: XenonPlannedEnterOrder['side'],
     entryPriceMicros: bigint,
     stopLimitPriceMicros: bigint,
+    exposurePriceMicros?: bigint,
   ) => bigint,
   options?: XenonFundingOptions,
 ): Result.Result<FundedXenonEntry | null, JevContractError> =>
@@ -650,7 +652,6 @@ export const fundXenonEntry = (
       target = priced.target
       tradeAnchoredEntryDecision = priced.tradeAnchoredEntryDecision
 
-      const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
@@ -681,7 +682,14 @@ export const fundXenonEntry = (
               : entry
         const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
         const perSharePriceRisk = short ? stopLimitPriceMicros - entry : entry - stopLimitPriceMicros
-        if (perSharePriceRisk <= 0n || effectiveRiskBudgetMicros <= 0n || effectiveBuyingPowerMicros <= 0n) return null
+        const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros, exposurePriceMicros)
+        if (
+          perSharePriceRisk <= 0n ||
+          effectiveRiskBudgetMicros <= 0n ||
+          effectiveBuyingPowerMicros <= 0n ||
+          availableShares <= 0n
+        )
+          return null
 
         const entryPriceMicros = entry
         const evalAtShares = (candidateShares: bigint) =>
@@ -758,6 +766,7 @@ export const fundXenonEntry = (
           finalizedEconomics = aggregateFit.econ
         }
       } else {
+        const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
         shares = requestedShares < availableShares ? requestedShares : availableShares
         if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
         if (shares <= 0n || equity <= 0n) return null
@@ -870,6 +879,7 @@ export const fundXenonEntry = (
         ...(shortLiquidityGateDecision === undefined ? {} : { shortLiquidityGateDecision }),
         ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
         ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
+        ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
       }
     }
     const acquisitionCostMicros =
@@ -898,6 +908,7 @@ export const fundXenonEntry = (
       exitPlan,
       ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
       ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
+      ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
     }
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Could not fund Xenon protective bracket', cause })),

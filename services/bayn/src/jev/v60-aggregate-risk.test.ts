@@ -1,10 +1,18 @@
 import { describe, expect, test } from 'bun:test'
+import { Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, type Order } from '../execution/contracts'
 import { quantityScale } from '../quantity'
 import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document } from './protocol'
-import { makeScaleFixture, TRIPLE_RISK_FLAGS, type HeldPositionSpec } from './xenon-risk.test-support'
+import { fundV59Order, selectFundedXenonBasket } from './xenon-basket'
+import {
+  buildBatchResultForFixture,
+  makeScaleFixture,
+  TRIPLE_RISK_FLAGS,
+  type HeldPositionSpec,
+} from './xenon-risk.test-support'
+import { evaluateXenonPlanWithFullBasket } from './xenon-signals'
 
 const equityMicros = '92547820000'
 const held = (short: boolean): HeldPositionSpec => ({
@@ -92,5 +100,105 @@ describe('V60 held and reserved orders', () => {
         portfolio: { ...portfolio, brokerState: { ...portfolio.brokerState, orders: [] } },
       })?.heldOpenRiskMicros,
     ).toBe(1_545_548_594n)
+  })
+})
+
+describe('V60 aggregate executable funding', () => {
+  const options = { featureFlags: TRIPLE_RISK_FLAGS }
+
+  test('reserves the higher bid, not the discounted short limit, against remaining gross and net room', () => {
+    const fixture = makeScaleFixture({
+      minute: 180,
+      equityMicros,
+      shortAllowed: true,
+      decliningP2: true,
+      quotePriceUsd: 100.02,
+      initialHalfSpreadUsd: 0.02,
+      barVolume: 200_000,
+    })
+    const observation = fixture.owned.verified
+    const plan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2, ...options }))
+    const ctx = plan.featureContexts.find(({ order }) => order.symbol === 'NVDA')!
+    const { snapshot } = fixture
+    const withoutPrint = {
+      ...observation,
+      snapshot: { ...snapshot, trades: snapshot.trades.filter((trade) => trade.symbol !== ctx.order.symbol) },
+    }
+    for (const room of [99_950_000_000n, 100_000_000_000n]) {
+      // Two protected shorts already occupy all but the tested room under both 300% caps.
+      const { portfolio } = makeScaleFixture({
+        minute: 180,
+        equityMicros,
+        heldPositions: [
+          { ...held(true), symbol: 'QQQ', quantityAtoms: '-1000000000000' },
+          {
+            ...held(true),
+            symbol: 'INTC',
+            quantityAtoms: '-1000000000000',
+            averageEntryPriceMicros: '78000000',
+            marketPriceMicros: ((177_643_460_000n - room) / 1000n).toString(),
+            stopPriceMicros: '79500000',
+            stopLimitPriceMicros: '79700000',
+            profitLimitPriceMicros: '65000000',
+          },
+        ],
+      })
+      const constrained = entryCapacity({ protocol: fixture.protocol, portfolio }, options)!
+      expect(constrained.remainingGrossMicros).toBe(room)
+      expect(constrained.maxPortfolioNetMicros + constrained.heldNetMicros).toBe(room)
+      const funded = Result.getOrThrow(
+        fundV59Order({ ...withoutPrint, portfolio }, constrained, ctx.order, ctx, options),
+      )
+      const shares = room / 100_000_000n
+      expect(funded?.conservativeEconomics).toMatchObject({
+        side: 'SHORT',
+        quantityAtoms: shares * quantityScale,
+        notionalMicros: shares * 99_900_000n,
+        exposureNotionalMicros: shares * 100_000_000n,
+      })
+      expect(funded?.exitPlan.maximumQuantityAtoms).toBe((shares * quantityScale).toString())
+    }
+  })
+
+  test('a mixed F3 basket funds whole shares at the exact gross, collateral and stop-loss boundaries', async () => {
+    const fixture = makeScaleFixture({
+      minute: 1,
+      equityMicros,
+      shortAllowed: true,
+      trending: false,
+      flatWithDrift: 'up',
+      barVolume: 50_000,
+    })
+    const observation = fixture.owned.verified
+    const plan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2, ...options }))
+    const capacity = entryCapacity(observation, options)!
+    const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
+    const lookup = (symbol: string) => ({
+      request: batch.requestsBySymbol.get(symbol)!,
+      rawResponse: batch.responsesBySymbol.get(symbol),
+    })
+    const firstShares = (gross: bigint, power: bigint, risk: bigint) => {
+      const constrained = {
+        ...capacity,
+        remainingGrossMicros: gross,
+        heldGrossMicros: capacity.maxPortfolioGrossMicros - gross,
+        buyingPowerMicros: power,
+        remainingOpenRiskMicros: risk,
+        heldOpenRiskMicros: 10_411_629_750n - risk,
+      }
+      const basket = Result.getOrThrow(selectFundedXenonBasket(observation, constrained, plan, lookup, options))
+      expect(basket.entryPlanRejections).toEqual({})
+      expect(basket.selected).toHaveLength(1)
+      return BigInt(basket.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale
+    }
+    // Two 601-share buys at $100.31 and two 599-share shorts at $100.27, all individually capped at 210bp.
+    // Raw $63k targets would overstate the cost by $11,303.92 before fee and collateral reserves.
+    const gross = 2n * (60_286_310_000n + 60_061_730_000n)
+    const power = 2n * (60_286_320_000n + 90_093_965_000n)
+    const risk = 2n * (1_942_581_908n + 1_942_140_000n)
+    expect(firstShares(gross, power, risk)).toBe(601n)
+    expect(firstShares(gross - 1n, power, risk)).toBe(600n)
+    expect(firstShares(gross, power - 1n, risk)).toBe(600n)
+    expect(firstShares(gross, power, risk - 1n)).toBe(600n)
   })
 })
