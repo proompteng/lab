@@ -217,6 +217,7 @@ export const selectObservedP2Candidates = (input: {
   const approved = new Set(policy.candidateSymbols)
   const seen = new Set<string>()
   const validReturns: number[] = []
+  const benchmarks: ObservedOpportunity[] = []
   const opportunities: ObservedOpportunity[] = []
   const corePool: XenonObservedRankedCandidate[] = []
   const etfPool: XenonObservedRankedCandidate[] = []
@@ -249,7 +250,7 @@ export const selectObservedP2Candidates = (input: {
 
     // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
     validReturns.push(retBps)
-    if (pinned || quote === null || driftBps === null) continue
+    if (quote === null || driftBps === null) continue
     // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
     if (
       quote.askPrice * (20_000 - config.maxObservedSpreadBps) >
@@ -271,7 +272,7 @@ export const selectObservedP2Candidates = (input: {
     if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
     if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
       continue
-    if (eligibleCandidate !== undefined) {
+    if (!pinned && eligibleCandidate !== undefined) {
       const eligible =
         direction === 0
           ? eligibleCandidate(meta.symbol, 'LONG') || eligibleCandidate(meta.symbol, 'SHORT')
@@ -279,7 +280,7 @@ export const selectObservedP2Candidates = (input: {
       if (eligible !== true) continue
     }
     const dv = dvol[si]
-    opportunities.push({
+    const opportunity = {
       ...leg,
       retBps,
       atrBps,
@@ -288,27 +289,34 @@ export const selectObservedP2Candidates = (input: {
       pathEfficiency: stats.pathEfficiency,
       spreadBps: quote.spreadBps,
       sideTobUsd,
-    })
+    }
+    // A filled ETF retains its measured benchmark return, not a second entry or a new borrow requirement.
+    if (meta.cluster === 'BROAD_INDEX') benchmarks.push(opportunity)
+    if (!pinned) opportunities.push(opportunity)
   }
 
   if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
   const universeMedianRetBps = medianFinite(validReturns)
   if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null)
-  const benchmarks = opportunities.filter((row) => row.cluster === 'BROAD_INDEX').sort(compareBenchmarks)
-  const benchmark = benchmarks[0]
+  const benchmark = benchmarks.sort(compareBenchmarks)[0]
   const rqBps = benchmark?.retBps ?? universeMedianRetBps
   const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
   const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
   const side = rqBps > 0 ? 1 : -1
   // A negative benchmark can veto the entire provisional cut. Resolve its borrow and
   // that of its possible substitutes before relying on that veto or a median fallback.
-  const shortBenchmarks = rqBps < 0 ? benchmarks.filter((row) => row.retBps < 0) : []
-  const shortEligibilitySymbols = shortBenchmarks.map((row) => row.sym)
+  const shortEligibilitySymbols: string[] = []
+  if (rqBps < 0) {
+    for (const row of benchmarks) {
+      if (pinnedSymbols?.has(row.sym) === true) break
+      if (row.retBps < 0) shortEligibilitySymbols.push(row.sym)
+    }
+  }
   const admitted = Math.abs(rqBps) >= minBenchBps && universeMedianRetBps * side >= 0
   const possibleShortFallback =
-    rqBps < 0 &&
+    shortEligibilitySymbols.length > 0 &&
     universeMedianRetBps <= 0 &&
-    (universeMedianRetBps <= -minBenchBps || shortBenchmarks.some((row) => row.retBps <= -minBenchBps))
+    (universeMedianRetBps <= -minBenchBps || benchmarks.some((row) => row.retBps <= -minBenchBps))
   if (!admitted && !possibleShortFallback) {
     return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
   }

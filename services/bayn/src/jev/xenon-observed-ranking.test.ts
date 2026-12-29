@@ -1169,6 +1169,36 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       expect(sign * decision.targetWeights['MRVL']!).toBeGreaterThan(0)
     })
 
+    test(`keeps both ${side} core requests after the benchmark ETF fills and replays the continuation`, () => {
+      const returns: Readonly<Record<string, number>> = { QQQ: 35, IWM: -30, AMD: 110, MSFT: 80 }
+      const basket = (filled: boolean) =>
+        makeObservedEntryFixture({
+          minute: filled ? 46 : 45,
+          retFor: (symbol) => sign * (returns[symbol] ?? 5),
+          transformQuote: (quote, close) => {
+            const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+            return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+          },
+          ...(filled
+            ? {
+                heldPosition: { symbol: 'QQQ', side },
+                xenonFilledSymbols: ['QQQ'],
+                mutateShortEligibility: ({ QQQ: _held, ...others }) => others,
+              }
+            : {}),
+        })
+      const initial = prepareObservedBatchRequests(basket(false), observedOptions)
+      expect(initial.requestedSymbols).toEqual(['AMD', 'MSFT', 'QQQ'])
+      const continued = basket(true)
+      const batch = prepareObservedBatchRequests(continued, observedOptions)
+      expect(batch.requestedSymbols).toEqual(['AMD', 'MSFT'])
+      for (const { context } of batch.builtBySymbol.values()) expect(context.side).toBe(side)
+      const replay = Result.getOrThrow(
+        reproduceJevTradingSignalBatchEvidence(continued.observation.payload, batch.plan, observedOptions),
+      )
+      expect(replay.plan.batchId).toBe(batch.plan.batchId)
+    })
+
     test(`checks ${side} grace drift at the refreshed price without moving the signal origin`, () => {
       const refreshed = (symbol: string, price: number) => (symbol === 'AMD' ? price * (1 + sign * 0.003) : price)
       const fixture = makeObservedEntryFixture({

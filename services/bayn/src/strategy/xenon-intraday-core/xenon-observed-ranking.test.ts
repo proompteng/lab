@@ -850,6 +850,55 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     }
   })
 
+  test('a filled ETF can still supply validated benchmark evidence but not a new signal or borrow request', () => {
+    for (const sign of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: sign * 5,
+        ret30Bps: { QQQ: sign * 35, IWM: -sign * 30, AMD: sign * 110, MSFT: sign * 80 },
+      })
+      const input = { ...s, policy, symbols, observed: s }
+      const initial = selectObservedP2Candidates(input)
+      expect(initial.side).toBe(sign)
+      expect(initial.etfLegs.map((leg) => leg.sym)).toEqual(['QQQ'])
+      const held = {
+        ...input,
+        pinnedSymbols: new Set(['QQQ']),
+        eligibleCandidate: (symbol: string) => symbol !== 'QQQ',
+      }
+      const continued = selectObservedP2Candidates(held)
+      expect(continued.rqBps).toBe(initial.rqBps)
+      expect(continued.rqBenchmarkAtr10Bps).toBe(initial.rqBenchmarkAtr10Bps)
+      expect(continued.side).toBe(sign)
+      expect(continued.coreLegs).toEqual(initial.coreLegs)
+      expect(continued.etfLegs).toMatchObject([{ sym: 'QQQ', pinned: true }])
+      expect(continued.netSignalBpsBySymbol.has('QQQ')).toBe(false)
+      expect(continued.shortEligibilitySymbols).not.toContain('QQQ')
+
+      const missing = selectObservedP2Candidates({
+        ...held,
+        observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('QQQ'), null) },
+      })
+      expect(missing.rqBps).toBeCloseTo(-sign * 30, 6)
+      expect(missing.side).toBeNull()
+    }
+  })
+
+  test('only preflights ETF borrow that can still affect a basket with a filled SHORT benchmark', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -5,
+      ret30Bps: { QQQ: -35, IWM: -5, AMD: -110, MSFT: -80 },
+    })
+    const input = { ...s, policy, symbols, pinnedSymbols: new Set(['QQQ']) }
+    const heldFirst = selectObservedP2Candidates({ ...input, observed: s })
+    expect(heldFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'MSFT'])
+    const weakFirst = selectObservedP2Candidates({
+      ...input,
+      observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('IWM'), makeQuote(99.95, 1)) },
+    })
+    expect(weakFirst.side).toBeNull()
+    expect(weakFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
+  })
+
   test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
     for (const dir of [1, -1] as const) {
       const s = baseScenario({
