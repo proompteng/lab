@@ -5,6 +5,7 @@ import { Result, Schema } from 'effect'
 import { strictParseOptions } from '../schemas'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
+  BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
   BaynFeatureFlagsSchema,
   defaultBaynFeatureFlags,
   featureFlagValueFromSnapshot,
@@ -28,10 +29,25 @@ const FliptFeaturesDocumentSchema = Schema.Struct({
   flags: Schema.Array(FliptFlagSchema),
 })
 
+const decodeFliptFeaturesDocument = Schema.decodeUnknownResult(FliptFeaturesDocumentSchema, strictParseOptions)
+
 const featuresYamlUrl = new URL(
   '../../../../argocd/applications/feature-flags/gitops/default/features.yaml',
   import.meta.url,
 )
+
+const sampleDocument = (enabled: unknown) => ({
+  namespace: 'default',
+  flags: [
+    {
+      key: BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
+      name: 'Bayn Xenon Triple Risk Enabled',
+      description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
+      type: 'BOOLEAN_FLAG_TYPE',
+      ...(enabled === undefined ? {} : { enabled }),
+    },
+  ],
+})
 
 const EXPECTED_CATALOG_PAIRS: ReadonlyArray<readonly [BaynFeatureFlagField, BaynFeatureFlagKey]> = [
   ['xenonTripleRisk', 'bayn_xenon_triple_risk_enabled'],
@@ -65,6 +81,7 @@ const decodeFlagsStrict = Schema.decodeUnknownResult(BaynFeatureFlagsSchema, str
 describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
   test('catalog defines the exact 10 fail-closed flags matching BaynFeatureFlags schema and excludes 4 retired flags', () => {
     expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(10)
+    expect(BAYN_FEATURE_FLAG_CATALOG[0]?.flagKey).toBe(BAYN_XENON_TRIPLE_RISK_FLAG_KEY)
     expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, entry.flagKey] as const)).toEqual(
       EXPECTED_CATALOG_PAIRS,
     )
@@ -167,8 +184,11 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
 
   test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with valid typed BOOLEAN_FLAG_TYPE state', () => {
     const raw = Bun.YAML.parse(readFileSync(featuresYamlUrl, 'utf8'))
-    const doc = Schema.decodeUnknownSync(FliptFeaturesDocumentSchema)(raw)
+    const decoded = decodeFliptFeaturesDocument(raw)
+    expect(Result.isSuccess(decoded)).toBe(true)
+    if (Result.isFailure(decoded)) return
 
+    const doc = decoded.success
     expect(doc.namespace).toBe('default')
 
     const baynGitOpsFlags = doc.flags.filter((flag) => flag.key.startsWith('bayn_'))
@@ -188,5 +208,13 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       expect(flag.description.trim().length, `${flag.key} must have a non-empty description`).toBeGreaterThan(0)
       expect(typeof flag.enabled, `${flag.key} must declare an explicit boolean enabled state`).toBe('boolean')
     }
+  })
+
+  test('strict decoder accepts either explicit boolean rollout state and rejects non-boolean or missing enabled', () => {
+    expect(Result.isSuccess(decodeFliptFeaturesDocument(sampleDocument(false)))).toBe(true)
+    expect(Result.isSuccess(decodeFliptFeaturesDocument(sampleDocument(true)))).toBe(true)
+    expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument('true')))).toBe(true)
+    expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument(null)))).toBe(true)
+    expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument(undefined)))).toBe(true)
   })
 })

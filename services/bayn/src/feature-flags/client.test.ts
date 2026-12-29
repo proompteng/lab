@@ -6,6 +6,7 @@ import type { FeatureFlagsRuntimeConfig } from '../config/model'
 import { provideTestLayer } from '../effect-test-support'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
+  BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
   BaynFeatureFlagsLive,
   BaynFeatureFlagsSchema,
   BaynFeatureFlagsService,
@@ -26,7 +27,7 @@ interface CapturedWarning {
   readonly annotations: Record<string, unknown>
 }
 
-const TRIPLE_RISK_FLAG: BaynFeatureFlagKey = 'bayn_xenon_triple_risk_enabled'
+const TRIPLE_RISK_FLAG: BaynFeatureFlagKey = BAYN_XENON_TRIPLE_RISK_FLAG_KEY
 const WINNER_HOLD_FLAG: BaynFeatureFlagKey = 'bayn_xenon_winner_hold_extension_enabled'
 
 const makeWarningCapture = () => {
@@ -504,7 +505,7 @@ describe('Bayn feature flags client and service', () => {
     expect(staticResult.hold).toBe(true)
     expect(staticResult.retired).toBe(false)
 
-    const liveResult = await Effect.runPromise(
+    const liveTrue = await Effect.runPromise(
       readBaynFeatureFlagsSnapshot.pipe(
         Effect.provide(
           BaynFeatureFlagsLive(enabledConfig(), async (_input, init) => {
@@ -519,6 +520,64 @@ describe('Bayn feature flags client and service', () => {
       ),
     )
 
-    expect(liveResult).toEqual(resolveBaynFeatureFlagsOverride(overrides))
+    const liveFalse = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provide(
+          BaynFeatureFlagsLive(enabledConfig(), async (_input, init) => {
+            const parsed = JSON.parse(String(init.body)) as { readonly flagKey: BaynFeatureFlagKey }
+            return jsonResponse({
+              enabled: false,
+              flagKey: parsed.flagKey,
+              reason: 'FLAG_DISABLED_EVALUATION_REASON',
+            })
+          }),
+        ),
+      ),
+    )
+
+    const unavailableCapture = makeWarningCapture()
+    const liveUnavailableStatus = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provide(
+          Layer.merge(
+            BaynFeatureFlagsLive(enabledConfig(), async () => new Response('service unavailable', { status: 503 })),
+            unavailableCapture.layer,
+          ),
+        ),
+      ),
+    )
+    const liveUnavailableNetwork = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provide(
+          Layer.merge(
+            BaynFeatureFlagsLive(enabledConfig(), async () => {
+              throw new TypeError('connect ECONNREFUSED')
+            }),
+            unavailableCapture.layer,
+          ),
+        ),
+      ),
+    )
+
+    expect(liveTrue).toEqual(resolveBaynFeatureFlagsOverride(overrides))
+    expect(liveFalse).toEqual(defaultBaynFeatureFlags)
+    expect(liveUnavailableStatus).toEqual(defaultBaynFeatureFlags)
+    expect(liveUnavailableNetwork).toEqual(defaultBaynFeatureFlags)
+    expect(unavailableCapture.warnings).toHaveLength(20)
+    const statusWarnings = unavailableCapture.warnings.slice(0, 10)
+    const networkWarnings = unavailableCapture.warnings.slice(10)
+    for (const warning of statusWarnings) {
+      expect(warning.annotations).toMatchObject({
+        event: 'bayn.feature-flags.evaluate-fallback',
+        reason: 'http-status',
+        httpStatus: 503,
+      })
+    }
+    for (const warning of networkWarnings) {
+      expect(warning.annotations).toMatchObject({
+        event: 'bayn.feature-flags.evaluate-fallback',
+        reason: 'network-error',
+      })
+    }
   })
 })
