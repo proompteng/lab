@@ -33,7 +33,7 @@ import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import type { SessionStoppedSide } from './session-stop-cooldown'
-import { prepareJevTradingSignalBatch } from './trading-signals'
+import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
@@ -42,6 +42,9 @@ import { originatingXenonDecisionMinute } from './xenon-signals'
 export const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
 export const PAPER_ACCOUNT_BP_MICROS = '372021120000' // 4x DTBP ($372,021.12)
 export const TRIPLE_RISK_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
+export const OBSERVED_ON_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+export const OBSERVED_OFF_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false })
+export const OBSERVED_TRIPLE_RISK_FLAGS: BaynFeatureFlags = { ...TRIPLE_RISK_FLAGS, xenonObservedRanking: true }
 
 export interface HeldPositionSpec {
   readonly symbol: string
@@ -376,17 +379,34 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   }
 }
 
+export interface BuildBatchResultOptions {
+  readonly vetoSymbols?: ReadonlySet<string>
+  readonly responseFor?: (symbol: string, request: V59XenonJevRequest) => unknown
+  readonly signalOptions?: Omit<JevTradingSignalOptions, 'featureFlags'>
+}
+
 export const buildBatchResultForFixture = async (
-  fixture: Pick<ReturnType<typeof makeScaleFixture>, 'observedAt' | 'protocol' | 'owned'>,
+  fixture: Pick<ReturnType<typeof makeScaleFixture>, 'observedAt' | 'protocol' | 'owned' | 'observation'>,
   featureFlags: BaynFeatureFlags = defaultBaynFeatureFlags,
-  vetoSymbols: ReadonlySet<string> = new Set(),
+  vetoOrOptions?: ReadonlySet<string> | BuildBatchResultOptions,
 ) => {
+  const options: BuildBatchResultOptions =
+    vetoOrOptions instanceof Set
+      ? { vetoSymbols: vetoOrOptions }
+      : ((vetoOrOptions as BuildBatchResultOptions | undefined) ?? {})
+  const vetoSymbols = options.vetoSymbols ?? new Set<string>()
   const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
   const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
+    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+      ...options.signalOptions,
+      featureFlags,
+    }),
   )
   const { plan } = prepared
   const startedMs = Date.parse(fixture.observedAt)
+  const requestsBySymbol = new Map<string, V59XenonJevRequest>()
+  const responsesBySymbol = new Map<string, unknown>()
+  const calledSymbols: string[] = []
   const candidates = await Effect.runPromise(
     Effect.gen(function* () {
       yield* TestClock.setTime(startedMs)
@@ -399,7 +419,12 @@ export const buildBatchResultForFixture = async (
         const req = candidate.request
         const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
         const v59Req = built.jevRequest as V59XenonJevRequest
-        const response = makeV59Response(v59Req, vetoSymbols.has(candidate.symbol) ? { brokenTape: 0.95 } : undefined)
+        requestsBySymbol.set(candidate.symbol, v59Req)
+        calledSymbols.push(candidate.symbol)
+        const response = options.responseFor
+          ? options.responseFor(candidate.symbol, v59Req)
+          : makeV59Response(v59Req, vetoSymbols.has(candidate.symbol) ? { brokenTape: 0.95 } : undefined)
+        responsesBySymbol.set(candidate.symbol, response)
         const startedAt = new Date(startedMs + 10).toISOString()
         const completedAt = new Date(startedMs + 150).toISOString()
         const handoffMaterial = {
@@ -469,7 +494,21 @@ export const buildBatchResultForFixture = async (
       candidates,
     }),
   )
-  return { prepared, plan, batchResult, decidedAt }
+  return {
+    prepared,
+    plan,
+    batchResult,
+    decidedAt,
+    requestsBySymbol,
+    responsesBySymbol,
+    calledSymbols,
+    evidence: {
+      observation: fixture.observation.payload,
+      batchPlan: JSON.parse(JSON.stringify(plan)) as typeof plan,
+      batchResult,
+      decidedAt,
+    },
+  }
 }
 
 export const buildAndDecodeExecutionDoc = async (
