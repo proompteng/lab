@@ -207,7 +207,7 @@ export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Obje
 })
 
 /**
- * Opt-in shadow policy for Xenon v59 entry execution: preserves strict trade-anchored pricing on
+ * The tight-quote flag for Xenon PAPER execution preserves strict trade-anchored pricing on
  * wide single-venue IEX spreads (> 5bp), while avoiding pre-Jev touch clamping on tight spreads
  * (<= 5bp) so the configured 10bp entry limit offset remains intact across Jev/dispatch latency.
  */
