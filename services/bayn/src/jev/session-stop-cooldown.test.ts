@@ -13,24 +13,30 @@ import {
 
 const SESSION_DATE = '2026-12-29'
 const PRIOR_SESSION_DATE = '2026-12-28'
+const STOP_INTENT_LONG = 'a'.repeat(64)
+const STOP_INTENT_SHORT = 'b'.repeat(64)
+const PROFIT_INTENT = 'c'.repeat(64)
 
-const makeOrder = (overrides: Partial<Order> = {}): Order => ({
-  schemaVersion: legacyOrderV2SchemaVersion,
-  accountId: 'paper-1',
-  brokerOrderId: 'stop-1',
-  clientOrderId: 'client-1',
-  symbol: 'NVDA',
-  side: OrderSide.Sell,
-  orderType: OrderType.StopLimit,
-  timeInForce: TimeInForce.Day,
-  quantityAtoms: '10000000000',
-  filledQuantityAtoms: '10000000000',
-  limitPriceMicros: '139000000',
-  stopPriceMicros: '139500000',
-  status: OrderStatus.Filled,
-  observedAt: '2026-12-29T15:00:01.000Z',
-  ...overrides,
-})
+const makeOrder = (overrides: Partial<Order> = {}): Order => {
+  const orderType = overrides.orderType ?? OrderType.StopLimit
+  return {
+    schemaVersion: legacyOrderV2SchemaVersion,
+    accountId: 'paper-1',
+    brokerOrderId: 'stop-1',
+    clientOrderId: 'client-1',
+    symbol: 'NVDA',
+    side: OrderSide.Sell,
+    orderType,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: '10000000000',
+    filledQuantityAtoms: '10000000000',
+    limitPriceMicros: '139000000',
+    ...(orderType === OrderType.StopLimit ? { stopPriceMicros: '139500000' } : {}),
+    status: OrderStatus.Filled,
+    observedAt: '2026-12-29T15:00:01.000Z',
+    ...overrides,
+  }
+}
 
 const makeFill = (overrides: Partial<Fill> = {}): Fill => ({
   schemaVersion: legacyFillSchemaVersion,
@@ -124,6 +130,185 @@ describe('deriveSessionStoppedSides', () => {
     ]
 
     expect(deriveSessionStoppedSides({ orders: [order], fills, sessionDate: SESSION_DATE })).toEqual([])
+  })
+
+  test('includes Bayn-initiated PROTECTIVE_STOP LIMIT exits matching protectiveStopIntentIds and excludes non-stop LIMIT exits', () => {
+    const orders = [
+      makeOrder({
+        brokerOrderId: 'soft-stop-long',
+        intentId: STOP_INTENT_LONG,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+      }),
+      makeOrder({
+        brokerOrderId: 'soft-stop-short',
+        intentId: STOP_INTENT_SHORT,
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+      }),
+      makeOrder({
+        brokerOrderId: 'max-hold-exit',
+        intentId: PROFIT_INTENT,
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+      }),
+      makeOrder({
+        brokerOrderId: 'unlinked-limit',
+        symbol: 'AAPL',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+      }),
+    ]
+    const fills = [
+      makeFill({
+        fillId: 'f1',
+        brokerOrderId: 'soft-stop-long',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        occurredAt: '2026-12-29T16:10:00.000Z',
+      }),
+      makeFill({
+        fillId: 'f2',
+        brokerOrderId: 'soft-stop-short',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        occurredAt: '2026-12-29T16:12:00.000Z',
+      }),
+      makeFill({
+        fillId: 'f3',
+        brokerOrderId: 'max-hold-exit',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        occurredAt: '2026-12-29T18:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'f4',
+        brokerOrderId: 'unlinked-limit',
+        symbol: 'AAPL',
+        side: OrderSide.Sell,
+        occurredAt: '2026-12-29T18:05:00.000Z',
+      }),
+    ]
+
+    expect(
+      deriveSessionStoppedSides({
+        orders,
+        fills,
+        sessionDate: SESSION_DATE,
+        protectiveStopIntentIds: [STOP_INTENT_LONG, STOP_INTENT_SHORT],
+      }),
+    ).toEqual([
+      { symbol: 'NVDA', side: 'LONG', stoppedAt: '2026-12-29T16:10:00.000Z' },
+      { symbol: 'SMH', side: 'SHORT', stoppedAt: '2026-12-29T16:12:00.000Z' },
+    ])
+  })
+
+  test('keeps latest stoppedAt across partial STOP_LIMIT and follow-up protective LIMIT fill, sorted canonically', () => {
+    const orders = [
+      makeOrder({
+        brokerOrderId: 'partial-stop',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+      }),
+      makeOrder({
+        brokerOrderId: 'release-limit',
+        intentId: STOP_INTENT_LONG,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+      }),
+      makeOrder({
+        brokerOrderId: 'soft-stop-short',
+        intentId: STOP_INTENT_SHORT,
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+      }),
+    ]
+    const fills = [
+      makeFill({
+        fillId: 'f1',
+        brokerOrderId: 'partial-stop',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        occurredAt: '2026-12-29T15:35:00.000Z',
+      }),
+      makeFill({
+        fillId: 'f2',
+        brokerOrderId: 'release-limit',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        occurredAt: '2026-12-29T15:36:30.000Z',
+      }),
+      makeFill({
+        fillId: 'f3',
+        brokerOrderId: 'soft-stop-short',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        occurredAt: '2026-12-29T17:00:00.000Z',
+      }),
+    ]
+
+    expect(
+      deriveSessionStoppedSides({
+        orders,
+        fills,
+        sessionDate: SESSION_DATE,
+        protectiveStopIntentIds: [STOP_INTENT_LONG, STOP_INTENT_SHORT],
+      }),
+    ).toEqual([
+      { symbol: 'NVDA', side: 'LONG', stoppedAt: '2026-12-29T15:36:30.000Z' },
+      { symbol: 'NVDA', side: 'SHORT', stoppedAt: '2026-12-29T17:00:00.000Z' },
+    ])
+  })
+
+  test('excludes prior-session fills and non-positive fill quantities for protective LIMIT intents', () => {
+    const orders = [
+      makeOrder({
+        brokerOrderId: 'prev-day-stop',
+        intentId: STOP_INTENT_LONG,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+      }),
+      makeOrder({
+        brokerOrderId: 'zero-fill-stop',
+        intentId: STOP_INTENT_SHORT,
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+      }),
+    ]
+    const fills = [
+      makeFill({
+        fillId: 'f-prev',
+        brokerOrderId: 'prev-day-stop',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        occurredAt: '2026-12-28T20:59:00.000Z',
+      }),
+      makeFill({
+        fillId: 'f-zero',
+        brokerOrderId: 'zero-fill-stop',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: '0',
+        occurredAt: '2026-12-29T16:00:00.000Z',
+      }),
+    ]
+
+    expect(
+      deriveSessionStoppedSides({
+        orders,
+        fills,
+        sessionDate: SESSION_DATE,
+        protectiveStopIntentIds: [STOP_INTENT_LONG, STOP_INTENT_SHORT],
+      }),
+    ).toEqual([])
   })
 })
 

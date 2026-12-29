@@ -23,6 +23,7 @@ import { makeAccountingPhaseReader } from './reconciliation/accounting-phase'
 import { makeComparisonPhaseReader } from './reconciliation/comparison-phase'
 import { openingCashFromFingerprints, readReconciliationFingerprints } from './reconciliation/fingerprints'
 import { readReconciliationRiskContext } from './reconciliation/risk-context'
+import { readSessionProtectiveStopIntentIds } from './reconciliation/stop-cooldown'
 import {
   ReconciliationStoreError,
   runStore,
@@ -145,7 +146,20 @@ export const makeReconciliation = (
           accounting.unknownMutationCount,
           replayOpening,
         ).pipe(withObservedStage('bayn.reconciliation.risk-context', { dependency: 'postgresql' }))
-        return { reconciliation, metrics: comparison.metrics, accountingHash, riskContext }
+        const protectiveStopIntentIds = yield* readSessionProtectiveStopIntentIds(
+          sql,
+          accountId,
+          snapshot,
+          fingerprints.intentsFp,
+          getAccountCache(accountId),
+        ).pipe(withObservedStage('bayn.reconciliation.protective-stop-intents', { dependency: 'postgresql' }))
+        return {
+          reconciliation,
+          metrics: comparison.metrics,
+          accountingHash,
+          riskContext,
+          ...(protectiveStopIntentIds.length > 0 ? { protectiveStopIntentIds } : {}),
+        }
       }),
     )
 
