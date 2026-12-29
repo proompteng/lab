@@ -219,9 +219,9 @@ flags:
     name: Bayn Xenon Triple Risk Enabled
     description: Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.
     type: BOOLEAN_FLAG_TYPE
-    enabled: false
+    enabled: true
   - key: bayn_xenon_observed_ranking_enabled
     name: Bayn Xenon Observed Ranking Enabled
     description: Enables V60 PAPER dynamic Xenon symbol selection using observed market data.
     type: BOOLEAN_FLAG_TYPE
-    enabled: false
+    enabled: true
