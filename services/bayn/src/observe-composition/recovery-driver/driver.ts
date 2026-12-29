@@ -1,8 +1,7 @@
-import { Cause, Effect, Exit, Option, Ref, Result, Semaphore } from 'effect'
+import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
 
 import type { AutonomousCycleStartupInput } from '../../app'
-import { BrokerRead, mutationConsistencyDelayMs } from '../../broker/alpaca/model'
-import { Authority } from '../../execution/contracts'
+import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import {
   CycleDecisionBuildError,
@@ -345,7 +344,6 @@ export const makeRecoveryFirstCycleDriverEffect = (
     ) =>
       Effect.gen(function* () {
         const authorityStore = yield* AuthorityGenerationStore
-        const brokerReadOption = yield* Effect.serviceOption(BrokerRead)
         const {
           read: reconcileForAdvance,
           refresh: refreshForAdvance,
@@ -377,32 +375,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
               ),
             ),
           buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
-          buildDecisionEvidence: (document) =>
-            verifyDecisionBindingEvidence(input.intradayMarketData, document).pipe(
-              Effect.tap(() => {
-                if (
-                  Option.isNone(brokerReadOption) ||
-                  document.mode !== Authority.Execution ||
-                  !document.dispatchable
-                ) {
-                  return Effect.void
-                }
-                const prefetchAsset = brokerReadOption.value.projection?.prefetchAsset
-                if (prefetchAsset === undefined) return Effect.void
-                const symbols = new Set<string>()
-                for (let index = 0; index < document.targetPlan.intentTargets.length; index++) {
-                  const target = document.targetPlan.intentTargets[index]
-                  if (target === undefined) continue
-                  if (document.deltaRisk[index]?.protection?._tag === 'EquityShortBracket') continue
-                  symbols.add(target.symbol)
-                }
-                if (symbols.size === 0) return Effect.void
-                return Effect.forEach(symbols, (symbol) => prefetchAsset(symbol).pipe(Effect.ignoreCause), {
-                  concurrency: 1,
-                  discard: true,
-                })
-              }),
-            ),
+          buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
         }
         const timedWaits: RecoveryFirstWaitingCycleResult[] = []
         const result = yield* runMutationPassWithinTimeout(

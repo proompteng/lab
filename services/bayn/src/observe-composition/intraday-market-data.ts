@@ -12,7 +12,7 @@ import {
   type ExitPositionSide,
   type GuardedExitPricingPolicy,
 } from '../execution/exit-pricing'
-import { freezeEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/feature-core'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -55,7 +55,7 @@ const ownedExecutionBindingCache = new WeakMap<object, ExecutionMarketDataBindin
 export const executionMarketDataBinding = (
   snapshot: StrategyMarketSnapshot,
 ): Result.Result<ExecutionMarketDataBinding, IntradayMarketDataFailure> => {
-  if (isOwnedMarketSnapshot(snapshot)) {
+  if (isOwnedMarketSnapshot(snapshot) && isFrozenEvidence(snapshot.manifest)) {
     const cached = ownedExecutionBindingCache.get(snapshot.manifest)
     if (cached !== undefined) return Result.succeed(cached)
     const { schemaVersion, ...material } = snapshot.manifest
@@ -69,7 +69,7 @@ export const executionMarketDataBinding = (
       streaming: freezeEvidence(material.streaming),
     } as ExecutionMarketDataBinding
     const binding = markOwnedExecutionMarketDataBinding(candidate)
-    ownedExecutionBindingCache.set(snapshot.manifest, binding)
+    if (isFrozenEvidence(binding)) ownedExecutionBindingCache.set(snapshot.manifest, binding)
     return Result.succeed(binding)
   }
   const { schemaVersion, ...material } = snapshot.manifest

@@ -963,17 +963,19 @@ const hashStep = <A>(evaluate: () => A): A => {
 }
 
 export const canonicalUtf8BytesV1Result = (value: unknown): Result.Result<Uint8Array, CanonicalHashFailure> => {
-  if (typeof value === 'object' && value !== null) {
+  const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+  if (immutable) {
     const cached = frozenCanonicalBytes.get(value)
-    if (cached !== undefined) return Result.succeed(cached)
+    if (cached !== undefined) return Result.succeed(Uint8Array.from(cached))
   }
   try {
     const builder = makeUtf8BufferBuilder()
     serializeCanonicalValue(value, makeCanonicalContext(), builder.writer)
     const buffer = builder.finish()
-    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+    if (immutable) {
       frozenCanonicalBytes.set(value, buffer)
       verifiedFrozenCanonical.add(value)
+      return Result.succeed(Uint8Array.from(buffer))
     }
     return Result.succeed(buffer)
   } catch (cause) {
@@ -985,6 +987,7 @@ export const canonicalUtf8BytesV1Result = (value: unknown): Result.Result<Uint8A
 export const attachVerifiedFrozenCanonicalBytes = (value: object, bytes: Uint8Array, digest?: string): boolean => {
   if (types.isProxy(value) || !isFrozenEvidence(value)) return false
   const buffer = Buffer.from(bytes)
+  if (digest !== undefined && sha256(buffer) !== digest) return false
   frozenCanonicalBytes.set(value, buffer)
   verifiedFrozenCanonical.add(value)
   if (digest !== undefined) frozenCanonicalHashes.set(value, digest)
@@ -992,7 +995,8 @@ export const attachVerifiedFrozenCanonicalBytes = (value: object, bytes: Uint8Ar
 }
 
 export const canonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> => {
-  if (typeof value === 'object' && value !== null) {
+  const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+  if (immutable) {
     const cached = frozenCanonicalHashes.get(value)
     if (cached !== undefined) return Result.succeed(cached)
   }
@@ -1004,7 +1008,7 @@ export const canonicalHashV1Result = (value: unknown): Result.Result<string, Can
     serializeCanonicalValue(value, makeCanonicalContext(), stream.writer)
     stream.flush()
     const digest = hashStep(() => hasher.digest('hex'))
-    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+    if (immutable) {
       frozenCanonicalHashes.set(value, digest)
     }
     return Result.succeed(digest)
