@@ -75,7 +75,11 @@ import {
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
-import type { SessionClosedRoundTrip, SessionReentryError } from './session-reentry-policy'
+import {
+  isXenonSessionReentryGateProtocol,
+  type SessionClosedRoundTrip,
+  type SessionReentryError,
+} from './session-reentry-policy'
 import { recordedEntryFeatureFlagsToSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
 import type { AutonomousCycle } from '../cycle/model'
 import {
@@ -466,6 +470,7 @@ export const loadNativeEntryObservation = <E, R>(
         })
       const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
       const isV60 = isJevProtocolV60(input.protocol)
+      const reentryGateActive = isXenonSessionReentryGateProtocol(input.protocol)
       const pinnedMega = xenonFilledSymbols?.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
       const preflightObservation = {
         protocol: input.protocol,
@@ -475,17 +480,22 @@ export const loadNativeEntryObservation = <E, R>(
         ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
       }
       const v60PreflightOptions =
-        canScopeXenon && isV60
+        canScopeXenon && (isV60 || reentryGateActive)
           ? yield* Effect.fromResult(resolveXenonV59LiveSignalOptions(preflightObservation, undefined, signalOptions))
           : undefined
       const planned = canScopeXenon
         ? xenonEntryOrdersWithFeatures(
             preflightObservation,
             v60PreflightOptions !== undefined
-              ? {
-                  ...v60PreflightOptions,
-                  ...pickJevTradingSignalOptions(signalOptions),
-                }
+              ? v60PreflightOptions.sessionClosedRoundTrips !== undefined
+                ? {
+                    ...v60PreflightOptions,
+                    ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
+                  }
+                : {
+                    ...v60PreflightOptions,
+                    ...pickJevTradingSignalOptions(signalOptions),
+                  }
               : {
                   graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
                   ...pickJevTradingSignalOptions(signalOptions),

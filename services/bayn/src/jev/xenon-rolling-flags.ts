@@ -1,8 +1,8 @@
-import { compareCodePoint } from '../compare'
+import { Result } from 'effect'
+
 import type { Fill } from '../execution/contracts'
-import { compareIntradayInstants } from '../market-data/intraday/time'
-import { accountTradingDate } from '../time'
 import { jevProtocolDescriptor, type JevProtocolDescriptor } from './protocol-registry'
+import { extractCanonicalSessionFills } from './session-reentry-policy'
 
 /**
  * Restricts rolling Xenon policy promotions strictly to V60+ PAPER (`sandboxOnly`)
@@ -39,37 +39,22 @@ export const isPaperRollingXenonProtocol = (protocol: { readonly schemaVersion: 
   return isPaperRollingXenonDescriptor(jevProtocolDescriptor(protocol))
 }
 
-const parseAtoms = (value: string): bigint | null => {
-  if (!/^(?:0|[1-9][0-9]*)$/.test(value)) return null
-  try {
-    return BigInt(value)
-  } catch {
-    return null
-  }
-}
-
-const compareFillsCanonical = (left: Fill, right: Fill): number => {
-  const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
-  return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
-}
-
 /**
  * Filter broker fills to positive-quantity fills occurring in `sessionDate` (ET trading day),
- * optionally restricted to `occurredAt <= reconciledAt`, sorted canonically by `(occurredAt, fillId)`.
+ * optionally restricted to `occurredAt <= reconciledAt` and `accountId`, sorted canonically
+ * by `(occurredAt, fillId)`. Delegates to `extractCanonicalSessionFills`.
  */
 export const canonicalSessionFills = (
   fills: readonly Fill[],
   sessionDate: string,
   reconciledAt?: string,
+  accountId?: string,
 ): readonly Fill[] => {
-  const selected: Fill[] = []
-  for (const fill of fills) {
-    const qty = parseAtoms(fill.quantityAtoms)
-    if (qty === null || qty <= 0n) continue
-    if (accountTradingDate(fill.occurredAt) !== sessionDate) continue
-    if (reconciledAt !== undefined && compareIntradayInstants(fill.occurredAt, reconciledAt) > 0) continue
-    selected.push(fill)
-  }
-  selected.sort(compareFillsCanonical)
-  return selected
+  const extracted = extractCanonicalSessionFills({
+    fills,
+    sessionDate,
+    ...(accountId === undefined ? {} : { accountId }),
+    ...(reconciledAt === undefined ? {} : { asOf: reconciledAt, asOfInclusive: true }),
+  })
+  return Result.isSuccess(extracted) ? extracted.success : []
 }

@@ -17,7 +17,8 @@ import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
   defaultSessionReentryPolicy,
-  evaluateSessionReentryGate,
+  evaluateResolvedSessionReentryGate,
+  hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
 } from '../../jev/session-reentry-policy'
@@ -433,13 +434,45 @@ export const compileObserveStrategyDecision = <R>(
     const reentryGateActive = isXenonSessionReentryGateProtocol(protocol)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_observed_ranking', featureFlags.xenonObservedRanking)
-    if (reentryGateActive && initialFacts.reconciliation.sessionClosedRoundTripsError !== undefined) {
-      return yield* operationalError({
-        component: 'strategy',
-        operation: 'current-decision',
-        message: `Session reentry round-trip derivation failed: ${initialFacts.reconciliation.sessionClosedRoundTripsError.message}`,
-        cause: initialFacts.reconciliation.sessionClosedRoundTripsError,
-      })
+    if (reentryGateActive) {
+      if (initialFacts.reconciliation.sessionClosedRoundTripsError !== undefined) {
+        return yield* operationalError({
+          component: 'strategy',
+          operation: 'current-decision',
+          message: `Session reentry round-trip derivation failed: ${initialFacts.reconciliation.sessionClosedRoundTripsError.message}`,
+          cause: initialFacts.reconciliation.sessionClosedRoundTripsError,
+        })
+      }
+      const initialReconciliationSessionDate = entryCooldownSessionDate(
+        input.cycle,
+        initialFacts.reconciliation.brokerState.reconciliation.reconciledAt,
+      )
+      const initialHasFilledOrders = hasPositiveFilledBrokerOrders(initialFacts.reconciliation.brokerState.orders)
+      yield* Effect.fromResult(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: initialReconciliationSessionDate,
+          accountId: portfolio.brokerState.account.accountId,
+          cutoffAt: initialFacts.reconciliation.brokerState.reconciliation.reconciledAt,
+          cutoffInclusive: true,
+          feeModel: protocol.executionModel,
+          ...(initialHasFilledOrders ? { requireSource: true } : {}),
+          ...(initialFacts.reconciliation.sessionFills === undefined
+            ? {}
+            : { sessionFills: initialFacts.reconciliation.sessionFills }),
+          ...(initialFacts.reconciliation.sessionClosedRoundTrips === undefined
+            ? {}
+            : { sessionClosedRoundTrips: initialFacts.reconciliation.sessionClosedRoundTrips }),
+        }),
+      ).pipe(
+        Effect.mapError((cause) =>
+          operationalError({
+            component: 'strategy',
+            operation: 'current-decision',
+            message: `Session reentry round-trip derivation failed: ${cause.message}`,
+            cause,
+          }),
+        ),
+      )
     }
     const { snapshot, decision } = yield* observeEntry({
       strategy: input.strategy,
@@ -594,11 +627,15 @@ export const compileObserveStrategyDecision = <R>(
             : DecisionReadinessReason.InferenceUnavailable,
       })
     if (reentryGateActive && decision.selectedSymbols.length > 0) {
+      const refreshedHasFilledOrders = hasPositiveFilledBrokerOrders(reconciliation.brokerState.orders)
       const closedRoundTrips = yield* Effect.fromResult(
         resolveCausalSessionClosedRoundTrips({
           sessionDate: refreshedSessionDate,
+          accountId: reconciliation.brokerState.account.accountId,
           cutoffAt: pricingAt,
+          cutoffInclusive: true,
           feeModel: protocol.executionModel,
+          ...(refreshedHasFilledOrders ? { requireSource: true } : {}),
           ...(reconciliation.sessionFills === undefined ? {} : { sessionFills: reconciliation.sessionFills }),
           ...(reconciliation.sessionClosedRoundTrips === undefined
             ? {}
@@ -621,13 +658,12 @@ export const compileObserveStrategyDecision = <R>(
         for (const symbol of decision.selectedSymbols) {
           const plan = decision.exitPolicy.plans[symbol]
           if (plan === undefined) continue
-          const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === symbol)
-          if (symbolTrips.length === 0) continue
-          const gate = evaluateSessionReentryGate({
+          const gate = evaluateResolvedSessionReentryGate({
+            closedRoundTrips,
             symbol,
             side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
             evaluatedAt: pricingAt,
-            closedRoundTrips,
+            allowEqualEvaluatedAt: true,
             policy: defaultSessionReentryPolicy,
           })
           if (!gate.admitted) {

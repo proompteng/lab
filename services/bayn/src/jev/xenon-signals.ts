@@ -35,7 +35,7 @@ import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
   defaultSessionReentryPolicy,
-  evaluateSessionReentryGate,
+  evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
   type SessionClosedRoundTrip,
@@ -73,7 +73,9 @@ interface XenonObservation {
   }
   readonly portfolio?: {
     readonly brokerState: {
-      readonly account: Pick<JevPortfolio['brokerState']['account'], 'equityMicros'>
+      readonly account: Pick<JevPortfolio['brokerState']['account'], 'equityMicros'> & {
+        readonly accountId?: JevPortfolio['brokerState']['account']['accountId']
+      }
       readonly positions: readonly Pick<
         JevPortfolio['brokerState']['positions'][number],
         'symbol' | 'quantityAtoms' | 'marketPriceMicros'
@@ -348,6 +350,29 @@ const evaluateXenonPlan = (
   const minute = (Date.parse(manifest.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
+  const reentryCutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+  let resolvedClosedRoundTrips: readonly SessionClosedRoundTrip[] = []
+  if (isXenonSessionReentryGateProtocol(protocol)) {
+    const accountId = portfolio?.brokerState.account.accountId
+    const resolved = resolveCausalSessionClosedRoundTrips({
+      sessionDate,
+      ...(accountId === undefined ? {} : { accountId }),
+      cutoffAt: reentryCutoffAt,
+      cutoffMinute: minute,
+      ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
+      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+      ...(options?.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+      ...(options?.sessionClosedRoundTripsError === undefined
+        ? {}
+        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+    })
+    if (Result.isFailure(resolved)) {
+      return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
+    }
+    resolvedClosedRoundTrips = resolved.success
+  }
   const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
   if (originatingMinute === null)
     return Result.succeed({
@@ -603,44 +628,20 @@ const evaluateXenonPlan = (
     }
   }
 
-  if (isXenonSessionReentryGateProtocol(protocol) && orders.some((order) => order.action === 'ENTER')) {
-    const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-    const resolved = resolveCausalSessionClosedRoundTrips({
-      sessionDate,
-      cutoffAt,
-      cutoffMinute: minute,
-      ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
-      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-      ...(options?.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-      ...(options?.sessionClosedRoundTripsError === undefined
-        ? {}
-        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-    })
-    if (Result.isFailure(resolved)) {
-      return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
+  if (resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
+    const admitsOrder = (order: XenonPlannedOrder): boolean => {
+      if (order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol)) return true
+      return evaluateResolvedSessionReentryGate({
+        closedRoundTrips: resolvedClosedRoundTrips,
+        symbol: order.symbol,
+        side: order.side,
+        evaluatedAt: reentryCutoffAt,
+        evaluatedMinute: minute,
+        policy: defaultSessionReentryPolicy,
+      }).admitted
     }
-    const closedRoundTrips = resolved.success
-    if (closedRoundTrips.length > 0) {
-      const admitsOrder = (order: XenonPlannedOrder): boolean => {
-        if (order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol)) return true
-        const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === order.symbol)
-        if (symbolTrips.length === 0) return true
-        const useEvaluatedAt = symbolTrips.some((trip) => trip.closedAt !== undefined)
-        const useEvaluatedMinute = !useEvaluatedAt && symbolTrips.some((trip) => trip.closedMinute !== undefined)
-        return evaluateSessionReentryGate({
-          symbol: order.symbol,
-          side: order.side,
-          ...(useEvaluatedAt ? { evaluatedAt: cutoffAt } : {}),
-          ...(useEvaluatedMinute ? { evaluatedMinute: minute } : {}),
-          closedRoundTrips,
-          policy: defaultSessionReentryPolicy,
-        }).admitted
-      }
-      fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
-      orders = orders.filter(admitsOrder)
-    }
+    fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
+    orders = orders.filter(admitsOrder)
   }
 
   const signalMetrics = planner.exportSignalMetrics()
