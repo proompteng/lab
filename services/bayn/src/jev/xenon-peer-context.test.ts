@@ -3,6 +3,14 @@ import { Result } from 'effect'
 
 import { candidateJevProtocolV59Document, v59EquityPolicyHash, v60EquityPolicyHash } from './protocol'
 import { SINGLE_STAGE_MAX_STATE_BYTES } from './single-stage-kernel'
+import { ownJevObservation } from './observation'
+import { utcInstantFromEpochMillis } from '../time'
+import { JevBatchPlanVersion, JevCandidatePlanStatus } from './batch'
+import {
+  prepareJevTradingSignalBatch,
+  reproduceJevTradingSignalBatch,
+  xenonV59RequestFromObservation,
+} from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
@@ -22,8 +30,15 @@ import {
   sampleXenonChart,
   xenonTestSession,
 } from './xenon-observed.test-support'
-import { UNAVAILABLE_PEER_CONTEXT, peerContextForCandidate, type XenonPeerContext } from './xenon-peer-context'
 import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
+import {
+  UNAVAILABLE_PEER_CONTEXT,
+  buildPeerContextIndex,
+  peerContextForCandidate,
+  peerContextFromIndex,
+  type XenonPeerContext,
+} from './xenon-peer-context'
+import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 const { openAt: sessionOpenAt, openMs, at } = xenonTestSession
 const START_MIN = 150
@@ -501,5 +516,239 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
     expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+  })
+})
+
+describe('xenon-peer-context causal index parity and cache safety', () => {
+  const buildRollingV60Observation = () => {
+    const minute = 180
+    const retFor = (symbol: string) =>
+      symbol === 'AMD'
+        ? 95
+        : symbol === 'MSFT'
+          ? 85
+          : symbol === 'QQQ'
+            ? 35
+            : symbol === 'NVDA'
+              ? 88
+              : symbol === 'AVGO'
+                ? 82
+                : 15
+    const {
+      owned: { payload },
+      protocol,
+      observedAt,
+    } = makeObservedEntryFixture({
+      minute,
+      retFor,
+      shortAllowed: true,
+      transformQuote: (quote, close) => ({
+        ...quote,
+        bidPrice: close - 0.01,
+        askPrice: close + 0.01,
+        bidSize: 500,
+        askSize: 700,
+      }),
+    })
+    const expiresAt = utcInstantFromEpochMillis(Date.parse(observedAt) + protocol.inferenceValidityMs)
+    return { payload, expiresAt, minute, observedAt }
+  }
+
+  test('indexed lookup matches peerContextForCandidate identically across symbols, sides, and edge cases', () => {
+    const fullBars = [
+      ...seriesFromLogSteps('NVDA', buildTrendSteps(90, { oscAmpBps: 12, oscPeriod: 'alt', tailStepBps: 3 })),
+      ...seriesFromLogSteps('SMH', buildTrendSteps(15, { oscAmpBps: 8, oscPeriod: 'pair', tailStepBps: 2 })),
+      ...seriesFromLogSteps('AMD', buildTrendSteps(18, { oscAmpBps: 8, oscPeriod: 'pair', tailStepBps: 2 })),
+      ...seriesFromLogSteps('AVGO', buildTrendSteps(12, { oscAmpBps: 8, oscPeriod: 'pair', tailStepBps: 2 })),
+      ...seriesFromLogSteps('QQQ', buildTrendSteps(14, { oscAmpBps: 7, oscPeriod: 'pair', tailStepBps: 2 })),
+      ...seriesFromLogSteps('SPY', buildTrendSteps(10, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
+      ...seriesFromLogSteps('IWM', buildTrendSteps(8, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 1 })),
+      ...seriesFromLogSteps('MSFT', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
+    ]
+    const toPeerBars = (bars: readonly TestBar[]) =>
+      bars.map((b) => ({
+        ...b,
+        ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
+        marketSession: b.marketSession ?? 'regular',
+      }))
+    const cutoff = new Date(OBSERVED_AT_MS).toISOString()
+    const later = cutoff.replace('Z', '000001Z')
+
+    const scenarios: readonly {
+      readonly name: string
+      readonly bars: readonly TestBar[]
+      readonly eligibleSymbols?: readonly string[]
+      readonly excludedSymbols?: ReadonlySet<string>
+      readonly windowEndMs?: number
+      readonly observedAtMs?: number
+    }[] = [
+      { name: 'full', bars: fullBars },
+      { name: 'missing-spy', bars: fullBars.filter((b) => b.symbol !== 'SPY') },
+      {
+        name: 'sparse',
+        bars: fullBars.filter((b) => b.symbol === 'NVDA' || b.symbol === 'SMH' || b.symbol === 'MSFT'),
+      },
+      {
+        name: 'stale-peer',
+        bars: fullBars.filter((b) => !(b.symbol === 'SMH' && b.eventAt === at(END_MIN))),
+      },
+      { name: 'excluded-peers', bars: fullBars, excludedSymbols: new Set(['AMD', 'AVGO', 'SPY']) },
+      {
+        name: 'dup-peer-inside',
+        bars: [...fullBars, { symbol: 'SMH', eventAt: at(END_MIN), close: 999, final: true }],
+      },
+      {
+        name: 'dup-peer-outside',
+        bars: [
+          ...fullBars,
+          { symbol: 'SPY', eventAt: at(START_MIN - 1), close: 100, final: true },
+          { symbol: 'SPY', eventAt: at(START_MIN - 1), close: 101, final: true },
+        ],
+      },
+      {
+        name: 'dup-candidate-inside',
+        bars: [...fullBars, { symbol: 'NVDA', eventAt: at(END_MIN), close: 999, final: true }],
+      },
+      {
+        name: 'non-final-and-non-regular',
+        bars: fullBars.map((b) =>
+          b.symbol === 'AVGO' && b.eventAt === at(END_MIN)
+            ? { ...b, final: false }
+            : b.symbol === 'IWM' && b.eventAt === at(END_MIN)
+              ? { ...b, marketSession: 'pre' }
+              : b,
+        ),
+      },
+      {
+        name: 'future-1ns-spy',
+        bars: fullBars.map((b) => (b.symbol === 'SPY' && b.eventAt === at(END_MIN) ? { ...b, ingestedAt: later } : b)),
+      },
+      {
+        name: 'future-1ns-cand',
+        bars: fullBars.map((b) => (b.symbol === 'NVDA' && b.eventAt === at(END_MIN) ? { ...b, ingestedAt: later } : b)),
+      },
+      { name: 'misaligned-window', bars: fullBars, windowEndMs: WINDOW_END_MS + 60_000 },
+      { name: 'future-cutoff', bars: fullBars, observedAtMs: WINDOW_END_MS - 1 },
+    ]
+
+    const testCandidates = [...ELIGIBLE_UNIVERSE, 'FAKE_UNCLUSTERED'] as const
+    for (const scenario of scenarios) {
+      const common = {
+        sessionOpenAt,
+        windowEndMs: scenario.windowEndMs ?? WINDOW_END_MS,
+        observedAt: new Date(scenario.observedAtMs ?? OBSERVED_AT_MS).toISOString(),
+        startMinute: START_MIN,
+        endMinute: END_MIN,
+        eligibleSymbols: scenario.eligibleSymbols ?? ELIGIBLE_UNIVERSE,
+        ...(scenario.excludedSymbols === undefined ? {} : { excludedSymbols: scenario.excludedSymbols }),
+        bars: toPeerBars(scenario.bars),
+      }
+      const index = buildPeerContextIndex(common)
+      for (const sym of testCandidates) {
+        for (const side of ['LONG', 'SHORT'] as const) {
+          const direct = peerContextForCandidate({ ...common, candidateSymbol: sym, side })
+          const indexed = peerContextFromIndex(index, sym, side)
+          expect(indexed).toEqual(direct)
+        }
+      }
+    }
+
+    // Outside-window duplicate must not corrupt SPY
+    const outsideDup = scenarios.find((s) => s.name === 'dup-peer-outside')!
+    const outsideIdx = buildPeerContextIndex({
+      sessionOpenAt,
+      windowEndMs: WINDOW_END_MS,
+      observedAt: cutoff,
+      startMinute: START_MIN,
+      endMinute: END_MIN,
+      eligibleSymbols: ELIGIBLE_UNIVERSE,
+      bars: toPeerBars(outsideDup.bars),
+    })
+    expect(peerContextFromIndex(outsideIdx, 'NVDA', 'LONG').coverage).toBe('FULL')
+  })
+
+  test('V60 observed rolling batch warm and cold runs produce identical batchId, hashes, and wire bodies', () => {
+    const { payload, expiresAt } = buildRollingV60Observation()
+    const options = { featureFlags: OBSERVED_ON_FLAGS }
+    const warmOwned = Result.getOrThrow(ownJevObservation(payload))
+    const warmFirst = Result.getOrThrow(
+      prepareJevTradingSignalBatch(warmOwned, expiresAt, JevBatchPlanVersion.V8, options),
+    )
+    const warmSecond = Result.getOrThrow(
+      prepareJevTradingSignalBatch(warmOwned, expiresAt, JevBatchPlanVersion.V8, options),
+    )
+    const coldOwned = Result.getOrThrow(ownJevObservation(structuredClone(payload)))
+    const cold = Result.getOrThrow(prepareJevTradingSignalBatch(coldOwned, expiresAt, JevBatchPlanVersion.V8, options))
+
+    expect(warmSecond.plan.batchId).toBe(warmFirst.plan.batchId)
+    expect(cold.plan.batchId).toBe(warmFirst.plan.batchId)
+    expect(cold.plan.candidates).toEqual(warmFirst.plan.candidates)
+
+    const requestedWarm = warmFirst.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    const requestedCold = cold.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(requestedWarm.length).toBeGreaterThan(0)
+    expect(requestedCold.length).toBe(requestedWarm.length)
+
+    for (let i = 0; i < requestedWarm.length; i++) {
+      const rw = requestedWarm[i]!
+      const rc = requestedCold[i]!
+      expect(rc.request.requestId).toBe(rw.request.requestId)
+      expect(rc.request.requestHash).toBe(rw.request.requestHash)
+      const builtWarm = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(rw.request.request))
+      const builtCold = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(rc.request.request))
+      expect(builtCold.chartHash).toBe(builtWarm.chartHash)
+      expect(builtCold.jevRequestHash).toBe(builtWarm.jevRequestHash)
+      expect(JSON.stringify(builtCold.jevRequest)).toBe(JSON.stringify(builtWarm.jevRequest))
+      expect(builtCold.jevRequest.state).toEqual(builtWarm.jevRequest.state)
+    }
+
+    const reproduced = Result.getOrThrow(reproduceJevTradingSignalBatch(structuredClone(payload), cold.plan, options))
+    expect(reproduced.batchId).toBe(cold.plan.batchId)
+  })
+
+  test('mutable non-frozen snapshots never hit stale bar or peerContext caches', () => {
+    const { payload, minute, observedAt } = buildRollingV60Observation()
+    const owned = Result.getOrThrow(ownJevObservation(payload))
+    const mutableSnapshot = structuredClone(owned.verified.snapshot) as unknown as {
+      manifest: typeof owned.verified.snapshot.manifest
+      bars: Array<Record<string, unknown>>
+      trades: typeof owned.verified.snapshot.trades
+      latestQuotes: typeof owned.verified.snapshot.latestQuotes
+    }
+    const mutableObs = {
+      ...owned.verified,
+      snapshot: mutableSnapshot as unknown as typeof owned.verified.snapshot,
+    }
+    const flags = OBSERVED_ON_FLAGS
+    const initialContexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(mutableObs, { graceMinutes: 2, featureFlags: flags }),
+    )
+    expect(initialContexts.length).toBeGreaterThan(0)
+    const initialInput = Result.getOrThrow(xenonV59RequestFromObservation(mutableObs, initialContexts[0]!))
+    const initialBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(initialInput.input))
+    const initialState = initialBuilt.jevRequest.state as {
+      readonly candidate?: { readonly peerContext?: XenonPeerContext }
+    }
+    expect(initialState.candidate?.peerContext?.coverage).toBe('FULL')
+
+    // Mutate SPY endMinute bar ingestedAt to observedAt + 1ns -> must drop coverage from FULL to SPARSE
+    const later = observedAt.replace('Z', '000001Z')
+    const spyEndBar = mutableSnapshot.bars.find((b) => b['symbol'] === 'SPY' && b['eventAt'] === at(minute))!
+    spyEndBar['ingestedAt'] = later
+    const afterSpyMut = Result.getOrThrow(xenonV59RequestFromObservation(mutableObs, initialContexts[0]!))
+    const afterSpyBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(afterSpyMut.input))
+    const afterSpyState = afterSpyBuilt.jevRequest.state as {
+      readonly candidate?: { readonly peerContext?: XenonPeerContext }
+    }
+    expect(afterSpyState.candidate?.peerContext?.coverage).toBe('SPARSE')
+
+    // Duplicate a bar in place -> xenonEntryOrdersWithFeatures must fail closed (no stale bar cache)
+    const candBar = mutableSnapshot.bars.find(
+      (b) => b['symbol'] === initialContexts[0]!.order.symbol && b['eventAt'] === at(minute),
+    )!
+    mutableSnapshot.bars.push({ ...candBar })
+    expect(Result.isFailure(xenonEntryOrdersWithFeatures(mutableObs, { graceMinutes: 2, featureFlags: flags }))).toBe(
+      true,
+    )
   })
 })

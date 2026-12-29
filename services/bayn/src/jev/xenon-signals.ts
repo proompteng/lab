@@ -4,6 +4,7 @@ import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
 import type { Fill, Order } from '../execution/contracts'
+import { isFrozenEvidence } from '../immutable-evidence'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -196,10 +197,79 @@ const rawSignalValueForOrder = (
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
 
+type IndexedXenonBarsResult = Result.Result<ReadonlyMap<string, ReadonlyMap<number, Bar>>, JevContractError>
+// Strictly gated on isFrozenEvidence(snapshot) so mutable snapshots never reuse cached bar maps.
+const frozenXenonBarsCache = new WeakMap<object, Map<string, IndexedXenonBarsResult>>()
+
 const parseUtcNanos = (value: string): bigint | null => {
   if (!isUtcSourceTimestamp(value)) return null
   if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
   return intradayInstantNanos(value)
+}
+
+const indexXenonBarsBySymbol = (
+  snapshot: XenonObservation['snapshot'],
+  open: number,
+  openNanos: bigint,
+  minute: number,
+  observedRankingEnabled: boolean,
+  reentryCutoffAt: string,
+  cutoffNanos: bigint | null,
+): IndexedXenonBarsResult => {
+  const frozen = isFrozenEvidence(snapshot)
+  const cacheKey = `${open}|${minute}|${observedRankingEnabled ? reentryCutoffAt : 'legacy'}`
+  if (frozen) {
+    const cached = frozenXenonBarsCache.get(snapshot)?.get(cacheKey)
+    if (cached !== undefined) return cached
+  }
+
+  const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
+  // Dedup repeated eventAt strings within this single scan only (GC'd on return).
+  const eventMinuteByString = new Map<string, number | null>()
+  let result: IndexedXenonBarsResult | undefined
+
+  for (const bar of snapshot.bars) {
+    const byMinute = bySymbol.get(bar.symbol)
+    if (byMinute === undefined || !bar.final) continue
+    if (observedRankingEnabled && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    let index = eventMinuteByString.get(bar.eventAt)
+    if (index === undefined) {
+      const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
+      if (
+        !Number.isInteger(parsedIndex) ||
+        parsedIndex < 0 ||
+        parsedIndex > minute ||
+        // Date.parse truncates sub-millisecond fractions. Observed ranking requires an exact minute boundary.
+        (observedRankingEnabled && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n)
+      ) {
+        index = null
+      } else {
+        index = parsedIndex
+      }
+      eventMinuteByString.set(bar.eventAt, index)
+    }
+    if (index === null) continue
+    if (observedRankingEnabled && bar.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > cutoffNanos!) continue
+    }
+    if (byMinute.has(index)) {
+      result = invalid('Duplicate Xenon bar for the same symbol and minute')
+      break
+    }
+    byMinute.set(index, bar)
+  }
+
+  const finalResult: IndexedXenonBarsResult = result ?? Result.succeed(bySymbol)
+  if (frozen) {
+    let byKey = frozenXenonBarsCache.get(snapshot)
+    if (byKey === undefined) {
+      byKey = new Map()
+      frozenXenonBarsCache.set(snapshot, byKey)
+    }
+    byKey.set(cacheKey, finalResult)
+  }
+  return finalResult
 }
 
 const extractObservedQuote = (
@@ -392,13 +462,7 @@ export const xenonDecisionWindow = (
 }
 
 const evaluateXenonPlan = (
-  {
-    snapshot: { manifest, bars, latestQuotes },
-    portfolio,
-    xenonHistory,
-    xenonFilledSymbols = [],
-    protocol,
-  }: XenonObservation,
+  observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<
   {
@@ -410,6 +474,14 @@ const evaluateXenonPlan = (
   },
   JevContractError
 > => {
+  const {
+    snapshot,
+    snapshot: { manifest, latestQuotes },
+    portfolio,
+    xenonHistory,
+    xenonFilledSymbols = [],
+    protocol,
+  } = observation
   const graceMinutes: XenonGraceMinutes = options?.graceMinutes ?? 0
   const { sessionDate } = manifest
   const window = xenonDecisionWindow(manifest, protocol, graceMinutes)
@@ -517,22 +589,17 @@ const evaluateXenonPlan = (
     return invalid('Invalid cutoff timestamp for Xenon observed ranking')
   }
   const openNanos = BigInt(open) * 1_000_000n
-  const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
-  for (const bar of bars) {
-    const byMinute = bySymbol.get(bar.symbol)
-    if (byMinute === undefined || !bar.final) continue
-    if (observedRankingEnabled && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
-    if (observedRankingEnabled && bar.ingestedAt !== undefined) {
-      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
-      if (ingestedNanos === null || ingestedNanos > cutoffNanos!) continue
-    }
-    const index = (Date.parse(bar.eventAt) - open) / 60_000
-    if (!Number.isInteger(index) || index < 0 || index > minute) continue
-    // Date.parse truncates sub-millisecond fractions. Observed ranking requires an exact minute boundary.
-    if (observedRankingEnabled && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(index) * 60_000_000_000n) continue
-    if (byMinute.has(index)) return invalid('Duplicate Xenon bar for the same symbol and minute')
-    byMinute.set(index, bar)
-  }
+  const indexedBars = indexXenonBarsBySymbol(
+    snapshot,
+    open,
+    openNanos,
+    minute,
+    observedRankingEnabled,
+    reentryCutoffAt,
+    cutoffNanos,
+  )
+  if (Result.isFailure(indexedBars)) return Result.fail(indexedBars.failure)
+  const bySymbol = indexedBars.success
   const rows = [...bySymbol.values()]
   const valid = (m: number) => rows.map((row) => row.has(m))
   const closes = (m: number) => rows.map((row) => row.get(m)?.close ?? null)

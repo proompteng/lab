@@ -30,7 +30,7 @@ import {
   observedMarketForCandidate,
   type ObservedMarketQuoteInput,
 } from './xenon-observed-market'
-import { peerContextForCandidate } from './xenon-peer-context'
+import { buildPeerContextIndex, peerContextFromIndex, type PeerContextIndex } from './xenon-peer-context'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
@@ -53,6 +53,7 @@ import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
 import { marketHistoryMinutes } from '../market-data/history'
 import { utcInstantFromEpochMillis } from '../time'
 import { createInternalFlag } from '../internal-brand'
+import { isFrozenEvidence } from '../immutable-evidence'
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
@@ -149,6 +150,7 @@ interface SnapshotSignalIndex {
   readonly manifestRef: StrategyMarketSnapshot['manifest']
   readonly symbols: ReadonlySet<string>
   readonly exclusionsBySymbol: ReadonlyMap<string, SnapshotCandidateExclusion>
+  readonly excludedSymbolSet: ReadonlySet<string>
   readonly featuresBySymbol: ReadonlyMap<string, SnapshotFeature>
   readonly technicalBySymbol: ReadonlyMap<string, SnapshotTechnicalFeature>
   readonly rangeStartMs: number
@@ -157,6 +159,13 @@ interface SnapshotSignalIndex {
   barsBySymbol: ReadonlyMap<string, SymbolBarSeries> | undefined
   latestTradeBySymbol: ReadonlyMap<string, SnapshotTrade> | undefined
   webullBarsResult: Result.Result<ReadonlyMap<string, ObservedWebullBar> | null, JevContractError> | undefined
+  equityMacroContextResult:
+    | Result.Result<
+        Result.Result.Success<ReturnType<typeof equityMacroContext>>,
+        JevContractError | Result.Result.Failure<ReturnType<typeof signalPriceMicros>>
+      >
+    | undefined
+  peerContextIndexes: Map<string, PeerContextIndex | null> | undefined
 }
 
 // Pure read-time memoization cache keyed by already-frozen StrategyMarketSnapshot references.
@@ -187,6 +196,7 @@ const buildSnapshotSignalIndex = (snapshot: StrategyMarketSnapshot): SnapshotSig
     manifestRef: manifest,
     symbols,
     exclusionsBySymbol,
+    excludedSymbolSet: new Set(exclusionsBySymbol.keys()),
     featuresBySymbol,
     technicalBySymbol,
     rangeStartMs: Date.parse(manifest.rangeStartAt),
@@ -195,6 +205,8 @@ const buildSnapshotSignalIndex = (snapshot: StrategyMarketSnapshot): SnapshotSig
     barsBySymbol: undefined,
     latestTradeBySymbol: undefined,
     webullBarsResult: undefined,
+    equityMacroContextResult: undefined,
+    peerContextIndexes: undefined,
   }
 }
 
@@ -255,6 +267,8 @@ const indexedLatestTrades = (
 }
 
 const signalIndexFor = (snapshot: StrategyMarketSnapshot): SnapshotSignalIndex => {
+  // Only memoize across calls for deeply frozen immutable snapshots.
+  if (!isFrozenEvidence(snapshot)) return buildSnapshotSignalIndex(snapshot)
   const cached = snapshotSignalIndexes.get(snapshot)
   if (
     cached !== undefined &&
@@ -269,6 +283,60 @@ const signalIndexFor = (snapshot: StrategyMarketSnapshot): SnapshotSignalIndex =
   const built = buildSnapshotSignalIndex(snapshot)
   snapshotSignalIndexes.set(snapshot, built)
   return built
+}
+
+const indexedEquityMacroContext = (snapshot: StrategyMarketSnapshot, index: SnapshotSignalIndex) => {
+  if (index.equityMacroContextResult !== undefined) return index.equityMacroContextResult
+  const computed = Result.gen(function* () {
+    const spyBars = yield* Result.all(
+      (indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? []).map((bar) =>
+        signalPriceMicros(bar.close, 'SPY close').pipe(
+          Result.map((close) => ({
+            symbol: bar.symbol,
+            barStartAt: bar.eventAt,
+            closePriceMicros: close.toString(),
+          })),
+        ),
+      ),
+    )
+    return yield* equityMacroContext(spyBars, snapshot.manifest.observedAt)
+  })
+  index.equityMacroContextResult = computed
+  return computed
+}
+
+const indexedPeerContext = (
+  snapshot: StrategyMarketSnapshot,
+  index: SnapshotSignalIndex,
+  params: {
+    readonly candidateSymbol: string
+    readonly side: 'LONG' | 'SHORT'
+    readonly sessionOpenAt: string
+    readonly startMinute: number
+    readonly endMinute: number
+  },
+) => {
+  let indexes = index.peerContextIndexes
+  if (indexes === undefined) {
+    indexes = new Map()
+    index.peerContextIndexes = indexes
+  }
+  const key = `${params.sessionOpenAt}|${params.startMinute}|${params.endMinute}`
+  let peerIndex = indexes.get(key)
+  if (peerIndex === undefined && !indexes.has(key)) {
+    peerIndex = buildPeerContextIndex({
+      sessionOpenAt: params.sessionOpenAt,
+      windowEndMs: index.rangeEndMs,
+      observedAt: snapshot.manifest.observedAt,
+      startMinute: params.startMinute,
+      endMinute: params.endMinute,
+      eligibleSymbols: snapshot.manifest.symbols,
+      excludedSymbols: index.excludedSymbolSet,
+      bars: snapshot.bars,
+    })
+    indexes.set(key, peerIndex)
+  }
+  return peerContextFromIndex(peerIndex ?? null, params.candidateSymbol, params.side)
 }
 
 const indexedWebullEntryContext = (snapshot: StrategyMarketSnapshot, index: SnapshotSignalIndex, symbol: string) => {
@@ -804,22 +872,7 @@ export const jevTradingSignalRequestMaterial = (
           }
         : undefined
     const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
-    const macro = composite
-      ? yield* equityMacroContext(
-          yield* Result.all(
-            (indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? []).map((bar) =>
-              signalPriceMicros(bar.close, 'SPY close').pipe(
-                Result.map((close) => ({
-                  symbol: bar.symbol,
-                  barStartAt: bar.eventAt,
-                  closePriceMicros: close.toString(),
-                })),
-              ),
-            ),
-          ),
-          snapshot.manifest.observedAt,
-        )
-      : undefined
+    const macro = composite ? yield* indexedEquityMacroContext(snapshot, index) : undefined
     return {
       ...(selectionPolicy === null
         ? { schemaVersion: 'bayn.entry-inference-input.v8' }
@@ -1269,11 +1322,14 @@ const buildXenonV59CandidateContext = (
     const openMs = Date.parse(regularSession.openAt)
     const openNanos = ctx.observedRanking === true ? intradayInstantNanos(regularSession.openAt) : 0n
     const observedAtNanos = ctx.observedRanking === true ? intradayInstantNanos(snapshot.manifest.observedAt) : 0n
-    const symbolBars = indexedBarsBySymbol(snapshot, index).get(ctx.order.symbol)?.bars ?? []
+    const series = indexedBarsBySymbol(snapshot, index).get(ctx.order.symbol)
+    const symbolBars = series?.bars ?? []
+    const symbolEventMs = series?.eventMs ?? []
     const byMinute = new Map<number, (typeof symbolBars)[number]>()
-    for (const bar of symbolBars) {
+    for (let i = 0; i < symbolBars.length; i++) {
+      const bar = symbolBars[i]!
       if (!bar.final) continue
-      const minuteIndex = (Date.parse(bar.eventAt) - openMs) / 60_000
+      const minuteIndex = (symbolEventMs[i]! - openMs) / 60_000
       if (!Number.isInteger(minuteIndex) || minuteIndex < 0 || minuteIndex > ctx.signalMinute) continue
       if (ctx.observedRanking === true) {
         if (
@@ -1391,17 +1447,12 @@ const buildXenonV59CandidateContext = (
         : undefined
     const peerContext =
       ctx.observedRanking === true
-        ? peerContextForCandidate({
+        ? indexedPeerContext(snapshot, index, {
             candidateSymbol: ctx.order.symbol,
             side: ctx.order.side,
             sessionOpenAt: regularSession.openAt,
-            windowEndMs: index.rangeEndMs,
-            observedAt: snapshot.manifest.observedAt,
             startMinute: ctx.signalLookbackStartMinute,
             endMinute: ctx.signalMinute,
-            eligibleSymbols: snapshot.manifest.symbols,
-            excludedSymbols: new Set(index.exclusionsBySymbol.keys()),
-            bars: snapshot.bars,
           })
         : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
@@ -1445,10 +1496,12 @@ const xenonV59RequestForSymbol = (
   symbol: string,
   mode: XenonV59PlanningMode = 'live',
   options?: JevTradingSignalOptions,
-) =>
-  (mode === 'legacy'
-    ? Result.succeed<XenonSignalOptions>({ graceMinutes: 2 })
-    : resolveXenonV59LiveSignalOptions(observation, undefined, options)
+) => {
+  const index = signalIndexFor(observation.snapshot)
+  return (
+    mode === 'legacy'
+      ? Result.succeed<XenonSignalOptions>({ graceMinutes: 2 })
+      : resolveXenonV59LiveSignalOptions(observation, index, options)
   ).pipe(
     Result.flatMap((xenonOptions) =>
       xenonEntryOrdersWithFeatures(
@@ -1472,9 +1525,10 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return xenonV59RequestFromObservation(observation, ctx)
+      return xenonV59RequestFromObservation(observation, ctx, index)
     }),
   )
+}
 
 export const makeJevTradingSignalRequest = (input: unknown, symbol: string, options?: JevTradingSignalOptions) =>
   reproduceJevCandidateObservation(input).pipe(
