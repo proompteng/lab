@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
+import { CandidateObservationStore } from '../observe-composition/candidate-observation'
+import { loadNativeEntryObservation } from './runtime'
 
 import { OrderSide, type Fill } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
@@ -7,7 +9,8 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { TechnicalReadiness } from '../market-data/features/technical-contract'
 import type { IntradayBar } from '../market-data/intraday/model'
 import { quantityScale } from '../quantity'
-import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
+import { JevCandidatePlanStatus, JevEntryExclusion, prepareJevBatchPlan } from './batch'
+import { prepareJevEvaluationRequest } from './evidence'
 import { decideJevEntry } from './decision'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
@@ -33,6 +36,7 @@ import {
   prepareObservedBatchRequests,
   requestedCandidateSymbols,
   xenonTestSession,
+  type RawFixtureQuote,
 } from './xenon-observed.test-support'
 import {
   buildBatchResultForFixture,
@@ -639,7 +643,6 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     // AMD has only 3 bars (150, 165, 180) with same +80bp return as complete-bar NVDA.
     // Give NVDA a gentle zigzag so its true pathEfficiency is ~0.75 (effFactor = 0.875).
     // A 3-bar AMD would falsely get pathEfficiency = 1.0 (effFactor = 1.0) and beat NVDA!
-    // With sparse gating, AMD gets pathEfficiency = null (neutral 0.5 -> effFactor = 0.75) and loses to NVDA.
     const zigzagOverrides: { symbol: string; minute: number; close: number }[] = []
     for (let t = 151; t < 180; t++) {
       const base = 100 * (1 + (80 * (t - 150)) / 30 / 10_000)
@@ -660,6 +663,23 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
     expect(res.map((c) => c.order.symbol)).toEqual(['NVDA', 'MSFT', 'QQQ'])
+  })
+
+  test('zero-volume bars cannot make up a path or provide a return endpoint', () => {
+    const observation = makeObservation({
+      minute: 45,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 40, IWM: 35, AMD: 120, NVDA: 110, MRVL: 95, MSFT: 85, META: 75 },
+      barVolumeOverrides: [
+        { symbol: 'QQQ', minute: 45, volume: 0 },
+        { symbol: 'AMD', minute: 15, volume: 0 },
+        ...Array.from({ length: 16 }, (_, i) => ({ symbol: 'NVDA', minute: 16 + i, volume: 0 })),
+        { symbol: 'MSFT', minute: 45, volume: 0 },
+      ],
+    })
+    const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(observation, { featureFlags: OBSERVED_ON_FLAGS }))
+    expect(contexts.map((c) => c.order.symbol)).toEqual(['MRVL', 'META', 'IWM'])
+    expect(contexts[0]?.rqBps).toBeCloseTo(35, 6)
   })
 
   test('fails closed per symbol on malformed bar price/volume and ignores sub-millisecond non-boundary bars', () => {
@@ -1122,6 +1142,188 @@ const LONG_LEADER_RET_FOR = (symbol: string) =>
 describe('observed P2 peer replacement end-to-end through Jev', () => {
   const shortRetFor = (symbol: string) => -LONG_LEADER_RET_FOR(symbol)
 
+  const observedOptions = { featureFlags: OBSERVED_ON_FLAGS }
+  const peerReturns: Readonly<Record<string, number>> = { QQQ: 35, IWM: 30, AMD: 110, MRVL: 95, META: 85, TSLA: 80 }
+  const tighterQqq = (quote: RawFixtureQuote, close: number) => {
+    const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+    return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+  }
+
+  for (const side of ['LONG', 'SHORT'] as const) {
+    const sign = side === 'LONG' ? 1 : -1
+
+    test(`revalidates tight ${side} quotes against actual trades before the Jev cut and replays the replacements`, async () => {
+      const fixture = makeObservedEntryFixture({
+        minute: 45,
+        retFor: (symbol) => sign * (peerReturns[symbol] ?? 5),
+        tradePrice: (symbol, _, close) => (['AMD', 'META', 'QQQ'].includes(symbol) ? close * 1.01 : close),
+      })
+      const batch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS)
+      expect(batch.plan.candidates.map((c) => c.symbol)).toEqual([...v52CandidateSymbols])
+      expect(batch.calledSymbols.toSorted()).toEqual(['IWM', 'MRVL', 'TSLA'])
+      for (const request of batch.requestsBySymbol.values()) {
+        expect(request.state.candidate).toMatchObject({ direction: side })
+        expect(lintV59XenonJevRequest(request)).toEqual([])
+      }
+      const replay = Result.getOrThrow(
+        reproduceJevTradingSignalBatchEvidence(fixture.observation.payload, batch.evidence.batchPlan, observedOptions),
+      )
+      expect(replay.plan.batchId).toBe(batch.plan.batchId)
+      const decision = Result.getOrThrow(decideJevEntry(batch.evidence, observedOptions))
+      expect(decision.selectedSymbols).toEqual(['MRVL'])
+      expect(sign * decision.targetWeights['MRVL']!).toBeGreaterThan(0)
+    })
+
+    test(`keeps both ${side} core requests after the benchmark ETF fills and replays the continuation`, () => {
+      const returns: Readonly<Record<string, number>> = { QQQ: 35, IWM: -30, AMD: 110, MSFT: 80 }
+      const basket = (filled: boolean) =>
+        makeObservedEntryFixture({
+          minute: filled ? 46 : 45,
+          retFor: (symbol) => sign * (returns[symbol] ?? 5),
+          transformQuote: tighterQqq,
+          ...(filled
+            ? {
+                heldPosition: { symbol: 'QQQ', side },
+                xenonFilledSymbols: ['QQQ'],
+                mutateShortEligibility: ({ QQQ: _held, ...others }) => others,
+              }
+            : {}),
+        })
+      const initial = prepareObservedBatchRequests(basket(false), observedOptions)
+      expect(initial.requestedSymbols).toEqual(['AMD', 'MSFT', 'QQQ'])
+      const continued = basket(true)
+      const batch = prepareObservedBatchRequests(continued, observedOptions)
+      expect(batch.requestedSymbols).toEqual(['AMD', 'MSFT'])
+      for (const { context } of batch.builtBySymbol.values()) expect(context.side).toBe(side)
+      const replay = Result.getOrThrow(
+        reproduceJevTradingSignalBatchEvidence(continued.observation.payload, batch.plan, observedOptions),
+      )
+      expect(replay.plan.batchId).toBe(batch.plan.batchId)
+    })
+
+    test(`checks ${side} grace drift at the refreshed price without moving the signal origin`, () => {
+      const refreshed = (symbol: string, price: number) => (symbol === 'AMD' ? price * (1 + sign * 0.003) : price)
+      const fixture = makeObservedEntryFixture({
+        minute: 46,
+        closeAtMinute: (symbol, t, origin) => {
+          const progress = Math.min(1, Math.max(0, (t - origin + 30) / 30))
+          const price = 100 + (sign * (peerReturns[symbol] ?? 5) * progress) / 100
+          return t > origin ? refreshed(symbol, price) : price
+        },
+        transformQuote: (quote, close) => {
+          const price = refreshed(quote.symbol, close)
+          return { ...quote, bidPrice: price - 0.01, askPrice: price + 0.01, bidSize: 500, askSize: 700 }
+        },
+        tradePrice: (symbol, _, close) => refreshed(symbol, close),
+      })
+      const batch = prepareObservedBatchRequests(fixture, observedOptions)
+      expect(batch.requestedSymbols).toEqual(['META', 'MRVL', 'QQQ'])
+      expect(batch.builtBySymbol.get('MRVL')?.context.side).toBe(side)
+    })
+
+    test(`compares the ${side} spread at the actual cent touches, including exactly 25bp`, () => {
+      for (const halfSpread of [0.03, 0.04]) {
+        const fixture = makeObservedEntryFixture({
+          minute: 45,
+          closeAtMinute: (symbol, t) => {
+            const elapsed = Math.max(0, t - 15)
+            if (symbol === 'AMD') return 24 - sign * 0.01 * (30 - elapsed)
+            const move = symbol === 'QQQ' ? 0.35 : symbol === 'IWM' ? 0.3 : symbol === 'MRVL' ? 0.45 : 0.05
+            return 100 + (sign * move * elapsed) / 30
+          },
+          transformQuote: (quote, close) => {
+            const half = quote.symbol === 'AMD' ? halfSpread : 0.01
+            return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 800, askSize: 900 }
+          },
+        })
+        expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([
+          halfSpread === 0.03 ? 'AMD' : 'MRVL',
+          'QQQ',
+        ])
+      }
+    })
+
+    test(`every approved name can win its cluster and reach a signed ${side} Jev request`, () => {
+      const inCluster = (cluster: string) =>
+        v52CandidateSymbols.filter((s) => portfolioRiskClusterForSymbol(s) === cluster)
+      const semis = inCluster('SEMICONDUCTORS')
+      const megas = inCluster('MEGACAP_TECH')
+      const etfs = inCluster('BROAD_INDEX')
+      const requested = new Set<string>()
+      for (const [i, semi] of semis.entries()) {
+        const mega = megas[i % megas.length]!
+        const etf = etfs[i % etfs.length]!
+        const fixture = makeObservedEntryFixture({
+          minute: 45,
+          retFor: (symbol) => sign * (symbol === semi ? 110 : symbol === mega ? 95 : symbol === etf ? 40 : 15),
+        })
+        const batch = prepareObservedBatchRequests(fixture, observedOptions)
+        expect(batch.requestedSymbols).toEqual([semi, mega, etf].sort())
+        for (const [symbol, { context, jevRequest }] of batch.builtBySymbol) {
+          expect(jevRequest.state.candidate).toMatchObject({ direction: side })
+          expect(context.featureInputs.side).toBe(side)
+          expect(sign * context.featureInputs.rawSignalValue).toBeGreaterThan(0)
+          expect(context.featureInputs.observedMarket).toBeDefined()
+          requested.add(symbol)
+        }
+      }
+      expect([...requested].sort()).toEqual([...v52CandidateSymbols])
+    }, 30_000)
+  }
+
+  test('does not promote a weaker name when no candidate can be priced', () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: LONG_LEADER_RET_FOR,
+      tradePrice: (_symbol, _minute, close) => close * 1.01,
+    })
+    expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([])
+  })
+
+  test('legacy reproduction cannot bypass observed P2 pricing even with a correctly sealed request', () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: (symbol) => (symbol === 'AMD' ? 110 : symbol === 'QQQ' || symbol === 'IWM' ? 12 : 5),
+      tradePrice: (symbol, _, close) => (symbol === 'AMD' ? close * 1.01 : close),
+    })
+    const { plan, requestedSymbols } = prepareObservedBatchRequests(fixture, observedOptions)
+    expect(requestedSymbols).toEqual([])
+    const { entryInput } = buildObservedCandidateRequest(fixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { batchId: _batchId, questionSetHash: _questionSetHash, candidates, ...binding } = plan
+    const { cycleId, authorityGenerationHash, snapshotId, observedAt, expiresAt } = binding
+    const request = Result.getOrThrow(
+      prepareJevEvaluationRequest(
+        {
+          schemaVersion: 'bayn.jev-evaluation-request.v3',
+          cycleId,
+          authorityGenerationHash,
+          snapshotId,
+          observedAt,
+          expiresAt,
+          symbol: 'AMD',
+        },
+        entryInput,
+      ),
+    )
+    const unfiltered = Result.getOrThrow(
+      prepareJevBatchPlan(
+        binding,
+        candidates
+          .filter((candidate) => candidate.status === JevCandidatePlanStatus.Excluded)
+          .map((candidate) =>
+            candidate.symbol === 'AMD'
+              ? { symbol: 'AMD', status: JevCandidatePlanStatus.Requested, request }
+              : candidate,
+          ),
+      ),
+    )
+    const payload = fixture.observation.payload
+    expect({
+      request: Result.isFailure(reproduceJevRequestFromObservation(request.request, payload, observedOptions)),
+      batch: Result.isFailure(reproduceJevTradingSignalBatchEvidence(payload, unfiltered.plan, observedOptions)),
+    }).toEqual({ request: true, batch: true })
+  })
+
   test('adverse LONG reentry promotes next qualifying cluster peer through Jev and replays identically', async () => {
     const fixture = makeObservedEntryFixture({ minute: 180, retFor: LONG_LEADER_RET_FOR })
     const lossFills = makeGrossWinNetLossFills({
@@ -1197,6 +1399,125 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     ])
   })
 
+  const observedIntake = async (
+    first: ReturnType<typeof makeObservedEntryFixture>,
+    refreshed = first,
+    options: JevTradingSignalOptions = observedOptions,
+  ) => {
+    const { cycleId, authorityGenerationHash, xenonHistory } = first.observation.payload
+    const events: (string | readonly string[])[] = []
+    const result = await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId,
+          authorityGenerationHash,
+          protocol: first.protocol,
+          portfolio: first.portfolio,
+          xenonHistory: xenonHistory!,
+        },
+        first.snapshot.manifest.rangeEndAt,
+        Effect.sync(() => {
+          events.push('snapshot')
+          return events.length === 1 ? first.snapshot : refreshed.snapshot
+        }),
+        (symbols) => {
+          events.push(symbols)
+          const facts = refreshed.observation.payload.equityShortEligibility
+          return Effect.succeed(
+            facts === undefined
+              ? undefined
+              : Object.fromEntries(Object.entries(facts).filter(([symbol]) => symbols.includes(symbol))),
+          )
+        },
+        undefined,
+        options,
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+      ),
+    )
+    const batch = prepareObservedBatchRequests({ ...refreshed, owned: result.source }, options)
+    return { events, batch, observation: result.observation.payload }
+  }
+
+  test('preflights only real SHORT alternatives, then reranks using refreshed pricing and confirmed borrow', async () => {
+    const inputs = {
+      minute: 45,
+      retFor: (symbol: string) =>
+        symbol === 'AMZN' ? 100 : symbol === 'NVDA' || symbol === 'AVGO' ? -105 : -(peerReturns[symbol] ?? 5),
+      sessionStoppedSides: [{ symbol: 'NVDA', side: 'SHORT' as const, stoppedAt: at(40) }],
+    }
+    const first = makeObservedEntryFixture(inputs)
+    const refreshed = makeObservedEntryFixture({
+      ...inputs,
+      tradePrice: (symbol, _, close) => (symbol === 'META' ? close * 1.01 : close),
+      mutateShortEligibility: (facts) => {
+        const updated = { ...facts }
+        delete updated['AMD']
+        updated['QQQ'] = { ...facts['QQQ']!, easyToBorrow: false }
+        return updated
+      },
+    })
+    const options: JevTradingSignalOptions = {
+      ...observedOptions,
+      sessionClosedRoundTrips: [{ symbol: 'AVGO', side: 'SHORT', netPnlMicros: '-25000000', closedAt: at(40) }],
+    }
+    const { events, batch, observation } = await observedIntake(first, refreshed, options)
+    expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+    expect(batch.requestedSymbols).toEqual(['IWM', 'MRVL', 'TSLA'])
+    const replay = Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(observation, batch.plan, options))
+    expect(replay.plan.batchId).toEqual(batch.plan.batchId)
+  })
+
+  test('confirms a contrary SHORT benchmark even when it vetoes every provisional order', async () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: (symbol) => (symbol === 'IWM' || symbol === 'QQQ' ? -30 : LONG_LEADER_RET_FOR(symbol)),
+    })
+    const { events, batch } = await observedIntake(fixture)
+    expect(events).toEqual(['snapshot', ['IWM', 'QQQ'], 'snapshot'])
+    expect(batch.requestedSymbols).toEqual([])
+  })
+
+  test('resolves a flat benchmark when only its SHORT side could still veto the request', async () => {
+    const fixture = (sign: 1 | -1, shortable: boolean) =>
+      makeObservedEntryFixture({
+        minute: 45,
+        retFor: (symbol) => (symbol === 'QQQ' ? 0 : sign * (peerReturns[symbol] ?? 5)),
+        transformQuote: tighterQqq,
+        sessionStoppedSides: [{ symbol: 'QQQ', side: 'LONG', stoppedAt: at(40) }],
+        mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable } }),
+      })
+    const veto = await observedIntake(fixture(1, true))
+    expect(veto.events).toEqual(['snapshot', ['QQQ'], 'snapshot'])
+    expect(veto.batch.requestedSymbols).toEqual([])
+    const fallback = await observedIntake(fixture(-1, false))
+    expect(fallback.events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+    expect(fallback.batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    for (const { context } of fallback.batch.builtBySymbol.values()) expect(context.side).toBe('SHORT')
+  })
+
+  test('a weak provisional ETF does not hide SHORT peers when only the alternate benchmark can be borrowed', async () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: (symbol) => (symbol === 'QQQ' ? -5 : -(peerReturns[symbol] ?? 5)),
+      mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable: false } }),
+    })
+    const { events, batch } = await observedIntake(fixture)
+    expect(batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+  })
+
+  test('does not read borrow eligibility on a LONG-only cut', async () => {
+    const fixture = makeObservedEntryFixture({ minute: 45, retFor: LONG_LEADER_RET_FOR })
+    const { events, batch } = await observedIntake(fixture)
+    expect(events).toEqual(['snapshot'])
+    expect(batch.requestedSymbols).toEqual(['AMD', 'MSFT', 'QQQ'])
+  })
+
   test('confirmed ineligible SHORT promotes peer while preflight remains undisqualified and final funding stays fail-closed', async () => {
     const prePreflight = makeObservedEntryFixture({
       minute: 180,
@@ -1204,7 +1525,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       omitShortEligibility: true,
     })
     const preOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(prePreflight.owned.verified, undefined, { featureFlags: OBSERVED_ON_FLAGS }),
+      resolveXenonV59LiveSignalOptions(prePreflight.owned.verified, undefined, observedOptions, 'preflight'),
     )
     const prePlanned = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(prePreflight.owned.verified, { ...preOpts, featureFlags: OBSERVED_ON_FLAGS }),
@@ -1215,6 +1536,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       ['QQQ', 'SHORT'],
     ])
     const preBatch = await buildBatchResultForFixture(prePreflight, OBSERVED_ON_FLAGS)
+    expect(preBatch.calledSymbols).toEqual([])
     const preDecision = Result.getOrThrow(decideJevEntry(preBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
     expect(preDecision.selectedSymbols).toEqual([])
 
