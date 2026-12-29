@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: talos-image-factory
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: talos-image-factory
+  template:
+    metadata:
+      labels:
+        app: talos-image-factory
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [turin, talos-192-168-1-85]
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [turin]
+      # Match the name used in the NUC's signed registry references.
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames: [registry]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: registry
+          restartPolicy: Always
+          image: registry:3.1.1@sha256:1be55279f18a2fe1a74edf2664cac61c1bea305b7b4642dab412e7affdcb3e33
+          env:
+            - name: REGISTRY_HTTP_ADDR
+              value: 127.0.0.1:5000
+            - name: OTEL_TRACES_EXPORTER
+              value: none
+          securityContext: &restricted
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            exec:
+              command: [wget, -q, -O, /dev/null, http://127.0.0.1:5000/v2/]
+            periodSeconds: 2
+            failureThreshold: 30
+          # Both listeners are loopback-only. The registry image includes wget.
+          readinessProbe:
+            exec:
+              command: [wget, -q, -O, /dev/null, http://127.0.0.1:5000/v2/, http://127.0.0.1:8080/readyz]
+            timeoutSeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 18Gi
+          volumeMounts:
+            - name: registry
+              mountPath: /var/lib/registry
+      containers:
+        - name: image-factory
+          image: ghcr.io/siderolabs/image-factory:v1.6.1@sha256:be57acadd96964fcea79704033d0223122a381531b45ec71823ab9ab1e39ec48
+          args: [--config=/etc/factory/config.yaml, --config=/etc/factory/worker.yaml]
+          securityContext: *restricted
+          resources:
+            requests:
+              cpu: "4"
+              memory: 8Gi
+            limits:
+              cpu: "32"
+              memory: 32Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/factory
+              readOnly: true
+            - name: signer
+              mountPath: /run/secrets
+              readOnly: true
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: factory-config
+        - name: signer
+          secret:
+            secretName: installer-signer
+            defaultMode: 0440
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: registry
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
