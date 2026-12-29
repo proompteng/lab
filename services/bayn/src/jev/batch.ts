@@ -3,7 +3,7 @@ import {
   hasBoxChartProtocol,
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
-  isJevProtocolV60,
+  isJevProtocolV60OrNewer,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
@@ -547,10 +547,11 @@ const hashJevBatchQuestionSet = (
   Result.gen(function* () {
     const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
     if (protocols.some(usesXenonJevSystemOneFilter)) {
-      const v60 = protocols.some(isJevProtocolV60)
-      if (!protocols.every((protocol) => usesXenonJevSystemOneFilter(protocol) && isJevProtocolV60(protocol) === v60))
+      const first = protocols[0]
+      if (first === undefined) return yield* invalid('Jev batch has no Xenon protocol')
+      if (!protocols.every((protocol) => usesXenonJevSystemOneFilter(protocol) && protocol.schemaVersion === first.schemaVersion))
         return yield* invalid('Jev batch mixes Xenon question sets')
-      return v60 ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
+      return isJevProtocolV60OrNewer(first) ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
     }
     const specifications = []
     for (const [index, candidate] of candidates.entries()) {

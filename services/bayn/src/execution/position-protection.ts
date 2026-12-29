@@ -5,7 +5,7 @@ import { compareCodePoint } from '../compare'
 import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import { JevPurpose } from '../jev/portfolio'
-import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
+import { be30CommandSymbol, JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -139,7 +139,9 @@ export const armedNativeProtectionRequiresStopCancellation = (
     armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
       ? armedStopLimitPriceMicros
       : BigInt(
-          portfolio.purpose === JevPurpose.Manage && portfolio.be30Command !== undefined
+          portfolio.purpose === JevPurpose.Manage &&
+            portfolio.be30Command !== undefined &&
+            be30CommandSymbol(portfolio.be30Command) === plan.levels.symbol
             ? portfolio.be30Command.stopLimitPriceMicros
             : plan.levels.stopLimitPriceMicros,
         )

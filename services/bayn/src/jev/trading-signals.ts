@@ -5,14 +5,14 @@ import {
   hasEquityShortProtocol,
   isJevProtocolV58,
   isJevProtocolV59,
-  isJevProtocolV60,
+  isJevProtocolV60OrNewer,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
@@ -1121,7 +1121,7 @@ export const resolveXenonV59LiveSignalOptions = (
       )
     }
 
-    const isV60 = isJevProtocolV60(protocol)
+    const isV60 = isJevProtocolV60OrNewer(protocol)
     const cooldownWindow =
       isV60 && hasPostStopCooldownProtocol(protocol) && portfolio.purpose === JevPurpose.Entry
         ? postStopCooldownWindowForProtocol(protocol, manifest.observedAt)
@@ -1233,7 +1233,7 @@ export const xenonV59RequestFromObservation = (
       ctx,
       wideRecovered,
       spreadBps,
-      isV60PaperXenonProtocol(observation.protocol),
+      isXenonV60LineagePaperProtocol(observation.protocol),
       observedQuote,
     )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
@@ -1646,7 +1646,7 @@ const batchFromObservation = (
       planVersion === JevBatchPlanVersion.V8 &&
       observation.portfolio.purpose === JevPurpose.Entry &&
       usesXenonJevSystemOneFilter(protocol)
-    const isV60 = isJevProtocolV60(protocol)
+    const isV60 = isJevProtocolV60OrNewer(protocol)
     const resolvedLiveOptions =
       xenonJevFilter && xenonMode !== 'legacy'
         ? yield* resolveXenonV59LiveSignalOptions(observation, index, options)
@@ -1924,7 +1924,7 @@ export const prepareJevTradingSignalBatch = (
       source,
     }
     const bindInputs =
-      isV60PaperXenonProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
+      isXenonV60LineagePaperProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
     preparedBatchInputs.attach(batch, bindInputs ? yield* signalInputsHash(options) : null)
     return Object.freeze(batch)
   })

@@ -7,6 +7,10 @@ import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { Result, Schema } from 'effect'
 
+import {
+  closeTrail50SessionHoldDynamicExitPolicy,
+  closeTrail50SessionHoldDynamicExitPolicyHash,
+} from '../execution/dynamic-exit-policy'
 import { BrokerEnvironment } from '../broker/identity'
 import { maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { ExecutionModelV6Schema } from '../execution-model-contract'
@@ -53,11 +57,13 @@ import { retainedMarketEntryJudgmentPolicy } from './retained-entry-questions'
 import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './short-entry-questions'
 import { stagedChartQuestionPolicy } from './staged-chart-questions'
 import {
+  be30BufferBps,
   v47EquityPolicyHash,
   v51CandidateSymbols,
   v51EntryCutoffMinutesBeforeClose,
   v51EquityPolicyHash,
   v51IntradayExecutionModel,
+  v51ProtectiveStopLimitSlippageBps,
   v52CandidateSymbols,
   v52EntryCutoffMinutesBeforeClose,
   v52EquityPolicyHash,
@@ -270,7 +276,24 @@ export const v60EquityPolicy = Object.freeze({
 })
 export const v60EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy))
 
-export const reconciledXenonEquityPolicyHashes = Object.freeze([v59EquityPolicyHash, v60EquityPolicyHash] as const)
+export const v61EquityPolicy = Object.freeze({
+  ...v60EquityPolicy,
+  schemaVersion: 'bayn.v61-equity-policy.v1' as const,
+  ratchet: closeTrail50SessionHoldDynamicExitPolicy.ratchet,
+  profitLock: Object.freeze({
+    policyHash: closeTrail50SessionHoldDynamicExitPolicyHash,
+    basis: 'completed-bar-close-net-of-stop-limit-and-costs.v1' as const,
+    bufferBps: be30BufferBps,
+    limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
+  }),
+})
+export const v61EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v61EquityPolicy))
+
+export const reconciledXenonEquityPolicyHashes = Object.freeze([
+  v59EquityPolicyHash,
+  v60EquityPolicyHash,
+  v61EquityPolicyHash,
+] as const)
 
 interface XenonPolicyIdentity {
   readonly schemaVersion: string
@@ -279,14 +302,17 @@ interface XenonPolicyIdentity {
 
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||
-  (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash)
+  (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash) ||
+  (protocol.schemaVersion === 'bayn.jev.protocol.v61' && protocol.equityPolicyHash === v61EquityPolicyHash)
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
 
 export const canSelectXenonTripleRisk = (protocol: XenonPolicyIdentity): boolean =>
-  supportsXenonTripleRiskSizing(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash
+  supportsXenonTripleRiskSizing(protocol) &&
+  ((protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash) ||
+    (protocol.schemaVersion === 'bayn.jev.protocol.v61' && protocol.equityPolicyHash === v61EquityPolicyHash))
 
 export const resolveXenonRiskScaleSelection = (
   protocol: XenonPolicyIdentity,
@@ -330,6 +356,7 @@ const equityPolicyHashByProfile: Readonly<Record<Exclude<JevEquityPolicyProfile,
     v57: v57EquityPolicyHash,
     v58: v58EquityPolicyHash,
     v60: v60EquityPolicyHash,
+    v61: v61EquityPolicyHash,
   })
 
 const expectedUniverseByKind: Readonly<Record<JevUniverseKind, readonly string[]>> = Object.freeze({
@@ -607,6 +634,7 @@ export const JevProtocolSchema = Schema.Struct({
       retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
       v60EquityPolicyHash,
+      v61EquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([

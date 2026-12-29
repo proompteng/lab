@@ -17,6 +17,7 @@ export const isJevProtocolV57 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV58 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v58'
 export const isJevProtocolV59 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v59'
 export const isJevProtocolV60 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v60'
+export const isJevProtocolV61 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v61'
 
 export const usesRollingXenon = (protocol: Version & { readonly entryMaxMinutesFromOpen?: number }) =>
   jevProtocolSessionSchedule(protocol) === 'ROLLING_15M'
@@ -29,6 +30,7 @@ export const usesXenonExecutionParityV2 = (protocol: Version) =>
 export const supportsXenonTripleRiskSizing = (protocol: Version) =>
   jevProtocolDescriptor(protocol)?.capabilities.xenonTripleRiskSizing === true
 
+export const isJevProtocolV60OrNewer = (protocol: Version) => versionNumber(protocol) >= 60
 export const isJevProtocolV59OrNewer = (protocol: Version) => versionNumber(protocol) >= 59
 export const isJevProtocolV57OrNewer = (protocol: Version) => versionNumber(protocol) >= 57
 export const isJevProtocolV56OrNewer = (protocol: Version) => versionNumber(protocol) >= 56

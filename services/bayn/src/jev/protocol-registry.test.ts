@@ -45,6 +45,7 @@ import {
   isJevProtocolV59,
   isJevProtocolV59OrNewer,
   isJevProtocolV60,
+  isJevProtocolV61,
   isXenonProtocol,
   supportsXenonTripleRiskSizing,
   usesJev116,
@@ -109,11 +110,12 @@ describe('jevProtocolRegistry', () => {
   test('classifies executionRiskEnvelope explicitly across standard, V7, and v60 V8 protocols', () => {
     for (const version of JEV_PROTOCOL_VERSIONS) {
       const descriptor = jevProtocolRegistry[version]
-      const expected = descriptor.versionNumber === 60 ? 'v8' : descriptor.versionNumber >= 56 ? 'v7' : 'standard'
+      const expected = descriptor.versionNumber >= 60 ? 'v8' : descriptor.versionNumber >= 56 ? 'v7' : 'standard'
       expect(descriptor.executionRiskEnvelope).toBe(expected)
       expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: version })).toBe(expected)
     }
     expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.v60' })).toBe('v8')
+    expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.v61' })).toBe('v8')
     expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe('standard')
     expect(jevProtocolExecutionRiskEnvelope(undefined)).toBe('standard')
   })
@@ -203,12 +205,13 @@ describe('jevProtocolRegistry', () => {
       expect(isJevProtocolV58(p)).toBe(v === 58)
       expect(isJevProtocolV59(p)).toBe(v === 59)
       expect(isJevProtocolV60(p)).toBe(v === 60)
+      expect(isJevProtocolV61(p)).toBe(v === 61)
 
-      expect(isXenonProtocol(p)).toBe(v === 58 || v === 59 || v === 60)
-      expect(usesXenonJevSystemOneFilter(p)).toBe(v === 59 || v === 60)
-      expect(usesXenonExecutionParityV2(p)).toBe(v === 59 || v === 60)
-      expect(supportsXenonTripleRiskSizing(p)).toBe(v === 60)
-      expect(usesRollingXenon(p)).toBe(v === 59 || v === 60)
+      expect(isXenonProtocol(p)).toBe(v === 58 || v === 59 || v === 60 || v === 61)
+      expect(usesXenonJevSystemOneFilter(p)).toBe(v === 59 || v === 60 || v === 61)
+      expect(usesXenonExecutionParityV2(p)).toBe(v === 59 || v === 60 || v === 61)
+      expect(supportsXenonTripleRiskSizing(p)).toBe(v === 60 || v === 61)
+      expect(usesRollingXenon(p)).toBe(v === 59 || v === 60 || v === 61)
 
       expect(isJevProtocolV59OrNewer(p)).toBe(known && v >= 59)
       expect(isJevProtocolV57OrNewer(p)).toBe(known && v >= 57)
@@ -221,7 +224,7 @@ describe('jevProtocolRegistry', () => {
       expect(usesJev116(p)).toBe(known && v >= 50)
       expect(hasVerifiedStopProtocol(p)).toBe(known && v >= 49)
       expect(hasCompositeEntryProtocol(p)).toBe(known && v >= 47)
-      expect(hasBreakevenRatchetProtocol(p)).toBe(known && v >= 47 && v <= 54)
+      expect(hasBreakevenRatchetProtocol(p)).toBe(known && ((v >= 47 && v <= 54) || v === 61))
       expect(usesTimedAlphaFilter(p)).toBe(known && v >= 46 && v <= 58)
       expect(hasPostStopCooldownProtocol(p)).toBe(known && v >= 45)
       expect(hasShortBidDepthGateProtocol(p)).toBe(known && v >= 45)
@@ -279,11 +282,13 @@ describe('jevProtocolRegistry', () => {
       'bayn.jev.protocol.v58',
       'bayn.jev.protocol.v59',
       'bayn.jev.protocol.v60',
+      'bayn.jev.protocol.v61',
     ])
     expect(jevProtocolVersionsWithCapability('xenon')).toEqual([
       'bayn.jev.protocol.v58',
       'bayn.jev.protocol.v59',
       'bayn.jev.protocol.v60',
+      'bayn.jev.protocol.v61',
     ])
     expect(jevProtocolVersionsWithCapability('breakevenRatchet')).toEqual([
       'bayn.jev.protocol.v47',
@@ -293,6 +298,7 @@ describe('jevProtocolRegistry', () => {
       'bayn.jev.protocol.v52',
       'bayn.jev.protocol.v53',
       'bayn.jev.protocol.v54',
+      'bayn.jev.protocol.v61',
     ])
   })
 })

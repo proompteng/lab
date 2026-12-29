@@ -184,9 +184,21 @@ export const advanceBe30 = (input: {
       return { _tag: 'StaleQuote', reason: 'excursion-unavailable' } as const
     }
 
+    const config = be30ConfigForProtocol(protocol)
+    const isCloseTrail = config.policy.trailingStop.mode === 'peak_favorable'
     const price = BigInt(position.averageEntryPriceMicros)
     const bars = yield* Effect.forEach(excursion.bars, (bar) =>
       Effect.gen(function* () {
+        if (isCloseTrail) {
+          const closeMicros = yield* Effect.fromResult(
+            priceNumberToMicros(bar.close, 'bar close', short ? 'UP' : 'DOWN'),
+          )
+          return {
+            barEndAt: utcInstantFromEpochMillis(Date.parse(bar.eventAt) + 60_000),
+            highPriceMicros: closeMicros,
+            lowPriceMicros: closeMicros,
+          }
+        }
         return {
           barEndAt: utcInstantFromEpochMillis(Date.parse(bar.eventAt) + 60_000),
           highPriceMicros: yield* Effect.fromResult(priceNumberToMicros(bar.high, 'bar high', 'DOWN')),
@@ -223,60 +235,73 @@ export const advanceBe30 = (input: {
     if ((yield* currentUtcInstant) >= validUntil) {
       return { _tag: 'Expired', reason: 'expired-before-plan' } as const
     }
+    const beBasis = {
+      intentId,
+      accountId: parent.accountId,
+      cycleId: cycle.identity.cycleId,
+      entryDecisionHash: hold.entryDecisionHash,
+      authorityGenerationHash: hold.evidence.authorityGenerationHash,
+      reconciliationId: state.reconciliation.reconciliationId,
+      excursionContentHash: excursion.manifest.contentHash,
+      validUntil,
+      parentBrokerOrderId: parent.brokerOrderId,
+      profitBrokerOrderId: profit.brokerOrderId,
+      profitClientOrderId: profit.clientOrderId,
+    }
+    const beSnapshot = {
+      symbol,
+      side: short ? ('SHORT' as const) : ('LONG' as const),
+      asOf: observedAt,
+      feeSlippageBufferMicros: be30CostBuffer(price),
+      entry: {
+        filledAt: last.occurredAt,
+        priceMicros: price,
+        status: contractOrderStatusToAlpaca(OrderStatus.Filled),
+        orderedQuantityAtoms: quantity,
+        filledQuantityAtoms: quantity,
+      },
+      protection: {
+        observedAt: group.parent.evidence.observedAt,
+        openQuantityAtoms: quantity,
+        stopQuantityAtoms: quantity,
+        stopFilledQuantityAtoms: 0n,
+        stopStatus: stop.status,
+        initialStopPriceMicros: BigInt(protection.stopPriceMicros),
+        stopPriceMicros: BigInt(protection.stopPriceMicros),
+        stopLimitPriceMicros: BigInt(protection.stopLimitPriceMicros),
+        takeProfit: {
+          priceMicros: BigInt(protection.profitLimitPriceMicros),
+          quantityAtoms: quantity,
+          filledQuantityAtoms: 0n,
+          status: profit.status,
+        },
+        identity: {
+          brokerOrderId: stop.brokerOrderId,
+          currentClientOrderId: stop.clientOrderId,
+          existingClientOrderIds: [...new Set([parent.clientOrderId, profit.clientOrderId])],
+        },
+      },
+      quote: { symbol, observedAt: quote.eventAt, bidMicros: bid, askMicros: ask },
+      completedBarMfe: { throughAt: query.rangeEndAt, peakPriceMicros: peak },
+    }
     const command = yield* Effect.fromResult(
-      makeBe30Command(
-        {
-          intentId,
-          accountId: parent.accountId,
-          cycleId: cycle.identity.cycleId,
-          entryDecisionHash: hold.entryDecisionHash,
-          authorityGenerationHash: hold.evidence.authorityGenerationHash,
-          reconciliationId: state.reconciliation.reconciliationId,
-          excursionContentHash: excursion.manifest.contentHash,
-          validUntil,
-          parentBrokerOrderId: parent.brokerOrderId,
-          profitBrokerOrderId: profit.brokerOrderId,
-          profitClientOrderId: profit.clientOrderId,
-        },
-        {
-          symbol,
-          side: short ? 'SHORT' : 'LONG',
-          asOf: observedAt,
-          feeSlippageBufferMicros: be30CostBuffer(price),
-          entry: {
-            filledAt: last.occurredAt,
-            priceMicros: price,
-            status: contractOrderStatusToAlpaca(OrderStatus.Filled),
-            orderedQuantityAtoms: quantity,
-            filledQuantityAtoms: quantity,
-          },
-          protection: {
-            observedAt: group.parent.evidence.observedAt,
-            openQuantityAtoms: quantity,
-            stopQuantityAtoms: quantity,
-            stopFilledQuantityAtoms: 0n,
-            stopStatus: stop.status,
-            initialStopPriceMicros: BigInt(protection.stopPriceMicros),
-            stopPriceMicros: BigInt(protection.stopPriceMicros),
-            stopLimitPriceMicros: BigInt(protection.stopLimitPriceMicros),
-            takeProfit: {
-              priceMicros: BigInt(protection.profitLimitPriceMicros),
-              quantityAtoms: quantity,
-              filledQuantityAtoms: 0n,
-              status: profit.status,
-            },
-            identity: {
-              brokerOrderId: stop.brokerOrderId,
-              currentClientOrderId: stop.clientOrderId,
-              existingClientOrderIds: [...new Set([parent.clientOrderId, profit.clientOrderId])],
-            },
-          },
-          quote: { symbol, observedAt: quote.eventAt, bidMicros: bid, askMicros: ask },
-          completedBarMfe: { throughAt: query.rangeEndAt, peakPriceMicros: peak },
-        },
-        be30ConfigForProtocol(protocol).limitSlippageBps,
-        be30ConfigForProtocol(protocol).policy.breakevenRatchet.activateFavorableBps,
-      ),
+      config.policy.trailingStop.mode === 'peak_favorable'
+        ? makeBe30Command(
+            beBasis,
+            beSnapshot,
+            config.limitSlippageBps,
+            config.policy.trailingStop.activateFavorableBps,
+            'CLOSE_TRAIL_BPS',
+            config.policy.trailingStop.trailDistanceBps,
+          )
+        : config.policy.breakevenRatchet.mode === 'entry_breakeven'
+          ? makeBe30Command(
+              beBasis,
+              beSnapshot,
+              config.limitSlippageBps,
+              config.policy.breakevenRatchet.activateFavorableBps,
+            )
+          : Result.succeed(null),
     )
     if (command === null) {
       return { _tag: 'NotTriggered', reason: 'below-threshold' } as const
@@ -286,7 +311,7 @@ export const advanceBe30 = (input: {
       return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
     }
     const outcome = yield* input.replace({
-      config: be30ConfigForProtocol(protocol),
+      config,
       be30: command,
       parent,
       expectedGroup: group,

@@ -11,7 +11,7 @@ import {
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV60OrNewer } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -83,7 +83,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   const protocol = { schemaVersion: input.protocolSchemaVersion }
   const triple = committedTripleRisk(input.entryDecision)
   const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, triple)
-  const paperLimits = isJevProtocolV60(protocol) ? xenonPaperEntryLimits(input.equityMicros, triple) : undefined
+  const paperLimits = isJevProtocolV60OrNewer(protocol) ? xenonPaperEntryLimits(input.equityMicros, triple) : undefined
   const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
   const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
   const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)

@@ -1,4 +1,4 @@
-import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer, isJevProtocolV60 } from '../jev/protocol-features'
+import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer, isJevProtocolV60OrNewer } from '../jev/protocol-features'
 import { be30Config, be30ConfigForProtocol } from './be30'
 import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
@@ -108,7 +108,7 @@ const executionPolicyLimits = (
     !(
       authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
       authority.strategy.name === 'jev' &&
-      isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion })
+      isJevProtocolV60OrNewer({ schemaVersion: authority.strategy.parameterSchemaVersion })
     )
   ) {
     return Result.fail({ _tag: 'ExecutionRiskPolicyInvalid' as const })
@@ -181,7 +181,7 @@ const finalBrokerAuthorization = (
       startedIntentMatchesIntent &&
       authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
       authority.strategy.name === 'jev' &&
-      isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion }) &&
+      isJevProtocolV60OrNewer({ schemaVersion: authority.strategy.parameterSchemaVersion }) &&
       dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8'
     const readRiskContext = dependencies.currentUtcInstant.pipe(
       Effect.flatMap((observedAt) =>
@@ -496,7 +496,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       }
       const command = input.be30
       const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-      if (isJevProtocolV55OrNewer(protocol))
+      if (isJevProtocolV55OrNewer(protocol) && !hasBreakevenRatchetProtocol(protocol))
         return Effect.fail(
           new ReplaceOrderError({
             kind: ReplaceOrderErrorKind.FatalContract,
@@ -512,16 +512,33 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
       const expectedBeConfig = be30ConfigForProtocol(protocol)
       const collar = expectedBeConfig.limitSlippageBps
-      const expectedTriggerBps = expectedBeConfig.policy.breakevenRatchet.activateFavorableBps
+      const isCloseTrail = expectedBeConfig.policy.trailingStop.mode === 'peak_favorable'
+      const configAndCommandMatch = isCloseTrail
+        ? input.config?.limitSlippageBps === collar &&
+          input.config.policy.breakevenRatchet.mode === 'disabled' &&
+          input.config.policy.trailingStop.mode === 'peak_favorable' &&
+          input.config.policy.trailingStop.activateFavorableBps ===
+            expectedBeConfig.policy.trailingStop.activateFavorableBps &&
+          input.config.policy.trailingStop.trailDistanceBps === expectedBeConfig.policy.trailingStop.trailDistanceBps &&
+          command?.ratchetKind === 'CLOSE_TRAIL_BPS' &&
+          command.triggerBps === expectedBeConfig.policy.trailingStop.activateFavorableBps &&
+          command.trailBps === expectedBeConfig.policy.trailingStop.trailDistanceBps &&
+          command.limitSlippageBps === collar
+        : expectedBeConfig.policy.breakevenRatchet.mode === 'entry_breakeven' &&
+          input.config?.limitSlippageBps === collar &&
+          input.config.policy.breakevenRatchet.mode === 'entry_breakeven' &&
+          input.config.policy.breakevenRatchet.activateFavorableBps ===
+            expectedBeConfig.policy.breakevenRatchet.activateFavorableBps &&
+          (command?.limitSlippageBps ?? be30Config.limitSlippageBps) === collar &&
+          (command?.triggerBps ?? be30Config.policy.breakevenRatchet.activateFavorableBps) ===
+            expectedBeConfig.policy.breakevenRatchet.activateFavorableBps &&
+          command?.ratchetKind === undefined &&
+          command?.trailBps === undefined
       const transmit = dependencies.intentStore.transmitBe30
       if (
         !requiresBe30 ||
         command === undefined ||
-        input.config?.limitSlippageBps !== collar ||
-        input.config.policy.breakevenRatchet.mode !== 'entry_breakeven' ||
-        input.config.policy.breakevenRatchet.activateFavorableBps !== expectedTriggerBps ||
-        (command.limitSlippageBps ?? be30Config.limitSlippageBps) !== collar ||
-        (command.triggerBps ?? be30Config.policy.breakevenRatchet.activateFavorableBps) !== expectedTriggerBps ||
+        !configAndCommandMatch ||
         authority.strategy.name !== 'jev' ||
         command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
         command.accountId !== authority.brokerIdentity.accountId ||

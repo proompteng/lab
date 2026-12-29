@@ -28,10 +28,11 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Identity,
   candidateJevProtocolV60Identity,
+  candidateJevProtocolV61Identity,
   jevBehaviorHash,
   matchesQualifyingJevProtocolIdentity,
 } from '../jev/protocol'
-import { isJevProtocolV59, isJevProtocolV60 } from '../jev/protocol-features'
+import { isJevProtocolV59, isJevProtocolV60, isJevProtocolV61 } from '../jev/protocol-features'
 import { xenonEntryWindow } from '../jev/xenon-window'
 import {
   alphaObservationVersion,
@@ -377,11 +378,13 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
       Effect.gen(function* () {
         const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
         if (window === null) return null
-        const { protocolHash } = isJevProtocolV60(input.protocol)
-          ? candidateJevProtocolV60Identity
-          : isJevProtocolV59(input.protocol)
-            ? candidateJevProtocolV59Identity
-            : candidateJevProtocolV58Identity
+        const { protocolHash } = isJevProtocolV61(input.protocol)
+          ? candidateJevProtocolV61Identity
+          : isJevProtocolV60(input.protocol)
+            ? candidateJevProtocolV60Identity
+            : isJevProtocolV59(input.protocol)
+              ? candidateJevProtocolV59Identity
+              : candidateJevProtocolV58Identity
         if (!matchesQualifyingJevProtocolIdentity(input.protocol, protocolHash)) return null
         const rows = yield* Schema.decodeUnknownEffect(
           Schema.Array(

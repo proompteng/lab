@@ -112,12 +112,29 @@ export const jevProtectiveQuoteIsFresh = (
   return age >= 0n && age <= millisecondsAsNanos(maximumAgeMs)
 }
 
+export const be30CommandSymbol = (command: { readonly snapshot: unknown }): string | undefined =>
+  typeof command.snapshot === 'object' &&
+  command.snapshot !== null &&
+  !Array.isArray(command.snapshot) &&
+  'symbol' in command.snapshot &&
+  typeof command.snapshot.symbol === 'string'
+    ? command.snapshot.symbol
+    : undefined
+
 export const jevProtectiveStopCrossed = (
   bidMicros: bigint,
-  plan: Pick<JevStrategyExitPlan, 'stopPriceMicros'> & { readonly positionSide?: 'SHORT' },
+  plan: Pick<JevStrategyExitPlan, 'stopPriceMicros'> & {
+    readonly symbol?: string
+    readonly positionSide?: 'SHORT'
+  },
   portfolio?: JevManagedPortfolio,
 ): boolean => {
-  const stop = BigInt(portfolio?.be30Command?.stopPriceMicros ?? plan.stopPriceMicros)
+  const command =
+    portfolio?.be30Command !== undefined &&
+    (plan.symbol === undefined || be30CommandSymbol(portfolio.be30Command) === plan.symbol)
+      ? portfolio.be30Command
+      : undefined
+  const stop = BigInt(command?.stopPriceMicros ?? plan.stopPriceMicros)
   return plan.positionSide === 'SHORT' ? bidMicros >= stop : bidMicros <= stop
 }
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>

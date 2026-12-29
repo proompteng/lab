@@ -373,7 +373,8 @@ const classifyIntradayEntrySnapshotFailure = (
 // The execution policy is bound to the sandbox strategy at startup. Runtime switches
 // cannot grant V60 PAPER capabilities to an older protocol or a different execution policy.
 const admitsV60PaperFlags = (protocolVersion: string, policyVersion: string): boolean =>
-  protocolVersion === 'bayn.jev.protocol.v60' && policyVersion === 'bayn.execution-risk-policy.v8'
+  (protocolVersion === 'bayn.jev.protocol.v60' || protocolVersion === 'bayn.jev.protocol.v61') &&
+  policyVersion === 'bayn.execution-risk-policy.v8'
 
 export const compileObserveStrategyDecision = <R>(
   input: ObserveDecisionInput<R>,

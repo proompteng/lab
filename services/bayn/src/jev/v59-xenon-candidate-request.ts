@@ -13,13 +13,13 @@ import {
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
+import { isJevProtocolV60OrNewer, usesXenonJevSystemOneFilter } from './protocol-features'
 import { MarketContextSchema, verifyXenonMarketContextAgainstEvidence } from './xenon-market-context'
 import { TapeContextSchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import {
   v59XenonJevPolicyHash,
@@ -106,7 +106,7 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
       )
     }
-    const questionSet: XenonQuestionSetVersion = isJevProtocolV60(input.protocol) ? 'v60' : 'v59'
+    const questionSet: XenonQuestionSetVersion = isJevProtocolV60OrNewer(input.protocol) ? 'v60' : 'v59'
     if (
       questionSet === 'v60' &&
       !('equityPolicyHash' in input.protocol && usesReconciledXenonBaskets(input.protocol))
@@ -123,7 +123,7 @@ const extractXenonChartParameters = (
         (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
       ),
     )
-    if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
+    if (context.featureInputs.observedMarket !== undefined && !isXenonV60LineagePaperProtocol(input.protocol)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
       )
@@ -199,7 +199,7 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
       )
     }
-    const v60Chart = isV60PaperXenonProtocol(input.protocol)
+    const v60Chart = isXenonV60LineagePaperProtocol(input.protocol)
     const referencePrice = Number(context.entryPriceMicros) / 1_000_000
     const stopPrice = Number(context.stopPriceMicros) / 1_000_000
     const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)

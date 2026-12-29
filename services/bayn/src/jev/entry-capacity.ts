@@ -9,7 +9,7 @@ import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV60, isJevProtocolV52OrNewer } from './protocol-features'
+import { isJevProtocolV60OrNewer, isJevProtocolV52OrNewer } from './protocol-features'
 import { shortCoverCostMicros } from './short-entry'
 import { portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
@@ -52,7 +52,7 @@ export const entryCapacity = (
   options?: { readonly featureFlags?: BaynFeatureFlags },
 ) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
-  const isV60 = isJevProtocolV60(observation.protocol)
+  const isV60 = isJevProtocolV60OrNewer(observation.protocol)
   const riskScale = resolveXenonRiskScaleSelection(observation.protocol, options?.featureFlags?.xenonTripleRisk)
   const tripleRisk = options?.featureFlags?.xenonTripleRisk === true && canSelectXenonTripleRisk(observation.protocol)
   const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, tripleRisk)

@@ -351,6 +351,15 @@ const evaluate = (
   if (direction * (stop - stopPriceMicros) <= 0n) {
     return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'NO_TIGHTENING' })
   }
+  // Move both prices by exactly the same amount. A tick-regime change can make the band unrepresentable.
+  const limit = stop - direction * offset
+  if (
+    policy.ratchet.kind === 'CLOSE_TRAIL_BPS' &&
+    !stallTighten &&
+    direction * (limit - entry.priceMicros) <= snapshot.feeSlippageBufferMicros
+  ) {
+    return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'NO_TIGHTENING' })
+  }
   if (takeProfit !== undefined && direction * (takeProfit.priceMicros - stop) < MIN_STOP_SEPARATION_MICROS) {
     return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'SEALED_TARGET' })
   }
@@ -358,8 +367,6 @@ const evaluate = (
     return Result.succeed({ ...metrics, kind: 'RETRACE_EXIT_CHECK', reason: 'RATCHET_TOO_CLOSE_TO_MARKET' })
   }
 
-  // Move both prices by exactly the same amount. A tick-regime change can make the band unrepresentable.
-  const limit = stop - direction * offset
   if (!onTick(stop) || !onTick(limit)) {
     return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'UNREPRESENTABLE_STOP_LIMIT' })
   }

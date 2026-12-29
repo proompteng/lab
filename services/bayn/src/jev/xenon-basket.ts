@@ -11,7 +11,7 @@ import {
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { Result } from 'effect'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 import { usesReconciledXenonBaskets, usesXenonVetoes, v60EquityPolicy } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
@@ -36,7 +36,7 @@ export const resolveV59XenonAdmissionMode = (input: {
   readonly protocol: Parameters<typeof usesXenonVetoes>[0]
   readonly tag: XenonOrderTag
 }): V59XenonAdmissionMode => {
-  if (isV60PaperXenonProtocol(input.protocol)) {
+  if (isXenonV60LineagePaperProtocol(input.protocol)) {
     return input.tag.startsWith('P2_MID') ? v60EquityPolicy.admission.rolling : v60EquityPolicy.admission.opening
   }
   return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
@@ -95,7 +95,7 @@ export const fundV59Order = (
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
   const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
-  const isV60 = isV60PaperXenonProtocol(observation.protocol)
+  const isV60 = isXenonV60LineagePaperProtocol(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -215,7 +215,7 @@ export const selectFundedXenonBasket = (
       }
     }
 
-    const isV60 = isV60PaperXenonProtocol(observation.protocol)
+    const isV60 = isXenonV60LineagePaperProtocol(observation.protocol)
     const isV60TripleRisk =
       effectiveXenonRiskMultiplier(observation.protocol, options?.featureFlags) === XENON_TRIPLE_RISK_MULTIPLIER
     const heldPositionBySymbol = new Map<

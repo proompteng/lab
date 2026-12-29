@@ -38,6 +38,7 @@ import {
   v58EquityPolicyHash,
   v59EquityPolicyHash,
   v60EquityPolicyHash,
+  v61EquityPolicyHash,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -112,6 +113,8 @@ export {
   isJevProtocolV59,
   isJevProtocolV59OrNewer,
   isJevProtocolV60,
+  isJevProtocolV60OrNewer,
+  isJevProtocolV61,
   isXenonProtocol,
   supportsXenonTripleRiskSizing,
   usesXenonExecutionParityV2,
@@ -141,6 +144,8 @@ export {
   v59EquityPolicyHash,
   v60EquityPolicy,
   v60EquityPolicyHash,
+  v61EquityPolicy,
+  v61EquityPolicyHash,
   v60XenonScaledSizingPolicy,
   verifiedStopQuestionPolicyHash,
   xenonBaselineRiskSelection,
@@ -390,6 +395,12 @@ export const candidateJevProtocolV60Document = Object.freeze({
   maximumSymbolWeight: v60MaximumSymbolWeight,
 } as const)
 
+export const candidateJevProtocolV61Document = Object.freeze({
+  ...candidateJevProtocolV60Document,
+  schemaVersion: 'bayn.jev.protocol.v61',
+  equityPolicyHash: v61EquityPolicyHash,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -433,6 +444,7 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v58': candidateJevProtocolV58Document,
   'bayn.jev.protocol.v59': candidateJevProtocolV59Document,
   'bayn.jev.protocol.v60': candidateJevProtocolV60Document,
+  'bayn.jev.protocol.v61': candidateJevProtocolV61Document,
 } as const
 
 export const sourceJevProtocolDocument = (protocol: {
@@ -549,4 +561,8 @@ export const candidateJevProtocolV59Identity = makeCandidateJevProtocolIdentity(
 export const candidateJevProtocolV60Identity = makeCandidateJevProtocolIdentity(
   candidateJevProtocolV60Document,
   v60EquityPolicyHash,
+)
+export const candidateJevProtocolV61Identity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV61Document,
+  v61EquityPolicyHash,
 )

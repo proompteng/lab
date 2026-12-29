@@ -26,7 +26,7 @@ import {
   resolveCausalSessionClosedRoundTrips,
   SessionClosedRoundTripsSchema,
 } from './session-reentry-policy'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { attachVerifiedFrozenCanonicalBytes, canonicalHashV1Result, sha256 } from '../hash'
@@ -904,7 +904,7 @@ export const selectJevEntryCandidates = (
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       // The sealed batch can exclude a planned side after candidate selection
       // (for example, a stop cooldown). There is no answer for that leg.
-      const requestedPlan = isV60PaperXenonProtocol(observation.protocol)
+      const requestedPlan = isXenonV60LineagePaperProtocol(observation.protocol)
         ? {
             ...plan,
             featureContexts: plan.featureContexts.filter(({ order }) =>
@@ -1278,7 +1278,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
     const activeFlags =
-      isV60PaperXenonProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
+      isXenonV60LineagePaperProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
         ? options.featureFlags
         : undefined
     const effectiveSessionFills = options?.sessionFills

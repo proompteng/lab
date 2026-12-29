@@ -22,7 +22,7 @@ import { JevContractError } from './contract'
 import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV60 } from './protocol-features'
+import { isJevProtocolV60OrNewer } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
 import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
@@ -579,7 +579,7 @@ export const fundXenonEntry = (
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
-      if (isJevProtocolV60(protocol)) {
+      if (isJevProtocolV60OrNewer(protocol)) {
         if (equity <= 0n) return null
         const riskScale = resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk)
         const tripleRisk = riskScale.targetScaleFactor === 3

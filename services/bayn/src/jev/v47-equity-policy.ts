@@ -1,7 +1,10 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { unchokedSessionHoldDynamicExitPolicy } from '../execution/dynamic-exit-policy'
+import {
+  closeTrail50SessionHoldDynamicExitPolicy,
+  unchokedSessionHoldDynamicExitPolicy,
+} from '../execution/dynamic-exit-policy'
 import { defaultAdaptiveStopCollarPolicy } from '../execution/exit-pricing'
 import { JevContractError } from './contract'
 import {
@@ -418,11 +421,18 @@ export const v52Be20Policy = Object.freeze({
 })
 
 const bePoliciesByProfile: Readonly<
-  Record<JevBreakevenProfile, typeof be30Policy | typeof v52Be20Policy | typeof v55UnchokedExitPolicy>
+  Record<
+    JevBreakevenProfile,
+    | typeof be30Policy
+    | typeof v52Be20Policy
+    | typeof v55UnchokedExitPolicy
+    | typeof closeTrail50SessionHoldDynamicExitPolicy
+  >
 > = Object.freeze({
   be30: be30Policy,
   'v52-be20': v52Be20Policy,
   'v55-unchoked': v55UnchokedExitPolicy,
+  'v61-close-trail-50': closeTrail50SessionHoldDynamicExitPolicy,
 })
 
 export const bePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>

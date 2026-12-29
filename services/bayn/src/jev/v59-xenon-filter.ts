@@ -28,7 +28,7 @@ import {
   type XenonOrderTag,
 } from './v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES, decodeV59JevResponse, type V59XenonJevRequest } from './v59-xenon-prompt'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -211,7 +211,7 @@ export const evaluateV59XenonJevFilter = (input: {
   const convMicros = shrinkV59ScoreToMicros(conviction.score, conviction.confidence)
   const corrMicros = shrinkV59ScoreToMicros(corridor.score, corridor.confidence)
   const tapeMicros = shrinkV59ScoreToMicros(tape.score, tape.confidence)
-  const v60 = isV60PaperXenonProtocol(input.protocol)
+  const v60 = isXenonV60LineagePaperProtocol(input.protocol)
   // Choice always returns a distribution. Without an identifiable subject it contributes neutral quality.
   const regimePresent = chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
   const vwapPresent = vwapIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros

@@ -1,4 +1,4 @@
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
@@ -571,7 +571,7 @@ const evaluateXenonPlan = (
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingEnabled =
-    isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+    isXenonV60LineagePaperProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
   const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
@@ -684,7 +684,7 @@ const evaluateXenonPlan = (
       ...executionEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
-    if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
+    if (rollingEntry && isXenonV60LineagePaperProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
       orders = orders.filter((order) => {

@@ -12,7 +12,7 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV58,
-  isJevProtocolV60,
+  isJevProtocolV60OrNewer,
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -59,7 +59,7 @@ import {
   latestFreshTradeMicros,
 } from './entry-invalidation'
 import { isXenonPaperParityV2Protocol } from './xenon-orders'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isXenonV60LineagePaperProtocol } from './xenon-rolling-flags'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -473,7 +473,7 @@ export const loadNativeEntryObservation = <E, R>(
           readiness: DecisionReadinessReason.SnapshotStale,
         })
       const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
-      const isV60 = isJevProtocolV60(input.protocol)
+      const isV60 = isJevProtocolV60OrNewer(input.protocol)
       const reentryGateActive = isXenonSessionReentryGateProtocol(input.protocol)
       const pinnedMega = xenonFilledSymbols?.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
       const preflightObservation = {
@@ -958,7 +958,7 @@ export const compileJevEntry = (
         : undefined
     const v60FlagsApply =
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      isV60PaperXenonProtocol(decision.evidence.observation.protocol)
+      isXenonV60LineagePaperProtocol(decision.evidence.observation.protocol)
     if (!v60FlagsApply && hasEnabledBaynFeatureFlag(committed)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Jev entry feature flags apply only to bayn.jev.protocol.v60' }),
@@ -1442,7 +1442,7 @@ export const compileJevEntry = (
         maximumAgeMs,
       }
     }
-    if (!isIntradayAlpha && isV60PaperXenonProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)) {
+    if (!isIntradayAlpha && isXenonV60LineagePaperProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)) {
       const driftPolicy = v60EntryDriftPolicy
       const tradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
       for (const symbol of symbols) {
