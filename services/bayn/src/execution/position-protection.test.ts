@@ -519,6 +519,141 @@ test('selectProtectionCancelOrder deterministically prioritizes partial fills th
   // Orphaned limit-only leg or unrelated intent.
   expect(selectProtectionCancelOrder([limitLow], 'intent-1')?.brokerOrderId).toBe('0000-limit')
   expect(selectProtectionCancelOrder([limitLow, stopHigh], 'other-intent')).toBeUndefined()
+
+  // When LIMIT is Pending (e.g. PendingCancel/Held) and StopLimit is active New, cancel StopLimit first.
+  const pendingLimit = { ...limitLow, status: OrderStatus.Pending }
+  const pendingStop = { ...stopHigh, status: OrderStatus.Pending }
+  expect(selectProtectionCancelOrder([pendingLimit, stopHigh], 'intent-1')?.brokerOrderId).toBe('ffff-stop')
+  expect(selectProtectionCancelOrder([stopHigh, pendingLimit], 'intent-1')?.brokerOrderId).toBe('ffff-stop')
+  // Preserve LIMIT-first when both are active New or both are Pending.
+  expect(selectProtectionCancelOrder([limitLow, pendingStop], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+  expect(selectProtectionCancelOrder([pendingLimit, pendingStop], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+})
+
+test('partially filled StopLimit is never reported Armed/PROTECTED, IEX_STOP_UNCONFIRMED, or ReanchorProtection', () => {
+  const shortOpening = Result.getOrThrow(shortNativeEntryFixture('short-partial-stop-protection-test'))
+  const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short exit plan')
+  const held = nativeJevFixture(JevPurpose.Manage, '2026-09-04T14:30:32.000Z')
+  if (held.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const heldPlan = Result.getOrThrow(jevManagedExitPlan(held.portfolio))
+  const triggerAt = held.observation.payload.observedAt
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      held.draft,
+      held.protocol,
+      held.snapshot.manifest.calendar,
+      triggerAt,
+      ['AAPL'],
+      IntradaySnapshotPurpose.Liquidation,
+    ),
+  )
+  const raw = makeIntradayMomentumTestSnapshot(held.protocol, { ...query, archiveWatermarks: [] }, { AAPL: -0.02 })
+  const stopPrice = Number(heldPlan.levels.stopPriceMicros) / 1_000_000
+  const iexSingleSided = streamingFixtureFromRaw(
+    {
+      ...raw,
+      quotes: raw.quotes.map((quote) => ({
+        ...quote,
+        feed: 'iex' as const,
+        bidPrice: stopPrice - 0.1,
+        askPrice: stopPrice + 0.1,
+        bidSize: 100,
+        askSize: 100,
+      })),
+    },
+    query,
+  ).snapshot
+  const iexExitTarget = Result.getOrThrow(
+    decideJevExit({
+      cycleId: held.draft.identity.cycleId,
+      sessionDate: held.snapshot.manifest.sessionDate,
+      protocol: held.protocol,
+      portfolio: held.portfolio,
+      observedAt: triggerAt,
+      trigger: {
+        reason: JevExitReason.ProtectiveStop,
+        manifest: iexSingleSided.manifest,
+        rows: Result.getOrThrow(persistIntradayRecordRows(iexSingleSided)),
+      },
+    }),
+  )
+
+  for (const [label, currentPlan, qty] of [
+    ['LONG', heldPlan, 3n * quantityScale],
+    ['SHORT', shortPlan, -3n * quantityScale],
+  ] as const) {
+    const absQty = qty < 0n ? -qty : qty
+    for (const method of ['BRACKET', 'OCO', 'STOP_LIMIT'] as const) {
+      const partialArmed: ProtectionOrderState = {
+        _tag: 'Armed',
+        intentId: 'partial-stop-intent',
+        method,
+        quantityAtoms: absQty,
+        stopPriceMicros: BigInt(currentPlan.levels.stopPriceMicros),
+        stopLimitPriceMicros: BigInt(currentPlan.levels.stopLimitPriceMicros),
+        profitLimitPriceMicros: method === 'STOP_LIMIT' ? null : BigInt(currentPlan.levels.profitLimitPriceMicros),
+        stopPartiallyFilled: true,
+      }
+      expect(
+        decidePositionProtection({
+          plan: currentPlan,
+          entry: { _tag: 'Settled' },
+          quantityAtoms: qty,
+          protection: partialArmed,
+          exitDue: false,
+          observedAt,
+        }),
+        `${label} ${method} must cancel stalled partial stop instead of Wait(PROTECTED)`,
+      ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-stop-intent' })
+
+      expect(
+        decidePositionProtection({
+          plan: currentPlan,
+          entry: { _tag: 'Settled' },
+          quantityAtoms: qty,
+          protection: partialArmed,
+          exitDue: false,
+          exitTarget: iexExitTarget,
+          observedAt,
+        }),
+        `${label} ${method} must cancel stalled partial stop instead of Wait(IEX_STOP_UNCONFIRMED)`,
+      ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-stop-intent' })
+
+      if (method === 'BRACKET') {
+        expect(
+          decidePositionProtection({
+            plan: currentPlan,
+            entry: { _tag: 'Settled' },
+            quantityAtoms: qty,
+            protection: partialArmed,
+            fillAnchored: true,
+            exitDue: false,
+            observedAt,
+          }),
+          `${label} fillAnchored BRACKET must cancel stalled partial stop instead of ReanchorProtection`,
+        ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-stop-intent' })
+      }
+    }
+    const partialOrphan: ProtectionOrderState = {
+      _tag: 'Orphaned',
+      intentId: 'partial-orphan-intent',
+      bracketOwner: true,
+      stopPartiallyFilled: true,
+    }
+    expect(
+      decidePositionProtection({
+        plan: currentPlan,
+        entry: { _tag: 'Settled' },
+        quantityAtoms: qty,
+        protection: partialOrphan,
+        fillAnchored: true,
+        exitDue: false,
+        observedAt,
+      }),
+      `${label} fillAnchored Orphaned must cancel stalled partial stop instead of ReanchorProtection`,
+    ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-orphan-intent' })
+  }
 })
 
 test('early regular close disables native equity protection before 16:00 ET and forces stale RTH brackets to cancel', () => {
