@@ -13,6 +13,7 @@ import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
+import { MarketContextSchema, verifyXenonMarketContextAgainstEvidence } from './xenon-market-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
@@ -43,6 +44,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   ),
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
+    marketContext: Schema.optionalKey(MarketContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -118,6 +120,34 @@ const extractXenonChartParameters = (
     }
     if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
+    }
+    if (context.featureInputs.marketContext !== undefined) {
+      if (!isV60PaperXenonProtocol(input.protocol) || context.featureInputs.observedMarket === undefined) {
+        return yield* Result.fail(new JevContractError({ message: 'Market context requires an observed V60 PAPER entry' }))
+      }
+      const session = input.numericalState['session']
+      const observedAt =
+        typeof session === 'object' &&
+        session !== null &&
+        'observedAt' in session &&
+        typeof session['observedAt'] === 'string'
+          ? session['observedAt']
+          : undefined
+      if (
+        !verifyXenonMarketContextAgainstEvidence({
+          marketContext: context.featureInputs.marketContext,
+          side: context.side,
+          symbol: input.chartSource.symbol,
+          windowEndAt: input.chartSource.windowEndAt,
+          observedAt,
+          webullContext: input.numericalState['webullContext'],
+          macro: input.numericalState['macro'],
+        })
+      ) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'Market context differs from the verified supplemental or macro evidence' }),
+        )
+      }
     }
     const bars = input.chartSource.bars
     if (bars.length < 1 || bars.length > 120) {
