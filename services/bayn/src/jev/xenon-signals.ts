@@ -6,10 +6,11 @@ import { BrokerEnvironment } from '../broker/identity'
 import { compareCodePoint } from '../compare'
 import { OrderSide, type Fill, type Order } from '../execution/contracts'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
+import { isUtcSourceTimestamp } from '../schemas'
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
@@ -18,7 +19,7 @@ import {
   XENON_BASE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
-import { accountTradingDate, parseUtcMillis } from '../time'
+import { accountTradingDate } from '../time'
 import { usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
@@ -58,6 +59,7 @@ interface XenonObservation {
   readonly protocol?: Parameters<typeof usesRollingXenon>[0] &
     Parameters<typeof usesReconciledXenonBaskets>[0] & {
       readonly executionModel?: SessionReentryFeeModel
+      readonly maximumQuoteAgeMs?: number
     }
   readonly snapshot: {
     readonly manifest: Pick<
@@ -213,10 +215,17 @@ const parseFillAtoms = (value: string): bigint | null => {
   }
 }
 
+const parseUtcNanos = (value: string): bigint | null => {
+  if (!isUtcSourceTimestamp(value)) return null
+  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
+  return intradayInstantNanos(value)
+}
+
 const extractObservedQuote = (
   symbol: string,
   quote: ObservedSnapshotQuote | undefined,
-  cutoffMs: number,
+  cutoffNanos: bigint,
+  sessionOpenNanos: bigint,
   maximumQuoteAgeMs: number | undefined,
   excluded: boolean,
 ): XenonObservedQuote | null => {
@@ -235,24 +244,41 @@ const extractObservedQuote = (
   ) {
     return null
   }
-  const eventMs = parseUtcMillis(quote.eventAt)
-  if (eventMs === undefined || eventMs > cutoffMs) return null
+  const eventNanos = parseUtcNanos(quote.eventAt)
+  if (eventNanos === null || eventNanos > cutoffNanos || eventNanos < sessionOpenNanos) return null
   if (quote.ingestedAt !== undefined) {
-    const ingestedMs = parseUtcMillis(quote.ingestedAt)
-    if (ingestedMs === undefined || ingestedMs > cutoffMs) return null
+    const ingestedNanos = parseUtcNanos(quote.ingestedAt)
+    if (ingestedNanos === null || ingestedNanos > cutoffNanos) return null
   }
-  if (maximumQuoteAgeMs !== undefined && maximumQuoteAgeMs > 0 && cutoffMs - eventMs > maximumQuoteAgeMs) {
-    return null
+  if (maximumQuoteAgeMs !== undefined) {
+    if (!Number.isFinite(maximumQuoteAgeMs) || maximumQuoteAgeMs < 0) return null
+    const maxAgeNanos = Number.isInteger(maximumQuoteAgeMs)
+      ? BigInt(maximumQuoteAgeMs) * 1_000_000n
+      : BigInt(Math.floor(maximumQuoteAgeMs * 1_000_000))
+    if (cutoffNanos - eventNanos > maxAgeNanos) return null
   }
   const midPrice = 0.5 * (bidPrice + askPrice)
   if (!Number.isFinite(midPrice) || midPrice <= 0) return null
+  const spreadBps = ((askPrice - bidPrice) / midPrice) * 10_000
+  const bidNotionalUsd = bidPrice * bidSize
+  const askNotionalUsd = askPrice * askSize
+  if (
+    !Number.isFinite(spreadBps) ||
+    spreadBps < 0 ||
+    !Number.isFinite(bidNotionalUsd) ||
+    bidNotionalUsd <= 0 ||
+    !Number.isFinite(askNotionalUsd) ||
+    askNotionalUsd <= 0
+  ) {
+    return null
+  }
   return {
     bidPrice,
     askPrice,
     midPrice,
-    spreadBps: ((askPrice - bidPrice) / midPrice) * 10_000,
-    bidNotionalUsd: bidPrice * bidSize,
-    askNotionalUsd: askPrice * askSize,
+    spreadBps,
+    bidNotionalUsd,
+    askNotionalUsd,
   }
 }
 
@@ -261,39 +287,44 @@ const extractObservedWindowStats = (
   startMinute: number,
   endMinute: number,
 ): XenonObservedBarWindowStats | null => {
+  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || endMinute < startMinute) return null
   let dollarVolumeUsd = 0
   let totalVolume = 0
   const closesInWindow: number[] = []
   for (let t = startMinute; t <= endMinute; t++) {
     const bar = byMinute.get(t)
     if (bar === undefined) continue
-    if (!Number.isFinite(bar.close) || bar.close <= 0) continue
-    const vol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0
-    dollarVolumeUsd += bar.close * vol
-    totalVolume += vol
+    if (
+      !Number.isFinite(bar.open) ||
+      bar.open <= 0 ||
+      !Number.isFinite(bar.close) ||
+      bar.close <= 0 ||
+      !Number.isFinite(bar.volume) ||
+      bar.volume < 0
+    ) {
+      return null
+    }
+    dollarVolumeUsd += bar.close * bar.volume
+    totalVolume += bar.volume
+    if (!Number.isFinite(dollarVolumeUsd) || !Number.isFinite(totalVolume)) return null
     closesInWindow.push(bar.close)
   }
-  const endBar = byMinute.get(endMinute)
   let retRecentBps: number | null = null
-  if (endBar !== undefined && Number.isFinite(endBar.close) && endBar.close > 0) {
-    const preferred = byMinute.get(endMinute - 5)
-    let refBar: Bar | undefined =
-      preferred !== undefined && Number.isFinite(preferred.close) && preferred.close > 0 ? preferred : undefined
-    if (refBar === undefined) {
-      for (let t = endMinute - 1; t >= Math.max(startMinute, endMinute - 10); t--) {
-        const candidate = byMinute.get(t)
-        if (candidate !== undefined && Number.isFinite(candidate.close) && candidate.close > 0) {
-          refBar = candidate
-          break
-        }
-      }
-    }
-    if (refBar !== undefined) {
-      retRecentBps = (endBar.close / refBar.close - 1) * 10_000
+  if (endMinute - 5 >= startMinute) {
+    const endBar = byMinute.get(endMinute)
+    const refBar = byMinute.get(endMinute - 5)
+    if (endBar !== undefined && refBar !== undefined) {
+      const ret = (endBar.close / refBar.close - 1) * 10_000
+      if (Number.isFinite(ret)) retRecentBps = ret
     }
   }
   let pathEfficiency: number | null = null
-  if (closesInWindow.length >= 3) {
+  const minBarsForPathEfficiency = Math.max(3, Math.ceil((endMinute - startMinute + 1) / 2))
+  if (
+    byMinute.get(startMinute) !== undefined &&
+    byMinute.get(endMinute) !== undefined &&
+    closesInWindow.length >= minBarsForPathEfficiency
+  ) {
     const first = closesInWindow[0]
     const last = closesInWindow[closesInWindow.length - 1]
     if (first !== undefined && last !== undefined) {
@@ -305,12 +336,14 @@ const extractObservedWindowStats = (
           path += Math.abs(curr - prev)
         }
       }
-      pathEfficiency = path > 0 ? Math.abs(last - first) / path : 0
+      const rawEff = path > 0 ? Math.abs(last - first) / path : 0
+      if (Number.isFinite(rawEff)) pathEfficiency = rawEff
     }
   }
+  const windowVwap = totalVolume > 0 ? dollarVolumeUsd / totalVolume : null
   return {
     retRecentBps,
-    windowVwap: totalVolume > 0 ? dollarVolumeUsd / totalVolume : null,
+    windowVwap: windowVwap !== null && Number.isFinite(windowVwap) && windowVwap > 0 ? windowVwap : null,
     windowDollarVolumeUsd: dollarVolumeUsd,
     pathEfficiency,
   }
@@ -406,11 +439,16 @@ const evaluateXenonPlan = (
     })
   }
 
+  const openNanos = parseUtcNanos(session.openAt) ?? BigInt(open) * 1_000_000n
   const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
   for (const bar of bars) {
     const byMinute = bySymbol.get(bar.symbol)
     if (byMinute === undefined || !bar.final) continue
-    const index = (Date.parse(bar.eventAt) - open) / 60_000
+    const barNanos = parseUtcNanos(bar.eventAt)
+    if (barNanos === null) continue
+    const deltaNanos = barNanos - openNanos
+    if (deltaNanos < 0n || deltaNanos % 60_000_000_000n !== 0n) continue
+    const index = Number(deltaNanos / 60_000_000_000n)
     if (!Number.isInteger(index) || index < 0 || index > minute) continue
     if (byMinute.has(index)) return invalid('Duplicate Xenon bar for the same symbol and minute')
     byMinute.set(index, bar)
@@ -469,17 +507,20 @@ const evaluateXenonPlan = (
       | undefined
     if (observedRankingActive) {
       const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-      const cutoffMs = parseUtcMillis(cutoffAt)
-      if (cutoffMs === undefined) {
+      const cutoffNanos = parseUtcNanos(cutoffAt)
+      const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
+      if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
         return invalid('Invalid cutoff timestamp for Xenon observed ranking')
       }
+      const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
       const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
       const quotes = symbols.map(({ symbol }) =>
         extractObservedQuote(
           symbol,
           latestQuotes?.[symbol],
-          cutoffMs,
-          manifest.maximumQuoteAgeMs,
+          cutoffNanos,
+          openNanos,
+          effectiveMaxQuoteAgeMs,
           excludedSymbols.has(symbol),
         ),
       )

@@ -81,7 +81,35 @@ const makeObservation = (options: {
     readonly reason: 'not-ready' | 'freshness'
     readonly message: string
   }[]
+  readonly observedAt?: string
   readonly maximumQuoteAgeMs?: number
+  readonly protocolMaxQuoteAgeMs?: number
+  readonly omitBarMinutes?: Readonly<Record<string, readonly number[]>>
+  readonly barEventAtOverrides?: Readonly<Record<string, Readonly<Record<number, string>>>>
+  readonly barOpenOverrides?: readonly {
+    readonly symbol: string
+    readonly minute: number
+    readonly open: number
+  }[]
+  readonly barVolumeOverrides?: readonly {
+    readonly symbol: string
+    readonly minute: number
+    readonly volume: number
+  }[]
+  readonly quoteOverrides?: Readonly<
+    Record<
+      string,
+      {
+        readonly symbol?: string
+        readonly bidPrice: number
+        readonly askPrice: number
+        readonly bidSize: number
+        readonly askSize: number
+        readonly eventAt: string
+        readonly ingestedAt?: string
+      }
+    >
+  >
   readonly barOverrides?: readonly {
     readonly symbol: string
     readonly minute: number
@@ -97,7 +125,7 @@ const makeObservation = (options: {
   readonly trending?: boolean
 }) => {
   const m = options.minute
-  const observedAt = at(m + 1, 1_000)
+  const observedAt = options.observedAt ?? at(m + 1, 1_000)
   const defaultRet = options.defaultRet30Bps ?? 15
   const trending = options.trending ?? true
   const omit = new Set(options.omitQuotes ?? [])
@@ -119,27 +147,33 @@ const makeObservation = (options: {
     return 100 * (1 + (targetRet * frac) / 10_000)
   }
 
-  const bars = v52CandidateSymbols.flatMap((symbol) =>
-    [...barMinutes]
+  const bars = v52CandidateSymbols.flatMap((symbol) => {
+    const omittedForSym = new Set(options.omitBarMinutes?.[symbol] ?? [])
+    return [...barMinutes]
       .sort((a, b) => a - b)
+      .filter((t) => !omittedForSym.has(t))
       .map((t) => {
         const ov = options.barOverrides?.find((b) => b.symbol === symbol && b.minute === t)
+        const openOv = options.barOpenOverrides?.find((b) => b.symbol === symbol && b.minute === t)
+        const volOv = options.barVolumeOverrides?.find((b) => b.symbol === symbol && b.minute === t)
         const close = closeFor(symbol, t)
         return {
           symbol,
           final: true,
-          eventAt: at(t),
-          open: t === 0 ? 100 : close * 0.9999,
+          eventAt: options.barEventAtOverrides?.[symbol]?.[t] ?? at(t),
+          open: openOv?.open ?? (t === 0 ? 100 : close * 0.9999),
           close,
-          volume: ov?.volume ?? 1_000,
+          volume: volOv?.volume ?? ov?.volume ?? 1_000,
         }
-      }),
-  )
+      })
+  })
 
   const latestQuotes = Object.fromEntries(
     v52CandidateSymbols
       .filter((s) => !omit.has(s))
       .map((symbol) => {
+        const qOverride = options.quoteOverrides?.[symbol]
+        if (qOverride !== undefined) return [symbol, qOverride]
         const px = closeFor(symbol, originEnd)
         if (crossed.has(symbol)) {
           return [
@@ -170,8 +204,15 @@ const makeObservation = (options: {
       }),
   )
 
+  const protocol =
+    options.protocol === undefined
+      ? undefined
+      : options.protocolMaxQuoteAgeMs === undefined
+        ? options.protocol
+        : { ...options.protocol, maximumQuoteAgeMs: options.protocolMaxQuoteAgeMs }
+
   return {
-    ...(options.protocol === undefined ? {} : { protocol: options.protocol }),
+    ...(protocol === undefined ? {} : { protocol }),
     ...(options.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: options.xenonFilledSymbols }),
     xenonHistory: priorDates.map((date, index) => ({
       sessionDate: date,
@@ -564,5 +605,259 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       ['QQQ', 'SHORT'],
     ])
     expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(rot3, { featureFlags: flags }))).toEqual([])
+  })
+
+  test('never substitutes an older or newer bar when the exact 5m bar is missing', () => {
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+
+    // 1. Missing bar 175 (endMinute - 5) with a sharp jump at bar 179 (-30bp from 179->180):
+    // must NOT substitute 179; retRecentBps must stay null so AMD is preserved.
+    const missingExactWithNewer = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80, NVDA: 50 },
+      omitBarMinutes: { AMD: [175] },
+      barOverrides: [{ symbol: 'AMD', minute: 179, close: 101.35 }],
+    })
+    const res1 = Result.getOrThrow(xenonEntryOrdersWithFeatures(missingExactWithNewer, { featureFlags: flags }))
+    expect(res1.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+
+    // 2. Missing bars 175..179 with a spike at bar 170 (endMinute - 10):
+    // must NOT substitute 170 for retRecentBps; AMD stays selected (path efficiency reflects the real bar-170 spike).
+    const missingExactWithOlder = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80, NVDA: 50 },
+      omitBarMinutes: { AMD: [175, 176, 177, 178, 179] },
+      barOverrides: [{ symbol: 'AMD', minute: 170, close: 101.35 }],
+    })
+    const res2 = Result.getOrThrow(xenonEntryOrdersWithFeatures(missingExactWithOlder, { featureFlags: flags }))
+    expect(res2.map((c) => c.order.symbol)).toEqual(['MSFT', 'AMD', 'QQQ'])
+  })
+
+  test('never fill-forwards missing 30m endpoint bars for SMH or QQQ and rotates honestly', () => {
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+
+    // QQQ misses bar 180 (has 179), SMH misses bar 150 (has 149): neither may fill-forward.
+    const gappedEndpoints = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, IWM: 45, SMH: 120, AMD: 95, MSFT: 80 },
+      omitBarMinutes: {
+        QQQ: [180],
+        SMH: [150],
+      },
+    })
+    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(gappedEndpoints, { featureFlags: flags }))
+    expect(res.map((c) => [c.order.symbol, c.order.side])).toEqual([
+      ['AMD', 'LONG'],
+      ['MSFT', 'LONG'],
+      ['IWM', 'LONG'],
+    ])
+  })
+
+  test('does not let a severely gapped sparse window inflate pathEfficiency to 1.0', () => {
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+
+    // AMD has only 3 bars (150, 165, 180) with same +80bp return as complete-bar NVDA.
+    // Give NVDA a gentle zigzag so its true pathEfficiency is ~0.75 (effFactor = 0.875).
+    // A 3-bar AMD would falsely get pathEfficiency = 1.0 (effFactor = 1.0) and beat NVDA!
+    // With sparse gating, AMD gets pathEfficiency = null (neutral 0.5 -> effFactor = 0.75) and loses to NVDA.
+    const zigzagOverrides: { symbol: string; minute: number; close: number }[] = []
+    for (let t = 151; t < 180; t++) {
+      const base = 100 * (1 + (80 * (t - 150)) / 30 / 10_000)
+      const wobble = t % 2 === 0 ? 0.004 : -0.004
+      zigzagOverrides.push({ symbol: 'NVDA', minute: t, close: base + wobble })
+    }
+    const omitAmdMiddle: number[] = []
+    for (let t = 151; t < 180; t++) {
+      if (t !== 165) omitAmdMiddle.push(t)
+    }
+
+    const obs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 80, NVDA: 80, MSFT: 70 },
+      omitBarMinutes: { AMD: omitAmdMiddle },
+      barOverrides: zigzagOverrides,
+    })
+    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
+    expect(res.map((c) => c.order.symbol)).toEqual(['NVDA', 'MSFT', 'QQQ'])
+  })
+
+  test('fails closed per symbol on malformed bar price/volume and ignores sub-millisecond non-boundary bars', () => {
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+
+    const obs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 120, NVDA: 110, AVGO: 100, INTC: 90, MSFT: 80, AAPL: 70 },
+      barVolumeOverrides: [
+        { symbol: 'AMD', minute: 170, volume: -10 },
+        { symbol: 'NVDA', minute: 170, volume: Number.NaN },
+      ],
+      barOpenOverrides: [{ symbol: 'AVGO', minute: 170, open: 0 }],
+      // Sub-millisecond non-boundary timestamp for MSFT bar 180 -> must be ignored, not snapped to minute 180
+      barEventAtOverrides: {
+        MSFT: {
+          180: new Date(openMs + 180 * 60_000)
+            .toISOString()
+            .replace('Z', '')
+            .replace(/\.000$/, '.000500000Z'),
+        },
+      },
+    })
+    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
+    expect(res.map((c) => c.order.symbol)).toEqual(['INTC', 'AAPL', 'QQQ'])
+  })
+
+  test('enforces nanosecond causality, session-open lower bound, quote-age fallback, share units, and one-sided rejection in extractObservedQuote', () => {
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const cutoffIso = at(181, 1_000)
+    const futureNs = new Date(openMs + 181 * 60_000 + 1_000).toISOString().replace('Z', '500000Z')
+    const oneNsOlder = new Date(openMs + 181 * 60_000 + 999).toISOString().replace('Z', '999999Z')
+
+    // 1. Sub-ms future eventAt, sub-ms future ingestedAt, pre-session eventAt, one-sided quote, symbol mismatch,
+    //    and share-unit depth (< $5,000 at 40 shares * $100.80 = $4,032; must NOT multiply by 100!)
+    const obs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      observedAt: cutoffIso,
+      ret30Bps: {
+        QQQ: 30,
+        AMD: 120,
+        NVDA: 115,
+        AVGO: 110,
+        INTC: 105,
+        MU: 100,
+        MRVL: 95,
+        MSFT: 90,
+      },
+      quoteOverrides: {
+        // Sub-ms future eventAt (> observedAt by 500us)
+        AMD: {
+          symbol: 'AMD',
+          bidPrice: 101.19,
+          askPrice: 101.21,
+          bidSize: 600,
+          askSize: 600,
+          eventAt: futureNs,
+          ingestedAt: cutoffIso,
+        },
+        // Sub-ms future ingestedAt (> observedAt by 500us)
+        NVDA: {
+          symbol: 'NVDA',
+          bidPrice: 101.14,
+          askPrice: 101.16,
+          bidSize: 600,
+          askSize: 600,
+          eventAt: at(181, 500),
+          ingestedAt: futureNs,
+        },
+        // Pre-session quote (before session open)
+        AVGO: {
+          symbol: 'AVGO',
+          bidPrice: 101.09,
+          askPrice: 101.11,
+          bidSize: 600,
+          askSize: 600,
+          eventAt: new Date(openMs - 60_000).toISOString(),
+          ingestedAt: cutoffIso,
+        },
+        // One-sided quote (bidPrice=0, bidSize=0)
+        INTC: {
+          symbol: 'INTC',
+          bidPrice: 0,
+          askPrice: 101.06,
+          bidSize: 0,
+          askSize: 600,
+          eventAt: at(181, 500),
+          ingestedAt: cutoffIso,
+        },
+        // Mismatched quote symbol
+        MU: {
+          symbol: 'WRONG',
+          bidPrice: 100.99,
+          askPrice: 101.01,
+          bidSize: 600,
+          askSize: 600,
+          eventAt: at(181, 500),
+          ingestedAt: cutoffIso,
+        },
+        // Share units: 40 shares * ~$100.95 = ~$4,038 < $5,000 -> rejected (never multiplied by 100!)
+        MRVL: {
+          symbol: 'MRVL',
+          bidPrice: 100.94,
+          askPrice: 100.96,
+          bidSize: 600,
+          askSize: 40,
+          eventAt: at(181, 500),
+          ingestedAt: cutoffIso,
+        },
+        // Share units: 60 shares * ~$100.91 = ~$6,054 >= $5,000 -> admitted
+        MSFT: {
+          symbol: 'MSFT',
+          bidPrice: 100.89,
+          askPrice: 100.91,
+          bidSize: 600,
+          askSize: 60,
+          eventAt: at(181, 500),
+          ingestedAt: cutoffIso,
+        },
+      },
+    })
+    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
+    // All 6 invalid/under-depth semis (AMD, NVDA, AVGO, INTC, MU, MRVL) are rejected; COHR takes the open semi slot at default +15bp.
+    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT', 'COHR', 'QQQ'])
+    expect(res[0]!.tobUsd).toBeCloseTo(100.91 * 60, 6)
+
+    // 2. maximumQuoteAgeMs: 0 rejects a quote even 1ns older than cutoffAt
+    const zeroAge = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      observedAt: cutoffIso,
+      maximumQuoteAgeMs: 0,
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90 },
+      quoteEventAt: { AMD: oneNsOlder },
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(zeroAge, { featureFlags: flags })).map((c) => c.order.symbol),
+    ).not.toContain('AMD')
+
+    // 3. Negative or NaN maximumQuoteAgeMs fails closed
+    for (const badAge of [-1, Number.NaN]) {
+      const badAgeObs = makeObservation({
+        minute: 180,
+        protocol: candidateJevProtocolV60Document,
+        observedAt: cutoffIso,
+        maximumQuoteAgeMs: badAge,
+        ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90 },
+      })
+      expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(badAgeObs, { featureFlags: flags }))).toEqual([])
+    }
+
+    // 4. Omitted manifest.maximumQuoteAgeMs falls back to protocol.maximumQuoteAgeMs (10_000ms)
+    const fallbackAgeObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      protocolMaxQuoteAgeMs: 10_000,
+      observedAt: cutoffIso,
+      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 80, MSFT: 90 },
+      quoteEventAt: { AMD: at(180, 0) }, // 61s old > 10s protocol cap
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(fallbackAgeObs, { featureFlags: flags })).map(
+        (c) => c.order.symbol,
+      ),
+    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+
+    // 5. Non-causal manifest (observedAt < rangeEndAt) fails loudly
+    const nonCausal = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      observedAt: at(180, 59_000), // 1s before rangeEndAt = at(181)
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90 },
+    })
+    expect(Result.isFailure(xenonEntryOrdersWithFeatures(nonCausal, { featureFlags: flags }))).toBe(true)
   })
 })
