@@ -40,17 +40,34 @@ export interface XenonObservedP2Input {
   readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
 }
 
-export interface XenonObservedRankedCandidate {
+interface ObservedLeg {
   readonly si: number
   readonly sym: string
   readonly cluster: XenonCluster
   readonly px: number
-  readonly score: number
-  readonly netRet30Bps: number
+}
+
+interface ObservedOpportunity extends ObservedLeg {
+  readonly retBps: number
+  readonly atrBps: number
+  readonly dvolUsd: number
+  readonly windowDollarVolumeUsd: number
+  readonly pathEfficiency: number
   readonly spreadBps: number
   readonly sideTobUsd: number
-  readonly pinned: boolean
 }
+
+export type XenonObservedRankedCandidate = ObservedLeg &
+  (
+    | { readonly pinned: true }
+    | {
+        readonly pinned: false
+        readonly score: number
+        readonly netRet30Bps: number
+        readonly spreadBps: number
+        readonly sideTobUsd: number
+      }
+  )
 
 export interface XenonObservedP2Selection {
   readonly rqBps: number | null
@@ -137,7 +154,8 @@ export const observedSideLiquidity = (
 }
 
 const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObservedRankedCandidate): number => {
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  if (a.pinned) return b.pinned ? a.si - b.si : -1
+  if (b.pinned) return 1
   if (b.score !== a.score) return b.score - a.score
   if (b.netRet30Bps !== a.netRet30Bps) return b.netRet30Bps - a.netRet30Bps
   if (a.spreadBps !== b.spreadBps) return a.spreadBps - b.spreadBps
@@ -154,10 +172,11 @@ const emptySelection = (rqBps: number | null, rqBenchmarkAtr10Bps: number | null
   netSignalBpsBySymbol: new Map(),
 })
 
-/**
- * Pure, causal, zero-frozen-metadata P2 ranking across the approved universe using only
- * timestamped OHLCV bar statistics and real current quote spread/size.
- */
+const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
+
+const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
+  a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
+
 export const selectObservedP2Candidates = (input: {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
@@ -188,246 +207,124 @@ export const selectObservedP2Candidates = (input: {
     return emptySelection(null, null)
   }
 
-  const candidateSymbolSet = new Set(policy.candidateSymbols)
+  const config = OBSERVED_P2_RANKING_CONFIG
+  const approved = new Set(policy.candidateSymbols)
+  const seen = new Set<string>()
   const validReturns: number[] = []
-  const ret30ByIndex = Array.from({ length: nSym }, (): number => Number.NaN)
-  for (let si = 0; si < nSym; si++) {
-    const meta = symbols[si]
-    const px = cm[si]
-    const prevPx = c150[si]
-    const stats = observed.windowStats[si]
-    if (meta === undefined || meta.candidateSymbol === false || !candidateSymbolSet.has(meta.symbol)) continue
-    if (valM[si] !== true || val150[si] !== true) continue
-    if (px === undefined || prevPx === undefined || !Number.isFinite(px) || !Number.isFinite(prevPx)) continue
-    if (px <= 0 || prevPx <= 0) continue
-    if (!isValidObservedWindowStats(stats)) continue
-    const rawQuote = observed.quotes[si]
-    if (rawQuote !== null && rawQuote !== undefined) {
-      if (!isValidPositiveQuote(rawQuote)) continue
-      const quoteBarRetBps = (rawQuote.midPrice / px - 1) * 1e4
-      if (!Number.isFinite(quoteBarRetBps)) continue
-      if (Math.abs(quoteBarRetBps) > OBSERVED_P2_RANKING_CONFIG.maxQuoteToBarDriftBps) continue
-    }
-    const ret = (px / prevPx - 1) * 1e4
-    if (!Number.isFinite(ret)) continue
-    ret30ByIndex[si] = ret
-    validReturns.push(ret)
-  }
-
-  if (validReturns.length < OBSERVED_P2_RANKING_CONFIG.minValidUniverseSymbols) {
-    return emptySelection(null, null)
-  }
-  const universeMedianRetBps = medianFinite(validReturns)
-  if (!Number.isFinite(universeMedianRetBps)) {
-    return emptySelection(null, null)
-  }
-
-  const benchCands: {
-    readonly si: number
-    readonly spreadBps: number
-    readonly dvolUsd: number
-    readonly winDvUsd: number
-    readonly retBps: number
-    readonly atrBps: number | null
-  }[] = []
-  for (let si = 0; si < nSym; si++) {
-    const meta = symbols[si]
-    const retBps = ret30ByIndex[si]
-    const px = cm[si]
-    if (
-      meta === undefined ||
-      meta.cluster !== 'BROAD_INDEX' ||
-      meta.candidateSymbol === false ||
-      !candidateSymbolSet.has(meta.symbol)
-    ) {
-      continue
-    }
-    if (retBps === undefined || !Number.isFinite(retBps)) continue
-    if (px === undefined || !Number.isFinite(px) || px <= 0) continue
-    const q = observed.quotes[si]
-    if (!isValidPositiveQuote(q)) continue
-    if (q.spreadBps > OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) continue
-    const benchSideTobUsd =
-      retBps > 0 ? q.askNotionalUsd : retBps < 0 ? q.bidNotionalUsd : Math.min(q.bidNotionalUsd, q.askNotionalUsd)
-    if (benchSideTobUsd < OBSERVED_P2_RANKING_CONFIG.minObservedSideTobUsd) continue
-    const quoteBarRetBps = (q.midPrice / px - 1) * 1e4
-    if (!Number.isFinite(quoteBarRetBps)) continue
-    if (Math.abs(quoteBarRetBps) > OBSERVED_P2_RANKING_CONFIG.maxQuoteToBarDriftBps) continue
-    if (retBps !== 0 && Math.sign(retBps) * quoteBarRetBps < -OBSERVED_P2_RANKING_CONFIG.maxAdverseQuoteDriftBps) {
-      continue
-    }
-    const dvRaw = dvol[si]
-    const stats = observed.windowStats[si]
-    if (!isValidObservedWindowStats(stats)) continue
-    const atrVal = atr[si]
-    benchCands.push({
-      si,
-      spreadBps: q.spreadBps,
-      dvolUsd: dvRaw !== undefined && Number.isFinite(dvRaw) && dvRaw > 0 ? dvRaw : 0,
-      winDvUsd: stats.windowDollarVolumeUsd,
-      retBps,
-      atrBps: atrVal !== undefined && Number.isFinite(atrVal) && atrVal > 0 ? atrVal : null,
-    })
-  }
-  benchCands.sort((a, b) => {
-    if (a.spreadBps !== b.spreadBps) return a.spreadBps - b.spreadBps
-    if (b.dvolUsd !== a.dvolUsd) return b.dvolUsd - a.dvolUsd
-    if (b.winDvUsd !== a.winDvUsd) return b.winDvUsd - a.winDvUsd
-    return a.si - b.si
-  })
-
-  const topBench = benchCands[0]
-  const rqBps = topBench !== undefined ? topBench.retBps : universeMedianRetBps
-  const rqBenchmarkAtr10Bps = topBench !== undefined ? topBench.atrBps : null
-
-  const minBenchBps = Math.max(policy.p2MidMinReturnBps, OBSERVED_P2_RANKING_CONFIG.minBenchmarkReturnBps)
-  if (!Number.isFinite(rqBps) || Math.abs(rqBps) < minBenchBps) {
-    return emptySelection(rqBps, rqBenchmarkAtr10Bps)
-  }
-
-  const side: 1 | -1 = rqBps > 0 ? 1 : -1
-  if (universeMedianRetBps * side < 0) {
-    return emptySelection(rqBps, rqBenchmarkAtr10Bps)
-  }
-  const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
-
+  const opportunities: ObservedOpportunity[] = []
   const corePool: XenonObservedRankedCandidate[] = []
   const etfPool: XenonObservedRankedCandidate[] = []
-  const logDenom = Math.log1p(OBSERVED_P2_RANKING_CONFIG.liqRefMultiple)
 
-  for (let si = 0; si < nSym; si++) {
-    const meta = symbols[si]
-    if (meta === undefined || meta.candidateSymbol === false || !candidateSymbolSet.has(meta.symbol)) continue
-    if (valM[si] !== true) continue
+  for (const [si, meta] of symbols.entries()) {
+    if (meta.candidateSymbol === false || !approved.has(meta.symbol)) continue
+    if (seen.has(meta.symbol)) return emptySelection(null, null)
+    seen.add(meta.symbol)
     const px = cm[si]
-    if (px === undefined || !Number.isFinite(px) || px <= 0) continue
+    if (valM[si] !== true || px === undefined || !Number.isFinite(px) || px <= 0) continue
 
-    const isPinned = pinnedSymbols?.has(meta.symbol) === true
-    const rawQuote = observed.quotes[si]
-    const validQuote = isValidPositiveQuote(rawQuote) ? rawQuote : null
-    const rawStats = observed.windowStats[si]
-    const stats = rawStats !== null && rawStats !== undefined ? rawStats : null
-    const rawRet30 = ret30ByIndex[si]
-
-    if (isPinned) {
-      const sideTobUsd = validQuote === null ? 0 : side > 0 ? validQuote.askNotionalUsd : validQuote.bidNotionalUsd
-      const spreadBps = validQuote === null ? 0 : validQuote.spreadBps
-      const dirRet30Bps = rawRet30 !== undefined && Number.isFinite(rawRet30) ? side * rawRet30 : side * rqBps
-      const netRet30Bps = dirRet30Bps - 2 * spreadBps
-      const candidate: XenonObservedRankedCandidate = {
-        si,
-        sym: meta.symbol,
-        cluster: meta.cluster,
-        px,
-        score: Number.POSITIVE_INFINITY,
-        netRet30Bps,
-        spreadBps,
-        sideTobUsd,
-        pinned: true,
-      }
-      if (meta.cluster === 'BROAD_INDEX') etfPool.push(candidate)
-      else corePool.push(candidate)
-      continue
+    const leg = { si, sym: meta.symbol, cluster: meta.cluster, px }
+    const pinned = pinnedSymbols?.has(meta.symbol) === true
+    if (pinned) {
+      const pool = meta.cluster === 'BROAD_INDEX' ? etfPool : corePool
+      pool.push({ ...leg, pinned: true })
     }
 
-    if (eligibleCandidate !== undefined && !eligibleCandidate(meta.symbol, orderSide)) continue
-    if (rawRet30 === undefined || !Number.isFinite(rawRet30)) continue
-    if (validQuote === null) continue
+    const prevPx = c150[si]
+    if (val150[si] !== true || prevPx === undefined || !Number.isFinite(prevPx) || prevPx <= 0) continue
+    const stats = observed.windowStats[si]
     if (!isValidObservedWindowStats(stats)) continue
+    const retBps = relativeBps(px, prevPx)
+    if (!Number.isFinite(retBps)) continue
 
-    const sideTobUsd = side > 0 ? validQuote.askNotionalUsd : validQuote.bidNotionalUsd
-    if (validQuote.spreadBps > OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) continue
-    if (sideTobUsd < OBSERVED_P2_RANKING_CONFIG.minObservedSideTobUsd) continue
+    const quote = observed.quotes[si]
+    if (quote !== null && !isValidPositiveQuote(quote)) continue
+    const driftBps = quote === null ? null : relativeBps(quote.midPrice, px)
+    if (driftBps !== null && (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)) continue
 
-    const quoteBarRetBps = (validQuote.midPrice / px - 1) * 1e4
-    if (!Number.isFinite(quoteBarRetBps)) continue
-    if (Math.abs(quoteBarRetBps) > OBSERVED_P2_RANKING_CONFIG.maxQuoteToBarDriftBps) continue
-    if (side * quoteBarRetBps < -OBSERVED_P2_RANKING_CONFIG.maxAdverseQuoteDriftBps) continue
+    // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
+    validReturns.push(retBps)
+    if (pinned || quote === null || driftBps === null || quote.spreadBps > config.maxObservedSpreadBps) continue
+    const atrBps = atr[si]
+    if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
 
-    const dirRet30Bps = side * rawRet30
-    if (dirRet30Bps <= 0) continue
-    const netRet30Bps = dirRet30Bps - 2 * validQuote.spreadBps
-    if (netRet30Bps < OBSERVED_P2_RANKING_CONFIG.minNetSignalBps) continue
-
-    const atrRaw = atr[si]
-    if (atrRaw === undefined || !Number.isFinite(atrRaw) || atrRaw <= 0) continue
-    const volBps = Math.max(atrRaw, 50)
-    const volNormNetSignal = netRet30Bps / volBps
-    if (volNormNetSignal < OBSERVED_P2_RANKING_CONFIG.minVolNormNetSignal) continue
-
-    if (stats.retRecentBps !== null) {
-      const maxAllowedReversal = Math.max(
-        OBSERVED_P2_RANKING_CONFIG.maxRecentReversalAbsBps,
-        OBSERVED_P2_RANKING_CONFIG.maxRecentReversalFraction * dirRet30Bps,
-      )
-      if (side * stats.retRecentBps < -maxAllowedReversal) continue
+    const direction = Math.sign(retBps)
+    const sideTobUsd =
+      direction > 0
+        ? quote.askNotionalUsd
+        : direction < 0
+          ? quote.bidNotionalUsd
+          : Math.min(quote.bidNotionalUsd, quote.askNotionalUsd)
+    if (sideTobUsd < config.minObservedSideTobUsd || direction * driftBps < -config.maxAdverseQuoteDriftBps) continue
+    const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
+    if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
+    if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
+      continue
+    if (eligibleCandidate !== undefined) {
+      const eligible =
+        direction === 0
+          ? eligibleCandidate(meta.symbol, 'LONG') || eligibleCandidate(meta.symbol, 'SHORT')
+          : eligibleCandidate(meta.symbol, direction > 0 ? 'LONG' : 'SHORT')
+      if (eligible !== true) continue
     }
-
-    if (stats.windowVwap !== null) {
-      const vwapOffsetBps = side * ((px / stats.windowVwap - 1) * 1e4)
-      if (vwapOffsetBps < -OBSERVED_P2_RANKING_CONFIG.maxAdverseVwapOffsetBps) continue
-    }
-
-    const relRet30Bps = dirRet30Bps - side * universeMedianRetBps
-    if (meta.cluster !== 'BROAD_INDEX' && relRet30Bps < 0) continue
-
-    const rsVolNorm = meta.cluster === 'BROAD_INDEX' ? 0 : Math.max(0, relRet30Bps / volBps)
-    const eff = clip(stats.pathEfficiency, 0, 1)
-    const effFactor = 0.5 + 0.5 * eff
-    const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
-    const score = (volNormNetSignal + 0.5 * rsVolNorm) * effFactor * liqFactor
-    if (!Number.isFinite(score) || score <= 0) continue
-
-    const candidate: XenonObservedRankedCandidate = {
-      si,
-      sym: meta.symbol,
-      cluster: meta.cluster,
-      px,
-      score,
-      netRet30Bps,
-      spreadBps: validQuote.spreadBps,
+    const dv = dvol[si]
+    opportunities.push({
+      ...leg,
+      retBps,
+      atrBps,
+      dvolUsd: dv !== undefined && Number.isFinite(dv) && dv > 0 ? dv : 0,
+      windowDollarVolumeUsd: stats.windowDollarVolumeUsd,
+      pathEfficiency: stats.pathEfficiency,
+      spreadBps: quote.spreadBps,
       sideTobUsd,
-      pinned: false,
-    }
-    if (meta.cluster === 'BROAD_INDEX') etfPool.push(candidate)
-    else corePool.push(candidate)
+    })
   }
 
-  corePool.sort(compareRankedCandidates)
-  etfPool.sort(compareRankedCandidates)
+  if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
+  const universeMedianRetBps = medianFinite(validReturns)
+  if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null)
+  const benchmark = opportunities.filter((row) => row.cluster === 'BROAD_INDEX').sort(compareBenchmarks)[0]
+  const rqBps = benchmark?.retBps ?? universeMedianRetBps
+  const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
+  const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
+  const side = rqBps > 0 ? 1 : -1
+  if (Math.abs(rqBps) < minBenchBps || universeMedianRetBps * side < 0) {
+    return emptySelection(rqBps, rqBenchmarkAtr10Bps)
+  }
+
+  const logDenom = Math.log1p(config.liqRefMultiple)
+  for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+    const netRet30Bps = side * retBps - 2 * spreadBps
+    if (netRet30Bps < config.minNetSignalBps) continue
+    const volBps = Math.max(atrBps, 50)
+    const volNormNetSignal = netRet30Bps / volBps
+    if (volNormNetSignal < config.minVolNormNetSignal) continue
+
+    const etf = cluster === 'BROAD_INDEX'
+    const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
+    if (relativeStrength < 0) continue
+    const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
+    const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
+    const score = (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * effFactor * liqFactor
+    if (!Number.isFinite(score) || score <= 0) continue
+
+    const pool = etf ? etfPool : corePool
+    pool.push({ si, sym, cluster, px, score, netRet30Bps, spreadBps, sideTobUsd, pinned: false })
+  }
 
   const coreLegs: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
-  for (const candidate of corePool) {
-    if (!candidate.pinned) continue
-    if (coreLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
-    coreLegs.push(candidate)
-    clusterCounts.set(candidate.cluster, (clusterCounts.get(candidate.cluster) ?? 0) + 1)
-  }
-  for (const candidate of corePool) {
-    if (candidate.pinned) continue
-    if (coreLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+  for (const candidate of corePool.sort(compareRankedCandidates)) {
+    if (coreLegs.length >= config.maxCoreLegs) break
     const count = clusterCounts.get(candidate.cluster) ?? 0
-    if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+    if (count >= config.maxCoreLegsPerCluster) continue
     coreLegs.push(candidate)
     clusterCounts.set(candidate.cluster, count + 1)
   }
-
-  const etfLegs = etfPool.slice(0, OBSERVED_P2_RANKING_CONFIG.maxEtfLegs)
+  const etfLegs = etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs)
   const netSignalBpsBySymbol = new Map<string, number>()
-  for (const leg of coreLegs) {
-    netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
-  }
-  for (const leg of etfLegs) {
-    netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
+  for (const leg of [...coreLegs, ...etfLegs]) {
+    if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 
-  return {
-    rqBps,
-    rqBenchmarkAtr10Bps,
-    side,
-    coreLegs,
-    etfLegs,
-    netSignalBpsBySymbol,
-  }
+  return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, netSignalBpsBySymbol }
 }

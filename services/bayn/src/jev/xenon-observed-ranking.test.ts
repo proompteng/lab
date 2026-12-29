@@ -639,7 +639,6 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     // AMD has only 3 bars (150, 165, 180) with same +80bp return as complete-bar NVDA.
     // Give NVDA a gentle zigzag so its true pathEfficiency is ~0.75 (effFactor = 0.875).
     // A 3-bar AMD would falsely get pathEfficiency = 1.0 (effFactor = 1.0) and beat NVDA!
-    // With sparse gating, AMD gets pathEfficiency = null (neutral 0.5 -> effFactor = 0.75) and loses to NVDA.
     const zigzagOverrides: { symbol: string; minute: number; close: number }[] = []
     for (let t = 151; t < 180; t++) {
       const base = 100 * (1 + (80 * (t - 150)) / 30 / 10_000)
@@ -660,6 +659,23 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
     expect(res.map((c) => c.order.symbol)).toEqual(['NVDA', 'MSFT', 'QQQ'])
+  })
+
+  test('zero-volume bars cannot make up a path or provide a return endpoint', () => {
+    const observation = makeObservation({
+      minute: 45,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 40, IWM: 35, AMD: 120, NVDA: 110, MRVL: 95, MSFT: 85, META: 75 },
+      barVolumeOverrides: [
+        { symbol: 'QQQ', minute: 45, volume: 0 },
+        { symbol: 'AMD', minute: 15, volume: 0 },
+        ...Array.from({ length: 16 }, (_, i) => ({ symbol: 'NVDA', minute: 16 + i, volume: 0 })),
+        { symbol: 'MSFT', minute: 45, volume: 0 },
+      ],
+    })
+    const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(observation, { featureFlags: OBSERVED_ON_FLAGS }))
+    expect(contexts.map((c) => c.order.symbol)).toEqual(['MRVL', 'META', 'IWM'])
+    expect(contexts[0]?.rqBps).toBeCloseTo(35, 6)
   })
 
   test('fails closed per symbol on malformed bar price/volume and ignores sub-millisecond non-boundary bars', () => {

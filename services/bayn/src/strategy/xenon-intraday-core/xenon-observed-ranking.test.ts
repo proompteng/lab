@@ -686,8 +686,8 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
     })
 
-    // Non-positive/non-finite QQQ ATR is reported as null rather than -50
-    expect(sel.rqBenchmarkAtr10Bps).toBeNull()
+    expect(sel.rqBps).toBeCloseTo(25, 6)
+    expect(sel.rqBenchmarkAtr10Bps).toBe(200)
     expect(sel.side).toBe(1)
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AAPL')
@@ -697,6 +697,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(sel.coreLegs.map((c) => c.sym)).toContain('MSFT')
     expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     for (const leg of [...sel.coreLegs, ...sel.etfLegs]) {
+      if (leg.pinned) throw new Error('Unexpected pinned fill')
       expect(Number.isFinite(leg.score)).toBe(true)
       expect(leg.score).toBeGreaterThan(0)
     }
@@ -811,6 +812,70 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(sel.rqBps).toBeCloseTo(30, 6)
   })
 
+  test('checks a benchmark on its own side before it can veto the rest of the universe', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 5,
+        ret30Bps: { QQQ: -dir * 35, IWM: dir * 25, MU: dir * 80, TSLA: dir * 75 },
+        quotes: { QQQ: makeQuote(100 - dir * 0.35, 1) },
+      })
+      const input = { ...s, policy, symbols, observed: s }
+      const blocked = dir === 1 ? 'SHORT' : 'LONG'
+      const unblocked = selectObservedP2Candidates({
+        ...input,
+        eligibleCandidate: (sym, side) => sym !== 'QQQ' || side === blocked,
+      })
+      expect(unblocked.side).toBeNull()
+      const qqq = v52CandidateSymbols.indexOf('QQQ')
+      const invalidStats = (stats: Partial<XenonObservedBarWindowStats>) => ({
+        observed: {
+          quotes: s.quotes,
+          windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
+        },
+      })
+      for (const override of [
+        { eligibleCandidate: (sym: string, side: string) => sym !== 'QQQ' || side !== blocked },
+        { atr: s.atr.with(qqq, 0) },
+        invalidStats({ pathEfficiency: null }),
+        invalidStats({ retRecentBps: dir * 25 }),
+        invalidStats({ windowVwap: 100 - dir * 0.7 }),
+      ]) {
+        const result = selectObservedP2Candidates({ ...input, ...override })
+        expect(result.rqBps).toBeCloseTo(dir * 25, 6)
+        expect(result.side).toBe(dir)
+        expect(result.coreLegs.map((c) => c.sym)).toEqual(['MU', 'TSLA'])
+        expect(result.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+        expect(result.netSignalBpsBySymbol.get('MU')).toBeCloseTo(dir * 76, 6)
+      }
+    }
+  })
+
+  test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 5,
+        ret30Bps: { QQQ: dir * 10, IWM: dir * 8, AMD: dir * 14, AAPL: dir * 13.99 },
+      })
+      const result = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+      expect(result.side).toBe(dir)
+      expect(result.coreLegs.map((c) => c.sym)).toEqual(['AMD'])
+      expect(result.netSignalBpsBySymbol.get('AMD')).toBeCloseTo(dir * 10, 6)
+      expect(result.etfLegs).toEqual([])
+    }
+  })
+
+  test('a duplicate cannot supply missing breadth or consume another slot', () => {
+    const s = baseScenario({ defaultRet30Bps: 30 })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      observed: s,
+      symbols: symbols.map((meta) => (meta.symbol === 'AVGO' ? { ...meta, symbol: 'AMD' } : meta)),
+      valM: symbols.map((meta) => ['QQQ', 'AMD', 'AVGO', 'AAPL'].includes(meta.symbol)),
+    })
+    expect(result.side).toBeNull()
+  })
+
   test('passes actual computed direction to eligibleCandidate before ranking and replaces blocked cluster leaders', () => {
     const longScenario = baseScenario({
       defaultRet30Bps: 15,
@@ -901,6 +966,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       eligibleCandidate: (symbol, side) => !(symbol === 'AMD' && side === 'LONG'),
     })
     expect(pinnedKept.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+    expect(pinnedKept.netSignalBpsBySymbol.has('AMD')).toBe(false)
 
     // When all peers in a cluster fail eligibility, no backfill occurs and other clusters keep max 1 leg
     const clusterExhausted = selectObservedP2Candidates({
