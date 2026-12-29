@@ -290,6 +290,7 @@ function inspectFactorioEmpty(?string $logContent): array
  *   empty_check: ?array{empty: bool, reason: string, active_players: int},
  *   last_attempt: ?array{target_key?: string, timestamp?: int},
  *   now: int,
+ *   check_error?: ?string,
  *   min_uptime_ms?: int,
  *   cooldown_seconds?: int,
  * } $input
@@ -305,6 +306,11 @@ function decideAutoUpdate(array $input): array
     }
     if (($input['wings_state'] ?? null) !== 'running') {
         return ['action' => 'skip', 'reason' => 'not_running', 'detail' => (string) ($input['wings_state'] ?? 'unknown')];
+    }
+
+    $checkError = $input['check_error'] ?? null;
+    if (is_string($checkError) && $checkError !== '') {
+        return ['action' => 'error', 'reason' => 'release_check_failed', 'detail' => $checkError];
     }
 
     $update = $input['update'] ?? null;
@@ -345,20 +351,33 @@ function logUpdaterEvent(array $event): void
     echo json_encode($payload, JSON_UNESCAPED_SLASHES), PHP_EOL;
 }
 
-function fetchHttpBody(string $url, int $timeoutSeconds = 15): ?string
+/**
+ * @return array{ok: bool, status: ?int, body: ?string, error: ?string}
+ */
+function fetchHttpBody(string $url, int $timeoutSeconds = 15): array
 {
     try {
         $response = Illuminate\Support\Facades\Http::timeout($timeoutSeconds)
             ->connectTimeout(5)
             ->get($url);
         if ($response->successful()) {
-            return $response->body();
+            return ['ok' => true, 'status' => $response->status(), 'body' => $response->body(), 'error' => null];
         }
-    } catch (Throwable) {
-        return null;
-    }
 
-    return null;
+        return [
+            'ok' => false,
+            'status' => $response->status(),
+            'body' => null,
+            'error' => 'http_' . $response->status(),
+        ];
+    } catch (Throwable $e) {
+        return [
+            'ok' => false,
+            'status' => null,
+            'body' => null,
+            'error' => get_class($e) . ': ' . $e->getMessage(),
+        ];
+    }
 }
 
 function readServerFile(App\Repositories\Daemon\DaemonFileRepository $files, string $path): ?string
@@ -404,7 +423,7 @@ function evaluateDstServer(
     array &$state,
     int $now,
     bool $dryRun,
-): void {
+): bool {
     $daemon = app(App\Repositories\Daemon\DaemonServerRepository::class)->setServer($server);
     $details = $daemon->getDetailsIfAnswered(5);
     $wingsState = is_array($details) ? ($details['state'] ?? null) : null;
@@ -425,7 +444,7 @@ function evaluateDstServer(
         ]);
         logUpdaterEvent(['server' => 'galactic-dst', 'dry_run' => $dryRun, ...$decision]);
 
-        return;
+        return false;
     }
 
     $appId = (string) ($env['SRCDS_APPID'] ?? '343050');
@@ -439,16 +458,50 @@ function evaluateDstServer(
     $steamUrl = getenv('DST_STEAMCMD_API_URL') ?: "https://api.steamcmd.net/v1/info/{$appId}";
     $kleiUrl = getenv('DST_KLEI_BUILDS_URL') ?: 'https://s3.amazonaws.com/dstbuilds/builds.json';
 
-    $steamJson = fetchHttpBody($steamUrl);
-    $kleiJson = fetchHttpBody($kleiUrl);
+    $steamFetch = fetchHttpBody($steamUrl);
+    $kleiFetch = fetchHttpBody($kleiUrl);
 
-    $latestSteamBuildId = $steamJson !== null ? parseSteamCmdPublicBuildId($steamJson, $appId) : null;
-    $latestKleiVersion = $kleiJson !== null ? parseKleiLatestRelease($kleiJson) : null;
+    $latestSteamBuildId = $steamFetch['ok'] && $steamFetch['body'] !== null
+        ? parseSteamCmdPublicBuildId($steamFetch['body'], $appId)
+        : null;
+    $latestKleiVersion = $kleiFetch['ok'] && $kleiFetch['body'] !== null
+        ? parseKleiLatestRelease($kleiFetch['body'])
+        : null;
 
-    $update = dstUpdateTarget($installedVersion, $installedBuildId, $latestKleiVersion, $latestSteamBuildId);
+    $upstreamWarnings = [];
+    if ($latestSteamBuildId === null) {
+        $upstreamWarnings['steam'] = $steamFetch['error'] ?? 'invalid_steamcmd_payload';
+    }
+    if ($latestKleiVersion === null) {
+        $upstreamWarnings['klei'] = $kleiFetch['error'] ?? 'invalid_klei_payload';
+    }
+
+    $steamComparable = $installedBuildId !== null && $latestSteamBuildId !== null;
+    $kleiComparable = $installedVersion !== null && $latestKleiVersion !== null;
+
+    $checkError = null;
+    if ($installedVersion === null && $installedBuildId === null) {
+        $checkError = 'installed_dst_version_unreadable';
+    } elseif (!$steamComparable && !$kleiComparable) {
+        $parts = [];
+        foreach ($upstreamWarnings as $source => $err) {
+            $parts[] = "{$source}={$err}";
+        }
+        if ($installedBuildId === null) {
+            $parts[] = 'installed_buildid_missing';
+        }
+        if ($installedVersion === null) {
+            $parts[] = 'installed_version_missing';
+        }
+        $checkError = implode('; ', $parts);
+    }
+
+    $update = $checkError === null
+        ? dstUpdateTarget($installedVersion, $installedBuildId, $latestKleiVersion, $latestSteamBuildId)
+        : null;
 
     $emptyCheck = null;
-    if ($update !== null || $dryRun) {
+    if ($checkError === null && ($update !== null || $dryRun)) {
         $masterLog = readServerFile($files, '/DoNotStarveTogether/config/server/Master/server_log.txt');
         $cavesLog = readServerFile($files, '/DoNotStarveTogether/config/server/Caves/server_log.txt');
         $emptyCheck = inspectDstEmpty($masterLog, $cavesLog);
@@ -462,6 +515,7 @@ function evaluateDstServer(
         'empty_check' => $emptyCheck,
         'last_attempt' => $state['galactic-dst'] ?? null,
         'now' => $now,
+        'check_error' => $checkError,
     ]);
 
     $event = [
@@ -473,10 +527,14 @@ function evaluateDstServer(
         'latest_steam_buildid' => $latestSteamBuildId,
         ...$decision,
     ];
+    if ($upstreamWarnings !== []) {
+        $event['upstream_warnings'] = $upstreamWarnings;
+    }
     if ($emptyCheck !== null) {
         $event['empty_check'] = $emptyCheck;
     }
 
+    $hadError = $decision['action'] === 'error';
     if ($decision['action'] === 'restart' && !$dryRun) {
         $resp = $daemon->power('restart');
         $event['restart_http_status'] = $resp->status();
@@ -485,10 +543,14 @@ function evaluateDstServer(
                 'target_key' => $decision['update']['target_key'],
                 'timestamp' => $now,
             ];
+        } else {
+            $hadError = true;
         }
     }
 
     logUpdaterEvent($event);
+
+    return $hadError;
 }
 
 function evaluateFactorioServer(
@@ -497,7 +559,7 @@ function evaluateFactorioServer(
     array &$state,
     int $now,
     bool $dryRun,
-): void {
+): bool {
     $daemon = app(App\Repositories\Daemon\DaemonServerRepository::class)->setServer($server);
     $details = $daemon->getDetailsIfAnswered(5);
     $wingsState = is_array($details) ? ($details['state'] ?? null) : null;
@@ -518,7 +580,7 @@ function evaluateFactorioServer(
         ]);
         logUpdaterEvent(['server' => 'galactic-factorio', 'dry_run' => $dryRun, ...$decision]);
 
-        return;
+        return false;
     }
 
     $requestedVersion = (string) ($env['FACTORIO_VERSION'] ?? 'stable');
@@ -531,15 +593,29 @@ function evaluateFactorioServer(
         $installedVersion = parseFactorioInstalledVersion(null, $currentLog);
     }
 
+    $isPinned = preg_match('/^\d+(?:\.\d+){1,3}$/', $requestedVersion) === 1;
     $releasesUrl = getenv('FACTORIO_RELEASES_URL') ?: 'https://factorio.com/api/latest-releases';
-    $releasesJson = preg_match('/^\d+(?:\.\d+){1,3}$/', $requestedVersion) === 1
-        ? null
+    $releasesFetch = $isPinned
+        ? ['ok' => true, 'status' => null, 'body' => null, 'error' => null]
         : fetchHttpBody($releasesUrl);
+    $releasesJson = $releasesFetch['ok'] ? $releasesFetch['body'] : null;
     $targetVersion = resolveFactorioTargetVersion($requestedVersion, $releasesJson);
-    $update = factorioUpdateTarget($requestedVersion, $installedVersion, $releasesJson);
+
+    $checkError = null;
+    if ($installedVersion === null) {
+        $checkError = 'installed_factorio_version_unreadable';
+    } elseif (!$isPinned && !in_array($requestedVersion, ['stable', 'latest', 'experimental'], true)) {
+        $checkError = 'unsupported_factorio_version: ' . $requestedVersion;
+    } elseif ($targetVersion === null) {
+        $checkError = 'factorio_release_check_failed: ' . ($releasesFetch['error'] ?? 'invalid_releases_payload');
+    }
+
+    $update = $checkError === null
+        ? factorioUpdateTarget($requestedVersion, $installedVersion, $releasesJson)
+        : null;
 
     $emptyCheck = null;
-    if ($update !== null || $dryRun) {
+    if ($checkError === null && ($update !== null || $dryRun)) {
         if ($currentLog === null) {
             $currentLog = readServerFile($files, '/factorio-current.log');
         }
@@ -554,6 +630,7 @@ function evaluateFactorioServer(
         'empty_check' => $emptyCheck,
         'last_attempt' => $state['galactic-factorio'] ?? null,
         'now' => $now,
+        'check_error' => $checkError,
     ]);
 
     $event = [
@@ -568,6 +645,7 @@ function evaluateFactorioServer(
         $event['empty_check'] = $emptyCheck;
     }
 
+    $hadError = $decision['action'] === 'error';
     if ($decision['action'] === 'restart' && !$dryRun) {
         $resp = $daemon->power('restart');
         $event['restart_http_status'] = $resp->status();
@@ -576,13 +654,17 @@ function evaluateFactorioServer(
                 'target_key' => $decision['update']['target_key'],
                 'timestamp' => $now,
             ];
+        } else {
+            $hadError = true;
         }
     }
 
     logUpdaterEvent($event);
+
+    return $hadError;
 }
 
-function runAutoUpdater(bool $dryRun): void
+function runAutoUpdater(bool $dryRun): int
 {
     require '/var/www/html/vendor/autoload.php';
     $app = require '/var/www/html/bootstrap/app.php';
@@ -592,7 +674,7 @@ function runAutoUpdater(bool $dryRun): void
     if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
         logUpdaterEvent(['action' => 'skip', 'reason' => 'lock_held']);
 
-        return;
+        return 0;
     }
 
     Illuminate\Support\Facades\DB::statement('PRAGMA busy_timeout = 10000');
@@ -601,6 +683,7 @@ function runAutoUpdater(bool $dryRun): void
     $state = loadUpdaterState($statePath);
     $now = time();
     $envService = app(App\Services\Servers\EnvironmentService::class);
+    $hadError = false;
 
     $evaluators = [
         'galactic-dst' => 'evaluateDstServer',
@@ -615,8 +698,11 @@ function runAutoUpdater(bool $dryRun): void
                 continue;
             }
             $env = $envService->handle($server);
-            $handler($server, $env, $state, $now, $dryRun);
+            if ($handler($server, $env, $state, $now, $dryRun)) {
+                $hadError = true;
+            }
         } catch (Throwable $e) {
+            $hadError = true;
             logUpdaterEvent([
                 'server' => $externalId,
                 'action' => 'error',
@@ -631,9 +717,11 @@ function runAutoUpdater(bool $dryRun): void
     }
     flock($lock, LOCK_UN);
     fclose($lock);
+
+    return $hadError ? 1 : 0;
 }
 
 if (getenv('PELICAN_AUTO_UPDATE_LIB') !== '1' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
     $dryRun = in_array('--dry-run', $argv ?? [], true);
-    runAutoUpdater($dryRun);
+    exit(runAutoUpdater($dryRun));
 }

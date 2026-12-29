@@ -187,6 +187,27 @@ assertSameValue(
     'decideAutoUpdate defers when players are online',
 );
 
+// Failed release checks must surface as errors, never skip/up_to_date
+$failedCheckDecision = decideAutoUpdate([
+    ...$baseDecisionInput,
+    'update' => null,
+    'check_error' => 'factorio_release_check_failed: http_503',
+]);
+assertSameValue('error', $failedCheckDecision['action'], 'decideAutoUpdate surfaces release check failure as error');
+assertSameValue('release_check_failed', $failedCheckDecision['reason'], 'decideAutoUpdate release check failure reason');
+assertSameValue(
+    'factorio_release_check_failed: http_503',
+    $failedCheckDecision['detail'] ?? null,
+    'decideAutoUpdate preserves release check error detail',
+);
+
+// Disabled AUTO_UPDATE still skips even if check_error is omitted/set
+assertSameValue(
+    'skip',
+    decideAutoUpdate([...$baseDecisionInput, 'auto_update' => '0', 'update' => null, 'check_error' => 'http_503'])['action'],
+    'decideAutoUpdate skips disabled server before check errors',
+);
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("%d assertions failed, %d passed.\n", $failures, $passed));
     exit(1);
