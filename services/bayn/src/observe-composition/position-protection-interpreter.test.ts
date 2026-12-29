@@ -1,23 +1,34 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { canonicalHashV1Result } from '../hash'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
-import { OrderSide } from '../execution/contracts'
+import { IntentState, OrderSide, OrderStatus, OrderType, TimeInForce, type Order } from '../execution/contracts'
+import type { StoredIntent } from '../execution/intents/domain'
+import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { decideJevExit, JevExitReason } from '../jev/exit'
+import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { nativeJevFixture } from '../jev/native.test-support'
-import { decodeJevPortfolio, JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
+import { decodeJevPortfolio, JevPositionStore, JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
+import { candidateJevProtocolV60Document, decodeJevProtocol } from '../jev/protocol'
 import { jevPricingQuery } from '../jev/runtime'
 import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
+import { quantityScale } from '../quantity'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
+import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import {
   armedNativeProtectionRequiresStopCancellation,
   decidePositionProtection,
 } from '../execution/position-protection'
 
+import { buildJevV7Fixture } from './jev-v7-protection.test-support'
+import { sandboxExecutionProgram } from './observe-composition-harness.test-support'
+import { advancePositionProtection } from './position-protection-interpreter'
 import { buildLongStopTarget } from './position-protection.test-support'
 
 describe('armed native protection IEX stop confirmation', () => {
@@ -269,5 +280,172 @@ describe('armed native protection IEX stop confirmation', () => {
       }),
     )
     expect(armedNativeProtectionRequiresStopCancellation(profitTarget, plan)).toBe(true)
+  })
+})
+
+describe('equity protection timeInForce drift', () => {
+  test('treats non-Day GTC equity protection order as orphaned and cancels it', async () => {
+    const fx = await buildJevV7Fixture({
+      symbol: 'NFLX',
+      short: false,
+      totalShares: 120,
+      partialShares: 120n * quantityScale,
+      accountId: 'v60-gtc-drift-acct',
+    })
+    const protocol = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
+    const v8Policy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(fx.accountId, protocol.universe))
+    const qtyAtoms = 120n * quantityScale
+    const plan = {
+      ...fx.plan,
+      levels: { ...fx.plan.levels, maximumHoldingMinutes: protocol.maximumHoldingMinutes },
+    }
+    const exitPolicy = jevPositionExitPolicy(protocol, { NFLX: plan })
+    const document = {
+      ...fx.document,
+      strategyDecision: { ...fx.document.strategyDecision, exitPolicy },
+    } as typeof fx.document
+    const ocoIntent = fx.makeOcoIntent(qtyAtoms, IntentState.Acknowledged, 'oco-gtc-drift', 'a'.repeat(64))
+    const protective: StoredIntent[] = [
+      {
+        intent: ocoIntent,
+        decision: { ...fx.entryDecision, intentId: ocoIntent.intentId },
+        stateVersion: 1,
+        updatedAt: fx.baseAt,
+      },
+    ]
+    const profitOrder: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: fx.accountId,
+      brokerOrderId: 'oco-gtc-tp',
+      clientOrderId: ocoIntent.clientOrderId,
+      intentId: ocoIntent.intentId,
+      symbol: 'NFLX',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.GoodUntilCanceled,
+      quantityAtoms: qtyAtoms.toString(),
+      filledQuantityAtoms: '0',
+      limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+      status: OrderStatus.New,
+      observedAt: fx.baseAt,
+    }
+    const stopOrder: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: fx.accountId,
+      brokerOrderId: 'oco-gtc-sl',
+      clientOrderId: `${ocoIntent.clientOrderId}-sl`,
+      intentId: ocoIntent.intentId,
+      parentBrokerOrderId: profitOrder.brokerOrderId,
+      symbol: 'NFLX',
+      side: OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.GoodUntilCanceled,
+      quantityAtoms: qtyAtoms.toString(),
+      filledQuantityAtoms: '0',
+      stopPriceMicros: fx.plan.levels.stopPriceMicros,
+      limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+      status: OrderStatus.New,
+      observedAt: fx.baseAt,
+    }
+    const entryOrder = fx.makeEntryOrder(fx.entryAt, OrderStatus.Filled, qtyAtoms)
+    const recon = fx.makeRecon(fx.baseAt, [fx.makePosition(fx.baseAt, qtyAtoms)], [entryOrder, profitOrder, stopOrder])
+    const basePortfolio = fx.makePortfolio(
+      fx.makeRecon(fx.baseAt, [fx.makePosition(fx.baseAt, qtyAtoms)], [entryOrder]),
+      qtyAtoms,
+    )
+    const portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...basePortfolio,
+        exitPolicy,
+        brokerState: recon.brokerState,
+        protectionIntentIds: [ocoIntent.intentId],
+      }),
+    )
+    const cancels: string[] = []
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(fx.baseAt))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: fx.accountId,
+            authorityGenerationHash: fx.generationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: fixtureRuntime,
+            intradayMarketData: {
+              check: Effect.void,
+              verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+              loadSnapshot: (query) =>
+                Effect.sync(() => {
+                  const raw = makeIntradayMomentumTestSnapshot(
+                    protocol,
+                    { ...query, archiveWatermarks: [] },
+                    { NFLX: 0 },
+                  )
+                  return streamingFixtureFromRaw(
+                    {
+                      ...raw,
+                      quotes: raw.quotes.map((quote) => ({
+                        ...quote,
+                        feed: 'iex' as const,
+                        bidPrice: fx.entryMid,
+                        askPrice: fx.entryMid + 0.05,
+                        bidSize: 500,
+                        askSize: 500,
+                        eventAt: fx.baseAt,
+                        ingestedAt: fx.baseAt,
+                      })),
+                    },
+                    query,
+                  ).snapshot
+                }),
+            },
+          },
+          cycle: fx.cycle,
+          document,
+          policy: v8Policy,
+          protocol,
+          reconciliation: recon,
+          capability: {
+            _tag: 'Mutation',
+            executionProgram: {
+              ...sandboxExecutionProgram(fx.generationHash),
+              cancelProtectionOrder: (intentId, brokerOrderId) =>
+                Effect.sync(() => {
+                  cancels.push(`${intentId}:${brokerOrderId}`)
+                  return {
+                    _tag: 'Accepted' as const,
+                    phase: 'Fresh' as const,
+                    receipt: {
+                      command: { intentId, brokerOrderId, accountId: fx.accountId, requestedAt: fx.baseAt },
+                      requestHash: 'f'.repeat(64),
+                      evidence: { requestId: 'cancel', status: 204, contentHash: 'c'.repeat(64), observedAt: fx.baseAt },
+                    },
+                  }
+                }),
+            },
+          },
+          closeDue: false,
+          closeExpiresAt: fx.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(protective.find((r) => r.intent.intentId === id))),
+          protectionForCycle: () => Effect.succeed(protective),
+        }),
+        withFixtureMutationStore({
+          latest: () => Effect.succeed(undefined),
+        }),
+        Effect.provideService(JevPositionStore, {
+          read: () => Effect.succeed(portfolio),
+        }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(cancels).toEqual([`${ocoIntent.intentId}:${profitOrder.brokerOrderId}`])
+    expect(result).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      logContext: { intentId: ocoIntent.intentId, mutationAction: 'CANCEL', mutationPhase: 'CLOSE' },
+    })
   })
 })
