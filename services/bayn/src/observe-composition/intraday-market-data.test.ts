@@ -1,9 +1,12 @@
 import { expect, test } from 'bun:test'
-import { Deferred, Effect, Exit, Fiber, Result } from 'effect'
+import { Effect, Deferred, Exit, Fiber, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { operationalError } from '../errors'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
+import { strictParseOptions } from '../schemas'
+import { ExecutionMarketDataBindingSchema } from '../shadow-decision-contract'
+import { isOwnedExecutionMarketDataBinding } from '../shadow-decision-contract/market-data-binding'
 import {
   ActiveExecutionStages,
   ExecutionStageTimings,
@@ -11,7 +14,7 @@ import {
   type ExecutionStageTiming,
 } from '../telemetry'
 import { streamingFixture } from '../testing/streaming-market-fixture'
-import { loadIntradaySnapshot } from './intraday-market-data'
+import { executionMarketDataBinding, loadIntradaySnapshot } from './intraday-market-data'
 
 test.each([undefined, IntradaySnapshotPurpose.EntryPricing, IntradaySnapshotPurpose.Liquidation])(
   'loads the %s snapshot lazily with one measured source request',
@@ -99,4 +102,23 @@ test('cancels the owned snapshot read once and clears its active diagnostic stag
   expect([...timings.values()]).toMatchObject([
     { stage: 'bayn.market-data.snapshot', count: 1, maxElapsedMs: 25, interruptions: 1, failures: 0 },
   ])
+})
+
+test('caches owned execution market data binding with exact schema parity and owned provenance', () => {
+  const { snapshot } = streamingFixture()
+  const first = Result.getOrThrow(executionMarketDataBinding(snapshot))
+  const second = Result.getOrThrow(executionMarketDataBinding(snapshot))
+  expect(second).toBe(first)
+  expect(isOwnedExecutionMarketDataBinding(first)).toBe(true)
+  expect(Object.isFrozen(first)).toBe(true)
+
+  const { schemaVersion, ...material } = snapshot.manifest
+  const decoded = Result.getOrThrow(
+    Schema.decodeUnknownResult(ExecutionMarketDataBindingSchema, strictParseOptions)({
+      ...material,
+      schemaVersion: 'bayn.execution-market-data-binding.v3',
+      snapshotSchemaVersion: schemaVersion,
+    }),
+  )
+  expect(first).toEqual(decoded)
 })

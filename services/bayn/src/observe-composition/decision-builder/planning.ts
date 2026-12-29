@@ -16,6 +16,8 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
+import { verifiedJevEntryTargetHash } from '../../jev/decision'
+import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
 import type {
   CycleDecisionDocument,
   ExecutionDecisionDocument,
@@ -71,13 +73,16 @@ export const prepareObservePlanner = <R>(
 ): Result.Result<ObservePlannerPreparation, ObserveDecisionCompositionFailure> =>
   Result.flatMap(
     hashObserveMaterial('risk-policy-hash', 'OBSERVE risk policy is not canonicalizable', input.policy),
-    (policyHash) =>
-      Result.flatMap(
-        hashObserveMaterial(
-          'compiled-decision-hash',
-          'current strategy decision is not canonicalizable',
-          compiled.decision,
-        ),
+    (policyHash) => {
+      const knownDecisionHash = verifiedJevEntryTargetHash(compiled.decision)
+      return Result.flatMap(
+        knownDecisionHash !== undefined
+          ? Result.succeed(knownDecisionHash)
+          : hashObserveMaterial(
+              'compiled-decision-hash',
+              'current strategy decision is not canonicalizable',
+              compiled.decision,
+            ),
         (decisionHash): Result.Result<ObservePlannerPreparation, ObserveDecisionCompositionFailure> => {
           if (!isQuoteBoundExecutionModel(input.executionModel)) {
             return Result.fail(compositionFailure('cycle-binding', 'intraday runtime requires quote-bound execution'))
@@ -97,6 +102,12 @@ export const prepareObservePlanner = <R>(
               ),
             )
           }
+          const rawOrders = facts.reconciliation.brokerState.orders
+          const frozenOrders = internVerifiedFrozenOrders(rawOrders)
+          const plannerBrokerState =
+            frozenOrders === rawOrders
+              ? facts.reconciliation.brokerState
+              : { ...facts.reconciliation.brokerState, orders: frozenOrders }
           const commonPlannerInput = {
             strategyName: input.cycle.identity.strategyName,
             cycleId: input.cycle.identity.cycleId,
@@ -105,7 +116,7 @@ export const prepareObservePlanner = <R>(
             accountId: input.cycle.identity.accountId,
             signalDate: compiled.signalDate,
             targetWeights: overrides.targetWeights ?? compiled.planningTargetWeights ?? compiled.decision.targetWeights,
-            brokerState: facts.reconciliation.brokerState,
+            brokerState: plannerBrokerState,
             precision: input.executionModel.precision,
             maximumInputAgeMs: Math.min(input.policy.maxBrokerStateAgeMs, input.policy.maxMarketDataAgeMs),
             submissionCutoffAt: overrides.submissionCutoffAt ?? input.cycle.window.submissionCutoffAt,
@@ -162,7 +173,8 @@ export const prepareObservePlanner = <R>(
             plannerInput,
           })
         },
-      ),
+      )
+    },
   )
 
 export const buildObserveCycleDecision = <R>(

@@ -408,6 +408,8 @@ export const ownJevObservation = (input: JevObservation) =>
   Result.gen(function* () {
     const payload = yield* detachObservation(input)
     const verified = yield* reproduceJevCandidateObservation(payload)
+    verifiedRestoredObservationSlot.attach(payload, verified)
+    freezeEvidence(payload)
     // An external payload must still match the identity of its decoded representation.
     if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
@@ -536,9 +538,11 @@ export const makeOwnedJevObservation = (input: Parameters<typeof jevObservationP
     }).pipe(Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)))
     if (!isDeepStrictEqual(decoded, detached))
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    const payload = { ...decoded, manifest: { ...manifest }, rows, portfolio }
+    const frozenRows = freezeEvidence(rows)
+    const frozenManifest = freezeEvidence(manifest) as unknown as Readonly<Record<string, unknown>>
+    const payload = { ...decoded, manifest: frozenManifest, rows: frozenRows, portfolio }
     const verified = yield* verifyObservation(payload, snapshot)
-    return sealObservation(payload, verified)
+    return sealObservation(payload as unknown as JevObservation, verified)
   })
 
 /** Restore the current typed graph while retaining the exact admitted source identity. */

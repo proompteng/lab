@@ -11,6 +11,7 @@ import { constructObserveShadowDecision as constructObservation, type ExecutionD
 import { decideJevEntry, isOwnedJevEntryTarget } from './jev/decision'
 import { decisionConstructionFixture } from './shadow-decision-worker.test-support'
 import { decodeCycleDecisionDocument, type ExecutionDecisionDocument } from './shadow-decision-contract'
+import { markOwnedExecutionMarketDataBinding } from './shadow-decision-contract/market-data-binding'
 import { makeDecisionConstruction, type DecisionConstructionShape } from './decision-construction'
 
 let directory: string
@@ -474,8 +475,8 @@ test('wrong request and mode replies fail closed and terminate the worker', asyn
 test('owned Jev entry target preserves exact output across worker boundary and rejects cloned, tampered, getter and proxy inputs', async () => {
   if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7')
     throw new Error('Expected Jev entry target fixture')
-  // Deserialized fixture copy has no owned provenance.
-  expect(isOwnedJevEntryTarget(input.compiledDecision)).toBe(false)
+  // Deserialized copy has no owned provenance.
+  expect(isOwnedJevEntryTarget(structuredClone(input.compiledDecision))).toBe(false)
 
   // Genuine decideJevEntry output is deeply frozen and carries owned provenance.
   const ownedTarget = Result.getOrThrow(decideJevEntry(input.compiledDecision.evidence))
@@ -642,7 +643,7 @@ test('worker omits owned strategyDecision on return wire and parent reattaches e
   let rogueWorker: Worker | undefined
   const unownedOmissionRejected = await Effect.runPromise(
     usingBuilder(
-      (builder) => builder.execution(input),
+      (builder) => builder.execution({ ...input, compiledDecision: structuredClone(input.compiledDecision) }),
       () => {
         rogueWorker = new Worker(
           `const { parentPort } = require('node:worker_threads');
@@ -683,4 +684,111 @@ test('worker omits owned strategyDecision on return wire and parent reattaches e
   expect(Result.isFailure(duplicateOmissionRejected)).toBe(true)
   if (Result.isFailure(duplicateOmissionRejected)) expect(duplicateOmissionRejected.failure.failure).toBe('contract')
   expect(doubleWorker?.threadId).toBe(-1)
+}, 20_000)
+
+test('compact worker IPC omits owned decisionMarketData, reattaches exact instance, and fails closed on tampered bytes or rogue omission', async () => {
+  if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7' || input.decisionMarketData === undefined)
+    throw new Error('Expected Jev entry target and decisionMarketData fixture')
+  const ownedTarget = Result.getOrThrow(decideJevEntry(input.compiledDecision.evidence))
+  const ownedMd = markOwnedExecutionMarketDataBinding(structuredClone(input.decisionMarketData))
+  const ownedInput: ExecutionDecisionInput = {
+    ...input,
+    compiledDecision: ownedTarget,
+    decisionMarketData: ownedMd,
+  }
+
+  // Verify wire omits both strategyDecision and bindings.decisionMarketData and parent reattaches exact instances.
+  const tapScript = join(directory, 'tap-md-worker.mjs')
+  await Bun.write(
+    tapScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const originalPostMessage = parentPort.postMessage.bind(parentPort);
+    parentPort.postMessage = (message) => {
+      if (message?.response?._tag === 'Executed') {
+        const ok =
+          message.response.omittedOwnedStrategyDecision === true &&
+          message.response.omittedOwnedDecisionMarketData === true &&
+          message.response.document?.strategyDecision === undefined &&
+          message.response.document?.bindings?.decisionMarketData === undefined;
+        if (!ok) {
+          originalPostMessage({
+            id: message.id,
+            response: { _tag: 'Failure', failure: 'contract', message: 'md-wire-check-failed', cause: '' },
+            memory: message.memory,
+          });
+          return;
+        }
+      }
+      originalPostMessage(message);
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const actual = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(ownedInput),
+      () => new Worker(tapScript),
+    ),
+  )
+  expect(actual.contentHash).toBe(expected.contentHash)
+  expect(actual.strategyDecision).toBe(ownedTarget)
+  expect(actual.bindings.decisionMarketData).toBe(ownedMd)
+
+  // Tampered canonicalBytes on ownedTargetTransport fails closed in worker.
+  const tamperTargetScript = join(directory, 'tamper-target-worker.mjs')
+  await Bun.write(
+    tamperTargetScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const listeners = [];
+    const origOn = parentPort.on.bind(parentPort);
+    parentPort.on = (event, fn) => {
+      if (event !== 'message') return origOn(event, fn);
+      const wrapped = (msg) => {
+        if (msg?.ownedTargetTransport?.canonicalBytes instanceof Uint8Array) {
+          const copy = new Uint8Array(msg.ownedTargetTransport.canonicalBytes);
+          copy[0] ^= 1;
+          fn({ ...msg, ownedTargetTransport: { ...msg.ownedTargetTransport, canonicalBytes: copy } });
+          return;
+        }
+        fn(msg);
+      };
+      listeners.push(wrapped);
+      return origOn(event, wrapped);
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const tamperedTarget = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(ownedInput),
+      () => new Worker(tamperTargetScript),
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(tamperedTarget)).toBe(true)
+  if (Result.isFailure(tamperedTarget)) expect(tamperedTarget.failure.failure).toBe('contract')
+
+  // Rogue omittedOwnedDecisionMarketData for unowned decisionMarketData fails closed.
+  let rogueMdWorker: Worker | undefined
+  const unownedMdOmission = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution({ ...input, compiledDecision: structuredClone(input.compiledDecision) }),
+      () => {
+        rogueMdWorker = new Worker(
+          `const { parentPort } = require('node:worker_threads');
+           parentPort.once('message', ({ id }) => parentPort.postMessage({
+             id,
+             response: { _tag: 'Executed', document: { bindings: {} }, omittedOwnedDecisionMarketData: true },
+             memory: undefined,
+           }));`,
+          { eval: true },
+        )
+        return rogueMdWorker
+      },
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(unownedMdOmission)).toBe(true)
+  if (Result.isFailure(unownedMdOmission)) expect(unownedMdOmission.failure.failure).toBe('contract')
+  expect(rogueMdWorker?.threadId).toBe(-1)
 }, 20_000)

@@ -24,11 +24,13 @@ import { statusFacts } from '../../http'
 import { readStableBrokerSnapshot } from '../../reconciliation/broker-history'
 import { normalizeSnapshot } from '../../reconciliation/broker-normalization'
 import { currentUtcInstant } from '../../time'
+import { brokerAssetFixture } from '../../execution/broker-state-cache.fixture'
 import { unusedAssetBySymbol, unusedMarketCalendar } from '../alpaca-test-support'
 import { decodeFeeActivityWitness } from './activity-fees'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from './failures'
 import {
   AccountStatus,
+  AssetReadPurpose,
   OrderClass,
   OrderCollection,
   OrderSide,
@@ -4738,5 +4740,93 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     expect(twoFillPages.canSlideEstimates).toEqual([8])
     expect(twoFillPages.allHistoryReads).toBe(3)
     expect(twoFillPages.orderByIdCalls).toBe(2)
+  })
+
+  test('prefetchAsset deduplicates ExecutionAuthorization reads, expires after 10s, skips errors, and leaves EntryEligibility/fresh live', async () => {
+    const source = fixture()
+    let freshCalls = 0
+    let failNext = false
+    const authPurposes: AssetReadPurpose[] = []
+    const observedAt = '2026-12-28T18:32:00.000Z'
+    const baseRead: BrokerReadShape = {
+      ...source.read,
+      assetBySymbol: (symbol, purpose) =>
+        Effect.gen(function* () {
+          freshCalls += 1
+          authPurposes.push(purpose)
+          if (failNext) {
+            failNext = false
+            return yield* new BrokerReadError({
+              kind: BrokerReadErrorKind.Server,
+              operation: 'asset-by-symbol',
+              retryable: true,
+              message: 'transient asset error',
+            })
+          }
+          const asset = brokerAssetFixture(symbol, observedAt)
+          return {
+            value: asset,
+            evidence: {
+              requestId: `req-asset-${freshCalls}`,
+              status: 200,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(asset)),
+              observedAt,
+            },
+          }
+        }),
+    }
+    const fakeObservations: BrokerObservations['Service'] = {
+      readState: Effect.die('unused'),
+      readForReconciliation: Effect.die('unused'),
+      readForSubmit: () => Effect.die('unused'),
+      invalidate: Effect.void,
+      health: Effect.die('unused'),
+    } as unknown as BrokerObservations['Service']
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(observedAt))
+        const projected = yield* makeProjectedBrokerRead(baseRead)
+        const prefetch = projected.projection?.prefetchAsset
+        if (prefetch === undefined) throw new Error('Expected prefetchAsset')
+
+        // Prefetch + ExecutionAuthorization share one upstream call.
+        yield* prefetch('NVDA')
+        const first = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        const second = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(first.value.symbol).toBe('NVDA')
+        expect(second.evidence.requestId).toBe(first.evidence.requestId)
+        expect(freshCalls).toBe(1)
+
+        // EntryEligibility and projection.fresh bypass the ExecutionAuthorization cache.
+        yield* projected.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+        yield* projected.projection!.fresh.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(freshCalls).toBe(3)
+
+        // TTL expiry at 10s forces a fresh ExecutionAuthorization read.
+        yield* TestClock.adjust(10_000)
+        const afterExpiry = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(afterExpiry.evidence.requestId).not.toBe(first.evidence.requestId)
+        expect(freshCalls).toBe(4)
+
+        // Failed prefetch is never cached; next read retries fresh and succeeds.
+        failNext = true
+        yield* prefetch('TSLA')
+        const afterRetry = yield* projected.assetBySymbol('TSLA', AssetReadPurpose.ExecutionAuthorization)
+        expect(afterRetry.value.symbol).toBe('TSLA')
+        expect(freshCalls).toBe(6)
+        expect(authPurposes).toEqual([
+          AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.EntryEligibility,
+          AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.ExecutionAuthorization,
+        ])
+      }).pipe(
+        Effect.provideService(BrokerObservations, fakeObservations),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
   })
 })
