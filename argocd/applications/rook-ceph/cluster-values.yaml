@@ -125,6 +125,9 @@ cephClusterSpec:
       osd_scrub_begin_hour: "0"
       osd_scrub_end_hour: "0"
       # mClock forces osd_scrub_sleep to zero. Keep no ineffective sleep override.
+    # Scale the target to each 3.84 TB SSD. Keep the existing 24 TB HDD cache unchanged.
+    "osd/class:ssd":
+      osd_memory_target: "8589934592"
     # Per-OSD mClock HDD IOPS capacity, measured with Ceph's documented 4 KiB OSD bench path on 2026-07-07.
     osd.0:
       osd_mclock_max_capacity_iops_hdd: "210"
@@ -257,6 +260,12 @@ cephClusterSpec:
       requests:
         cpu: 1000m
         memory: 48Gi
+    osd-ssd:
+      limits:
+        memory: 10Gi
+      requests:
+        cpu: 1000m
+        memory: 8Gi
 
   csi:
     cephfs:
@@ -276,12 +285,29 @@ cephClusterSpec:
     deviceFilter: ""
     nodes:
       - name: talos-192-168-1-85
-        config:
-          metadataDevice: /dev/disk/by-id/nvme-CT4000P3PSSD8_2402E88D0863
         devices:
           - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA12R7C
+            config:
+              metadataDevice: /dev/disk/by-id/nvme-CT4000P3PSSD8_2402E88D0863
           - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0LKW9
+            config:
+              metadataDevice: /dev/disk/by-id/nvme-CT4000P3PSSD8_2402E88D0863
           - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0HS7E
+            config:
+              metadataDevice: /dev/disk/by-id/nvme-CT4000P3PSSD8_2402E88D0863
+          # HPE SAS SSDs use their own BlueStore DB/WAL. Select only verified WWNs.
+          - name: /dev/disk/by-id/wwn-0x50000f0b00503950
+            config:
+              deviceClass: ssd
+          - name: /dev/disk/by-id/wwn-0x50000f0b01775e20
+            config:
+              deviceClass: ssd
+          - name: /dev/disk/by-id/wwn-0x50000f0b00573bc0
+            config:
+              deviceClass: ssd
+          - name: /dev/disk/by-id/wwn-0x50000f0b0056d5b0
+            config:
+              deviceClass: ssd
       - name: turin
         devices:
           - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0NL5D
@@ -296,6 +322,19 @@ cephClusterSpec:
             config:
               metadataDevice: /dev/ceph-10525ca6-66f7-48fd-a13a-7f7063dcc31b/osd-db-osd1
               databaseSizeMB: "300000"
+          # HPE SAS SSDs use their own BlueStore DB/WAL. Select only verified WWNs.
+          - name: /dev/disk/by-id/wwn-0x50000f0b002475c0
+            config:
+              deviceClass: ssd
+          - name: /dev/disk/by-id/wwn-0x50000f0b00247aa0
+            config:
+              deviceClass: ssd
+          - name: /dev/disk/by-id/wwn-0x50000f0b005640d0
+            config:
+              deviceClass: ssd
+          - name: /dev/disk/by-id/wwn-0x50000f0b006258e0
+            config:
+              deviceClass: ssd
 
   disruptionManagement:
     managePodBudgets: true
