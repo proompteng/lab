@@ -1,3 +1,4 @@
+import { v7PaperLimits, v8PaperLimits } from '../risk/paper-limits'
 import { pureEtfEntryCollarBps } from '../strategy/intraday-alpha/policy'
 import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
@@ -103,6 +104,16 @@ const retainedPaperRiskPolicy = (accountId: string, allowedSymbols: readonly str
     maxDrawdownMicros: dollarsToMicros(10_000n),
   }))
 
+const paperPolicyLimits = (limits: typeof v7PaperLimits | typeof v8PaperLimits) => ({
+  maxOrderNotionalMicros: limits.maxOrderNotionalMicros.toString(),
+  maxSymbolExposureMicros: limits.maxSymbolExposureMicros.toString(),
+  maxGrossExposureMicros: limits.maxGrossExposureMicros.toString(),
+  maxNetExposureMicros: limits.maxNetExposureMicros.toString(),
+  maxDailyTradedNotionalMicros: null,
+  maxDailyLossMicros: limits.maxDailyLossMicros.toString(),
+  maxDrawdownMicros: limits.maxDrawdownMicros.toString(),
+})
+
 /** Certified Wave 5 leveraged paper policy (`V7_2.5X_CAPPED`, `#17494`). Sandbox only. */
 export const makeV7PaperExecutionRiskPolicy = (accountId: string, allowedSymbols: readonly string[]) =>
   Schema.decodeUnknownResult(
@@ -117,13 +128,7 @@ export const makeV7PaperExecutionRiskPolicy = (accountId: string, allowedSymbols
     allowedTimeInForce: [TimeInForce.Day, TimeInForce.GoodUntilCanceled, TimeInForce.ImmediateOrCancel],
     maxOpenOrders: allowedSymbols.length,
     ...observeRiskLimits,
-    maxOrderNotionalMicros: dollarsToMicros(139_358n),
-    maxSymbolExposureMicros: dollarsToMicros(139_358n),
-    maxGrossExposureMicros: dollarsToMicros(232_264n),
-    maxNetExposureMicros: dollarsToMicros(154_873n),
-    maxDailyTradedNotionalMicros: null,
-    maxDailyLossMicros: dollarsToMicros(4_000n),
-    maxDrawdownMicros: dollarsToMicros(10_000n),
+    ...paperPolicyLimits(v7PaperLimits),
     maxAdverseSlippageBps: pureEtfEntryCollarBps,
   })
 
@@ -141,15 +146,7 @@ export const makeV8PaperExecutionRiskPolicy = (accountId: string, allowedSymbols
     allowedTimeInForce: [TimeInForce.Day, TimeInForce.GoodUntilCanceled, TimeInForce.ImmediateOrCancel],
     maxOpenOrders: allowedSymbols.length,
     ...observeRiskLimits,
-    maxOrderNotionalMicros: dollarsToMicros(139_358n),
-    maxSymbolExposureMicros: dollarsToMicros(139_358n),
-    maxGrossExposureMicros: dollarsToMicros(278_717n),
-    maxNetExposureMicros: dollarsToMicros(278_717n),
-    maxDailyTradedNotionalMicros: null,
-    maxDailyLossMicros: dollarsToMicros(12_000n),
-    // Official peakEquityQuery $100,080.975 - last settled equity $93,514.66 = $6,566.315 incurred
-    // + 3 * $3,433.685 remaining headroom = $16,867.37 (not a peak reset).
-    maxDrawdownMicros: '16867370000',
+    ...paperPolicyLimits(v8PaperLimits),
     maxAdverseSlippageBps: pureEtfEntryCollarBps,
   })
 

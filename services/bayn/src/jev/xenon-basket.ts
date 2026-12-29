@@ -1,3 +1,4 @@
+import { xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -38,9 +39,6 @@ import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtoco
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
 
-// Mirrors makeV8PaperExecutionRiskPolicy limits without importing execution/risk-policy (avoids circular deps).
-const V60_MAX_GROSS_AND_NET_EXPOSURE_MICROS = 278_717_000_000n
-const V60_MAX_ORDER_AND_SYMBOL_EXPOSURE_MICROS = 139_358_000_000n
 const BASKET_SCALE_DENOM = 1_000_000_000n
 
 const absBigInt = (value: bigint): bigint => (value < 0n ? -value : value)
@@ -242,11 +240,11 @@ export const selectFundedXenonBasket = (
         heldNetMicros += qty < 0n ? -absMv : absMv
       }
     }
-    const policyMaxGrossMicros = (equityMicros * BigInt(capacity.portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
-    const policyMaxPerSymbolMicros = (equityMicros * BigInt(capacity.portfolioRiskPolicy.maxPerPositionWeightBps)) / 10_000n
-    const effectiveMaxGrossMicros = minBigInt(policyMaxGrossMicros, V60_MAX_GROSS_AND_NET_EXPOSURE_MICROS)
-    const effectiveMaxNetMicros = minBigInt(capacity.maxPortfolioNetMicros, V60_MAX_GROSS_AND_NET_EXPOSURE_MICROS)
-    const effectiveMaxPerSymbolMicros = minBigInt(policyMaxPerSymbolMicros, V60_MAX_ORDER_AND_SYMBOL_EXPOSURE_MICROS)
+    const {
+      maxGrossExposureMicros: effectiveMaxGrossMicros,
+      maxNetExposureMicros: effectiveMaxNetMicros,
+      maxSymbolExposureMicros: effectiveMaxPerSymbolMicros,
+    } = xenonPaperEntryLimits(equityMicros, isV60TripleRisk)
     const effectiveRemainingGrossMicros = clampNonNegative(effectiveMaxGrossMicros - heldGrossMicros)
     const origF1DirMicros = isF1Plan ? (plannedF1DirNotionalMicros ?? 0n) : 0n
     const featureFlagOption = options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
@@ -350,7 +348,10 @@ export const selectFundedXenonBasket = (
         upperPpb = minBigInt(upperPpb, (clampNonNegative(capacity.buyingPowerMicros) * BASKET_SCALE_DENOM) / rawBp)
       }
       if (rawNet > 0n) {
-        upperPpb = minBigInt(upperPpb, (clampNonNegative(effectiveMaxNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet)
+        upperPpb = minBigInt(
+          upperPpb,
+          (clampNonNegative(effectiveMaxNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet,
+        )
       } else if (rawNet < 0n) {
         upperPpb = minBigInt(
           upperPpb,
@@ -370,7 +371,11 @@ export const selectFundedXenonBasket = (
       const evaluateScaledBasket = (scalePpb: bigint) =>
         Result.gen(function* () {
           const failedSymbols: string[] = []
-          const entries: { readonly order: XenonPlannedEnterOrder; readonly funded: FundedXenonEntry; readonly entryPriceMicros: bigint }[] = []
+          const entries: {
+            readonly order: XenonPlannedEnterOrder
+            readonly funded: FundedXenonEntry
+            readonly entryPriceMicros: bigint
+          }[] = []
           let sumExposure = 0n
           let sumBp = 0n
           let sumOpenRisk = 0n
@@ -392,12 +397,14 @@ export const selectFundedXenonBasket = (
             const scaledOrder: XenonPlannedEnterOrder =
               scaledNotionalMicros === order.notionalMicros
                 ? order
-                : { ...order, notionalMicros: scaledNotionalMicros, notionalUsd: notionalMicrosToUsd(scaledNotionalMicros) }
+                : {
+                    ...order,
+                    notionalMicros: scaledNotionalMicros,
+                    notionalUsd: notionalMicrosToUsd(scaledNotionalMicros),
+                  }
             const ctx = contextBySymbol.get(order.symbol)
             const funded =
-              ctx === undefined
-                ? null
-                : yield* fundV59Order(observation, capacity, scaledOrder, ctx, featureFlagOption)
+              ctx === undefined ? null : yield* fundV59Order(observation, capacity, scaledOrder, ctx, featureFlagOption)
             if (funded === null) {
               failedSymbols.push(order.symbol)
               continue
@@ -419,12 +426,16 @@ export const selectFundedXenonBasket = (
             let legBpMicros: bigint
             let legOpenRiskMicros: bigint
             if ('collateralMicros' in funded.exitPlan) {
-              const sellFeesMicros = clampNonNegative(legEntryNotionalMicros - BigInt(funded.exitPlan.saleNetProceedsMicros))
+              const sellFeesMicros = clampNonNegative(
+                legEntryNotionalMicros - BigInt(funded.exitPlan.saleNetProceedsMicros),
+              )
               legBpMicros =
                 maxBigInt(BigInt(funded.exitPlan.collateralMicros), (legExposureMicros * 3n + 1n) / 2n) + sellFeesMicros
               legOpenRiskMicros = clampNonNegative(-BigInt(funded.exitPlan.estimatedStopPnlMicros))
             } else {
-              const buyFeesMicros = clampNonNegative(BigInt(funded.exitPlan.acquisitionCostMicros) - legEntryNotionalMicros)
+              const buyFeesMicros = clampNonNegative(
+                BigInt(funded.exitPlan.acquisitionCostMicros) - legEntryNotionalMicros,
+              )
               legBpMicros = maxBigInt(BigInt(funded.exitPlan.acquisitionCostMicros), legExposureMicros + buyFeesMicros)
               legOpenRiskMicros = clampNonNegative(
                 BigInt(funded.exitPlan.acquisitionCostMicros) - BigInt(funded.exitPlan.estimatedStopNetMicros),

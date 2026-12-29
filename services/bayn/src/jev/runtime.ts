@@ -1,3 +1,4 @@
+import { committedTripleRisk } from './xenon-capital'
 import {
   executionRiskParityMode,
   intradayRegimePolicyForProtocol,
@@ -948,7 +949,7 @@ export const compileJevEntry = (
       usesTimedAlphaFilter(protocol) &&
       symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
     const effectiveSizingMode: EntrySizingMode = usesEquityFunding
-      ? executionRiskParityMode(protocol)
+      ? executionRiskParityMode(protocol, committedTripleRisk(decision))
       : defaultEntrySizingMode
     const useTradeAnchored =
       usesEquityFunding ||

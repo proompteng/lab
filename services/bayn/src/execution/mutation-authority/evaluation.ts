@@ -5,11 +5,8 @@ import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
-import {
-  portfolioRiskPolicyForProtocol,
-  v56PortfolioRiskPolicy,
-  v60PortfolioRiskPolicy,
-} from '../../jev/v47-equity-policy'
+import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
+import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
 import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
@@ -25,26 +22,6 @@ import {
   validatePendingSellCoverage,
 } from './order-pricing'
 import { pendingExposureBySymbol, sumGroupedWorstCase, type PendingOrderAmount } from '../pending-exposure'
-
-const V7_PAPER_BASELINE_LIMITS = Object.freeze({
-  maxOrderNotionalMicros: 139_358_000_000n,
-  maxPositionNotionalMicros: 139_358_000_000n,
-  maxGrossNotionalMicros: 232_264_000_000n,
-  maxNetExposureMicros: 154_873_000_000n,
-  maxDailyLossMicros: 4_000_000_000n,
-  maxDrawdownMicros: 10_000_000_000n,
-})
-
-const V8_PAPER_TRIPLE_LIMITS = Object.freeze({
-  maxOrderNotionalMicros: 139_358_000_000n,
-  maxPositionNotionalMicros: 139_358_000_000n,
-  maxGrossNotionalMicros: 278_717_000_000n,
-  maxNetExposureMicros: 278_717_000_000n,
-  maxDailyLossMicros: 12_000_000_000n,
-  maxDrawdownMicros: 16_867_370_000n,
-})
-
-const minBigInt = (left: bigint, right: bigint): bigint => (left < right ? left : right)
 
 const isCoveredExitOrders = (orders: readonly PendingOrderAmount[], coveringAtoms: bigint): boolean => {
   if (orders.length === 0 || coveringAtoms <= 0n) return false
@@ -221,40 +198,20 @@ export const validateExecutionCapitalLimits = (
     isV8RiskPolicy &&
     context.committedXenonTripleRisk === true
   const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
-  const v60PortfolioPolicy = tripleRiskActive ? v60PortfolioRiskPolicy : v56PortfolioRiskPolicy
-  const v60AbsoluteCaps = tripleRiskActive ? V8_PAPER_TRIPLE_LIMITS : V7_PAPER_BASELINE_LIMITS
-  const positiveEquityMicros = BigInt(snapshot.account.equityMicros) > 0n ? BigInt(snapshot.account.equityMicros) : 0n
-  const dynamicMaxGrossMicros = (positiveEquityMicros * BigInt(v60PortfolioPolicy.maxPortfolioGrossWeightBps)) / 10_000n
-  const dynamicMaxNetMicros =
-    (positiveEquityMicros * BigInt(v60PortfolioPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
-  const dynamicMaxSymbolMicros = (positiveEquityMicros * BigInt(v60PortfolioPolicy.maxPerPositionWeightBps)) / 10_000n
-  const effectiveMaxOrderMicros = enforceV60Fence
-    ? minBigInt(BigInt(limits.maxOrderNotionalMicros), v60AbsoluteCaps.maxOrderNotionalMicros)
-    : BigInt(limits.maxOrderNotionalMicros)
-  const effectiveMaxPositionMicros = enforceV60Fence
-    ? minBigInt(
-        minBigInt(BigInt(limits.maxPositionNotionalMicros), v60AbsoluteCaps.maxPositionNotionalMicros),
-        dynamicMaxSymbolMicros,
-      )
-    : BigInt(limits.maxPositionNotionalMicros)
-  const effectiveMaxGrossMicros = enforceV60Fence
-    ? minBigInt(
-        minBigInt(BigInt(limits.maxGrossNotionalMicros), v60AbsoluteCaps.maxGrossNotionalMicros),
-        dynamicMaxGrossMicros,
-      )
-    : BigInt(limits.maxGrossNotionalMicros)
-  const effectiveMaxNetMicros = enforceV60Fence
-    ? minBigInt(
-        minBigInt(BigInt(context.maxNetExposureMicros), v60AbsoluteCaps.maxNetExposureMicros),
-        dynamicMaxNetMicros,
-      )
-    : BigInt(context.maxNetExposureMicros)
-  const effectiveMaxDailyLossMicros = enforceV60Fence
-    ? minBigInt(BigInt(limits.maxDailyLossMicros), v60AbsoluteCaps.maxDailyLossMicros)
-    : BigInt(limits.maxDailyLossMicros)
-  const effectiveMaxDrawdownMicros = enforceV60Fence
-    ? minBigInt(BigInt(context.maxDrawdownMicros), v60AbsoluteCaps.maxDrawdownMicros)
-    : BigInt(context.maxDrawdownMicros)
+  const paperLimits = enforceV60Fence
+    ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive)
+    : undefined
+  const effectiveLimit = (mandate: string, paperCap: bigint | undefined) =>
+    paperCap === undefined ? BigInt(mandate) : cappedMicros(BigInt(mandate), paperCap)
+  const effectiveMaxOrderMicros = effectiveLimit(limits.maxOrderNotionalMicros, paperLimits?.maxOrderNotionalMicros)
+  const effectiveMaxPositionMicros = effectiveLimit(
+    limits.maxPositionNotionalMicros,
+    paperLimits?.maxSymbolExposureMicros,
+  )
+  const effectiveMaxGrossMicros = effectiveLimit(limits.maxGrossNotionalMicros, paperLimits?.maxGrossExposureMicros)
+  const effectiveMaxNetMicros = effectiveLimit(context.maxNetExposureMicros, paperLimits?.maxNetExposureMicros)
+  const effectiveMaxDailyLossMicros = effectiveLimit(limits.maxDailyLossMicros, paperLimits?.maxDailyLossMicros)
+  const effectiveMaxDrawdownMicros = effectiveLimit(context.maxDrawdownMicros, paperLimits?.maxDrawdownMicros)
 
   const enforcedOrderLimit = exposureReducingClose
     ? context.hardCloseLimits?.maxOrderNotionalMicros
@@ -377,9 +334,7 @@ export const validateExecutionCapitalLimits = (
       const lastEquityMicros = BigInt(snapshot.account.lastEquityMicros)
       const dayStartEquityMicros = BigInt(context.dayStartEquityMicros)
       const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
-      const { maxAggregateOpenRiskBps } = enforceV60Fence
-        ? v60PortfolioPolicy
-        : portfolioRiskPolicyForProtocol(protocol)
+      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
       return validateBracketRisk(
         snapshot,
         intent,

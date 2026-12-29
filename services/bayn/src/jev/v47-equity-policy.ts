@@ -277,8 +277,13 @@ export const flowExhaustionGatePolicyForProtocol = (protocol: { readonly schemaV
 export const intradayRegimePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
   jevProtocolDescriptor(protocol)?.capabilities.intradayRegime === true ? v52BreadthRegimeUnchokedPolicy : undefined
 
-export const portfolioRiskPolicyForProtocol = (protocol: { readonly schemaVersion: string }): PortfolioRiskPolicy =>
-  portfolioRiskPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.portfolioRisk ?? 'v52']
+export const portfolioRiskPolicyForProtocol = (
+  protocol: { readonly schemaVersion: string },
+  tripleRiskEnabled = false,
+): PortfolioRiskPolicy => {
+  const profile = jevProtocolDescriptor(protocol)?.policyProfiles.portfolioRisk ?? 'v52'
+  return profile === 'v60' && !tripleRiskEnabled ? v56PortfolioRiskPolicy : portfolioRiskPoliciesByProfile[profile]
+}
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
@@ -705,15 +710,18 @@ export const equityRiskParityMode = (
   if (profile === 'none') return { mode: 'risk-parity' }
   return {
     mode: 'risk-parity',
-    policy: riskParityPoliciesByProfile[profile],
+    policy: riskParityPoliciesByProfile[profile === 'v60' ? 'v56' : profile],
     ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
   }
 }
 
-export const executionRiskParityMode = (protocol: { readonly schemaVersion: string }): EntrySizingMode => {
+export const executionRiskParityMode = (
+  protocol: { readonly schemaVersion: string },
+  tripleRiskEnabled = false,
+): EntrySizingMode => {
   switch (jevProtocolDescriptor(protocol)?.policyProfiles.executionRiskParity ?? 'inherit') {
     case 'v60':
-      return v60ExecutionRiskParityMode
+      return tripleRiskEnabled ? v60ExecutionRiskParityMode : v57ExecutionRiskParityMode
     case 'v57':
       return v57ExecutionRiskParityMode
     case 'v56':

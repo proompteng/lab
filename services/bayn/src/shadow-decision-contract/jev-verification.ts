@@ -1,3 +1,4 @@
+import { committedTripleRisk } from '../jev/xenon-capital'
 import { Result, type Schema } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '../contracts'
@@ -168,7 +169,7 @@ export const jevEntryEvidenceIssues = (
       ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(useRiskParity
         ? {
-            sizingMode: executionRiskParityMode(observation.protocol),
+            sizingMode: executionRiskParityMode(observation.protocol, committedTripleRisk(target)),
             ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
@@ -216,7 +217,7 @@ export const jevEntryEvidenceIssues = (
               : {}),
             ...(useRiskParity
               ? {
-                  sizingMode: executionRiskParityMode(observation.protocol),
+                  sizingMode: executionRiskParityMode(observation.protocol, committedTripleRisk(target)),
                   ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
                 }
               : {}),

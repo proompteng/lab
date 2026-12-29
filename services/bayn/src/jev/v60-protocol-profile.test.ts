@@ -17,6 +17,7 @@ import {
 } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { OrderSide, OrderType, TimeInForce, IntentState, type Intent } from '../execution/contracts'
 import {
@@ -176,13 +177,19 @@ const makeHeldReconciliation = (input: {
   }
 }
 
+const tripleRiskFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
+
 const makeEntryDecision = (
   symbol: string,
   entryPriceMicros: string,
   stopPriceMicros: string,
   stopLimitPriceMicros: string,
+  triple = false,
 ) =>
   ({
+    schemaVersion: 'bayn.jev-entry-target.v7',
+    ...(triple ? { featureFlags: tripleRiskFlags } : {}),
+    evidence: { observation: { protocol: candidateJevProtocolV60Document } },
     selectedSymbols: [symbol],
     exitPolicy: {
       plans: {
@@ -331,7 +338,15 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       hardHaltDrawdownBps: 400,
     })
     expect(Result.isSuccess(portfolioRiskPolicyHash(v60PortfolioRiskPolicy))).toBe(true)
-    expect(portfolioRiskPolicyForProtocol(candidateJevProtocolV60Document)).toEqual(v60PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(candidateJevProtocolV60Document)).toEqual(v56PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(candidateJevProtocolV60Document, true)).toEqual(v60PortfolioRiskPolicy)
+    expect(portfolioRiskPolicyForProtocol(candidateJevProtocolV59Document, true)).toEqual(v56PortfolioRiskPolicy)
+    expect(executionRiskParityMode(candidateJevProtocolV60Document)).toEqual(
+      executionRiskParityMode(candidateJevProtocolV59Document),
+    )
+    expect(executionRiskParityMode(candidateJevProtocolV60Document, true)).toMatchObject({
+      policy: v60RiskParityPolicy,
+    })
     expect(portfolioRiskPolicyForProtocol(candidateJevProtocolV59Document)).toEqual(v56PortfolioRiskPolicy)
     expect(v60RiskParityPolicy).toMatchObject({
       schemaVersion: 'bayn.jev-risk-parity-sizing-policy.v2',
@@ -346,7 +361,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
   test('propagates v60 portfolio limits through entryCapacity', () => {
     const fixture = xenonEntryFixture(false, 1, 1000, 'acct-v60')
     const basePortfolio = fixture.portfolio
-    const cap = entryCapacity({
+    const flatAccount = {
       protocol: candidateJevProtocolV60Document,
       portfolio: {
         ...basePortfolio,
@@ -361,42 +376,51 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
           orders: [],
         },
       },
-    })
+    }
+    const baseline = entryCapacity(flatAccount)
+    expect(baseline?.portfolioRiskPolicy).toEqual(v56PortfolioRiskPolicy)
+    expect(baseline?.remainingOpenRiskMicros).toBe(3_750_000_000n)
+    expect(baseline?.remainingGrossMicros).toBe(232_264_000_000n)
+    expect(baseline?.maxPortfolioNetMicros).toBe(154_873_000_000n)
+    const cap = entryCapacity(flatAccount, { featureFlags: tripleRiskFlags })
     expect(cap).not.toBeNull()
     expect(cap!.portfolioRiskPolicy).toEqual(v60PortfolioRiskPolicy)
-    expect(cap!.remainingGrossMicros).toBe(300_000_000_000n)
-    expect(cap!.maxPortfolioNetMicros).toBe(300_000_000_000n)
+    expect(cap!.remainingGrossMicros).toBe(278_717_000_000n)
+    expect(cap!.maxPortfolioNetMicros).toBe(278_717_000_000n)
     expect(cap!.remainingOpenRiskMicros).toBe(11_250_000_000n) // 1,125 bp of $100,000
 
-    const uncovered = entryCapacity({
-      protocol: candidateJevProtocolV60Document,
-      portfolio: {
-        ...basePortfolio,
-        brokerState: {
-          ...basePortfolio.brokerState,
-          account: {
-            ...basePortfolio.brokerState.account,
-            equityMicros: '100000000000',
-            buyingPowerMicros: '400000000000',
-          },
-          positions: [
-            {
-              schemaVersion: 'bayn.position.v2',
-              accountId: 'acct-v60',
-              symbol: 'NVDA',
-              quantityAtoms: '10000000000',
-              averageEntryPriceMicros: '100000000',
-              costBasisMicros: '1000000000',
-              marketPriceMicros: '100000000',
-              marketValueMicros: '1000000000',
-              unrealizedPnlMicros: '0',
-              observedAt: basePortfolio.brokerState.account.observedAt,
+    const uncovered = entryCapacity(
+      {
+        protocol: candidateJevProtocolV60Document,
+        portfolio: {
+          ...basePortfolio,
+          brokerState: {
+            ...basePortfolio.brokerState,
+            account: {
+              ...basePortfolio.brokerState.account,
+              equityMicros: '100000000000',
+              buyingPowerMicros: '400000000000',
             },
-          ],
-          orders: [],
+            positions: [
+              {
+                schemaVersion: 'bayn.position.v2',
+                accountId: 'acct-v60',
+                symbol: 'NVDA',
+                quantityAtoms: '10000000000',
+                averageEntryPriceMicros: '100000000',
+                costBasisMicros: '1000000000',
+                marketPriceMicros: '100000000',
+                marketValueMicros: '1000000000',
+                unrealizedPnlMicros: '0',
+                observedAt: basePortfolio.brokerState.account.observedAt,
+              },
+            ],
+            orders: [],
+          },
         },
       },
-    })
+      { featureFlags: tripleRiskFlags },
+    )
     expect(uncovered).not.toBeNull()
     // Uncovered fallback risk per position = 210 bp ($2,100) of $100,000 -> remaining = $9,150
     expect(uncovered!.remainingOpenRiskMicros).toBe(9_150_000_000n)
@@ -434,8 +458,16 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
     const v59Capital = Result.getOrThrow(
       constrainAllocationCapitalByBracketRisk({ ...common, protocolSchemaVersion: 'bayn.jev.protocol.v59' }),
     )
-    const v60Capital = Result.getOrThrow(
+    const v60Off = Result.getOrThrow(
       constrainAllocationCapitalByBracketRisk({ ...common, protocolSchemaVersion: 'bayn.jev.protocol.v60' }),
+    )
+    expect(v60Off).toBe(v59Capital)
+    const v60Capital = Result.getOrThrow(
+      constrainAllocationCapitalByBracketRisk({
+        ...common,
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        entryDecision: makeEntryDecision('QQQ', '100000000', '91000000', '90000000', true),
+      }),
     )
     // v59 cap: 375bp of $10,000 = $375 - $15 held = $360 -> 36 shares
     expect(

@@ -1,9 +1,11 @@
+import { canSelectXenonTripleRisk } from './protocol-schema'
+import { xenonPaperEntryLimits } from './xenon-capital'
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV52OrNewer } from './protocol-features'
+import { isJevProtocolV60, isJevProtocolV52OrNewer } from './protocol-features'
 import { portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
 export const entryCapacity = (
@@ -11,10 +13,11 @@ export const entryCapacity = (
     readonly protocol: JevProtocolMaterial
     readonly portfolio?: JevPortfolio
   },
-  _options?: { readonly featureFlags?: BaynFeatureFlags },
+  options?: { readonly featureFlags?: BaynFeatureFlags },
 ) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
-  const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
+  const tripleRisk = options?.featureFlags?.xenonTripleRisk === true && canSelectXenonTripleRisk(observation.protocol)
+  const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, tripleRisk)
   const heldPositions =
     v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
       ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
@@ -123,14 +126,19 @@ export const entryCapacity = (
   if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
     return null
   }
+  const paperLimits = isJevProtocolV60(observation.protocol)
+    ? xenonPaperEntryLimits(equityMicros, tripleRisk)
+    : undefined
   const maxPortfolioGrossMicros =
-    v52Concurrent && equityMicros > 0n
+    paperLimits?.maxGrossExposureMicros ??
+    (v52Concurrent && equityMicros > 0n
       ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
-      : 0n
+      : 0n)
   const maxPortfolioNetMicros =
-    v52Concurrent && equityMicros > 0n
+    paperLimits?.maxNetExposureMicros ??
+    (v52Concurrent && equityMicros > 0n
       ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
-      : 0n
+      : 0n)
   const remainingGrossMicros =
     v52Concurrent && equityMicros > 0n
       ? maxPortfolioGrossMicros > heldGrossMicros
