@@ -1,3 +1,4 @@
+import { defaultBaynFeatureFlags, entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Effect, Exit, ManagedRuntime, Option, Redacted, Result, Schema } from 'effect'
@@ -20,24 +21,13 @@ import {
   type ReadEvidence,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
-import {
-  BrokerAccess,
-  grantedCapitalAuthority,
-  makeExecutionAuthority,
-} from '../execution/authority'
+import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
 import {
   brokerAssetFixture,
   cachedBrokerStateFixture,
   submissionProjectionFixture,
 } from '../execution/broker-state-cache.fixture'
-import {
-  IntentState,
-  OrderSide,
-  OrderType,
-  RiskOutcome,
-  TimeInForce,
-  type Intent,
-} from '../execution/contracts'
+import { IntentState, OrderSide, OrderType, RiskOutcome, TimeInForce, type Intent } from '../execution/contracts'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '../execution/runtime-program'
 import { canonicalHashV1Result } from '../hash'
@@ -303,7 +293,7 @@ describePostgres('native risk valuation index coverage', () => {
               }
               strategyDecision: {
                 schemaVersion: string
-                featureFlags?: { xenonTripleRisk: boolean | string }
+                featureFlags?: { schemaVersion?: string; xenonTripleRisk: boolean | string }
                 evidence: {
                   observation: {
                     protocol: {
@@ -330,7 +320,11 @@ describePostgres('native risk valuation index coverage', () => {
               },
               strategyDecision: {
                 schemaVersion: 'bayn.jev-entry-target.v7',
-                featureFlags: { xenonTripleRisk: true },
+                featureFlags: {
+                  ...defaultBaynFeatureFlags,
+                  schemaVersion: entryFeatureFlagsVersion,
+                  xenonTripleRisk: true,
+                },
                 evidence: {
                   observation: {
                     protocol: {
@@ -382,15 +376,39 @@ describePostgres('native risk valuation index coverage', () => {
                 },
               ],
               [
+                'unversioned flag cannot grant extra risk',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = { xenonTripleRisk: true }
+                },
+              ],
+              [
+                'unknown persisted snapshot version',
+                (doc) => {
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: 'unknown',
+                    xenonTripleRisk: true,
+                  }
+                },
+              ],
+              [
                 'featureFlags.xenonTripleRisk false',
                 (doc) => {
-                  doc.strategyDecision.featureFlags = { xenonTripleRisk: false }
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: false,
+                  }
                 },
               ],
               [
                 'featureFlags.xenonTripleRisk string "true"',
                 (doc) => {
-                  doc.strategyDecision.featureFlags = { xenonTripleRisk: 'true' }
+                  doc.strategyDecision.featureFlags = {
+                    ...defaultBaynFeatureFlags,
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: 'true',
+                  }
                 },
               ],
               [

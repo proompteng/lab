@@ -70,6 +70,7 @@ export const DecisionDocumentPaths = {
   riskPolicySchemaVersion: ['riskPolicy', 'schemaVersion'],
   strategySchemaVersion: ['strategyDecision', 'schemaVersion'],
   strategyPolicySchemaVersion: ['strategyDecision', 'policy', 'schemaVersion'],
+  strategyFeatureFlagsVersion: ['strategyDecision', 'featureFlags', 'schemaVersion'],
   strategyFeatureFlagsXenonTripleRisk: ['strategyDecision', 'featureFlags', 'xenonTripleRisk'],
   strategyPhase: ['strategyDecision', 'phase'],
   strategyExitPolicy: ['strategyDecision', 'exitPolicy'],
