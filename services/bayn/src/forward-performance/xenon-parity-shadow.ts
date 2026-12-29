@@ -1042,7 +1042,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     Math.min(flattenMinute, entryOpenMinute + holdMinutes - 1)
   const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
   const p2LatestEntryExclusive = flattenMinute - rollingXenonSchedule.minimumMinutesBeforeFlatten
-  let completedP2Baskets = 0
+  const completedP2BasketMinutes = new Set<number>()
   let blockedWindows = 0
   let blockedCandidates = 0
   const blockedByReason = new Map<string, number>()
@@ -1166,6 +1166,9 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         if ((isLong && entryPriceMicros <= stopMicros) || (!isLong && entryPriceMicros >= stopMicros)) {
           missedEntryLimitCount += 1
           continue
+        }
+        if (pending.order.tag.startsWith('P2_MID')) {
+          completedP2BasketMinutes.add(pending.signalMinute)
         }
         openPositions.set(pending.order.symbol, {
           ...pending,
@@ -1535,7 +1538,12 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       if (p2EnterOrders.length > 0 && openPositions.size === 0 && pendingEntries.length === 0) {
         const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
         const gateDecision = evaluateV59RollingOpportunityGate(
-          { completedP2Baskets, rqBps, benchmarkAtr10Bps: rqBenchmarkAtr10Bps, signalMinute: m },
+          {
+            completedP2Baskets: completedP2BasketMinutes.size,
+            rqBps,
+            benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
+            signalMinute: m,
+          },
           rollingOpportunityGatePolicy,
         )
         if (!gateDecision.admitted) {
@@ -1561,7 +1569,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       }
     }
 
-    let enteredP2ThisMinute = false
     for (const order of effectiveOrders) {
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
@@ -1641,10 +1648,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       if (shares <= 0n) continue
       pendingEntries.push({ order, signalMinute: m, entryMinute, signalPriceMicros, shares })
       if (p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && isP2Order) p2WindowOccupied = true
-      if (order.tag.startsWith('P2_MID')) enteredP2ThisMinute = true
-    }
-    if (enteredP2ThisMinute) {
-      completedP2Baskets += 1
     }
   }
 

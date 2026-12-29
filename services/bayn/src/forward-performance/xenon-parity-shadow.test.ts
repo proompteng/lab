@@ -4023,4 +4023,54 @@ describe('decoupled execution feed, scoped decision checks, and gap attribution'
     )
     expect(stopGapLong.theoreticalLegs.find((l) => l.symbol === sym && l.signalMinute === 1)).toBeUndefined()
   })
+
+  test('releases P2 basket allowance when every entry leg misses its limit', () => {
+    const symbols = defaultXenonParitySymbols.map((s) => (s.symbol === 'QQQ' ? s : { ...s, tobUsd: 1 }))
+    const history = (value: number) => Array.from({ length: 10 }, () => symbols.map(() => value))
+    const totalMinutes = 390
+    // m=60 close triggers strong LONG QQQ P2_MID; m=61 open gaps +30bp (misses 10bp limit).
+    // Later m=180 strong move must still be admitted instead of hitting P2_SESSION_CAP_REACHED.
+    const qqqBars = Array.from({ length: totalMinutes }, (_, m) => {
+      if (m < 30) return { open: 100, high: 100, low: 100, close: 100, volume: 10_000 }
+      if (m < 60) return { open: 100.05, high: 100.05, low: 100.05, close: 100.05, volume: 10_000 }
+      if (m === 60) return { open: 100.25, high: 100.25, low: 100.25, close: 100.25, volume: 10_000 }
+      if (m === 61) return { open: 100.55, high: 100.55, low: 100.25, close: 100.25, volume: 10_000 }
+      if (m < 180) return { open: 98, high: 98, low: 98, close: 98, volume: 10_000 }
+      return { open: 98.2, high: 98.2, low: 98.2, close: 98.2, volume: 10_000 }
+    })
+    const minuteBarsBySymbol = Object.fromEntries(
+      symbols.map(({ symbol }) => [
+        symbol,
+        symbol === 'QQQ'
+          ? qqqBars
+          : Array.from({ length: totalMinutes }, () => ({
+              open: 100,
+              high: 100,
+              low: 100,
+              close: 100,
+              volume: 10_000,
+            })),
+      ]),
+    )
+    const { comparison } = Result.getOrThrow(
+      compareXenonSchedules({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390 as const,
+        symbols,
+        minuteBarsBySymbol,
+        openingEquityMicros: '93005280000',
+        priorHistory: {
+          histCloses: history(100),
+          histRanges: history(200),
+          histDvols: history(100_000_000),
+          lastSymbols: symbols.map((s) => s.symbol),
+        },
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(comparison.gatedRolling.theoreticalLegs.some((l) => l.signalMinute === 60)).toBe(false)
+    expect(comparison.gatedRolling.theoreticalLegs.some((l) => l.signalMinute > 60)).toBe(true)
+    expect(comparison.gatedRolling.blockedByReason['P2_SESSION_CAP_REACHED'] ?? 0).toBe(0)
+  })
 })
