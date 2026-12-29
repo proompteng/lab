@@ -149,10 +149,16 @@ describe('verifyDecisionBindingEvidence identity parity', () => {
           : { equityShortEligibility: native.observation.payload.equityShortEligibility }),
       }),
     )
-    const expiresAt = new Date(Date.parse(ownedObs.payload.observedAt) + native.protocol.inferenceValidityMs).toISOString()
+    const expiresAt = new Date(
+      Date.parse(ownedObs.payload.observedAt) + native.protocol.inferenceValidityMs,
+    ).toISOString()
     const batch = Result.getOrThrow(prepareJevTradingSignalBatch(ownedObs, expiresAt, JevBatchPlanVersion.V8))
     const evidence = Result.getOrThrow(
-      prepareJevDecisionEvidence(batch, doc.strategyDecision.evidence.batchResult, doc.strategyDecision.evidence.decidedAt),
+      prepareJevDecisionEvidence(
+        batch,
+        doc.strategyDecision.evidence.batchResult,
+        doc.strategyDecision.evidence.decidedAt,
+      ),
     )
     const retainedSnapshot = verifiedObservationSnapshot(evidence.observation)
     expect(retainedSnapshot).toBe(native.snapshot)

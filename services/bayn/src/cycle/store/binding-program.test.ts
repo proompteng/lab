@@ -219,14 +219,10 @@ test('bindDecision folds matching streaming snapshot reference into combined per
       },
     },
   ) as unknown as PgClient.PgClient
-  const foldedPrograms = makeCycleBindingPrograms(
-    foldedSql,
-    makeCycleQueries(foldedSql),
-    {
-      readLocked: () => Effect.succeed(cycle),
-      requireApplied: () => Effect.void,
-    } as unknown as CycleMutationPrimitives,
-  )
+  const foldedPrograms = makeCycleBindingPrograms(foldedSql, makeCycleQueries(foldedSql), {
+    readLocked: () => Effect.succeed(cycle),
+    requireApplied: () => Effect.void,
+  } as unknown as CycleMutationPrimitives)
 
   const ok = await Effect.runPromise(
     foldedPrograms.bindDecision(document.bindings.cycleId, document, document.createdAt, {

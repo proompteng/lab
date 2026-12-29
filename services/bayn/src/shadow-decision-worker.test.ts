@@ -791,4 +791,39 @@ test('compact worker IPC omits owned decisionMarketData, reattaches exact instan
   expect(Result.isFailure(unownedMdOmission)).toBe(true)
   if (Result.isFailure(unownedMdOmission)) expect(unownedMdOmission.failure.failure).toBe('contract')
   expect(rogueMdWorker?.threadId).toBe(-1)
+
+  // OBSERVE jobs must keep the complete decisionMarketData binding (never strip streaming evidence).
+  const observeTapScript = join(directory, 'tap-observe-md-worker.mjs')
+  await Bun.write(
+    observeTapScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const origOn = parentPort.on.bind(parentPort);
+    parentPort.on = (event, fn) => {
+      if (event !== 'message') return origOn(event, fn);
+      return origOn(event, (msg) => {
+        if (msg?.strippedEqualManifest === true || msg?.ownedDecisionMarketDataTransport !== undefined) {
+          parentPort.postMessage({
+            id: msg.id,
+            response: { _tag: 'Failure', failure: 'contract', message: 'observe-compacted-md', cause: '' },
+            memory: undefined,
+          });
+          return;
+        }
+        fn(msg);
+      });
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const { authorityGenerationHash: _gen, riskContext: _risk, executionSession: _session, ...observeBase } = ownedInput
+  const observeResult = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.observe(observeBase),
+      () => new Worker(observeTapScript),
+    ).pipe(Effect.result),
+  )
+  if (Result.isFailure(observeResult)) {
+    expect(observeResult.failure.message).not.toBe('observe-compacted-md')
+  }
 }, 20_000)

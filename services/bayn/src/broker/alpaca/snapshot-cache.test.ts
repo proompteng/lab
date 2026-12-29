@@ -4823,10 +4823,7 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
           AssetReadPurpose.ExecutionAuthorization,
           AssetReadPurpose.ExecutionAuthorization,
         ])
-      }).pipe(
-        Effect.provideService(BrokerObservations, fakeObservations),
-        Effect.provide(TestClock.layer()),
-      ),
+      }).pipe(Effect.provideService(BrokerObservations, fakeObservations), Effect.provide(TestClock.layer())),
     )
   })
 })

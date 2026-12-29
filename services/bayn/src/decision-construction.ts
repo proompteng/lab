@@ -218,7 +218,7 @@ const prepareWorkerJob = (
   let compactDecisionMarketData: unknown = rawDecisionMarketData
   let stripEqualManifest = false
 
-  if (isOwnedExecutionMarketDataBinding(rawDecisionMarketData)) {
+  if (deduped.request._tag === 'Execution' && isOwnedExecutionMarketDataBinding(rawDecisionMarketData)) {
     const mdBytesResult = canonicalUtf8BytesV1Result(rawDecisionMarketData)
     if (mdBytesResult._tag === 'Success') {
       ownedDecisionMarketData = rawDecisionMarketData
@@ -244,8 +244,7 @@ const prepareWorkerJob = (
     }
   }
 
-  const canFilterRows =
-    ownedTargetTransport !== undefined && deduped.request.input.decisionMarketDataRows === undefined
+  const canFilterRows = ownedTargetTransport !== undefined && deduped.request.input.decisionMarketDataRows === undefined
 
   if (ownedTargetTransport !== undefined && (canShareObservationOrders || stripEqualManifest || canFilterRows)) {
     const compactPortfolio = canShareObservationOrders

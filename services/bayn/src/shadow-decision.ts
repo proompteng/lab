@@ -29,7 +29,10 @@ import {
 } from './execution/intents/domain'
 import type { ExecutionSessionBinding } from './execution-session'
 import { withObservedStage } from './telemetry'
-import { isOwnedExecutionMarketDataBinding, PersistedIntradaySnapshotRowsSchema } from './shadow-decision-contract/market-data-binding'
+import {
+  isOwnedExecutionMarketDataBinding,
+  PersistedIntradaySnapshotRowsSchema,
+} from './shadow-decision-contract/market-data-binding'
 import {
   PersistedExecutionMarketDataRowsSchema,
   type PersistedExecutionMarketDataRows,

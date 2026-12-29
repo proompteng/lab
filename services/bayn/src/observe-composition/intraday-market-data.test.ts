@@ -114,7 +114,10 @@ test('caches owned execution market data binding with exact schema parity and ow
 
   const { schemaVersion, ...material } = snapshot.manifest
   const decoded = Result.getOrThrow(
-    Schema.decodeUnknownResult(ExecutionMarketDataBindingSchema, strictParseOptions)({
+    Schema.decodeUnknownResult(
+      ExecutionMarketDataBindingSchema,
+      strictParseOptions,
+    )({
       ...material,
       schemaVersion: 'bayn.execution-market-data-binding.v3',
       snapshotSchemaVersion: schemaVersion,
