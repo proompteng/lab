@@ -18,6 +18,7 @@ export const JEV_PROTOCOL_VERSIONS = Object.freeze([
   'bayn.jev.protocol.v57',
   'bayn.jev.protocol.v58',
   'bayn.jev.protocol.v59',
+  'bayn.jev.protocol.v60',
 ] as const)
 
 export type JevProtocolVersion = (typeof JEV_PROTOCOL_VERSIONS)[number]
@@ -43,12 +44,13 @@ export type JevEquityPolicyProfile =
   | 'v57'
   | 'v58'
   | 'v59'
-export type JevPortfolioRiskProfile = 'v52' | 'v53' | 'v54' | 'v56'
+  | 'v60'
+export type JevPortfolioRiskProfile = 'v52' | 'v53' | 'v54' | 'v56' | 'v60'
 export type JevAlphaFilterProfile = 'v47' | 'v51' | 'v52' | 'v54'
 export type JevTradeAnchoredProfile = 'default' | 'v52' | 'v57' | 'v59'
 export type JevBreakevenProfile = 'be30' | 'v52-be20' | 'v55-unchoked'
-export type JevRiskParityProfile = 'none' | 'v47' | 'v52' | 'v53' | 'v54' | 'v56'
-export type JevExecutionRiskParityProfile = 'inherit' | 'v55' | 'v56' | 'v57'
+export type JevRiskParityProfile = 'none' | 'v47' | 'v52' | 'v53' | 'v54' | 'v56' | 'v60'
+export type JevExecutionRiskParityProfile = 'inherit' | 'v55' | 'v56' | 'v57' | 'v60'
 export type JevMarketProfileKind = 'legacy' | 'current' | 'equity-only' | 'v52-equity-only'
 export type JevUniverseKind = 'legacy' | 'current' | 'equity-only'
 export type JevCandidateSymbolRule = 'universe-subset' | 'current-subset' | 'equity-subset' | 'v51-exact' | 'v52-exact'
@@ -74,6 +76,7 @@ export interface JevProtocolCapabilities {
   readonly probabilityCalibration: boolean
   readonly flowExhaustionGate: boolean
   readonly intradayRegime: boolean
+  readonly xenonTripleRiskSizing: boolean
 }
 
 export type JevProtocolCapabilityKey = keyof JevProtocolCapabilities
@@ -148,6 +151,7 @@ const baseCapabilities: JevProtocolCapabilities = Object.freeze({
   probabilityCalibration: false,
   flowExhaustionGate: false,
   intradayRegime: false,
+  xenonTripleRiskSizing: false,
 })
 
 const baseProfiles: JevProtocolPolicyProfiles = Object.freeze({
@@ -490,6 +494,33 @@ const v59Descriptor = freezeDescriptor({
   },
 })
 
+const v60Descriptor = freezeDescriptor({
+  ...v59Descriptor,
+  schemaVersion: 'bayn.jev.protocol.v60',
+  versionNumber: 60,
+  family: 'xenon',
+  sessionSchedule: 'ROLLING_15M',
+  qualifyingForLiveAdmission: true,
+  sandboxOnly: true,
+  equityPolicyProfile: 'v60',
+  defaultEntryMaxMinutesFromOpen: undefined,
+  morningEntryMaxMinutesFromOpen: undefined,
+  exactGrossWeight: 3.0,
+  exactSymbolWeight: 1.5,
+  maxGrossWeight: 3.0,
+  maxSymbolWeight: 1.5,
+  capabilities: {
+    ...v59Descriptor.capabilities,
+    xenonTripleRiskSizing: true,
+  },
+  policyProfiles: {
+    ...v59Descriptor.policyProfiles,
+    portfolioRisk: 'v60',
+    riskParity: 'v60',
+    executionRiskParity: 'v60',
+  },
+})
+
 export const jevProtocolRegistry: Readonly<Record<JevProtocolVersion, JevProtocolDescriptor>> = Object.freeze({
   'bayn.jev.protocol.v40': v40Descriptor,
   'bayn.jev.protocol.v41': v41Descriptor,
@@ -510,6 +541,7 @@ export const jevProtocolRegistry: Readonly<Record<JevProtocolVersion, JevProtoco
   'bayn.jev.protocol.v57': v57Descriptor,
   'bayn.jev.protocol.v58': v58Descriptor,
   'bayn.jev.protocol.v59': v59Descriptor,
+  'bayn.jev.protocol.v60': v60Descriptor,
 })
 
 export const isRegisteredJevProtocolVersion = (version: string): version is JevProtocolVersion =>

@@ -216,11 +216,43 @@ export const v59MarketableTightTradeAnchoredEntryPolicy: TradeAnchoredEntryPolic
   clampTightQuoteToDisplayedTouch: false,
 })
 
+/**
+ * PAPER-only 3x Xenon risk successor (`bayn.jev.protocol.v60`) portfolio and sizing profiles.
+ * Retains v59 cluster caps, maxConcurrentPositions=4, maxPerPositionWeightBps=15,000, and hardHaltDrawdownBps=400,
+ * while raising gross/net to 30,000bp, aggregate open stop risk to 1,125bp (3x375bp), and risk budget to 210bp (3x70bp).
+ */
+export const v60MaximumPositions = 4 as const
+export const v60MaximumGrossWeight = 3.0
+export const v60MaximumSymbolWeight = 1.5
+export const v60PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-portfolio-risk-policy.v2',
+  maxConcurrentPositions: v60MaximumPositions,
+  maxPortfolioGrossWeightBps: 30_000,
+  maxPortfolioNetDirectionalWeightBps: 30_000,
+  maxAggregateOpenRiskBps: 1_125,
+  maxPerPositionWeightBps: 15_000,
+  maxSameDirectionPerCluster: 2,
+  riskBudgetBps: 210,
+  hardHaltDrawdownBps: 400,
+})
+export const v60RiskParityPolicy = Object.freeze({
+  ...defaultRiskParitySizingPolicy,
+  schemaVersion: 'bayn.jev-risk-parity-sizing-policy.v2' as const,
+  riskBudgetBps: 210,
+  maximumWeightBps: 15_000,
+})
+const v60ExecutionRiskParityMode: EntrySizingMode = Object.freeze({
+  mode: 'risk-parity' as const,
+  policy: v60RiskParityPolicy,
+  shortLiquidityGatePolicy: v57ShortLiquidityGatePolicy,
+})
+
 const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, PortfolioRiskPolicy>> = Object.freeze({
   v52: v52PortfolioRiskPolicy,
   v53: v53PortfolioRiskPolicy,
   v54: v54PortfolioRiskPolicy,
   v56: v56PortfolioRiskPolicy,
+  v60: v60PortfolioRiskPolicy,
 })
 
 export const shortLiquidityGatePolicyForProtocol = (protocol: {
@@ -662,6 +694,7 @@ const riskParityPoliciesByProfile: Readonly<Record<Exclude<JevRiskParityProfile,
     v53: v53RiskParityPolicy,
     v54: v54RiskParityPolicy,
     v56: v56RiskParityPolicy,
+    v60: v60RiskParityPolicy,
   })
 
 export const equityRiskParityMode = (
@@ -679,6 +712,8 @@ export const equityRiskParityMode = (
 
 export const executionRiskParityMode = (protocol: { readonly schemaVersion: string }): EntrySizingMode => {
   switch (jevProtocolDescriptor(protocol)?.policyProfiles.executionRiskParity ?? 'inherit') {
+    case 'v60':
+      return v60ExecutionRiskParityMode
     case 'v57':
       return v57ExecutionRiskParityMode
     case 'v56':
