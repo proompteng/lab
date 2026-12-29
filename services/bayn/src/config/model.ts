@@ -15,6 +15,33 @@ import {
 export const minimumOperationalThresholdMs = 1_000
 export const maximumOperationalThresholdMs = 86_400_000
 
+export const minimumFeatureFlagsTimeoutMs = 50
+export const maximumFeatureFlagsTimeoutMs = 5_000
+export const defaultFeatureFlagsTimeoutMs = 500
+export const minimumFeatureFlagsCacheTtlMs = 0
+export const maximumFeatureFlagsCacheTtlMs = 300_000
+export const defaultFeatureFlagsCacheTtlMs = 15_000
+export const defaultFeatureFlagsNamespaceKey = 'default'
+export const defaultFeatureFlagsEntityId = 'bayn'
+
+export interface FeatureFlagsRuntimeConfig {
+  readonly enabled: boolean
+  readonly url: string | undefined
+  readonly timeoutMs: number
+  readonly namespaceKey: string
+  readonly entityId: string
+  readonly cacheTtlMs: number
+}
+
+export const defaultFeatureFlagsRuntimeConfig: FeatureFlagsRuntimeConfig = Object.freeze({
+  enabled: false,
+  url: undefined,
+  timeoutMs: defaultFeatureFlagsTimeoutMs,
+  namespaceKey: defaultFeatureFlagsNamespaceKey,
+  entityId: defaultFeatureFlagsEntityId,
+  cacheTtlMs: defaultFeatureFlagsCacheTtlMs,
+})
+
 export interface RuntimeBuildMetadata extends EmbeddedBuildMetadata {
   readonly imageDigest: string
   readonly verification: 'embedded' | 'development-configured'
@@ -41,6 +68,7 @@ export interface RuntimeConfig {
       })
     | undefined
   readonly kafka?: KafkaMarketConfig | undefined
+  readonly featureFlags?: FeatureFlagsRuntimeConfig | undefined
   readonly nativeArrivalCapture?: boolean | undefined
   readonly nativeArrivalCaptureUntil?: string | undefined
   readonly nativeArrivalCaptureWindows?: readonly NativeArrivalCaptureWindow[] | undefined
@@ -104,6 +132,7 @@ export interface ParsedRuntimeConfig {
     readonly reconciliationIntervalMs: number
   }
   readonly kafka?: KafkaMarketConfig | undefined
+  readonly featureFlags?: FeatureFlagsRuntimeConfig | undefined
   readonly nativeArrivalCapture?: boolean | undefined
   readonly nativeArrivalCaptureUntil?: string | undefined
   readonly nativeArrivalCaptureWindows?: readonly NativeArrivalCaptureWindow[] | undefined
@@ -201,4 +230,17 @@ export type RuntimeConfigResolutionFailure =
       readonly _tag: 'StrategyParameterHashMismatch'
       readonly configuredStrategyParameterHash: string
       readonly embeddedStrategyParameterHash: string
+    }
+  | {
+      readonly _tag: 'FeatureFlagsUrlRequired'
+    }
+  | {
+      readonly _tag: 'InvalidFeatureFlagsUrl'
+      readonly value: string
+      readonly reason: 'INVALID_URL' | 'HTTP_OR_HTTPS_REQUIRED' | 'CREDENTIALS_FORBIDDEN' | 'QUERY_OR_HASH_FORBIDDEN'
+    }
+  | {
+      readonly _tag: 'InvalidFeatureFlagsConfiguration'
+      readonly field: 'timeoutMs' | 'cacheTtlMs' | 'namespaceKey' | 'entityId'
+      readonly message: string
     }

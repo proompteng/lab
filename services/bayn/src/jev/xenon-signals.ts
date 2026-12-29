@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import type { IntradayBar } from '../market-data/intraday/model'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
@@ -62,6 +63,7 @@ export type XenonGraceMinutes = 0 | 2
 
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
+  readonly featureFlags?: BaynFeatureFlags
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string) => boolean
   readonly rollingOpportunityGate?: {

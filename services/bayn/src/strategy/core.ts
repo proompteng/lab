@@ -1,5 +1,7 @@
 import type { Result } from 'effect'
 
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
+
 /** A concrete strategy closes this to its finite tagged decision-failure union. */
 export interface StrategyDecisionFailure {
   readonly _tag: string
@@ -13,6 +15,7 @@ export interface TargetPortfolio {
 /** Inputs verified by the caller before a pure strategy decision is requested. */
 export interface VerifiedStrategyContext<TMarket> {
   readonly market: TMarket
+  readonly featureFlags?: BaynFeatureFlags
 }
 
 /** Pure strategy identity and decision boundary shared by development and runtimes. */

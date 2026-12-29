@@ -4,6 +4,7 @@ import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { equityClockSession } from '../equity-hours'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -119,6 +120,7 @@ export interface XenonFundingOptions {
   readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
   readonly tradeAnchoredEntryPolicy?: TradeAnchoredEntryPolicyV2
   readonly graceAntiChaseMaxDriftBps?: number
+  readonly featureFlags?: BaynFeatureFlags
 }
 
 export type XenonFundingObservation = {
