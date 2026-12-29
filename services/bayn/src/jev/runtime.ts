@@ -10,7 +10,6 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV58,
-  isJevProtocolV59,
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,

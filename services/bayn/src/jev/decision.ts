@@ -8,11 +8,7 @@ import {
   usesRetainedObstructionNoul,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import {
-  v59P2SingleLegSelectionPolicyHash,
-  type V59P2ConcentrationPolicy,
-  type V59XenonJevRequest,
-} from './v59-xenon-jev-questions'
+import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
@@ -320,7 +316,6 @@ const finalizeVerifiedDecisionEvidence = (
   )
 
 export interface JevEntryDecisionOptions extends JevTradingSignalOptions {
-  readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy
   readonly legacyXenonPlan?: boolean
 }
 
@@ -902,10 +897,9 @@ export const selectJevEntryCandidates = (
         : undefined
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       const effectiveP2ConcentrationPolicy =
-        options?.v59P2ConcentrationPolicy ??
-        (isPaperRollingXenonProtocol(observation.protocol) && options?.featureFlags?.xenonP2SingleLegPerWindow === true
-          ? 'SINGLE_LEG_PER_WINDOW'
-          : undefined)
+        isPaperRollingXenonProtocol(observation.protocol) && options?.featureFlags?.xenonP2SingleLegPerWindow === true
+          ? ('SINGLE_LEG_PER_WINDOW' as const)
+          : undefined
       const basketOptions =
         effectiveP2ConcentrationPolicy === undefined &&
         plannedF1DirNotionalMicros === undefined &&
@@ -1357,52 +1351,6 @@ export const decideJevEntry = (input: unknown, options?: JevEntryDecisionOptions
   reproduceDecisionEvidence(input, JevBatchPlanVersion.V8, options).pipe(
     Result.flatMap((source) => deriveEntryTargetFromSource(source, options)),
     Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })),
-  )
-
-export const decideJevEntryWithPostInferencePolicyFromSource = (
-  source: VerifiedJevDecisionEvidence,
-  options: { readonly v59P2ConcentrationPolicy: V59P2ConcentrationPolicy },
-) =>
-  Result.gen(function* () {
-    if (source.observation.portfolio.purpose !== JevPurpose.Entry)
-      return yield* unavailable('An entry decision requires a flat entry observation')
-    const selection = yield* selectJevEntryCandidates(
-      source.observation,
-      source.inferences,
-      source.evidence.batchPlan.candidates.filter(
-        (candidate) =>
-          candidate.status === JevCandidatePlanStatus.Requested ||
-          candidate.reason === JevEntryExclusion.DeterministicSignal,
-      ),
-      {
-        v59P2ConcentrationPolicy: options.v59P2ConcentrationPolicy,
-        ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
-      },
-    )
-    const target = {
-      schemaVersion: 'bayn.jev-entry-shadow-decision.v1' as const,
-      strategy: 'jev' as const,
-      p2ConcentrationPolicy: options.v59P2ConcentrationPolicy,
-      postInferencePolicyHash:
-        options.v59P2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' ? v59P2SingleLegSelectionPolicyHash : null,
-      ...(yield* makeChartEntryTargetMaterial(source, selection)),
-    }
-    return freezeEvidence(target)
-  }).pipe(
-    Result.mapError(
-      (cause) => new JevContractError({ message: 'Jev entry shadow decision could not be derived', cause }),
-    ),
-  )
-
-export const decideJevEntryWithPostInferencePolicy = (
-  input: unknown,
-  options: { readonly v59P2ConcentrationPolicy: V59P2ConcentrationPolicy },
-) =>
-  reproduceDecisionEvidence(input, JevBatchPlanVersion.V8).pipe(
-    Result.flatMap((source) => decideJevEntryWithPostInferencePolicyFromSource(source, options)),
-    Result.mapError(
-      (cause) => new JevContractError({ message: 'Jev entry shadow decision could not be derived', cause }),
-    ),
   )
 
 export const ChartEntryTargetFields = {

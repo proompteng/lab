@@ -1,5 +1,4 @@
 export {
-  V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
   V59_XENON_CHART_ASSET_PREFIX,
   V59_XENON_CHART_LEGEND,
   V59_XENON_JEV_MODEL,
@@ -17,8 +16,6 @@ export {
   buildXenonCandidateState,
   deriveCanonicalV59XenonJevPolicyHash,
   mapXenonTagToSemantics,
-  v59P2SingleLegSelectionPolicy,
-  v59P2SingleLegSelectionPolicyHash,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicy,
   v59XenonJevPolicyHash,

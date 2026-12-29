@@ -12,7 +12,6 @@ import type { VisualBar } from './chart-evidence'
 import { decodeJevResponse, prepareJevRequest } from './contract'
 import {
   V59_CHOICE_COMPANION_NOULS,
-  V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
   V59_XENON_JEV_MODEL,
   V59_XENON_ORDER_TAGS,
   V59_XENON_QUESTION_NAMES,
@@ -30,8 +29,6 @@ import {
   lintV59XenonJevRequest,
   reverseV59ChoiceOptions,
   shrinkV59ScoreToMicros,
-  v59P2SingleLegSelectionPolicy,
-  v59P2SingleLegSelectionPolicyHash,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicy,
   v59XenonJevPolicyHash,
@@ -918,17 +915,7 @@ test('applyV59BasketHedgePolicy enforces hedge policy when F1 directional orders
   expect(netCappedRes.unhedgedEmitted).toBe(true)
 })
 
-test('v59P2SingleLegSelectionPolicy is shadow-only and keeps active v59 policy hash unchanged', () => {
-  expect(v59P2SingleLegSelectionPolicy).toEqual({
-    schemaVersion: V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
-    mode: 'SHADOW_AND_REPLAY_ONLY',
-    grantsLiveCapitalAuthority: false,
-    baseV59PolicyHash: v59XenonJevPolicyHash,
-    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
-    maximumUnhedgedP2LegsPerWindow: 1,
-    rejectionReason: 'VETO_UNHEDGED_P2_CONCENTRATION',
-  })
-  expect(v59P2SingleLegSelectionPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+test('the P2 allocation switch leaves the v59 model request unchanged', () => {
   expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
 })
 

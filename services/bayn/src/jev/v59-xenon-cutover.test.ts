@@ -34,12 +34,7 @@ import {
 } from './batch'
 import { JevClient } from './client'
 import { JevFailure } from './contract'
-import {
-  decideJevEntry,
-  decideJevEntryWithPostInferencePolicy,
-  isOwnedJevEntryTarget,
-  selectJevEntryCandidates,
-} from './decision'
+import { decideJevEntry, isOwnedJevEntryTarget, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
@@ -70,7 +65,6 @@ import {
 } from './trading-signals'
 import {
   lintV59XenonJevRequest,
-  v59P2SingleLegSelectionPolicyHash,
   v59XenonJevPolicyHash,
   type V59XenonJevRequest,
   type V59XenonJevResponse,
@@ -1464,55 +1458,53 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       decidedAt: flatBatch.decidedAt,
     }
     const control = Result.getOrThrow(decideJevEntry(evidence))
-    const shadow = Result.getOrThrow(
-      decideJevEntryWithPostInferencePolicy(evidence, { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' }),
-    )
+    const featureFlags = resolveBaynFeatureFlagsOverride({ xenonP2SingleLegPerWindow: true })
+    const singleLeg = Result.getOrThrow(decideJevEntry(evidence, { featureFlags }))
     expect(control.selectedSymbols).toHaveLength(1)
     const firstSym = control.selectedSymbols[0]!
-    expect(shadow.schemaVersion).toBe('bayn.jev-entry-shadow-decision.v1')
-    expect(shadow.p2ConcentrationPolicy).toBe('SINGLE_LEG_PER_WINDOW')
-    expect(shadow.postInferencePolicyHash).toBe(v59P2SingleLegSelectionPolicyHash)
-    expect(shadow.selectedSymbols).toEqual([firstSym])
+    expect(singleLeg.schemaVersion).toBe('bayn.jev-entry-target.v7')
+    expect(singleLeg).toMatchObject({ featureFlags })
+    expect(singleLeg.selectedSymbols).toEqual([firstSym])
     expect(isOwnedJevEntryTarget(control)).toBe(true)
-    expect(isOwnedJevEntryTarget(shadow)).toBe(false)
+    expect(isOwnedJevEntryTarget(singleLeg)).toBe(true)
 
     // Vetoing the first P2_MID leg promotes the next Jev-admitted leg (consequential Jev decision)
     const vetoBatch = await runV59BatchWithStubClient(flat, (symbol, request) =>
       Effect.succeed(makeV59Response(request, symbol === firstSym ? { chartIdentifiable: 0.05 } : undefined)),
     )
-    const vetoShadow = Result.getOrThrow(
-      decideJevEntryWithPostInferencePolicy(
+    const vetoSingleLeg = Result.getOrThrow(
+      decideJevEntry(
         {
           observation: flat.observation.payload,
           batchPlan: JSON.parse(JSON.stringify(vetoBatch.plan)) as typeof vetoBatch.plan,
           batchResult: vetoBatch.batchResult,
           decidedAt: vetoBatch.decidedAt,
         },
-        { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+        { featureFlags },
       ),
     )
-    expect(vetoShadow.selectedSymbols).toHaveLength(1)
-    expect(vetoShadow.selectedSymbols[0]).not.toBe(firstSym)
-    expect(vetoShadow.entryPlanRejections[firstSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+    expect(vetoSingleLeg.selectedSymbols).toHaveLength(1)
+    expect(vetoSingleLeg.selectedSymbols[0]).not.toBe(firstSym)
+    expect(vetoSingleLeg.entryPlanRejections[firstSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
 
     // When the first P2_MID leg fails quote/funding, fixed-point loop promotes the next Jev-admitted funded leg
     const unfunded = makeV59Fixture({ minute: 45, previousBucket: true, missingQuote: firstSym })
     const unfundedBatch = await runV59BatchWithStubClient(unfunded, (_, request) =>
       Effect.succeed(makeV59Response(request)),
     )
-    const unfundedShadow = Result.getOrThrow(
-      decideJevEntryWithPostInferencePolicy(
+    const unfundedSingleLeg = Result.getOrThrow(
+      decideJevEntry(
         {
           observation: unfunded.observation.payload,
           batchPlan: JSON.parse(JSON.stringify(unfundedBatch.plan)) as typeof unfundedBatch.plan,
           batchResult: unfundedBatch.batchResult,
           decidedAt: unfundedBatch.decidedAt,
         },
-        { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+        { featureFlags },
       ),
     )
-    expect(unfundedShadow.selectedSymbols).toHaveLength(1)
-    expect(unfundedShadow.selectedSymbols[0]).not.toBe(firstSym)
+    expect(unfundedSingleLeg.selectedSymbols).toHaveLength(1)
+    expect(unfundedSingleLeg.selectedSymbols[0]).not.toBe(firstSym)
 
     // Once the first P2_MID leg is filled (minute 46 grace tick), active v59 stacks the next leg while
     // SINGLE_LEG_PER_WINDOW blocks stacking without altering active v59 identity.
@@ -1532,16 +1524,14 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       decidedAt: stackedBatch.decidedAt,
     }
     const stackedControl = Result.getOrThrow(decideJevEntry(stackedEvidence))
-    const stackedShadow = Result.getOrThrow(
-      decideJevEntryWithPostInferencePolicy(stackedEvidence, { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' }),
-    )
+    const stackedSingleLeg = Result.getOrThrow(decideJevEntry(stackedEvidence, { featureFlags }))
     expect(stackedControl.selectedSymbols).toHaveLength(1)
     expect(stackedControl.selectedSymbols[0]).not.toBe(firstSym)
-    expect(stackedShadow.selectedSymbols).toEqual([])
-    expect(stackedShadow.entryPlanRejections[stackedControl.selectedSymbols[0]!]).toBe(
+    expect(stackedSingleLeg.selectedSymbols).toEqual([])
+    expect(stackedSingleLeg.entryPlanRejections[stackedControl.selectedSymbols[0]!]).toBe(
       'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
     )
-    expect(isOwnedJevEntryTarget(stackedShadow)).toBe(false)
+    expect(isOwnedJevEntryTarget(stackedSingleLeg)).toBe(true)
   })
 
   test('v59 keeps baseline default admission while jevEntryEvidenceDriftGuard flag enforces drift and P2_MID reversals', async () => {
