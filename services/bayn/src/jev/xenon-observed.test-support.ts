@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
@@ -12,6 +13,7 @@ import {
 import type { IntradayBar } from '../market-data/intraday/model'
 import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
+import { WebullSession } from '../market-data/webull-contract'
 import { regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -196,6 +198,85 @@ export const attachTechnicalFeatureToCut = (options: {
   )
   return attachStreamingTopicToCut(cut, TECHNICAL_FEATURES_TOPIC, projection)
 }
+
+const webullTopic = 'dorvud.webull.raw.v1'
+
+const makeWebullRecord = (
+  endMs: number,
+  offset: string,
+  bar: {
+    readonly symbol: string
+    readonly session?: WebullSession
+    readonly open: string
+    readonly high: string
+    readonly low: string
+    readonly close: string
+    readonly volume: string
+  },
+) => {
+  const receivedAtMs = endMs + 400
+  const bytes = Buffer.from(
+    JSON.stringify({
+      result: [
+        {
+          symbol: bar.symbol,
+          delay_minutes: '0',
+          result: [
+            {
+              time: new Date(endMs - 60_000).toISOString().replace('Z', '+0000'),
+              trading_session: bar.session ?? WebullSession.Regular,
+              open: bar.open,
+              high: bar.high,
+              low: bar.low,
+              close: bar.close,
+              volume: bar.volume,
+            },
+          ],
+        },
+      ],
+    }),
+  )
+  return {
+    topic: webullTopic,
+    partition: 0,
+    offset,
+    timestampMs: receivedAtMs,
+    value: JSON.stringify({
+      version: 1,
+      provider: 'webull',
+      feed: 'nasdaq_basic',
+      captureId: `9e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+      receivedAt: new Date(receivedAtMs).toISOString(),
+      source: {
+        type: 'http',
+        endpoint: '/market-data/stocks/bars/list',
+        requestedSymbols: [bar.symbol],
+        requestBody: JSON.stringify({
+          symbols: [bar.symbol],
+          category: 'US_STOCK',
+          timespan: 'M1',
+          count: '5',
+          real_time_required: true,
+          trading_sessions: 'PRE,RTH,ATH',
+          start_time: endMs - 300_000,
+          end_time: endMs - 1,
+        }),
+      },
+      payloadBase64: bytes.toString('base64'),
+      payloadSha256: createHash('sha256').update(bytes).digest('hex'),
+    }),
+  }
+}
+
+export const withObservedWebullBar =
+  (bar: Parameters<typeof makeWebullRecord>[2]): NonNullable<ObservedEntryFixtureOptions['patchCut']> =>
+  (cut, { query, endMs }) => {
+    const source = cut.projection.sources.get(query.universeId)!
+    const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
+    const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
+    const projection = incorporateMarketRecord(baseProjection, makeWebullRecord(endMs, '0', bar), universe, endMs + 600)
+    return attachStreamingTopicToCut(cut, webullTopic, projection)
+  }
 
 export interface ObservedEntryFixtureOptions {
   readonly minute?: number

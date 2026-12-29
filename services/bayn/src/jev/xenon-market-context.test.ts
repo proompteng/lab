@@ -1,8 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
-import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { WebullSession } from '../market-data/webull-contract'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
@@ -14,12 +12,11 @@ import { webullEntryContextPolicy, type WebullEntryContext } from './webull-entr
 import {
   WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS,
   marketContextForCandidate,
-  verifyXenonMarketContextAgainstEvidence,
   type XenonMarketContext,
 } from './xenon-market-context'
 import {
   DEFAULT_OBSERVED_RET_FOR,
-  attachStreamingTopicToCut,
+  withObservedWebullBar,
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
   makeXenonFeatureInputs,
@@ -69,75 +66,6 @@ const makeSpyBars = (startCloseMicros: bigint, endCloseMicros: bigint) => [
   },
 ]
 
-const webullTopic = 'dorvud.webull.raw.v1'
-
-const makeWebullRecord = (
-  endMs: number,
-  offset: string,
-  bar: {
-    readonly symbol: string
-    readonly session?: WebullSession
-    readonly open: string
-    readonly high: string
-    readonly low: string
-    readonly close: string
-    readonly volume: string
-  },
-) => {
-  const receivedAtMs = endMs + 400
-  const bytes = Buffer.from(
-    JSON.stringify({
-      result: [
-        {
-          symbol: bar.symbol,
-          delay_minutes: '0',
-          result: [
-            {
-              time: new Date(endMs - 60_000).toISOString().replace('Z', '+0000'),
-              trading_session: bar.session ?? WebullSession.Regular,
-              open: bar.open,
-              high: bar.high,
-              low: bar.low,
-              close: bar.close,
-              volume: bar.volume,
-            },
-          ],
-        },
-      ],
-    }),
-  )
-  return {
-    topic: webullTopic,
-    partition: 0,
-    offset,
-    timestampMs: receivedAtMs,
-    value: JSON.stringify({
-      version: 1,
-      provider: 'webull',
-      feed: 'nasdaq_basic',
-      captureId: `9e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
-      receivedAt: new Date(receivedAtMs).toISOString(),
-      source: {
-        type: 'http',
-        endpoint: '/market-data/stocks/bars/list',
-        requestedSymbols: [bar.symbol],
-        requestBody: JSON.stringify({
-          symbols: [bar.symbol],
-          category: 'US_STOCK',
-          timespan: 'M1',
-          count: '5',
-          real_time_required: true,
-          trading_sessions: 'PRE,RTH,ATH',
-          start_time: endMs - 300_000,
-          end_time: endMs - 1,
-        }),
-      },
-      payloadBase64: bytes.toString('base64'),
-      payloadSha256: createHash('sha256').update(bytes).digest('hex'),
-    }),
-  }
-}
-
 const buildExecutableObservation = (options: {
   readonly protocol: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document
   readonly webullBar?: {
@@ -165,20 +93,7 @@ const buildExecutableObservation = (options: {
     },
     ...(options.webullBar === undefined
       ? {}
-      : {
-          patchCut: (cut, { query, endMs }) => {
-            const source = cut.projection.sources.get(query.universeId)!
-            const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
-            const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
-            const projection = incorporateMarketRecord(
-              baseProjection,
-              makeWebullRecord(endMs, '0', { symbol: 'AMD', ...options.webullBar! }),
-              universe,
-              endMs + 600,
-            )
-            return attachStreamingTopicToCut(cut, webullTopic, projection)
-          },
-        }),
+      : { patchCut: withObservedWebullBar({ symbol: 'AMD', ...options.webullBar }) }),
   }).owned
 
 describe('marketContextForCandidate', () => {
@@ -626,22 +541,8 @@ describe('executable V60 PAPER observed selection wiring', () => {
     wrongMacro.numericalState.xenonCandidate.featureInputs.marketContext.benchmarkRegime = 'STRONG_HEADWIND'
     expect(Result.isFailure(buildMutated(wrongMacro))).toBe(true)
 
-    // Standalone verifier rejects inconsistent UNAVAILABLE pairing
-    expect(
-      verifyXenonMarketContextAgainstEvidence({
-        marketContext: {
-          webullBarDirection: 'FAVORABLE',
-          webullCloseVsIex: 'ALIGNED',
-          webullBarAgreement: 'UNAVAILABLE',
-          benchmarkRegime: 'STRONG_TAILWIND',
-        },
-        side: 'LONG',
-        symbol: 'AMD',
-        windowEndAt: WINDOW_END_AT,
-        observedAt: OBSERVED_AT,
-        webullContext: makeWebullContext(),
-        macro: Result.getOrThrow(equityMacroContext(makeSpyBars(100_000_000n, 100_200_000n), OBSERVED_AT)),
-      }),
-    ).toBe(false)
+    const mismatched = clone()
+    mismatched.numericalState.xenonCandidate.featureInputs.marketContext.webullBarAgreement = 'UNAVAILABLE'
+    expect(Result.isFailure(buildMutated(mismatched))).toBe(true)
   })
 })

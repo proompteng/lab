@@ -137,30 +137,3 @@ export const marketContextForCandidate = (input: XenonMarketContextInput): Xenon
     benchmarkRegime,
   }
 }
-
-export const verifyXenonMarketContextAgainstEvidence = (input: {
-  readonly marketContext: XenonMarketContext
-  readonly side: 'LONG' | 'SHORT'
-  readonly symbol: string
-  readonly windowEndAt: string
-  readonly observedAt: string | undefined
-  readonly webullContext: unknown
-  readonly macro: unknown
-}): boolean => {
-  if (input.marketContext.benchmarkRegime !== benchmarkRegimeForSide(input.macro, input.side)) return false
-  const webull = usableRegularWebullBar(input.webullContext, input.symbol, input.windowEndAt, input.observedAt)
-  if (webull === undefined) {
-    return (
-      input.marketContext.webullBarDirection === 'UNAVAILABLE' &&
-      input.marketContext.webullCloseVsIex === 'UNAVAILABLE' &&
-      input.marketContext.webullBarAgreement === 'UNAVAILABLE'
-    )
-  }
-  if (input.marketContext.webullBarDirection !== directionFromSign(ownBarSign(webull.open, webull.close), input.side)) {
-    return false
-  }
-  return (
-    (input.marketContext.webullCloseVsIex === 'UNAVAILABLE') ===
-    (input.marketContext.webullBarAgreement === 'UNAVAILABLE')
-  )
-}

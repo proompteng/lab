@@ -62,9 +62,10 @@ import { marketHistoryMinutes } from '../market-data/history'
 import { utcInstantFromEpochMillis } from '../time'
 import { createInternalSlot } from '../internal-brand'
 import { isFrozenEvidence } from '../immutable-evidence'
-import { BigDecimal, Result, Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
-import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
+import { signalPriceMicros, signalWindowStatistics } from './signal-window'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { type StrategyMarketSnapshot, type VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 
 import {
@@ -356,13 +357,6 @@ const indexedWebullEntryContext = (snapshot: StrategyMarketSnapshot, index: Snap
   )
 }
 
-export const signalPriceMicros = (value: number, field: string) =>
-  Result.gen(function* () {
-    yield* numberToMicros(value, field)
-    const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'half-ceil' })
-    return yield* scaledNumber(Number(BigDecimal.scale(rounded, 6).value), field, 1)
-  })
-
 export const jevEntryQuoteExclusion = (
   quote: NonNullable<StrategyMarketSnapshot['latestQuotes'][string]>,
   maximumEntrySpreadBps?: number,
@@ -469,7 +463,7 @@ const jevBarSignalFor = (
     const series = indexedBarsBySymbol(snapshot, index).get(symbol)
     if (!index.symbols.has(symbol) || rolling === undefined || series === undefined || series.bars.length === 0)
       return yield* unavailable('Jev benchmark requires verified rolling features and completed bars')
-    const { bars, eventMs, byEventMs } = series
+    const { bars, eventMs } = series
     const technical = index.technicalBySymbol.get(symbol)
     const recordedTechnicalValues = isCryptoMarketFeature(rolling.value)
       ? rolling.value.material.technical
@@ -503,19 +497,6 @@ const jevBarSignalFor = (
     if (first === undefined || last === undefined) return yield* unavailable('Jev rolling signal window is empty')
     if (windowEventMs[windowBars.length - 1] !== rangeEndMs - 60_000)
       return yield* unavailable('Jev signals require the latest completed minute')
-    const returnsBps: Record<string, number | null> = {}
-    for (const minutes of [1, 5, 15, 30]) {
-      const reference = byEventMs.get(rangeEndMs - minutes * 60_000)
-      returnsBps[String(minutes)] = reference === undefined ? null : (last.close / reference.open - 1) * 10_000
-    }
-    const midpoint = rangeEndMs - 15 * 60_000
-    const earlyStart = midpoint - 15 * 60_000
-    let earlyCount = 0
-    let earlyVolume = 0
-    let recentCount = 0
-    let recentVolume = 0
-    const minuteReturns: number[] = []
-    let minuteReturnSum = 0
     const isCrypto = isCryptoMarketFeature(rolling.value)
     let cryptoHigh = -Infinity
     let cryptoLow = Infinity
@@ -523,19 +504,6 @@ const jevBarSignalFor = (
     const bars1m = Array.from({ length: windowBars.length }, (_, i) => {
       const bar = windowBars[i]!
       const ms = windowEventMs[i]!
-      if (ms >= earlyStart && ms < midpoint) {
-        earlyCount += 1
-        earlyVolume += bar.volume
-      }
-      if (ms >= midpoint) {
-        recentCount += 1
-        recentVolume += bar.volume
-      }
-      if (i > 0 && ms - windowEventMs[i - 1]! === 60_000) {
-        const ret = Math.log(bar.close / windowBars[i - 1]!.close)
-        minuteReturns.push(ret)
-        minuteReturnSum += ret
-      }
       if (isCrypto) {
         if (bar.high > cryptoHigh) cryptoHigh = bar.high
         if (bar.low < cryptoLow) cryptoLow = bar.low
@@ -552,13 +520,6 @@ const jevBarSignalFor = (
         tradeCount: bar.tradeCount,
       }
     })
-    let volatilityBps: number | null = null
-    if (minuteReturns.length > 0) {
-      const mean = minuteReturnSum / minuteReturns.length
-      let sqSum = 0
-      for (const value of minuteReturns) sqSum += (value - mean) ** 2
-      volatilityBps = Math.sqrt(sqSum / minuteReturns.length) * 10_000
-    }
     const values = isCrypto
       ? {
           reference: first.open,
@@ -589,10 +550,7 @@ const jevBarSignalFor = (
           rangeLow: values.low,
           totalVolume: values.volume,
         },
-        returnsBps,
-        minuteLogReturnVolatilityBps: volatilityBps,
-        recent15mVolumeToPrior15m:
-          earlyCount !== 15 || recentCount !== 15 || earlyVolume === 0 ? null : recentVolume / earlyVolume,
+        ...signalWindowStatistics(bars1m),
         technicalIndicators: technicalValues,
         technicalAvailability: recordedTechnicalValues === undefined ? 'UNAVAILABLE' : 'RECORDED',
       },

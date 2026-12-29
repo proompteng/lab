@@ -1,4 +1,4 @@
-import { BigDecimal, Result, Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
 import type { IntradayBar } from '../market-data/intraday/model'
 import {
@@ -12,6 +12,7 @@ import {
   technicalFeatureMatchesBars,
   type TechnicalMarketFeature,
 } from '../market-data/features/technical-contract'
+import { signalPriceMicros } from './signal-window'
 import { isUtcSourceTimestamp } from '../schemas'
 
 export const RANGE_LOCATION_LITERALS = [
@@ -671,13 +672,6 @@ export const computeObservedMarketBarContext = (input: {
   }
 }
 
-const barCloseToMicros = (value: number): bigint | null => {
-  if (!Number.isFinite(value) || value <= 0) return null
-  const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'half-ceil' })
-  const micros = BigDecimal.scale(rounded, 6).value
-  return micros > 0n ? micros : null
-}
-
 interface ObservedMarketInput {
   readonly technical: TechnicalMarketFeature | undefined
   readonly technicalAvailableAtMs?: number | undefined
@@ -757,7 +751,9 @@ const verifiedTechnical = (input: ObservedMarketInput): TechnicalMarketFeature |
     }
     const matched = technicalFeatureMatchesBars(verified, input.bars, matchWindowStartMs)
     if (Result.isFailure(matched) || !matched.success) return undefined
-    if (lastBar === undefined || barCloseToMicros(lastBar.close) !== lastCloseMicros) return undefined
+    if (lastBar === undefined) return undefined
+    const close = signalPriceMicros(lastBar.close, 'observed closing price')
+    if (Result.isFailure(close) || close.success !== lastCloseMicros) return undefined
   }
   return verified
 }
