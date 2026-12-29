@@ -4,7 +4,7 @@ import { Result, Schema } from 'effect'
 import { BrokerEnvironment } from '../broker/identity'
 import { compareCodePoint } from '../compare'
 import { OrderSide, type Fill, type Order } from '../execution/contracts'
-import type { IntradayBar } from '../market-data/intraday/model'
+import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
@@ -18,10 +18,12 @@ import {
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
 import { accountTradingDate, parseUtcMillis } from '../time'
-import { usesRollingXenon } from './protocol-features'
+import { isJevProtocolV60, usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
+  type XenonObservedBarWindowStats,
+  type XenonObservedQuote,
   type XenonOpenPosition,
   type XenonPlannedEnterOrder,
   type XenonPlannedOrder,
@@ -54,6 +56,8 @@ const symbols = v52CandidateSymbols.map((symbol) => {
 })
 
 type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'>
+type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
+  Partial<Pick<IntradayQuote, 'symbol' | 'ingestedAt'>>
 
 interface XenonObservation {
   readonly protocol?: Parameters<typeof usesRollingXenon>[0] &
@@ -66,8 +70,11 @@ interface XenonObservation {
       'calendar' | 'sessionDate' | 'rangeStartAt' | 'rangeEndAt'
     > & {
       readonly observedAt?: StrategyMarketSnapshot['manifest']['observedAt']
+      readonly maximumQuoteAgeMs?: StrategyMarketSnapshot['manifest']['maximumQuoteAgeMs']
+      readonly candidateExclusions?: StrategyMarketSnapshot['manifest']['candidateExclusions']
     }
     readonly bars: readonly Bar[]
+    readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
   }
   readonly portfolio?: {
     readonly brokerState: {
@@ -107,9 +114,16 @@ export const effectiveXenonRiskMultiplier = (
     ? XENON_BASE_RISK_MULTIPLIER
     : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
 
+export type XenonSignalFeatureFlags = BaynFeatureFlags & {
+  readonly xenonObservedRanking?: boolean | undefined
+}
+
+export const isV60PaperObservedRankingProtocol = (protocol: { readonly schemaVersion: string } | undefined): boolean =>
+  protocol !== undefined && isJevProtocolV60(protocol) && isPaperRollingXenonProtocol(protocol)
+
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
-  readonly featureFlags?: BaynFeatureFlags
+  readonly featureFlags?: XenonSignalFeatureFlags
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
@@ -314,8 +328,117 @@ export const countPriorRollingP2Baskets = (input: {
   return Result.succeed(buckets.size)
 }
 
+const extractObservedQuote = (
+  symbol: string,
+  quote: ObservedSnapshotQuote | undefined,
+  cutoffMs: number,
+  maximumQuoteAgeMs: number | undefined,
+  excluded: boolean,
+): XenonObservedQuote | null => {
+  if (excluded || quote === undefined) return null
+  if (quote.symbol !== undefined && quote.symbol !== symbol) return null
+  const { bidPrice, askPrice, bidSize, askSize } = quote
+  if (
+    !Number.isFinite(bidPrice) ||
+    bidPrice <= 0 ||
+    !Number.isFinite(askPrice) ||
+    askPrice < bidPrice ||
+    !Number.isFinite(bidSize) ||
+    bidSize <= 0 ||
+    !Number.isFinite(askSize) ||
+    askSize <= 0
+  ) {
+    return null
+  }
+  const eventMs = parseUtcMillis(quote.eventAt)
+  if (eventMs === undefined || eventMs > cutoffMs) return null
+  if (quote.ingestedAt !== undefined) {
+    const ingestedMs = parseUtcMillis(quote.ingestedAt)
+    if (ingestedMs === undefined || ingestedMs > cutoffMs) return null
+  }
+  if (maximumQuoteAgeMs !== undefined && maximumQuoteAgeMs > 0 && cutoffMs - eventMs > maximumQuoteAgeMs) {
+    return null
+  }
+  const midPrice = 0.5 * (bidPrice + askPrice)
+  if (!Number.isFinite(midPrice) || midPrice <= 0) return null
+  return {
+    bidPrice,
+    askPrice,
+    midPrice,
+    spreadBps: ((askPrice - bidPrice) / midPrice) * 10_000,
+    bidNotionalUsd: bidPrice * bidSize,
+    askNotionalUsd: askPrice * askSize,
+  }
+}
+
+const extractObservedWindowStats = (
+  byMinute: ReadonlyMap<number, Bar>,
+  startMinute: number,
+  endMinute: number,
+): XenonObservedBarWindowStats | null => {
+  let dollarVolumeUsd = 0
+  let totalVolume = 0
+  const closesInWindow: number[] = []
+  for (let t = startMinute; t <= endMinute; t++) {
+    const bar = byMinute.get(t)
+    if (bar === undefined) continue
+    if (!Number.isFinite(bar.close) || bar.close <= 0) continue
+    const vol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0
+    dollarVolumeUsd += bar.close * vol
+    totalVolume += vol
+    closesInWindow.push(bar.close)
+  }
+  const endBar = byMinute.get(endMinute)
+  let retRecentBps: number | null = null
+  if (endBar !== undefined && Number.isFinite(endBar.close) && endBar.close > 0) {
+    const preferred = byMinute.get(endMinute - 5)
+    let refBar: Bar | undefined =
+      preferred !== undefined && Number.isFinite(preferred.close) && preferred.close > 0 ? preferred : undefined
+    if (refBar === undefined) {
+      for (let t = endMinute - 1; t >= Math.max(startMinute, endMinute - 10); t--) {
+        const candidate = byMinute.get(t)
+        if (candidate !== undefined && Number.isFinite(candidate.close) && candidate.close > 0) {
+          refBar = candidate
+          break
+        }
+      }
+    }
+    if (refBar !== undefined) {
+      retRecentBps = (endBar.close / refBar.close - 1) * 10_000
+    }
+  }
+  let pathEfficiency: number | null = null
+  if (closesInWindow.length >= 3) {
+    const first = closesInWindow[0]
+    const last = closesInWindow[closesInWindow.length - 1]
+    if (first !== undefined && last !== undefined) {
+      let path = 0
+      for (let i = 1; i < closesInWindow.length; i++) {
+        const curr = closesInWindow[i]
+        const prev = closesInWindow[i - 1]
+        if (curr !== undefined && prev !== undefined) {
+          path += Math.abs(curr - prev)
+        }
+      }
+      pathEfficiency = path > 0 ? Math.abs(last - first) / path : 0
+    }
+  }
+  return {
+    retRecentBps,
+    windowVwap: totalVolume > 0 ? dollarVolumeUsd / totalVolume : null,
+    windowDollarVolumeUsd: dollarVolumeUsd,
+    pathEfficiency,
+  }
+}
+
 const evaluateXenonPlan = (
-  { snapshot: { manifest, bars }, portfolio, xenonHistory, xenonFilledSymbols = [], protocol }: XenonObservation,
+  {
+    snapshot: { manifest, bars, latestQuotes },
+    portfolio,
+    xenonHistory,
+    xenonFilledSymbols = [],
+    protocol,
+  }: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<
   {
@@ -437,9 +560,14 @@ const evaluateXenonPlan = (
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const paperRollingFlags = isPaperRollingXenonProtocol(protocol) ? options?.featureFlags : undefined
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
+  const observedRankingActive =
+    phaseTwo && isV60PaperObservedRankingProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
   const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
-  const pinnedSymbols = hasEligibilityFilter && xenonFilledSymbols.length > 0 ? new Set(xenonFilledSymbols) : undefined
+  const pinnedSymbols =
+    (hasEligibilityFilter || observedRankingActive) && xenonFilledSymbols.length > 0
+      ? new Set(xenonFilledSymbols)
+      : undefined
   const executionEligibility =
     options?.eligibleCandidate === undefined && pinnedSymbols === undefined
       ? {}
@@ -447,7 +575,39 @@ const evaluateXenonPlan = (
           ...(options?.eligibleCandidate === undefined ? {} : { eligibleCandidate: options.eligibleCandidate }),
           ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
         }
+  let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
   if (phaseTwo) {
+    let observedRankingInput:
+      | {
+          readonly quotes: readonly (XenonObservedQuote | null)[]
+          readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+        }
+      | undefined
+    if (observedRankingActive) {
+      const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+      const cutoffMs = parseUtcMillis(cutoffAt)
+      if (cutoffMs === undefined) {
+        return invalid('Invalid cutoff timestamp for Xenon observed ranking')
+      }
+      const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+      const quotes = symbols.map(({ symbol }) =>
+        extractObservedQuote(
+          symbol,
+          latestQuotes?.[symbol],
+          cutoffMs,
+          manifest.maximumQuoteAgeMs,
+          excludedSymbols.has(symbol),
+        ),
+      )
+      const windowStats = symbols.map(({ symbol }) => {
+        const symbolBars = bySymbol.get(symbol)
+        return symbolBars === undefined
+          ? null
+          : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
+      })
+      observedQuotes = quotes
+      observedRankingInput = { quotes, windowStats }
+    }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
     const val150 = valid(signalLookbackStartMinute)
@@ -457,6 +617,7 @@ const evaluateXenonPlan = (
       c150,
       val150,
       rollingEntry,
+      ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
       ...executionEligibility,
     })
     if (rollingEntry && paperRollingFlags?.xenonRetireRollingEntries === true) {
@@ -654,6 +815,7 @@ const evaluateXenonPlan = (
   }
 
   const signalMetrics = planner.exportSignalMetrics()
+  const observedNetSignals = planner.exportObservedNetSignalBps()
   const featureContexts: XenonCandidateFeatureContext[] = []
   if (orders.some((order) => order.action === 'ENTER')) {
     const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = signalMetrics
@@ -667,6 +829,35 @@ const evaluateXenonPlan = (
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
       const bar0Sc = bar0ScRaw !== undefined && Number.isFinite(bar0ScRaw) ? bar0ScRaw : null
+      const isObservedP2Leg = observedRankingActive && order.tag.startsWith('P2_MID')
+      if (isObservedP2Leg) {
+        const obsQuote = observedQuotes?.[symbolIndex]
+        if (obsQuote === null || obsQuote === undefined) {
+          return invalid(`Missing verified observed quote for ${order.symbol} under observed P2 ranking`)
+        }
+        const observedTobUsd = order.side === 'LONG' ? obsQuote.askNotionalUsd : obsQuote.bidNotionalUsd
+        const observedRawSignal = observedNetSignals.get(order.symbol)
+        featureContexts.push({
+          observedRanking: true,
+          order,
+          mac,
+          bar0Sc,
+          mktEr,
+          rqBps,
+          rawSignalValue:
+            observedRawSignal !== undefined && Number.isFinite(observedRawSignal) ? observedRawSignal : (rqBps ?? 0),
+          atr10Bps: atr[symbolIndex] ?? 240.0,
+          volScale,
+          dvol10Usd: dvol[symbolIndex] ?? 0.0,
+          tobUsd: observedTobUsd,
+          stopBps: order.bracketMicros.stopDistanceBps,
+          signalLookbackStartMinute,
+          signalMinute: minute,
+          originatingMinute,
+          originatingBarCloseMicros: usdToMicros(originatingBar.close),
+        })
+        continue
+      }
       featureContexts.push({
         order,
         mac,

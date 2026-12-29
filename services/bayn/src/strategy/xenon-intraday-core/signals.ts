@@ -1,6 +1,12 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  selectObservedP2Candidates,
+  type XenonObservedBarWindowStats,
+  type XenonObservedP2Input,
+  type XenonObservedQuote,
+} from './observed-ranking'
+import {
   isRollingXenonMinute,
   resolveXenonEffectiveSizingLimits,
   rollingXenonSchedule,
@@ -9,6 +15,8 @@ import {
   type XenonIntradayCorePolicy,
   type XenonRiskMultiplier,
 } from './policy'
+
+export type { XenonObservedBarWindowStats, XenonObservedP2Input, XenonObservedQuote }
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -142,6 +150,7 @@ export interface XenonSessionEndInput {
 
 export interface XenonBarInput {
   readonly rollingEntry?: boolean
+  readonly observedRanking?: XenonObservedP2Input
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
@@ -485,6 +494,7 @@ export class XenonIntradayCorePlanner {
   private lastMktEr: number | null = null
   private lastRqBps: number | null = null
   private lastRqBenchmarkAtr10Bps: number | null = null
+  private lastObservedNetSignalBps = new Map<string, number>()
 
   constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
     this.policy = policy
@@ -542,9 +552,18 @@ export class XenonIntradayCorePlanner {
     }
   }
 
+  exportObservedNetSignalBps(): ReadonlyMap<string, number> {
+    return this.lastObservedNetSignalBps
+  }
+
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
     if (arr === undefined || arr.length !== this.inputSymbolCount) return []
     return this.activeIndices.map((idx) => toNum(arr[idx]))
+  }
+
+  private projectObserved<T>(arr: readonly (T | null)[] | undefined): (T | null)[] {
+    if (arr === undefined || arr.length !== this.inputSymbolCount) return []
+    return this.activeIndices.map((idx) => arr[idx] ?? null)
   }
 
   private projectBool(arr: readonly boolean[] | undefined): boolean[] {
@@ -610,6 +629,7 @@ export class XenonIntradayCorePlanner {
     this.lastMktEr = null
     this.lastRqBps = null
     this.lastRqBenchmarkAtr10Bps = null
+    this.lastObservedNetSignalBps = new Map<string, number>()
   }
 
   onSessionEnd(summary: XenonSessionEndInput): void {
@@ -1226,6 +1246,67 @@ export class XenonIntradayCorePlanner {
       const atr = this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
+      this.lastObservedNetSignalBps = new Map<string, number>()
+
+      if (input.observedRanking !== undefined) {
+        const obsQuotes = this.projectObserved(input.observedRanking.quotes)
+        const obsStats = this.projectObserved(input.observedRanking.windowStats)
+        if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        const selected = selectObservedP2Candidates({
+          policy: this.policy,
+          symbols: this.symbols,
+          cm,
+          c150,
+          valM,
+          val150,
+          atr,
+          dvol: dv,
+          observed: { quotes: obsQuotes, windowStats: obsStats },
+          ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
+          ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
+        })
+        this.lastRqBps = selected.rqBps
+        this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
+        this.lastObservedNetSignalBps = new Map(selected.netSignalBpsBySymbol)
+        if (selected.side !== null) {
+          const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
+          let used = 0.0
+          for (const leg of selected.coreLegs) {
+            const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
+            const o = this.makeEnterOrder(
+              leg.sym,
+              selected.side,
+              nU,
+              leg.px,
+              this.policy.p2MidHoldMinutes,
+              'P2_MID_SEMI',
+              this.policy.p2StopBps,
+            )
+            if (o !== null) {
+              orders.push(o)
+              used += o.notionalUsd
+            }
+          }
+          for (const etf of selected.etfLegs) {
+            const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
+            const o = this.makeEnterOrder(
+              etf.sym,
+              selected.side,
+              nU,
+              etf.px,
+              this.policy.p2MidHoldMinutes,
+              'P2_MID_ETF',
+              this.policy.etfStopBps,
+            )
+            if (o !== null) {
+              orders.push(o)
+              used += o.notionalUsd
+            }
+          }
+        }
+        return orders
+      }
+
       const etfs = this.rankEtfs(cm, vm, valM, dv)
 
       let rqBps = 0.0
