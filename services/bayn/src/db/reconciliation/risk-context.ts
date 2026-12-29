@@ -9,12 +9,14 @@ import {
 } from '../../broker/crypto-fees'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import { Authority, KillState, SignedMicrosSchema, UnsignedMicrosSchema } from '../../execution/contracts'
+import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import {
   isExecutionMandateFailureRestriction,
   isExecutionMandateRecoveryRestriction,
   isRetiredOneShotMandateRestriction,
 } from '../../execution/mandate'
 import { JEV_PROTOCOL_VERSIONS } from '../../jev/protocol-registry'
+import { v60EquityPolicyHash } from '../../jev/protocol-schema'
 import { riskContextFromRow } from '../../reconciliation/algebra'
 import {
   IsoDateSchema,
@@ -50,6 +52,7 @@ const FinalExecutionRiskContextRow = Schema.Tuple([
     daily_traded_notional_micros: UnsignedMicrosSchema,
     day_start_equity_micros: Schema.NullOr(SignedMicrosSchema),
     peak_equity_micros: Schema.NullOr(SignedMicrosSchema),
+    committed_xenon_triple_risk: Schema.Boolean,
   }),
 ])
 
@@ -165,10 +168,38 @@ export const readFinalExecutionRiskContext = (
   accountId: string,
   observedAt: string,
   replayOpening?: ReplayOpeningEquity,
+  committedTripleRiskIntentId?: string,
 ): Effect.Effect<FinalExecutionRiskContext, ReconciliationStoreError> =>
   runStore(
     'risk-context',
     Effect.gen(function* () {
+      const committedTripleRiskQuery =
+        committedTripleRiskIntentId === undefined
+          ? sql`false`
+          : sql`EXISTS (
+              SELECT 1
+              FROM intents AS intent
+              JOIN autonomous_cycles AS cycle
+                ON cycle.cycle_id = intent.cycle_id
+                AND cycle.account_id = intent.account_id
+              JOIN autonomous_cycle_shadow_decisions AS decision
+                ON decision.cycle_id = cycle.cycle_id
+                AND decision.decision_hash = cycle.decision_hash
+              WHERE intent.intent_id = ${committedTripleRiskIntentId}
+                AND intent.account_id = ${accountId}
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.mode)} = ${legacyExecutionAuthorityToken}
+                AND (${jsonbValue('decision.document', DecisionDocumentPaths.dispatchable)}) = 'true'::jsonb
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAccountId)} = ${accountId}
+                AND intent.authority_generation_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAuthorityGenerationHash)}
+                AND intent.decision_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
+                AND intent.policy_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsPolicyHash)}
+                AND (${jsonbValue('decision.document', DecisionDocumentPaths.orderedIntentIds)}) @> ${JSON.stringify([committedTripleRiskIntentId])}::jsonb
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.riskPolicySchemaVersion)} = 'bayn.execution-risk-policy.v8'
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} = 'bayn.jev.protocol.v60'
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v60EquityPolicyHash}
+                AND (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlagsXenonTripleRisk)}) = 'true'::jsonb
+            )`
       const [row] = yield* sql<Record<string, unknown>>`
         WITH boundary AS (
           SELECT (${observedAt}::timestamptz AT TIME ZONE 'America/New_York')::date AS trading_date
@@ -185,7 +216,10 @@ export const readFinalExecutionRiskContext = (
         ) AS day_start_equity_micros,
         (
           ${peakEquityQuery(sql, accountId, observedAt, replayOpening?.peakEquityMicros)}
-        ) AS peak_equity_micros
+        ) AS peak_equity_micros,
+        (
+          ${committedTripleRiskQuery}
+        ) AS committed_xenon_triple_risk
         FROM boundary
       `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
       if (row.peak_equity_micros === null) {
@@ -199,6 +233,9 @@ export const readFinalExecutionRiskContext = (
         dailyTradedNotionalMicros: row.daily_traded_notional_micros,
         dayStartEquityMicros: row.day_start_equity_micros,
         peakEquityMicros: row.peak_equity_micros,
+        ...(committedTripleRiskIntentId === undefined
+          ? {}
+          : { committedXenonTripleRisk: row.committed_xenon_triple_risk }),
       }
     }),
   )

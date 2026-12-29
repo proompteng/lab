@@ -588,7 +588,14 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
         },
       ],
     })
-    const evalFence = (version: 'bayn.jev.protocol.v59' | 'bayn.jev.protocol.v60', stopLimitMicros: string) => {
+    const evalFence = (
+      version: 'bayn.jev.protocol.v59' | 'bayn.jev.protocol.v60',
+      stopLimitMicros: string,
+      options?: {
+        readonly riskPolicySchemaVersion?: 'bayn.execution-risk-policy.v7' | 'bayn.execution-risk-policy.v8'
+        readonly committedXenonTripleRisk?: boolean
+      },
+    ) => {
       const held = makeHeld(stopLimitMicros)
       return validateExecutionCapitalLimits(
         mkAuthority(version),
@@ -630,15 +637,43 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
           dayStartEquityMicros: '1000000000',
           peakEquityMicros: '1000000000',
           maxDrawdownMicros: '200000000',
+          ...(options?.riskPolicySchemaVersion === undefined
+            ? {}
+            : { riskPolicySchemaVersion: options.riskPolicySchemaVersion }),
+          ...(options?.committedXenonTripleRisk === undefined
+            ? {}
+            : { committedXenonTripleRisk: options.committedXenonTripleRisk }),
         },
       )
     }
 
     // Held risk = $130.50 - $20.00 = $110.50; plus MU $2.00 = $112.50 == 1,125bp of $1,000.
     expect(Result.isFailure(evalFence('bayn.jev.protocol.v59', '20000000'))).toBe(true)
-    expect(Result.isSuccess(evalFence('bayn.jev.protocol.v60', '20000000'))).toBe(true)
-    // One micro over 1,125bp must reject on v60.
-    expect(evalFence('bayn.jev.protocol.v60', '19999999')).toMatchObject({
+    // Without verified V8 + committedXenonTripleRisk=true, v60 fails closed to 375bp baseline.
+    expect(evalFence('bayn.jev.protocol.v60', '20000000')).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'open',
+        remainingMicros: '37500000',
+        projectedMicros: '112500000',
+      },
+    })
+    // With verified V8 + committedXenonTripleRisk=true, v60 admits 1,125bp and rejects +1 micro.
+    expect(
+      Result.isSuccess(
+        evalFence('bayn.jev.protocol.v60', '20000000', {
+          riskPolicySchemaVersion: 'bayn.execution-risk-policy.v8',
+          committedXenonTripleRisk: true,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      evalFence('bayn.jev.protocol.v60', '19999999', {
+        riskPolicySchemaVersion: 'bayn.execution-risk-policy.v8',
+        committedXenonTripleRisk: true,
+      }),
+    ).toMatchObject({
       _tag: 'Failure',
       failure: {
         _tag: 'ProjectedEntryRiskExceeded',
