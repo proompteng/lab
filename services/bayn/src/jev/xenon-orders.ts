@@ -279,7 +279,10 @@ export const fundXenonEntry = (
       target = bracket.safetyTakeProfitPriceMicros
       const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
       const requestedShares = order.notionalMicros / entry
+      const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
+      const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
       shares = requestedShares < availableShares ? requestedShares : availableShares
+      if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
       if (shares <= 0n || equity <= 0n) return null
       quantityAtoms = shares * quantityScale
       if (short) {
@@ -500,7 +503,10 @@ export const fundXenonEntry = (
 
       const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
       const requestedShares = order.notionalMicros / entry
+      const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
+      const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
       shares = requestedShares < availableShares ? requestedShares : availableShares
+      if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
       if (shares <= 0n || equity <= 0n) return null
       quantityAtoms = shares * quantityScale
       if (short) {

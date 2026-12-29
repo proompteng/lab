@@ -902,9 +902,18 @@ export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
-  _options?: { readonly featureFlags?: BaynFeatureFlags },
+  options?: { readonly featureFlags?: BaynFeatureFlags },
 ) =>
   Result.gen(function* () {
+    if (
+      options?.featureFlags !== undefined &&
+      decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
+      Boolean(decision.featureFlags?.xenonTripleRisk) !== options.featureFlags.xenonTripleRisk
+    ) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),
+      )
+    }
     if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
       return yield* Result.fail(
         new JevContractError({ message: 'Entry pricing must use the same market source as its signal' }),
@@ -1100,6 +1109,10 @@ export const compileJevEntry = (
 
     const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
     const enforceTargetWeightCap = !isIntradayAlpha && isJevProtocolV52OrNewer(protocol)
+    const leveragedMaximumWeight =
+      !isIntradayAlpha && isJevProtocolV56OrNewer(protocol) && protocol.maximumSymbolWeight > 1
+        ? protocol.maximumSymbolWeight
+        : undefined
     const buySizingInput = {
       plans: decision.exitPolicy.plans,
       askPriceMicros: quotePrices.askPriceMicros,
@@ -1108,6 +1121,7 @@ export const compileJevEntry = (
       ),
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
       precision: protocol.executionModel.precision,
+      ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(useRiskParity
         ? {
             sizingMode: effectiveSizingMode,
@@ -1125,6 +1139,7 @@ export const compileJevEntry = (
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
       precision: protocol.executionModel.precision,
       plans: decision.exitPolicy.plans,
+      ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
       ...(enforceShortBidDepth ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps } : {}),
       ...(isJevProtocolV56OrNewer(protocol)
