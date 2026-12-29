@@ -4,11 +4,11 @@ import type { FeatureFlagsRuntimeConfig } from '../config/model'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
   baynFeatureFlagsFromEvaluations,
-  defaultBaynFeatureFlags,
   featureFlagValueFromSnapshot,
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlagKey,
   type BaynFeatureFlags,
+  type BaynFeatureFlagsSnapshot,
 } from './catalog'
 
 export type FliptFetch = (input: string, init: RequestInit) => Promise<Response>
@@ -30,15 +30,15 @@ export class FliptEvaluationError extends Data.TaggedError('FliptEvaluationError
 
 export interface FeatureFlagsClient {
   readonly evaluateBoolean: (flagKey: BaynFeatureFlagKey) => Effect.Effect<boolean>
-  readonly snapshot: Effect.Effect<BaynFeatureFlags>
+  readonly snapshot: Effect.Effect<BaynFeatureFlagsSnapshot>
 }
 
 interface CachedFeatureFlagsSnapshot {
-  readonly flags: BaynFeatureFlags
+  readonly flags: BaynFeatureFlagsSnapshot
   readonly expiresAtMs: number
 }
 
-const FLIPT_EVALUATION_CONCURRENCY = 4
+const FLIPT_EVALUATION_CONCURRENCY = BAYN_FEATURE_FLAG_CATALOG.length
 
 // Flipt v2 returns additional metadata fields (requestId, requestDurationMillis, timestamp, segmentKeys, etc.).
 const FliptBooleanResponseSchema = Schema.Struct({
@@ -260,5 +260,3 @@ export const makeBaynFeatureFlagsService = (
     } satisfies FeatureFlagsClient
   })
 }
-
-export { defaultBaynFeatureFlags }

@@ -1,7 +1,7 @@
 import { Context, Effect, Layer, Option } from 'effect'
 
 import { defaultFeatureFlagsRuntimeConfig, type FeatureFlagsRuntimeConfig } from '../config/model'
-import { defaultBaynFeatureFlags, type BaynFeatureFlags } from './catalog'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags, type BaynFeatureFlagsSnapshot } from './catalog'
 import {
   makeBaynFeatureFlagsService,
   makeStaticBaynFeatureFlagsClient,
@@ -29,7 +29,7 @@ export const BaynFeatureFlagsStatic = (overrides?: Partial<BaynFeatureFlags>): L
  * Reads the current Bayn feature-flags snapshot from Effect context, defaulting to
  * fail-closed all-false flags when the service is absent in isolated unit tests.
  */
-export const readBaynFeatureFlagsSnapshot: Effect.Effect<BaynFeatureFlags> = Effect.serviceOption(
+export const readBaynFeatureFlagsSnapshot: Effect.Effect<BaynFeatureFlagsSnapshot> = Effect.serviceOption(
   BaynFeatureFlagsService,
 ).pipe(
   Effect.flatMap((service) =>
