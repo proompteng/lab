@@ -1,8 +1,5 @@
-import { xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
-import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
-import { XENON_TRIPLE_RISK_MULTIPLIER } from '../strategy/xenon-intraday-core/policy'
 import {
   CENT_MICROS,
   notionalMicrosToUsd,
@@ -22,11 +19,7 @@ import {
   type V59XenonJevRequest,
 } from './v59-xenon-jev-questions'
 import type { entryCapacity } from './entry-capacity'
-import {
-  effectiveXenonRiskMultiplier,
-  type evaluateXenonPlanWithFullBasket,
-  type XenonCandidateFeatureContext,
-} from './xenon-signals'
+import { type evaluateXenonPlanWithFullBasket, type XenonCandidateFeatureContext } from './xenon-signals'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
@@ -57,20 +50,6 @@ const fundedEntryPriceMicros = (funded: FundedXenonEntry): bigint => {
   return BigInt('minimumEntryPriceMicros' in levels ? levels.minimumEntryPriceMicros : levels.maximumEntryPriceMicros)
 }
 
-const quoteExposureReferenceMicros = (
-  observation: XenonFundingObservation,
-  order: XenonPlannedEnterOrder,
-  fallbackMicros: bigint,
-): bigint => {
-  const quote = observation.snapshot.latestQuotes[order.symbol]
-  if (quote === undefined) return fallbackMicros
-  const parsed =
-    order.side === 'SHORT'
-      ? priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
-      : priceNumberToMicros(quote.askPrice, 'ask', 'UP')
-  return Result.isSuccess(parsed) && parsed.success > 0n ? parsed.success : fallbackMicros
-}
-
 export const fundV59Order = (
   observation: XenonFundingObservation,
   capacity: Capacity,
@@ -88,6 +67,10 @@ export const fundV59Order = (
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
   const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
   const isV60 = isV60PaperXenonProtocol(observation.protocol)
+  const directionalNetHeadroomMicros =
+    order.side === 'SHORT'
+      ? clampNonNegative(capacity.maxPortfolioNetMicros + capacity.heldNetMicros)
+      : clampNonNegative(capacity.maxPortfolioNetMicros - capacity.heldNetMicros)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -104,6 +87,7 @@ export const fundV59Order = (
       ? {
           remainingOpenRiskMicros: capacity.remainingOpenRiskMicros,
           buyingPowerMicros: capacity.buyingPowerMicros,
+          remainingExposureMicros: minBigInt(capacity.remainingGrossMicros, directionalNetHeadroomMicros),
         }
       : {}),
   })
@@ -210,30 +194,21 @@ export const selectFundedXenonBasket = (
     // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
     // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
     const isV60 = isV60PaperXenonProtocol(observation.protocol)
-    const isV60TripleRisk =
-      effectiveXenonRiskMultiplier(observation.protocol, options?.featureFlags) === XENON_TRIPLE_RISK_MULTIPLIER
     const heldPositionBySymbol = new Map<
       string,
       NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number]
     >()
-    let heldGrossMicros = 0n
-    let heldNetMicros = 0n
     if (isV60) {
       for (const position of observation.portfolio?.brokerState.positions ?? []) {
-        const qty = BigInt(position.quantityAtoms)
-        if (qty === 0n) continue
-        heldPositionBySymbol.set(position.symbol, position)
-        const absMv = absBigInt(BigInt(position.marketValueMicros))
-        heldGrossMicros += absMv
-        heldNetMicros += qty < 0n ? -absMv : absMv
+        if (BigInt(position.quantityAtoms) !== 0n) heldPositionBySymbol.set(position.symbol, position)
       }
     }
-    const {
-      maxGrossExposureMicros: effectiveMaxGrossMicros,
-      maxNetExposureMicros: effectiveMaxNetMicros,
-      maxSymbolExposureMicros: effectiveMaxPerSymbolMicros,
-    } = xenonPaperEntryLimits(equityMicros, isV60TripleRisk)
-    const effectiveRemainingGrossMicros = clampNonNegative(effectiveMaxGrossMicros - heldGrossMicros)
+    const heldGrossMicros = capacity.heldGrossMicros
+    const heldNetMicros = capacity.heldNetMicros
+    const effectiveMaxGrossMicros = capacity.maxPortfolioGrossMicros
+    const effectiveMaxNetMicros = capacity.maxPortfolioNetMicros
+    const effectiveMaxPerSymbolMicros = capacity.maxSymbolExposureMicros ?? capacity.maxPortfolioGrossMicros
+    const effectiveRemainingGrossMicros = capacity.remainingGrossMicros
     const origF1DirMicros = isF1Plan ? (plannedF1DirNotionalMicros ?? 0n) : 0n
     const featureFlagOption = options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
 
@@ -404,35 +379,18 @@ export const selectFundedXenonBasket = (
             if (unfilledBasketOrders.length > 1 && shares < expectedLegShares) {
               anyDisproportionatelyClipped = true
             }
-            const quoteRefMicros = quoteExposureReferenceMicros(observation, order, entryPriceMicros)
-            const exposurePriceMicros =
-              funded.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
-                ? entryPriceMicros
-                : maxBigInt(entryPriceMicros, quoteRefMicros)
-            const legEntryNotionalMicros = shares * entryPriceMicros
-            const legExposureMicros = shares * exposurePriceMicros
+            const economics = funded.conservativeEconomics
+            if (economics === undefined) {
+              failedSymbols.push(order.symbol)
+              continue
+            }
+            const legEntryNotionalMicros = economics.notionalMicros
+            const legExposureMicros = economics.exposureNotionalMicros
             if (legExposureMicros > effectiveMaxPerSymbolMicros) {
               fitsPerSymbol = false
             }
-
-            let legBpMicros: bigint
-            let legOpenRiskMicros: bigint
-            if ('collateralMicros' in funded.exitPlan) {
-              const sellFeesMicros = clampNonNegative(
-                legEntryNotionalMicros - BigInt(funded.exitPlan.saleNetProceedsMicros),
-              )
-              legBpMicros =
-                maxBigInt(BigInt(funded.exitPlan.collateralMicros), (legExposureMicros * 3n + 1n) / 2n) + sellFeesMicros
-              legOpenRiskMicros = clampNonNegative(-BigInt(funded.exitPlan.estimatedStopPnlMicros))
-            } else {
-              const buyFeesMicros = clampNonNegative(
-                BigInt(funded.exitPlan.acquisitionCostMicros) - legEntryNotionalMicros,
-              )
-              legBpMicros = maxBigInt(BigInt(funded.exitPlan.acquisitionCostMicros), legExposureMicros + buyFeesMicros)
-              legOpenRiskMicros = clampNonNegative(
-                BigInt(funded.exitPlan.acquisitionCostMicros) - BigInt(funded.exitPlan.estimatedStopNetMicros),
-              )
-            }
+            const legBpMicros = economics.requiredBuyingPowerMicros
+            const legOpenRiskMicros = economics.conservativeStopLossMicros
             if (
               capacity.perOrderRiskBudgetMicros !== undefined &&
               legOpenRiskMicros > capacity.perOrderRiskBudgetMicros

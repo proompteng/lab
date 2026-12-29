@@ -44,6 +44,64 @@ const conservativeHeldStopExitFeesMicros = (input: {
   return coverCost.success > coverNotional ? coverCost.success - coverNotional : 0n
 }
 
+const isNonTerminalOrderStatus = (status: OrderStatus): boolean =>
+  status === OrderStatus.New || status === OrderStatus.Pending || status === OrderStatus.PartiallyFilled
+
+const isWorkingOrderStatus = (status: OrderStatus): boolean =>
+  status === OrderStatus.New || status === OrderStatus.PartiallyFilled
+
+const remainingOrderAtoms = (order: {
+  readonly quantityAtoms?: string | undefined
+  readonly filledQuantityAtoms: string
+}): bigint | null => {
+  if (order.quantityAtoms === undefined) return null
+  const qty = BigInt(order.quantityAtoms)
+  const filled = BigInt(order.filledQuantityAtoms)
+  if (qty <= 0n || filled < 0n || filled > qty) return null
+  return qty - filled
+}
+
+const consumeV60StopProtection = <
+  T extends {
+    readonly brokerOrderId: string
+    readonly symbol: string
+    readonly side: OrderSide
+    readonly orderType: OrderType
+    readonly status: OrderStatus
+    readonly parentBrokerOrderId?: string | undefined
+    readonly quantityAtoms?: string | undefined
+    readonly filledQuantityAtoms: string
+  },
+>(
+  stop: T,
+  outstanding: Map<string, T>,
+): boolean => {
+  const stopRemaining = remainingOrderAtoms(stop)
+  if (stopRemaining === null || stopRemaining <= 0n) return false
+  const parent = stop.parentBrokerOrderId
+  let sibling: T | undefined
+  if (parent !== undefined) {
+    for (const other of outstanding.values()) {
+      if (
+        other.brokerOrderId !== stop.brokerOrderId &&
+        other.symbol === stop.symbol &&
+        other.side === stop.side &&
+        other.orderType === OrderType.Limit &&
+        (other.parentBrokerOrderId === parent ||
+          (other.parentBrokerOrderId === undefined && other.brokerOrderId === parent)) &&
+        isWorkingOrderStatus(other.status) &&
+        remainingOrderAtoms(other) === stopRemaining
+      ) {
+        sibling = other
+        break
+      }
+    }
+  }
+  if (!isWorkingOrderStatus(stop.status) && !(stop.status === OrderStatus.Pending && sibling !== undefined)) return false
+  if (sibling !== undefined) outstanding.delete(sibling.brokerOrderId)
+  return outstanding.delete(stop.brokerOrderId)
+}
+
 export const entryCapacity = (
   observation: {
     readonly protocol: JevProtocolMaterial
@@ -83,6 +141,14 @@ export const entryCapacity = (
     const openOrders = observation.portfolio?.brokerState.orders ?? []
     const feeAt =
       observation.portfolio?.brokerState.positionsObservedAt ?? observation.portfolio?.brokerState.account.observedAt
+    const outstanding = new Map<string, (typeof openOrders)[number]>()
+    if (isV60) {
+      for (const order of openOrders) {
+        if (!isNonTerminalOrderStatus(order.status)) continue
+        if (outstanding.has(order.brokerOrderId)) return null
+        outstanding.set(order.brokerOrderId, order)
+      }
+    }
     for (const position of heldPositions) {
       const mv = BigInt(position.marketValueMicros)
       const absMv = mv < 0n ? -mv : mv
@@ -92,74 +158,76 @@ export const entryCapacity = (
       const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
       heldGrossMicros += absMv
       heldNetMicros += direction === 'SHORT' ? -absMv : absMv
-      const activeStopOrders = openOrders.filter(
-        (order) =>
-          order.symbol === position.symbol &&
-          order.side === expectedExitSide &&
-          order.orderType === OrderType.StopLimit &&
-          (order.status === OrderStatus.New ||
-            order.status === OrderStatus.Pending ||
-            order.status === OrderStatus.PartiallyFilled),
-      )
 
       let coveredAtoms = 0n
       let remainingCoveredRiskMicros = 0n
       if (isV60) {
-        const markMicros = BigInt(position.marketPriceMicros)
-        if (markMicros <= 0n) return null
-        const v60Stops: {
-          readonly remainingAtoms: bigint
-          readonly perShareRisk: bigint
-          readonly stopLimitMicros: bigint
-        }[] = []
-        for (const order of activeStopOrders) {
-          const remainingAtoms =
-            order.quantityAtoms === undefined
-              ? absQty
-              : BigInt(order.quantityAtoms) > BigInt(order.filledQuantityAtoms)
-                ? BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
-                : 0n
-          if (remainingAtoms <= 0n) continue
-          if (
-            order.stopPriceMicros === undefined ||
-            order.stopPriceMicros === null ||
-            order.limitPriceMicros === undefined ||
-            order.limitPriceMicros === null
-          ) {
-            return null
+        let hasOutstandingForSymbol = false
+        for (const order of outstanding.values()) {
+          if (order.symbol === position.symbol) {
+            hasOutstandingForSymbol = true
+            break
           }
-          const stopPriceMicros = BigInt(order.stopPriceMicros)
-          const stopLimitMicros = BigInt(order.limitPriceMicros)
-          const properlyOrdered =
-            stopPriceMicros > 0n &&
-            stopLimitMicros > 0n &&
-            (direction === 'SHORT' ? stopLimitMicros >= stopPriceMicros : stopLimitMicros <= stopPriceMicros)
-          if (!properlyOrdered) return null
-          const perShareRisk = direction === 'SHORT' ? stopLimitMicros - markMicros : markMicros - stopLimitMicros
-          if (perShareRisk <= 0n) return null
-          v60Stops.push({ remainingAtoms, perShareRisk, stopLimitMicros })
         }
-        v60Stops.sort((left, right) =>
-          right.perShareRisk > left.perShareRisk ? 1 : right.perShareRisk < left.perShareRisk ? -1 : 0,
-        )
-        for (const stop of v60Stops) {
-          if (coveredAtoms >= absQty) break
-          const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
-          coveredAtoms += allocAtoms
-          const priceRiskMicros = (allocAtoms * stop.perShareRisk + quantityScale - 1n) / quantityScale
-          if (feeAt === undefined) return null
-          const exitFeesMicros = conservativeHeldStopExitFeesMicros({
-            protocol: observation.protocol,
-            symbol: position.symbol,
-            direction,
-            feeAt,
-            quantityAtoms: allocAtoms,
-            stopLimitPriceMicros: stop.stopLimitMicros,
-          })
-          if (exitFeesMicros === null) return null
-          remainingCoveredRiskMicros += priceRiskMicros + exitFeesMicros
+        if (hasOutstandingForSymbol) {
+          const markMicros = BigInt(position.marketPriceMicros)
+          if (markMicros <= 0n || feeAt === undefined) return null
+          const groups = new Set<string>()
+          for (const order of [...outstanding.values()]) {
+            if (
+              order.symbol !== position.symbol ||
+              order.side !== expectedExitSide ||
+              order.orderType !== OrderType.StopLimit
+            ) {
+              continue
+            }
+            const group = order.parentBrokerOrderId ?? order.brokerOrderId
+            const remainingAtoms = remainingOrderAtoms(order)
+            if (
+              remainingAtoms === null ||
+              remainingAtoms <= 0n ||
+              groups.has(group) ||
+              !consumeV60StopProtection(order, outstanding) ||
+              order.stopPriceMicros === undefined ||
+              order.stopPriceMicros === null ||
+              order.limitPriceMicros === undefined ||
+              order.limitPriceMicros === null
+            ) {
+              return null
+            }
+            const stopPriceMicros = BigInt(order.stopPriceMicros)
+            const stopLimitMicros = BigInt(order.limitPriceMicros)
+            const properlyOrdered =
+              stopPriceMicros > 0n &&
+              stopLimitMicros > 0n &&
+              (direction === 'SHORT' ? stopLimitMicros >= stopPriceMicros : stopLimitMicros <= stopPriceMicros)
+            if (!properlyOrdered) return null
+            const perShareRisk = direction === 'SHORT' ? stopLimitMicros - markMicros : markMicros - stopLimitMicros
+            if (perShareRisk <= 0n) return null
+            groups.add(group)
+            coveredAtoms += remainingAtoms
+            const priceRiskMicros = (remainingAtoms * perShareRisk + quantityScale - 1n) / quantityScale
+            const exitFeesMicros = conservativeHeldStopExitFeesMicros({
+              protocol: observation.protocol,
+              symbol: position.symbol,
+              direction,
+              feeAt,
+              quantityAtoms: remainingAtoms,
+              stopLimitPriceMicros: stopLimitMicros,
+            })
+            if (exitFeesMicros === null) return null
+            remainingCoveredRiskMicros += priceRiskMicros + exitFeesMicros
+          }
+          if (coveredAtoms !== absQty) return null
         }
       } else {
+        const activeStopOrders = openOrders.filter(
+          (order) =>
+            order.symbol === position.symbol &&
+            order.side === expectedExitSide &&
+            order.orderType === OrderType.StopLimit &&
+            isNonTerminalOrderStatus(order.status),
+        )
         const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
         const matchingStops = activeStopOrders
           .map((order) => {
@@ -213,6 +281,7 @@ export const entryCapacity = (
         heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
       }
     }
+    if (isV60 && outstanding.size > 0) return null
   }
   const maxAggregateOpenRiskMicros =
     v52Concurrent && equityMicros > 0n
@@ -286,12 +355,15 @@ export const entryCapacity = (
     heldSymbols,
     equityMicros,
     buyingPowerMicros,
+    heldGrossMicros,
     heldNetMicros,
     heldClusterDirectionCounts,
     heldOpenRiskMicros,
     perOrderRiskBudgetMicros,
     remainingOpenRiskMicros,
+    maxPortfolioGrossMicros,
     maxPortfolioNetMicros,
+    maxSymbolExposureMicros,
     remainingGrossMicros,
     availableSharesFor,
   }
