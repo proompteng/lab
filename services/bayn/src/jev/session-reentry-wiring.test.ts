@@ -9,12 +9,7 @@ import { BrokerEnvironment } from '../execution/authority'
 import { Authority, type Fill, OrderSide } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
-import {
-  BaynFeatureFlagsSchema,
-  defaultBaynFeatureFlags,
-  featureFlagValueFromSnapshot,
-  type BaynFeatureFlags,
-} from '../feature-flags/catalog'
+import { defaultBaynFeatureFlags, featureFlagValueFromSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
@@ -465,7 +460,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
 
     const ev = makeV59DecisionEvidence(fx)
     const decideRes = decideJevEntry(ev.evidence, {
-      featureFlags: reentryFlagsOn as unknown as BaynFeatureFlags,
+      featureFlags: reentryFlagsOn,
       sessionClosedRoundTripsError: error,
     })
     expect(Result.isFailure(decideRes)).toBe(true)
@@ -485,7 +480,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       winner: false,
     })
 
-    const typedFlags = reentryFlagsOn as unknown as BaynFeatureFlags
+    const typedFlags = reentryFlagsOn
     const ev = makeV59DecisionEvidence(fx, { featureFlags: typedFlags, sessionFills: losingFills })
     const target = Result.getOrThrow(
       decideJevEntry(ev.evidence, { featureFlags: typedFlags, sessionFills: losingFills }),
@@ -546,45 +541,38 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     )
     expect(Result.isFailure(omittedTrips)).toBe(true)
 
-    // Full JevEntryTargetSchema cold decode runs automatically once flagkeys extends BaynFeatureFlagsSchema.
-    if ('xenonSessionReentryGate' in BaynFeatureFlagsSchema.fields) {
-      expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(
-        true,
-      )
-      const tampered = {
-        ...coldTarget,
-        sessionClosedRoundTrips: [
-          {
-            symbol: enterOrder.symbol,
-            side: enterOrder.side,
-            netPnlMicros: '25000000',
-            closedAt: new Date(rangeEndMs + 500).toISOString(),
-          },
-        ],
-      }
-      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tampered))).toBe(
-        true,
-      )
-      const withoutTrips = { ...coldTarget }
-      delete (withoutTrips as { sessionClosedRoundTrips?: unknown }).sessionClosedRoundTrips
-      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(withoutTrips))).toBe(
-        true,
-      )
-      const nonCausal = {
-        ...coldTarget,
-        sessionClosedRoundTrips: [
-          {
-            symbol: enterOrder.symbol,
-            side: enterOrder.side,
-            netPnlMicros: '-20000000',
-            closedAt: fx.snapshot.manifest.observedAt,
-          },
-        ],
-      }
-      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(nonCausal))).toBe(
-        true,
-      )
+    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(
+      true,
+    )
+    const tampered = {
+      ...coldTarget,
+      sessionClosedRoundTrips: [
+        {
+          symbol: enterOrder.symbol,
+          side: enterOrder.side,
+          netPnlMicros: '25000000',
+          closedAt: new Date(rangeEndMs + 500).toISOString(),
+        },
+      ],
     }
+    expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tampered))).toBe(true)
+    const withoutTrips = { ...coldTarget }
+    delete (withoutTrips as { sessionClosedRoundTrips?: unknown }).sessionClosedRoundTrips
+    expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(withoutTrips))).toBe(
+      true,
+    )
+    const nonCausal = {
+      ...coldTarget,
+      sessionClosedRoundTrips: [
+        {
+          symbol: enterOrder.symbol,
+          side: enterOrder.side,
+          netPnlMicros: '-20000000',
+          closedAt: fx.snapshot.manifest.observedAt,
+        },
+      ],
+    }
+    expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(nonCausal))).toBe(true)
   })
 
   test('observeChartEntry and compileObserveStrategyDecision propagate reentry error and post-inference gate', async () => {
@@ -601,7 +589,8 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     expect(selectedSymbol).toBeDefined()
     const selectedPlan = selectedTarget.exitPolicy.plans[selectedSymbol!]!
     const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
-    const typedFlags = reentryFlagsOn as unknown as BaynFeatureFlags
+    const typedFlags = { ...reentryFlagsOn, xenonTripleRisk: true }
+    const admittedFlags: BaynFeatureFlags[] = []
 
     // observeChartEntry threads reentry error from EntryObservationContext and fails closed.
     const observeErrorExit = await Effect.runPromise(
@@ -736,7 +725,10 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
                 sessionBinding,
                 Authority.Execution,
                 read.portfolio,
-                () => Effect.succeed({ snapshot: fx.snapshot, decision: selectedTarget }),
+                (context) => {
+                  if (context.featureFlags !== undefined) admittedFlags.push(context.featureFlags)
+                  return Effect.succeed({ snapshot: fx.snapshot, decision: selectedTarget })
+                },
               )
             }),
           ),
@@ -830,6 +822,9 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
         },
       ],
     })
+    // A misconfigured Flipt value cannot increase V59 sizing, even with another switch active.
+    expect(admittedFlags.length).toBeGreaterThan(0)
+    expect(admittedFlags.every((flags) => flags.xenonSessionReentryGate && !flags.xenonTripleRisk)).toBe(true)
     expect(Result.isFailure(postWin) && postWin.failure.message.includes('blocked by same-session reentry gate')).toBe(
       false,
     )

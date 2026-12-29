@@ -368,6 +368,11 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
+// The execution policy is bound to the sandbox strategy at startup. A switch alone
+// cannot grant extra risk to an older protocol or a different execution policy.
+const admitsTripleRisk = (protocolVersion: string, policyVersion: string): boolean =>
+  protocolVersion === 'bayn.jev.protocol.v60' && policyVersion === 'bayn.execution-risk-policy.v8'
+
 export const compileObserveStrategyDecision = <R>(
   input: ObserveDecisionInput<R>,
   initialFacts: ObserveDecisionFacts,
@@ -420,7 +425,11 @@ export const compileObserveStrategyDecision = <R>(
           ).pipe(Effect.flatMap(Effect.fail)),
         ),
       )
-    const featureFlags = yield* readBaynFeatureFlagsSnapshot
+    const requestedFlags = yield* readBaynFeatureFlagsSnapshot
+    const featureFlags =
+      requestedFlags.xenonTripleRisk && !admitsTripleRisk(protocol.schemaVersion, input.policy.schemaVersion)
+        ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false })
+        : requestedFlags
     const reentryGateEnabled = isXenonSessionReentryGateEnabled(featureFlags)
     const reentryGateActive = reentryGateEnabled && isXenonSessionReentryGateProtocol(protocol)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)

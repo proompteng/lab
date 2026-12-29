@@ -10,8 +10,7 @@ import type { AutonomousCycle } from '../cycle/model'
 import { operationalError, type OperationalError } from '../errors'
 import type { Fill } from '../execution/contracts'
 import type { ExecutionSessionBinding } from '../execution-session'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
-import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
 import type { SessionClosedRoundTrip, SessionReentryError } from '../jev/session-reentry-policy'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
@@ -117,7 +116,7 @@ export const observeChartEntry = (
         operation: 'current-decision',
         message: 'Chart entry requires a chart strategy',
       })
-    const featureFlags = context.featureFlags ?? (yield* readBaynFeatureFlagsSnapshot)
+    const featureFlags = context.featureFlags ?? defaultBaynFeatureFlags
     const evaluated = yield* evaluateJevObservationFromSnapshot<
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
       CandidateObservationStore | BrokerRead

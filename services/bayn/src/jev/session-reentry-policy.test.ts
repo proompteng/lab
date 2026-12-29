@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { type Fill, OrderSide } from '../execution/contracts'
+import { defaultBaynFeatureFlags } from '../feature-flags/catalog'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import {
   SessionClosedRoundTripsSchema,
@@ -382,10 +383,10 @@ describe('session-reentry-policy', () => {
     expect(isXenonSessionReentryGateProtocol(undefined)).toBe(false)
 
     expect(isXenonSessionReentryGateEnabled(undefined)).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: false })).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: true })).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: false, xenonSessionReentryGate: false })).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ xenonTripleRisk: false, xenonSessionReentryGate: true })).toBe(true)
+    expect(isXenonSessionReentryGateEnabled(defaultBaynFeatureFlags)).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ ...defaultBaynFeatureFlags, xenonTripleRisk: true })).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ ...defaultBaynFeatureFlags, xenonSessionReentryGate: false })).toBe(false)
+    expect(isXenonSessionReentryGateEnabled({ ...defaultBaynFeatureFlags, xenonSessionReentryGate: true })).toBe(true)
   })
 
   test('resolveCausalSessionClosedRoundTrips propagates errors, prefers sessionFills, canonicalizes, and fails closed', () => {
