@@ -16,6 +16,7 @@ import {
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
+import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
@@ -904,14 +905,15 @@ export const compileJevEntry = (
   options?: { readonly featureFlags?: BaynFeatureFlags },
 ) =>
   Result.gen(function* () {
-    if (
-      options?.featureFlags !== undefined &&
-      decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      Boolean(decision.featureFlags?.xenonTripleRisk) !== options.featureFlags.xenonTripleRisk
-    ) {
-      return yield* Result.fail(
-        new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),
-      )
+    if (options?.featureFlags !== undefined && decision.schemaVersion === 'bayn.jev-entry-target.v7') {
+      const expectedTripleRisk =
+        resolveXenonRiskScaleSelection(decision.evidence.observation.protocol, options.featureFlags.xenonTripleRisk)
+          .targetScaleFactor > 1
+      if (Boolean(decision.featureFlags?.xenonTripleRisk) !== expectedTripleRisk) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'Jev entry feature flag state differs from the committed decision' }),
+        )
+      }
     }
     if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
       return yield* Result.fail(

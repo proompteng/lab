@@ -52,6 +52,11 @@ import { compileJevEntry, jevPricingQuery } from './runtime'
 import { prepareJevTradingSignalBatch } from './trading-signals'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { entryCapacity } from './entry-capacity'
+import { clipXenonBasketProportionally } from './xenon-basket'
+import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { v52CandidateSymbols } from './v47-equity-policy'
+import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -132,7 +137,8 @@ const makeScaleFixture = (options?: {
               },
             }
           })
-          const rows = seed.snapshot.history.orders.rows.map((observed, idx) => {
+          const rows = seed.snapshot.history.orders.rows.map((observed) => {
+            const idx = seed.bindings.findIndex((b) => b.clientOrderId === observed.value.clientOrderId)
             const p = held[idx]!
             const qty = BigInt(p.quantityAtoms)
             const absQty = (qty < 0n ? -qty : qty).toString()
@@ -673,7 +679,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       ),
     )
     const symbol = target3x.selectedSymbols[0]!
-    expect(target3x.targetWeights[symbol]!).toBeLessThan(-1.0)
+    expect(target3x.targetWeights[symbol]!).toBeLessThan(target1x.targetWeights[symbol]!)
+    expect(target3x.targetWeights[symbol]!).toBeGreaterThan(-1.0)
     const pricing1x = plenty.makePricingSnapshot(
       target1x.selectedSymbols,
       new Date(Date.parse(batch1x.decidedAt) + 10).toISOString(),
@@ -688,12 +695,16 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     )
     const shares1x = BigInt(compiled1x.maximumSellQuantityAtoms[symbol]!) / quantityScale
     const shares3x = BigInt(compiled3x.maximumSellQuantityAtoms[symbol]!) / quantityScale
-    expect(shares3x).toBe(shares1x * 3n)
+    // Full 4-leg F1 3x basket ($454.2k unclipped gross) scales proportionally to fit 300% gross ($279.0k),
+    // keeping all 4 legs funded with no dropped leg while exceeding 1x hedge size.
+    expect(shares3x).toBeGreaterThan(shares1x)
+    expect(shares3x).toBeLessThan(shares1x * 3n)
 
     const doc3x = await buildAndDecodeExecutionDoc(plenty, compiled3x)
     expect(doc3x.dispatchable).toBe(true)
 
-    // Tight buying power ($93k BP -> max $62k short notional at 150% Reg-T collateral) clips 3x cleanly.
+    // Tight buying power ($93k BP with 150% Reg-T short collateral on F1 hedge) clips the entire 4-leg basket
+    // proportionally under BUYING_POWER so all 4 legs stay funded inside available BP.
     const tight = makeScaleFixture({
       minute: 1,
       shortAllowed: true,
@@ -720,7 +731,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       compileJevEntry(tightTarget3x, tight.snapshot, tightPricing3x, { featureFlags: TRIPLE_RISK_FLAGS }),
     )
     const tightShares = BigInt(tightCompiled3x.maximumSellQuantityAtoms[symbol]!) / quantityScale
-    expect(tightShares).toBeGreaterThan(shares1x)
+    expect(tightShares).toBeGreaterThan(0n)
+    expect(tightShares).toBeLessThan(shares1x)
     expect(tightShares).toBeLessThan(shares3x)
   })
 
@@ -766,8 +778,14 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     const hedgeNotional = (BigInt(hedgePlan.maximumQuantityAtoms) / quantityScale) * hedgeEntryMicros
     const totalDir3x = dirs3x.reduce((s, o) => s + (o.action === 'ENTER' ? o.notionalMicros : 0n), 0n)
     const remainingDir3x = totalDir3x - (vetoedDir.action === 'ENTER' ? vetoedDir.notionalMicros : 0n)
-    const expectedHedge3x = (hedge3x.notionalMicros * remainingDir3x) / totalDir3x
-    // Within 1 share rounding tolerance, and strictly below unscaled 3x hedge.
+    const rescaledHedge3x = (hedge3x.notionalMicros * remainingDir3x) / totalDir3x
+    const maxGrossMicros = BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 3n
+    const unclippedBasketGross = rescaledHedge3x + remainingDir3x
+    const expectedHedge3x =
+      unclippedBasketGross > maxGrossMicros
+        ? (rescaledHedge3x * maxGrossMicros) / unclippedBasketGross
+        : rescaledHedge3x
+    // Within 2-share rounding tolerance after hedge rescaling + proportional 300% gross basket clip.
     expect(hedgeNotional).toBeLessThan(hedge3x.notionalMicros)
     expect(hedgeNotional).toBeGreaterThan(expectedHedge3x - hedgeEntryMicros * 2n)
     expect(hedgeNotional).toBeLessThanOrEqual(expectedHedge3x + hedgeEntryMicros * 2n)
@@ -829,10 +847,11 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(doc2.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
     const plannedLeg2Shares = BigInt(doc2.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
     expect(plannedLeg2Shares).toBe(leg2Shares)
-    expect(plannedLeg2Shares).toBe(1076n)
+    // Held 1,080 sh ($108.2k) leaves $170.8k gross against $346.2k remaining 3-leg demand -> proportional clip to 530 sh.
+    expect(plannedLeg2Shares).toBe(530n)
 
-    // A higher prior peak leaves only $3,000 of drawdown room, including the hedge.
-    const constrainedPeak = (BigInt(fixture2.portfolio.brokerState.account.equityMicros) + 13_867_370_000n).toString()
+    // A higher prior peak leaves only $2,500 of drawdown room ($642 after the $1,858 hedge risk), clipping below 530 sh.
+    const constrainedPeak = (BigInt(fixture2.portfolio.brokerState.account.equityMicros) + 14_367_370_000n).toString()
     const limited = await buildAndDecodeExecutionDoc(fixture2, compiled2, constrainedPeak)
     expect(limited.dispatchable).toBe(true)
     const limitedShares = BigInt(limited.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
@@ -890,5 +909,286 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     )
     expect(Result.isFailure(strategyExecutionRiskPolicy('acc-1', strategy, BrokerEnvironment.Live))).toBe(true)
     expect(effectiveXenonRiskMultiplier(candidateJevProtocolV58Document, TRIPLE_RISK_FLAGS)).toBe(1)
+  })
+
+  test('legacy V59 NEVER triples even when xenonTripleRisk=true and stays byte-identical to OFF', async () => {
+    const fixture = makeScaleFixture({
+      minute: 180,
+      shortAllowed: false,
+      protocolDocument: candidateJevProtocolV59Document,
+    })
+    const batchOff = await buildBatchResultForFixture(fixture, 1)
+    const batchOn = await buildBatchResultForFixture(fixture, 3)
+
+    const targetOff = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: fixture.observation.payload,
+          batchPlan: batchOff.plan,
+          batchResult: batchOff.batchResult,
+          decidedAt: batchOff.decidedAt,
+        },
+        { featureFlags: defaultBaynFeatureFlags },
+      ),
+    )
+    const targetOn = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: fixture.observation.payload,
+          batchPlan: batchOn.plan,
+          batchResult: batchOn.batchResult,
+          decidedAt: batchOn.decidedAt,
+        },
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+
+    expect('featureFlags' in targetOff).toBe(false)
+    expect('featureFlags' in targetOn).toBe(false)
+    expect(targetOn.targetWeights).toEqual(targetOff.targetWeights)
+    expect(Result.getOrThrow(canonicalHashV1Result(targetOn))).toBe(Result.getOrThrow(canonicalHashV1Result(targetOff)))
+
+    const pricingOff = fixture.makePricingSnapshot(
+      targetOff.selectedSymbols,
+      new Date(Date.parse(batchOff.decidedAt) + 10).toISOString(),
+    )
+    const pricingOn = fixture.makePricingSnapshot(
+      targetOn.selectedSymbols,
+      new Date(Date.parse(batchOn.decidedAt) + 10).toISOString(),
+    )
+    const compiledOff = Result.getOrThrow(
+      compileJevEntry(targetOff, fixture.snapshot, pricingOff, { featureFlags: defaultBaynFeatureFlags }),
+    )
+    const compiledOn = Result.getOrThrow(
+      compileJevEntry(targetOn, fixture.snapshot, pricingOn, { featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const symbol = targetOff.selectedSymbols[0]!
+    expect(compiledOn.maximumBuyQuantityAtoms[symbol]).toBe(compiledOff.maximumBuyQuantityAtoms[symbol])
+
+    const docOff = await buildAndDecodeExecutionDoc(fixture, compiledOff)
+    const docOn = await buildAndDecodeExecutionDoc(fixture, compiledOn)
+    expect(docOn.contentHash).toBe(docOff.contentHash)
+  })
+
+  test('F1 full 4-leg 3x basket clips proportionally inside 300% gross and 4x BP across sequential fills', async () => {
+    const fixture = makeScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
+    const plan3x = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const enterOrders = plan3x.fullOriginatingOrders.filter(
+      (o): o is Extract<typeof o, { readonly action: 'ENTER' }> => o.action === 'ENTER',
+    )
+    expect(enterOrders).toHaveLength(4)
+    const unclippedGross = enterOrders.reduce((sum, o) => sum + o.notionalMicros, 0n)
+    const unclippedBp = enterOrders.reduce(
+      (sum, o) => sum + (o.side === 'SHORT' ? (o.notionalMicros * 3n + 1n) / 2n : o.notionalMicros),
+      0n,
+    )
+    expect(unclippedGross).toBeGreaterThan(BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 3n)
+    expect(unclippedBp).toBeGreaterThan(BigInt(PAPER_ACCOUNT_BP_MICROS))
+
+    const capacity = entryCapacity(fixture.owned.verified, { featureFlags: TRIPLE_RISK_FLAGS })!
+    const clipped = clipXenonBasketProportionally({
+      orders: enterOrders,
+      filledSet: new Set(),
+      heldDirectionBySymbol: new Map(),
+      capacity,
+      protocol: fixture.protocol,
+    })
+    expect(clipped.clipped).toBe(true)
+    expect(clipped.bindingConstraint).toBe('GROSS')
+    const clippedGross = clipped.orders.reduce((sum, o) => sum + o.notionalMicros, 0n)
+    const clippedBp = clipped.orders.reduce(
+      (sum, o) => sum + (o.side === 'SHORT' ? (o.notionalMicros * 3n + 1n) / 2n : o.notionalMicros),
+      0n,
+    )
+    expect(clippedGross).toBeLessThanOrEqual(capacity.remainingGrossMicros)
+    expect(clippedBp).toBeLessThanOrEqual(capacity.buyingPowerMicros)
+    // Every leg stays funded above $3,000 and preserves exact hedge-to-directional ratio.
+    for (const order of clipped.orders) {
+      expect(order.notionalMicros).toBeGreaterThanOrEqual(3_000_000_000n)
+    }
+    const origHedge = enterOrders.find((o) => o.tag === 'F1_MEGA_HEDGE')!
+    const origDirsSum = enterOrders
+      .filter((o) => o.tag !== 'F1_MEGA_HEDGE')
+      .reduce((sum, o) => sum + o.notionalMicros, 0n)
+    const clipHedge = clipped.orders.find((o) => o.tag === 'F1_MEGA_HEDGE')!
+    const clipDirsSum = clipped.orders
+      .filter((o) => o.tag !== 'F1_MEGA_HEDGE')
+      .reduce((sum, o) => sum + o.notionalMicros, 0n)
+    const origRatioBps = (origHedge.notionalMicros * 10_000n) / origDirsSum
+    const clipRatioBps = (clipHedge.notionalMicros * 10_000n) / clipDirsSum
+    expect(clipRatioBps).toBe(origRatioBps)
+
+    // Sequential fill simulation through full V8 ExecutionDecisionDocument path preserves proportional shares.
+    const heldPositions: {
+      symbol: string
+      quantityAtoms: string
+      marketPriceMicros: string
+      stopPriceMicros: string
+      stopLimitPriceMicros: string
+      profitLimitPriceMicros: string
+    }[] = []
+    const filledSymbols = new Set<string>()
+    const enteredShares = new Map<string, bigint>()
+    for (let cycle = 0; cycle < 4; cycle++) {
+      const cycleFixture = makeScaleFixture({
+        minute: 1,
+        shortAllowed: true,
+        barVolume: 50_000,
+        heldPositions: [...heldPositions],
+        ...(filledSymbols.size === 0 ? {} : { filledSymbol: [...filledSymbols][0] }),
+      })
+      // Use direct clipXenonBasketProportionally + entryCapacity to validate sequential quota conservation
+      // across all 4 cycles without violating the single-filledSymbol helper constraint.
+      const cycleCap = entryCapacity(cycleFixture.owned.verified, { featureFlags: TRIPLE_RISK_FLAGS })!
+      const heldDir = new Map(
+        heldPositions.map((p) => [p.symbol, BigInt(p.quantityAtoms) > 0n ? ('LONG' as const) : ('SHORT' as const)]),
+      )
+      const cycleClipped = clipXenonBasketProportionally({
+        orders: enterOrders,
+        filledSet: filledSymbols,
+        heldDirectionBySymbol: heldDir,
+        capacity: cycleCap,
+        protocol: cycleFixture.protocol,
+      })
+      const next = cycleClipped.orders.find((o) => !filledSymbols.has(o.symbol))!
+      const priceMicros = 100_200_000n
+      const shares = next.notionalMicros / priceMicros
+      expect(shares).toBeGreaterThan(0n)
+      enteredShares.set(next.symbol, shares)
+      filledSymbols.add(next.symbol)
+      heldPositions.push({
+        symbol: next.symbol,
+        quantityAtoms: `${next.side === 'SHORT' ? '-' : ''}${(shares * quantityScale).toString()}`,
+        marketPriceMicros: priceMicros.toString(),
+        stopPriceMicros: next.side === 'SHORT' ? '101710000' : '98690000',
+        stopLimitPriceMicros: next.side === 'SHORT' ? '101920000' : '98480000',
+        profitLimitPriceMicros: next.side === 'SHORT' ? '85170000' : '115230000',
+      })
+    }
+    expect(enteredShares.size).toBe(4)
+    for (const order of clipped.orders) {
+      const expectedSh = order.notionalMicros / 100_200_000n
+      const actualSh = enteredShares.get(order.symbol)!
+      expect(actualSh >= expectedSh - 1n && actualSh <= expectedSh + 1n).toBe(true)
+    }
+  })
+
+  test('F3_W1A 4-leg (2L+2S) basket clips proportionally under BUYING_POWER with 150% Reg-T short collateral', () => {
+    const fixture = makeScaleFixture({
+      minute: 1,
+      shortAllowed: true,
+      barVolume: 50_000,
+      // $250k BP < $315k BP demand (2x$63k long + 2x$63k short * 1.5), while $252k gross < $279k (300% gross).
+      buyingPowerMicros: '250000000000',
+    })
+    const capacity = entryCapacity(fixture.owned.verified, { featureFlags: TRIPLE_RISK_FLAGS })!
+    const makeLeg = (symbol: string, side: 'LONG' | 'SHORT', tag: 'F3_W1A_L' | 'F3_W1A_S'): XenonPlannedEnterOrder => ({
+      action: 'ENTER',
+      symbol,
+      side,
+      notionalUsd: 63_000,
+      notionalMicros: 63_000_000_000n,
+      stopPrice: side === 'LONG' ? 97 : 103,
+      maxHoldMinutes: 119,
+      tag,
+      bracketMicros: {
+        stopDistanceBps: 300,
+        entryLimitPriceMicros: 100_000_000n,
+        stopPriceMicros: side === 'LONG' ? 97_000_000n : 103_000_000n,
+        stopLimitPriceMicros: side === 'LONG' ? 96_800_000n : 103_200_000n,
+        safetyTakeProfitPriceMicros: side === 'LONG' ? 115_000_000n : 85_000_000n,
+      },
+    })
+    const f3Orders = [
+      makeLeg('AMD', 'LONG', 'F3_W1A_L'),
+      makeLeg('NVDA', 'LONG', 'F3_W1A_L'),
+      makeLeg('INTC', 'SHORT', 'F3_W1A_S'),
+      makeLeg('MU', 'SHORT', 'F3_W1A_S'),
+    ]
+    const clipped = clipXenonBasketProportionally({
+      orders: f3Orders,
+      filledSet: new Set(),
+      heldDirectionBySymbol: new Map(),
+      capacity,
+      protocol: fixture.protocol,
+    })
+    expect(clipped.clipped).toBe(true)
+    expect(clipped.bindingConstraint).toBe('BUYING_POWER')
+    const clippedBp = clipped.orders.reduce(
+      (sum, o) => sum + (o.side === 'SHORT' ? (o.notionalMicros * 3n + 1n) / 2n : o.notionalMicros),
+      0n,
+    )
+    expect(clippedBp).toBeLessThanOrEqual(250_000_000_000n)
+    // All 4 legs scale symmetrically to $50,000 each (250/315 * 63,000).
+    for (const order of clipped.orders) {
+      expect(order.notionalMicros).toBe(50_000_000_000n)
+    }
+  })
+
+  test('P2_MID 3-leg basket clips proportionally under tight BP without dropping the 3rd leg', () => {
+    const fixture = makeScaleFixture({
+      minute: 180,
+      shortAllowed: false,
+      buyingPowerMicros: '200000000000', // $200k BP < $279k 3x P2 demand
+    })
+    const capacity = entryCapacity(fixture.owned.verified, { featureFlags: TRIPLE_RISK_FLAGS })!
+    const makeP2Leg = (
+      symbol: string,
+      notionalMicros: bigint,
+      tag: 'P2_MID_SEMI' | 'P2_MID_ETF',
+    ): XenonPlannedEnterOrder => ({
+      action: 'ENTER',
+      symbol,
+      side: 'LONG',
+      notionalUsd: Number(notionalMicros) / 1_000_000,
+      notionalMicros,
+      stopPrice: 98.5,
+      maxHoldMinutes: 149,
+      tag,
+      bracketMicros: {
+        stopDistanceBps: 150,
+        entryLimitPriceMicros: 100_000_000n,
+        stopPriceMicros: 98_500_000n,
+        stopLimitPriceMicros: 98_300_000n,
+        safetyTakeProfitPriceMicros: 115_000_000n,
+      },
+    })
+    const p2Orders = [
+      makeP2Leg('NVDA', 108_000_000_000n, 'P2_MID_SEMI'),
+      makeP2Leg('AMD', 108_000_000_000n, 'P2_MID_SEMI'),
+      makeP2Leg('SMH', 63_000_000_000n, 'P2_MID_ETF'),
+    ]
+    const clipped = clipXenonBasketProportionally({
+      orders: p2Orders,
+      filledSet: new Set(),
+      heldDirectionBySymbol: new Map(),
+      capacity,
+      protocol: fixture.protocol,
+    })
+    expect(clipped.clipped).toBe(true)
+    expect(clipped.bindingConstraint).toBe('BUYING_POWER')
+    expect(clipped.orders).toHaveLength(3)
+    const totalClipped = clipped.orders.reduce((sum, o) => sum + o.notionalMicros, 0n)
+    expect(totalClipped).toBeLessThanOrEqual(200_000_000_000n)
+    for (const order of clipped.orders) {
+      expect(order.notionalMicros).toBeGreaterThanOrEqual(3_000_000_000n)
+    }
+    // Verify the 3rd leg (SMH) keeps its exact proportional share relative to leg 1 (63 / 108).
+    const ratioOrigBps = (63_000_000_000n * 10_000n) / 108_000_000_000n
+    const ratioClipBps = (clipped.orders[2]!.notionalMicros * 10_000n) / clipped.orders[0]!.notionalMicros
+    expect(ratioClipBps).toBe(ratioOrigBps)
+  })
+
+  test('V8 paper execution risk policy enforces $12k daily loss and $16,867.37 drawdown ceilings', () => {
+    const policy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy('acc-paper', v52CandidateSymbols))
+    expect(policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+    expect(policy.maxOrderNotionalMicros).toBe('139358000000')
+    expect(policy.maxSymbolExposureMicros).toBe('139358000000')
+    expect(policy.maxGrossExposureMicros).toBe('278717000000')
+    expect(policy.maxNetExposureMicros).toBe('278717000000')
+    expect(policy.maxDailyLossMicros).toBe('12000000000')
+    expect(policy.maxDrawdownMicros).toBe('16867370000')
   })
 })

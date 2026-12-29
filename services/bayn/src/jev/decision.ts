@@ -13,6 +13,7 @@ import {
   type V59XenonJevRequest,
 } from './v59-xenon-jev-questions'
 import { selectFundedXenonBasket } from './xenon-basket'
+import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
@@ -1285,7 +1286,12 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       ),
       selectionOptions,
     )
-    const activeFlags = hasEnabledBaynFeatureFlag(options?.featureFlags) ? options.featureFlags : undefined
+    const activeFlags =
+      hasEnabledBaynFeatureFlag(options?.featureFlags) &&
+      resolveXenonRiskScaleSelection(source.observation.protocol, options?.featureFlags?.xenonTripleRisk)
+        .targetScaleFactor > 1
+        ? options.featureFlags
+        : undefined
     const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,

@@ -1,6 +1,8 @@
 import { Result } from 'effect'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
-import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
@@ -13,10 +15,143 @@ import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } fr
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
-import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+import {
+  protectiveStopLimitSlippageBps,
+  shortLiquidityGatePolicyForProtocol,
+  tradeAnchoredEntryPolicyForProtocol,
+} from './v47-equity-policy'
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
+
+export interface XenonBasketProportionalClipResult {
+  readonly orders: readonly XenonPlannedEnterOrder[]
+  readonly scaleNumerator: bigint
+  readonly scaleDenominator: bigint
+  readonly clipped: boolean
+  readonly bindingConstraint: 'NONE' | 'BUYING_POWER' | 'GROSS' | 'NET' | 'OPEN_RISK'
+}
+
+const CENT_MICROS = 10_000n
+
+/**
+ * Deterministically scales all unfilled admitted legs in the active basket quota by the tightest
+ * exact rational capacity ratio (buying power incl. 150% Reg-T short collateral, gross, net, or
+ * aggregate open stop-limit risk) before per-leg funding, preserving relative basket weights and
+ * avoiding clipping by dropping the last leg.
+ */
+export const clipXenonBasketProportionally = (input: {
+  readonly orders: readonly XenonPlannedEnterOrder[]
+  readonly filledSet: ReadonlySet<string>
+  readonly heldDirectionBySymbol: ReadonlyMap<string, 'LONG' | 'SHORT'>
+  readonly capacity: Capacity
+  readonly protocol: XenonFundingObservation['protocol']
+}): XenonBasketProportionalClipResult => {
+  const { orders, filledSet, heldDirectionBySymbol, capacity, protocol } = input
+  const remainingSlots = Math.max(0, protocol.maximumPositions - capacity.heldSymbols.size)
+  if (remainingSlots === 0 || capacity.equityMicros <= 0n) {
+    return {
+      orders,
+      scaleNumerator: 1n,
+      scaleDenominator: 1n,
+      clipped: false,
+      bindingConstraint: 'NONE',
+    }
+  }
+  const cohortIndices: number[] = []
+  for (let i = 0; i < orders.length && cohortIndices.length < remainingSlots; i++) {
+    const order = orders[i]!
+    if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
+    cohortIndices.push(i)
+  }
+  if (cohortIndices.length === 0) {
+    return {
+      orders,
+      scaleNumerator: 1n,
+      scaleDenominator: 1n,
+      clipped: false,
+      bindingConstraint: 'NONE',
+    }
+  }
+
+  const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
+  const maxSymbolNotionalMicros = (capacity.equityMicros * maxSymbolWeightBps) / 10_000n
+  const collarBps = BigInt(protectiveStopLimitSlippageBps(protocol))
+
+  const cohortSet = new Set(cohortIndices)
+  const clampedByIndex = new Map<number, bigint>()
+  let totalGrossMicros = 0n
+  let totalBpMicros = 0n
+  let totalNetDeltaMicros = 0n
+  let totalOpenRiskMicros = 0n
+
+  for (const idx of cohortIndices) {
+    const order = orders[idx]!
+    const clamped = order.notionalMicros > maxSymbolNotionalMicros ? maxSymbolNotionalMicros : order.notionalMicros
+    clampedByIndex.set(idx, clamped)
+    totalGrossMicros += clamped
+    totalBpMicros += order.side === 'SHORT' ? (clamped * 3n + 1n) / 2n : clamped
+    totalNetDeltaMicros += order.side === 'LONG' ? clamped : -clamped
+    totalOpenRiskMicros += (clamped * (BigInt(order.bracketMicros.stopDistanceBps) + collarBps) + 9_999n) / 10_000n
+  }
+
+  let bestNum = 1n
+  let bestDen = 1n
+  let bindingConstraint: XenonBasketProportionalClipResult['bindingConstraint'] = 'NONE'
+  const considerConstraint = (
+    name: Exclude<XenonBasketProportionalClipResult['bindingConstraint'], 'NONE'>,
+    headroomRaw: bigint,
+    demand: bigint,
+  ) => {
+    if (demand <= 0n) return
+    const headroom = headroomRaw > 0n ? headroomRaw : 0n
+    if (headroom * bestDen < bestNum * demand) {
+      bestNum = headroom
+      bestDen = demand
+      bindingConstraint = name
+    }
+  }
+
+  considerConstraint('BUYING_POWER', capacity.buyingPowerMicros, totalBpMicros)
+  considerConstraint('GROSS', capacity.remainingGrossMicros, totalGrossMicros)
+  if (totalNetDeltaMicros > 0n) {
+    considerConstraint('NET', capacity.maxPortfolioNetMicros - capacity.heldNetMicros, totalNetDeltaMicros)
+  } else if (totalNetDeltaMicros < 0n) {
+    considerConstraint('NET', capacity.maxPortfolioNetMicros + capacity.heldNetMicros, -totalNetDeltaMicros)
+  }
+  considerConstraint('OPEN_RISK', capacity.remainingOpenRiskMicros, totalOpenRiskMicros)
+
+  if (bindingConstraint === 'NONE') {
+    return {
+      orders,
+      scaleNumerator: 1n,
+      scaleDenominator: 1n,
+      clipped: false,
+      bindingConstraint: 'NONE',
+    }
+  }
+
+  const clippedOrders = orders.map((order, idx) => {
+    if (!cohortSet.has(idx)) return order
+    const clamped = clampedByIndex.get(idx)!
+    const scaledRaw = (clamped * bestNum) / bestDen
+    const scaledFloored = (scaledRaw / CENT_MICROS) * CENT_MICROS
+    const finalMicros = scaledFloored > clamped ? clamped : scaledFloored
+    return {
+      ...order,
+      notionalMicros: finalMicros,
+      notionalUsd: Number(finalMicros) / 1_000_000,
+    }
+  })
+
+  return {
+    orders: clippedOrders,
+    scaleNumerator: bestNum,
+    scaleDenominator: bestDen,
+    clipped: true,
+    bindingConstraint,
+  }
+}
 
 export const fundV59Order = (
   observation: XenonFundingObservation,
@@ -168,17 +303,34 @@ export const selectFundedXenonBasket = (
     // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
     // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
     // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
+    const proportionalBasketClipEnabled =
+      resolveXenonRiskScaleSelection(observation.protocol, options?.featureFlags?.xenonTripleRisk).targetScaleFactor > 1
+    const minOrderNotionalMicros = BigInt(defaultXenonIntradayCorePolicy.minOrderNotionalUsd) * 1_000_000n
     const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
     let finalBasket = basket
+    let finalClippedAdmitted: readonly XenonPlannedEnterOrder[] = finalBasket.admittedOrders
     for (let iteration = 0; iteration <= orders.length; iteration++) {
+      finalClippedAdmitted = proportionalBasketClipEnabled
+        ? clipXenonBasketProportionally({
+            orders: finalBasket.admittedOrders,
+            filledSet,
+            heldDirectionBySymbol,
+            capacity,
+            protocol: observation.protocol,
+          }).orders
+        : finalBasket.admittedOrders
+      const remainingSlots = Math.max(0, observation.protocol.maximumPositions - capacity.heldSymbols.size)
+      let unfilledEvaluated = 0
       let changed = false
-      for (const order of finalBasket.admittedOrders) {
+      for (const order of finalClippedAdmitted) {
         if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
+        if (proportionalBasketClipEnabled && unfilledEvaluated >= remainingSlots) continue
+        unfilledEvaluated += 1
         const prior = fundedBySymbol.get(order.symbol)
         if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
         const ctx = contextBySymbol.get(order.symbol)
         const funded =
-          ctx === undefined
+          ctx === undefined || (proportionalBasketClipEnabled && order.notionalMicros < minOrderNotionalMicros)
             ? null
             : yield* fundV59Order(
                 observation,
@@ -206,7 +358,7 @@ export const selectFundedXenonBasket = (
         : 'NO_FUNDED_CANDIDATES'
     }
 
-    for (const order of finalBasket.admittedOrders) {
+    for (const order of finalClippedAdmitted) {
       if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
       const verified = fundedBySymbol.get(order.symbol)
       if (verified === undefined || verified.notionalMicros !== order.notionalMicros) continue
