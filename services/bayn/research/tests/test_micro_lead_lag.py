@@ -9,11 +9,13 @@ import pytest
 
 from bayn_research.jev import micro_lead_lag
 from bayn_research.jev.hft_ofi_microstructure import HftQuoteBucket5s, HftTradeBucket5s
-from bayn_research.jev.micro_lead_lag import Fill, Order, Tape, compare, economics, evaluate, replay
+from bayn_research.jev.micro_lead_lag import Fill, Order, Tape, UnpricedExit, compare, economics, evaluate, replay
 from bayn_research.validation.causality import assert_strict_causality
 
 DAY = "2026-11-27"
 CUTOFF = int(datetime.fromisoformat("2026-11-27T17:55:00Z").timestamp()) * 1000
+REGULAR_DAY = "2026-11-25"
+REGULAR_CUTOFF = int(datetime.fromisoformat("2026-11-25T20:55:00Z").timestamp()) * 1000
 DECISION = CUTOFF - 40_000
 SYMBOLS = ("QQQ", "SMH", "INTC", "NVDA")
 
@@ -89,6 +91,17 @@ def test_placebo_shifts_only_the_leaders():
     tapes = _market(leader_delay=60_000)
     assert not replay(DAY, tapes)
     assert replay(DAY, tapes, delayed=True) == replay(DAY, _market())
+
+
+def test_no_retroactive_choice_of_executable_runner_up():
+    tapes = _market()
+    tapes["INTC"] = _market(symbol="INTC")["INTC"]
+    _bar(tapes, "NVDA", DECISION - 15_000, 100_020_000)
+    assert replay(DAY, tapes)[0].order.symbol == "NVDA"
+    del tapes["NVDA"].quotes[DECISION + 5000]
+    (attempt,) = replay(DAY, tapes)
+    assert attempt.order.symbol == "NVDA"
+    assert not attempt.fills and attempt.missed == "liquidity"
 
 
 def test_control_needs_three_regular_session_snapshots():
@@ -187,7 +200,7 @@ def test_partial_fills_keep_the_only_slot_through_a_missing_exit_and_pay_the_lat
     assert row["fees_usd"] == 0.05
 
 
-@pytest.mark.parametrize("day,cutoff", [(DAY, CUTOFF), ("2026-11-25", CUTOFF - 2 * 86_400_000 + 3 * 3_600_000)])
+@pytest.mark.parametrize("day,cutoff", [(DAY, CUTOFF), (REGULAR_DAY, REGULAR_CUTOFF)])
 def test_cannot_enter_too_late_or_mark_a_missing_exit_at_or_after_cutoff(day, cutoff):
     assert not replay(day, _market(cutoff - 35_000))
     tapes = _market(cutoff - 40_000)
@@ -195,6 +208,47 @@ def test_cannot_enter_too_late_or_mark_a_missing_exit_at_or_after_cutoff(day, cu
     _bar(tapes, "NVDA", cutoff + 5000)
     with pytest.raises(ValueError, match="unpriced"):
         replay(day, tapes)
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_partial_exit_at_cutoff_preserves_fills_and_vetoes_either_arm(side):
+    now = DECISION - 5000
+    tapes = _market(now, side=side, symbol="INTC")
+    _bar(tapes, "INTC", now, side=side, volume=500)
+    _bar(tapes, "INTC", CUTOFF - 5000, volume=200)
+    _bar(tapes, "INTC", CUTOFF, volume=1100)
+    _bar(tapes, "INTC", CUTOFF + 5000)
+    with pytest.raises(UnpricedExit, match=f"INTC: {10 * side} shares unpriced") as exc:
+        replay(DAY, tapes)
+    attempts = exc.value.attempts
+    assert [f.shares for f in attempts[0].fills] == [50 * side, -20 * side, -20 * side]
+    complete = replay(DAY, _market())
+    with pytest.raises(ValueError, match="open inventory"):
+        economics(DAY, attempts + complete)
+    paired = {REGULAR_DAY: replay(REGULAR_DAY, _market(REGULAR_CUTOFF - 40_000)), DAY: complete}
+    incomplete = {**paired, DAY: attempts}
+    assert compare(paired, incomplete)["screen"] == "REJECT_UNPRICED"
+    result = compare(incomplete, paired)
+    assert result["screen"] == "REJECT_UNPRICED"
+    arm = result["fresh"]
+    assert arm["round_trips"] == 1
+    assert arm["unpriced_dates"] == [DAY]
+    assert arm["break_even_bps_per_side"] is None
+    assert arm["daily"][REGULAR_DAY]["net_usd_by_bps_per_side"][3] > 0
+    row = arm["daily"][DAY]
+    assert row["unpriced"] == {
+        "symbol": "INTC",
+        "shares": 10 * side,
+        "entry_shares": 50 * side,
+        "entry_ms": now + 10_000,
+        "last_fill_ms": CUTOFF,
+    }
+    assert row["turnover_usd"] == 9000 + 0.10 * side
+    assert row["fees_usd"] == (0.10 if side == 1 else 0.12)
+    assert row["round_trips"] == 0
+    for key in ("net_usd_by_bps_per_side", "mid_move_usd", "gross_usd"):
+        assert row[key] is None
+        assert arm[f"mean_{key}"] is None
 
 
 @pytest.mark.parametrize(
@@ -222,7 +276,7 @@ def test_no_economic_claim_from_missing_or_unpaired_fills():
     assert compare({DAY: []}, {DAY: []})["screen"] == "INCONCLUSIVE_NO_FILLS"
     assert compare({DAY: replay(DAY, _market())}, {DAY: []})["screen"] == "INCONCLUSIVE_NO_CONTROL"
     with pytest.raises(ValueError):
-        compare({DAY: []}, {"2026-11-25": []})
+        compare({DAY: []}, {REGULAR_DAY: []})
 
 
 def test_more_dollars_than_the_control_is_insufficient_with_worse_turnover_economics():
@@ -234,7 +288,8 @@ def test_more_dollars_than_the_control_is_insufficient_with_worse_turnover_econo
     assert result["screen"] == "REJECT_DELAYED_LEADERS"
 
 
-def test_local_pack_keeps_idle_days_and_requires_explicit_holdout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_volume", [1000, 200])
+def test_local_pack_keeps_idle_days_and_requires_explicit_holdout(tmp_path, monkeypatch, exit_volume):
     quotes = [
         "symbol\tbucket_5s_utc\tfirst_bid\tfirst_ask\tlast_bid\tlast_ask\tlast_bid_sz\tlast_ask_sz\tmed_spread_bps\tcks_ofi_5s"
     ]
@@ -248,7 +303,7 @@ def test_local_pack_keeps_idle_days_and_requires_explicit_holdout(tmp_path, monk
         if day == "2026-12-02":
             _bar(tapes, "QQQ", now)
         if day == "2026-12-07":
-            _bar(tapes, "NVDA", now + 40_000, 100_010_000)
+            _bar(tapes, "NVDA", now + 40_000, 100_010_000, volume=exit_volume)
         for symbol, tape in tapes.items():
             for start, q in tape.quotes.items():
                 ts = datetime.fromtimestamp(start / 1000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -280,8 +335,14 @@ def test_local_pack_keeps_idle_days_and_requires_explicit_holdout(tmp_path, monk
     both = evaluate(tmp_path, include_holdout=True)
     assert both["development"] == dev["development"]
     assert list(both["holdout"]["fresh"]["daily"]) == ["2026-12-07"]
-    assert both["holdout"]["fresh"]["round_trips"] == 1
-    assert both["holdout"]["screen"] == "REJECT_SPREAD"
+    if exit_volume == 200:
+        assert both["holdout"]["fresh"]["round_trips"] == 0
+        assert both["holdout"]["screen"] == "REJECT_UNPRICED"
+        assert both["holdout"]["fresh"]["unpriced_dates"] == ["2026-12-07"]
+        assert both["holdout"]["fresh"]["mean_net_usd_by_bps_per_side"] is None
+    else:
+        assert both["holdout"]["fresh"]["round_trips"] == 1
+        assert both["holdout"]["screen"] == "REJECT_SPREAD"
     assert both["verdict"] == "REJECT"
     path.write_bytes(b"changed")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):

@@ -8,6 +8,8 @@ If a minute-old ETF shock works as well, this may just be a stock reversal.
 Submit at the signal touch. Leave one full 5s bucket for latency, then
 sample the next bucket's last price and size together. Start liquidating
 30s later. Missing liquidity delays liquidation, never cancels a position.
+Sessions are independent trials. Any residual at cutoff invalidates the
+arm's period P&L, even when the other days are profitable.
 This is an exchange-time simulation, not evidence of arrival or broker fills.
 """
 
@@ -88,6 +90,14 @@ class Attempt:
     order: Order
     fills: tuple[Fill, ...]
     missed: Literal["liquidity", "limit"] | None = None
+    unpriced_shares: int = 0
+
+
+class UnpricedExit(ValueError):
+    def __init__(self, day: str, attempts: list[Attempt]):
+        self.attempts = attempts
+        last = attempts[-1]
+        super().__init__(f"{day} {last.order.symbol}: {last.unpriced_shares} shares unpriced at flatten cutoff")
 
 
 def _mid(q: HftQuoteBucket5s) -> float:
@@ -174,7 +184,8 @@ def replay(day: str, tapes: dict[str, Tape], *, delayed: bool = False) -> list[A
         now += HOLD_MS
         while position:
             if now > cutoff:
-                raise ValueError(f"{day} {order.symbol}: {position} shares unpriced at flatten cutoff")
+                attempts.append(Attempt(order, tuple(fills), unpriced_shares=position))
+                raise UnpricedExit(day, attempts)
             exit_fill = _fill(tape, now, -position)
             if exit_fill:
                 fills.append(exit_fill)
@@ -186,10 +197,20 @@ def replay(day: str, tapes: dict[str, Tape], *, delayed: bool = False) -> list[A
 
 def economics(day: str, attempts: list[Attempt]) -> dict[str, Any]:
     """Attribute midpoint movement on the same filled shares. Only crossed prices enter cash flows."""
-    filled = [a.fills for a in attempts if a.fills]
-    if any(sum(f.shares for f in trade) for trade in filled):
-        raise ValueError(f"{day}: cannot score open inventory")
-    fills = [f for trade in filled for f in trade]
+    unpriced = None
+    for index, attempt in enumerate(attempts):
+        shares = sum(f.shares for f in attempt.fills)
+        if shares != attempt.unpriced_shares or (shares and index != len(attempts) - 1):
+            raise ValueError(f"{day}: cannot score open inventory")
+        if shares:
+            unpriced = {
+                "symbol": attempt.order.symbol,
+                "shares": shares,
+                "entry_ms": attempt.fills[0].at_ms,
+                "entry_shares": attempt.fills[0].shares,
+                "last_fill_ms": attempt.fills[-1].at_ms,
+            }
+    fills = [f for a in attempts for f in a.fills]
     sells = [f for f in fills if f.shares < 0]
     sold = sum(-f.shares * f.price_micros for f in sells)
     bought = sum(f.shares * f.price_micros for f in fills if f.shares > 0)
@@ -201,42 +222,47 @@ def economics(day: str, attempts: list[Attempt]) -> dict[str, Any]:
         sell_order_shares=[-f.shares for f in sells],
         total_shares_both_sides=sum(abs(f.shares) for f in fills),
     )["total_micros"]
-    holds = [trade[-1].at_ms - trade[0].at_ms for trade in filled]
+    holds = [a.fills[-1].at_ms - a.fills[0].at_ms for a in attempts if a.fills and not a.unpriced_shares]
+    net = None
+    if not unpriced:
+        net = {b: (sold - bought - fees - stress_cost_micros(turnover, b)) / MICROS_PER_DOLLAR for b in COSTS}
     return {
         "orders": len(attempts),
-        "round_trips": len(filled),
+        "round_trips": len(holds),
+        "unpriced": unpriced,
         "liquidity_misses": sum(a.missed == "liquidity" for a in attempts),
         "limit_misses": sum(a.missed == "limit" for a in attempts),
         "delayed_exits": sum(h > HOLD_MS for h in holds),
         "max_hold_seconds": max(holds, default=0) // 1000,
         "turnover_usd": turnover / MICROS_PER_DOLLAR,
-        "mid_move_usd": (sold - bought + crossing) / MICROS_PER_DOLLAR,
+        "mid_move_usd": None if unpriced else (sold - bought + crossing) / MICROS_PER_DOLLAR,
         "spread_paid_usd": crossing / MICROS_PER_DOLLAR,
-        "gross_usd": (sold - bought) / MICROS_PER_DOLLAR,
+        "gross_usd": None if unpriced else (sold - bought) / MICROS_PER_DOLLAR,
         "fees_usd": fees / MICROS_PER_DOLLAR,
-        "net_usd_by_bps_per_side": {
-            b: (sold - bought - fees - stress_cost_micros(turnover, b)) / MICROS_PER_DOLLAR for b in COSTS
-        },
+        "net_usd_by_bps_per_side": net,
     }
 
 
 def _summary(sessions: dict[str, list[Attempt]]) -> dict[str, Any]:
     daily = {day: economics(day, attempts) for day, attempts in sessions.items()}
-    means = {
-        f"mean_{key}": fmean(row[key] for row in daily.values())
-        for key in ("turnover_usd", "mid_move_usd", "spread_paid_usd", "gross_usd", "fees_usd")
-    }
-    turnover = means["mean_turnover_usd"]
-    after_fees = means["mean_gross_usd"] - means["mean_fees_usd"]
+    unpriced = [day for day, row in daily.items() if row["unpriced"]]
+    means = {}
+    for key in ("turnover_usd", "mid_move_usd", "spread_paid_usd", "gross_usd", "fees_usd"):
+        values = [row[key] for row in daily.values()]
+        means[f"mean_{key}"] = None if None in values else fmean(values)
+    net = break_even = None
+    if not unpriced:
+        net = {b: fmean(row["net_usd_by_bps_per_side"][b] for row in daily.values()) for b in COSTS}
+        if turnover := means["mean_turnover_usd"]:
+            break_even = (means["mean_gross_usd"] - means["mean_fees_usd"]) * BPS_SCALE / turnover
     return {
         **means,
         "daily": daily,
+        "unpriced_dates": unpriced,
         "orders": sum(row["orders"] for row in daily.values()),
         "round_trips": sum(row["round_trips"] for row in daily.values()),
-        "break_even_bps_per_side": after_fees * BPS_SCALE / turnover if turnover else None,
-        "mean_net_usd_by_bps_per_side": {
-            b: fmean(row["net_usd_by_bps_per_side"][b] for row in daily.values()) for b in COSTS
-        },
+        "break_even_bps_per_side": break_even,
+        "mean_net_usd_by_bps_per_side": net,
     }
 
 
@@ -245,6 +271,8 @@ def compare(fresh: dict[str, list[Attempt]], delayed: dict[str, list[Attempt]]) 
     if not fresh or fresh.keys() != delayed.keys():
         raise ValueError("Need matched, nonempty session calendars")
     signal, control = _summary(fresh), _summary(delayed)
+    if signal["unpriced_dates"] or control["unpriced_dates"]:
+        return {"screen": "REJECT_UNPRICED", "fresh": signal, "delayed_60s": control}
     stress = max(COSTS)
     net = signal["mean_net_usd_by_bps_per_side"][stress]
     if not signal["round_trips"]:
@@ -300,8 +328,11 @@ def evaluate(hft_dir: Path, *, include_holdout: bool = False) -> dict[str, Any]:
             if not _opening_coverage(day, tapes):
                 report["unavailable_dates"].append(day)
                 continue
-            fresh[day] = replay(day, tapes)
-            control[day] = replay(day, tapes, delayed=True)
+            for results, delayed in ((fresh, False), (control, True)):
+                try:
+                    results[day] = replay(day, tapes, delayed=delayed)
+                except UnpricedExit as error:
+                    results[day] = error.attempts
         report[split] = compare(fresh, control)
     screens = {report[split]["screen"] for split in periods}
     if any(s.startswith("REJECT_") for s in screens):
