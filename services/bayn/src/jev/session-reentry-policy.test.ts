@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
-import { type Fill, OrderSide } from '../execution/contracts'
+import { type Fill, OrderSide, OrderStatus } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import {
@@ -11,6 +11,8 @@ import {
   defaultSessionReentryPolicyHash,
   deriveSessionClosedRoundTrips,
   evaluateSessionReentryGate,
+  extractCanonicalSessionCarryFills,
+  hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
 } from './session-reentry-policy'
@@ -1078,6 +1080,268 @@ describe('session-reentry-policy', () => {
             { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-29T15:00:00.000Z' },
             { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 45 },
           ],
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('extracts overnight carry fills and replays losing/winning overnight closes across fee schedules', () => {
+    const priorFlatOpen = makeFill({
+      fillId: 'pf-open',
+      orderId: 'ord-pf-open',
+      symbol: 'AAPL',
+      side: OrderSide.Buy,
+      shares: '10',
+      priceMicros: '100000000',
+      occurredAt: '2026-09-29T15:00:00.000Z',
+    })
+    const priorFlatClose = makeFill({
+      fillId: 'pf-close',
+      orderId: 'ord-pf-close',
+      symbol: 'AAPL',
+      side: OrderSide.Sell,
+      shares: '10',
+      priceMicros: '105000000',
+      occurredAt: '2026-09-29T19:00:00.000Z',
+    })
+    const carryOpen = makeFill({
+      fillId: 'carry-open',
+      orderId: 'ord-carry-open',
+      symbol: 'SMH',
+      side: OrderSide.Buy,
+      shares: '100',
+      priceMicros: '250000000',
+      occurredAt: '2026-09-30T19:50:00.000Z',
+    })
+    const carryCloseLoss1 = makeFill({
+      fillId: 'carry-close-1',
+      orderId: 'ord-carry-close',
+      symbol: 'SMH',
+      side: OrderSide.Sell,
+      shares: '40',
+      priceMicros: '249000000',
+      occurredAt: '2026-10-01T14:00:00.000Z',
+    })
+    const carryCloseLoss2 = makeFill({
+      fillId: 'carry-close-2',
+      orderId: 'ord-carry-close',
+      symbol: 'SMH',
+      side: OrderSide.Sell,
+      shares: '60',
+      priceMicros: '248500000',
+      occurredAt: '2026-10-01T14:01:00.000Z',
+    })
+    const carry = Result.getOrThrow(
+      extractCanonicalSessionCarryFills({
+        fills: [priorFlatOpen, priorFlatClose, carryOpen, carryCloseLoss1, carryCloseLoss2],
+        sessionDate: '2026-10-01',
+        accountId: 'paper-account-1',
+        asOf: '2026-10-01T14:05:00.000Z',
+      }),
+    )
+    expect(carry.map((f) => f.fillId)).toEqual(['carry-open'])
+
+    // Direct replay and split priorSessionFills replay must agree and apply each leg's dated tariff.
+    // Open 2026-09-30: CAT 100*100 = 10_000.
+    // Close 2026-10-01 (Q4 TAF pause): sell notional = 40*249 + 60*248.5 = 24_870.00 USD;
+    // SEC ceil/half-up @ 0.206bps = 512_322 -> check dated model, CAT 10_000, TAF 0.
+    const sameOrderClose = makeFill({
+      fillId: 'carry-reopen-buy',
+      orderId: 'ord-reopen',
+      symbol: 'SMH',
+      side: OrderSide.Buy,
+      shares: '100',
+      priceMicros: '248600000',
+      occurredAt: '2026-10-01T14:02:00.000Z',
+    })
+    const fromCombined = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({
+        fills: [priorFlatOpen, priorFlatClose, carryOpen, carryCloseLoss1, carryCloseLoss2, sameOrderClose],
+        sessionDate: '2026-10-01',
+        accountId: 'paper-account-1',
+        asOf: '2026-10-01T14:05:00.000Z',
+      }),
+    )
+    const fromSplit = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({
+        fills: [carryCloseLoss1, carryCloseLoss2, sameOrderClose],
+        priorSessionFills: carry,
+        sessionDate: '2026-10-01',
+        accountId: 'paper-account-1',
+        asOf: '2026-10-01T14:05:00.000Z',
+      }),
+    )
+    expect(fromSplit).toEqual(fromCombined)
+    expect(fromSplit).toHaveLength(1)
+    expect(fromSplit[0]?.symbol).toBe('SMH')
+    expect(fromSplit[0]?.side).toBe('LONG')
+    expect(fromSplit[0]?.closedAt).toBe('2026-10-01T14:01:00.000Z')
+    expect(BigInt(fromSplit[0]!.netPnlMicros) < -130_000_000n).toBe(true)
+
+    const lossGateLong = evaluateSessionReentryGate({
+      symbol: 'SMH',
+      side: 'LONG',
+      evaluatedAt: '2026-10-01T14:05:00.000Z',
+      closedRoundTrips: fromSplit,
+    })
+    expect(lossGateLong).toMatchObject({ admitted: false, reason: 'PRIOR_CLOSE_NON_POSITIVE' })
+    const lossGateShort = evaluateSessionReentryGate({
+      symbol: 'SMH',
+      side: 'SHORT',
+      evaluatedAt: '2026-10-01T14:05:00.000Z',
+      closedRoundTrips: fromSplit,
+    })
+    expect(lossGateShort).toMatchObject({ admitted: false, reason: 'PRIOR_CLOSE_NON_POSITIVE' })
+
+    // Overnight winning LONG admits same-side LONG and blocks reverse-side SHORT.
+    const winCarryClose = makeFill({
+      fillId: 'carry-win-close',
+      orderId: 'ord-carry-win-close',
+      symbol: 'SMH',
+      side: OrderSide.Sell,
+      shares: '100',
+      priceMicros: '252000000',
+      occurredAt: '2026-10-01T14:01:00.000Z',
+    })
+    const winTrips = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({
+        fills: [winCarryClose],
+        priorSessionFills: carry,
+        sessionDate: '2026-10-01',
+        accountId: 'paper-account-1',
+        asOf: '2026-10-01T14:05:00.000Z',
+      }),
+    )
+    expect(winTrips).toHaveLength(1)
+    expect(winTrips[0]?.side).toBe('LONG')
+    expect(
+      evaluateSessionReentryGate({
+        symbol: 'SMH',
+        side: 'LONG',
+        evaluatedAt: '2026-10-01T14:05:00.000Z',
+        closedRoundTrips: winTrips,
+      }).admitted,
+    ).toBe(true)
+    expect(
+      evaluateSessionReentryGate({
+        symbol: 'SMH',
+        side: 'SHORT',
+        evaluatedAt: '2026-10-01T14:05:00.000Z',
+        closedRoundTrips: winTrips,
+      }),
+    ).toMatchObject({ admitted: false, reason: 'OPPOSITE_SIDE_REENTRY_BLOCKED' })
+  })
+
+  test('fails closed on zero proceeds, stale terminal order status, fill/order mismatch, and position divergence', () => {
+    // Sub-micro notional rounding to 0n (missing proceeds).
+    const zeroProceedsFill: Fill = {
+      schemaVersion: legacyFillSchemaVersion,
+      accountId: 'paper-account-1',
+      fillId: 'zero-proc-1',
+      brokerOrderId: 'ord-zero-proc',
+      clientOrderId: 'client-zero-proc',
+      symbol: 'NVDA',
+      side: OrderSide.Buy,
+      quantityAtoms: '1',
+      priceAtoms: '1',
+      feeMicros: '0',
+      occurredAt: '2026-12-29T15:00:00.000Z',
+    }
+    expect(
+      Result.isFailure(deriveSessionClosedRoundTrips({ fills: [zeroProceedsFill], sessionDate: '2026-12-29' })),
+    ).toBe(true)
+
+    // Stale terminal status (Filled / PartiallyFilled) with filledQuantityAtoms === '0'.
+    expect(hasPositiveFilledBrokerOrders([{ filledQuantityAtoms: '0', status: OrderStatus.Filled }])).toBe(true)
+    expect(hasPositiveFilledBrokerOrders([{ filledQuantityAtoms: '0', status: OrderStatus.PartiallyFilled }])).toBe(
+      true,
+    )
+    expect(hasPositiveFilledBrokerOrders([{ filledQuantityAtoms: '0', status: OrderStatus.Canceled }])).toBe(false)
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T15:10:00.000Z',
+          sessionFills: [],
+          brokerOrders: [{ brokerOrderId: 'ord-stale', filledQuantityAtoms: '0', status: OrderStatus.Filled }],
+        }),
+      ),
+    ).toBe(true)
+
+    // Replayed fill quantity exceeding brokerOrder.filledQuantityAtoms fails closed.
+    const open = makeFill({
+      fillId: 'mm-1',
+      orderId: 'ord-mm',
+      side: OrderSide.Buy,
+      shares: '10',
+      priceMicros: '100000000',
+      occurredAt: '2026-12-29T15:00:00.000Z',
+    })
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T15:10:00.000Z',
+          sessionFills: [open],
+          brokerOrders: [
+            {
+              brokerOrderId: 'ord-mm',
+              filledQuantityAtoms: (5n * 1_000_000_000n).toString(),
+              status: OrderStatus.Filled,
+            },
+          ],
+        }),
+      ),
+    ).toBe(true)
+
+    // Unclosed fill with flat expectedPositions (missing closing fill or excluded boundary close) fails closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T15:10:00.000Z',
+          sessionFills: [open],
+          expectedPositions: [],
+        }),
+      ),
+    ).toBe(true)
+
+    // Unmatched closing fill without carry open and flat expectedPositions fails closed.
+    const orphanClose = makeFill({
+      fillId: 'orphan-1',
+      orderId: 'ord-orphan',
+      side: OrderSide.Sell,
+      shares: '10',
+      priceMicros: '99000000',
+      occurredAt: '2026-12-29T15:05:00.000Z',
+    })
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T15:10:00.000Z',
+          sessionFills: [orphanClose],
+          expectedPositions: [],
+        }),
+      ),
+    ).toBe(true)
+
+    // Multi-partial exit missing the final closing partial fill with flat expectedPositions fails closed.
+    const partialClose = makeFill({
+      fillId: 'mm-close-1',
+      orderId: 'ord-mm-close',
+      side: OrderSide.Sell,
+      shares: '6',
+      priceMicros: '99000000',
+      occurredAt: '2026-12-29T15:05:00.000Z',
+    })
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T15:10:00.000Z',
+          sessionFills: [open, partialClose],
+          expectedPositions: [],
         }),
       ),
     ).toBe(true)

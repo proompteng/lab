@@ -8,10 +8,9 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCycle } from '../cycle/model'
 import { operationalError, type OperationalError } from '../errors'
-import type { Fill } from '../execution/contracts'
 import type { ExecutionSessionBinding } from '../execution-session'
 import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
-import type { SessionClosedRoundTrip, SessionReentryError } from '../jev/session-reentry-policy'
+import { pickSessionReentrySourceOptions, type SessionReentrySourceOptions } from '../jev/session-reentry-policy'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import type { JevContractError } from '../jev/contract'
@@ -44,7 +43,7 @@ import { equityClockSession } from '../equity-hours'
 import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions } from '../market-hours'
 import { withObservedStage } from '../telemetry'
 
-export interface EntryObservationContext {
+export interface EntryObservationContext extends SessionReentrySourceOptions {
   readonly strategy: StrategyRuntime
   readonly query: IntradaySnapshotQuery
   readonly observation: Parameters<typeof evaluateJevObservationFromSnapshot>[0]
@@ -53,9 +52,6 @@ export interface EntryObservationContext {
   readonly observedAt: string
   readonly admissionExpiresAt: number
   readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
   readonly hasEntryFeature?: NonNullable<IntradayMarketDataService['hasEntryFeature']>
   readonly loadSnapshot: (
     query: IntradaySnapshotQuery,
@@ -131,13 +127,7 @@ export const observeChartEntry = (
         admissionDeadlineAt: context.admissionExpiresAt,
         sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
         featureFlags,
-        ...(context.sessionClosedRoundTrips === undefined
-          ? {}
-          : { sessionClosedRoundTrips: context.sessionClosedRoundTrips }),
-        ...(context.sessionClosedRoundTripsError === undefined
-          ? {}
-          : { sessionClosedRoundTripsError: context.sessionClosedRoundTripsError }),
-        ...(context.sessionFills === undefined ? {} : { sessionFills: context.sessionFills }),
+        ...pickSessionReentrySourceOptions(context),
       },
       loadEligibility,
     ).pipe(
@@ -189,13 +179,7 @@ export const observeChartEntry = (
         strategy.definition.decide({
           market: evidence,
           featureFlags,
-          ...(context.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: context.sessionClosedRoundTrips }),
-          ...(context.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: context.sessionClosedRoundTripsError }),
-          ...(context.sessionFills === undefined ? {} : { sessionFills: context.sessionFills }),
+          ...pickSessionReentrySourceOptions(context),
         }),
       )
     }).pipe(

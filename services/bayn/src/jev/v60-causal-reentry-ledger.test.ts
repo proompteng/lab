@@ -683,4 +683,252 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     )
     expect(v59Signals.map((ctx) => ctx.order.symbol)).toContain(loser.symbol)
   })
+
+  test('overnight carry losing close blocks candidate selection before Jev inference and preserves cold replay', () => {
+    const probe = makeFixture({ minute: 90, shortAllowed: false })
+    const baselineOrders = Result.getOrThrow(xenonEntryOrdersWithFeatures(probe.owned.verified, { graceMinutes: 2 }))
+    const loser = baselineOrders[0]!.order
+    const openSide = loser.side === 'LONG' ? OrderSide.Buy : OrderSide.Sell
+    const closeSide = loser.side === 'LONG' ? OrderSide.Sell : OrderSide.Buy
+    const priorDate = '2026-09-03'
+    const carryFill = makeFill({
+      fillId: 'carry-int-open',
+      brokerOrderId: 'ord-carry-int-open',
+      accountId: probe.accountId,
+      symbol: loser.symbol,
+      side: openSide,
+      shares: '100',
+      priceMicros: loser.side === 'LONG' ? '100000000' : '102000000',
+      occurredAt: `${priorDate}T19:55:00.000Z`,
+    })
+    const todayClosePart1 = makeFill({
+      fillId: 'carry-int-close-1',
+      brokerOrderId: 'ord-carry-int-close',
+      accountId: probe.accountId,
+      symbol: loser.symbol,
+      side: closeSide,
+      shares: '40',
+      priceMicros: loser.side === 'LONG' ? '98500000' : '103500000',
+      occurredAt: minuteIso(40),
+    })
+    const todayClosePart2 = makeFill({
+      fillId: 'carry-int-close-2',
+      brokerOrderId: 'ord-carry-int-close',
+      accountId: probe.accountId,
+      symbol: loser.symbol,
+      side: closeSide,
+      shares: '60',
+      priceMicros: loser.side === 'LONG' ? '98200000' : '103800000',
+      occurredAt: minuteIso(41),
+    })
+    // Intervening winning round trip on a different symbol must not clear the losing symbol's block.
+    const otherSymbol = loser.symbol === 'AAPL' ? 'MSFT' : 'AAPL'
+    const interveningFills: readonly Fill[] = [
+      makeFill({
+        fillId: 'int-other-open',
+        brokerOrderId: 'ord-int-other-open',
+        accountId: probe.accountId,
+        symbol: otherSymbol,
+        side: OrderSide.Buy,
+        shares: '10',
+        priceMicros: '100000000',
+        occurredAt: minuteIso(50),
+      }),
+      makeFill({
+        fillId: 'int-other-close',
+        brokerOrderId: 'ord-int-other-close',
+        accountId: probe.accountId,
+        symbol: otherSymbol,
+        side: OrderSide.Sell,
+        shares: '10',
+        priceMicros: '102000000',
+        occurredAt: minuteIso(55),
+      }),
+    ]
+    const sessionFills = [todayClosePart1, todayClosePart2, ...interveningFills]
+    const sessionCarryFills = [carryFill]
+    const opts = { sessionFills, sessionCarryFills }
+
+    const fx = makeFixture({ minute: 90, shortAllowed: false })
+    const expiresAt = new Date(Date.parse(fx.observedAt) + fx.protocol.inferenceValidityMs).toISOString()
+    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(fx.owned, expiresAt, JevBatchPlanVersion.V8, opts))
+    const requestedSymbols = batch.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+    expect(requestedSymbols).not.toContain(loser.symbol)
+
+    const target = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: fx.observation.payload,
+          batchPlan: batch.plan,
+          batchResult: Result.getOrThrow(
+            makeJevBatchResult(batch.plan, {
+              schemaVersion: 'bayn.jev-batch-result.v1',
+              batchId: batch.plan.batchId,
+              completedAt: new Date(Date.parse(fx.observedAt) + 200).toISOString(),
+              candidates: batch.plan.candidates.map((candidate) => {
+                if (candidate.status === JevCandidatePlanStatus.Excluded) {
+                  return { symbol: candidate.symbol, status: JevCandidateResultStatus.Excluded as const }
+                }
+                const req = candidate.request
+                const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+                const response = makeV59Response(built.jevRequest as V59XenonJevRequest)
+                const startedMs = Date.parse(fx.observedAt)
+                const handoffMaterial = {
+                  schemaVersion: 'bayn.entry-handoff.v6' as const,
+                  requestId: req.requestId,
+                  inputHash: req.requestHash,
+                  visualRequestHash: built.chartHash,
+                  recordedAt: new Date(startedMs + 20).toISOString(),
+                  disposition: {
+                    status: 'READY' as const,
+                    jevRequest: built.jevRequest as V59XenonJevRequest,
+                    jevRequestHash: built.jevRequestHash,
+                  },
+                }
+                const handoff = {
+                  ...handoffMaterial,
+                  handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
+                }
+                const receipt = Result.getOrThrow(
+                  makeJevEvaluationReceipt(req, {
+                    schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+                    requestId: req.requestId,
+                    startedAt: new Date(startedMs + 10).toISOString(),
+                    completedAt: new Date(startedMs + 150).toISOString(),
+                    outcome: {
+                      status: JevOutcome.Completed,
+                      completion: {
+                        handoff,
+                        completedAt: new Date(startedMs + 140).toISOString(),
+                        jev: {
+                          status: 'RECEIVED' as const,
+                          inference: {
+                            requestHash: built.jevRequestHash,
+                            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+                            startedAt: new Date(startedMs + 30).toISOString(),
+                            completedAt: new Date(startedMs + 130).toISOString(),
+                            response,
+                          },
+                        },
+                      },
+                    },
+                  }),
+                )
+                const resolution = Result.getOrThrow(
+                  makeJevResolution(req, receipt, {
+                    schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+                    requestId: req.requestId,
+                    status: JevResolutionStatus.Recorded,
+                    receiptHash: receipt.receiptHash,
+                  }),
+                )
+                return {
+                  status: JevCandidateResultStatus.Resolved as const,
+                  symbol: candidate.symbol,
+                  requestId: req.requestId,
+                  receipt,
+                  resolution,
+                }
+              }),
+            }),
+          ),
+          decidedAt: new Date(Date.parse(fx.observedAt) + 200).toISOString(),
+        },
+        opts,
+      ),
+    )
+    expect(target.selectedSymbols).not.toContain(loser.symbol)
+    expect(target.sessionClosedRoundTrips?.some((t) => t.symbol === loser.symbol && BigInt(t.netPnlMicros) < 0n)).toBe(
+      true,
+    )
+    expect(
+      Result.isSuccess(
+        Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(target))),
+      ),
+    ).toBe(true)
+  })
+
+  test('same-quote exact-boundary retry and stale terminal order fail closed at candidate selection', () => {
+    const probe = makeFixture({ minute: 90, shortAllowed: false })
+    const loser = Result.getOrThrow(xenonEntryOrdersWithFeatures(probe.owned.verified, { graceMinutes: 2 }))[0]!.order
+    const exactBoundaryLoss = makeLossRoundTrip({
+      symbol: loser.symbol,
+      side: loser.side,
+      accountId: probe.accountId,
+      openedAt: minuteIso(70),
+      closedAt: probe.observedAt,
+      suffix: 'exact-retry',
+    })
+    const expiresAt = new Date(Date.parse(probe.observedAt) + probe.protocol.inferenceValidityMs).toISOString()
+
+    // With flat positions, excluding the closing fill at occurredAt === observedAt must FAIL CLOSED.
+    expect(
+      Result.isFailure(
+        prepareJevTradingSignalBatch(probe.owned, expiresAt, JevBatchPlanVersion.V8, {
+          sessionFills: exactBoundaryLoss,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        xenonEntryOrdersWithFeatures(probe.owned.verified, {
+          graceMinutes: 2,
+          sessionFills: exactBoundaryLoss,
+        }),
+      ),
+    ).toBe(true)
+
+    // Stale terminal Filled order with filledQuantityAtoms='0' is rejected by both decodeJevPortfolio
+    // and directly at xenonEntryOrdersWithFeatures before any Jev request.
+    const baseStaleFx = makeFixture({ minute: 90, shortAllowed: false })
+    const staleOrder: Order = {
+      ...makeFilledOrder('ord-stale-sel', loser.symbol, baseStaleFx.observedAt),
+      accountId: baseStaleFx.accountId,
+      intentId: 'd'.repeat(64),
+      filledQuantityAtoms: '0',
+      status: OrderStatus.Filled,
+    }
+    const staleBrokerStateBase = {
+      ...baseStaleFx.portfolio.brokerState,
+      orders: [staleOrder],
+      ordersObservedAt: baseStaleFx.observedAt,
+    }
+    const staleStateHash = Result.getOrThrow(reconciledStateHash(staleBrokerStateBase))
+    expect(
+      Result.isFailure(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          brokerState: {
+            ...staleBrokerStateBase,
+            reconciliation: {
+              ...staleBrokerStateBase.reconciliation,
+              expectedHash: staleStateHash,
+              observedHash: staleStateHash,
+              reconciledAt: baseStaleFx.observedAt,
+            },
+          },
+          concurrentDisjointPositions: true,
+        }),
+      ),
+    ).toBe(true)
+    const staleSignalResult = xenonEntryOrdersWithFeatures(
+      {
+        ...baseStaleFx.owned.verified,
+        portfolio: {
+          ...baseStaleFx.owned.verified.portfolio,
+          brokerState: {
+            ...baseStaleFx.owned.verified.portfolio.brokerState,
+            orders: [staleOrder],
+          },
+        },
+      },
+      { graceMinutes: 2, sessionFills: [] },
+    )
+    expect(Result.isFailure(staleSignalResult)).toBe(true)
+    if (Result.isFailure(staleSignalResult)) {
+      expect(staleSignalResult.failure.message).toContain('Stale terminal order status')
+    }
+  })
 })

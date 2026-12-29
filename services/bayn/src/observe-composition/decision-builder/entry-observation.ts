@@ -21,6 +21,7 @@ import {
   evaluateResolvedSessionReentryGate,
   hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
+  pickSessionReentrySourceOptions,
   resolveCausalSessionClosedRoundTrips,
 } from '../../jev/session-reentry-policy'
 import {
@@ -456,13 +457,11 @@ export const compileObserveStrategyDecision = <R>(
           cutoffAt: initialFacts.reconciliation.brokerState.reconciliation.reconciledAt,
           cutoffInclusive: true,
           feeModel: protocol.executionModel,
+          expectedPositions: initialFacts.reconciliation.brokerState.positions,
+          requireCompletePositionCoverage: true,
+          brokerOrders: initialFacts.reconciliation.brokerState.orders,
           ...(initialHasFilledOrders ? { requireSource: true } : {}),
-          ...(initialFacts.reconciliation.sessionFills === undefined
-            ? {}
-            : { sessionFills: initialFacts.reconciliation.sessionFills }),
-          ...(initialFacts.reconciliation.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: initialFacts.reconciliation.sessionClosedRoundTrips }),
+          ...pickSessionReentrySourceOptions(initialFacts.reconciliation),
         }),
       ).pipe(
         Effect.mapError((cause) =>
@@ -484,15 +483,7 @@ export const compileObserveStrategyDecision = <R>(
       observedAt: initialFacts.evaluatedAt,
       admissionExpiresAt,
       featureFlags,
-      ...(initialFacts.reconciliation.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: initialFacts.reconciliation.sessionClosedRoundTrips }),
-      ...(initialFacts.reconciliation.sessionClosedRoundTripsError === undefined
-        ? {}
-        : { sessionClosedRoundTripsError: initialFacts.reconciliation.sessionClosedRoundTripsError }),
-      ...(initialFacts.reconciliation.sessionFills === undefined
-        ? {}
-        : { sessionFills: initialFacts.reconciliation.sessionFills }),
+      ...pickSessionReentrySourceOptions(initialFacts.reconciliation),
       ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
       loadSnapshot,
     })
@@ -636,14 +627,11 @@ export const compileObserveStrategyDecision = <R>(
           cutoffAt: pricingAt,
           cutoffInclusive: true,
           feeModel: protocol.executionModel,
+          expectedPositions: reconciliation.brokerState.positions,
+          requireCompletePositionCoverage: true,
+          brokerOrders: reconciliation.brokerState.orders,
           ...(refreshedHasFilledOrders ? { requireSource: true } : {}),
-          ...(reconciliation.sessionFills === undefined ? {} : { sessionFills: reconciliation.sessionFills }),
-          ...(reconciliation.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: reconciliation.sessionClosedRoundTrips }),
-          ...(reconciliation.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: reconciliation.sessionClosedRoundTripsError }),
+          ...pickSessionReentrySourceOptions(reconciliation),
         }),
       ).pipe(
         Effect.mapError((cause) =>
