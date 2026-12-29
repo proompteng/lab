@@ -178,9 +178,7 @@ export const executionMandateExposureEnvelope = (
     const pendingEnvelope = pending.success
     const grossHeadroomMicros =
       facts.disjointEntry === true
-        ? nonNegative(
-            facts.maxGrossExposureMicros - currentReferenceGrossExposure - pendingEnvelope.openingGrossMicros,
-          )
+        ? nonNegative(facts.maxGrossExposureMicros - currentReferenceGrossExposure - pendingEnvelope.openingGrossMicros)
         : nonNegative(facts.maxGrossExposureMicros)
     const currentNet = currentSignedNetExposureMicros(facts)
     const longNetHeadroomMicros =
