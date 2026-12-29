@@ -12,6 +12,7 @@ import {
   type ExecutionSessionBinding,
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
+import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
 import { hasPostStopCooldownProtocol, isJevProtocolV59, isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
@@ -415,6 +416,8 @@ export const compileObserveStrategyDecision = <R>(
           ).pipe(Effect.flatMap(Effect.fail)),
         ),
       )
+    const featureFlags = yield* readBaynFeatureFlagsSnapshot
+    yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
     const { snapshot, decision } = yield* observeEntry({
       strategy: input.strategy,
       query,
@@ -423,6 +426,7 @@ export const compileObserveStrategyDecision = <R>(
       sessionDate: input.cycle.identity.executionSessionDate,
       observedAt: initialFacts.evaluatedAt,
       admissionExpiresAt,
+      featureFlags,
       ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
       loadSnapshot,
     })
@@ -588,7 +592,7 @@ export const compileObserveStrategyDecision = <R>(
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
       })
-    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot))
+    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
     if (pricingQuery !== undefined) {
       const evaluatedAtMs = Date.parse(evaluatedAt)
       for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
@@ -656,6 +660,7 @@ export const compileObserveStrategyDecision = <R>(
     return {
       compiled: {
         ...compiled,
+        featureFlags,
         decisionSnapshotBars: snapshot.bars,
         signalDate: input.cycle.identity.executionSessionDate,
       },
