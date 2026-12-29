@@ -199,10 +199,13 @@ const makeCalendar = () => {
   const date = Schema.decodeUnknownSync(IsoDateSchema)('2026-12-29')
   return Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
     Result.getOrThrow(
-      normalizeMarketCalendarResult([{ session_open: '0400', session_close: '2000', date, open: '09:30', close: '16:00' }], {
-        start: date,
-        end: date,
-      }),
+      normalizeMarketCalendarResult(
+        [{ session_open: '0400', session_close: '2000', date, open: '09:30', close: '16:00' }],
+        {
+          start: date,
+          end: date,
+        },
+      ),
     ),
   )
 }
@@ -210,7 +213,12 @@ const makeCalendar = () => {
 const makeBarSeries = (
   symbol: string,
   side: 'LONG' | 'SHORT',
-  barsSpec: readonly { readonly minuteOffset: number; readonly high: number; readonly low: number; readonly close: number }[],
+  barsSpec: readonly {
+    readonly minuteOffset: number
+    readonly high: number
+    readonly low: number
+    readonly close: number
+  }[],
 ) =>
   barsSpec.map((spec) => ({
     symbol,
@@ -231,7 +239,12 @@ const makeBarSeries = (
 const buildEndToEndFixture = (input: {
   readonly protocol: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV61Document
   readonly side: 'LONG' | 'SHORT'
-  readonly barsSpec: readonly { readonly minuteOffset: number; readonly high: number; readonly low: number; readonly close: number }[]
+  readonly barsSpec: readonly {
+    readonly minuteOffset: number
+    readonly high: number
+    readonly low: number
+    readonly close: number
+  }[]
   readonly quotePriceDollars: number
   readonly quoteEventAt?: string
   readonly protectionObservedAt?: string
@@ -271,7 +284,11 @@ const buildEndToEndFixture = (input: {
           positionSide: 'SHORT' as const,
           rule: 'source-anchored-complete-plan' as const,
           proposalId: '5'.repeat(64),
-          source: { setup: 'XENON_V2D' as const, tag: 'F1_DIR_SEMI' as const, targetBasis: 'PROTECTIVE_BRACKET' as const },
+          source: {
+            setup: 'XENON_V2D' as const,
+            tag: 'F1_DIR_SEMI' as const,
+            targetBasis: 'PROTECTIVE_BRACKET' as const,
+          },
           symbol,
           sourceStartAt: '2026-12-29T14:30:00.000Z',
           sourceEndAt: '2026-12-29T15:00:00.000Z',
@@ -283,7 +300,7 @@ const buildEndToEndFixture = (input: {
         },
         maximumQuantityAtoms: quantityAtoms,
         saleNetProceedsMicros: (shares * entry - 10_000n).toString(),
-        collateralMicros: (shares * entry * 3n / 2n).toString(),
+        collateralMicros: ((shares * entry * 3n) / 2n).toString(),
         estimatedStopPnlMicros: (-shares * (bracket.stopLimitPriceMicros - entry) - 10_000n).toString(),
         estimatedTargetPnlMicros: (shares * (entry - bracket.safetyTakeProfitPriceMicros) - 10_000n).toString(),
       }
@@ -293,7 +310,11 @@ const buildEndToEndFixture = (input: {
           schemaVersion: 'bayn.jev-strategy-exit-plan.v4' as const,
           rule: 'source-anchored-complete-plan' as const,
           proposalId: '5'.repeat(64),
-          source: { setup: 'XENON_V2D' as const, tag: 'F1_DIR_SEMI' as const, targetBasis: 'PROTECTIVE_BRACKET' as const },
+          source: {
+            setup: 'XENON_V2D' as const,
+            tag: 'F1_DIR_SEMI' as const,
+            targetBasis: 'PROTECTIVE_BRACKET' as const,
+          },
           symbol,
           sourceStartAt: '2026-12-29T14:30:00.000Z',
           sourceEndAt: '2026-12-29T15:00:00.000Z',
@@ -778,8 +799,18 @@ describe('bayn.jev.protocol.v61 identity preserves v59/v60 immutability', () => 
     expect(v61EquityPolicyHash).not.toBe(v60EquityPolicyHash)
     expect(v61EquityPolicy.profitLock.policyHash).toBe(closeTrail50SessionHoldDynamicExitPolicyHash)
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV61Document))).toBe(true)
-    expect(matchesQualifyingJevProtocolIdentity(candidateJevProtocolV61Document, candidateJevProtocolV61Identity.protocolHash)).toBe(true)
-    expect(matchesQualifyingJevProtocolIdentity(candidateJevProtocolV61Document, candidateJevProtocolV60Identity.protocolHash)).toBe(false)
+    expect(
+      matchesQualifyingJevProtocolIdentity(
+        candidateJevProtocolV61Document,
+        candidateJevProtocolV61Identity.protocolHash,
+      ),
+    ).toBe(true)
+    expect(
+      matchesQualifyingJevProtocolIdentity(
+        candidateJevProtocolV61Document,
+        candidateJevProtocolV60Identity.protocolHash,
+      ),
+    ).toBe(false)
     expect(isJevProtocolV60(candidateJevProtocolV61Document)).toBe(false)
     expect(isJevProtocolV61(candidateJevProtocolV61Document)).toBe(true)
     expect(isJevProtocolV60OrNewer(candidateJevProtocolV61Document)).toBe(true)
@@ -925,7 +956,9 @@ describe('end-to-end causal PAPER profit lock comparison (v60 vs v61)', () => {
       const reconciled = Result.getOrThrow(reconcileBe30(afterParent, v61Fix.group, command, [{ value: priorStop }]))
       expect(reconciled?.verifiedRatchet?.activeStopPriceMicros).toBe(expectedNewStop)
       expect(reconciled?.verifiedRatchet?.activeStopLimitPriceMicros).toBe(expectedNewLimit)
-      expect(reconciled?.verifiedRatchet?.profitLeg.limitPriceMicros).toBe(v61Fix.bracket.safetyTakeProfitPriceMicros!.toString())
+      expect(reconciled?.verifiedRatchet?.profitLeg.limitPriceMicros).toBe(
+        v61Fix.bracket.safetyTakeProfitPriceMicros!.toString(),
+      )
 
       // decidePositionProtection accepts the verified tightened stop without cancel/rearm churn.
       const protAction = decidePositionProtection({
@@ -1042,8 +1075,7 @@ describe('end-to-end causal PAPER profit lock comparison (v60 vs v61)', () => {
             : order.side === BrokerOrderSide.Sell
               ? OrderSide.Sell
               : OrderSide.Buy,
-          orderType:
-            order.orderType === BrokerOrderType.StopLimit ? OrderType.StopLimit : OrderType.Limit,
+          orderType: order.orderType === BrokerOrderType.StopLimit ? OrderType.StopLimit : OrderType.Limit,
           timeInForce: TimeInForce.Day,
           quantityAtoms: order.quantityAtoms ?? quantityAtoms,
           filledQuantityAtoms: order.filledQuantityAtoms,
@@ -1066,7 +1098,10 @@ describe('end-to-end causal PAPER profit lock comparison (v60 vs v61)', () => {
         toReceipt(replacementStop),
       ]
       for (const receipt of [rootReceipt, ...childReceipts]) {
-        expect(Result.getOrThrow(resolveExecutionOrderTerms(receipt.order.brokerOrderId, rootReceipt, childReceipts, plan))._tag).toBe('Bound')
+        expect(
+          Result.getOrThrow(resolveExecutionOrderTerms(receipt.order.brokerOrderId, rootReceipt, childReceipts, plan))
+            ._tag,
+        ).toBe('Bound')
       }
 
       // Causal reversal PnL comparison net of real calculateSessionFees:
@@ -1247,7 +1282,10 @@ describe('adverse cases and fail-closed safety invariants', () => {
 
       // Single-sided IEX stub quote while broker mark remains safely inside ratcheted stop -> HOLD native protection.
       expect(
-        armedNativeProtectionRequiresStopCancellation(makeTarget(expectedNewStop + (short ? -100_000n : 100_000n)), fix.exitPlan),
+        armedNativeProtectionRequiresStopCancellation(
+          makeTarget(expectedNewStop + (short ? -100_000n : 100_000n)),
+          fix.exitPlan,
+        ),
       ).toBe(false)
       // Dual-source gap-through (IEX quote + broker mark strictly past ratcheted stop-limit) -> CANCEL native protection.
       expect(armedNativeProtectionRequiresStopCancellation(makeTarget(gapPriceMicros), fix.exitPlan)).toBe(true)
@@ -1437,18 +1475,16 @@ describe('adverse cases and fail-closed safety invariants', () => {
       quotePriceDollars: 100.9,
     })
     const v60DirectErr = await Effect.runPromise(
-      v60Fix.program
-        .ratchetProtectionStopOrder!({
-          config: v61CloseTrail50Config,
-          parent: v60Fix.parentBrokerOrder,
-          expectedGroup: v60Fix.group,
-          positionQuantityAtoms: BigInt(quantityAtoms),
-          entryPriceMicros: entry,
-          peakFavorablePriceMicros: 101_000_000n,
-          observedAt: asOf,
-          openSymbolStopOrderCount: 1,
-        })
-        .pipe(Effect.result),
+      v60Fix.program.ratchetProtectionStopOrder!({
+        config: v61CloseTrail50Config,
+        parent: v60Fix.parentBrokerOrder,
+        expectedGroup: v60Fix.group,
+        positionQuantityAtoms: BigInt(quantityAtoms),
+        entryPriceMicros: entry,
+        peakFavorablePriceMicros: 101_000_000n,
+        observedAt: asOf,
+        openSymbolStopOrderCount: 1,
+      }).pipe(Effect.result),
     )
     expect(Result.isFailure(v60DirectErr)).toBe(true)
     if (Result.isFailure(v60DirectErr)) {
@@ -1478,19 +1514,17 @@ describe('adverse cases and fail-closed safety invariants', () => {
       quotePriceDollars: 100.9,
     })
     const mismatch = await Effect.runPromise(
-      v61Fix.program
-        .ratchetProtectionStopOrder!({
-          config: v61CloseTrail50Config,
-          be30: v52Cmd!,
-          parent: v61Fix.parentBrokerOrder,
-          expectedGroup: v61Fix.group,
-          positionQuantityAtoms: BigInt(quantityAtoms),
-          entryPriceMicros: entry,
-          peakFavorablePriceMicros: 101_000_000n,
-          observedAt: asOf,
-          openSymbolStopOrderCount: 1,
-        })
-        .pipe(Effect.result),
+      v61Fix.program.ratchetProtectionStopOrder!({
+        config: v61CloseTrail50Config,
+        be30: v52Cmd!,
+        parent: v61Fix.parentBrokerOrder,
+        expectedGroup: v61Fix.group,
+        positionQuantityAtoms: BigInt(quantityAtoms),
+        entryPriceMicros: entry,
+        peakFavorablePriceMicros: 101_000_000n,
+        observedAt: asOf,
+        openSymbolStopOrderCount: 1,
+      }).pipe(Effect.result),
     )
     expect(Result.isFailure(mismatch)).toBe(true)
 
@@ -1531,7 +1565,9 @@ describe('adverse cases and fail-closed safety invariants', () => {
         },
         mutationStore: mutationStoreFixture({}),
         writerFence: { transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect } as never,
-        riskPolicy: Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, candidateJevProtocolV61Document.universe)),
+        riskPolicy: Result.getOrThrow(
+          makeV8PaperExecutionRiskPolicy(accountId, candidateJevProtocolV61Document.universe),
+        ),
         verifyBrokerStateVersion: () => Effect.die('unused'),
         readFinalExecutionRiskContext: () => Effect.die('unused'),
         persistedCapitalGrants: { read: () => Effect.die('unused'), lockForSubmit: () => Effect.die('unused') },
@@ -1539,19 +1575,17 @@ describe('adverse cases and fail-closed safety invariants', () => {
       }),
     )
     const v52Rejected = await Effect.runPromise(
-      v52Program
-        .ratchetProtectionStopOrder!({
-          config: v61CloseTrail50Config,
-          be30: v61Cmd!,
-          parent: v61Fix.parentBrokerOrder,
-          expectedGroup: v61Fix.group,
-          positionQuantityAtoms: BigInt(quantityAtoms),
-          entryPriceMicros: entry,
-          peakFavorablePriceMicros: 101_000_000n,
-          observedAt: asOf,
-          openSymbolStopOrderCount: 1,
-        })
-        .pipe(Effect.result),
+      v52Program.ratchetProtectionStopOrder!({
+        config: v61CloseTrail50Config,
+        be30: v61Cmd!,
+        parent: v61Fix.parentBrokerOrder,
+        expectedGroup: v61Fix.group,
+        positionQuantityAtoms: BigInt(quantityAtoms),
+        entryPriceMicros: entry,
+        peakFavorablePriceMicros: 101_000_000n,
+        observedAt: asOf,
+        openSymbolStopOrderCount: 1,
+      }).pipe(Effect.result),
     )
     expect(Result.isFailure(v52Rejected)).toBe(true)
   })

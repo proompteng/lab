@@ -185,7 +185,10 @@ const planBe30 = (
   })
 
 export const makeBe30Command = (
-  basis: Omit<typeof Basis.Type, 'snapshot' | 'schemaVersion' | 'limitSlippageBps' | 'triggerBps' | 'ratchetKind' | 'trailBps'>,
+  basis: Omit<
+    typeof Basis.Type,
+    'snapshot' | 'schemaVersion' | 'limitSlippageBps' | 'triggerBps' | 'ratchetKind' | 'trailBps'
+  >,
   snapshot: DynamicExitSnapshot,
   limitSlippageBps: typeof be30LimitSlippageBps | typeof v51ProtectiveStopLimitSlippageBps = be30LimitSlippageBps,
   triggerBps:

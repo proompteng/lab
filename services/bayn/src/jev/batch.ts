@@ -549,7 +549,11 @@ const hashJevBatchQuestionSet = (
     if (protocols.some(usesXenonJevSystemOneFilter)) {
       const first = protocols[0]
       if (first === undefined) return yield* invalid('Jev batch has no Xenon protocol')
-      if (!protocols.every((protocol) => usesXenonJevSystemOneFilter(protocol) && protocol.schemaVersion === first.schemaVersion))
+      if (
+        !protocols.every(
+          (protocol) => usesXenonJevSystemOneFilter(protocol) && protocol.schemaVersion === first.schemaVersion,
+        )
+      )
         return yield* invalid('Jev batch mixes Xenon question sets')
       return isJevProtocolV60OrNewer(first) ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
     }
