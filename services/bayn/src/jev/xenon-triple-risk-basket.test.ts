@@ -37,11 +37,11 @@ import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import type { SessionStoppedSide } from './session-stop-cooldown'
-import { prepareJevTradingSignalBatch } from './trading-signals'
+import { prepareJevTradingSignalBatch, reproduceJevTradingSignalBatch } from './trading-signals'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
-import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { lintV59XenonJevRequest, type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from './xenon-signals'
 
 const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
@@ -383,17 +383,12 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
 
 const buildBatchResultForFixture = async (
   fixture: ReturnType<typeof makeScaleFixture>,
-  riskMultiplier: 1 | 3,
+  featureFlags: BaynFeatureFlags = defaultBaynFeatureFlags,
   vetoSymbols: ReadonlySet<string> = new Set(),
 ) => {
   const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
   const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(
-      fixture.owned,
-      expiresAt,
-      JevBatchPlanVersion.V8,
-      riskMultiplier === 3 ? { featureFlags: TRIPLE_RISK_FLAGS } : undefined,
-    ),
+    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
   )
   const { plan } = prepared
   const startedMs = Date.parse(fixture.observedAt)
@@ -589,7 +584,6 @@ const executeBasketSequentially = async (input: {
   }
 }) => {
   const flags = input.featureFlags ?? TRIPLE_RISK_FLAGS
-  const multiplier: 1 | 3 = flags.xenonTripleRisk ? 3 : 1
   const trackCash = input.trackCash ?? false
   let equityMicros = BigInt(input.baseOptions.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS)
   let cashMicros = BigInt(input.baseOptions.cashMicros ?? equityMicros.toString())
@@ -608,7 +602,7 @@ const executeBasketSequentially = async (input: {
       heldPositions,
       xenonFilledSymbols: filledSymbols,
     })
-    const batch = await buildBatchResultForFixture(fixture, multiplier, input.vetoSymbols)
+    const batch = await buildBatchResultForFixture(fixture, flags, input.vetoSymbols)
     const target = Result.getOrThrow(
       decideJevEntry(
         {
@@ -707,6 +701,60 @@ const plannedEnters = (fixture: ReturnType<typeof makeScaleFixture>): readonly X
 const ratioDiff = (a: number, b: number) => Math.abs(a - b)
 
 describe('Xenon v60 3x proportional basket funding', () => {
+  test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {
+    const baseOptions = { minute: 60, shortAllowed: false }
+    const fixture = makeScaleFixture(baseOptions)
+    const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
+    const featureFlags = { ...TRIPLE_RISK_FLAGS, xenonObservedRanking: true }
+    const options = { featureFlags, sessionFills: [] }
+    const { plan } = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, options),
+    )
+    const requested = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(requested.length).toBeGreaterThan(0)
+    for (const candidate of requested) {
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(candidate.request.request))
+      expect(built.jevRequest.state).toMatchObject({
+        candidate: {
+          observedMarket: {
+            minuteBars: 'COMPLETE',
+            closeVsFiveMinuteVwap: 'UNAVAILABLE',
+            closeVsBollingerBands: 'UNAVAILABLE',
+            fastVsSlowEma: 'UNAVAILABLE',
+            macdVsSignal: 'UNAVAILABLE',
+          },
+        },
+      })
+      expect(lintV59XenonJevRequest(built.jevRequest)).toEqual([])
+    }
+    const replay = (flags: BaynFeatureFlags) =>
+      reproduceJevTradingSignalBatch(structuredClone(fixture.observation.payload), structuredClone(plan), {
+        ...options,
+        featureFlags: flags,
+      })
+    expect(Result.getOrThrow(replay(featureFlags)).batchId).toBe(plan.batchId)
+    expect(Result.isFailure(replay(TRIPLE_RISK_FLAGS))).toBe(true)
+    const scaled = await executeBasketSequentially({ baseOptions, featureFlags, maxLegs: 1 })
+    const normal = await executeBasketSequentially({
+      baseOptions,
+      featureFlags: { ...featureFlags, xenonTripleRisk: false },
+      maxLegs: 1,
+    })
+    expect(scaled.executed).toHaveLength(1)
+    expect(normal.executed).toHaveLength(1)
+    const first = scaled.executed[0]!
+    const control = normal.executed[0]!
+    expect(first.symbol).toBe(control.symbol)
+    expect(first.shares).toBeGreaterThanOrEqual(3n * control.shares - 2n)
+    expect(first.shares).toBeLessThanOrEqual(3n * control.shares + 2n)
+    const decision = first.doc.strategyDecision
+    expect(decision !== undefined && 'featureFlags' in decision && decision.featureFlags).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonObservedRanking: true,
+      xenonTripleRisk: true,
+    })
+  })
+
   test('V8 paper risk policy constants match exact exposure ceilings', () => {
     const policy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy('acc-1', v52CandidateSymbols))
     expect(policy.maxGrossExposureMicros).toBe(V8_MAX_GROSS_AND_NET_MICROS.toString())
@@ -981,7 +1029,7 @@ describe('Xenon v60 3x proportional basket funding', () => {
       protocolDocument: candidateJevProtocolV59Document,
     }
     const v59Fixture = makeScaleFixture(v59Opts)
-    const v59BatchOff = await buildBatchResultForFixture(v59Fixture, 1)
+    const v59BatchOff = await buildBatchResultForFixture(v59Fixture)
     const v59TargetOff = Result.getOrThrow(
       decideJevEntry(
         {
@@ -1012,7 +1060,7 @@ describe('Xenon v60 3x proportional basket funding', () => {
     )
 
     const v60Fixture = makeScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
-    const v60Batch1x = await buildBatchResultForFixture(v60Fixture, 1)
+    const v60Batch1x = await buildBatchResultForFixture(v60Fixture)
     const v60Default = Result.getOrThrow(
       decideJevEntry({
         observation: v60Fixture.observation.payload,
