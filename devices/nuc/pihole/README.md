@@ -17,8 +17,11 @@ Desired state:
 - UFW allows DNS (`53/tcp` and `53/udp`) on `tailscale0`.
 - UFW also permits DNS on `eno1` from `100.100.244.128/25` to `100.100.244.148`.
 - Tailscale uses `nodivert`; `galactic-dns-firewall.service` installs explicit IPv4/IPv6 input, forwarding, and NAT
-  hooks. Only provider-LAN DNS to this NUC bypasses the CGNAT drop rule. All other traffic retains the existing
-  Tailscale chains and UFW rules. The service restores hooks after boot or a Tailscale service restart.
+  hooks. The provider LAN overlaps Tailscale's CGNAT range. On `eno1`, the NUC accepts provider-LAN DNS and
+  returns established TCP replies from the Turin (`100.100.244.190`) and Altra (`100.100.244.142`) Kubernetes
+  APIs to normal UFW processing before the CGNAT drop. Conntrack must match a connection that
+  `100.100.244.148` initiated to that same worker on port 6443. This lets the NUC pull installers over Ethernet.
+  New inbound connections still traverse the Tailscale chains. The service restores hooks after boot or a restart.
   It is also enabled under `tailscaled.service.wants`, so a later Tailscale activation starts the hook service again
   after an unexpected stop; `BindsTo` removes the hooks while Tailscale is inactive.
   The hooks survive UFW reloads independently. Do not bind the hook service's lifecycle to `ufw.service`: a
@@ -44,8 +47,10 @@ Files:
   registry, and Kubernetes A-record answers, plus NXDOMAIN for absent tailnet A/AAAA names. It also installs the
   resolver-owner drop-in for the next Tailscale start. Failure restores both files. It preserves the existing
   Pi-hole settings, DHCP leases, credentials, databases, and Tailscale preferences.
-- `apply-dns-firewall.sh --check` verifies the NUC identity and current Tailscale chains. Its `--apply` mode backs up
-  the firewall state, installs the service, and changes only Tailscale's netfilter mode to `nodivert`. It preserves
+- `apply-dns-firewall.sh --check` verifies the NUC identity, current Tailscale chains and proposed rules with
+  `iptables-restore --test` and `ip6tables-restore --test`. Its `--apply` mode backs up the firewall state,
+  installs the service, and sets Tailscale's netfilter mode to `nodivert`. If the same unit is already active in
+  that mode, the helper updates its chains in place without stopping the service. It preserves
   the existing Tailscale chains through separately named hooks that Tailscale does not remove or reposition.
   On failure it restores the previous mode and helper/service files.
 
