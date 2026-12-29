@@ -87,6 +87,8 @@ export interface JevProtocolPolicyProfiles {
   readonly executionRiskParity: JevExecutionRiskParityProfile
 }
 
+export type JevExecutionRiskEnvelope = 'standard' | 'v7' | 'v8'
+
 export interface JevProtocolDescriptor {
   readonly schemaVersion: JevProtocolVersion
   readonly versionNumber: number
@@ -94,6 +96,7 @@ export interface JevProtocolDescriptor {
   readonly sessionSchedule: JevSessionSchedule
   readonly qualifyingForLiveAdmission: boolean
   readonly sandboxOnly: boolean
+  readonly executionRiskEnvelope: JevExecutionRiskEnvelope
   readonly modelGeneration: JevModelGeneration
   readonly positionPolicy: 'long-only' | 'equity-long-short'
   readonly questionPolicyKind: JevQuestionPolicyKind
@@ -166,6 +169,7 @@ const v40Descriptor = freezeDescriptor({
   sessionSchedule: 'CONTINUOUS',
   qualifyingForLiveAdmission: false,
   sandboxOnly: false,
+  executionRiskEnvelope: 'standard',
   modelGeneration: 'jev-1.15',
   positionPolicy: 'long-only',
   questionPolicyKind: 'entry',
@@ -401,6 +405,7 @@ const v56Descriptor = freezeDescriptor({
   schemaVersion: 'bayn.jev.protocol.v56',
   versionNumber: 56,
   sandboxOnly: true,
+  executionRiskEnvelope: 'v7',
   equityPolicyProfile: 'v56',
   decisionDelaySeconds: 1,
   exactGrossWeight: 2.5,
@@ -519,6 +524,11 @@ export const jevProtocolDescriptor = (protocol: {
   readonly schemaVersion: string
 }): JevProtocolDescriptor | undefined =>
   isRegisteredJevProtocolVersion(protocol.schemaVersion) ? jevProtocolRegistry[protocol.schemaVersion] : undefined
+
+export const jevProtocolExecutionRiskEnvelope = (protocol?: {
+  readonly schemaVersion: string
+}): JevExecutionRiskEnvelope =>
+  protocol === undefined ? 'standard' : (jevProtocolDescriptor(protocol)?.executionRiskEnvelope ?? 'standard')
 
 export const jevProtocolSessionSchedule = (protocol: {
   readonly schemaVersion: string
