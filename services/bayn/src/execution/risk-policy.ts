@@ -3,10 +3,16 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 
 import { BrokerEnvironment } from '../broker/identity'
-import { BrokerMode, PolicySchema, executionRiskPolicySchemaVersion } from '../risk'
+import { BrokerMode, PolicySchema, V8LeveragedPaperRiskPolicySchema, executionRiskPolicySchemaVersion } from '../risk'
 import { strictParseOptions } from '../schemas'
 import { OrderType, TimeInForce } from './contracts'
-import { jevProtocolDescriptor } from '../jev/protocol-registry'
+import {
+  V8_PAPER_PROTOCOL_SCHEMA_VERSION,
+  jevProtocolDescriptor,
+  jevProtocolExecutionRiskEnvelope,
+  type JevExecutionRiskEnvelope,
+  type JevProtocolDescriptor,
+} from '../jev/protocol-registry'
 import { OperationalError, operationalError } from '../errors'
 import { strategyTradingProtocol, type StrategyRuntime } from '../strategy'
 
@@ -123,8 +129,44 @@ export const makeV7PaperExecutionRiskPolicy = (accountId: string, allowedSymbols
     maxAdverseSlippageBps: pureEtfEntryCollarBps,
   })
 
-export const makeBuildContractRiskPolicy = (symbols: readonly string[]) =>
-  makeV7PaperExecutionRiskPolicy('build-contract', symbols)
+/** Approved 3× leveraged paper policy (`V8_3X_PAPER`, Sandbox only). */
+export const makeV8PaperExecutionRiskPolicy = (accountId: string, allowedSymbols: readonly string[]) =>
+  Schema.decodeUnknownResult(
+    V8LeveragedPaperRiskPolicySchema,
+    strictParseOptions,
+  )({
+    schemaVersion: 'bayn.execution-risk-policy.v8',
+    accountId,
+    brokerMode: BrokerMode.Execution,
+    allowedSymbols: [...allowedSymbols].sort(),
+    allowedOrderTypes: [OrderType.Limit, OrderType.StopLimit],
+    allowedTimeInForce: [TimeInForce.Day, TimeInForce.GoodUntilCanceled, TimeInForce.ImmediateOrCancel],
+    maxOpenOrders: allowedSymbols.length,
+    ...observeRiskLimits,
+    maxOrderNotionalMicros: dollarsToMicros(139_358n),
+    maxSymbolExposureMicros: dollarsToMicros(139_358n),
+    maxGrossExposureMicros: dollarsToMicros(278_717n),
+    maxNetExposureMicros: dollarsToMicros(278_717n),
+    maxDailyTradedNotionalMicros: null,
+    maxDailyLossMicros: dollarsToMicros(12_000n),
+    // Official peakEquityQuery $100,080.975 - last settled equity $93,514.66 = $6,566.315 incurred
+    // + 3 * $3,433.685 remaining headroom = $16,867.37 (not a peak reset).
+    maxDrawdownMicros: '16867370000',
+    maxAdverseSlippageBps: pureEtfEntryCollarBps,
+  })
+
+export const makeBuildContractRiskPolicyForEnvelope = (
+  symbols: readonly string[],
+  envelope: JevExecutionRiskEnvelope,
+) =>
+  envelope === 'v8'
+    ? makeV8PaperExecutionRiskPolicy('build-contract', symbols)
+    : makeV7PaperExecutionRiskPolicy('build-contract', symbols)
+
+export const makeBuildContractRiskPolicy = (
+  symbols: readonly string[],
+  protocol?: { readonly schemaVersion: string },
+) => makeBuildContractRiskPolicyForEnvelope(symbols, jevProtocolExecutionRiskEnvelope(protocol))
 
 export const approvedExecutionRiskPolicyHashes = (accountId: string, allowedSymbols: readonly string[]) =>
   Result.all(
@@ -134,6 +176,7 @@ export const approvedExecutionRiskPolicyHashes = (accountId: string, allowedSymb
       makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox, true),
       makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Live, true),
       makeV7PaperExecutionRiskPolicy(accountId, allowedSymbols),
+      makeV8PaperExecutionRiskPolicy(accountId, allowedSymbols),
       retainedUncappedPaperRiskPolicy(accountId, allowedSymbols),
       retainedPaperRiskPolicy(accountId, allowedSymbols),
     ].map((policy) => Result.flatMap(policy, canonicalHashV1Result)),
@@ -145,9 +188,24 @@ export const resolveExecutionRiskPolicy = (
   brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
   riskPolicyHash?: string,
   pureEtf = false,
-  leveragedV7 = false,
+  sandboxEnvelope: JevExecutionRiskEnvelope = 'standard',
 ) =>
   Result.gen(function* () {
+    if (sandboxEnvelope === 'v8') {
+      if (brokerEnvironment === BrokerEnvironment.Sandbox) {
+        const v8Policy = yield* makeV8PaperExecutionRiskPolicy(accountId, symbols)
+        if (riskPolicyHash === undefined || riskPolicyHash === (yield* canonicalHashV1Result(v8Policy)))
+          return v8Policy
+      }
+      return yield* Result.fail(
+        operationalError({
+          component: 'strategy',
+          operation: 'risk-policy',
+          message: 'bound execution risk policy is not approved for this broker environment',
+        }),
+      )
+    }
+    const leveragedV7 = sandboxEnvelope === 'v7'
     if (brokerEnvironment === BrokerEnvironment.Sandbox && (leveragedV7 || riskPolicyHash !== undefined)) {
       const v7Policy = yield* makeV7PaperExecutionRiskPolicy(accountId, symbols)
       if ((leveragedV7 && riskPolicyHash === undefined) || riskPolicyHash === (yield* canonicalHashV1Result(v7Policy)))
@@ -188,14 +246,26 @@ export const resolveExecutionRiskPolicy = (
     ),
   )
 
-export const strategyExecutionRiskPolicy = (
+export const strategyExecutionRiskPolicyForDescriptor = (
   accountId: string,
-  strategy: StrategyRuntime,
+  symbols: readonly string[],
+  descriptor: JevProtocolDescriptor | undefined,
   brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
   riskPolicyHash?: string,
+  schemaVersion?: string,
 ) => {
-  const schemaVersion = strategy.definition.parameters.schemaVersion
-  const descriptor = jevProtocolDescriptor({ schemaVersion })
+  const envelope: JevExecutionRiskEnvelope =
+    schemaVersion === V8_PAPER_PROTOCOL_SCHEMA_VERSION
+      ? 'v8'
+      : (descriptor?.executionRiskEnvelope ?? 'standard')
+  if (envelope === 'v8' && descriptor !== undefined && descriptor.sandboxOnly !== true)
+    return Result.fail(
+      operationalError({
+        component: 'strategy',
+        operation: 'risk-policy',
+        message: 'V8 paper execution risk policy requires a sandbox-only protocol',
+      }),
+    )
   if (descriptor?.capabilities.xenon === true && brokerEnvironment !== BrokerEnvironment.Sandbox)
     return Result.fail(
       operationalError({
@@ -204,13 +274,39 @@ export const strategyExecutionRiskPolicy = (
         message: 'Xenon v2d requires the sandbox broker environment',
       }),
     )
+  if (envelope === 'v8' && brokerEnvironment !== BrokerEnvironment.Sandbox)
+    return Result.fail(
+      operationalError({
+        component: 'strategy',
+        operation: 'risk-policy',
+        message: 'V8 paper execution risk policy requires the sandbox broker environment',
+      }),
+    )
   return resolveExecutionRiskPolicy(
     accountId,
-    strategyTradingProtocol(strategy).universe,
+    symbols,
     brokerEnvironment,
     riskPolicyHash,
     schemaVersion === 'bayn.intraday-alpha-policy.v3' ||
       (descriptor !== undefined && descriptor.maximumPositions === 4 && !descriptor.capabilities.xenon),
-    descriptor?.sandboxOnly === true,
+    envelope,
+  )
+}
+
+export const strategyExecutionRiskPolicy = (
+  accountId: string,
+  strategy: StrategyRuntime,
+  brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
+  riskPolicyHash?: string,
+) => {
+  const schemaVersion = strategy.definition.parameters.schemaVersion
+  const descriptor = jevProtocolDescriptor({ schemaVersion })
+  return strategyExecutionRiskPolicyForDescriptor(
+    accountId,
+    strategyTradingProtocol(strategy).universe,
+    descriptor,
+    brokerEnvironment,
+    riskPolicyHash,
+    schemaVersion,
   )
 }
