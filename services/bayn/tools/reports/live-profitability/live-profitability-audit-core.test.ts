@@ -1764,3 +1764,43 @@ test('decodes legacy AuditInput shadow fields and strips them from emitted Audit
   expect('p2SingleLegShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
   expect('realizedPairShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
 })
+
+test('builds xenonAttribution and skipAttribution for a skip-only JEV_V60 session', () => {
+  const day = '2026-12-29'
+  const ts = (hhmm: string) => `${day}T${hhmm}:00.000Z`
+  const audit = analyzeProfitability(
+    wrap({
+      ...session,
+      date: day,
+      dayStartAt: ts('05:00'),
+      asOf: ts('21:10'),
+      calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+      controller: [pass(ts('15:00'))],
+      entries: [],
+      orders: [],
+      fills: [],
+      market: { bars: [], quotes: [] },
+      skippedEntries: [
+        {
+          id: 'skip-v60-1',
+          sleeve: 'JEV_V60',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          xenonTag: 'P2_MID_SEMI',
+          reason: EntrySkipReason.InsufficientHeadroom,
+          plannedNotionalMicros: '45000000000',
+          barCloseAt: ts('15:00'),
+          decidedAt: ts('15:00'),
+          detail: 'Portfolio position or open-risk capacity reached',
+        },
+      ],
+    }),
+  )
+  const s = audit.sessions[0]!
+  expect(s.skipAttribution).toMatchObject({
+    totalSkipped: 1,
+    byReason: { [EntrySkipReason.InsufficientHeadroom]: 1 },
+  })
+  expect(s.xenonAttribution).toBeDefined()
+  expect(s.xenonAttribution?.byPhase.rolling.entries).toBe(0)
+})
