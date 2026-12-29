@@ -31,6 +31,7 @@ import {
   protectedEntrySellPriceFloors,
   protectedEntryShortEligibility,
 } from '../../strategy/runtime-decision'
+import { constrainAllocationCapitalByBracketRisk } from './bracket-risk-sizing'
 import type { ReplayEntrySizingControl } from '../../target-planner/entry-sizing-control'
 import type { ReplayFreshAnchorControl, ReplayFreshAnchorEvaluation } from '../../target-planner/fresh-anchor-control'
 import {
@@ -362,6 +363,27 @@ export function buildCompiledCycleDecision<R>(
         })
       }
     }
+    const entryDecision = compiled.decision
+    const allTradeAnchored =
+      isProtectedEntryTarget(entryDecision) &&
+      entryDecision.selectedSymbols.length > 0 &&
+      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
+    const entryLimitSlippageBps =
+      requirements.documentMode === Authority.Execution
+        ? isIntradayAlphaTarget(entryDecision)
+          ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
+          : allTradeAnchored
+            ? 0
+            : isProtectedEntryTarget(entryDecision)
+              ? Math.min(
+                  input.policy.maxAdverseSlippageBps,
+                  ...entryDecision.selectedSymbols.map(
+                    (symbol) =>
+                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+                  ),
+                )
+              : input.policy.maxAdverseSlippageBps
+        : 0
     const weightValues = Object.values(planningTargetWeights)
     const maxAbsPlanningWeight = weightValues.reduce((max, weight) => Math.max(max, Math.abs(weight)), 0)
     const grossPlanningWeight = weightValues.reduce((sum, weight) => sum + Math.abs(weight), 0)
@@ -377,6 +399,56 @@ export function buildCompiledCycleDecision<R>(
             }
           })()
         : {}
+    if (
+      requirements.authorityRequirement === Authority.Execution &&
+      !hasExternalPosition &&
+      input.strategy.definition.name === 'jev' &&
+      isProtectedEntryTarget(entryDecision) &&
+      entryDecision.selectedSymbols.length > 0 &&
+      allocationCapitalMicros !== undefined &&
+      allocationCapitalMicros > 0n &&
+      isQuoteBoundExecutionModel(input.executionModel) &&
+      compiled.bidPriceMicros !== undefined &&
+      compiled.askPriceMicros !== undefined &&
+      compiled.maximumBuyQuantityAtoms !== undefined &&
+      compiled.maximumSellQuantityAtoms !== undefined
+    ) {
+      const bracketSizedCapital = constrainAllocationCapitalByBracketRisk({
+        allocationCapitalMicros,
+        equityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
+        protocolSchemaVersion: input.strategy.definition.parameters.schemaVersion,
+        maxDailyLossMicros: input.policy.maxDailyLossMicros,
+        maxDrawdownMicros: input.policy.maxDrawdownMicros,
+        reconciliation: facts.reconciliation,
+        entryDecision,
+        planningTargetWeights,
+        bidPriceMicros: compiled.bidPriceMicros,
+        askPriceMicros: compiled.askPriceMicros,
+        maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
+        maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+        entryLimitSlippageBps,
+        precision: {
+          quantityIncrementAtoms: input.executionModel.precision.quantityIncrementAtoms,
+          priceIncrementMicros: input.executionModel.precision.priceIncrementMicros,
+          minimumBuyNotionalMicros: input.executionModel.precision.minimumBuyNotionalMicros,
+        },
+        ...(leveragedBounds.maximumSymbolWeight === undefined
+          ? {}
+          : { maximumSymbolWeight: leveragedBounds.maximumSymbolWeight }),
+      })
+      if (Result.isFailure(bracketSizedCapital)) {
+        return yield* new ObserveDecisionAwaitingSignal({
+          message: bracketSizedCapital.failure,
+          observedAt: facts.evaluatedAt,
+          submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+          readiness: {
+            reason: DecisionReadinessReason.AccountProtection,
+            message: bracketSizedCapital.failure,
+          },
+        })
+      }
+      allocationCapitalMicros = bracketSizedCapital.success
+    }
     const plannerPreparation = yield* Effect.fromResult(
       prepareObservePlanner(input, facts, compiled, {
         targetWeights: planningTargetWeights,
@@ -398,7 +470,6 @@ export function buildCompiledCycleDecision<R>(
         compositionFailure('cycle-binding', 'decision has no immutable market-data snapshot binding'),
       )
     }
-    const entryDecision = compiled.decision
     if (isMiddayAlphaTarget(entryDecision) && !isBalancedMiddayBasket(targetPlan, entryDecision.selectedSymbols)) {
       const message = 'Executable midday basket exceeds whole-share notional imbalance'
       return yield* new ObserveDecisionAwaitingSignal({
@@ -408,26 +479,6 @@ export function buildCompiledCycleDecision<R>(
         readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
       })
     }
-    const allTradeAnchored =
-      isProtectedEntryTarget(entryDecision) &&
-      entryDecision.selectedSymbols.length > 0 &&
-      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
-    const entryLimitSlippageBps =
-      requirements.documentMode === Authority.Execution
-        ? isIntradayAlphaTarget(entryDecision)
-          ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : allTradeAnchored
-            ? 0
-            : isProtectedEntryTarget(entryDecision)
-              ? Math.min(
-                  input.policy.maxAdverseSlippageBps,
-                  ...entryDecision.selectedSymbols.map(
-                    (symbol) =>
-                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
-                  ),
-                )
-              : input.policy.maxAdverseSlippageBps
-        : 0
     const riskInputs = yield* Effect.fromResult(
       reduceObserveRiskInputs(
         input,
