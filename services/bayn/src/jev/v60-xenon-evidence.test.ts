@@ -218,6 +218,24 @@ describe('observed V60 evaluation and replay', () => {
     }
   })
 
+  test('the control journal may rehydrate an identical plan, never a copy that only claims its ID', async () => {
+    const { fixture, plan, prepared } = evaluationFixture()
+    const replay = Result.getOrThrow(
+      reproduceJevTradingSignalBatchEvidence(structuredClone(fixture.observation.payload), structuredClone(plan), {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(replay.plan).not.toBe(plan)
+    expect(replay.plan.batchId).toBe(plan.batchId)
+    const dispatches = xenonDispatches(replay.plan)
+    const rebuilt = await captureXenonWire(prepared, dispatches, replay.plan)
+    expect(Result.isSuccess(rebuilt.outcome)).toBe(true)
+    expect(rebuilt.bodies).toHaveLength(dispatches.length)
+    const copy = await captureXenonWire(prepared, xenonDispatches(plan), Object.freeze({ ...plan }))
+    expect(copy.bodies).toHaveLength(0)
+    expect(Result.isFailure(copy.outcome)).toBe(true)
+  })
+
   test('dispatch and single-request reproduction verify the supplied payload and identity, not just the claimed hash', () => {
     const { fixture, request } = evaluationFixture()
     const claimedAt = request.observedAt

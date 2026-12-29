@@ -194,11 +194,14 @@ export const evaluateAdmittedJevBatch = (
     if (requiresFinishRecovery) return yield* store.finish(plan.batchId)
     // The chart cannot reconstruct cross-symbol or full-session facts. Bind every dispatch
     // to the original verified cohort before releasing any provider request.
+    // The local control journal reconstructs a new, independently sealed copy.
     const local = isPreparedJevBatch(source)
     const claimed = local ? undefined : readClaimedJevSource(source)
     if (
       !isVerifiedJevBatchPlan(plan) ||
-      (local ? source.plan !== plan : claimed?.plan !== plan || claimed.pins?.observationBindingsVerified !== true)
+      (local
+        ? source.plan.batchId !== plan.batchId
+        : claimed?.plan !== plan || claimed.pins?.observationBindingsVerified !== true)
     )
       return yield* new JevEvidenceError({ message: 'Jev batch differs from its admitted observation' })
     const dispatches = [...disposition.dispatches]
