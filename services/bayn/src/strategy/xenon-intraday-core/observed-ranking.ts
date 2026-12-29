@@ -78,7 +78,7 @@ const medianFinite = (values: readonly number[]): number => {
   return lo === undefined ? hi : 0.5 * (lo + hi)
 }
 
-const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefined): quote is XenonObservedQuote => {
+export const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefined): quote is XenonObservedQuote => {
   if (
     quote === null ||
     quote === undefined ||
@@ -103,6 +103,19 @@ const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefined): quo
   const expectedSpreadBps = ((quote.askPrice - quote.bidPrice) / expectedMid) * 1e4
   if (!Number.isFinite(expectedSpreadBps) || Math.abs(quote.spreadBps - expectedSpreadBps) > 1e-4) return false
   return true
+}
+
+export const observedSideLiquidity = (
+  quote: XenonObservedQuote | null | undefined,
+  side: 1 | -1,
+): { readonly halfSpreadBps: number; readonly sideTobUsd: number } | null => {
+  if (!isValidPositiveQuote(quote)) return null
+  const halfSpreadBps = quote.spreadBps * 0.5
+  const sideTobUsd = side > 0 ? quote.askNotionalUsd : quote.bidNotionalUsd
+  if (!Number.isFinite(halfSpreadBps) || halfSpreadBps < 0 || !Number.isFinite(sideTobUsd) || sideTobUsd <= 0) {
+    return null
+  }
+  return { halfSpreadBps, sideTobUsd }
 }
 
 const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObservedRankedCandidate): number => {

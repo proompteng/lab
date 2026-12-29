@@ -344,14 +344,33 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       }
     }
 
-    // Opening sleeves (m=1, m=29) on V60 PAPER with flag ON -> untouched, no observedRanking marker
-    for (const openMin of [1, 29]) {
-      const openObs = makeObservation({ minute: openMin, protocol: candidateJevProtocolV60Document })
+    // Opening sleeves (m=1, m=29) on V60 PAPER with flag ON -> observedRanking: true and real execution-side tobUsd
+    for (const [openMin, trending] of [
+      [1, true],
+      [29, false],
+    ] as const) {
+      const openObs = makeObservation({
+        minute: openMin,
+        protocol: candidateJevProtocolV60Document,
+        trending,
+        barOverrides:
+          openMin === 29
+            ? v52CandidateSymbols.map((symbol) => ({ symbol, minute: 29, close: 100.3 }))
+            : [],
+      })
       const baseOpen = Result.getOrThrow(xenonEntryOrdersWithFeatures(openObs))
-      const flagOpen = Result.getOrThrow(xenonEntryOrdersWithFeatures(openObs, { featureFlags: onFlags }))
-      expect(flagOpen).toEqual(baseOpen)
-      for (const ctx of flagOpen) {
+      const flagOffOpen = Result.getOrThrow(xenonEntryOrdersWithFeatures(openObs, { featureFlags: offFlags }))
+      expect(flagOffOpen).toEqual(baseOpen)
+      for (const ctx of flagOffOpen) {
         expect(ctx.observedRanking).toBeUndefined()
+      }
+      const flagOpen = Result.getOrThrow(xenonEntryOrdersWithFeatures(openObs, { featureFlags: onFlags }))
+      expect(flagOpen.length).toBeGreaterThan(0)
+      for (const ctx of flagOpen) {
+        expect(ctx.observedRanking).toBe(true)
+        const q = openObs.snapshot.latestQuotes[ctx.order.symbol]!
+        const expectedTob = ctx.order.side === 'LONG' ? q.askPrice * q.askSize : q.bidPrice * q.bidSize
+        expect(ctx.tobUsd).toBeCloseTo(expectedTob, 6)
       }
     }
   })
@@ -1501,5 +1520,208 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     })
     const unrelatedBatch = await runObservedBatch(unrelatedHeld, { featureFlags: observedOnFlags })
     expect(unrelatedBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual([])
+  })
+
+  test('opening F1 rotates leaders on live quotes and wires side-aware spread and depth into Jev request without observedMarket', () => {
+    const observedAt = at(2, 1_000)
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const accountId = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV60Document)
+    const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const raw = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 10_000),
+    )
+    const startMs = Date.parse(query.rangeStartAt)
+    const bars = raw.bars.map((bar) => {
+      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
+      const close =
+        t === 0
+          ? 100.1
+          : bar.symbol === 'AAPL'
+            ? 99.8
+            : bar.symbol === 'META'
+              ? 99.9
+              : 100.2
+      return { ...bar, open: 100, high: Math.max(100, close) + 0.05, low: Math.min(100, close) - 0.05, close, volume: 2_000, vwap: close }
+    })
+    const quotes = raw.quotes.map((quote) => {
+      const px = bars.find((b) => b.symbol === quote.symbol && Math.round((Date.parse(b.eventAt) - startMs) / 60_000) === 1)!.close
+      // AAPL SHORT hedge has thin bid; META has deep bid.
+      // AMD/MU beat NVDA/INTC on ask depth/tighter spread.
+      // IWM beats QQQ on ask depth/tighter spread.
+      const bidSize = quote.symbol === 'AAPL' ? 50 : quote.symbol === 'META' ? 800 : 400
+      const askSize = quote.symbol === 'AMD' ? 1_200 : quote.symbol === 'MU' ? 1_100 : quote.symbol === 'IWM' ? 2_000 : quote.symbol === 'NVDA' ? 50 : quote.symbol === 'QQQ' ? 50 : 400
+      const halfSpread = quote.symbol === 'AMD' ? 0.004 : quote.symbol === 'MU' ? 0.005 : quote.symbol === 'QQQ' ? 0.02 : quote.symbol === 'IWM' ? 0.004 : 0.005
+      return { ...quote, bidPrice: px - halfSpread, askPrice: px + halfSpread, bidSize, askSize }
+    })
+    const trades = raw.trades.map((trade) => ({ ...trade, price: 100.2 }))
+    const { snapshot } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      accountId,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    const contexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2, featureFlags: observedOnFlags }),
+    )
+    expect(contexts.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual([
+      'F1_MEGA_HEDGE:META',
+      'F1_DIR_SEMI:AMD',
+      'F1_DIR_SEMI:MU',
+      'F1_DIR_ETF:IWM',
+    ])
+    for (const ctx of contexts) {
+      expect(ctx.observedRanking).toBe(true)
+      const q = snapshot.latestQuotes[ctx.order.symbol]!
+      const expectedTob = ctx.order.side === 'LONG' ? q.askPrice * q.askSize : q.bidPrice * q.bidSize
+      expect(ctx.tobUsd).toBeCloseTo(expectedTob, 6)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.context.featureInputs.tobUsd).toBeCloseTo(expectedTob, 6)
+      const expectedSpread = ((q.askPrice - q.bidPrice) / ((q.askPrice + q.bidPrice) / 2)) * 10_000
+      expect(built.context.featureInputs.spreadBps).toBeCloseTo(expectedSpread, 4)
+      const state = built.jevRequest.state as { readonly candidate?: { readonly observedMarket?: unknown } }
+      expect(state.candidate?.observedMarket).toBeUndefined()
+    }
+
+    // Batch cold replay succeeds with observedRanking ON and fails with flag OFF.
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+    const batch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags: observedOnFlags }),
+    )
+    expect(
+      batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol).sort(),
+    ).toEqual(['AMD', 'IWM', 'META', 'MU'])
+    expect(
+      Result.isSuccess(
+        reproduceJevTradingSignalBatchEvidence(observation.payload, batch.plan, { featureFlags: observedOnFlags }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        reproduceJevTradingSignalBatchEvidence(observation.payload, batch.plan, {
+          featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false }),
+        }),
+      ),
+    ).toBe(true)
+
+    // Flag OFF ignores live quote rotation and keeps legacy frozen ranking leaders.
+    const legacy = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(owned.verified, {
+        graceMinutes: 2,
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false }),
+      }),
+    )
+    expect(legacy.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual([
+      'F1_MEGA_HEDGE:AAPL',
+      'F1_DIR_SEMI:NVDA',
+      'F1_DIR_SEMI:INTC',
+      'F1_DIR_ETF:QQQ',
+    ])
+  })
+
+  test('opening rejects missing, stale, future, crossed, and excluded quotes without frozen fallback', () => {
+    const staleAt = at(0, 0)
+    const futureAt = at(2, 5_000)
+    const obs = makeObservation({
+      minute: 1,
+      protocol: candidateJevProtocolV60Document,
+      observedAt: at(2, 1_000),
+      maximumQuoteAgeMs: 10_000,
+      omitQuotes: ['NVDA'],
+      crossedQuotes: ['INTC'],
+      quoteEventAt: { AAPL: staleAt, QQQ: futureAt },
+      candidateExclusions: [{ symbol: 'AVGO', reason: 'not-ready', message: 'excluded' }],
+      barOverrides: v52CandidateSymbols.map((symbol) => ({
+        symbol,
+        minute: 1,
+        close: symbol === 'AAPL' ? 99.8 : symbol === 'META' ? 99.9 : 100.2,
+      })),
+    })
+    const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: observedOnFlags }))
+    const syms = contexts.map((c) => c.order.symbol)
+    expect(syms).not.toContain('NVDA')
+    expect(syms).not.toContain('INTC')
+    expect(syms).not.toContain('AAPL')
+    expect(syms).not.toContain('QQQ')
+    expect(syms).not.toContain('AVGO')
+    expect(syms).toContain('META')
+    expect(syms).toContain('IWM')
+    for (const ctx of contexts) {
+      expect(ctx.observedRanking).toBe(true)
+    }
+  })
+
+  test('F3_W1A opening pair supports grace continuation with committed fills under observedRanking', () => {
+    const makeF3Obs = (minute: number, filled: readonly string[] = []) => {
+      const barOverrides = v52CandidateSymbols.flatMap((symbol) => {
+        const px =
+          symbol === 'COHR'
+            ? 100.9
+            : symbol === 'AAPL'
+              ? 100.7
+              : symbol === 'TSLA'
+                ? 99.1
+                : symbol === 'AMD'
+                  ? 99.3
+                  : symbol === 'MSFT'
+                    ? 99.5
+                    : 100
+        return [
+          { symbol, minute: 0, close: px },
+          { symbol, minute: 1, close: px },
+        ]
+      })
+      return makeObservation({
+        minute,
+        protocol: candidateJevProtocolV60Document,
+        trending: false,
+        barOverrides,
+        spreadBps: { COHR: 1.5, TSLA: 1.5, AMD: 1.5 },
+        bidSize: { COHR: 50, TSLA: 40, AMD: 600 },
+        askSize: { COHR: 600, TSLA: 1_000, AMD: 40 },
+        xenonFilledSymbols: filled,
+        positions: filled.map((symbol) => ({
+          symbol,
+          quantityAtoms: '100000000000',
+          marketPriceMicros: '100900000',
+        })),
+      })
+    }
+    const initial = Result.getOrThrow(xenonEntryOrdersWithFeatures(makeF3Obs(1), { featureFlags: observedOnFlags }))
+    expect(initial.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual([
+      'F3_W1A_L:COHR',
+      'F3_W1A_L:AAPL',
+      'F3_W1A_S:AMD',
+      'F3_W1A_S:MSFT',
+    ])
+    const continued = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(makeF3Obs(2, ['COHR']), { graceMinutes: 2, featureFlags: observedOnFlags }),
+    )
+    expect(continued.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_S:AMD', 'F3_W1A_S:MSFT'])
+    for (const ctx of continued) {
+      expect(ctx.observedRanking).toBe(true)
+    }
   })
 })

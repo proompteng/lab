@@ -1,6 +1,8 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  OBSERVED_P2_RANKING_CONFIG,
+  observedSideLiquidity,
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
@@ -152,6 +154,8 @@ export interface XenonSessionEndInput {
 export interface XenonBarInput {
   readonly rollingEntry?: boolean
   readonly observedRanking?: XenonObservedP2Input
+  readonly observedOpeningQuotes?: readonly (XenonObservedQuote | null)[]
+  readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
@@ -778,21 +782,45 @@ export class XenonIntradayCorePlanner {
     vm: readonly number[],
     valM: readonly boolean[],
     dvol: readonly number[],
+    obsQuotes?: readonly (XenonObservedQuote | null)[],
+    side: 1 | -1 = 1,
+    pinnedSymbols?: ReadonlySet<string>,
   ): { readonly si: number; readonly sym: string; readonly histDv: number; readonly px: number }[] {
-    const cands: { readonly si: number; readonly sym: string; readonly histDv: number; readonly px: number }[] = []
+    const cands: {
+      readonly si: number
+      readonly sym: string
+      readonly histDv: number
+      readonly px: number
+      readonly score: number
+    }[] = []
     for (let si = 0; si < this.symbols.length; si++) {
       const meta = this.symbols[si]
       if (meta === undefined || meta.cluster !== 'BROAD_INDEX' || meta.candidateSymbol === false) continue
       if (valM[si] !== true) continue
       const px = cm[si]
       if (px === undefined || !Number.isFinite(px) || px <= 0.0) continue
+      let score = 0
+      if (obsQuotes !== undefined) {
+        const isPinned = pinnedSymbols?.has(meta.symbol) === true
+        const liq = observedSideLiquidity(obsQuotes[si], side)
+        if (
+          !isPinned &&
+          (liq === null ||
+            liq.halfSpreadBps * 2 > OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps ||
+            liq.sideTobUsd < this.policy.minTobUsd)
+        ) {
+          continue
+        }
+        score = liq !== null ? liq.sideTobUsd / Math.max(liq.halfSpreadBps, 0.2) : 0
+      }
       const vol = vm[si]
       const barDv = vol !== undefined && Number.isFinite(vol) ? px * Math.max(vol, 0.0) : 0.0
       const dv = dvol[si] ?? 0.0
       const histDv = dv > 0.0 ? dv : barDv
-      cands.push({ si, sym: meta.symbol, histDv, px })
+      cands.push({ si, sym: meta.symbol, histDv, px, score })
     }
     cands.sort((a, b) => {
+      if (obsQuotes !== undefined && b.score !== a.score) return b.score - a.score
       if (b.histDv !== a.histDv) return b.histDv - a.histDv
       return b.sym > a.sym ? 1 : b.sym < a.sym ? -1 : 0
     })
@@ -803,6 +831,9 @@ export class XenonIntradayCorePlanner {
     cm: readonly number[],
     valM: readonly boolean[],
     atr: readonly number[],
+    obsQuotes?: readonly (XenonObservedQuote | null)[],
+    side: 1 | -1 = 1,
+    pinnedSymbols?: ReadonlySet<string>,
   ): { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] {
     const cands: { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] = []
     for (let si = 0; si < this.symbols.length; si++) {
@@ -811,8 +842,24 @@ export class XenonIntradayCorePlanner {
       if (valM[si] !== true) continue
       const px = cm[si]
       if (px === undefined || !Number.isFinite(px) || px <= 0.0) continue
+      const atrSi = atr[si] ?? 240.0
+      if (obsQuotes !== undefined) {
+        const isPinned = pinnedSymbols?.has(meta.symbol) === true
+        const liq = observedSideLiquidity(obsQuotes[si], side)
+        if (
+          !isPinned &&
+          (liq === null || liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps || liq.sideTobUsd < this.policy.minTobUsd)
+        ) {
+          continue
+        }
+        const score =
+          liq !== null
+            ? liq.sideTobUsd / (Math.max(liq.halfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
+            : Number.POSITIVE_INFINITY
+        cands.push({ si, sym: meta.symbol, score, px })
+        continue
+      }
       if (meta.baseHalfSpreadBps <= this.policy.maxSemiHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
-        const atrSi = atr[si] ?? 240.0
         const score = meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
         cands.push({ si, sym: meta.symbol, score, px })
       }
@@ -909,6 +956,9 @@ export class XenonIntradayCorePlanner {
       const val0 = this.projectBool(input.val0)
       const valM = this.projectBool(input.valM)
       if (o0.length !== nSym || cm.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
+      const obsQuotes =
+        input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
+      if (obsQuotes !== undefined && obsQuotes.length !== nSym) return orders
 
       const okOpen = Array.from({ length: nSym }, (): boolean => false)
       let okCount = 0
@@ -947,23 +997,60 @@ export class XenonIntradayCorePlanner {
       ) {
         this.f1Fired = true
         const dm: 1 | -1 = mac > 0.0 ? 1 : -1
+        const hedgeSide: 1 | -1 = dm === 1 ? -1 : 1
+        const hedgeOrderSide: XenonOrderSide = hedgeSide > 0 ? 'LONG' : 'SHORT'
+        const dirOrderSide: XenonOrderSide = dm > 0 ? 'LONG' : 'SHORT'
         let counter = 0.0
-        const megas: { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] = []
+        const megas: {
+          readonly si: number
+          readonly sym: string
+          readonly score: number
+          readonly px: number
+          readonly pinned: boolean
+        }[] = []
         for (let si = 0; si < nSym; si++) {
           const meta = this.symbols[si]
           if (meta === undefined || meta.cluster !== 'MEGACAP_TECH' || meta.candidateSymbol === false) continue
           if (okOpen[si] !== true) continue
+          if (obsQuotes !== undefined) {
+            const isPinned = input.pinnedSymbols?.has(meta.symbol) === true
+            if (!isPinned) {
+              const liq = observedSideLiquidity(obsQuotes[si], hedgeSide)
+              if (
+                liq === null ||
+                liq.halfSpreadBps > this.policy.maxMegaHalfSpreadBps ||
+                liq.sideTobUsd < this.policy.minTobUsd
+              ) {
+                continue
+              }
+              if (
+                input.eligibleF1Hedge === undefined &&
+                input.eligibleCandidate !== undefined &&
+                !input.eligibleCandidate(meta.symbol, hedgeOrderSide)
+              ) {
+                continue
+              }
+            }
+            const ob = obBps[si] ?? 0.0
+            const px = cm[si] ?? 0.0
+            megas.push({ si, sym: meta.symbol, score: -dm * ob, px, pinned: isPinned })
+            continue
+          }
           if (meta.baseHalfSpreadBps <= this.policy.maxMegaHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
             const ob = obBps[si] ?? 0.0
             const px = cm[si] ?? 0.0
-            megas.push({ si, sym: meta.symbol, score: -dm * ob, px })
+            megas.push({ si, sym: meta.symbol, score: -dm * ob, px, pinned: false })
           }
         }
-        megas.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.si - b.si))
+        megas.sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+          if (b.score !== a.score) return b.score - a.score
+          return a.si - b.si
+        })
         for (const mega of megas) {
           const hedge = this.makeEnterOrder(
             mega.sym,
-            dm === 1 ? -1 : 1,
+            hedgeSide,
             this.sizing.f1EquityCapUsd * vsc,
             mega.px,
             this.policy.preNoonHoldMinutes,
@@ -978,10 +1065,19 @@ export class XenonIntradayCorePlanner {
         }
         if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
 
-        const rankedSemis = this.rankSemis(cm, valM, atr)
+        const sideEligible =
+          obsQuotes === undefined || input.eligibleCandidate === undefined
+            ? input.eligibleCandidate
+            : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
+        const rankedSemis = this.rankSemis(cm, valM, atr, obsQuotes, dm, input.pinnedSymbols)
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
-        const semis = selectRankedLegs(rankedSemis, 2, input.eligibleCandidate, input.pinnedSymbols)
-        const etfs = selectRankedLegs(this.rankEtfs(cm, vm, valM, dv), 1, input.eligibleCandidate, input.pinnedSymbols)
+        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, input.pinnedSymbols)
+        const etfs = selectRankedLegs(
+          this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, input.pinnedSymbols),
+          1,
+          sideEligible,
+          input.pinnedSymbols,
+        )
         const budget = this.sizing.f1NetBudgetEquityFraction * this.equityUsd + counter
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
@@ -1050,80 +1146,191 @@ export class XenonIntradayCorePlanner {
           }
         }
         const atrCap = nonEtfAtrs.length > 0 ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs) : 500.0
-        const elig: number[] = []
-        for (let si = 0; si < nSym; si++) {
-          const meta = this.symbols[si]
-          const scSi = sc[si]
-          const atrSi = atr[si]
-          if (
-            meta !== undefined &&
-            meta.cluster !== 'BROAD_INDEX' &&
-            meta.candidateSymbol !== false &&
-            okOpen[si] === true &&
-            scSi !== undefined &&
-            Number.isFinite(scSi) &&
-            atrSi !== undefined &&
-            meta.baseHalfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
-            meta.tobUsd >= this.policy.minTobUsd &&
-            atrSi <= atrCap
-          ) {
-            elig.push(si)
+        const sortByScDesc = (a: number, b: number) => {
+          const sa = sc[a] ?? 0
+          const sb = sc[b] ?? 0
+          return sb !== sa ? sb - sa : a - b
+        }
+        let longs: number[] = []
+        let shorts: number[] = []
+        if (obsQuotes !== undefined) {
+          const pinnedLongs: number[] = []
+          const pinnedShorts: number[] = []
+          const longElig: number[] = []
+          const shortElig: number[] = []
+          const distinctElig = new Set<number>()
+          for (let si = 0; si < nSym; si++) {
+            const meta = this.symbols[si]
+            const scSi = sc[si]
+            const atrSi = atr[si]
+            if (
+              meta === undefined ||
+              meta.cluster === 'BROAD_INDEX' ||
+              meta.candidateSymbol === false ||
+              okOpen[si] !== true ||
+              scSi === undefined ||
+              !Number.isFinite(scSi) ||
+              atrSi === undefined
+            ) {
+              continue
+            }
+            const pinnedSide = input.pinnedSymbols?.has(meta.symbol) === true ? input.pinnedSides?.get(meta.symbol) : undefined
+            if (pinnedSide === 'LONG') {
+              pinnedLongs.push(si)
+              distinctElig.add(si)
+              continue
+            }
+            if (pinnedSide === 'SHORT') {
+              pinnedShorts.push(si)
+              distinctElig.add(si)
+              continue
+            }
+            if (atrSi > atrCap) continue
+            const longLiq = observedSideLiquidity(obsQuotes[si], 1)
+            if (
+              longLiq !== null &&
+              longLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
+              longLiq.sideTobUsd >= this.policy.minTobUsd &&
+              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'LONG'))
+            ) {
+              longElig.push(si)
+              distinctElig.add(si)
+            }
+            const shortLiq = observedSideLiquidity(obsQuotes[si], -1)
+            if (
+              shortLiq !== null &&
+              shortLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
+              shortLiq.sideTobUsd >= this.policy.minTobUsd &&
+              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'SHORT'))
+            ) {
+              shortElig.push(si)
+              distinctElig.add(si)
+            }
+          }
+          if (distinctElig.size >= 4) {
+            pinnedLongs.sort(sortByScDesc)
+            pinnedShorts.sort(sortByScDesc)
+            longElig.sort(sortByScDesc)
+            shortElig.sort(sortByScDesc)
+            const pinnedShortSet = new Set(pinnedShorts)
+            const clL = new Map<string, number>()
+            const clS = new Map<string, number>()
+            for (const si of pinnedLongs) {
+              if (longs.length >= 2) break
+              const cl = this.symbols[si]?.cluster ?? 'OTHER'
+              const cnt = clL.get(cl) ?? 0
+              if (cnt < 2) {
+                longs.push(si)
+                clL.set(cl, cnt + 1)
+              }
+            }
+            for (const si of longElig) {
+              if (longs.length >= 2) break
+              if (pinnedShortSet.has(si)) continue
+              const cl = this.symbols[si]?.cluster ?? 'OTHER'
+              const cnt = clL.get(cl) ?? 0
+              if (cnt < 2) {
+                longs.push(si)
+                clL.set(cl, cnt + 1)
+              }
+            }
+            const lset = new Set(longs)
+            const sset = new Set<number>()
+            for (let idx = pinnedShorts.length - 1; idx >= 0; idx--) {
+              const si = pinnedShorts[idx]
+              if (si === undefined || lset.has(si)) continue
+              if (shorts.length >= 2) break
+              const cl = this.symbols[si]?.cluster ?? 'OTHER'
+              const cnt = clS.get(cl) ?? 0
+              if (cnt < 2) {
+                shorts.push(si)
+                sset.add(si)
+                clS.set(cl, cnt + 1)
+              }
+            }
+            for (let idx = shortElig.length - 1; idx >= 0; idx--) {
+              const si = shortElig[idx]
+              if (si === undefined || lset.has(si) || sset.has(si)) continue
+              if (shorts.length >= 2) break
+              const cl = this.symbols[si]?.cluster ?? 'OTHER'
+              const cnt = clS.get(cl) ?? 0
+              if (cnt < 2) {
+                shorts.push(si)
+                sset.add(si)
+                clS.set(cl, cnt + 1)
+              }
+            }
+          }
+        } else {
+          const elig: number[] = []
+          for (let si = 0; si < nSym; si++) {
+            const meta = this.symbols[si]
+            const scSi = sc[si]
+            const atrSi = atr[si]
+            if (
+              meta !== undefined &&
+              meta.cluster !== 'BROAD_INDEX' &&
+              meta.candidateSymbol !== false &&
+              okOpen[si] === true &&
+              scSi !== undefined &&
+              Number.isFinite(scSi) &&
+              atrSi !== undefined &&
+              meta.baseHalfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
+              meta.tobUsd >= this.policy.minTobUsd &&
+              atrSi <= atrCap
+            ) {
+              elig.push(si)
+            }
+          }
+          if (elig.length >= 4) {
+            elig.sort(sortByScDesc)
+            const clL = new Map<string, number>()
+            const clS = new Map<string, number>()
+            for (const si of elig) {
+              const cl = this.symbols[si]?.cluster ?? 'OTHER'
+              const cnt = clL.get(cl) ?? 0
+              if (cnt < 2) {
+                longs.push(si)
+                clL.set(cl, cnt + 1)
+              }
+              if (longs.length === 2) break
+            }
+            const lset = new Set(longs)
+            for (let idx = elig.length - 1; idx >= 0; idx--) {
+              const si = elig[idx]
+              if (si === undefined || lset.has(si)) continue
+              const cl = this.symbols[si]?.cluster ?? 'OTHER'
+              const cnt = clS.get(cl) ?? 0
+              if (cnt < 2) {
+                shorts.push(si)
+                clS.set(cl, cnt + 1)
+              }
+              if (shorts.length === 2) break
+            }
           }
         }
-        if (elig.length >= 4) {
-          elig.sort((a, b) => {
-            const sa = sc[a] ?? 0
-            const sb = sc[b] ?? 0
-            return sb !== sa ? sb - sa : a - b
-          })
-          const longs: number[] = []
-          const shorts: number[] = []
-          const clL = new Map<string, number>()
-          const clS = new Map<string, number>()
-          for (const si of elig) {
-            const cl = this.symbols[si]?.cluster ?? 'OTHER'
-            const cnt = clL.get(cl) ?? 0
-            if (cnt < 2) {
-              longs.push(si)
-              clL.set(cl, cnt + 1)
-            }
-            if (longs.length === 2) break
-          }
-          const lset = new Set(longs)
-          for (let idx = elig.length - 1; idx >= 0; idx--) {
-            const si = elig[idx]
-            if (si === undefined || lset.has(si)) continue
-            const cl = this.symbols[si]?.cluster ?? 'OTHER'
-            const cnt = clS.get(cl) ?? 0
-            if (cnt < 2) {
-              shorts.push(si)
-              clS.set(cl, cnt + 1)
-            }
-            if (shorts.length === 2) break
-          }
-          if (longs.length === 2 && shorts.length === 2) {
-            const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
-              [1, longs, 'F3_W1A_L'],
-              [-1, shorts, 'F3_W1A_S'],
-            ]
-            for (const [sd, arr, tag] of groups) {
-              for (const si of arr) {
-                const sym = this.symbols[si]?.symbol
-                const px = cm[si]
-                const scSi = sc[si]
-                if (sym === undefined || px === undefined || scSi === undefined) continue
-                this.w1aScores.set(sym, scSi)
-                const o = this.makeEnterOrder(
-                  sym,
-                  sd,
-                  this.sizing.f3EquityCapUsd,
-                  px,
-                  this.policy.preNoonHoldMinutes,
-                  tag,
-                  this.policy.f3StopBps,
-                )
-                if (o !== null) orders.push(o)
-              }
+        if (longs.length === 2 && shorts.length === 2) {
+          const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
+            [1, longs, 'F3_W1A_L'],
+            [-1, shorts, 'F3_W1A_S'],
+          ]
+          for (const [sd, arr, tag] of groups) {
+            for (const si of arr) {
+              const sym = this.symbols[si]?.symbol
+              const px = cm[si]
+              const scSi = sc[si]
+              if (sym === undefined || px === undefined || scSi === undefined) continue
+              this.w1aScores.set(sym, scSi)
+              const o = this.makeEnterOrder(
+                sym,
+                sd,
+                this.sizing.f3EquityCapUsd,
+                px,
+                this.policy.preNoonHoldMinutes,
+                tag,
+                this.policy.f3StopBps,
+              )
+              if (o !== null) orders.push(o)
             }
           }
         }
@@ -1138,6 +1345,9 @@ export class XenonIntradayCorePlanner {
       const val0 = this.projectBool(input.val0)
       const valM = this.projectBool(input.valM)
       if (o0.length !== nSym || cs.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
+      const obsQuotes =
+        input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
+      if (obsQuotes !== undefined && obsQuotes.length !== nSym) return orders
       this.w1bDone = true
 
       const ers: number[] = []
@@ -1176,9 +1386,19 @@ export class XenonIntradayCorePlanner {
           const domOpen = positions.filter((p) => (p.side === 'LONG' ? 1 : -1) === dAm).map((p) => p.symbol)
           let oppOpen = positions.filter((p) => (p.side === 'LONG' ? 1 : -1) === -dAm).map((p) => p.symbol)
           if (oppOpen.length >= 2) {
+            const scoreFor = (sym: string): number => {
+              const stored = this.w1aScores.get(sym)
+              if (stored !== undefined) return stored
+              if (obsQuotes !== undefined && this.bar0Sc !== null) {
+                const si = this.symbols.findIndex((meta) => meta.symbol === sym)
+                const raw = si >= 0 ? this.bar0Sc[si] : undefined
+                if (raw !== undefined && Number.isFinite(raw)) return raw
+              }
+              return 0.0
+            }
             oppOpen.sort((a, b) => {
-              const sa = -dAm * (this.w1aScores.get(a) ?? 0.0)
-              const sb = -dAm * (this.w1aScores.get(b) ?? 0.0)
+              const sa = -dAm * scoreFor(a)
+              const sb = -dAm * scoreFor(b)
               return sb - sa
             })
             const dropSym = oppOpen[oppOpen.length - 1]
@@ -1200,10 +1420,16 @@ export class XenonIntradayCorePlanner {
           const remG = Math.max(0.0, this.sizing.f3W1bGrossBudgetEquityFraction * this.equityUsd - (domV + oppV))
           const remN = Math.max(0.0, this.sizing.f3W1bNetBudgetEquityFraction * this.equityUsd - (domV - oppV))
           const dv = this.dvol10(nSym)
+          const sideEligible =
+            obsQuotes === undefined || input.eligibleCandidate === undefined
+              ? input.eligibleCandidate
+              : (sym: string) => input.eligibleCandidate!(sym, dAm > 0 ? 'LONG' : 'SHORT')
           const etfs = selectRankedLegs(
-            this.rankEtfs(cm29, vm, valM, dv).filter((e) => !activeBySym.has(e.sym)),
+            this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols).filter(
+              (e) => !activeBySym.has(e.sym),
+            ),
             1,
-            input.eligibleCandidate,
+            sideEligible,
             input.pinnedSymbols,
           )
           const topEtf = etfs[0]

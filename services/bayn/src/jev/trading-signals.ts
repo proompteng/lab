@@ -1200,7 +1200,7 @@ const buildXenonV59CandidateContext = (
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros
     const latestMinute = orderedMinutes.at(-1)!
     const observedMarket =
-      ctx.observedRanking === true
+      ctx.observedRanking === true && ctx.order.tag.startsWith('P2_MID')
         ? observedMarketForCandidate({
             technical: index.technicalBySymbol.get(ctx.order.symbol)?.value,
             symbol: ctx.order.symbol,

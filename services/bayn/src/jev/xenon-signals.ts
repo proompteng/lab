@@ -481,8 +481,10 @@ const evaluateXenonPlan = (
   const rollingEntry =
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
-  const observedRankingActive =
-    phaseTwo && isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+  const observedRankingEnabled =
+    isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+  const observedP2Active = phaseTwo && observedRankingEnabled
+  const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const openNanos = BigInt(open) * 1_000_000n
   const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
   for (const bar of bars) {
@@ -490,8 +492,8 @@ const evaluateXenonPlan = (
     if (byMinute === undefined || !bar.final) continue
     const index = (Date.parse(bar.eventAt) - open) / 60_000
     if (!Number.isInteger(index) || index < 0 || index > minute) continue
-    // Date.parse truncates sub-millisecond fractions. Observed P2 requires an exact minute boundary.
-    if (observedRankingActive && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(index) * 60_000_000_000n) continue
+    // Date.parse truncates sub-millisecond fractions. Observed ranking requires an exact minute boundary.
+    if (observedRankingEnabled && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(index) * 60_000_000_000n) continue
     if (byMinute.has(index)) return invalid('Duplicate Xenon bar for the same symbol and minute')
     byMinute.set(index, bar)
   }
@@ -524,18 +526,98 @@ const evaluateXenonPlan = (
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
   const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
   const pinnedSymbols =
-    (hasEligibilityFilter || observedRankingActive) && xenonFilledSymbols.length > 0
+    (hasEligibilityFilter || observedRankingEnabled) && xenonFilledSymbols.length > 0
       ? new Set(xenonFilledSymbols)
       : undefined
-  const executionEligibility =
-    options?.eligibleCandidate === undefined && pinnedSymbols === undefined
+  const baseEligibleCandidate = options?.eligibleCandidate
+  let observedEligibleCandidate = baseEligibleCandidate
+  let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
+  let observedReentryResolved = false
+  if (observedRankingEnabled) {
+    const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+    const cutoffNanos = parseUtcNanos(cutoffAt)
+    const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
+    if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
+      return invalid('Invalid cutoff timestamp for Xenon observed ranking')
+    }
+    const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+    if (isXenonSessionReentryGateProtocol(protocol)) {
+      const resolved = resolveXenonSessionClosedRoundTrips({
+        sessionDate,
+        cutoffAt,
+        cutoffMinute: minute,
+        ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
+        ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+        ...(options?.sessionClosedRoundTrips === undefined
+          ? {}
+          : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+        ...(options?.sessionClosedRoundTripsError === undefined
+          ? {}
+          : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+      })
+      if (Result.isFailure(resolved)) return Result.fail(resolved.failure)
+      observedReentryResolved = true
+      const closedRoundTrips = resolved.success
+      if (closedRoundTrips.length > 0) {
+        observedEligibleCandidate = (symbol, side) => {
+          if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
+          if (side === undefined || xenonFilledSymbols.includes(symbol)) return true
+          return (
+            evaluateXenonSymbolSideReentry({
+              closedRoundTrips,
+              symbol,
+              side,
+              evaluatedAt: cutoffAt,
+              evaluatedMinute: minute,
+            })?.admitted !== false
+          )
+        }
+      }
+    }
+    const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+    observedQuotes = symbols.map(({ symbol }) =>
+      extractObservedQuote(
+        symbol,
+        latestQuotes?.[symbol],
+        cutoffNanos,
+        openNanos,
+        effectiveMaxQuoteAgeMs,
+        excludedSymbols.has(symbol),
+      ),
+    )
+  }
+  const observedEligibility =
+    observedEligibleCandidate === undefined && pinnedSymbols === undefined
+      ? {}
+      : {
+          ...(observedEligibleCandidate === undefined ? {} : { eligibleCandidate: observedEligibleCandidate }),
+          ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+        }
+  const executionEligibility = observedRankingEnabled
+    ? observedEligibility
+    : options?.eligibleCandidate === undefined && pinnedSymbols === undefined
       ? {}
       : {
           ...(options?.eligibleCandidate === undefined ? {} : { eligibleCandidate: options.eligibleCandidate }),
           ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
         }
-  let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
-  let observedReentryResolved = false
+  const pinnedSides =
+    observedOpeningActive && pinnedSymbols !== undefined
+      ? (() => {
+          const sides = new Map<string, XenonOrderSide>()
+          for (const pos of positions) {
+            if (pinnedSymbols.has(pos.symbol)) sides.set(pos.symbol, pos.side)
+          }
+          return sides.size > 0 ? sides : undefined
+        })()
+      : undefined
+  const observedOpeningInput =
+    observedOpeningActive && observedQuotes !== undefined
+      ? {
+          observedOpeningQuotes: observedQuotes,
+          ...(pinnedSides === undefined ? {} : { pinnedSides }),
+        }
+      : {}
   if (phaseTwo) {
     let observedRankingInput:
       | {
@@ -543,76 +625,15 @@ const evaluateXenonPlan = (
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
         }
       | undefined
-    const baseEligibleCandidate = options?.eligibleCandidate
-    let phaseTwoEligibleCandidate = baseEligibleCandidate
-    if (observedRankingActive) {
-      const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-      const cutoffNanos = parseUtcNanos(cutoffAt)
-      const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
-      if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
-        return invalid('Invalid cutoff timestamp for Xenon observed ranking')
-      }
-      const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-      if (isXenonSessionReentryGateProtocol(protocol)) {
-        const resolved = resolveXenonSessionClosedRoundTrips({
-          sessionDate,
-          cutoffAt,
-          cutoffMinute: minute,
-          ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
-          ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-          ...(options?.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-          ...(options?.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-        })
-        if (Result.isFailure(resolved)) return Result.fail(resolved.failure)
-        observedReentryResolved = true
-        const closedRoundTrips = resolved.success
-        if (closedRoundTrips.length > 0) {
-          phaseTwoEligibleCandidate = (symbol, side) => {
-            if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
-            if (side === undefined || xenonFilledSymbols.includes(symbol)) return true
-            return (
-              evaluateXenonSymbolSideReentry({
-                closedRoundTrips,
-                symbol,
-                side,
-                evaluatedAt: cutoffAt,
-                evaluatedMinute: minute,
-              })?.admitted !== false
-            )
-          }
-        }
-      }
-      const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
-      const quotes = symbols.map(({ symbol }) =>
-        extractObservedQuote(
-          symbol,
-          latestQuotes?.[symbol],
-          cutoffNanos,
-          openNanos,
-          effectiveMaxQuoteAgeMs,
-          excludedSymbols.has(symbol),
-        ),
-      )
+    if (observedP2Active && observedQuotes !== undefined) {
       const windowStats = symbols.map(({ symbol }) => {
         const symbolBars = bySymbol.get(symbol)
         return symbolBars === undefined
           ? null
           : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
       })
-      observedQuotes = quotes
-      observedRankingInput = { quotes, windowStats }
+      observedRankingInput = { quotes: observedQuotes, windowStats }
     }
-    const phaseTwoEligibility =
-      phaseTwoEligibleCandidate === undefined && pinnedSymbols === undefined
-        ? {}
-        : {
-            ...(phaseTwoEligibleCandidate === undefined ? {} : { eligibleCandidate: phaseTwoEligibleCandidate }),
-            ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
-          }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
     const val150 = valid(signalLookbackStartMinute)
@@ -623,7 +644,7 @@ const evaluateXenonPlan = (
       val150,
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
-      ...phaseTwoEligibility,
+      ...observedEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
   } else {
@@ -641,6 +662,7 @@ const evaluateXenonPlan = (
         ? { eligibleF1Hedge: options.eligibleF1Hedge }
         : {}),
       ...(originatingMinute === 1 ? executionEligibility : {}),
+      ...(originatingMinute === 1 ? observedOpeningInput : {}),
     })
     bar0ScArray = planner.exportSessionState().bar0Sc
     if (originatingMinute === 1) {
@@ -685,6 +707,7 @@ const evaluateXenonPlan = (
           positions,
           closes0to29,
           ...executionEligibility,
+          ...observedOpeningInput,
         })
         orders = fullOriginatingOrders
       } else {
@@ -708,6 +731,7 @@ const evaluateXenonPlan = (
               positions: preWindowPositions,
               closes0to29,
               ...executionEligibility,
+              ...observedOpeningInput,
             })
             const reconciled = filledPositions.every((position) =>
               planned.some(
@@ -776,14 +800,20 @@ const evaluateXenonPlan = (
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
       const bar0Sc = bar0ScRaw !== undefined && Number.isFinite(bar0ScRaw) ? bar0ScRaw : null
-      const isObservedP2Leg = observedRankingActive && order.tag.startsWith('P2_MID')
-      if (isObservedP2Leg) {
+      const isObservedP2Leg = observedP2Active && order.tag.startsWith('P2_MID')
+      const isObservedLeg = isObservedP2Leg || observedOpeningActive
+      if (isObservedLeg) {
         const obsQuote = observedQuotes?.[symbolIndex]
         if (obsQuote === null || obsQuote === undefined) {
-          return invalid(`Missing verified observed quote for ${order.symbol} under observed P2 ranking`)
+          return invalid(`Missing verified observed quote for ${order.symbol} under observed ranking`)
         }
         const observedTobUsd = order.side === 'LONG' ? obsQuote.askNotionalUsd : obsQuote.bidNotionalUsd
-        const observedRawSignal = observedNetSignals.get(order.symbol)
+        const observedRawSignal = isObservedP2Leg ? observedNetSignals.get(order.symbol) : undefined
+        const rawSignalValue = isObservedP2Leg
+          ? observedRawSignal !== undefined && Number.isFinite(observedRawSignal)
+            ? observedRawSignal
+            : (rqBps ?? 0)
+          : rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps })
         featureContexts.push({
           observedRanking: true,
           order,
@@ -791,8 +821,7 @@ const evaluateXenonPlan = (
           bar0Sc,
           mktEr,
           rqBps,
-          rawSignalValue:
-            observedRawSignal !== undefined && Number.isFinite(observedRawSignal) ? observedRawSignal : (rqBps ?? 0),
+          rawSignalValue,
           atr10Bps: atr[symbolIndex] ?? 240.0,
           volScale,
           dvol10Usd: dvol[symbolIndex] ?? 0.0,
