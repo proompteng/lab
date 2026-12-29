@@ -43,9 +43,7 @@ export interface PeerContextBar {
   readonly marketSession: string
 }
 
-export interface PeerContextInput {
-  readonly candidateSymbol: string
-  readonly side: 'LONG' | 'SHORT'
+export interface PeerContextIndexInput {
   readonly sessionOpenAt: string
   readonly windowEndMs: number
   readonly observedAt: string
@@ -54,6 +52,30 @@ export interface PeerContextInput {
   readonly eligibleSymbols: readonly string[]
   readonly excludedSymbols?: ReadonlySet<string>
   readonly bars: readonly PeerContextBar[]
+}
+
+export interface PeerContextInput extends PeerContextIndexInput {
+  readonly candidateSymbol: string
+  readonly side: 'LONG' | 'SHORT'
+}
+
+interface IndexedEligiblePeer {
+  readonly symbol: string
+  readonly cluster: PortfolioRiskCluster
+  readonly closes: ReadonlyMap<number, number>
+  readonly fullLogRet: number | null
+  readonly recentLogRet: number | null
+}
+
+/** Immutable single-cut index built once from verified eligible session bars. */
+export interface PeerContextIndex {
+  readonly startMinute: number
+  readonly endMinute: number
+  readonly recentStart: number
+  readonly eligibleSet: ReadonlySet<string>
+  readonly eligiblePeers: readonly IndexedEligiblePeer[]
+  readonly closesBySymbol: ReadonlyMap<string, ReadonlyMap<number, number>>
+  readonly corrupted: ReadonlySet<string>
 }
 
 const parseUtcNanos = (value: string): bigint | null => {
@@ -95,10 +117,10 @@ const pearsonCorrelation = (xs: readonly number[], ys: readonly number[]): numbe
 }
 
 /**
- * Derive compact, causal, direction-normalized cross-sectional peer context from
- * same-cut eligible session bars, strictly excluding the candidate symbol from peer pools.
+ * Build a single causal verified bar index for one session cut so multiple candidates
+ * share one timestamp-validated pass over `input.bars`.
  */
-export const peerContextForCandidate = (input: PeerContextInput): XenonPeerContext => {
+export const buildPeerContextIndex = (input: PeerContextIndexInput): PeerContextIndex | null => {
   const openNanos = parseUtcNanos(input.sessionOpenAt)
   const cutoff = parseUtcNanos(input.observedAt)
   if (
@@ -110,34 +132,49 @@ export const peerContextForCandidate = (input: PeerContextInput): XenonPeerConte
     input.startMinute < 0 ||
     input.endMinute <= input.startMinute
   ) {
-    return UNAVAILABLE_PEER_CONTEXT
+    return null
   }
-  if (cutoff < BigInt(input.windowEndMs) * MS_TO_NANOS) return UNAVAILABLE_PEER_CONTEXT
+  if (cutoff < BigInt(input.windowEndMs) * MS_TO_NANOS) return null
   if (openNanos + BigInt(input.endMinute + 1) * MINUTE_NANOS !== BigInt(input.windowEndMs) * MS_TO_NANOS) {
-    return UNAVAILABLE_PEER_CONTEXT
+    return null
   }
 
-  const candidateSymbol = input.candidateSymbol
-  const candidateCluster = portfolioRiskClusterForSymbol(candidateSymbol)
-  const eligible = new Set<string>()
+  const eligibleSet = new Set<string>()
+  const eligibleMeta: { readonly symbol: string; readonly cluster: PortfolioRiskCluster }[] = []
   for (const sym of input.eligibleSymbols) {
-    if (sym === candidateSymbol) continue
+    if (eligibleSet.has(sym)) continue
     if (input.excludedSymbols?.has(sym) === true) continue
-    if (portfolioRiskClusterForSymbol(sym) === undefined) continue
-    eligible.add(sym)
+    const cluster = portfolioRiskClusterForSymbol(sym)
+    if (cluster === undefined) continue
+    eligibleSet.add(sym)
+    eligibleMeta.push({ symbol: sym, cluster })
   }
 
   const closesBySymbol = new Map<string, Map<number, number>>()
   const corrupted = new Set<string>()
+  // Dedup repeated eventAt strings within this single call only (GC'd on return).
+  const eventMinuteByString = new Map<string, number | null>()
+
   for (const bar of input.bars) {
-    if (bar.symbol !== candidateSymbol && !eligible.has(bar.symbol)) continue
     if (!bar.final || bar.marketSession !== 'regular' || !Number.isFinite(bar.close) || bar.close <= 0) continue
-    const barNanos = parseUtcNanos(bar.eventAt)
-    if (barNanos === null || barNanos < openNanos) continue
-    const delta = barNanos - openNanos
-    if (delta % MINUTE_NANOS !== 0n) continue
-    const minuteIndex = Number(delta / MINUTE_NANOS)
-    if (minuteIndex < input.startMinute || minuteIndex > input.endMinute) continue
+    let minuteIndex = eventMinuteByString.get(bar.eventAt)
+    if (minuteIndex === undefined) {
+      const barNanos = parseUtcNanos(bar.eventAt)
+      if (barNanos === null || barNanos < openNanos) {
+        minuteIndex = null
+      } else {
+        const delta = barNanos - openNanos
+        if (delta % MINUTE_NANOS !== 0n) {
+          minuteIndex = null
+        } else {
+          const parsedMinute = Number(delta / MINUTE_NANOS)
+          minuteIndex =
+            parsedMinute >= input.startMinute && parsedMinute <= input.endMinute ? parsedMinute : null
+        }
+      }
+      eventMinuteByString.set(bar.eventAt, minuteIndex)
+    }
+    if (minuteIndex === null) continue
     const received = parseUtcNanos(bar.ingestedAt)
     if (received === null || received > cutoff) continue
 
@@ -153,49 +190,85 @@ export const peerContextForCandidate = (input: PeerContextInput): XenonPeerConte
     byMinute.set(minuteIndex, bar.close)
   }
 
-  const candBars = closesBySymbol.get(candidateSymbol)
-  const candStart = candBars?.get(input.startMinute)
-  const candEnd = candBars?.get(input.endMinute)
-  if (corrupted.has(candidateSymbol) || candBars === undefined || candStart === undefined || candEnd === undefined) {
+  const recentStart = Math.max(input.startMinute, input.endMinute - PEER_CONTEXT_CONFIG.recentTailMinutes)
+  const eligiblePeers: IndexedEligiblePeer[] = []
+  for (const { symbol, cluster } of eligibleMeta) {
+    if (corrupted.has(symbol)) continue
+    const closes = closesBySymbol.get(symbol)
+    if (closes === undefined) continue
+    const pStart = closes.get(input.startMinute)
+    const pEnd = closes.get(input.endMinute)
+    const pRecent = closes.get(recentStart)
+    eligiblePeers.push({
+      symbol,
+      cluster,
+      closes,
+      fullLogRet: pStart !== undefined && pEnd !== undefined ? Math.log(pEnd / pStart) : null,
+      recentLogRet: pRecent !== undefined && pEnd !== undefined ? Math.log(pEnd / pRecent) : null,
+    })
+  }
+
+  return {
+    startMinute: input.startMinute,
+    endMinute: input.endMinute,
+    recentStart,
+    eligibleSet,
+    eligiblePeers,
+    closesBySymbol,
+    corrupted,
+  }
+}
+
+/**
+ * Derive compact, causal, direction-normalized cross-sectional peer context from
+ * a prebuilt same-cut index, strictly excluding the candidate symbol from peer pools.
+ */
+export const peerContextFromIndex = (
+  index: PeerContextIndex | null,
+  candidateSymbol: string,
+  side: 'LONG' | 'SHORT',
+): XenonPeerContext => {
+  if (index === null) return UNAVAILABLE_PEER_CONTEXT
+
+  const candBars = index.closesBySymbol.get(candidateSymbol)
+  const candStart = candBars?.get(index.startMinute)
+  const candEnd = candBars?.get(index.endMinute)
+  if (
+    index.corrupted.has(candidateSymbol) ||
+    candBars === undefined ||
+    candStart === undefined ||
+    candEnd === undefined
+  ) {
     return UNAVAILABLE_PEER_CONTEXT
   }
 
-  const dir = input.side === 'LONG' ? 1 : -1
+  const candidateCluster = portfolioRiskClusterForSymbol(candidateSymbol)
+  const dir = side === 'LONG' ? 1 : -1
   const candDirRet = dir * Math.log(candEnd / candStart)
 
   const broadPeers: { readonly symbol: string; readonly cluster: PortfolioRiskCluster; readonly dirRet: number }[] = []
   const groupPeers: { readonly symbol: string; readonly dirRet: number }[] = []
-  const groupPeerMaps: Map<number, number>[] = []
+  const groupPeerMaps: ReadonlyMap<number, number>[] = []
   let spyDirRet: number | null = null
 
-  const recentStart = Math.max(input.startMinute, input.endMinute - PEER_CONTEXT_CONFIG.recentTailMinutes)
   const groupRecentDirRets: number[] = []
   let spyRecentDirRet: number | null = null
 
-  for (const sym of eligible) {
-    if (corrupted.has(sym)) continue
-    const byMinute = closesBySymbol.get(sym)
-    if (byMinute === undefined) continue
-    const cluster = portfolioRiskClusterForSymbol(sym)
-    if (cluster === undefined) continue
-
-    const isSameGroup = candidateCluster !== undefined && cluster === candidateCluster
-    const pStart = byMinute.get(input.startMinute)
-    const pEnd = byMinute.get(input.endMinute)
-    if (pStart !== undefined && pEnd !== undefined) {
-      const dirRet = dir * Math.log(pEnd / pStart)
-      broadPeers.push({ symbol: sym, cluster, dirRet })
-      if (sym === 'SPY') spyDirRet = dirRet
+  for (const peer of index.eligiblePeers) {
+    if (peer.symbol === candidateSymbol) continue
+    const isSameGroup = candidateCluster !== undefined && peer.cluster === candidateCluster
+    if (peer.fullLogRet !== null) {
+      const dirRet = dir * peer.fullLogRet
+      broadPeers.push({ symbol: peer.symbol, cluster: peer.cluster, dirRet })
+      if (peer.symbol === 'SPY') spyDirRet = dirRet
       if (isSameGroup) {
-        groupPeers.push({ symbol: sym, dirRet })
-        groupPeerMaps.push(byMinute)
+        groupPeers.push({ symbol: peer.symbol, dirRet })
+        groupPeerMaps.push(peer.closes)
       }
     }
-
-    const pRecent = byMinute.get(recentStart)
-    if (pRecent !== undefined && pEnd !== undefined) {
-      const recentDirRet = dir * Math.log(pEnd / pRecent)
-      if (sym === 'SPY') spyRecentDirRet = recentDirRet
+    if (peer.recentLogRet !== null) {
+      const recentDirRet = dir * peer.recentLogRet
+      if (peer.symbol === 'SPY') spyRecentDirRet = recentDirRet
       if (isSameGroup) groupRecentDirRets.push(recentDirRet)
     }
   }
@@ -250,7 +323,7 @@ export const peerContextForCandidate = (input: PeerContextInput): XenonPeerConte
   }
 
   let peerReversal: XenonPeerContext['peerReversal'] = 'UNAVAILABLE'
-  if (input.endMinute > recentStart && groupRecentDirRets.length >= PEER_CONTEXT_CONFIG.minGroupPeers) {
+  if (index.endMinute > index.recentStart && groupRecentDirRets.length >= PEER_CONTEXT_CONFIG.minGroupPeers) {
     let revCount = 0
     let confCount = 0
     for (const ret of groupRecentDirRets) {
@@ -276,13 +349,15 @@ export const peerContextForCandidate = (input: PeerContextInput): XenonPeerConte
   let crowdingRisk: XenonPeerContext['crowdingRisk'] = 'UNAVAILABLE'
   if (groupLeadership !== 'UNAVAILABLE') {
     const spyBars =
-      candidateSymbol !== 'SPY' && eligible.has('SPY') && !corrupted.has('SPY') ? closesBySymbol.get('SPY') : undefined
+      candidateSymbol !== 'SPY' && index.eligibleSet.has('SPY') && !index.corrupted.has('SPY')
+        ? index.closesBySymbol.get('SPY')
+        : undefined
     const candSpySteps: number[] = []
     const spySteps: number[] = []
     const candGroupSteps: number[] = []
     const groupMedianSteps: number[] = []
 
-    for (let m = input.startMinute + 1; m <= input.endMinute; m++) {
+    for (let m = index.startMinute + 1; m <= index.endMinute; m++) {
       const cPrev = candBars.get(m - 1)
       const cCurr = candBars.get(m)
       if (cPrev === undefined || cCurr === undefined) continue
@@ -335,3 +410,10 @@ export const peerContextForCandidate = (input: PeerContextInput): XenonPeerConte
     crowdingRisk,
   }
 }
+
+/**
+ * Derive compact, causal, direction-normalized cross-sectional peer context from
+ * same-cut eligible session bars, strictly excluding the candidate symbol from peer pools.
+ */
+export const peerContextForCandidate = (input: PeerContextInput): XenonPeerContext =>
+  peerContextFromIndex(buildPeerContextIndex(input), input.candidateSymbol, input.side)
