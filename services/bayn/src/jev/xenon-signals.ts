@@ -39,6 +39,7 @@ import {
   resolveCausalSessionClosedRoundTrips,
   type SessionClosedRoundTrip,
   type SessionReentryError,
+  type SessionReentryFeeModel,
 } from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import {
@@ -56,7 +57,10 @@ const symbols = v52CandidateSymbols.map((symbol) => {
 type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'>
 
 interface XenonObservation {
-  readonly protocol?: Parameters<typeof usesRollingXenon>[0] & Parameters<typeof usesReconciledXenonBaskets>[0]
+  readonly protocol?: Parameters<typeof usesRollingXenon>[0] &
+    Parameters<typeof usesReconciledXenonBaskets>[0] & {
+      readonly executionModel?: SessionReentryFeeModel
+    }
   readonly snapshot: {
     readonly manifest: Pick<
       StrategyMarketSnapshot['manifest'],
@@ -618,6 +622,7 @@ const evaluateXenonPlan = (
       sessionDate,
       cutoffAt,
       cutoffMinute: minute,
+      ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
       ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
       ...(options?.sessionClosedRoundTrips === undefined
         ? {}
