@@ -65,6 +65,7 @@ export {
   resolveXenonV60EvidenceMode,
   reverseV59ChoiceOptions,
   v60XenonQuestionSetFingerprint,
+  v60XenonJevPolicyHash,
   type PreparedV59XenonJevRequest,
   type V59ChoiceCriterion,
   type V59ChoiceOrderInvarianceReport,

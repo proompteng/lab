@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
@@ -42,9 +43,12 @@ import {
   buildXenonCandidateState,
   v59XenonJevPolicy,
   v59XenonJevPolicyHash,
+  v59XenonJevCompletePolicyHash,
   type XenonDirection,
   type XenonFeatureInputs,
 } from './v59-xenon-features'
+import { UNAVAILABLE_PEER_CONTEXT } from './xenon-peer-context'
+import { UNAVAILABLE_TAPE_CONTEXT } from './xenon-tape-context'
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -425,310 +429,98 @@ const buildV60QuestionsUncached = (
   evidenceMode: XenonV60EvidenceMode,
   reverseChoice: boolean,
 ): Record<string, V59XenonQuestion> => {
-  const chartRef = '`chart`'
-  const legendRef = '`legend`'
-  const candRef = '`candidate`'
-  const obsRef = OBSERVED_MARKET_STATE_PATH
-  const hasObserved = evidenceMode === 'CHART_WITH_OBSERVED_MARKET'
-  const dirWord = side === 'LONG' ? 'long' : 'short'
-  const favSide = side === 'LONG' ? 'upper' : 'lower'
-  const advSide = side === 'LONG' ? 'lower' : 'upper'
-  const favColor = side === 'LONG' ? 'green upward' : 'red downward'
-  const favBar = side === 'LONG' ? 'green bullish' : 'red bearish'
-  const revBar = side === 'LONG' ? 'red bearish' : 'green bullish'
-  const revTail = side === 'LONG' ? 'upper' : 'lower'
-  const spikeDesc =
-    side === 'LONG'
-      ? 'steep vertical green spike with a long upper rejection wick'
-      : 'steep vertical red plunge with a long lower rejection wick'
-
-  const regimeCriteria: Record<string, V59ChoiceCriterion> = {
-    orderly_directional: {
-      what: `Steady ${favBar} candle bodies stepping cleanly with shallow pullbacks`,
-      not_for: 'Sideways overlapping bars trapped inside a narrow horizontal band',
-      examples: [`Series of crisp ${favBar} bodies stepping steadily with mild pullbacks`],
-    },
-    tight_compression: {
-      what: 'Narrow compact candle bodies clustering tightly around a flat central band',
-      not_for: 'Wide directional bars accelerating sharply away from recent range bounds',
-      examples: ['Row of small overlapping bodies hugging a flat horizontal shelf'],
-    },
-    erratic_whipsaw: {
-      what: 'Alternating opposing candle bodies with tall shadows crossing back repeatedly',
-      not_for: 'Smooth directional progression holding firmly along one side of VWAP',
-      examples: [`Tall ${favBar} bar followed immediately by a tall ${revBar} engulfing wick`],
-    },
-    climactic_exhaustion: {
-      what: 'Steep extended thrust stalling on oversized climactic volume with rejection wicks',
-      not_for: 'Calm steady expansion with modest balanced candle bodies',
-      examples: [`Oversized ${spikeDesc} printing on heavy volume`],
-    },
-  }
-
-  const vwapCriteria: Record<string, V59ChoiceCriterion> = {
-    aligned_favorable: {
-      what: `Recent completed candles close on the ${favSide} side of the amber VWAP curve`,
-      not_for: 'Candles slicing repeatedly across the amber VWAP curve in both directions',
-      examples: [`Pullbacks pause near the amber curve while closes stay on the ${favSide} side`],
-    },
-    aligned_adverse: {
-      what: `Recent completed candles close on the ${advSide} side of the amber VWAP curve`,
-      not_for: `Candles reclaiming the ${favSide} side with sustained ${favBar} closes`,
-      examples: [`Counter moves stall at the amber curve on the ${advSide} side`],
-    },
-    pinned_neutral: {
-      what: 'Small compact candle bodies hug directly along the amber VWAP curve',
-      not_for: 'Wide erratic swings stretching sharply away from the amber curve',
-      examples: ['Flat cluster of narrow candles resting straight across the amber line'],
-    },
-    slicing_whipsaw: {
-      what: 'Large alternating candles whip aggressively across the amber VWAP curve',
-      not_for: 'Clean single-side separation respecting the amber VWAP curve',
-      examples: ['Wide opposing bars crossing the amber line without holding ground'],
-    },
-  }
-
-  return {
-    [V59_XENON_QUESTION_NAMES.chartIdentifiable]: {
-      type: 'noul',
-      instructions: {
-        question: `Does ${chartRef} display distinct recent candlesticks with visible bodies?`,
-        inspect: [chartRef],
-      },
-      criteria: {
-        true: 'Recent candlesticks show clear distinct bodies with coherent wicks across the price panel',
-        false: 'Flat single-tick dashes or blank gaps obscure the candlestick bodies across the price panel',
-      },
-    },
-    [V59_XENON_QUESTION_NAMES.tapeRegime]: {
-      type: 'choice',
-      instructions: {
-        question: `Which candle pattern best matches the latest completed bars in ${chartRef}?`,
-        inspect: [chartRef],
-      },
-      criteria: reverseChoice ? reverseRecord(regimeCriteria) : regimeCriteria,
-    },
-    [V59_XENON_QUESTION_NAMES.vwapIdentifiable]: {
-      type: 'noul',
-      instructions: {
-        question: `Is the solid amber VWAP line clearly visible next to the latest candles in ${chartRef}?`,
-        inspect: [chartRef, legendRef],
-      },
-      criteria: {
-        true: 'The solid amber line appears cleanly with readable separation from nearby candle bodies',
-        false: 'The solid amber line is clipped, absent, or buried inside flat zero-range ticks',
-      },
-    },
-    [V59_XENON_QUESTION_NAMES.vwapPosture]: {
-      type: 'choice',
-      instructions: {
-        question: `In ${chartRef}, which position relative to the amber VWAP curve fits the latest completed candles?`,
-        inspect: [chartRef, legendRef],
-      },
-      criteria: reverseChoice ? reverseRecord(vwapCriteria) : vwapCriteria,
-    },
-    [V59_XENON_QUESTION_NAMES.catalystConfirmed]: {
-      type: 'noul',
-      instructions: {
-        question: `In ${chartRef}, do the latest completed candles show active ${favColor} momentum with confirming volume?`,
-        inspect: [chartRef, legendRef],
-      },
-      criteria: {
-        true: `Recent completed bars print solid ${favBar} bodies backed by active confirming volume bars in the lower pane`,
-        false:
-          'Recent completed bars stall flat, shrink into tiny bodies with weak volume, or print opposing rejection tails',
-      },
-    },
-    [V59_XENON_QUESTION_NAMES.favorableExcursion]: hasObserved
+  const chart = '`chart`'
+  const observed = OBSERVED_MARKET_STATE_PATH
+  const tape = '`candidate.tapeContext`'
+  const market = '`candidate.marketContext`'
+  const peers = '`candidate.peerContext`'
+  const withReadings = evidenceMode === 'CHART_WITH_OBSERVED_MARKET'
+  const direction = side === 'LONG' ? 'upward' : 'downward'
+  const favorable = side === 'LONG' ? 'upper' : 'lower'
+  const opposing = side === 'LONG' ? 'red bearish' : 'green bullish'
+  const names = V59_XENON_QUESTION_NAMES
+  // Keep the visual confirmation, regime, VWAP and exhaustion questions stable.
+  const questions = buildV59QuestionsUncached(side, reverseChoice)
+  questions[names.favorableExcursion] = {
+    type: 'noul',
+    instructions: withReadings
       ? {
-          type: 'noul',
-          instructions: {
-            question: `Does ${obsRef} show complete aligned support for the ${dirWord} direction in ${candRef}?`,
-            inspect: [obsRef, candRef],
-            focus: 'Require available observed market readings to agree cleanly with the intended direction',
-          },
-          criteria: {
-            true: `All observed market readings show intact complete bars with readings aligned strictly with the ${dirWord} arrow`,
-            false:
-              'Observed market readings show opposing readings, mixed signals, missing unavailable entries, or minute gaps',
-          },
+          question: `Does the current move in ${chart} show sustained ${direction} momentum in ${observed}?`,
+          inspect: [chart, observed],
+          focus:
+            'Use available moving averages, MACD, RSI, price bands, VWAP, weighted closes, ignoring warming, missing, gap readings.',
         }
       : {
-          type: 'noul',
-          instructions: {
-            question: `In ${chartRef}, do the latest completed closes hold firmly on the ${favSide} side of the blue dashed line?`,
-            inspect: [chartRef, legendRef],
-            focus: 'Verify observed close placement away from the crimson stop line without guessing future moves',
-          },
-          criteria: {
-            true: `Latest completed closes sit steadily on the ${favSide} side of the blue dashed line with clear space from the crimson stop`,
-            false: `Latest completed closes sit on the ${advSide} side of the blue dashed line pressing toward the crimson dashed stop`,
-          },
+          question: `Do recent candle bodies in ${chart} hold the ${favorable} side of the blue dashed line?`,
+          inspect: [chart],
         },
-    [V59_XENON_QUESTION_NAMES.exhaustionChase]: {
-      type: 'noul',
-      instructions: {
-        question: `In ${chartRef}, does the latest candle print an overextended vertical spike stalling with a rejection wick?`,
-        inspect: hasObserved ? [chartRef, obsRef] : [chartRef],
-      },
-      criteria: {
-        true: `Latest bar shows a ${spikeDesc} stretched far from preceding bodies on climactic volume`,
-        false: 'Latest bar prints a modest controlled body near recent structure with balanced wicks',
-      },
+    criteria: {
+      true: `Successive closes hold the ${favorable} side with continued ${direction} progress`,
+      false: `Prominent ${opposing} bodies reverse the move through the blue dashed line`,
     },
-    [V59_XENON_QUESTION_NAMES.adverseReversal]: {
-      type: 'noul',
-      instructions: {
-        question: `In ${chartRef}, do the latest completed candles show an active ${revBar} reversal against the ${dirWord} arrow?`,
-        inspect: hasObserved ? [chartRef, obsRef] : [chartRef],
-      },
-      criteria: {
-        true: `Recent completed bars print prominent ${revBar} bodies with long ${revTail} rejection tails pushing toward the crimson line`,
-        false: `Recent completed bars hold calm balanced wicks moving steadily with the ${dirWord} arrow direction`,
-      },
-    },
-    [V59_XENON_QUESTION_NAMES.brokenTape]: hasObserved
-      ? {
-          type: 'noul',
-          instructions: {
-            question: `Does the recent tape in ${chartRef} show severe print gaps given ${obsRef}?`,
-            inspect: [chartRef, obsRef],
-          },
-          criteria: {
-            true: `Missing candle slots, flat single-tick dashes, disjoint jumps, or gap markers in ${obsRef} dominate the window`,
-            false: `Continuous candle bodies with steady volume fill the window while ${obsRef} marks bars complete`,
-          },
-        }
-      : {
-          type: 'noul',
-          instructions: {
-            question: `In ${chartRef}, do recent bars show severe missing prints across the visible window?`,
-            inspect: [chartRef],
-          },
-          criteria: {
-            true: 'Repeated missing candle slots, flat single-tick dashes, or isolated vertical jumps dominate the visible window',
-            false: 'Continuous candle bodies with steady active volume bars fill the visible window',
-          },
-        },
-    [V59_XENON_QUESTION_NAMES.directionalConviction]: {
-      type: 'score',
-      instructions: {
-        question: `In ${chartRef}, how decisive is recent ${favColor} candle follow-through toward the emerald line?`,
-        inspect: [chartRef, legendRef],
-      },
-      criteria: [
-        {
-          what: `Forceful ${revBar} candle pressing sharply toward the crimson dashed line`,
-          examples: [`Full ${revBar} body engulfing the blue shaded span`],
-        },
-        {
-          what: 'Stalled tiny doji bodies with opposing rejection tails showing weak push',
-          examples: ['Spinning top candles pinned flat beside the blue dashed line'],
-        },
-        {
-          what: `Modest single ${favBar} bar sitting inside overlapping neighboring shadows`,
-          examples: [`Small ${favBar} body tucked inside the nearby wick range`],
-        },
-        {
-          what: `Steady consecutive ${favBar} closes stepping cleanly toward the emerald line`,
-          examples: [`Back-to-back ${favBar} bodies pressing away from the shaded span`],
-        },
-        {
-          what: `Decisive full-body ${favBar} expansion accelerating on firm confirming volume`,
-          examples: [`Strong ${favBar} bars expanding cleanly toward the emerald line with rising volume`],
-        },
-      ],
-    },
-    [V59_XENON_QUESTION_NAMES.corridorClarity]: {
-      type: 'score',
-      instructions: {
-        question: `In ${chartRef}, how clear is the visible price lane toward the emerald dashed line?`,
-        inspect: [chartRef, legendRef],
-        focus: 'Judge only whether prior candle congestion occupies the space toward the emerald dashed line',
-      },
-      criteria: [
-        {
-          what: 'Dense wall of prior candle bodies sitting immediately beside the blue dashed line',
-          examples: ['Heavy congestion block occupying the entire visible lane'],
-        },
-        {
-          what: 'Prominent opposing swing ledge blocking the nearer stretch toward the emerald line',
-          examples: ['Tall rejection cluster sitting directly in front of the entry line'],
-        },
-        {
-          what: 'Single moderate pause shelf sitting midway along the path to the emerald line',
-          examples: ['Brief sideways cluster visible partway toward the emerald line'],
-        },
-        {
-          what: 'Mostly open visual lane interrupted only by isolated thin wicks',
-          examples: ['Clean vertical space with a stray single wick tip'],
-        },
-        {
-          what: 'Completely open air with zero opposing bodies visible along the lane',
-          examples: ['Uncontested whitespace spanning cleanly toward the emerald dashed line'],
-        },
-      ],
-    },
-    [V59_XENON_QUESTION_NAMES.tapeQuality]: hasObserved
-      ? {
-          type: 'score',
-          instructions: {
-            question: `How consistent are ${chartRef} price-volume bars with ${obsRef} for this ${dirWord} entry?`,
-            inspect: [chartRef, obsRef, candRef],
-          },
-          criteria: [
-            {
-              what: `Broken gapped bars or ${obsRef} readings directly opposing the ${dirWord} chart signal`,
-              examples: [`Sparse ticks alongside opposing markers across ${obsRef}`],
-            },
-            {
-              what: `Thin choppy candles with uneven volume and mostly opposing ${obsRef} markers`,
-              examples: [`Tiny erratic bodies while ${obsRef} leans against the ${dirWord} arrow`],
-            },
-            {
-              what: `Mixed candle quality with flat volume or partially unavailable readings in ${obsRef}`,
-              examples: [`Readable bars paired with split neutral or unavailable markers in ${obsRef}`],
-            },
-            {
-              what: `Clean active price-volume bars broadly aligned with intact ${obsRef} readings`,
-              examples: [`Steady ${favBar} bars with complete ${obsRef} markers supporting the ${dirWord} side`],
-            },
-            {
-              what: `Crisp expanding directional volume with complete full agreement across ${obsRef}`,
-              examples: [`Firm ${favBar} expansion backed by uniform volume and unanimous ${obsRef} agreement`],
-            },
-          ],
-        }
-      : {
-          type: 'score',
-          instructions: {
-            question: `In ${chartRef}, how coherent is candle price-volume participation across the recent window?`,
-            inspect: [chartRef],
-          },
-          criteria: [
-            {
-              what: 'Broken sparse prints with empty volume bars and flat single-tick dashes',
-              examples: ['Isolated horizontal dashes separated by sudden vertical jumps and blank volume'],
-            },
-            {
-              what: 'Erratic wide shadows paired with choppy uneven volume spikes',
-              examples: ['Tiny bodies buried inside opposing wicks with sporadic tall volume bars'],
-            },
-            {
-              what: 'Modest steady candle formation with quiet consistent volume participation',
-              examples: ['Continuous small bodies with flat readable volume bars'],
-            },
-            {
-              what: 'Clean continuous candlesticks paired with consistent active volume bars',
-              examples: ['Orderly candle bodies moving smoothly alongside firm volume'],
-            },
-            {
-              what: `Crisp full-body ${favBar} candles backed by expanding confirming volume`,
-              examples: [`Distinct ${favBar} bodies stepping smoothly with rising volume histogram bars`],
-            },
-          ],
-        },
   }
+  questions[names.tapeQuality] = {
+    type: 'score',
+    instructions: withReadings
+      ? {
+          question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
+          inspect: [chart, tape, observed],
+          focus: 'Use available volume, spread, executable depth, recent prints.',
+        }
+      : {
+          question: `How sustained is trading participation in the recent volume bars of ${chart}?`,
+          inspect: [chart],
+        },
+    criteria: [
+      { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
+      { what: 'Thin sporadic participation', examples: ['Widely spaced bursts with quiet stretches'] },
+      { what: 'Mixed participation', examples: ['Ordinary volume interspersed with quieter bars'] },
+      { what: 'Steady participation', examples: ['Continuous prints on several substantial volume bars'] },
+      { what: 'Strong sustained participation', examples: ['Consecutive high volume bars throughout the move'] },
+    ],
+  }
+  if (!withReadings) return questions
+  questions[names.brokenTape] = {
+    type: 'noul',
+    instructions: {
+      question: `Do recent completed bars in ${chart} show severe gaps in trading activity?`,
+      inspect: [chart, observed, tape],
+      focus: `Use bar coverage in ${observed} with ${tape}, excluding the session boundary, ignoring warming indicators.`,
+    },
+    criteria: {
+      true: 'Repeated empty intervals separate isolated price jumps with sparse prints',
+      false: 'Price bars continue through the session with regular prints',
+    },
+  }
+  questions[names.adverseReversal] = {
+    type: 'noul',
+    instructions: {
+      question: `Is the ${direction} move visibly reversing in ${chart}?`,
+      inspect: [chart, market],
+      focus: `Use an available Webull bar in ${market} for corroboration without treating benchmark headwinds alone as a reversal.`,
+    },
+    criteria: {
+      true: `Strong ${opposing} bodies engulf recent progress with rejection wicks`,
+      false: 'Recent closes hold the move despite brief opposing wicks',
+    },
+  }
+  questions[names.directionalConviction] = {
+    type: 'score',
+    instructions: {
+      question: `How strong is the candidate's own ${direction} follow-through in ${chart} relative to ${peers}?`,
+      inspect: [chart, peers],
+      focus:
+        'Weigh group leadership against peer reversals only with full coverage, otherwise use visible candles alone.',
+    },
+    criteria: [
+      { what: 'The move has reversed', examples: [`Large ${opposing} bodies erase progress`] },
+      { what: 'Weak follow-through', examples: ['A lagging passenger stalls as its group turns'] },
+      { what: 'Mixed follow-through', examples: ['Overlapping candles drift with the group'] },
+      { what: 'Firm follow-through', examples: ['Successive directional closes keep pace with confirming peers'] },
+      { what: 'Distinct leadership', examples: ['Clean directional closes persist while peers stall'] },
+    ],
+  }
+  return questions
 }
 
 const freezeDeep = <T>(value: T): T => {
@@ -793,20 +585,24 @@ if (Result.isFailure(computedV60Fingerprint)) {
 }
 export const v60XenonQuestionSetFingerprint: string = computedV60Fingerprint.success
 
-const valueReferencesObservedMarket = (value: unknown): boolean => {
-  if (typeof value === 'string') return value.includes(OBSERVED_MARKET_STATE_PATH)
-  if (Array.isArray(value)) return value.some(valueReferencesObservedMarket)
-  if (typeof value === 'object' && value !== null) {
-    return Object.values(value).some(valueReferencesObservedMarket)
-  }
-  return false
+export const v60XenonJevPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    schemaVersion: 'bayn.xenon-v60-jev-policy.v1',
+    scoring: v59XenonJevCompletePolicyHash,
+    questions: v60XenonQuestionSetFingerprint,
+    chart: 'ELAPSED_MINUTES_WITH_SESSION_BREAK',
+    choice: 'IDENTIFIABLE_ADVERSE_MASS',
+    admission: 'CORE_AND_LOWER_TAIL_VETO',
+    priority: 'ROLLING_COMPOSITE_QUALITY',
+  }),
+)
+
+const candidatePaths = ['observedMarket', 'tapeContext', 'marketContext', 'peerContext'] as const
+const referencesPath = (value: unknown, path: string): boolean => {
+  if (typeof value === 'string') return value.includes(path)
+  return typeof value === 'object' && value !== null && Object.values(value).some((item) => referencesPath(item, path))
 }
 
-/**
- * Full TypeScript port of `lint_v59_xenon_jev_request` enforcing all `SINGLE_STAGE_JAGGEDNESS_RULES`,
- * zero `box` questions, verified `bayn_chart_image_<sha256>` asset binding, and companion
- * presence/identifiability Noul enforcement for every Choice question.
- */
 export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
   const issues: SingleStageJaggednessLintIssue[] = []
   if (typeof request !== 'object' || request === null || Array.isArray(request)) {
@@ -920,26 +716,43 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
     typeof state === 'object' && state !== null && !Array.isArray(state)
       ? (state as Record<string, unknown>)['candidate']
       : undefined
-  const hasObservedMarket =
-    typeof candidateObj === 'object' &&
-    candidateObj !== null &&
-    !Array.isArray(candidateObj) &&
-    typeof (candidateObj as Record<string, unknown>)['observedMarket'] === 'object' &&
-    (candidateObj as Record<string, unknown>)['observedMarket'] !== null &&
-    !Array.isArray((candidateObj as Record<string, unknown>)['observedMarket'])
-  if (!hasObservedMarket && typeof obj['questions'] === 'object' && obj['questions'] !== null) {
-    for (const [name, rawQ] of Object.entries(obj['questions'] as Record<string, unknown>)) {
-      if (valueReferencesObservedMarket(rawQ)) {
-        issues.push({
-          code: 'state_path',
-          path: `$.questions.${name}`,
-          detail: 'Question references candidate.observedMarket when state.candidate.observedMarket is absent',
-        })
+  const candidate =
+    typeof candidateObj === 'object' && candidateObj !== null ? (candidateObj as Record<string, unknown>) : {}
+  if (typeof obj['questions'] === 'object' && obj['questions'] !== null) {
+    for (const field of candidatePaths) {
+      const value = candidate[field]
+      if (typeof value === 'object' && value !== null && !Array.isArray(value)) continue
+      for (const [name, rawQ] of Object.entries(obj['questions'])) {
+        if (referencesPath(rawQ, '`candidate.' + field + '`')) {
+          issues.push({
+            code: 'state_path',
+            path: '$.questions.' + name,
+            detail: 'Question references candidate.' + field + ' when state.candidate.' + field + ' is absent',
+          })
+        }
       }
     }
   }
 
   return issues
+}
+
+const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, version: XenonQuestionSetVersion) => {
+  if (version !== 'v60' || features.observedMarket === undefined) return buildXenonCandidateState(features, assetKey)
+  return buildXenonCandidateState(
+    {
+      ...features,
+      marketContext: features.marketContext ?? {
+        webullBarDirection: 'UNAVAILABLE',
+        webullCloseVsIex: 'UNAVAILABLE',
+        webullBarAgreement: 'UNAVAILABLE',
+        benchmarkRegime: 'UNAVAILABLE',
+      },
+      tapeContext: features.tapeContext ?? UNAVAILABLE_TAPE_CONTEXT,
+      peerContext: features.peerContext ?? UNAVAILABLE_PEER_CONTEXT,
+    },
+    assetKey,
+  )
 }
 
 export interface PreparedV59XenonJevRequest {
@@ -958,7 +771,7 @@ const finalizeV59Request = (
   rawRequest: unknown,
   assetKey: string,
   pngHash: string,
-  options?: { readonly includeWireOrder?: boolean },
+  policyHash: string,
 ): Result.Result<PreparedV59XenonJevRequest, JevContractError> =>
   Result.gen(function* () {
     const decoded = yield* Schema.decodeUnknownResult(
@@ -978,20 +791,17 @@ const finalizeV59Request = (
     }
 
     const prepared = yield* prepareJevRequest(decoded)
-    const includeWireOrder = options?.includeWireOrder !== false
     // Preserve Choice option insertion order in wireBody so forward vs reversed probes never collide.
-    const wireBody = includeWireOrder ? JSON.stringify(decoded) : ''
-    const wireOrderHash = includeWireOrder
-      ? yield* canonicalHashV1Result({ wireBody }).pipe(
-          Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 wire payload', cause })),
-        )
-      : ''
+    const wireBody = JSON.stringify(decoded)
+    const wireOrderHash = yield* canonicalHashV1Result({ wireBody }).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 wire payload', cause })),
+    )
 
     return {
       request: prepared.request as V59XenonJevRequest,
       requestHash: prepared.requestHash,
       canonicalHash: prepared.requestHash,
-      policyHash: v59XenonJevPolicyHash,
+      policyHash,
       wireBody,
       wireOrderHash,
       questionCount: Object.keys(decoded.questions).length,
@@ -1022,7 +832,7 @@ export const buildV59XenonJevRequestCompact = (input: {
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildXenonCandidateState(input.features, assetKey)
+    const state = yield* buildQuestionState(input.features, assetKey, questionSet)
     const stateIssues: SingleStageJaggednessLintIssue[] = []
     const stateStrings = new Set<string>()
     const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
@@ -1096,7 +906,7 @@ export const buildV59XenonJevRequest = (input: {
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildXenonCandidateState(input.features, assetKey)
+    const state = yield* buildQuestionState(input.features, assetKey, questionSet)
     const questions =
       questionSet === 'v60'
         ? buildV60Questions(
@@ -1117,7 +927,12 @@ export const buildV59XenonJevRequest = (input: {
         },
       },
     }
-    return yield* finalizeV59Request(rawRequest, assetKey, pngHash)
+    return yield* finalizeV59Request(
+      rawRequest,
+      assetKey,
+      pngHash,
+      questionSet === 'v60' ? v60XenonJevPolicyHash : v59XenonJevPolicyHash,
+    )
   })
 
 /**
@@ -1129,6 +944,11 @@ export const reverseV59ChoiceOptions = (
 ): Result.Result<PreparedV59XenonJevRequest, JevContractError> => {
   const assetKey = request.state.chart
   const pngHash = assetKey.slice(V59_XENON_CHART_ASSET_PREFIX.length)
+  const v60 = buildV60Questions(
+    request.state.candidate.direction,
+    resolveXenonV60EvidenceMode(request.state.candidate),
+    false,
+  )
   return finalizeV59Request(
     {
       model: request.model,
@@ -1138,6 +958,7 @@ export const reverseV59ChoiceOptions = (
     },
     assetKey,
     pngHash,
+    isDeepStrictEqual(request.questions, v60) ? v60XenonJevPolicyHash : v59XenonJevPolicyHash,
   )
 }
 

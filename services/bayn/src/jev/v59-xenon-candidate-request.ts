@@ -21,7 +21,12 @@ import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
-import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
+import {
+  v59XenonJevPolicyHash,
+  v60XenonJevPolicyHash,
+  V59_XENON_ORDER_TAGS,
+  type XenonFeatureInputs,
+} from './v59-xenon-jev-questions'
 import {
   buildV59XenonJevRequestCompact,
   type V59XenonJevRequest,
@@ -366,10 +371,11 @@ export const buildV59XenonJevRequestFromEntryInput = (
       pngHash: rendered.pngHash,
       questionSet,
     })
+    const policyHash = questionSet === 'v60' ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
     const chartHash = yield* canonicalHashV1Result({
-      schemaVersion: 'bayn.xenon-v59-chart-binding.v1',
+      schemaVersion: questionSet === 'v60' ? 'bayn.xenon-v60-chart-binding.v1' : 'bayn.xenon-v59-chart-binding.v1',
       pngHash: rendered.pngHash,
-      policyHash: v59XenonJevPolicyHash,
+      policyHash,
       assetKey: prepared.assetKey,
     }).pipe(
       Result.mapError((cause) => new JevContractError({ message: 'Unable to hash Xenon v59 chart binding', cause })),
@@ -379,7 +385,7 @@ export const buildV59XenonJevRequestFromEntryInput = (
       jevRequest: prepared.request,
       jevRequestHash: prepared.requestHash,
       chartHash,
-      policyHash: v59XenonJevPolicyHash,
+      policyHash,
     })
     if (frozen) {
       frozenBuiltV59Requests.set(input, result)

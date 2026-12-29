@@ -20,6 +20,9 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
       expect(value.state.candidate.direction).toBe('SHORT')
       expect(value.state.candidate.observedMarket?.minuteBars).toBe('COMPLETE')
       expect(value.state.candidate.observedMarket?.closeVsFiveMinuteVwap).toBe('UNAVAILABLE')
+      expect(value.state.candidate.peerContext?.coverage).toBe('UNAVAILABLE')
+      expect(value.state.candidate.tapeContext?.windowCoverage).toBe('UNAVAILABLE')
+      expect(value.state.candidate.marketContext?.webullBarAgreement).toBe('UNAVAILABLE')
       expect(Object.keys(value.assets)).toEqual([value.state.chart])
     }
     const answer = makeV59Response(value, mode === 'wrong-model' ? { model: 'unexpected' } : { brokenTape: 0.78 })
@@ -46,7 +49,7 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
 test('rehearses the observed opening request with unavailable warm-up evidence and accepts a valid veto', async () => {
   const result = await replay('veto')
   if (Exit.isFailure(result)) throw new Error('Expected a valid veto')
-  expect(result.value.requestHash).toBe('db2249d79875a694e58ba8f64f6fc7ec07d8c48f39954969aff1d7f961a1458a')
+  expect(result.value.requestHash).toBe('9d61c0b40f28e272e51c525b17c4c9757c9fbe691b46b9381abdf528d784ad69')
   expect(result.value.usage).toEqual({
     model: 'jev-1.16.0',
     startedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),

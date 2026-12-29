@@ -57,7 +57,7 @@ export type XenonTapeContext = typeof TapeContextSchema.Type
 
 type WindowPath = typeof ExactWindowPathSchema.Type
 
-const UNAVAILABLE_TAPE_CONTEXT: XenonTapeContext = Object.freeze({
+export const UNAVAILABLE_TAPE_CONTEXT: XenonTapeContext = Object.freeze({
   mediumWindowPath: 'UNAVAILABLE',
   shortWindowPath: 'UNAVAILABLE',
   latestMoveVsVolatility: 'UNAVAILABLE',

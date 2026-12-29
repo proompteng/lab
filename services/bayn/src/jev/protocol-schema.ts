@@ -1,6 +1,9 @@
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY } from '../feature-flags/catalog'
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
+import { MarketContextSchema, WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS } from './xenon-market-context'
+import { TapeContextSchema } from './xenon-tape-context'
+import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { Result, Schema } from 'effect'
 
@@ -76,7 +79,7 @@ import {
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
-import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -237,6 +240,23 @@ export const v60EquityPolicy = Object.freeze({
   ...v59EquityPolicy,
   schemaVersion: 'bayn.v60-equity-policy.v1' as const,
   portfolioRisk: v60PortfolioRiskPolicy,
+  xenonJevFilterPolicyHash: v60XenonJevPolicyHash,
+  vetoes: Object.freeze([
+    'RED_FLAG_VETO',
+    'UNREADABLE_CHART',
+    'REGIME_EXHAUSTION',
+    'THESIS_UNSUPPORTED',
+    'MIDDLE_BAND_UNCERTAIN',
+    'BIMODAL_SCORE_RISK',
+  ]),
+  stopBudget: 'STOP_LIMIT_WITH_EXIT_COSTS',
+  candidateContext: Object.freeze({
+    market: Object.freeze(Object.keys(MarketContextSchema.fields).sort()),
+    closeToleranceBps: Number(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS),
+    tape: Object.freeze(Object.keys(TapeContextSchema.fields).sort()),
+    peers: Object.freeze(Object.keys(PeerContextSchema.fields).sort()),
+    peerSelection: PEER_CONTEXT_CONFIG,
+  }),
   scaledSizing: v60XenonScaledSizingPolicy,
   admission: Object.freeze({ opening: 'VETO_ONLY', rolling: 'CONVICTION' } as const),
   entryDrift: v60EntryDriftPolicy,

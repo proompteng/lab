@@ -29,6 +29,7 @@ import {
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicyHash,
   v60XenonQuestionSetFingerprint,
+  v60XenonJevPolicyHash,
   type V59XenonQuestion,
   type XenonDirection,
   type XenonFeatureInputs,
@@ -274,6 +275,9 @@ describe('V60 Xenon System One question set', () => {
           const reversed = Result.getOrThrow(reverseV59ChoiceOptions(built.request))
           expect(lintV59XenonJevRequest(reversed.request)).toEqual([])
           expect(reversed.requestHash).toBe(built.requestHash)
+          expect(built.policyHash).toBe(v60XenonJevPolicyHash)
+          expect(reversed.policyHash).toBe(built.policyHash)
+          expect(built.policyHash).not.toBe(v59XenonJevPolicyHash)
           expect(reversed.wireOrderHash).not.toBe(built.wireOrderHash)
 
           const contractPrepared = Result.getOrThrow(prepareJevRequest(built.request))
@@ -408,6 +412,27 @@ describe('V60 Xenon System One question set', () => {
       '`candidate.observedMarket`',
     )
 
+    const request = rollingAligned.request
+    const names = V59_XENON_QUESTION_NAMES
+    for (const name of [names.catalystConfirmed, names.tapeRegime, names.vwapPosture, names.exhaustionChase]) {
+      expect(request.questions[name]).toEqual(v59Opening.request.questions[name])
+    }
+    for (const [name, field] of [
+      [names.directionalConviction, 'peerContext'],
+      [names.adverseReversal, 'marketContext'],
+      [names.tapeQuality, 'tapeContext'],
+      [names.favorableExcursion, 'observedMarket'],
+    ] as const) {
+      expect(request.questions[name]?.instructions.inspect).toContain('`candidate.' + field + '`')
+      const missing = structuredClone(request)
+      Reflect.deleteProperty(missing.state.candidate, field)
+      expect(
+        lintV59XenonJevRequest(missing).some(
+          (issue) => issue.code === 'state_path' && issue.path === '$.questions.' + name,
+        ),
+      ).toBe(true)
+    }
+
     const hashes = new Set([
       rollingChartOnly.requestHash,
       rollingAligned.requestHash,
@@ -505,6 +530,6 @@ describe('V60 Xenon System One question set', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
-    expect(v60EquityPolicyHash).toBe('5845dbd8e1d26194ef1cc22a4309a5c0e34a6ffc97e223a7a386658f8387b056')
+    expect(v60EquityPolicyHash).toBe('a91d570f823f66d727684a1fecb2e38f541f45a210737a1e0d8947ef91713089')
   })
 })
