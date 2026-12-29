@@ -16,6 +16,7 @@ SECOND = 1_000_000_000
 WINDOW = 300 * SECOND
 QUOTE_AGE = 2 * SECOND
 MAX_PRINT_DELAY = 5 * SECOND
+_ALL_ROWS = slice(None)
 
 
 class Gap(ValueError):
@@ -50,7 +51,7 @@ class Tape:
             if np.any(clock < 0) or np.any(clock[1:] < clock[:-1]) or np.any(columns[0] <= 0):
                 raise ValueError("expected monotone event time and positive ingest clocks")
 
-    def book(self, rows: slice | np.ndarray = slice(None)) -> TopOfBook:
+    def book(self, rows: slice | np.ndarray = _ALL_ROWS) -> TopOfBook:
         return TopOfBook.from_quotes(
             self.quote_ns[rows],
             self.bid[rows],

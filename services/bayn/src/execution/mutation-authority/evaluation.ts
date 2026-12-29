@@ -1,11 +1,12 @@
 import { Result } from 'effect'
 
+import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import { MarketKind, instrumentMarket } from '../../instruments'
 import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
-import { validateBracketRisk } from './bracket-risk'
+import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
 import { validateIntentAuthorityBinding, validateSnapshotBindings } from './binding'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 import {
@@ -33,8 +34,10 @@ export const validateExecutionCapitalLimits = (
   if (Result.isFailure(binding)) return Result.fail(binding.failure)
   const snapshotBinding = validateSnapshotBindings(authority, snapshot)
   if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
-  const pendingSellCoverage = validatePendingSellCoverage(snapshot)
-  if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
+  if (!context.closeOnly) {
+    const pendingSellCoverage = validatePendingSellCoverage(snapshot)
+    if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
+  }
 
   const prospectiveOrderCount = snapshot.openOrders.length + submittedBrokerOrderCount(intent.protection)
   if (prospectiveOrderCount > limits.maxOpenOrders) {
@@ -64,7 +67,7 @@ export const validateExecutionCapitalLimits = (
     }
     pendingOrders.push({
       symbol: order.symbol,
-      side: notional > 0n ? 'BUY' : 'SELL',
+      side: alpacaOrderSideToContract(order.side) === IntentOrderSide.Buy ? 'BUY' : 'SELL',
       amount: absolute(notional),
       group: ocoOrderGroupKey(order),
       remainingAtoms:
@@ -258,14 +261,24 @@ export const validateExecutionCapitalLimits = (
     if (isJevProtocolV52OrNewer(protocol)) {
       if (context.dayStartEquityMicros === null)
         return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-      const sessionLoss = BigInt(context.dayStartEquityMicros) - BigInt(snapshot.account.equityMicros)
-      const incurredLoss = sessionLoss > observedLoss ? sessionLoss : observedLoss
+      const equityMicros = BigInt(snapshot.account.equityMicros)
+      const lastEquityMicros = BigInt(snapshot.account.lastEquityMicros)
+      const dayStartEquityMicros = BigInt(context.dayStartEquityMicros)
+      const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
       const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol)
-      return validateBracketRisk(snapshot, intent, intent.protection, {
-        open: (BigInt(snapshot.account.equityMicros) * BigInt(maxAggregateOpenRiskBps)) / 10_000n,
-        daily: BigInt(limits.maxDailyLossMicros) - incurredLoss,
-        drawdown: BigInt(context.maxDrawdownMicros) - observedDrawdown,
-      })
+      return validateBracketRisk(
+        snapshot,
+        intent,
+        intent.protection,
+        jevBracketRiskBudgets({
+          equityMicros,
+          maxAggregateOpenRiskBps,
+          maxDailyLossMicros: BigInt(limits.maxDailyLossMicros),
+          dailyAnchorEquityMicros,
+          maxDrawdownMicros: BigInt(context.maxDrawdownMicros),
+          peakEquityMicros: BigInt(context.peakEquityMicros),
+        }),
+      )
     }
   }
   return Result.succeed(undefined)
