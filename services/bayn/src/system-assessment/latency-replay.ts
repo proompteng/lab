@@ -68,7 +68,11 @@ export const latencyReplayPolicyMaterial = (
   riskPolicy: Policy,
 ) =>
   Result.gen(function* () {
-    const approved = yield* approvedExecutionRiskPolicyHashes(accountId, protocol.universe)
+    const approved = yield* approvedExecutionRiskPolicyHashes(
+      accountId,
+      protocol.universe,
+      policy === JevResearchPolicy.Candidate || policy === JevResearchPolicy.Incumbent ? protocol : undefined,
+    )
     if (!approved.includes(yield* canonicalHashV1Result(riskPolicy)))
       return yield* Result.fail(
         new SystemAssessmentError({
@@ -292,7 +296,11 @@ const bindStrategyLatencyReplayInput = (
     const protocol =
       binding.engine === ResearchStrategyEngine.Jev ? binding.parameters : binding.parameters.sharedProtocol
     const tariff = yield* registeredStrategyReplayInferenceTariff(definition.inferenceRateCard, input.interval, binding)
-    const approved = yield* approvedExecutionRiskPolicyHashes(definition.riskPolicy.accountId, protocol.universe)
+    const approved = yield* approvedExecutionRiskPolicyHashes(
+      definition.riskPolicy.accountId,
+      protocol.universe,
+      binding.engine === ResearchStrategyEngine.Jev ? binding.parameters : undefined,
+    )
     if (
       configuration.schemaVersion !== 'bayn.qualification-runtime.v3' ||
       (yield* canonicalHashV1Result(binding)) !== (yield* canonicalHashV1Result(definition.strategyBinding)) ||
