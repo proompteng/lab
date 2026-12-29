@@ -11,6 +11,7 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  isXenonAuditSleeve,
   quoteArrival,
   type AuditInput,
   type AuditSession as Session,
@@ -957,7 +958,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const isXenonSession =
     byTag.length > 0 ||
     (session.jevEvaluations?.length ?? 0) > 0 ||
-    (session.skippedEntries?.some((skip) => skip.sleeve === 'JEV_V58' || skip.sleeve === 'JEV_V59') ?? false)
+    (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
   const buildXenonAttribution = () => {
     const phaseEntries = {
       openingBasket: [] as (typeof entryReports)[number][],
