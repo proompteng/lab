@@ -441,10 +441,8 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       },
       { featureFlags: tripleRiskFlags },
     )
-    expect(uncovered).not.toBeNull()
-    // Uncovered fallback risk per position = 210 bp ($2,100) of $100,000 -> remaining = $9,150
-    expect(uncovered!.remainingOpenRiskMicros).toBe(9_150_000_000n)
-    expect(uncovered!.heldClusterDirectionCounts.get('SEMICONDUCTORS:LONG')).toBe(1)
+    // An unprotected position has no bounded loss to reserve against the open budget.
+    expect(uncovered).toBeNull()
   })
 
   test('propagates v60 1,125bp open risk budget through composition constrainAllocationCapitalByBracketRisk', () => {
