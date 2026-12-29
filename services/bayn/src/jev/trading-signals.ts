@@ -25,7 +25,11 @@ import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { tapeContextForCandidate } from './xenon-tape-context'
 import { marketContextForCandidate } from './xenon-market-context'
-import { observedMarketForCandidate } from './xenon-observed-market'
+import {
+  computeObservedMarketBarContext,
+  observedMarketForCandidate,
+  type ObservedMarketQuoteInput,
+} from './xenon-observed-market'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
@@ -1152,6 +1156,22 @@ export const xenonV59RequestFromObservation = (
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
         : 0
+    const quoteAgeMs = pricingAgeMs(snapshot, quote.eventAt)
+    const ingestedAgeMs = quote.ingestedAt === undefined ? undefined : pricingAgeMs(snapshot, quote.ingestedAt)
+    const observedQuote: ObservedMarketQuoteInput | undefined =
+      ctx.observedRanking === true
+        ? {
+            symbol: quote.symbol ?? symbol,
+            bidPrice: quote.bidPrice,
+            askPrice: quote.askPrice,
+            bidSize: quote.bidSize,
+            askSize: quote.askSize,
+            ageMs: quoteAgeMs,
+            maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+            ...(ingestedAgeMs === undefined ? {} : { ingestedAgeMs }),
+            excluded: index.exclusionsBySymbol.has(symbol),
+          }
+        : undefined
     const built = yield* buildXenonV59CandidateContext(
       snapshot,
       index,
@@ -1159,6 +1179,7 @@ export const xenonV59RequestFromObservation = (
       wideRecovered,
       spreadBps,
       isV60PaperXenonProtocol(observation.protocol),
+      observedQuote,
     )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
@@ -1215,7 +1236,8 @@ const buildXenonV59CandidateContext = (
   ctx: XenonCandidateFeatureContext,
   wideRecovered: boolean,
   spreadBps: number,
-  preserveRealTimestamps = false,
+  preserveRealTimestamps: boolean,
+  observedQuote: ObservedMarketQuoteInput | undefined,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -1355,6 +1377,15 @@ const buildXenonV59CandidateContext = (
             lastCloseMicros: latestIexBar.closeMicros,
             hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
             bars: orderedMinutes.map((m) => byMinute.get(m)!),
+            side: ctx.order.side,
+            ...(observedQuote === undefined ? {} : { quote: observedQuote }),
+            barContext: computeObservedMarketBarContext({
+              barsByMinute: byMinute,
+              signalMinute: ctx.signalMinute,
+              lookbackStartMinute: ctx.signalLookbackStartMinute,
+              totalSessionMinutes: (Date.parse(regularSession.closeAt) - openMs) / 60_000,
+              dvol10Usd: ctx.dvol10Usd,
+            }),
           })
         : undefined
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
