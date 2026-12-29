@@ -59,67 +59,54 @@ The flag takes effect only after Turin boots an installer-generated image that c
 Building the installer leaves the running kernel unchanged. **A live Omni sync can drain and
 reboot Turin**, even at the same Talos version.
 
-### Failed build on 2026-12-29
+### Installer recovered on 2026-12-29
 
-At 10:58:52 UTC Image Factory returned HTTP 500 while building the Talos `v1.14.5` installer.
-The ARM64 compression process for `nvidia-container-toolkit-lts` was killed. Turin uses AMD64,
-but the factory publishes both architectures in one index. The registry returned 404 for that
-index. We did not sync Omni, install the image or reboot Turin. The NUC reported zero available
-space during the build and 1.3 GiB afterward. The cause of the kill is unconfirmed.
+The [current receipt](../../galactic/releases/talos-v1.14.5.json) pins the completed Turin installer.
+Only Turin's kernel arguments changed. Both AMD64 EFI command-line sections in the published
+installer contain `pcie_ports=compat`. The running system still used the
+[previous receipt](https://github.com/proompteng/lab/blob/798a05d6587f6672e8a3d39e0682fbe3d8c096c9/devices/galactic/releases/talos-v1.14.5.json)
+at verification. Keep its installer available for rollback.
 
-| Build evidence | Identifier |
+The original NUC build finished AMD64, then the client disconnected at 900 seconds. Image Factory
+[continues the build after a disconnect](https://github.com/siderolabs/image-factory/blob/v1.6.1/internal/frontend/http/registry.go#L397-L438).
+At 10:58:52 UTC the ARM64 NVIDIA toolkit compressor was killed about 20 minutes into the asset
+build. That timing matches the [per-asset deadline](https://github.com/siderolabs/image-factory/blob/v1.6.1/internal/asset/asset.go#L190-L208).
+The NUC also ran out of disk space. The precise cause of the kill remains unconfirmed.
+With no ARM64 image, the version tag returned 404.
+
+After reclaiming unused Docker images, the NUC reused AMD64 and completed the signed index in
+650 seconds. A separate cold build on Turin completed both architectures in 229 seconds.
+The builds used the same four extension digests and produced different installer digests. The NUC
+still serves the original completed index. Use the [cluster builder](../../galactic/releases/README.md#building-and-publishing-an-installer)
+for future builds.
+
+| Evidence | Identifier |
 | --- | --- |
-| Turin schematic at the time | `cf3a3e88087d1ccb35a6aa3ebc4404bc7b66cd90f836bf66f42cea5b2854f0ca` |
-| Build request | `68424b2e-4809-4b61-9415-e17cd9b16d27` |
-| Failed manifest request | `d4502b30-82d2-475f-99a9-c9a70469d01a` |
-| AMD64 cache manifest | `sha256:ee7e335efaed14524a06c66ae733e13e0ddc9c2478c272e37109ef4904be7275` |
-| AMD64 cache archive | `sha256:e9486579c83bf04b893fdbe69fe2446e372e2081ba522a2ee930ecdd6ee87b43` |
-| Cached `usr/install/amd64/vmlinuz.efi` | `sha256:e32eeb46d4ced7031ae7beb448f3bf51e110f0481dda02f0bb912710ca4272a0` |
+| Initial and failed requests | `68424b2e-4809-4b61-9415-e17cd9b16d27`, `d4502b30-82d2-475f-99a9-c9a70469d01a` |
+| Completed NUC request | `99624aa2-b749-428d-99e9-f5095067df5d` |
+| Published AMD64 `usr/install/amd64/vmlinuz.efi` | `sha256:e32eeb46d4ced7031ae7beb448f3bf51e110f0481dda02f0bb912710ca4272a0` |
+| Turin cold build | `81474768-b4d4-43da-838d-e86a70d88f30` |
 
-Both EFI command-line sections contained `pcie_ports=compat`. The four AMD64 extension digests
-matched the [previous Turin receipt](https://github.com/proompteng/lab/blob/d905710d83cd8f8622d5c06a8766d359e73d1b4f/devices/galactic/releases/talos-v1.14.5.json).
-Never use these cache digests as the final installer index or platform digest.
+Recheck the [artifact identity gate](../../galactic/releases/README.md#artifact-identity-gate)
+before the maintenance window. To inspect the selected EFI image from the repository root, run
+the following with the release tools, jq, sha256sum, objdump and a private evidence directory.
 
-### Rebuild and verify the installer
+```bash
+(
+  set -euo pipefail
+  : "${EVIDENCE_DIR:?Set a private directory outside the checkout}"
+  devices/galactic/releases/installer.py verify turin "$EVIDENCE_DIR/turin"
+  image=$(jq -er '(.factory | sub("^http://"; "")) + "/metal-installer/" +
+    .profiles.turin.schematic + "@" + .profiles.turin.platformDigest' devices/galactic/releases/talos-v1.14.5.json)
+  efi="$EVIDENCE_DIR/turin/vmlinuz.efi"
+  crane export --insecure "$image" - | tar -xOf - usr/install/amd64/vmlinuz.efi >"$efi"
+  sha256sum "$efi"
+  objdump -s -j .cmdline "$efi"
+)
+```
 
-1. On the NUC, check `df -h /var/lib/image-factory` and the factory logs for the requests above.
-   Resolve storage pressure before retrying. Check the [signed catalog and Kata extension](../../nuc/image-factory/README.md#catalog-and-installer-cache-semantics).
-2. From the repo root, request the missing index for the **Turin candidate schematic** below.
-   This GET can start a build. Keep the current installer for rollback. Skip cache deletion.
-   If the desired version, extensions or kernel arguments changed, reassess the candidate first.
-
-   ```bash
-   (
-     set -euo pipefail
-     receipt=devices/galactic/releases/talos-v1.14.5.json
-     factory=$(jq -er .factory "$receipt")
-     version=$(jq -er .talosVersion "$receipt")
-     candidate=61b1dc4d116228679bc0ad06c347d1234c1f2f51e49c3d4917830f582dde9346
-     test "$version" = "$(jq -er .talos devices/nuc/image-factory/release.json)"
-     hash=$(curl -fsS "$factory/schematics/$candidate" | shasum -a 256 | cut -d ' ' -f1)
-     test "$hash" = "$candidate"
-     repo="${factory#http://}/metal-installer/$candidate"
-     accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
-     index=$(mktemp)
-     trap 'rm -f "$index"' EXIT
-     curl -fsS -H "Accept: $accept" "$factory/v2/metal-installer/$candidate/manifests/$version" -o "$index"
-     digest="sha256:$(shasum -a 256 "$index" | cut -d ' ' -f1)"
-     amd64=$(jq -er '[.manifests[] | select(.platform.os == "linux")] |
-       select((map(.platform.architecture) | sort) == ["amd64","arm64"]) |
-       .[] | select(.platform.architecture == "amd64") | .digest' "$index")
-     test "$(crane digest --insecure "$repo:$version")" = "$digest"
-     test "$(crane digest --insecure "$repo@$digest")" = "$digest"
-     test "$(crane digest --insecure "$repo@$amd64")" = "$amd64"
-     printf 'Installer index %s\nAMD64 manifest %s\n' "$digest" "$amd64"
-   )
-   ```
-
-3. Stop on any error or missing digest. Verify `pcie_ports=compat` in the completed AMD64 image
-   and check all four extension inputs in the factory build log. Record the candidate schematic,
-   completed request ID, extension digests, index and platform digests in a reviewed update to
-   [Turin's receipt](../../galactic/releases/talos-v1.14.5.json). Keep Altra and Ryzen unchanged.
-   The December 29 receipt verifies the old installer. Stop until the
-   [artifact identity gate](../../galactic/releases/README.md#artifact-identity-gate) passes for the new one.
+Compare the file hash with the table and check both command lines for the compatibility argument.
+Stop on any mismatch.
 
 ### Schedule the Omni rollout
 
