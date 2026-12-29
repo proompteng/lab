@@ -182,7 +182,7 @@ def test_risk_check_enforces_short_collateral_and_bracket_budgets() -> None:
     )
     assert s_17765 == 100 and r_17765 == "open_risk"
     assert s_17776 == 100 and r_17776 == "open_risk"
-    assert s_loss_17765 == 50 and r_loss_17765 == "daily_loss_budget"
+    assert s_loss_17765 == 100 and r_loss_17765 is None
     assert s_loss_17776 == 100 and r_loss_17776 is None
 
 
@@ -321,13 +321,38 @@ def test_contender_json_loader_and_interaction_delta(tmp_path: Path) -> None:
     assert loaded[0].exit_policy == "epl_50_75_50"
     assert len(builtin_contenders()) >= 15
 
-    summaries = {
-        "B0_V59_LIVE": {"costGrid": {"3": {"meanPerDayUsd": 10.0}}},
-        "L1_STRONG_P2": {"pairedDeltaAt3bp": {"deltaMeanPerDayUsd": 20.0}},
-        "L2_UNCLAMP_10BP": {"pairedDeltaAt3bp": {"deltaMeanPerDayUsd": 15.0}},
-        "J1_STRONG_UNCLAMP": {"pairedDeltaAt3bp": {"deltaMeanPerDayUsd": 30.0, "candMeanPerDayUsd": 40.0}},
+    from bayn_research.jev.joint_v59_replay import ESTIMATED_JEV_COST_PER_SESSION_USD, JointReplayResult
+
+    dates = ("2026-11-16", "2026-11-17")
+
+    def _mk(cid: str, net_vals: dict[str, float]) -> JointReplayResult:
+        return JointReplayResult(
+            contender_id=cid,
+            panel="S",
+            dates=dates,
+            incomplete_sessions=(),
+            daily_gross={d: v + ESTIMATED_JEV_COST_PER_SESSION_USD for d, v in net_vals.items()},
+            daily_fees={d: 0.0 for d in dates},
+            daily_turnover={d: 0.0 for d in dates},
+            daily_trades={d: 1 for d in dates},
+            daily_peak_gross_util={d: 0.0 for d in dates},
+            daily_peak_risk_util={d: 0.0 for d in dates},
+            daily_peak_bp_util={d: 0.0 for d in dates},
+            trades=(),
+            binding_counts={},
+            entry_attempts=0,
+            entry_fills=0,
+            unpriced_exits=0,
+        )
+
+    results = {
+        "B0_V59_LIVE": _mk("B0_V59_LIVE", {"2026-11-16": 10.0, "2026-11-17": 10.0}),
+        "L1_STRONG_P2": _mk("L1_STRONG_P2", {"2026-11-16": 30.0, "2026-11-17": 30.0}),
+        "L2_UNCLAMP_10BP": _mk("L2_UNCLAMP_10BP", {"2026-11-16": 25.0, "2026-11-17": 25.0}),
+        "J1_STRONG_UNCLAMP": _mk("J1_STRONG_UNCLAMP", {"2026-11-16": 40.0, "2026-11-17": 40.0}),
     }
-    inter = compute_interaction_deltas(summaries)
+    inter = compute_interaction_deltas(results)
+    assert inter["J1_STRONG_UNCLAMP"]["pairedDays"] == 2
     assert inter["J1_STRONG_UNCLAMP"]["interactionDeltaUsd"] == -5.0
 
 
@@ -730,3 +755,375 @@ def test_render_joint_markdown_handles_none_confirmed_multiples() -> None:
     }
     md = render_joint_markdown(report)
     assert "unavailable" in md
+
+
+def test_hft_exit_defers_realized_pnl_until_release_ms(monkeypatch) -> None:
+    from bayn_research.jev.hft_ofi_microstructure import _session_open_utc_ms
+    from bayn_research.jev.xenon_unseen_regime import XenonIntradayCorePlanner
+
+    date = "2026-11-18"
+    open_ms = _session_open_utc_ms(date)
+    meta_list = tuple(m for m in XENON_SYMBOL_META if m.symbol in ("NVDA", "SMH"))
+
+    def _bar(px: float) -> MinuteBar:
+        return MinuteBar(open=px, high=px * 1.0005, low=px * 0.9995, close=px, vwap=px, volume=50_000.0)
+
+    bars_by_sym: dict[str, dict[int, MinuteBar]] = {"NVDA": {}, "SMH": {}}
+    for m in range(40):
+        nvda_px = 100.0 if m < 29 else 100.50
+        smh_px = 50.0
+        bars_by_sym["NVDA"][m] = _bar(nvda_px)
+        bars_by_sym["SMH"][m] = _bar(smh_px)
+    session = XenonSessionData(date=date, total_minutes=40, bars_by_sym=bars_by_sym)
+
+    def _fake_on_bar(self, m: int, _inp):
+        if m == 0:
+            return [XenonPlannedEnterOrder("NVDA", "LONG", 10_000.0, 98.0, 28, "F1_DIR_SEMI")]
+        if m == 29:
+            return [XenonPlannedEnterOrder("SMH", "LONG", 5_000.0, 48.0, 4, "F3_W1B_ETF")]
+        return []
+
+    monkeypatch.setattr(XenonIntradayCorePlanner, "on_bar", _fake_on_bar)
+
+    def _q(sym: str, b_ms: int, bid: float, ask: float, bsz: int = 1000, asz: int = 1000) -> HftQuoteBucket5s:
+        return HftQuoteBucket5s(
+            symbol=sym,
+            bucket_start_ms=b_ms,
+            last_bid_micros=round(bid * 1_000_000),
+            last_ask_micros=round(ask * 1_000_000),
+            last_bid_size=bsz,
+            last_ask_size=asz,
+            med_spread_bps=1.0,
+            cks_ofi_shares=0.0,
+            bucket_start_iso="",
+            first_bid_micros=round(bid * 1_000_000),
+            first_ask_micros=round(ask * 1_000_000),
+        )
+
+    def _t(sym: str, b_ms: int, px: float) -> HftTradeBucket5s:
+        micro = round(px * 1_000_000)
+        return HftTradeBucket5s(
+            symbol=sym,
+            bucket_start_ms=b_ms,
+            open_micros=micro,
+            high_micros=micro,
+            low_micros=micro,
+            close_micros=micro,
+            volume_shares=1_000,
+            uptick_shares=500,
+            downtick_shares=500,
+            bucket_start_iso="",
+        )
+
+    def _run_case(exit_bid: float, exit_bid_size: int):
+        end_m0 = open_ms + 60_000
+        end_m29 = open_ms + 30 * 60_000
+        end_m34 = open_ms + 35 * 60_000
+        q_panels = {
+            ("NVDA", date): {
+                end_m0 - 5_000: _q("NVDA", end_m0 - 5_000, 99.99, 100.00),
+                end_m0: _q("NVDA", end_m0, 99.99, 100.00),
+                end_m29: _q("NVDA", end_m29, exit_bid, exit_bid + 0.01, bsz=exit_bid_size),
+            },
+            ("SMH", date): {
+                end_m29 - 5_000: _q("SMH", end_m29 - 5_000, 49.99, 50.00),
+                end_m29: _q("SMH", end_m29, 49.99, 50.00),
+                end_m34: _q("SMH", end_m34, 49.99, 50.00),
+            },
+        }
+        t_panels = {
+            ("NVDA", date): {end_m0: _t("NVDA", end_m0, 100.00)},
+            ("SMH", date): {end_m29: _t("SMH", end_m29, 50.00)},
+        }
+        spec = ContenderSpec(id="HFT_DEFER", description="hft exit deferral", rolling_gate="retire_off")
+        return replay_joint_1m(
+            [session],
+            spec,
+            panel_name="SYNTH_HFT",
+            scored_dates=frozenset([date]),
+            equity_usd=10_000.0,
+            meta_list=meta_list,
+            q_panels=q_panels,
+            t_panels=t_panels,
+            hft_latency_ms=5_000,
+        )
+
+    res_a = _run_case(exit_bid=101.00, exit_bid_size=1000)
+    res_b = _run_case(exit_bid=250.00, exit_bid_size=1000)
+    res_c = _run_case(exit_bid=101.00, exit_bid_size=0)
+
+    # At m=29: equity=10_000, unrealized=+50 (NVDA 100 sh @ 100.50), held risk=100*(100.50-97.80)=270.
+    # Open budget=375bp*10_050=376.875, headroom=106.875, SMH per-share risk=50.00-47.90=2.10 -> 50 shares.
+    # If future NVDA exit PnL (+100 or +15_000) leaks into m=29, SMH jumps to 52 (or far higher).
+    smh_a = next(t for t in res_a.trades if t.symbol == "SMH")
+    smh_b = next(t for t in res_b.trades if t.symbol == "SMH")
+    nvda_a = next(t for t in res_a.trades if t.symbol == "NVDA")
+    nvda_b = next(t for t in res_b.trades if t.symbol == "NVDA")
+
+    assert smh_a.shares == 50
+    assert smh_b.shares == 50
+    assert nvda_a.exit_price == 101.00
+    assert nvda_b.exit_price == 250.00
+    assert date not in res_a.incomplete_sessions
+    assert len(res_a.trades) == 2
+    assert abs(res_a.daily_gross[date] - (nvda_a.gross_pnl_usd + smh_a.gross_pnl_usd)) < 1e-9
+
+    assert res_c.unpriced_exits == 1
+    assert date in res_c.incomplete_sessions
+    assert res_c.binding_counts.get("hft_unpriced_exit", 0) == 1
+
+
+def test_incurred_loss_matches_live_execution_rule_without_double_counting() -> None:
+    open_pos = {"SMH": {"side": "LONG", "shares": 200, "entry_px": 100.0, "stop_limit": 98.0}}
+    marks_gain = {"SMH": 115.0}  # +$3,000 unrealized, $3,400 held mark-to-stop risk
+
+    # Realized loss (-$500) offset by unrealized gain (+$3,000): cur_equity=$152,500 >= day_start & last_equity.
+    s_cur_100, r_cur_100, *_ = _check_portfolio_and_bracket_risk(
+        order_sym="NVDA",
+        order_side="LONG",
+        shares=100,
+        limit_px=100.0,
+        stop_limit_px=98.0,
+        open_pos=open_pos,
+        current_marks=marks_gain,
+        equity_usd=150_000.0,
+        realized_pnl_usd=-500.0,
+        day_start_equity_usd=150_000.0,
+        last_equity_usd=150_000.0,
+        peak_equity_usd=152_500.0,
+        risk_accounting_fix="current_17765",
+        bp_multiplier=4.0,
+    )
+    assert s_cur_100 == 100
+    assert r_cur_100 is None
+
+    # Larger order exposes exact $4,000 baseline daily budget (300 sh headroom) vs #17776 expanded $6,500 (400 sh).
+    s_cur_400, r_cur_400, *_ = _check_portfolio_and_bracket_risk(
+        order_sym="NVDA",
+        order_side="LONG",
+        shares=400,
+        limit_px=100.0,
+        stop_limit_px=98.0,
+        open_pos=open_pos,
+        current_marks=marks_gain,
+        equity_usd=150_000.0,
+        realized_pnl_usd=-500.0,
+        day_start_equity_usd=150_000.0,
+        last_equity_usd=150_000.0,
+        peak_equity_usd=152_500.0,
+        risk_accounting_fix="current_17765",
+        bp_multiplier=4.0,
+    )
+    s_fix_400, r_fix_400, *_ = _check_portfolio_and_bracket_risk(
+        order_sym="NVDA",
+        order_side="LONG",
+        shares=400,
+        limit_px=100.0,
+        stop_limit_px=98.0,
+        open_pos=open_pos,
+        current_marks=marks_gain,
+        equity_usd=150_000.0,
+        realized_pnl_usd=-500.0,
+        day_start_equity_usd=150_000.0,
+        last_equity_usd=150_000.0,
+        peak_equity_usd=152_500.0,
+        risk_accounting_fix="fixed_17776",
+        bp_multiplier=4.0,
+    )
+    assert s_cur_400 == 300 and r_cur_400 == "daily_loss_budget"
+    assert s_fix_400 == 400 and r_fix_400 is None
+
+    # Negative case: last_equity_usd (153k) > cur_equity (152.5k) even though day_start (150k) <= cur_equity.
+    for mode in ("current_17765", "fixed_17776"):
+        s_last, r_last, *_ = _check_portfolio_and_bracket_risk(
+            order_sym="NVDA",
+            order_side="LONG",
+            shares=100,
+            limit_px=100.0,
+            stop_limit_px=98.0,
+            open_pos=open_pos,
+            current_marks=marks_gain,
+            equity_usd=150_000.0,
+            realized_pnl_usd=-500.0,
+            day_start_equity_usd=150_000.0,
+            last_equity_usd=153_000.0,
+            peak_equity_usd=153_000.0,
+            risk_accounting_fix=mode,
+            bp_multiplier=4.0,
+        )
+        assert s_last == 50 and r_last == "daily_loss_budget"
+
+    # Negative case: net losing day (cur_equity = 149.5k < day_start = 150k) reduces budget to $3,500 -> 50 sh.
+    s_lose, r_lose, *_ = _check_portfolio_and_bracket_risk(
+        order_sym="NVDA",
+        order_side="LONG",
+        shares=100,
+        limit_px=100.0,
+        stop_limit_px=98.0,
+        open_pos={"SMH": {"side": "LONG", "shares": 200, "entry_px": 100.0, "stop_limit": 83.0}},
+        current_marks={"SMH": 100.0},  # unrealized=0, held risk=200*(100-83)=$3,400
+        equity_usd=150_000.0,
+        realized_pnl_usd=-500.0,
+        day_start_equity_usd=150_000.0,
+        last_equity_usd=150_000.0,
+        peak_equity_usd=150_000.0,
+        risk_accounting_fix="current_17765",
+        bp_multiplier=4.0,
+    )
+    assert s_lose == 50 and r_lose == "daily_loss_budget"
+
+
+def test_p2_single_leg_cap_applies_after_candidate_eligibility(monkeypatch) -> None:
+    from bayn_research.jev.xenon_unseen_regime import XenonIntradayCorePlanner
+
+    base_sessions = _make_synthetic_sessions(26)
+    last = base_sessions[-1]
+
+    def _build_session(stop_nvda_at_m2: bool, gap_nvda_at_m181: bool) -> XenonSessionData:
+        bars_by_sym: dict[str, dict[int, MinuteBar]] = {}
+        for sym, bmap in last.bars_by_sym.items():
+            nb: dict[int, MinuteBar] = {}
+            for m in bmap:
+                px = 100.0
+                low = 99.95
+                high = 100.05
+                if sym == "NVDA" and stop_nvda_at_m2 and m == 2:
+                    px = 97.5
+                    low = 97.0
+                    high = 98.0
+                elif sym == "NVDA" and gap_nvda_at_m181 and m == 181:
+                    px = 100.50  # +50bp > 10bp limit
+                    low = 100.45
+                    high = 100.55
+                nb[m] = MinuteBar(open=px, high=high, low=low, close=px, vwap=px, volume=50_000.0)
+            bars_by_sym[sym] = nb
+        return XenonSessionData(date=last.date, total_minutes=last.total_minutes, bars_by_sym=bars_by_sym)
+
+    def _make_on_bar(emit_opening_nvda: bool):
+        def _fake(self, m: int, _inp):
+            if m == 0 and emit_opening_nvda:
+                return [XenonPlannedEnterOrder("NVDA", "LONG", 10_000.0, 98.5, 60, "F1_DIR_SEMI")]
+            if m == 180:
+                return [
+                    XenonPlannedEnterOrder("NVDA", "LONG", 10_000.0, 98.5, 149, "P2_MID_SEMI"),
+                    XenonPlannedEnterOrder("QQQ", "LONG", 10_000.0, 98.5, 149, "P2_MID_ETF"),
+                    XenonPlannedEnterOrder("SMH", "LONG", 10_000.0, 98.5, 149, "P2_MID_SEMI"),
+                ]
+            return []
+
+        return _fake
+
+    single_spec = ContenderSpec(
+        id="P2_SINGLE",
+        description="single leg p2",
+        rolling_gate="p2_single_leg",
+        p2_single_leg=True,
+    )
+    multi_spec = ContenderSpec(
+        id="P2_MULTI",
+        description="multi leg p2",
+        rolling_gate="current",
+        p2_single_leg=False,
+    )
+
+    # Case 1: NVDA stopped out earlier -> P2 single-leg falls back to QQQ and drops SMH.
+    monkeypatch.setattr(XenonIntradayCorePlanner, "on_bar", _make_on_bar(True))
+    res_cd = replay_joint_1m(
+        [*base_sessions[:-1], _build_session(stop_nvda_at_m2=True, gap_nvda_at_m181=False)],
+        single_spec,
+        panel_name="SYNTH",
+        scored_dates=frozenset([last.date]),
+    )
+    p2_cd = [t for t in res_cd.trades if t.sleeve == "P2_ROLLING"]
+    assert [t.symbol for t in p2_cd] == ["QQQ"]
+    assert res_cd.binding_counts.get("stop_cooldown", 0) >= 1
+    assert res_cd.binding_counts.get("p2_single_leg_cap", 0) >= 1
+
+    # Case 2: All eligible -> single-leg admits only NVDA; ordinary policy admits >= 2 legs.
+    monkeypatch.setattr(XenonIntradayCorePlanner, "on_bar", _make_on_bar(False))
+    sess_clean = [*base_sessions[:-1], _build_session(stop_nvda_at_m2=False, gap_nvda_at_m181=False)]
+    res_one = replay_joint_1m(sess_clean, single_spec, panel_name="SYNTH", scored_dates=frozenset([last.date]))
+    res_many = replay_joint_1m(sess_clean, multi_spec, panel_name="SYNTH", scored_dates=frozenset([last.date]))
+    assert [t.symbol for t in res_one.trades if t.sleeve == "P2_ROLLING"] == ["NVDA"]
+    assert res_one.binding_counts.get("p2_single_leg_cap", 0) >= 1
+    assert len([t for t in res_many.trades if t.sleeve == "P2_ROLLING"]) >= 2
+
+    # Case 3: NVDA misses 10bp next-open limit -> P2 single-leg falls back to QQQ within grace and drops SMH.
+    res_gap = replay_joint_1m(
+        [*base_sessions[:-1], _build_session(stop_nvda_at_m2=False, gap_nvda_at_m181=True)],
+        single_spec,
+        panel_name="SYNTH",
+        scored_dates=frozenset([last.date]),
+    )
+    p2_gap = [t for t in res_gap.trades if t.sleeve == "P2_ROLLING"]
+    assert [t.symbol for t in p2_gap] == ["QQQ"]
+    assert res_gap.binding_counts.get("missed_limit_1m_open", 0) >= 1
+    assert res_gap.binding_counts.get("p2_single_leg_cap", 0) >= 1
+
+
+def test_compute_interaction_deltas_uses_shared_complete_date_intersection() -> None:
+    from bayn_research.jev.joint_v59_replay import ESTIMATED_JEV_COST_PER_SESSION_USD, JointReplayResult
+
+    dates = ("2026-11-16", "2026-11-17", "2026-11-18")
+
+    def _mk(cid: str, net_vals: dict[str, float], incomplete: tuple[str, ...] = ()) -> JointReplayResult:
+        inc = set(incomplete)
+        return JointReplayResult(
+            contender_id=cid,
+            panel="SYNTH_HFT",
+            dates=dates,
+            incomplete_sessions=incomplete,
+            daily_gross={d: (0.0 if d in inc else net_vals[d] + ESTIMATED_JEV_COST_PER_SESSION_USD) for d in dates},
+            daily_fees={d: 0.0 for d in dates},
+            daily_turnover={d: 0.0 for d in dates},
+            daily_trades={d: (0 if d in inc else 1) for d in dates},
+            daily_peak_gross_util={d: 0.0 for d in dates},
+            daily_peak_risk_util={d: 0.0 for d in dates},
+            daily_peak_bp_util={d: 0.0 for d in dates},
+            trades=(),
+            binding_counts={},
+            entry_attempts=0,
+            entry_fills=0,
+            unpriced_exits=0,
+        )
+
+    results = {
+        "B0_V59_LIVE": _mk("B0_V59_LIVE", {"2026-11-16": 10.0, "2026-11-17": 10.0, "2026-11-18": 200.0}),
+        "L1_STRONG_P2": _mk("L1_STRONG_P2", {"2026-11-16": 30.0, "2026-11-17": 30.0, "2026-11-18": 290.0}),
+        "L2_UNCLAMP_10BP": _mk(
+            "L2_UNCLAMP_10BP",
+            {"2026-11-16": 25.0, "2026-11-17": 25.0, "2026-11-18": 0.0},
+            incomplete=("2026-11-18",),
+        ),
+        "J1_STRONG_UNCLAMP": _mk("J1_STRONG_UNCLAMP", {"2026-11-16": 40.0, "2026-11-17": 40.0, "2026-11-18": 230.0}),
+    }
+    inter = compute_interaction_deltas(results)
+    j1 = inter["J1_STRONG_UNCLAMP"]
+    assert j1["pairedDays"] == 2
+    assert j1["baseMeanPerDayUsd"] == 10.0
+    assert j1["sumIsolatedDeltasUsd"] == 35.0
+    assert j1["additiveExpectationUsd"] == 45.0
+    assert j1["jointDeltaUsd"] == 30.0
+    assert j1["jointActualUsd"] == 40.0
+    assert j1["interactionDeltaUsd"] == -5.0
+
+    # Negative case: disjoint incomplete dates leave zero shared dates (no imputation, omit recipe).
+    empty_results = {
+        "B0_V59_LIVE": _mk("B0_V59_LIVE", {"2026-11-16": 10.0, "2026-11-17": 10.0, "2026-11-18": 10.0}),
+        "L1_STRONG_P2": _mk(
+            "L1_STRONG_P2",
+            {"2026-11-16": 0.0, "2026-11-17": 30.0, "2026-11-18": 30.0},
+            incomplete=("2026-11-16",),
+        ),
+        "L2_UNCLAMP_10BP": _mk(
+            "L2_UNCLAMP_10BP",
+            {"2026-11-16": 25.0, "2026-11-17": 0.0, "2026-11-18": 25.0},
+            incomplete=("2026-11-17",),
+        ),
+        "J1_STRONG_UNCLAMP": _mk(
+            "J1_STRONG_UNCLAMP",
+            {"2026-11-16": 40.0, "2026-11-17": 40.0, "2026-11-18": 0.0},
+            incomplete=("2026-11-18",),
+        ),
+    }
+    assert "J1_STRONG_UNCLAMP" not in compute_interaction_deltas(empty_results)

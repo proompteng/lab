@@ -37,7 +37,7 @@ internal class IexRelay {
       setOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "CVX")
 
     private val logger = KotlinLogging.logger {}
-    private val primaryQuotes = setOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "TSLA")
+    private val primaryQuotes = setOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
     private val primaryBars =
       setOf(
         "AAPL",

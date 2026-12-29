@@ -177,6 +177,10 @@
       "pattern": "^preflight(?: \\(.*\\))?$"
     },
     {
+      "id": "replay-session",
+      "pattern": "^replay-session(?: \\(.*\\))?$"
+    },
+    {
       "id": "replay",
       "pattern": "^replay(?: \\(.*\\))?$"
     }
