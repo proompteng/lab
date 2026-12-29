@@ -3,7 +3,20 @@ import { Effect, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
-import { AccountStatus as BrokerAccountStatus, type Account } from '../../broker/alpaca/model'
+import {
+  AccountStatus as BrokerAccountStatus,
+  AssetClass,
+  AssetExchange,
+  OrderClass,
+  OrderSide as BrokerOrderSide,
+  OrderStatus as BrokerOrderStatus,
+  OrderType as BrokerOrderType,
+  PositionSide,
+  TimeInForce as BrokerTimeInForce,
+  type Account,
+  type Order as BrokerOrder,
+  type Position as BrokerPosition,
+} from '../../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../../broker/identity'
 import { atTestTime } from '../../effect-test-support'
 import {
@@ -23,7 +36,12 @@ import {
   type Intent,
 } from '../../execution/contracts'
 import { deriveExecutionIntentPricing } from '../../execution/intent-pricing'
+import {
+  executionMandateAllocationCapitalMicros,
+  executionMandateExposureEnvelope,
+} from '../../execution/mandate'
 import { validateExecutionCapitalLimits } from '../../execution/mutation-authority'
+import { priceOpenOrders } from '../../execution/mutation-authority/order-pricing'
 import { canonicalHashV1Result } from '../../hash'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { checkProperty } from '../../testing/property-test-support'
@@ -647,5 +665,296 @@ describe('buildMutationShadowCycleDecision end-to-end buying-power alignment', (
       entryLimitSlippageBps: 0,
     })
     expect(constrainAllocationCapitalByBuyingPower(input)).toEqual(Result.succeed(93_005_280_000n))
+  })
+
+  test('enforces executable capital limits for gross, net, symbol, order, and turnover with held positions and slippage', () => {
+    const observedAt = '2026-12-28T15:33:12.525Z'
+    const heldNvda: BrokerPosition = {
+      accountId: 'acct-limits',
+      assetId: 'asset-nvda',
+      symbol: 'NVDA',
+      exchange: AssetExchange.Nasdaq,
+      assetClass: AssetClass.UsEquity,
+      side: PositionSide.Long,
+      quantityAtoms: '214000000000',
+      averageEntryPriceMicros: '139920000',
+      costBasisMicros: '29942880000',
+      marketPriceMicros: '139920000',
+      marketValueMicros: '29942880000',
+      unrealizedPnlMicros: '0',
+      observedAt,
+    }
+    const qqqRef = 675_950_000n
+    const qqq43Ref = 43n * qqqRef // $29,065.85
+    const heldValue = 29_942_880_000n // $29,942.88
+    const headroomRef = qqq43Ref + 10_000_000n // fits 43sh at ref, exceeds at +10bp limit ($29,094.66)
+    const equity = 93_005_280_000n
+    const openOrders: readonly BrokerOrder[] = [
+      {
+        accountId: 'acct-limits',
+        assetId: 'asset-nvda',
+        assetClass: AssetClass.UsEquity,
+        brokerOrderId: 'nvda-tp',
+        clientOrderId: 'nvda-tp-c',
+        parentBrokerOrderId: 'nvda-parent',
+        orderClass: OrderClass.Simple,
+        symbol: 'NVDA',
+        side: BrokerOrderSide.Sell,
+        orderType: BrokerOrderType.Limit,
+        timeInForce: BrokerTimeInForce.Day,
+        extendedHours: false,
+        quantityAtoms: '214000000000',
+        filledQuantityAtoms: '0',
+        limitPriceMicros: '161050000',
+        status: BrokerOrderStatus.New,
+        createdAt: observedAt,
+        observedAt,
+      },
+      {
+        accountId: 'acct-limits',
+        assetId: 'asset-nvda',
+        assetClass: AssetClass.UsEquity,
+        brokerOrderId: 'nvda-sl',
+        clientOrderId: 'nvda-sl-c',
+        parentBrokerOrderId: 'nvda-parent',
+        orderClass: OrderClass.Simple,
+        symbol: 'NVDA',
+        side: BrokerOrderSide.Sell,
+        orderType: BrokerOrderType.StopLimit,
+        timeInForce: BrokerTimeInForce.Day,
+        extendedHours: false,
+        quantityAtoms: '214000000000',
+        filledQuantityAtoms: '0',
+        stopPriceMicros: '137810000',
+        limitPriceMicros: '137530000',
+        status: BrokerOrderStatus.Held,
+        createdAt: observedAt,
+        observedAt,
+      },
+    ]
+    const openNotionals = Result.getOrThrow(priceOpenOrders(openOrders))
+    const brokerIdentity = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId: 'acct-limits',
+      }),
+    )
+    const grantStrategy = {
+      name: 'jev',
+      behaviorHash: '7'.repeat(64),
+      parameterHash: '8'.repeat(64),
+      parameterSchemaVersion: 'bayn.jev.protocol.v59',
+    }
+    for (const mode of ['gross', 'net', 'symbol'] as const) {
+      const maxGross = mode === 'gross' ? heldValue + headroomRef : 232_264_000_000n
+      const maxNet = mode === 'net' ? heldValue + headroomRef : 154_873_000_000n
+      const maxSymbol = mode === 'symbol' ? headroomRef : 139_358_000_000n
+      const mandateFacts = {
+        accountEquityMicros: equity,
+        dailyTradedNotionalMicros: 0n,
+        maxGrossExposureMicros: maxGross,
+        maxNetExposureMicros: maxNet,
+        maxDailyTradedNotionalMicros: null,
+        maxAdverseSlippageBps: 10n,
+        disjointEntry: true,
+        targetWeights: { QQQ: 0.313 },
+        signedTargetWeights: { QQQ: 0.313 },
+        positions: [heldNvda],
+        openOrders: openOrders.map((o) => ({
+          symbol: o.symbol,
+          side: 'SELL' as const,
+          status: 'NEW',
+          quantityAtoms: o.quantityAtoms,
+          filledQuantityAtoms: o.filledQuantityAtoms,
+          limitPriceMicros: o.limitPriceMicros,
+          stopPriceMicros: o.stopPriceMicros,
+          parentBrokerOrderId: o.parentBrokerOrderId,
+          brokerOrderId: o.brokerOrderId,
+        })),
+        referencePriceMicros: { QQQ: qqqRef.toString() },
+      }
+      const envelope = Result.getOrThrow(executionMandateExposureEnvelope(mandateFacts))
+      const mandateCap = Result.getOrThrow(executionMandateAllocationCapitalMicros(mandateFacts))
+      const sizedCap = Result.getOrThrow(
+        constrainAllocationCapitalByBuyingPower({
+          allocationCapitalMicros: mandateCap,
+          availableBuyingPowerMicros: 200_000_000_000n,
+          positions: [heldNvda],
+          planningTargetWeights: { QQQ: 0.313 },
+          bidPriceMicros: { QQQ: '675900000' },
+          askPriceMicros: { QQQ: qqqRef.toString() },
+          maximumBuyQuantityAtoms: { QQQ: '1000000000000' },
+          maximumSellQuantityAtoms: { QQQ: '0' },
+          entryLimitSlippageBps: 10,
+          capitalLimits: {
+            maxOrderNotionalMicros: 139_358_000_000n,
+            maxSymbolExposureMicros: maxSymbol,
+            grossHeadroomMicros: envelope.grossHeadroomMicros,
+            longNetHeadroomMicros: envelope.longNetHeadroomMicros,
+            shortNetHeadroomMicros: envelope.shortNetHeadroomMicros,
+            remainingDailyTradedNotionalMicros: envelope.remainingDailyTradedNotionalMicros,
+          },
+          precision: { ...precision, quantityIncrementAtoms: '1000000000' },
+        }),
+      )
+      const shares = (sizedCap * 313_000_000n) / (1_000_000_000n * qqqRef)
+      expect(shares).toBe(42n)
+      const qtyAtoms = shares * 1_000_000_000n
+      const pricing = Result.getOrThrow(
+        deriveExecutionIntentPricing({
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: qtyAtoms,
+          referencePriceMicros: qqqRef,
+          limitSlippageBps: 10n,
+        }),
+      )
+      const limits = {
+        maxOrderNotionalMicros: '139358000000',
+        maxPositionNotionalMicros: maxSymbol.toString(),
+        maxGrossNotionalMicros: maxGross.toString(),
+        maxDailyLossMicros: '4000000000',
+        maxOpenOrders: 10,
+      }
+      const grant = Result.getOrThrow(
+        makeCapitalGrantRecord({
+          schemaVersion: 'bayn.capital-grant.v2',
+          brokerIdentity,
+          authorityGenerationHash: 'd'.repeat(64),
+          strategy: grantStrategy,
+          limits,
+          validFrom: observedAt,
+          validUntil: '2026-12-28T23:59:59.000Z',
+          issuedAt: observedAt,
+          issuedBy: 'operator:test',
+        }),
+      )
+      const constructed = Result.getOrThrow(
+        makeExecutionAuthority({
+          brokerIdentity,
+          brokerAccess: BrokerAccess.Mutation,
+          capitalAuthority: grantedCapitalAuthority(grant),
+          strategy: grantStrategy,
+          observedAt,
+        }),
+      )
+      if (constructed.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected mutation authority')
+      const intent: Intent = {
+        schemaVersion: executionIntentSchemaVersion,
+        intentId: '9'.repeat(64),
+        strategyName: 'jev',
+        cycleId: '3'.repeat(64),
+        decisionHash: '4'.repeat(64),
+        policyHash: '5'.repeat(64),
+        accountId: 'acct-limits',
+        authorityGenerationHash: 'd'.repeat(64),
+        clientOrderId: `limit-align-${mode}`,
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qtyAtoms.toString(),
+        limitPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+        notionalLimitMicros: pricing.notionalLimitMicros.toString(),
+        state: IntentState.Planned,
+        createdAt: observedAt,
+      }
+      const fence = validateExecutionCapitalLimits(
+        constructed,
+        limits,
+        intent,
+        {
+          account: makeBrokerAccount({
+            id: 'acct-limits',
+            equityMicros: equity.toString(),
+            buyingPowerMicros: '200000000000',
+            observedAt,
+          }),
+          positions: [heldNvda],
+          openOrders,
+        },
+        pricing.notionalLimitMicros,
+        pricing.notionalLimitMicros,
+        openNotionals,
+        {
+          closeOnly: false,
+          maxBrokerStateAgeMs: 300_000,
+          maxNetExposureMicros: maxNet.toString(),
+          currentDailyTradedNotionalMicros: '0',
+          maxDailyTradedNotionalMicros: null,
+          dayStartEquityMicros: equity.toString(),
+          peakEquityMicros: equity.toString(),
+          maxDrawdownMicros: '10000000000',
+        },
+      )
+      expect(Result.isSuccess(fence)).toBe(true)
+    }
+
+    // Disjoint finite turnover with entryLimitSlippageBps = 0 preserves all 43 shares.
+    const exactRemaining = qqq43Ref + 20_000_000n
+    const turnoverFacts = {
+      accountEquityMicros: equity,
+      dailyTradedNotionalMicros: 200_000_000_000n - exactRemaining,
+      maxGrossExposureMicros: 232_264_000_000n,
+      maxNetExposureMicros: 154_873_000_000n,
+      maxDailyTradedNotionalMicros: 200_000_000_000n,
+      maxAdverseSlippageBps: 0n,
+      disjointEntry: true,
+      targetWeights: { QQQ: 0.313 },
+      signedTargetWeights: { QQQ: 0.313 },
+      positions: [heldNvda],
+      referencePriceMicros: { QQQ: qqqRef.toString() },
+    }
+    const turnoverCap = Result.getOrThrow(executionMandateAllocationCapitalMicros(turnoverFacts))
+    expect((turnoverCap * 313_000_000n) / (1_000_000_000n * qqqRef)).toBe(43n)
+  })
+
+  test('sizes short entry down when sellFloor exceeds bid near binding maxOrderNotionalMicros', () => {
+    const freshBid = 672_000_000n
+    const sellFloor = 672_260_000n
+    const maxOrder = 64n * freshBid
+    const sizedCap = Result.getOrThrow(
+      constrainAllocationCapitalByBuyingPower({
+        allocationCapitalMicros: 93_005_280_000n,
+        availableBuyingPowerMicros: 200_000_000_000n,
+        positions: [],
+        planningTargetWeights: { QQQ: -0.4626 },
+        bidPriceMicros: { QQQ: freshBid.toString() },
+        askPriceMicros: { QQQ: '672050000' },
+        maximumBuyQuantityAtoms: { QQQ: '0' },
+        maximumSellQuantityAtoms: { QQQ: '1000000000000' },
+        entryLimitSlippageBps: 0,
+        sellFloors: { QQQ: sellFloor },
+        capitalLimits: {
+          maxOrderNotionalMicros: maxOrder,
+        },
+        precision: { ...precision, quantityIncrementAtoms: '1000000000' },
+      }),
+    )
+    const shares = (sizedCap * 462_600_000n) / (1_000_000_000n * freshBid)
+    expect(shares).toBe(63n)
+    expect(shares * sellFloor).toBeLessThanOrEqual(maxOrder)
+
+    // Reports capital-limit message when buying power suffices but capital limits cannot fund 1 share.
+    expect(
+      constrainAllocationCapitalByBuyingPower({
+        allocationCapitalMicros: 93_005_280_000n,
+        availableBuyingPowerMicros: 200_000_000_000n,
+        positions: [],
+        planningTargetWeights: { QQQ: -0.4626 },
+        bidPriceMicros: { QQQ: freshBid.toString() },
+        askPriceMicros: { QQQ: '672050000' },
+        maximumBuyQuantityAtoms: { QQQ: '0' },
+        maximumSellQuantityAtoms: { QQQ: '1000000000000' },
+        entryLimitSlippageBps: 0,
+        sellFloors: { QQQ: sellFloor },
+        capitalLimits: { maxOrderNotionalMicros: freshBid },
+        precision: { ...precision, quantityIncrementAtoms: '1000000000' },
+      }),
+    ).toEqual(Result.fail('Execution capital limits cannot fund a minimum whole-share entry'))
   })
 })

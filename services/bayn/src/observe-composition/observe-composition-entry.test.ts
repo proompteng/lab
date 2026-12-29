@@ -243,12 +243,11 @@ describe('OBSERVE runtime composition — entry and startup', () => {
     const bounded = await executionLifecycleFixture((policy) => ({ ...policy, [limit]: cap }))
     expect(bounded.document.dispatchable).toBe(true)
     expect(bounded.risk.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
+    expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
+    expect(BigInt(bounded.risk.notionalLimitMicros)).toBeLessThanOrEqual(BigInt(cap))
     if (limit === 'maxOrderNotionalMicros') {
       expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThan(BigInt(baseline.intent.quantityAtoms))
-      expect(BigInt(bounded.risk.notionalLimitMicros)).toBeLessThanOrEqual(BigInt(cap))
-    } else {
-      expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
-      expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
     }
   })
 
