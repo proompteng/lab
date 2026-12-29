@@ -1,5 +1,6 @@
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result } from 'effect'
+import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
@@ -69,6 +70,7 @@ export const selectFundedXenonBasket = (
   },
 ) =>
   Result.gen(function* () {
+    const paperRollingFlags = isPaperRollingXenonProtocol(observation.protocol) ? options?.featureFlags : undefined
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
@@ -117,12 +119,15 @@ export const selectFundedXenonBasket = (
         symbol,
         tag,
         side: order.side,
+        ...(paperRollingFlags === undefined ? {} : { featureFlags: paperRollingFlags }),
       })
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
-    const p2ConcentrationPolicy = options?.p2ConcentrationPolicy
+    const p2ConcentrationPolicy =
+      options?.p2ConcentrationPolicy ??
+      (paperRollingFlags?.xenonP2SingleLegPerWindow === true ? 'SINGLE_LEG_PER_WINDOW' : undefined)
     const hasP2Mid = orders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_'))
     const p2OccupiedFills =
       !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid

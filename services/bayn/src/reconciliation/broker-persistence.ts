@@ -14,7 +14,7 @@ import {
 import { prepareNormalizedSnapshot } from './broker-normalization'
 import { deriveSessionClosedRoundTrips } from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import { canonicalSessionFills } from '../jev/xenon-rolling-flags'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -77,11 +77,7 @@ const makePassResult = (
       ? { protectiveStopIntentIds: persisted.protectiveStopIntentIds }
       : {}),
   })
-  const sessionFills = decision.snapshot.fills.filter(
-    (fill) =>
-      accountTradingDate(fill.occurredAt) === sessionDate &&
-      compareIntradayInstants(fill.occurredAt, decision.snapshot.reconciledAt) <= 0,
-  )
+  const sessionFills = canonicalSessionFills(decision.snapshot.fills, sessionDate, decision.snapshot.reconciledAt)
   const closedRoundTripsResult = deriveSessionClosedRoundTrips({
     fills: sessionFills,
     sessionDate,
@@ -107,7 +103,7 @@ const makePassResult = (
         ? { sessionClosedRoundTrips: closedRoundTripsResult.success }
         : {}
       : { sessionClosedRoundTripsError: closedRoundTripsResult.failure }),
-    ...(sessionFills.length > 0 ? { sessionFills } : {}),
+    sessionFills,
   }
 }
 

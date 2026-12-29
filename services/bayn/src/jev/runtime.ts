@@ -45,6 +45,7 @@ import {
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
 import {
+  pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   trailing5sTradeBucketForSymbol,
   type JevTradingSignalOptions,
@@ -341,6 +342,7 @@ export type JevEntrySessionContext = {
 export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
   readonly sessionContext?: JevEntrySessionContext
   readonly featureFlags?: BaynFeatureFlags
+  readonly completedP2Baskets?: number
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
@@ -482,15 +484,8 @@ export const loadNativeEntryObservation = <E, R>(
               ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
             },
             {
-              graceMinutes: isJevProtocolV59(input.protocol) ? 2 : 0,
-              ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
-              ...(signalOptions?.sessionClosedRoundTrips === undefined
-                ? {}
-                : { sessionClosedRoundTrips: signalOptions.sessionClosedRoundTrips }),
-              ...(signalOptions?.sessionClosedRoundTripsError === undefined
-                ? {}
-                : { sessionClosedRoundTripsError: signalOptions.sessionClosedRoundTripsError }),
-              ...(signalOptions?.sessionFills === undefined ? {} : { sessionFills: signalOptions.sessionFills }),
+              graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
+              ...pickJevTradingSignalOptions(signalOptions),
               eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
             },
           )
@@ -741,22 +736,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           availableAt: utcInstantFromEpochMillis(options.admissionDeadlineAt),
         })
       }
-      const signalOptions: JevTradingSignalOptions | undefined =
-        options.featureFlags === undefined &&
-        options.sessionClosedRoundTrips === undefined &&
-        options.sessionClosedRoundTripsError === undefined &&
-        options.sessionFills === undefined
-          ? undefined
-          : {
-              ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-              ...(options.sessionClosedRoundTrips === undefined
-                ? {}
-                : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-              ...(options.sessionClosedRoundTripsError === undefined
-                ? {}
-                : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-              ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-            }
+      const signalOptions = pickJevTradingSignalOptions(options)
       const { snapshot, observation, source, inputAvailableAt } = yield* loadNativeEntryObservation(
         input,
         rangeEndAt,

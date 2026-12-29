@@ -80,7 +80,7 @@ export interface ReconciliationPassResult {
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   /** Failure from deriving session closed round trips (never swallowed to `[]`). */
   readonly sessionClosedRoundTripsError?: SessionReentryError
-  /** Same-session reconciled broker fills with `occurredAt <= reconciledAt` for causal strategy gates. */
+  /** Canonical positive-quantity same-session reconciled broker fills with `occurredAt <= reconciledAt` (including `[]` when flat). */
   readonly sessionFills?: readonly Fill[]
 }
 
