@@ -1,5 +1,6 @@
 export {
   BAYN_FEATURE_FLAG_CATALOG,
+  BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
   BaynFeatureFlagsSchema,
   baynFeatureFlagsFromEvaluations,
   defaultBaynFeatureFlags,

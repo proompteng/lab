@@ -124,8 +124,10 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
   return a + b >= limit && c + d >= limit && middle < (a > b ? a : b) && middle < (c > d ? c : d)
 }
 
+export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
+
 export const evaluateV59XenonJevFilter = (input: {
-  readonly admission?: 'VETO_ONLY' | 'CONVICTION'
+  readonly admission?: V59XenonAdmissionMode
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
