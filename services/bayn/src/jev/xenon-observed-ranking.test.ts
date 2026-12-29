@@ -1,10 +1,15 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Effect, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
+import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
+import { decideJevEntry } from './decision'
+import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { JevPurpose } from './portfolio'
@@ -13,10 +18,12 @@ import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
 } from './protocol'
-import { xenonV59RequestFromObservation } from './trading-signals'
+import { JevResolutionStatus, makeJevResolution } from './resolution'
+import { prepareJevTradingSignalBatch, xenonV59RequestFromObservation } from './trading-signals'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
-import { v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import {
   isV60PaperObservedRankingProtocol,
   xenonEntryOrdersWithFeatures,
@@ -589,5 +596,210 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       ['QQQ', 'SHORT'],
     ])
     expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(rot3, { featureFlags: flags }))).toEqual([])
+  })
+
+  test('runs full V60 PAPER entry decision pipeline (prepareJevTradingSignalBatch -> decideJevEntry) with clean ON/OFF parity', async () => {
+    const minute = 180
+    const observedAt = at(minute + 1, 1_000)
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV60Document)
+    const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const raw = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 10_000),
+    )
+    const startMs = Date.parse(query.rangeStartAt)
+    const retFor = (symbol: string) =>
+      symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? 2 : 15
+    const closeAtMinute = (symbol: string, t: number) => {
+      const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+      return 100 * (1 + (retFor(symbol) * frac) / 10_000)
+    }
+    const bars = raw.bars.map((bar) => {
+      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
+      const close = closeAtMinute(bar.symbol, t)
+      return {
+        ...bar,
+        open: close * 0.9999,
+        high: close * 1.0005,
+        low: close * 0.9995,
+        close,
+        volume: 2_000,
+        vwap: close,
+      }
+    })
+    const quotes = raw.quotes.map((quote) => {
+      const close = closeAtMinute(quote.symbol, minute)
+      return {
+        ...quote,
+        bidPrice: close - 0.01,
+        askPrice: close + 0.01,
+        bidSize: 500,
+        askSize: 700,
+      }
+    })
+    const trades = raw.trades.map((trade) => ({
+      ...trade,
+      price: closeAtMinute(trade.symbol, minute),
+    }))
+    const { snapshot } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      portfolio.brokerState.account.accountId,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+    const startedMs = Date.parse(observedAt)
+
+    const runPipeline = async (featureFlags: XenonSignalFeatureFlags) => {
+      const prepared = Result.getOrThrow(
+        prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
+      )
+      const { plan } = prepared
+      const readySymbols: string[] = []
+      const observedMarketBySymbol: Record<string, unknown> = {}
+      const tobUsdBySymbol: Record<string, number> = {}
+      const candidates = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(startedMs)
+          const out = []
+          for (const candidate of plan.candidates) {
+            if (candidate.status === JevCandidatePlanStatus.Excluded) {
+              out.push({ status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol })
+              continue
+            }
+            readySymbols.push(candidate.symbol)
+            const req = candidate.request
+            const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+            const v59Req = built.jevRequest as V59XenonJevRequest
+            const state = v59Req.state as { readonly candidate?: { readonly observedMarket?: unknown } }
+            observedMarketBySymbol[candidate.symbol] = state.candidate?.observedMarket
+            tobUsdBySymbol[candidate.symbol] = built.context.featureInputs.tobUsd
+            const response = makeV59Response(v59Req)
+            const startedAt = new Date(startedMs + 10).toISOString()
+            const completedAt = new Date(startedMs + 150).toISOString()
+            const handoffMaterial = {
+              schemaVersion: 'bayn.entry-handoff.v6' as const,
+              requestId: req.requestId,
+              inputHash: req.requestHash,
+              visualRequestHash: built.chartHash,
+              recordedAt: new Date(startedMs + 20).toISOString(),
+              disposition: {
+                status: 'READY' as const,
+                jevRequest: v59Req,
+                jevRequestHash: built.jevRequestHash,
+              },
+            }
+            const handoff = {
+              ...handoffMaterial,
+              handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
+            }
+            const jev = {
+              status: 'RECEIVED' as const,
+              inference: {
+                requestHash: built.jevRequestHash,
+                responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+                startedAt: new Date(startedMs + 30).toISOString(),
+                completedAt: new Date(startedMs + 130).toISOString(),
+                response,
+              },
+            }
+            const receipt = Result.getOrThrow(
+              makeJevEvaluationReceipt(req, {
+                schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+                requestId: req.requestId,
+                startedAt,
+                completedAt,
+                outcome: {
+                  status: JevOutcome.Completed,
+                  completion: { handoff, completedAt: new Date(startedMs + 140).toISOString(), jev },
+                },
+              }),
+            )
+            const resolution = Result.getOrThrow(
+              makeJevResolution(req, receipt, {
+                schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+                requestId: req.requestId,
+                status: JevResolutionStatus.Recorded,
+                receiptHash: receipt.receiptHash,
+              }),
+            )
+            out.push({
+              status: JevCandidateResultStatus.Resolved as const,
+              symbol: candidate.symbol,
+              requestId: req.requestId,
+              receipt,
+              resolution,
+            })
+          }
+          return out
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+      const batchResult = Result.getOrThrow(
+        makeJevBatchResult(plan, {
+          schemaVersion: 'bayn.jev-batch-result.v1',
+          batchId: plan.batchId,
+          completedAt: new Date(startedMs + 200).toISOString(),
+          candidates,
+        }),
+      )
+      const decidedAt = new Date(startedMs + 210).toISOString()
+      const decision = Result.getOrThrow(
+        decideJevEntry(
+          {
+            observation: observation.payload,
+            batchPlan: plan,
+            batchResult,
+            decidedAt,
+          },
+          { featureFlags },
+        ),
+      )
+      return { readySymbols, observedMarketBySymbol, tobUsdBySymbol, decision }
+    }
+
+    const onRun = await runPipeline(makeFlags({ xenonObservedRanking: true }))
+    expect(onRun.readySymbols.sort()).toEqual(['AMD', 'MSFT', 'QQQ'])
+    for (const sym of onRun.readySymbols) {
+      expect(onRun.observedMarketBySymbol[sym]).toBeDefined()
+      const q = snapshot.latestQuotes[sym]!
+      expect(onRun.tobUsdBySymbol[sym]).toBeCloseTo(q.askPrice * q.askSize, 6)
+    }
+    expect(onRun.decision.selectedSymbols.length).toBeGreaterThan(0)
+    for (const sym of onRun.decision.selectedSymbols) {
+      expect(['AMD', 'MSFT', 'QQQ']).toContain(sym)
+    }
+    expect(onRun.decision.selectedSymbols).not.toContain('NVDA')
+    expect(onRun.decision.selectedSymbols).not.toContain('INTC')
+
+    const offRun = await runPipeline(makeFlags({ xenonObservedRanking: false }))
+    expect(offRun.readySymbols.sort()).toEqual(['INTC', 'NVDA', 'QQQ'])
+    for (const sym of offRun.readySymbols) {
+      expect(offRun.observedMarketBySymbol[sym]).toBeUndefined()
+    }
+    expect(offRun.decision.selectedSymbols.length).toBeGreaterThan(0)
+    for (const sym of offRun.decision.selectedSymbols) {
+      expect(['NVDA', 'INTC', 'QQQ']).toContain(sym)
+    }
   })
 })
