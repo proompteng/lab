@@ -20,12 +20,12 @@ against its machine before changing anything. Store all output in private encryp
 set -euo pipefail
 umask 077
 kubectl config current-context
-k() { kubectl --context galactic-lan -n "$@"; }
-cephctl() { k rook-ceph exec deploy/rook-ceph-tools -- ceph "$@"; }
-node() { local ip=$1; shift; talosctl --context ryzen -e "$ip" -n "$ip" "$@"; }
+galactic_kube() { kubectl --context galactic-lan -n "$@"; }
+cephctl() { galactic_kube rook-ceph exec deploy/rook-ceph-tools -- ceph "$@"; }
+galactic_talos() { local ip=$1; shift; talosctl --context ryzen -e "$ip" -n "$ip" "$@"; }
 voters=100.100.244.141,100.100.244.142,100.100.244.190
 check_etcd() { talosctl --context ryzen -e 100.100.244.141 -n "$voters" etcd status; }
-k default get nodes -o wide
+galactic_kube default get nodes -o wide
 check_etcd
 cephctl -s
 cephctl health detail
@@ -34,25 +34,25 @@ receipt=$(mktemp -d "${HOME}/galactic-outage.XXXXXXXX")
 printf 'Save this location privately %s\n' "$receipt"
 inventory() {
   for ip in 100.100.244.141 100.100.244.142 100.100.244.190; do
-    node "$ip" get disks -o json | jq -r --arg ip "$ip" '
+    galactic_talos "$ip" get disks -o json | jq -r --arg ip "$ip" '
       select(.metadata.id | test("^(sd|nvme)")) |
       [$ip,.spec.model,.spec.serial,([.spec.symlinks[]? | select(contains("/by-id/"))] | sort | join(","))] | @tsv'
   done | LC_ALL=C sort
 }
 inventory > "$receipt/disks.before"
 cephctl osd dump -f json | jq '.flags' > "$receipt/flags.before"
-k default get nodes -o json | jq '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+galactic_kube default get nodes -o json | jq '[.items[] | {name:.metadata.name,uid:.metadata.uid,
   cordoned:(.spec.unschedulable // false),boot:.status.nodeInfo.bootID}]' > "$receipt/nodes.before"
-k default get deploy,sts,rs,cronjobs,jobs,scheduledbackups.postgresql.cnpg.io,clusters.postgresql.cnpg.io,flinkdeployments,virtualmachines.kubevirt.io,microvms.runtime.proompteng.ai -A -o json |
+galactic_kube default get deploy,sts,rs,cronjobs,jobs,scheduledbackups.postgresql.cnpg.io,clusters.postgresql.cnpg.io,flinkdeployments,virtualmachines.kubevirt.io,microvms.runtime.proompteng.ai -A -o json |
   jq '[.items[] | {kind,ns:.metadata.namespace,name:.metadata.name,uid:.metadata.uid,
     owners:.metadata.ownerReferences,replicas:.spec.replicas,suspend:.spec.suspend,
     hibernation:.metadata.annotations["cnpg.io/hibernation"],jobState:.spec.job.state,
     runStrategy:.spec.runStrategy,desiredState:.spec.desiredState,slot:.spec.slot}]' > "$receipt/workloads.before"
-k default get pods,pvc -A -o json | jq '[.items[] | {kind,ns:.metadata.namespace,name:.metadata.name,
+galactic_kube default get pods,pvc -A -o json | jq '[.items[] | {kind,ns:.metadata.namespace,name:.metadata.name,
   uid:.metadata.uid,owners:.metadata.ownerReferences,node:.spec.nodeName,pv:.spec.volumeName,
   claims:[.spec.volumes[]?.persistentVolumeClaim.claimName // empty]}]' > "$receipt/storage.before"
 snapshot_etcd() {
-  node 100.100.244.141 etcd snapshot "$receipt/$1.db"
+  galactic_talos 100.100.244.141 etcd snapshot "$receipt/$1.db"
   test -s "$receipt/$1.db"
   (cd "$receipt" && shasum -a 256 "$1.db" > "$1.sha256" && shasum -a 256 -c "$1.sha256")
 }
@@ -104,14 +104,14 @@ the expected field. Re-read on conflict. Example preconditions and checks follow
 ```bash
 scale_checked() {
   local ns=$1 resource=$2 uid=$3 prior=$4 desired=$5 rv
-  rv=$(k "$ns" get "$resource" -o json | jq -er --arg uid "$uid" --argjson prior "$prior" '
+  rv=$(galactic_kube "$ns" get "$resource" -o json | jq -er --arg uid "$uid" --argjson prior "$prior" '
     select(.metadata.uid==$uid and .metadata.deletionTimestamp==null and .spec.replicas==$prior)
     | .metadata.resourceVersion') || return 1
-  k "$ns" scale "$resource" --resource-version="$rv" --current-replicas="$prior" --replicas="$desired"
-  k "$ns" get "$resource" -o json | jq -e --arg uid "$uid" --argjson n "$desired" '
+  galactic_kube "$ns" scale "$resource" --resource-version="$rv" --current-replicas="$prior" --replicas="$desired"
+  galactic_kube "$ns" get "$resource" -o json | jq -e --arg uid "$uid" --argjson n "$desired" '
     .metadata.uid==$uid and .spec.replicas==$n'
 }
-k default get volumeattachments -o json | jq -r '
+galactic_kube default get volumeattachments -o json | jq -r '
   .items[] | select(.spec.attacher | startswith("rook-ceph.")) | [.metadata.name,.spec.nodeName,.status.attached] | @tsv'
 ```
 
@@ -127,9 +127,9 @@ command separately and confirm power state out of band before moving on.
 
 | Order | Direct command | Check before proceeding |
 | --- | --- | --- |
-| Turin | `node 100.100.244.190 shutdown --force --wait=false` | Check power and two remaining voters with `talosctl --context ryzen -e 100.100.244.141 -n 100.100.244.141,100.100.244.142 etcd status` |
-| Altra | `node 100.100.244.142 shutdown --force --wait=false` | Confirm off. Kubernetes API writes cease here. |
-| Ryzen | `node 100.100.244.141 shutdown --force --wait=false` | Confirm off before removing power. |
+| Turin | `galactic_talos 100.100.244.190 shutdown --force --wait=false` | Check power and two remaining voters with `talosctl --context ryzen -e 100.100.244.141 -n 100.100.244.141,100.100.244.142 etcd status` |
+| Altra | `galactic_talos 100.100.244.142 shutdown --force --wait=false` | Confirm off. Kubernetes API writes cease here. |
+| Ryzen | `galactic_talos 100.100.244.141 shutdown --force --wait=false` | Confirm off before removing power. |
 
 Label both ends of existing cables. Preserve boot and Ceph DB devices. Use the
 [Turin BMC](../../devices/turin/docs/bmc-fan-bringup.md) and
@@ -144,15 +144,15 @@ Expect the comparison to show only the intended additions or by-id changes you h
 ```bash
 (cd "$receipt" && shasum -a 256 -c inventory.sha256 && shasum -a 256 -c before.sha256 && shasum -a 256 -c shutdown.sha256)
 check_etcd
-k default get nodes -o wide
+galactic_kube default get nodes -o wide
 inventory > "$receipt/disks.after"
-diff -u "$receipt/disks.before" "$receipt/disks.after"
+diff -u "$receipt/disks.before" "$receipt/disks.after" || test "$?" -eq 1
 ```
 
 On December 29, Ryzen retained its Kingston. Altra retained two Crucial NVMe drives and three 24 TB
 HDDs. Turin retained four carrier drives and three 24 TB HDDs. Each storage node gained four
 3.84 TB SAS SSDs. Turin also gained [five Micron U.2 drives](../../devices/turin/docs/micron-hotplug.md).
-Compare serials and `node IP get volumestatus`. The Altra Crucial and Turin Kingston holding Ceph DB
+Compare serials and `galactic_talos IP get volumestatus`. The Altra Crucial and Turin Kingston holding Ceph DB
 must match the original by-id paths. Keep `useAllDevices: false` and the existing device list.
 
 ## 4. Restore by dependency
@@ -196,17 +196,17 @@ cephctl status -f json | jq '{health:.health.status,osdmap,pgs:.pgmap.pgs_by_sta
 cephctl health detail
 cephctl fs status
 curl -fsS --max-time 10 -o /dev/null -w '%{http_code}\n' https://registry.ide-newton.ts.net/v2/
-k default get clusters.postgresql.cnpg.io -A -o json | jq -r '
+galactic_kube default get clusters.postgresql.cnpg.io -A -o json | jq -r '
   .items[] | [.metadata.namespace,.metadata.name,.status.currentPrimary,.status.readyInstances,.spec.instances,.status.phase] | @tsv'
-k kafka exec kafka-pool-b-3 -- /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9093 describe --status
+galactic_kube kafka exec kafka-pool-b-3 -- /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9093 describe --status
 for filter in --under-replicated-partitions --unavailable-partitions; do
-  k kafka exec kafka-pool-b-3 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9093 --describe "$filter"
+  galactic_kube kafka exec kafka-pool-b-3 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9093 --describe "$filter"
 done
-for i in 0 1 2; do k temporal exec "temporal-cassandra-$i" -- nodetool status; done
-k torghut get flinkdeployments
-k pelican get vmi
-k tengri get microvms,pods
-k argocd get applications.argoproj.io -o json | jq -r '
+for i in 0 1 2; do galactic_kube temporal exec "temporal-cassandra-$i" -- nodetool status; done
+galactic_kube torghut get flinkdeployments
+galactic_kube pelican get vmi
+galactic_kube tengri get microvms,pods
+galactic_kube argocd get applications.argoproj.io -o json | jq -r '
   .items[] | select(.status.sync.status!="Synced" or .status.health.status!="Healthy") |
   [.metadata.name,.status.sync.status,.status.health.status,.status.operationState.phase,
    ([.status.resources[]? | select(.health.status=="Progressing" or .health.status=="Degraded" or .status=="OutOfSync")

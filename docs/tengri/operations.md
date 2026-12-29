@@ -587,18 +587,18 @@ the receipt before relying on them. The Pod and attachment filters must produce 
 
 ```bash
 set -euo pipefail
-k() { kubectl --context galactic-lan -n "$@"; }
-t() { k tengri "$@"; }
-t get microvm "${vm:?}" -o json | jq '{uid:.metadata.uid,slot:.spec.slot,phase:.status.phase,ready:.status.guestReady}'
-home=$(t get lease "${slot:?}" -o json | jq -er '.metadata.annotations["runtime.proompteng.ai/home-name"]')
-pv=$(t get pvc "$home" -o json | jq -er '.spec.volumeName')
-image=$(t get pv "$pv" -o json | jq -er '.spec.csi.volumeAttributes | .pool + "/" + .imageName')
-t get pods -o json | jq -r --arg home "$home" --arg slot "$slot" '
+galactic_kube() { kubectl --context galactic-lan -n "$@"; }
+tengri_kube() { galactic_kube tengri "$@"; }
+tengri_kube get microvm "${vm:?}" -o json | jq '{uid:.metadata.uid,slot:.spec.slot,phase:.status.phase,ready:.status.guestReady}'
+home=$(tengri_kube get lease "${slot:?}" -o json | jq -er '.metadata.annotations["runtime.proompteng.ai/home-name"]')
+pv=$(tengri_kube get pvc "$home" -o json | jq -er '.spec.volumeName')
+image=$(tengri_kube get pv "$pv" -o json | jq -er '.spec.csi.volumeAttributes | .pool + "/" + .imageName')
+tengri_kube get pods -o json | jq -r --arg home "$home" --arg slot "$slot" '
   .items[] | select(.metadata.name==$slot or any(.spec.volumes[]?; .persistentVolumeClaim.claimName==$home)) | .metadata.name'
-k kube-system get volumeattachments -o json | jq -r --arg pv "$pv" '
+galactic_kube kube-system get volumeattachments -o json | jq -r --arg pv "$pv" '
   .items[] | select(.spec.source.persistentVolumeName==$pv) | .metadata.name'
-k rook-ceph exec deploy/rook-ceph-tools -- rbd status "$image" --format json | jq -e '.watchers == []'
-k restate exec restate-0 -- restate sql --json \
+galactic_kube rook-ceph exec deploy/rook-ceph-tools -- rbd status "$image" --format json | jq -e '.watchers == []'
+galactic_kube restate exec restate-0 -- restate sql --json \
   "SELECT target_service_name,status,count(*) AS n FROM sys_invocation
    WHERE lower(target_service_name) LIKE '%tengri%' OR lower(target_service_name) LIKE '%microvm%'
    GROUP BY target_service_name,status"
@@ -612,12 +612,12 @@ snap="tengri-recovery-$(date -u +%Y%m%d%H%M%S)"
 jq -n --arg name "$snap" --arg home "$home" '{
   apiVersion:"snapshot.storage.k8s.io/v1",kind:"VolumeSnapshot",metadata:{name:$name,namespace:"tengri"},
   spec:{volumeSnapshotClassName:"rook-ceph-block",source:{persistentVolumeClaimName:$home}}
-}' | t create -f -
-t wait --for=jsonpath='{.status.readyToUse}'=true "volumesnapshot/$snap" --timeout=5m
-snapshot=$(t get volumesnapshot "$snap" -o json)
+}' | tengri_kube create -f -
+tengri_kube wait --for=jsonpath='{.status.readyToUse}'=true "volumesnapshot/$snap" --timeout=5m
+snapshot=$(tengri_kube get volumesnapshot "$snap" -o json)
 content=$(jq -er '.status.boundVolumeSnapshotContentName' <<<"$snapshot")
-handle=$(t get pv "$pv" -o json | jq -er '.spec.csi.volumeHandle')
-t get volumesnapshotcontent "$content" -o json | jq -e --arg handle "$handle" --argjson snap "$snapshot" '
+handle=$(tengri_kube get pv "$pv" -o json | jq -er '.spec.csi.volumeHandle')
+tengri_kube get volumesnapshotcontent "$content" -o json | jq -e --arg handle "$handle" --argjson snap "$snapshot" '
   .status.readyToUse and .spec.volumeSnapshotRef.uid==$snap.metadata.uid and
   .spec.source.volumeHandle==$handle and $snap.status.restoreSize=="32Gi"'
 ```
@@ -669,12 +669,12 @@ controller replicas passed readiness, but just one returned gRPC code 14 on `Get
 lose another session without repairing that request path.
 
 ```bash
-selector=$(t get deploy tengri -o json | jq -er '.spec.selector.matchLabels | to_entries | map(.key+"="+.value) | join(",")')
-t get endpointslice -l kubernetes.io/service-name=tengri-grpc -o wide
-t get pdb tengri
-for pod in $(t get pod -l "$selector" -o name); do
+selector=$(tengri_kube get deploy tengri -o json | jq -er '.spec.selector.matchLabels | to_entries | map(.key+"="+.value) | join(",")')
+tengri_kube get endpointslice -l kubernetes.io/service-name=tengri-grpc -o wide
+tengri_kube get pdb tengri
+for pod in $(tengri_kube get pod -l "$selector" -o name); do
   echo "$pod"
-  t logs "$pod" -c tengri --since=10m | jq -Rr '
+  tengri_kube logs "$pod" -c tengri --since=10m | jq -Rr '
     fromjson? | select(.fields.message=="RPC operation failed") |
     [.span.operation,.fields.grpc_code] | @tsv' | sort | uniq -c
 done
