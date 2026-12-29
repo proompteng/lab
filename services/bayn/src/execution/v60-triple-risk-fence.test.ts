@@ -17,9 +17,21 @@ import {
   type Position,
   type ReadEvidence,
 } from '../broker/alpaca/model'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity, type BrokerIdentity } from '../broker/identity'
+import { defaultBaynFeatureFlags } from '../feature-flags'
 import { canonicalHashV1Result } from '../hash'
+import { decideJevEntry } from '../jev/decision'
 import { candidateJevProtocolV60Document } from '../jev/protocol'
+import { compileJevEntry } from '../jev/runtime'
+import { committedTripleRisk } from '../jev/xenon-capital'
+import {
+  buildAndDecodeExecutionDoc,
+  buildBatchResultForFixture,
+  makeScaleFixture,
+  TRIPLE_RISK_FLAGS,
+  type HeldPositionSpec,
+} from '../jev/xenon-risk.test-support'
 import { v56PortfolioRiskPolicy, v60PortfolioRiskPolicy } from '../jev/v47-equity-policy'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { BrokerMode, evaluate, type State as RiskState } from '../risk'
@@ -45,15 +57,17 @@ import {
   ReconciliationStatus,
   RiskOutcome,
   TimeInForce,
+  intentPlanSchemaVersion,
   isBracketProtection,
   type Intent,
   type RiskDecision,
 } from './contracts'
-import type { StoredIntent } from './intents/domain'
+import { makeExecutionIntentFromDecodedPlan, type StoredIntent } from './intents/domain'
 import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } from './mutation-authority'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from './risk-policy'
 import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from './runtime-authority'
+import { SubmissionDenialReason } from './submission-denial'
 import { authorizeFinalBrokerSubmit, makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
@@ -69,9 +83,7 @@ const readEvidence = {
 } satisfies ReadEvidence
 const readResult = <A>(value: A) => ({ value, evidence: readEvidence })
 
-const v8Policy = Result.getOrThrow(
-  makeV8PaperExecutionRiskPolicy(accountId, candidateJevProtocolV60Document.candidateSymbols),
-)
+const v8Policy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, candidateJevProtocolV60Document.universe))
 const v7Policy = Result.getOrThrow(
   makeV7PaperExecutionRiskPolicy(accountId, ['AAPL', 'AMD', 'META', 'MU', 'NVDA', 'QQQ']),
 )
@@ -93,13 +105,16 @@ const makeStrategy = (parameterSchemaVersion = 'bayn.jev.protocol.v60'): Executi
   parameterSchemaVersion,
 })
 
-const makeBrokerIdentityFor = (environment: BrokerEnvironment = BrokerEnvironment.Sandbox): BrokerIdentity =>
+const makeBrokerIdentityFor = (
+  environment: BrokerEnvironment = BrokerEnvironment.Sandbox,
+  id = accountId,
+): BrokerIdentity =>
   Result.getOrThrow(
     makeBrokerIdentity({
       schemaVersion: 'bayn.broker-identity.v2',
       provider: BrokerProvider.Alpaca,
       environment,
-      accountId,
+      accountId: id,
     }),
   )
 
@@ -405,6 +420,7 @@ const makeRuntimeSetup = (input: {
   readonly policy?: typeof v8Policy | typeof v7Policy
   readonly intent: Intent
   readonly storedIntent?: Intent
+  readonly decision?: RiskDecision
   readonly account: Account
   readonly positions?: readonly Position[]
   readonly openOrders?: readonly Order[]
@@ -422,7 +438,7 @@ const makeRuntimeSetup = (input: {
   let grantLocks = 0
   let startedRequestHash = ''
   const storedIntent: Intent = { ...(input.storedIntent ?? input.intent), state: IntentState.IoStarted }
-  const decision: RiskDecision = {
+  const decision: RiskDecision = input.decision ?? {
     schemaVersion: 'bayn.paper-risk-decision.v1',
     decisionId: storedIntent.riskDecisionId ?? '6'.repeat(64),
     inputHash: '7'.repeat(64),
@@ -433,30 +449,32 @@ const makeRuntimeSetup = (input: {
     decidedAt: activeAt,
     expiresAt: '2026-12-29T18:00:00.000Z',
   }
+  const observedAt = decision.decidedAt
+  const observed = <A>(value: A) => ({ value, evidence: { ...readEvidence, observedAt } })
   const stored: StoredIntent = {
     intent: storedIntent,
     decision,
     stateVersion: 1,
-    updatedAt: activeAt,
+    updatedAt: observedAt,
   }
   const brokerRead: BrokerReadShape = submissionProjectionFixture({
-    account: Effect.succeed(readResult(input.account)),
+    account: Effect.succeed(observed(input.account)),
     accountConfiguration: input.allowShortBrokerReads
-      ? Effect.succeed(readResult({ noShorting: false, shortingEnabled: true, observedAt: activeAt } as never))
+      ? Effect.succeed(observed({ noShorting: false, shortingEnabled: true, observedAt } as never))
       : Effect.die('unused'),
     assetBySymbol: (symbol) =>
       Effect.succeed(
-        readResult(
+        observed(
           input.allowShortBrokerReads
             ? {
-                ...brokerAssetFixture(symbol, activeAt),
+                ...brokerAssetFixture(symbol, observedAt),
                 equityShort: { marginable: true, shortable: true, easyToBorrow: true },
               }
-            : brokerAssetFixture(symbol, activeAt),
+            : brokerAssetFixture(symbol, observedAt),
         ),
       ),
-    positions: Effect.succeed(readResult(positions)),
-    orders: () => Effect.succeed(readResult(openOrders)),
+    positions: Effect.succeed(observed(positions)),
+    orders: () => Effect.succeed(observed(openOrders)),
     orderById: () => Effect.die('unused'),
     orderByClientId: () => Effect.die('unused'),
     feeActivities: () => Effect.die('unused'),
@@ -511,7 +529,7 @@ const makeRuntimeSetup = (input: {
           consistencyDelayMs: 0,
           brokerOrderId: (order as { readonly brokerOrderId: string }).brokerOrderId,
           evidence,
-          occurredAt: activeAt,
+          occurredAt: observedAt,
         }),
       submitDenied: () => Effect.die('unexpected submitDenied'),
       submitRejected: () => Effect.die('unexpected submitRejected'),
@@ -540,9 +558,9 @@ const makeRuntimeSetup = (input: {
       },
       read: () => Effect.die('unused'),
     },
-    currentUtcInstant: Effect.succeed(activeAt),
-    entrySubmitExpiresAt: '2026-12-29T18:00:00.000Z',
-    closeSubmitExpiresAt: '2026-12-29T18:00:00.000Z',
+    currentUtcInstant: Effect.succeed(observedAt),
+    entrySubmitExpiresAt: decision.expiresAt,
+    closeSubmitExpiresAt: decision.expiresAt,
     ...(input.isCloseOnlyIntent === undefined ? {} : { isCloseOnlyIntent: input.isCloseOnlyIntent }),
     ...(input.protectionProof === undefined
       ? {}
@@ -1170,6 +1188,7 @@ describe('v60 triple-risk final broker submit fence', () => {
     ) => makeRuntimeSetup({ ...input, allowShortBrokerReads: true })
 
     const afterLoss = makeAccount({
+      cashMicros: '92547820000',
       equityMicros: '92547820000',
       lastEquityMicros: '93005280000',
       buyingPowerMicros: '370191280000',
@@ -1378,29 +1397,187 @@ describe('v60 triple-risk final broker submit fence', () => {
       }
     })
 
-    test('does not read or admit 3x when in-memory intent disagrees with startedIntent', async () => {
-      const held = makeHeldBracketPair({
-        symbol: 'NVDA',
-        shares: 1000n,
-        stopLimitMicros: 95_000_000n, // $5,000 open risk = 500bp
+    for (const [flags, longShares, shortShares] of [
+      [defaultBaynFeatureFlags, 200, 199],
+      [TRIPLE_RISK_FLAGS, 601, 599],
+    ] as const) {
+      test(`releases the exact ${flags.xenonTripleRisk ? '3x' : '1x'} F3 pair after a loss, including the filled first leg`, async () => {
+        const heldPositions: HeldPositionSpec[] = []
+        let cash = BigInt(afterLoss.equityMicros)
+        let power = BigInt(afterLoss.buyingPowerMicros)
+        for (const [side, shares] of [
+          ['buy', longShares],
+          ['sell', shortShares],
+        ] as const) {
+          const fixture = makeScaleFixture({
+            minute: 1,
+            shortAllowed: true,
+            trending: false,
+            flatWithDrift: 'up',
+            barVolume: 50_000,
+            equityMicros: afterLoss.equityMicros,
+            buyingPowerMicros: power.toString(),
+            cashMicros: cash.toString(),
+            heldPositions,
+            xenonFilledSymbols: heldPositions.map(({ symbol }) => symbol),
+          })
+          const batch = await buildBatchResultForFixture(fixture, flags)
+          const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags }))
+          const pricing = fixture.makePricingSnapshot(
+            target.selectedSymbols,
+            new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
+          )
+          const compiled = Result.getOrThrow(
+            compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: flags }),
+          )
+          const doc = await buildAndDecodeExecutionDoc(fixture, compiled, '100080975000', afterLoss.lastEquityMicros)
+          expect(doc.dispatchable).toBe(true)
+          expect(doc.targetPlan.intentTargets).toHaveLength(1)
+          const delta = doc.deltaRisk[0]!
+          const decision = delta.evaluation.decision
+          expect(decision.outcome).toBe(RiskOutcome.Approved)
+          if (!isBracketProtection(delta.protection)) throw new Error('expected a protected opening order')
+          const planned = Result.getOrThrow(
+            makeExecutionIntentFromDecodedPlan(
+              {
+                schemaVersion: intentPlanSchemaVersion,
+                ...doc.targetPlan.intentTargets[0]!,
+                notionalLimitMicros: delta.notionalLimitMicros,
+                limitPriceMicros: delta.limitPriceMicros,
+                protection: delta.protection,
+              },
+              doc.bindings.authorityGenerationHash,
+            ),
+          )
+          expect(planned.intentId).toBe(decision.intentId)
+          const intent = { ...planned, riskDecisionId: decision.decisionId, state: IntentState.Approved }
+          const auth = Result.getOrThrow(
+            makeExecutionAuthority({
+              brokerIdentity: makeBrokerIdentityFor(BrokerEnvironment.Sandbox, intent.accountId),
+              brokerAccess: BrokerAccess.Mutation,
+              capitalAuthority: grantedCapitalAuthority(intent.authorityGenerationHash),
+              strategy: makeStrategy(),
+              observedAt: decision.decidedAt,
+            }),
+          )
+          if (auth.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected test authority')
+          const account = {
+            ...afterLoss,
+            id: intent.accountId,
+            observedAt: decision.decidedAt,
+            cashMicros: cash.toString(),
+            buyingPowerMicros: power.toString(),
+          }
+          const { deps, riskContextCalls } = makeEntryRuntimeSetup({
+            policy: Result.getOrThrow(makeV8PaperExecutionRiskPolicy(intent.accountId, fixture.protocol.universe)),
+            account,
+            intent,
+            decision,
+            peakEquityMicros: '100080975000',
+            committedXenonTripleRisk: committedTripleRisk(target),
+            positions: fixture.portfolio.brokerState.positions.map((position) => makePosition(position)),
+            openOrders: fixture.protectionGroups?.flatMap((group) => group.parent.value.legs ?? []) ?? [],
+          })
+          const body = await Effect.runPromise(
+            authorizeFinalBrokerSubmit(
+              auth,
+              intent,
+              Effect.sync(() => Result.getOrThrow(orderRequestBody(intent))),
+              deps,
+            ),
+          )
+          expect(riskContextCalls).toEqual([planned.intentId])
+          expect(body).toMatchObject({
+            qty: shares.toString(),
+            side,
+            order_class: 'bracket',
+            limit_price: side === 'buy' ? '100.31' : '100.27',
+            stop_loss:
+              side === 'buy'
+                ? { stop_price: '97.28', limit_price: '97.08' }
+                : { stop_price: '103.3', limit_price: '103.51' },
+          })
+          if (side === 'buy') {
+            const cost = BigInt(intent.notionalLimitMicros) + 10_000n
+            cash -= cost
+            power -= cost
+            heldPositions.push({
+              symbol: intent.symbol,
+              quantityAtoms: intent.quantityAtoms,
+              marketPriceMicros: intent.limitPriceMicros,
+              stopPriceMicros: delta.protection.stopPriceMicros,
+              stopLimitPriceMicros: delta.protection.stopLimitPriceMicros,
+              profitLimitPriceMicros: delta.protection.profitLimitPriceMicros,
+            })
+          }
+        }
       })
+    }
+
+    test('a late cent of fees first invalidates the cash cut, then reduces the order budget on reconciliation', async () => {
+      // 938 shares at $95.96 cost $1,943.504217 to the $93.89 stop limit: just 3 micros of spare risk.
       const intent = makeBracketIntent({
-        quantityAtoms: '1000000000',
-        limitPriceMicros: '100000000',
-        notionalLimitMicros: '100000000',
+        quantityAtoms: '938000000000',
+        limitPriceMicros: '95960000',
+        notionalLimitMicros: '90010480000',
+        protection: {
+          _tag: 'Bracket',
+          profitLimitPriceMicros: '115000000',
+          stopPriceMicros: '94080000',
+          stopLimitPriceMicros: '93890000',
+        },
       })
-      const setup = makeEntryRuntimeSetup({
-        intent,
-        storedIntent: { ...intent, decisionHash: 'f'.repeat(64) },
-        account: makeAccount(),
-        positions: [held.position],
-        openOrders: held.openOrders,
-        committedXenonTripleRisk: true,
+      const setup = (account: Account) =>
+        makeEntryRuntimeSetup({
+          intent,
+          account,
+          peakEquityMicros: '100080975000',
+          committedXenonTripleRisk: true,
+        }).deps
+      const initial = setup(afterLoss)
+      const posted = setup({
+        ...afterLoss,
+        cashMicros: (BigInt(afterLoss.cashMicros) - 10_000n).toString(),
+        equityMicros: (BigInt(afterLoss.equityMicros) - 10_000n).toString(),
       })
-      const res = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
-      expect(failureTag(res.exit)).toBe('ProjectedEntryRiskExceeded')
-      expect(res.posts).toBe(0)
-      expect(setup.riskContextCalls).toEqual([undefined])
+      expect((await runFinalSubmit(defaultSandboxAuth, intent, initial)).posts).toBe(1)
+      const stale = await runFinalSubmit(defaultSandboxAuth, intent, { ...initial, brokerRead: posted.brokerRead })
+      expect(stale.posts).toBe(0)
+      expect(Exit.isFailure(stale.exit) && Cause.squash(stale.exit.cause)).toMatchObject({
+        _tag: 'BrokerMutationError',
+        denialReason: SubmissionDenialReason.BrokerAccountSnapshotChanged,
+      })
+      const current = await runFinalSubmit(defaultSandboxAuth, intent, posted)
+      expect(current.posts).toBe(0)
+      expect(Exit.isFailure(current.exit) && Cause.squash(current.exit.cause)).toEqual({
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'order',
+        remainingMicros: '1943504010',
+        projectedMicros: '1943504217',
+      })
+    })
+
+    test('never releases changed quantities, prices or brackets against the stored entry approval', async () => {
+      const storedIntent = entry(380n)
+      if (!isBracketProtection(storedIntent.protection)) throw new Error('expected bracket')
+      for (const intent of [
+        entry(381n),
+        { ...storedIntent, decisionHash: 'f'.repeat(64) },
+        entry(380n, true),
+        { ...storedIntent, limitPriceMicros: '100010000', notionalLimitMicros: '38003800000' },
+        { ...storedIntent, protection: { ...storedIntent.protection, stopLimitPriceMicros: '98290000' } },
+      ]) {
+        const setup = makeEntryRuntimeSetup({
+          intent,
+          storedIntent,
+          account: afterLoss,
+          committedXenonTripleRisk: true,
+        })
+        const res = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+        expect(res.posts).toBe(0)
+        expect(failureTag(res.exit)).toBe('InvalidRiskDecision')
+        expect(setup.riskContextCalls).toEqual([])
+      }
     })
   })
 })
