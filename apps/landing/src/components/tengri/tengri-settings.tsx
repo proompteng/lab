@@ -18,6 +18,7 @@ import type { TengriCodexAccount, TengriUser } from '@/lib/tengri/types'
 import { AppLibrary } from './app-library-view'
 import { hasDesignSamples } from './design-samples'
 import { useModalFocus } from './modal-focus'
+import type { RecoveredChat } from './recovery-check'
 import { WorkspaceVersions, type LocalWork } from './workspace-versions'
 import { storageKey, usePreference as useReviewPreference } from './review/storage'
 import styles from './tengri-settings.module.css'
@@ -71,8 +72,8 @@ const sections: { key: Section; group: string; title: string; description: strin
       key: 'versions',
       group: 'Workspace',
       title: 'Versions',
-      description: 'Compare this workspace with the release Tengri is serving.',
-      terms: 'deployment update build health diagnostics controller desktop guest release version',
+      description: 'Compare this workspace with the current desktop build and the image for new workspaces.',
+      terms: 'deployment update build health diagnostics controller desktop guest release version recovery home',
       Icon: Boxes,
     },
   ]
@@ -84,6 +85,7 @@ type Props = {
   workspaceName: string
   workspaceUid: string
   localWork: LocalWork
+  recoveredChat: RecoveredChat | null
   onDraft: (text: string) => void
   active: boolean
   onPreview: (target: AppPreviewTarget) => void
@@ -301,6 +303,7 @@ function Preferences({
   workspaceName,
   workspaceUid,
   localWork,
+  recoveredChat,
   onDraft,
   account,
   page,
@@ -441,7 +444,9 @@ function Preferences({
           {page === 'review' && <ReviewPreferences user={user} agentId={agentId} />}
           {page === 'versions' && (
             <WorkspaceVersions
-              key={workspaceUid}
+              key={JSON.stringify([user.id, workspaceUid])}
+              ownerId={user.id}
+              recoveredChat={recoveredChat}
               agentId={agentId}
               workspaceUid={workspaceUid}
               localWork={localWork}
