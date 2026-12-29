@@ -19,6 +19,7 @@ import {
 import { verifyBrokerStateVersion } from '../../db/reconciliation'
 import { advanceExecutionOnce } from '../../execution/advance'
 import { KillState } from '../../execution/contracts'
+import { protectionReleaseCommitDeadlineAt } from '../../execution/protection-close-basis'
 import { readProtectionRelease } from '../../execution/protection-release'
 import { canonicalHashV1Result } from '../../hash'
 import { valkeyFixture } from '../../testing/valkey-fixture'
@@ -171,7 +172,9 @@ export const verifyProtectionReleaseProofStep = (ctx: RuntimeScenarioContext, cy
             const capture = yield* observationStore.begin('competing-capture', 0)
             expect(capture.status).toBe(BrokerObservationClaimStatus.QuotaWait)
             if (protectionCaptureExpiry) {
-              yield* advanceMarketTo(Date.parse(basis.trigger.commitDeadlineAt))
+              const deadline = protectionReleaseCommitDeadlineAt(basis.trigger, proof.checkedAt)
+              if (deadline === undefined) throw new Error('Expected valid protection release commit deadline')
+              yield* advanceMarketTo(Date.parse(deadline))
               const expired = yield* observationStore.begin('capture-after-expiry', 0)
               expect(expired.status).toBe(BrokerObservationClaimStatus.Reserved)
             }
