@@ -34,3 +34,37 @@ it('restricts all existing RBD, CephFS and RGW pools to HDDs', () => {
     expect(pool.enableCrushUpdates).not.toBe(true)
   }
 })
+
+it('limits new OSDs to the verified SAS WWNs and keeps DB devices scoped to HDDs', () => {
+  const { storage, cephConfig, resources } = values.cephClusterSpec
+  const expected: Record<string, string[]> = {
+    'talos-192-168-1-85': ['50000f0b00503950', '50000f0b01775e20', '50000f0b00573bc0', '50000f0b0056d5b0'],
+    turin: ['50000f0b002475c0', '50000f0b00247aa0', '50000f0b005640d0', '50000f0b006258e0'],
+  }
+  expect(storage.useAllNodes).toBe(false)
+  expect(storage.useAllDevices).toBe(false)
+  expect(storage.devices).toBeUndefined()
+  expect(storage.nodes.map((node: { name: string }) => node.name).sort()).toEqual(Object.keys(expected).sort())
+  for (const scope of [storage, ...storage.nodes]) {
+    expect(scope.config?.metadataDevice).toBeUndefined()
+    expect(scope.deviceFilter).toBeFalsy()
+    expect(scope.devicePathFilter).toBeFalsy()
+  }
+  for (const node of storage.nodes) {
+    const ssds = []
+    for (const { name, config } of node.devices) {
+      if (config.deviceClass === 'ssd') {
+        expect(config).toEqual({ deviceClass: 'ssd' })
+        ssds.push(name)
+      } else {
+        expect(name).toStartWith('/dev/disk/by-id/ata-ST24000NM000C-')
+        expect(config.metadataDevice).toBeTruthy()
+      }
+    }
+    expect(node.devices).toHaveLength(7)
+    expect(ssds.sort()).toEqual(expected[node.name].map((wwn) => `/dev/disk/by-id/wwn-0x${wwn}`).sort())
+  }
+  expect(cephConfig['osd/class:ssd'].osd_memory_target).toBe('8589934592')
+  expect(resources['osd-ssd'].requests.memory).toBe('8Gi')
+  expect(resources['osd-ssd'].limits.memory).toBe('10Gi')
+})
