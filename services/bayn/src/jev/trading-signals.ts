@@ -1184,7 +1184,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((xenonOptions) =>
       xenonEntryOrdersWithFeatures(observation, {
         ...xenonOptions,
-        ...xenonReentryOptions(options),
+        ...pickJevTradingSignalOptions(options),
       }),
     ),
     Result.flatMap((contexts) => {
@@ -1249,21 +1249,34 @@ export const reproduceJevRequestFromVerifiedObservation = (
 
 export interface JevTradingSignalOptions {
   readonly featureFlags?: BaynFeatureFlags
+  readonly completedP2Baskets?: number
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
 }
 
-const xenonReentryOptions = (options?: JevTradingSignalOptions) => ({
-  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-  ...(options?.sessionClosedRoundTrips === undefined
-    ? {}
-    : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-  ...(options?.sessionClosedRoundTripsError === undefined
-    ? {}
-    : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-  ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-})
+export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
+  if (
+    options?.featureFlags === undefined &&
+    options?.completedP2Baskets === undefined &&
+    options?.sessionClosedRoundTrips === undefined &&
+    options?.sessionClosedRoundTripsError === undefined &&
+    options?.sessionFills === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...(options.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+    ...(options.sessionClosedRoundTrips === undefined
+      ? {}
+      : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+    ...(options.sessionClosedRoundTripsError === undefined
+      ? {}
+      : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+    ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+  }
+}
 
 const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
@@ -1304,11 +1317,11 @@ const batchFromObservation = (
             xenonMode === 'legacy'
               ? {
                   graceMinutes: 2 as const,
-                  ...xenonReentryOptions(options),
+                  ...pickJevTradingSignalOptions(options),
                 }
               : {
                   ...(yield* resolveXenonV59LiveSignalOptions(observation, index)),
-                  ...xenonReentryOptions(options),
+                  ...pickJevTradingSignalOptions(options),
                 },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
@@ -1513,9 +1526,12 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
+  readonly options?: JevTradingSignalOptions
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
+    Result.flatMap((observation) =>
+      batchFromObservation(observation, input.expiresAt, input.planVersion, 'live', input.options),
+    ),
     Result.map(({ plan }) => plan),
   )
 
