@@ -545,6 +545,9 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
         strategyProtocol: v59Protocol,
       },
     },
+  }
+  const retiredShadowScorecard = {
+    ...v59Scorecard,
     shadowComparison: {
       schemaVersion: 'bayn.prospective-shadow-comparison.v2' as const,
       mode: 'shadow' as const,
@@ -579,10 +582,20 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
     },
   }
   const decodeCard = Schema.decodeUnknownResult(ScorecardReceipt, strictParseOptions)
-  // Both legacy retained scorecards with shadowComparison and clean scorecards without it decode strictly.
   expect(Result.isSuccess(decodeCard(v59Scorecard))).toBe(true)
-  const { shadowComparison: _legacyShadowComparison, ...cleanV59Scorecard } = v59Scorecard
-  expect(Result.isSuccess(decodeCard(cleanV59Scorecard))).toBe(true)
+  expect(Result.isFailure(decodeCard(retiredShadowScorecard))).toBe(true)
+  expect(
+    Result.isFailure(
+      buildWeeklyAttributionReport({
+        audit: v58Audit,
+        scorecard: retiredShadowScorecard,
+        accountEvidence: {
+          schemaVersion: 'bayn.weekly-attribution-evidence.v1',
+          intraday: { accountId: intradayId, auditSha256: hash(v58Audit) },
+        },
+      }),
+    ),
+  ).toBe(true)
   expect(
     Result.isFailure(
       decodeCard({

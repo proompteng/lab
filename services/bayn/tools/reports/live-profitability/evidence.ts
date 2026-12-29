@@ -121,34 +121,7 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
-  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
-  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
-
-export const EvidenceDriftShadowCandidateIdSchema = Schema.Literals([
-  'jev-v59-evidence-drift-p2-reversal.v1',
-  'jev-composite-reversal-drift.v1',
-])
-export const EvidenceDriftRejectionKindSchema = Schema.Literals([
-  'POST_OBSERVATION_CHASE',
-  'POST_OBSERVATION_REVERSAL',
-  'SIGNAL_BAR_REVERSAL',
-])
-export const EvidenceDriftAnchorKindSchema = Schema.Literals(['tight-quote-midpoint', 'fresh-trade'])
-export const EntryEvidenceDriftShadowSchema = Schema.Struct({
-  candidateId: EvidenceDriftShadowCandidateIdSchema,
-  policyHash: Id,
-  comparisonHash: Id,
-  admitted: Schema.Boolean,
-  rejectionKind: Schema.NullOr(EvidenceDriftRejectionKindSchema),
-  rejectedSymbol: Schema.NullOr(SymbolSchema),
-  observationAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
-  pricingAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
-  originatingSignalMinute: Schema.NullOr(Count),
-})
-export type EntryEvidenceDriftShadow = typeof EntryEvidenceDriftShadowSchema.Type
 
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
@@ -167,13 +140,8 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
-  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
-  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
   riskExpiresAt: Schema.optionalKey(At),
-  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,

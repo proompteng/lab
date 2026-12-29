@@ -350,15 +350,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
-    .map(
-      ({
-        riskExpiresAt,
-        p2SingleLegShadowSelected: _p2Selected,
-        p2SingleLegShadowPolicyHash: _p2PolicyHash,
-        p2SingleLegShadowRevisitedFilledWindow: _p2Revisited,
-        evidenceDriftShadow: _driftShadow,
-        ...entry
-      }) => {
+    .map(({ riskExpiresAt, ...entry }) => {
         const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
           (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
         )
