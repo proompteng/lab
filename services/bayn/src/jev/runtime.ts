@@ -147,6 +147,7 @@ import {
   xenonExitCheckpoint,
   jevBrokerEvidenceFreshUntilMs,
   jevMaximumHoldSchedule,
+  jevEntryQuoteIsFresh,
   jevProtectiveQuoteIsFresh,
   jevProtectiveStopCrossed,
   JevExitReason,
@@ -1344,6 +1345,7 @@ export const compileJevEntry = (
       }
     }
 
+    const isV60Xenon = !isIntradayAlpha && isV60PaperXenonProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)
     const entryQuotes: Record<string, EntryQuoteFreshness> = {}
     for (const symbol of symbols) {
       const plan = decision.exitPolicy.plans[symbol]
@@ -1357,12 +1359,28 @@ export const compileJevEntry = (
         pricingSnapshot.manifest.maximumQuoteAgeMs,
       )
       if (
-        pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing &&
-        !jevProtectiveQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
+        isV60Xenon
+          ? !jevEntryQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
+          : pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing &&
+            !jevProtectiveQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
       )
         return yield* Result.fail(
           new JevAwaitingEvidence({
             message: `Jev target ${symbol} has no fresh execution quote`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          }),
+        )
+      if (
+        isV60Xenon &&
+        !jevEntryQuoteIsFresh(
+          originalQuote,
+          decisionSnapshot.manifest.observedAt,
+          decisionSnapshot.manifest.maximumQuoteAgeMs,
+        )
+      )
+        return yield* Result.fail(
+          new JevAwaitingEvidence({
+            message: `Jev target ${symbol} has no fresh observation quote`,
             readiness: DecisionReadinessReason.SnapshotStale,
           }),
         )
@@ -1416,6 +1434,24 @@ export const compileJevEntry = (
                   )
                 ? 'profit target already reached'
                 : null)
+        if (ineligibleReason === null && isV60Xenon) {
+          const stopMicros = BigInt(plan.levels.stopPriceMicros)
+          const targetMicros = BigInt(plan.levels.profitLimitPriceMicros)
+          const executableEntryMicros = BigInt(
+            (short ? quotePrices.bidPriceMicros : quotePrices.askPriceMicros)[symbol]!,
+          )
+          const minStopBps = BigInt(tradeAnchoredEntryPolicyForProtocol(protocol).minimumEffectiveStopDistanceBps)
+          const effectiveStopDistance = short ? stopMicros - executableEntryMicros : executableEntryMicros - stopMicros
+          if (short ? executableEntryMicros <= targetMicros : executableEntryMicros >= targetMicros) {
+            ineligibleReason = 'profit target already reached'
+          } else if (
+            executableEntryMicros <= 0n ||
+            effectiveStopDistance <= 0n ||
+            effectiveStopDistance * 10_000n < minStopBps * executableEntryMicros
+          ) {
+            ineligibleReason = 'effective stop distance below minimum'
+          }
+        }
       }
       if (
         ineligibleReason === null &&
@@ -1442,7 +1478,7 @@ export const compileJevEntry = (
         maximumAgeMs,
       }
     }
-    if (!isIntradayAlpha && isV60PaperXenonProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)) {
+    if (isV60Xenon) {
       const driftPolicy = v60EntryDriftPolicy
       const tradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
       for (const symbol of symbols) {
@@ -1513,6 +1549,12 @@ export const compileJevEntry = (
           observationQuote: originalQuote,
           pricingQuote: quote,
           maximumTightQuoteSpreadBps: driftPolicy.maximumTightQuoteSpreadBps,
+          observationObservedAt: decisionSnapshot.manifest.observedAt,
+          observationMaximumQuoteAgeMs: decisionSnapshot.manifest.maximumQuoteAgeMs,
+          pricingObservedAt: pricingSnapshot.manifest.observedAt,
+          pricingMaximumQuoteAgeMs: entryQuotes[symbol]!.maximumAgeMs,
+          requireAnchors: true,
+          enforcePricingExecutableChase: true,
           ...(observationTradeMicros === undefined ? {} : { observationTradeMicros }),
           ...(pricingAnchorMicros === undefined ? {} : { pricingAnchorMicros }),
           ...(signalBarCloseMicros === undefined ? {} : { signalBarCloseMicros }),

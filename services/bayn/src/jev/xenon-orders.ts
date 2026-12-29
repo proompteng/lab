@@ -467,6 +467,7 @@ export const fundXenonEntry = (
         quote.askSize > 0 &&
         (ask - bid) * 20_000n <= BigInt(tradeAnchoredPolicy.baselineFlatSpreadCapBps) * (ask + bid)
 
+      const isV60 = isJevProtocolV60(protocol)
       let antiChaseReferenceMicros: bigint | undefined
       if (latestTrade !== undefined && tradeMicros !== undefined) {
         const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
@@ -510,14 +511,46 @@ export const fundXenonEntry = (
             return null
           }
         } else {
-          if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
+          if ((isV60 || !decision.recoveredFromWideIexSpread) && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
           entry = BigInt(decision.entryLimitPriceMicros)
-          antiChaseReferenceMicros =
-            tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
-              ? short
-                ? bid
-                : ask
-              : BigInt(decision.anchorPriceMicros)
+          if (isV60 && !decision.recoveredFromWideIexSpread) {
+            if (!quoteFresh) return null
+            const quantizedBid = quantizeInstrumentPriceMicros(symbol, bid, 'DOWN')
+            const quantizedAsk = quantizeInstrumentPriceMicros(symbol, ask, 'UP')
+            const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
+            if (short) {
+              if (quantizedBid <= 0n || (!decision.clampedToDisplayedQuote && quantizedBid < entry)) return null
+              if (entry !== quantizedBid) entry = quantizedBid
+              if (
+                entry >= stopPriceMicros ||
+                ask >= stopPriceMicros ||
+                entry <= target ||
+                bid <= target ||
+                (stopPriceMicros - entry) * 10_000n < minStopBps * entry
+              )
+                return null
+              antiChaseReferenceMicros = quantizedBid
+            } else {
+              if (quantizedAsk <= 0n || (!decision.clampedToDisplayedQuote && quantizedAsk > entry)) return null
+              if (entry !== quantizedAsk) entry = quantizedAsk
+              if (
+                entry <= stopPriceMicros ||
+                bid <= stopPriceMicros ||
+                entry >= target ||
+                ask >= target ||
+                (entry - stopPriceMicros) * 10_000n < minStopBps * entry
+              )
+                return null
+              antiChaseReferenceMicros = quantizedAsk
+            }
+          } else {
+            antiChaseReferenceMicros =
+              tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
+                ? short
+                  ? bid
+                  : ask
+                : BigInt(decision.anchorPriceMicros)
+          }
           tradeAnchoredEntryDecision = decision
         }
       }
@@ -535,6 +568,7 @@ export const fundXenonEntry = (
             entry <= 0n ||
             entry >= stopPriceMicros ||
             bid >= stopPriceMicros ||
+            (isV60 && ask >= stopPriceMicros) ||
             entry <= target ||
             bid <= target ||
             (stopPriceMicros - entry) * 10_000n < minStopBps * entry ||
@@ -547,6 +581,7 @@ export const fundXenonEntry = (
           if (
             entry <= stopPriceMicros ||
             ask <= stopPriceMicros ||
+            (isV60 && bid <= stopPriceMicros) ||
             entry >= target ||
             ask >= target ||
             (entry - stopPriceMicros) * 10_000n < minStopBps * entry ||
@@ -773,6 +808,7 @@ export const fundXenonEntry = (
           ? finalizedEconomics.stopCoverCostMicros
           : yield* shortCoverCostMicros({ ...economics, priceMicros: stopLimitPriceMicros })
       const profitCost = yield* shortCoverCostMicros({ ...economics, priceMicros: target })
+      if (isJevProtocolV60(protocol) && (proceeds >= stopCost || proceeds <= profitCost)) return null
       const exitPlan = yield* Schema.decodeUnknownResult(ShortFundedExitPlanSchema)({
         schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
         levels: {
@@ -804,6 +840,11 @@ export const fundXenonEntry = (
         ? finalizedEconomics.stopExit
         : yield* jevExitLimitValue({ ...economics, limitPriceMicros: stopLimitPriceMicros })
     const profit = yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
+    if (
+      isJevProtocolV60(protocol) &&
+      (stop.conservativeNetMicros >= acquisitionCostMicros || profit.conservativeNetMicros <= acquisitionCostMicros)
+    )
+      return null
     const exitPlan = yield* Schema.decodeUnknownResult(JevFundedExitPlanSchema)({
       schemaVersion: 'bayn.jev-funded-exit-plan.v4',
       levels: {
