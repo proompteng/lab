@@ -17,8 +17,7 @@ import {
   type Intent,
 } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import { candidateJevProtocolV59Document, candidateJevProtocolV59Identity, jevBehaviorHash } from '../jev/protocol'
-import { jevProtocolRegistry, type JevProtocolDescriptor } from '../jev/protocol-registry'
+import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import {
   BrokerMode,
@@ -31,19 +30,17 @@ import {
   type State,
 } from '../risk'
 import { strictParseOptions } from '../schemas'
-import { activeStrategyName, makeJevStrategyRuntime, type StrategyRuntime } from '../strategy'
+import { activeStrategyName, makeJevStrategyRuntime } from '../strategy'
 import { withProviderSessions } from '../testing/market-calendar-fixture'
 import { fixtureProtocol, fixtureRuntime, provenance } from '../testing/runtime-fixtures'
 import {
   approvedExecutionRiskPolicyHashes,
   makeBuildContractRiskPolicy,
-  makeBuildContractRiskPolicyForEnvelope,
   makeExecutionRiskPolicy,
   makeV7PaperExecutionRiskPolicy,
   makeV8PaperExecutionRiskPolicy,
   resolveExecutionRiskPolicy,
   strategyExecutionRiskPolicy,
-  strategyExecutionRiskPolicyForDescriptor,
 } from './risk-policy'
 
 const accountId = 'paper-account-1'
@@ -56,17 +53,17 @@ const rehashExecutionSession = (material: Record<string, unknown>) => ({
   bindingHash: Result.getOrThrow(canonicalHashV1Result(material)),
 })
 
-const makeV59Runtime = () =>
+const makeRuntime = (protocol: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document) =>
   makeJevStrategyRuntime(
-    candidateJevProtocolV59Document,
+    protocol,
     Result.getOrThrow(
       makeRuntimeProvenanceResult({
         ...provenance,
         strategy: {
           name: activeStrategyName,
           behaviorHash: jevBehaviorHash,
-          parameterHash: candidateJevProtocolV59Identity.parameterHash,
-          parameterSchemaVersion: candidateJevProtocolV59Document.schemaVersion,
+          parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+          parameterSchemaVersion: protocol.schemaVersion,
         },
       }),
     ),
@@ -162,7 +159,10 @@ const makeScenario = (input: {
     submissionCutoffAfterOpenMs: Date.parse('2026-07-21T19:55:00.000Z') - Date.parse('2026-07-21T13:30:00.000Z'),
   })
 
-  const state: State = Schema.decodeUnknownSync(StateSchema, strictParseOptions)({
+  const state: State = Schema.decodeUnknownSync(
+    StateSchema,
+    strictParseOptions,
+  )({
     schemaVersion: 'bayn.paper-risk-state.v2',
     brokerMode: BrokerMode.Execution,
     account,
@@ -263,7 +263,10 @@ describe('V8 sandbox paper execution risk policy', () => {
     expect(Schema.decodeUnknownSync(PolicySchema, strictParseOptions)(policy)).toEqual(policy)
     expect(
       Result.isFailure(
-        Schema.decodeUnknownResult(PolicySchema, strictParseOptions)({
+        Schema.decodeUnknownResult(
+          PolicySchema,
+          strictParseOptions,
+        )({
           ...policy,
           maxDailyTradedNotionalMicros: '200000000000',
         }),
@@ -271,7 +274,10 @@ describe('V8 sandbox paper execution risk policy', () => {
     ).toBe(true)
     expect(
       Result.isFailure(
-        Schema.decodeUnknownResult(V8LeveragedPaperRiskPolicySchema, strictParseOptions)({
+        Schema.decodeUnknownResult(
+          V8LeveragedPaperRiskPolicySchema,
+          strictParseOptions,
+        )({
           ...policy,
           schemaVersion: 'bayn.execution-risk-policy.v7',
         }),
@@ -506,8 +512,8 @@ describe('V8 sandbox paper execution risk policy', () => {
     expect(overDrawdownCap.decision.reasonCodes).toEqual([Reason.DrawdownExceeded])
   })
 
-  test('enforces strict off/on protocol selection, live rejection, no mixing, and no blind trusted hash', () => {
-    const v59Runtime = makeV59Runtime()
+  test('enforces strict protocol selection, live rejection, no mixing, and no blind trusted hash', () => {
+    const v59Runtime = makeRuntime(candidateJevProtocolV59Document)
     const universe = candidateJevProtocolV59Document.universe
     const v4Live = Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Live))
     const v4LiveHash = Result.getOrThrow(canonicalHashV1Result(v4Live))
@@ -520,23 +526,23 @@ describe('V8 sandbox paper execution risk policy', () => {
     const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
     const v8Hash = Result.getOrThrow(canonicalHashV1Result(v8))
     const v8BuildHash = Result.getOrThrow(
-      canonicalHashV1Result(Result.getOrThrow(makeBuildContractRiskPolicyForEnvelope(universe, 'v8'))),
+      canonicalHashV1Result(Result.getOrThrow(makeBuildContractRiskPolicy(universe, candidateJevProtocolV60Document))),
     )
     const v8ForeignHash = Result.getOrThrow(
       canonicalHashV1Result(Result.getOrThrow(makeV8PaperExecutionRiskPolicy('foreign-account', universe))),
     )
 
-    // Active v59 stays on V7 and rejects V8 and Live.
-    expect(Result.getOrThrow(strategyExecutionRiskPolicy(accountId, v59Runtime, BrokerEnvironment.Sandbox)).schemaVersion).toBe(
-      'bayn.execution-risk-policy.v7',
-    )
+    // Retained v59 stays on V7 and rejects V8 and Live.
+    expect(
+      Result.getOrThrow(strategyExecutionRiskPolicy(accountId, v59Runtime, BrokerEnvironment.Sandbox)).schemaVersion,
+    ).toBe('bayn.execution-risk-policy.v7')
     expect(
       Result.getOrThrow(strategyExecutionRiskPolicy(accountId, v59Runtime, BrokerEnvironment.Sandbox, v7Hash))
         .schemaVersion,
     ).toBe('bayn.execution-risk-policy.v7')
-    expect(Result.isFailure(strategyExecutionRiskPolicy(accountId, v59Runtime, BrokerEnvironment.Sandbox, v8Hash))).toBe(
-      true,
-    )
+    expect(
+      Result.isFailure(strategyExecutionRiskPolicy(accountId, v59Runtime, BrokerEnvironment.Sandbox, v8Hash)),
+    ).toBe(true)
     for (const candidateHash of [undefined, v7Hash, v8Hash]) {
       expect(
         Result.isFailure(strategyExecutionRiskPolicy(accountId, v59Runtime, BrokerEnvironment.Live, candidateHash)),
@@ -551,9 +557,9 @@ describe('V8 sandbox paper execution risk policy', () => {
     const legacyV7Hash = Result.getOrThrow(
       canonicalHashV1Result(Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, legacyUniverse))),
     )
-    expect(Result.getOrThrow(strategyExecutionRiskPolicy(accountId, fixtureRuntime, BrokerEnvironment.Live)).schemaVersion).toBe(
-      'bayn.execution-risk-policy.v4',
-    )
+    expect(
+      Result.getOrThrow(strategyExecutionRiskPolicy(accountId, fixtureRuntime, BrokerEnvironment.Live)).schemaVersion,
+    ).toBe('bayn.execution-risk-policy.v4')
     expect(
       Result.getOrThrow(strategyExecutionRiskPolicy(accountId, fixtureRuntime, BrokerEnvironment.Sandbox, legacyV7Hash))
         .schemaVersion,
@@ -565,78 +571,27 @@ describe('V8 sandbox paper execution risk policy', () => {
       Result.isFailure(strategyExecutionRiskPolicy(accountId, fixtureRuntime, BrokerEnvironment.Live, legacyV8Hash)),
     ).toBe(true)
 
-    // Synthetic V8 descriptors (both xenon: true and xenon: false) select V8 exclusively.
-    const v59Descriptor = jevProtocolRegistry['bayn.jev.protocol.v59']
-    for (const xenon of [true, false]) {
-      const v8Descriptor: JevProtocolDescriptor = {
-        ...v59Descriptor,
-        sandboxOnly: true,
-        executionRiskEnvelope: 'v8',
-        capabilities: { ...v59Descriptor.capabilities, xenon },
-      }
+    const v60Runtime = makeRuntime(candidateJevProtocolV60Document)
+    for (const bound of [undefined, v8Hash]) {
       expect(
-        Result.getOrThrow(
-          strategyExecutionRiskPolicyForDescriptor(accountId, universe, v8Descriptor, BrokerEnvironment.Sandbox),
-        ).schemaVersion,
-      ).toBe('bayn.execution-risk-policy.v8')
-      expect(
-        Result.getOrThrow(
-          strategyExecutionRiskPolicyForDescriptor(
-            accountId,
-            universe,
-            v8Descriptor,
-            BrokerEnvironment.Sandbox,
-            v8Hash,
-          ),
-        ),
+        Result.getOrThrow(strategyExecutionRiskPolicy(accountId, v60Runtime, BrokerEnvironment.Sandbox, bound)),
       ).toEqual(v8)
-      for (const rejectedHash of [v7Hash, v6PaperHash, v6EtfHash, v4LiveHash, v8BuildHash, v8ForeignHash, hash('f')]) {
-        expect(
-          Result.isFailure(
-            strategyExecutionRiskPolicyForDescriptor(
-              accountId,
-              universe,
-              v8Descriptor,
-              BrokerEnvironment.Sandbox,
-              rejectedHash,
-            ),
-          ),
-        ).toBe(true)
-      }
-      for (const liveHash of [undefined, v8Hash, v4LiveHash]) {
-        expect(
-          Result.isFailure(
-            strategyExecutionRiskPolicyForDescriptor(
-              accountId,
-              universe,
-              v8Descriptor,
-              BrokerEnvironment.Live,
-              liveHash,
-            ),
-          ),
-        ).toBe(true)
-      }
     }
-
-    // Misconfigured V8 descriptor without sandboxOnly fails closed in both Sandbox and Live.
-    const unsafeDescriptor: JevProtocolDescriptor = {
-      ...v59Descriptor,
-      sandboxOnly: false,
-      executionRiskEnvelope: 'v8',
+    for (const rejectedHash of [v7Hash, v6PaperHash, v6EtfHash, v4LiveHash, v8BuildHash, v8ForeignHash, hash('f')]) {
+      expect(
+        Result.isFailure(strategyExecutionRiskPolicy(accountId, v60Runtime, BrokerEnvironment.Sandbox, rejectedHash)),
+      ).toBe(true)
     }
-    expect(
-      Result.isFailure(
-        strategyExecutionRiskPolicyForDescriptor(accountId, universe, unsafeDescriptor, BrokerEnvironment.Sandbox),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        strategyExecutionRiskPolicyForDescriptor(accountId, universe, unsafeDescriptor, BrokerEnvironment.Live),
-      ),
-    ).toBe(true)
+    for (const bound of [undefined, v8Hash, v7Hash, v4LiveHash]) {
+      expect(Result.isFailure(strategyExecutionRiskPolicy(accountId, v60Runtime, BrokerEnvironment.Live, bound))).toBe(
+        true,
+      )
+    }
 
     // Direct resolveExecutionRiskPolicy enforces explicit envelope discriminator.
-    expect(Result.isFailure(resolveExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Sandbox, v8Hash))).toBe(true)
+    expect(Result.isFailure(resolveExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Sandbox, v8Hash))).toBe(
+      true,
+    )
     expect(
       Result.isFailure(resolveExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Sandbox, v8Hash, true, 'v7')),
     ).toBe(true)
@@ -662,13 +617,11 @@ describe('V8 sandbox paper execution risk policy', () => {
   test('build contract helpers preserve V7 hash for v59 and compute distinct V8 hash, and approved hashes include V8', () => {
     const universe = candidateJevProtocolV59Document.universe
     const v7Contract = Result.getOrThrow(makeBuildContractRiskPolicy(universe, candidateJevProtocolV59Document))
-    const v7DefaultContract = Result.getOrThrow(makeBuildContractRiskPolicy(universe))
-    const v8Contract = Result.getOrThrow(makeBuildContractRiskPolicyForEnvelope(universe, 'v8'))
+    const v8Contract = Result.getOrThrow(makeBuildContractRiskPolicy(universe, candidateJevProtocolV60Document))
 
     const v7Hash = Result.getOrThrow(canonicalHashV1Result(v7Contract))
     const v8Hash = Result.getOrThrow(canonicalHashV1Result(v8Contract))
     expect(v7Contract.schemaVersion).toBe('bayn.execution-risk-policy.v7')
-    expect(v7DefaultContract).toEqual(v7Contract)
     expect(v7Hash).toBe('c073e713f357c757a4cbaf86e85a04d9a3473dabf7cb46b6e1465f41c03d198a')
     expect(v8Contract.schemaVersion).toBe('bayn.execution-risk-policy.v8')
     expect(v8Contract.accountId).toBe('build-contract')
@@ -683,83 +636,6 @@ describe('V8 sandbox paper execution risk policy', () => {
     )
     expect(approved).toContain(accountV8Hash)
     expect(approved).toContain(accountV7Hash)
-
-    // bayn.jev.protocol.v60 selects V8 for build contract and Sandbox runtime, rejects Live and old V7 hash.
-    const v60Contract = Result.getOrThrow(makeBuildContractRiskPolicy(universe, { schemaVersion: 'bayn.jev.protocol.v60' }))
-    expect(v60Contract).toEqual(v8Contract)
-    expect(
-      Result.getOrThrow(
-        strategyExecutionRiskPolicyForDescriptor(
-          accountId,
-          universe,
-          undefined,
-          BrokerEnvironment.Sandbox,
-          undefined,
-          'bayn.jev.protocol.v60',
-        ),
-      ).schemaVersion,
-    ).toBe('bayn.execution-risk-policy.v8')
-    expect(
-      Result.getOrThrow(
-        strategyExecutionRiskPolicyForDescriptor(
-          accountId,
-          universe,
-          undefined,
-          BrokerEnvironment.Sandbox,
-          accountV8Hash,
-          'bayn.jev.protocol.v60',
-        ),
-      ).schemaVersion,
-    ).toBe('bayn.execution-risk-policy.v8')
-    for (const rejectedHash of [accountV7Hash, v8Hash, hash('f')]) {
-      expect(
-        Result.isFailure(
-          strategyExecutionRiskPolicyForDescriptor(
-            accountId,
-            universe,
-            undefined,
-            BrokerEnvironment.Sandbox,
-            rejectedHash,
-            'bayn.jev.protocol.v60',
-          ),
-        ),
-      ).toBe(true)
-    }
-    expect(
-      Result.isFailure(
-        strategyExecutionRiskPolicyForDescriptor(
-          accountId,
-          universe,
-          undefined,
-          BrokerEnvironment.Live,
-          undefined,
-          'bayn.jev.protocol.v60',
-        ),
-      ),
-    ).toBe(true)
-
-    const v59Runtime = makeV59Runtime()
-    const syntheticV60Runtime = {
-      ...v59Runtime,
-      definition: {
-        ...v59Runtime.definition,
-        parameters: {
-          ...v59Runtime.definition.parameters,
-          schemaVersion: 'bayn.jev.protocol.v60',
-        },
-      },
-    } as unknown as StrategyRuntime
-    expect(
-      Result.getOrThrow(strategyExecutionRiskPolicy(accountId, syntheticV60Runtime, BrokerEnvironment.Sandbox))
-        .schemaVersion,
-    ).toBe('bayn.execution-risk-policy.v8')
-    expect(
-      Result.isFailure(strategyExecutionRiskPolicy(accountId, syntheticV60Runtime, BrokerEnvironment.Live)),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        strategyExecutionRiskPolicy(accountId, syntheticV60Runtime, BrokerEnvironment.Sandbox, accountV7Hash),
-      ),
-    ).toBe(true)
+    expect(v8Hash).not.toBe(accountV8Hash)
   })
 })

@@ -7,11 +7,9 @@ import { BrokerMode, PolicySchema, V8LeveragedPaperRiskPolicySchema, executionRi
 import { strictParseOptions } from '../schemas'
 import { OrderType, TimeInForce } from './contracts'
 import {
-  V8_PAPER_PROTOCOL_SCHEMA_VERSION,
   jevProtocolDescriptor,
   jevProtocolExecutionRiskEnvelope,
   type JevExecutionRiskEnvelope,
-  type JevProtocolDescriptor,
 } from '../jev/protocol-registry'
 import { OperationalError, operationalError } from '../errors'
 import { strategyTradingProtocol, type StrategyRuntime } from '../strategy'
@@ -155,18 +153,10 @@ export const makeV8PaperExecutionRiskPolicy = (accountId: string, allowedSymbols
     maxAdverseSlippageBps: pureEtfEntryCollarBps,
   })
 
-export const makeBuildContractRiskPolicyForEnvelope = (
-  symbols: readonly string[],
-  envelope: JevExecutionRiskEnvelope,
-) =>
-  envelope === 'v8'
+export const makeBuildContractRiskPolicy = (symbols: readonly string[], protocol: { readonly schemaVersion: string }) =>
+  jevProtocolExecutionRiskEnvelope(protocol) === 'v8'
     ? makeV8PaperExecutionRiskPolicy('build-contract', symbols)
     : makeV7PaperExecutionRiskPolicy('build-contract', symbols)
-
-export const makeBuildContractRiskPolicy = (
-  symbols: readonly string[],
-  protocol?: { readonly schemaVersion: string },
-) => makeBuildContractRiskPolicyForEnvelope(symbols, jevProtocolExecutionRiskEnvelope(protocol))
 
 export const approvedExecutionRiskPolicyHashes = (accountId: string, allowedSymbols: readonly string[]) =>
   Result.all(
@@ -194,8 +184,7 @@ export const resolveExecutionRiskPolicy = (
     if (sandboxEnvelope === 'v8') {
       if (brokerEnvironment === BrokerEnvironment.Sandbox) {
         const v8Policy = yield* makeV8PaperExecutionRiskPolicy(accountId, symbols)
-        if (riskPolicyHash === undefined || riskPolicyHash === (yield* canonicalHashV1Result(v8Policy)))
-          return v8Policy
+        if (riskPolicyHash === undefined || riskPolicyHash === (yield* canonicalHashV1Result(v8Policy))) return v8Policy
       }
       return yield* Result.fail(
         operationalError({
@@ -246,19 +235,16 @@ export const resolveExecutionRiskPolicy = (
     ),
   )
 
-export const strategyExecutionRiskPolicyForDescriptor = (
+export const strategyExecutionRiskPolicy = (
   accountId: string,
-  symbols: readonly string[],
-  descriptor: JevProtocolDescriptor | undefined,
+  strategy: StrategyRuntime,
   brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
   riskPolicyHash?: string,
-  schemaVersion?: string,
 ) => {
-  const envelope: JevExecutionRiskEnvelope =
-    schemaVersion === V8_PAPER_PROTOCOL_SCHEMA_VERSION
-      ? 'v8'
-      : (descriptor?.executionRiskEnvelope ?? 'standard')
-  if (envelope === 'v8' && descriptor !== undefined && descriptor.sandboxOnly !== true)
+  const schemaVersion = strategy.definition.parameters.schemaVersion
+  const descriptor = jevProtocolDescriptor({ schemaVersion })
+  const envelope = descriptor?.executionRiskEnvelope ?? 'standard'
+  if (envelope === 'v8' && descriptor?.sandboxOnly !== true)
     return Result.fail(
       operationalError({
         component: 'strategy',
@@ -274,39 +260,13 @@ export const strategyExecutionRiskPolicyForDescriptor = (
         message: 'Xenon v2d requires the sandbox broker environment',
       }),
     )
-  if (envelope === 'v8' && brokerEnvironment !== BrokerEnvironment.Sandbox)
-    return Result.fail(
-      operationalError({
-        component: 'strategy',
-        operation: 'risk-policy',
-        message: 'V8 paper execution risk policy requires the sandbox broker environment',
-      }),
-    )
   return resolveExecutionRiskPolicy(
     accountId,
-    symbols,
+    strategyTradingProtocol(strategy).universe,
     brokerEnvironment,
     riskPolicyHash,
     schemaVersion === 'bayn.intraday-alpha-policy.v3' ||
       (descriptor !== undefined && descriptor.maximumPositions === 4 && !descriptor.capabilities.xenon),
     envelope,
-  )
-}
-
-export const strategyExecutionRiskPolicy = (
-  accountId: string,
-  strategy: StrategyRuntime,
-  brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
-  riskPolicyHash?: string,
-) => {
-  const schemaVersion = strategy.definition.parameters.schemaVersion
-  const descriptor = jevProtocolDescriptor({ schemaVersion })
-  return strategyExecutionRiskPolicyForDescriptor(
-    accountId,
-    strategyTradingProtocol(strategy).universe,
-    descriptor,
-    brokerEnvironment,
-    riskPolicyHash,
-    schemaVersion,
   )
 }

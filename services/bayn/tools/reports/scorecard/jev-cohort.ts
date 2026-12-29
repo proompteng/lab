@@ -43,7 +43,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   )
 }
 
-const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59>(
+const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60>(
   version: V,
   protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const],
 ) => {
@@ -73,6 +73,7 @@ export const jevPrograms = {
   JEV_V57: jevProgram(57),
   JEV_V58: jevProgram(58),
   JEV_V59: jevProgram(59),
+  JEV_V60: jevProgram(60),
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
@@ -82,6 +83,7 @@ const rollingPrograms = [
   jevProgram(59, retainedRollingV59Document),
   jevProgram(59, retainedVetoV59Document),
   jevPrograms.JEV_V59,
+  jevPrograms.JEV_V60,
 ]
 export const rollingXenonProgram = (hash: string | null) =>
   rollingPrograms.find((program) => program.strategyProtocol === hash)
@@ -316,7 +318,7 @@ export const inJevScope = (
       (entry) =>
         entry.sleeve === cohort &&
         candidate(entry.symbol) &&
-        (cohort === 'JEV_V58' || cohort === 'JEV_V59'
+        (cohort === 'JEV_V58' || cohort === 'JEV_V59' || cohort === 'JEV_V60'
           ? validXenonV58HoldMinutes(entry.holdMinutes, entry.xenonTag)
           : entry.holdMinutes === protocol.maximumHoldingMinutes) &&
         BigInt(entry.filledQuantityAtoms) <= BigInt(entry.quantityAtoms),

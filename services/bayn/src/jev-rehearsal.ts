@@ -7,10 +7,10 @@ import {
 } from './jev/annotated-chart-renderer'
 import { JevClient, JevClientLive, type JevError } from './jev/client'
 import { JevHttpClientLive } from './jev/http'
-import { candidateJevProtocolV59Document } from './jev/protocol'
+import { candidateJevProtocolV60Document } from './jev/protocol'
 import { buildV59XenonJevRequest, decodeV59JevResponse } from './jev/v59-xenon-jev-questions'
 
-const budget = candidateJevProtocolV59Document.inferenceValidityMs
+const budget = candidateJevProtocolV60Document.inferenceValidityMs
 
 const openingInference = Effect.gen(function* () {
   const bars = [2, 1].map((minuteBeforeWindowEnd) => ({
