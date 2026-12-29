@@ -1,9 +1,15 @@
 import { Result } from 'effect'
 
 import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
+import type { Position } from '../../broker/alpaca/model'
+import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
-import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
+import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
+import {
+  portfolioRiskPolicyForProtocol,
+  v56PortfolioRiskPolicy,
+  v60PortfolioRiskPolicy,
+} from '../../jev/v47-equity-policy'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
 import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
@@ -18,7 +24,64 @@ import {
   symbolQuantityEnvelopeAfterPendingOrders,
   validatePendingSellCoverage,
 } from './order-pricing'
-import { pendingExposureBySymbol, type PendingOrderAmount } from '../pending-exposure'
+import { pendingExposureBySymbol, sumGroupedWorstCase, type PendingOrderAmount } from '../pending-exposure'
+
+const V7_PAPER_BASELINE_LIMITS = Object.freeze({
+  maxOrderNotionalMicros: 139_358_000_000n,
+  maxPositionNotionalMicros: 139_358_000_000n,
+  maxGrossNotionalMicros: 232_264_000_000n,
+  maxNetExposureMicros: 154_873_000_000n,
+  maxDailyLossMicros: 4_000_000_000n,
+  maxDrawdownMicros: 10_000_000_000n,
+})
+
+const V8_PAPER_TRIPLE_LIMITS = Object.freeze({
+  maxOrderNotionalMicros: 139_358_000_000n,
+  maxPositionNotionalMicros: 139_358_000_000n,
+  maxGrossNotionalMicros: 278_717_000_000n,
+  maxNetExposureMicros: 278_717_000_000n,
+  maxDailyLossMicros: 12_000_000_000n,
+  maxDrawdownMicros: 16_867_370_000n,
+})
+
+const minBigInt = (left: bigint, right: bigint): bigint => (left < right ? left : right)
+
+const isCoveredExitOrders = (orders: readonly PendingOrderAmount[], coveringAtoms: bigint): boolean => {
+  if (orders.length === 0 || coveringAtoms <= 0n) return false
+  const quantities: { readonly group: string | undefined; readonly amount: bigint }[] = []
+  for (const { group, remainingAtoms } of orders) {
+    if (remainingAtoms === undefined || remainingAtoms <= 0n) return false
+    quantities.push({ group, amount: remainingAtoms })
+  }
+  return sumGroupedWorstCase(quantities) <= coveringAtoms
+}
+
+const existingOpeningOrderFundingMicros = (
+  positions: readonly Position[],
+  orders: readonly PendingOrderAmount[],
+): bigint => {
+  const bySymbol = new Map<string, { buys: PendingOrderAmount[]; sells: PendingOrderAmount[] }>()
+  for (const order of orders) {
+    const bucket = bySymbol.get(order.symbol) ?? { buys: [], sells: [] }
+    if (order.side === 'BUY') bucket.buys.push(order)
+    else bucket.sells.push(order)
+    bySymbol.set(order.symbol, bucket)
+  }
+  let funding = 0n
+  for (const [symbol, bucket] of bySymbol) {
+    const held = positions.filter((position) => position.symbol === symbol)
+    const heldPosition = held.length === 1 ? held[0] : undefined
+    const heldAtoms = heldPosition === undefined ? 0n : BigInt(heldPosition.quantityAtoms)
+    if (bucket.buys.length > 0 && !isCoveredExitOrders(bucket.buys, -heldAtoms)) {
+      funding += sumGroupedWorstCase(bucket.buys)
+    }
+    if (bucket.sells.length > 0 && !isCoveredExitOrders(bucket.sells, heldAtoms)) {
+      const openingShortNotional = sumGroupedWorstCase(bucket.sells)
+      funding += (openingShortNotional * 3n + 1n) / 2n
+    }
+  }
+  return funding
+}
 
 export const validateExecutionCapitalLimits = (
   authority: MutationExecutionAuthority,
@@ -148,9 +211,54 @@ export const validateExecutionCapitalLimits = (
     })
   }
 
+  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
+  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
+  const tripleRiskActive =
+    !context.closeOnly &&
+    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
+    isJevV60 &&
+    isV8RiskPolicy &&
+    context.committedXenonTripleRisk === true
+  const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
+  const v60PortfolioPolicy = tripleRiskActive ? v60PortfolioRiskPolicy : v56PortfolioRiskPolicy
+  const v60AbsoluteCaps = tripleRiskActive ? V8_PAPER_TRIPLE_LIMITS : V7_PAPER_BASELINE_LIMITS
+  const positiveEquityMicros = BigInt(snapshot.account.equityMicros) > 0n ? BigInt(snapshot.account.equityMicros) : 0n
+  const dynamicMaxGrossMicros = (positiveEquityMicros * BigInt(v60PortfolioPolicy.maxPortfolioGrossWeightBps)) / 10_000n
+  const dynamicMaxNetMicros =
+    (positiveEquityMicros * BigInt(v60PortfolioPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
+  const dynamicMaxSymbolMicros = (positiveEquityMicros * BigInt(v60PortfolioPolicy.maxPerPositionWeightBps)) / 10_000n
+  const effectiveMaxOrderMicros = enforceV60Fence
+    ? minBigInt(BigInt(limits.maxOrderNotionalMicros), v60AbsoluteCaps.maxOrderNotionalMicros)
+    : BigInt(limits.maxOrderNotionalMicros)
+  const effectiveMaxPositionMicros = enforceV60Fence
+    ? minBigInt(
+        minBigInt(BigInt(limits.maxPositionNotionalMicros), v60AbsoluteCaps.maxPositionNotionalMicros),
+        dynamicMaxSymbolMicros,
+      )
+    : BigInt(limits.maxPositionNotionalMicros)
+  const effectiveMaxGrossMicros = enforceV60Fence
+    ? minBigInt(
+        minBigInt(BigInt(limits.maxGrossNotionalMicros), v60AbsoluteCaps.maxGrossNotionalMicros),
+        dynamicMaxGrossMicros,
+      )
+    : BigInt(limits.maxGrossNotionalMicros)
+  const effectiveMaxNetMicros = enforceV60Fence
+    ? minBigInt(
+        minBigInt(BigInt(context.maxNetExposureMicros), v60AbsoluteCaps.maxNetExposureMicros),
+        dynamicMaxNetMicros,
+      )
+    : BigInt(context.maxNetExposureMicros)
+  const effectiveMaxDailyLossMicros = enforceV60Fence
+    ? minBigInt(BigInt(limits.maxDailyLossMicros), v60AbsoluteCaps.maxDailyLossMicros)
+    : BigInt(limits.maxDailyLossMicros)
+  const effectiveMaxDrawdownMicros = enforceV60Fence
+    ? minBigInt(BigInt(context.maxDrawdownMicros), v60AbsoluteCaps.maxDrawdownMicros)
+    : BigInt(context.maxDrawdownMicros)
+
   const enforcedOrderLimit = exposureReducingClose
     ? context.hardCloseLimits?.maxOrderNotionalMicros
-    : limits.maxOrderNotionalMicros
+    : effectiveMaxOrderMicros.toString()
   if (enforcedOrderLimit !== undefined && proposedOrderNotional > BigInt(enforcedOrderLimit)) {
     return Result.fail({
       _tag: 'OrderNotionalLimitExceeded',
@@ -158,15 +266,19 @@ export const validateExecutionCapitalLimits = (
       proposedMicros: proposedOrderNotional.toString(),
     })
   }
+  const existingOpeningFunding = enforceV60Fence
+    ? existingOpeningOrderFundingMicros(snapshot.positions, pendingOrders)
+    : 0n
+  const requiredBuyFunding = existingOpeningFunding + proposedOrderNotional
   if (
     !exposureReducingClose &&
     intent.side === IntentOrderSide.Buy &&
-    proposedOrderNotional > BigInt(snapshot.account.buyingPowerMicros)
+    requiredBuyFunding > BigInt(snapshot.account.buyingPowerMicros)
   ) {
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
       availableMicros: snapshot.account.buyingPowerMicros,
-      proposedMicros: proposedOrderNotional.toString(),
+      proposedMicros: requiredBuyFunding.toString(),
     })
   }
   const openingShort =
@@ -177,11 +289,12 @@ export const validateExecutionCapitalLimits = (
     snapshot.openOrders.every((order) => order.symbol !== intent.symbol) &&
     instrumentMarket(intent.symbol) === MarketKind.Equity
   const collateral = (proposedOrderNotional * 3n + 1n) / 2n
-  if (openingShort && collateral > BigInt(snapshot.account.buyingPowerMicros))
+  const requiredShortFunding = existingOpeningFunding + collateral
+  if (openingShort && requiredShortFunding > BigInt(snapshot.account.buyingPowerMicros))
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
       availableMicros: snapshot.account.buyingPowerMicros,
-      proposedMicros: collateral.toString(),
+      proposedMicros: requiredShortFunding.toString(),
     })
   if (intent.side === IntentOrderSide.Sell && envelope.afterIntentMinimumAtoms < 0n && !openingShort) {
     return Result.fail({
@@ -192,31 +305,31 @@ export const validateExecutionCapitalLimits = (
     })
   }
 
-  if (projectedSymbol > BigInt(limits.maxPositionNotionalMicros) && projectedSymbol >= currentSymbol) {
+  if (projectedSymbol > effectiveMaxPositionMicros && projectedSymbol >= currentSymbol) {
     return Result.fail({
       _tag: 'PositionNotionalLimitExceeded',
       symbol: intent.symbol,
-      limitMicros: limits.maxPositionNotionalMicros,
+      limitMicros: effectiveMaxPositionMicros.toString(),
       projectedMicros: projectedSymbol.toString(),
     })
   }
 
-  if (projectedGross > BigInt(limits.maxGrossNotionalMicros) && projectedGross >= currentGross) {
+  if (projectedGross > effectiveMaxGrossMicros && projectedGross >= currentGross) {
     return Result.fail({
       _tag: 'GrossNotionalLimitExceeded',
-      limitMicros: limits.maxGrossNotionalMicros,
+      limitMicros: effectiveMaxGrossMicros.toString(),
       projectedMicros: projectedGross.toString(),
     })
   }
 
   if (
     !exposureReducingClose &&
-    projectedNetExposure > BigInt(context.maxNetExposureMicros) &&
+    projectedNetExposure > effectiveMaxNetMicros &&
     projectedNetExposure >= currentNetExposure
   ) {
     return Result.fail({
       _tag: 'NetExposureLimitExceeded',
-      limitMicros: context.maxNetExposureMicros,
+      limitMicros: effectiveMaxNetMicros.toString(),
       projectedMicros: projectedNetExposure.toString(),
     })
   }
@@ -238,7 +351,7 @@ export const validateExecutionCapitalLimits = (
   const observedLoss = dailyLoss > 0n ? dailyLoss : 0n
   const enforcedDailyLossLimit = exposureReducingClose
     ? context.hardCloseLimits?.maxDailyLossMicros
-    : limits.maxDailyLossMicros
+    : effectiveMaxDailyLossMicros.toString()
   if (enforcedDailyLossLimit !== undefined && observedLoss > BigInt(enforcedDailyLossLimit)) {
     return Result.fail({
       _tag: 'DailyLossLimitExceeded',
@@ -248,16 +361,15 @@ export const validateExecutionCapitalLimits = (
   }
   const drawdown = BigInt(context.peakEquityMicros) - BigInt(snapshot.account.equityMicros)
   const observedDrawdown = drawdown > 0n ? drawdown : 0n
-  if (!exposureReducingClose && observedDrawdown > BigInt(context.maxDrawdownMicros)) {
+  if (!exposureReducingClose && observedDrawdown > effectiveMaxDrawdownMicros) {
     return Result.fail({
       _tag: 'DrawdownLimitExceeded',
-      limitMicros: context.maxDrawdownMicros,
+      limitMicros: effectiveMaxDrawdownMicros.toString(),
       observedMicros: observedDrawdown.toString(),
     })
   }
   // Recheck the final order and current broker marks without changing sealed Jev decisions.
   if (!context.closeOnly && authority.strategy.name === 'jev' && isBracketProtection(intent.protection)) {
-    const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
     if (isJevProtocolV52OrNewer(protocol)) {
       if (context.dayStartEquityMicros === null)
         return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
@@ -265,7 +377,9 @@ export const validateExecutionCapitalLimits = (
       const lastEquityMicros = BigInt(snapshot.account.lastEquityMicros)
       const dayStartEquityMicros = BigInt(context.dayStartEquityMicros)
       const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
-      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol)
+      const { maxAggregateOpenRiskBps } = enforceV60Fence
+        ? v60PortfolioPolicy
+        : portfolioRiskPolicyForProtocol(protocol)
       return validateBracketRisk(
         snapshot,
         intent,
@@ -273,9 +387,9 @@ export const validateExecutionCapitalLimits = (
         jevBracketRiskBudgets({
           equityMicros,
           maxAggregateOpenRiskBps,
-          maxDailyLossMicros: BigInt(limits.maxDailyLossMicros),
+          maxDailyLossMicros: effectiveMaxDailyLossMicros,
           dailyAnchorEquityMicros,
-          maxDrawdownMicros: BigInt(context.maxDrawdownMicros),
+          maxDrawdownMicros: effectiveMaxDrawdownMicros,
           peakEquityMicros: BigInt(context.peakEquityMicros),
         }),
       )

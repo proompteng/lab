@@ -254,7 +254,8 @@ export const makeRecoveryScenarioHarness = (ctx: RuntimeScenarioContext) =>
                   }),
                 ),
               ),
-            readFinalExecutionRiskContext: (at) => readFinalExecutionRiskContext(sql, accountId, at),
+            readFinalExecutionRiskContext: (at, committedTripleRiskIntentId) =>
+              readFinalExecutionRiskContext(sql, accountId, at, undefined, committedTripleRiskIntentId),
           },
         })
         const startup = yield* engine.startCycle({
