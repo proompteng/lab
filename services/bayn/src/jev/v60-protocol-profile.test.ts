@@ -445,7 +445,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
     expect(uncovered).toBeNull()
   })
 
-  test('propagates v60 1,125bp open risk budget through composition constrainAllocationCapitalByBracketRisk', () => {
+  test('constrains V60 allocation by the committed per-order budget, held risk and rounded fees', () => {
     const reconciliation = makeHeldReconciliation({
       equityMicros: '10000000000', // $10,000
       dayStartEquityMicros: '10000000000',
@@ -479,7 +479,6 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
     const v60Off = Result.getOrThrow(
       constrainAllocationCapitalByBracketRisk({ ...common, protocolSchemaVersion: 'bayn.jev.protocol.v60' }),
     )
-    expect(v60Off).toBe(v59Capital)
     const v60Capital = Result.getOrThrow(
       constrainAllocationCapitalByBracketRisk({
         ...common,
@@ -491,10 +490,88 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
     expect(
       Result.getOrThrow(desiredQuantityAtoms(v59Capital, 1.0, 100_000_000n, { precision: common.precision })),
     ).toBe(36_000_000_000n)
-    // v60 cap: 1,125bp of $10,000 = $1,125 - $15 held = $1,110 -> 100 shares (capped by 1.0 weight)
-    expect(
-      Result.getOrThrow(desiredQuantityAtoms(v60Capital, 1.0, 100_000_000n, { precision: common.precision })),
-    ).toBe(100_000_000_000n)
+    const atoms = (capital: bigint) =>
+      Result.getOrThrow(desiredQuantityAtoms(capital, 1, 100_000_000n, { precision: common.precision }))
+    // Price-only sizing would admit 7 and 21 shares; both exceed the budget after fees.
+    expect(atoms(v60Off)).toBe(6_000_000_000n)
+    expect(atoms(v60Capital)).toBe(20_000_000_000n)
+    // With $65 of daily room, a $15 held stop and a $50 new loss fit only before exit costs.
+    const daily = Result.getOrThrow(
+      constrainAllocationCapitalByBracketRisk({
+        ...common,
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        lastEquityMicros: '13935000000',
+      }),
+    )
+    expect(atoms(daily)).toBe(4_000_000_000n)
+  })
+
+  test('pre-commit V60 prices each side at its own adverse funding boundary and never drops a leg', () => {
+    const reconciliation = makeHeldReconciliation({
+      equityMicros: '10000000000',
+      dayStartEquityMicros: '10000000000',
+      peakEquityMicros: '10000000000',
+      stopPriceMicros: '130000000',
+      stopLimitPriceMicros: '125000000',
+    })
+    const long = makeEntryDecision('QQQ', '101000000', '98500000', '98300000', true)
+    const decision = {
+      ...long,
+      selectedSymbols: ['QQQ', 'AMD'],
+      exitPolicy: {
+        plans: {
+          ...long.exitPolicy.plans,
+          AMD: {
+            schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
+            levels: {
+              symbol: 'AMD',
+              minimumEntryPriceMicros: '99000000',
+              stopPriceMicros: '101500000',
+              stopLimitPriceMicros: '101700000',
+              profitLimitPriceMicros: '85000000',
+            },
+          },
+        },
+      },
+    } as unknown as ProtectedEntryTarget
+    const precision = {
+      quantityIncrementAtoms: '1000000000',
+      priceIncrementMicros: '10000',
+      minimumBuyNotionalMicros: '1000000',
+    }
+    const size = (buyingPowerMicros: string, maxBuy = '10000000000', maxSell = '10000000000') =>
+      constrainAllocationCapitalByBracketRisk({
+        allocationCapitalMicros: 10_000_000_000n,
+        equityMicros: 10_000_000_000n,
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        maxDailyLossMicros: '12000000000',
+        maxDrawdownMicros: '16867370000',
+        reconciliation: {
+          ...reconciliation,
+          brokerState: {
+            ...reconciliation.brokerState,
+            account: {
+              ...reconciliation.brokerState.account,
+              buyingPowerMicros,
+              observedAt: '2026-12-29T15:00:00.000Z',
+            },
+          },
+        },
+        entryDecision: decision,
+        planningTargetWeights: { QQQ: 0.1, AMD: -0.1 },
+        bidPriceMicros: { QQQ: '99990000', AMD: '100000000' },
+        askPriceMicros: { QQQ: '100000000', AMD: '100010000' },
+        maximumBuyQuantityAtoms: { QQQ: maxBuy, AMD: '0' },
+        maximumSellQuantityAtoms: { QQQ: '0', AMD: maxSell },
+        entryLimitSlippageBps: 10,
+        precision,
+      })
+    // Long uses $100.10 limit, short uses $100 bid for collateral, plus $0.05 in entry fees.
+    expect(Result.getOrThrow(size('2501050000'))).toBe(10_000_000_000n)
+    const clipped = Result.getOrThrow(size('2501049999'))
+    expect(Result.getOrThrow(desiredQuantityAtoms(clipped, 0.1, 100_000_000n, { precision }))).toBe(9_000_000_000n)
+    expect(Result.isFailure(size('2501050000', '0'))).toBe(true)
+    expect(Result.isFailure(size('2501050000', '10000000000', '0'))).toBe(true)
   })
 
   test('propagates v60 1,125bp open risk budget through mutation fence validateExecutionCapitalLimits', () => {
@@ -706,20 +783,20 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
         _tag: 'ProjectedEntryRiskExceeded',
         budget: 'open',
         remainingMicros: '37500000',
-        projectedMicros: '112500000',
+        projectedMicros: '112552430',
       },
     })
-    // With verified V8 + committedXenonTripleRisk=true, v60 admits 1,125bp and rejects +1 micro.
+    // At $20.052431 the held exit reserves $0.020413 and the new bracket reserves $0.032018.
     expect(
       Result.isSuccess(
-        evalFence('bayn.jev.protocol.v60', '20000000', {
+        evalFence('bayn.jev.protocol.v60', '20052431', {
           riskPolicySchemaVersion: 'bayn.execution-risk-policy.v8',
           committedXenonTripleRisk: true,
         }),
       ),
     ).toBe(true)
     expect(
-      evalFence('bayn.jev.protocol.v60', '19999999', {
+      evalFence('bayn.jev.protocol.v60', '20052430', {
         riskPolicySchemaVersion: 'bayn.execution-risk-policy.v8',
         committedXenonTripleRisk: true,
       }),

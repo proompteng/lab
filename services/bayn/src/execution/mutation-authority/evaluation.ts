@@ -226,9 +226,15 @@ export const validateExecutionCapitalLimits = (
   const existingOpeningFunding = enforceV60Fence
     ? existingOpeningOrderFundingMicros(snapshot.positions, pendingOrders)
     : 0n
+  const v60PaperEntry =
+    isJevV60 && authority.brokerIdentity.environment === BrokerEnvironment.Sandbox && paperLimits !== undefined
+  if (v60PaperEntry && !isBracketProtection(intent.protection))
+    return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+  // V60 prices both opening sides with their actual bracket and fees in validateBracketRisk.
   const requiredBuyFunding = existingOpeningFunding + proposedOrderNotional
   if (
     !exposureReducingClose &&
+    !v60PaperEntry &&
     intent.side === IntentOrderSide.Buy &&
     requiredBuyFunding > BigInt(snapshot.account.buyingPowerMicros)
   ) {
@@ -247,7 +253,7 @@ export const validateExecutionCapitalLimits = (
     instrumentMarket(intent.symbol) === MarketKind.Equity
   const collateral = (proposedOrderNotional * 3n + 1n) / 2n
   const requiredShortFunding = existingOpeningFunding + collateral
-  if (openingShort && requiredShortFunding > BigInt(snapshot.account.buyingPowerMicros))
+  if (openingShort && !v60PaperEntry && requiredShortFunding > BigInt(snapshot.account.buyingPowerMicros))
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
       availableMicros: snapshot.account.buyingPowerMicros,
@@ -347,6 +353,9 @@ export const validateExecutionCapitalLimits = (
           maxDrawdownMicros: effectiveMaxDrawdownMicros,
           peakEquityMicros: BigInt(context.peakEquityMicros),
         }),
+        v60PaperEntry
+          ? { maxOrderRiskMicros: paperLimits.maxOrderRiskMicros, openingFundingMicros: existingOpeningFunding }
+          : undefined,
       )
     }
   }
