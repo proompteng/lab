@@ -208,7 +208,12 @@ describe('deriveSessionStoppedSides', () => {
 
   test('keeps latest stoppedAt across partial STOP_LIMIT and follow-up protective LIMIT fill, sorted canonically', () => {
     const orders = [
-      makeOrder({ brokerOrderId: 'partial-stop', symbol: 'NVDA', side: OrderSide.Sell, orderType: OrderType.StopLimit }),
+      makeOrder({
+        brokerOrderId: 'partial-stop',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+      }),
       makeOrder({
         brokerOrderId: 'release-limit',
         intentId: STOP_INTENT_LONG,
