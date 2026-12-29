@@ -9,7 +9,11 @@ import { JevCandidatePlanStatus } from './batch'
 import { makeJevDispatch } from './evaluation'
 import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { prepareClaimedEntry } from './entry-inference'
-import { reproduceJevRequestFromObservation, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
+import {
+  reproduceJevRequestFromObservation,
+  reproduceJevTradingSignalBatchEvidence,
+  xenonV59RequestFromObservation,
+} from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import {
   buildObservedCandidateRequest,
@@ -228,5 +232,78 @@ describe('observed V60 evaluation and replay', () => {
     }
     const rehashed = { ...material, batchId: Result.getOrThrow(canonicalHashV1Result(material)) }
     expect(Result.isFailure(reproduceJevTradingSignalBatchEvidence(observation, rehashed, options))).toBe(true)
+  })
+})
+
+describe('observed V60 point-in-time sources', () => {
+  test('selects IEX prints by nanoseconds rather than the spelling or order of timestamps', () => {
+    const {
+      owned: { verified },
+    } = populated()
+    const { context, built } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
+    const original = verified.snapshot.trades.find((trade) => trade.symbol === 'AMD')!
+    const later = original.eventAt.replace('Z', '000001Z')
+    const newTrade = { ...original, eventAt: later, ingestedAt: later, price: 102, sourceOffset: '12345' }
+    const trades = [newTrade, ...verified.snapshot.trades]
+    const snapshot = { ...verified.snapshot, trades }
+    const facts = () => {
+      const entry = Result.getOrThrow(xenonV59RequestFromObservation({ ...verified, snapshot }, context))
+      return Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entry.input)).jevRequest.state.candidate
+    }
+    expect(built.jevRequest.state.candidate.tapeContext?.latestPrintVsQuote).toBe('INSIDE_SPREAD')
+    expect(facts().tapeContext?.latestPrintVsQuote).toBe('ABOVE_ASK')
+    newTrade.price = 99
+    trades.reverse()
+    expect(facts().tapeContext?.latestPrintVsQuote).toBe('BELOW_BID')
+    freezeEvidence(snapshot)
+    expect(facts().tapeContext?.latestPrintVsQuote).toBe('BELOW_BID')
+    expect(facts()).toEqual(facts())
+    expect(Object.isFrozen(built.context.featureInputs)).toBe(true)
+  })
+
+  test('rejects wrong-symbol and post-cut IEX ticks even when the observed ranking was already built', () => {
+    const {
+      owned: { verified },
+    } = populated()
+    const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { snapshot } = verified
+    const future = verified.observedAt.replace('Z', '000001Z')
+    const quote = snapshot.latestQuotes['AMD']!
+    for (const change of [{ ingestedAt: future }, { symbol: 'MSFT' }, { marketSession: 'pre' as const }]) {
+      const latestQuotes = { ...snapshot.latestQuotes, AMD: { ...quote, ...change } }
+      expect(
+        Result.isFailure(
+          xenonV59RequestFromObservation({ ...verified, snapshot: { ...snapshot, latestQuotes } }, context),
+        ),
+      ).toBe(true)
+    }
+    for (const change of [{ ingestedAt: future }, { marketSession: 'pre' as const }]) {
+      const trades = snapshot.trades.map((t) => (t.symbol === 'AMD' ? { ...t, ...change } : t))
+      expect(
+        Result.isFailure(xenonV59RequestFromObservation({ ...verified, snapshot: { ...snapshot, trades } }, context)),
+      ).toBe(true)
+    }
+  })
+
+  test('rejects shared SPY lookahead in both the benchmark and the peer index on a reused mutable source', () => {
+    const {
+      owned: { verified },
+    } = populated()
+    const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
+    const snapshot = structuredClone(verified.snapshot)
+    const spy = snapshot.bars.find((b) => b.symbol === 'SPY' && b.eventAt === xenonTestSession.at(180))!
+    const facts = () => {
+      const entry = Result.getOrThrow(xenonV59RequestFromObservation({ ...verified, snapshot }, context))
+      return Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entry.input)).jevRequest.state.candidate
+    }
+    expect(facts().peerContext?.coverage).toBe('FULL')
+    Object.assign(spy, { close: 1, low: 1 })
+    expect(facts().marketContext?.benchmarkRegime).toBe('STRONG_HEADWIND')
+    Object.assign(spy, { ingestedAt: verified.observedAt.replace('Z', '000001Z') })
+    const rejected = facts()
+    expect(rejected.peerContext?.coverage).toBe('SPARSE')
+    expect(rejected.marketContext?.benchmarkRegime).not.toBe('STRONG_HEADWIND')
+    freezeEvidence(snapshot)
+    expect(facts()).toEqual(rejected)
   })
 })

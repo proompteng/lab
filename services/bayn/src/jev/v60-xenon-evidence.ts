@@ -14,8 +14,7 @@ import { jevSignalWindowEndMs } from './observation-query'
 import { signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { WebullEntryContextSchema, verifyWebullEntryContext } from './webull-entry-context'
-import { marketContextForCandidate } from './xenon-market-context'
+import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
 import { parseUtcNanos } from './xenon-observed-market'
 import { tapeContextForCandidate } from './xenon-tape-context'
 
@@ -51,7 +50,7 @@ const observedState = Schema.Struct({
     latestTrade: Schema.NullOr(Schema.Struct({ price: positive, size: positive, ageMs: age })),
   }),
   macro: MacroContextSchema,
-  webullContext: WebullEntryContextSchema,
+  webullContext: Schema.Unknown,
 })
 const isObservedState = Schema.is(observedState)
 
@@ -134,7 +133,7 @@ export const matchesObservedXenonEvidence = (
     last.minuteBeforeWindowEnd !== 1 ||
     !isDeepStrictEqual(candidate.bars1m, bars) ||
     !matchesPriceWindow(candidate, bars, endMs, signalMinute) ||
-    !verifyWebullEntryContext(webullContext, symbol, windowEndAt, observedAt)
+    !isObservedWebullContext(webullContext, symbol, windowEndAt, observedAt)
   )
     return false
   const origin = bars.find((bar) => bar.minuteBeforeWindowEnd === signalMinute - originatingMinute + 1)

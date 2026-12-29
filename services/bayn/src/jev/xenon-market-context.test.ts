@@ -260,6 +260,11 @@ describe('marketContextForCandidate', () => {
       makeWebullContext({ session: WebullSession.Pre }),
       makeWebullContext({ session: WebullSession.After }),
       makeWebullContext({ symbol: 'NVDA' }),
+      makeWebullContext({
+        receivedAt: OBSERVED_AT.replace('Z', '000001Z'),
+        availableAt: OBSERVED_AT,
+        availabilityLagMs: 1000,
+      }),
       makeWebullContext({ windowEndAt: new Date(WINDOW_END_MS - 60_000).toISOString() }),
       makeWebullContext({
         availableAt: new Date(WINDOW_END_MS + 1_500).toISOString(),

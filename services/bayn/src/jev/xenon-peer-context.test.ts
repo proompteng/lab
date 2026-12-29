@@ -331,6 +331,11 @@ describe('xenon-peer-context derivation', () => {
       UNAVAILABLE_PEER_CONTEXT,
     )
 
+    expect(derive(fullBars, { excludedSymbols: new Set(['NVDA']) })).toEqual(UNAVAILABLE_PEER_CONTEXT)
+    expect(derive(fullBars.filter((bar) => !(bar.symbol === 'SPY' && bar.eventAt === at(END_MIN - 5)))).coverage).toBe(
+      'SPARSE',
+    )
+
     // Missing SPY -> SPARSE coverage, broad/group still computed
     const noSpy = derive(fullBars.filter((bar) => bar.symbol !== 'SPY'))
     expect(noSpy.coverage).toBe('SPARSE')
