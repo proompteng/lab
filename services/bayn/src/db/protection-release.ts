@@ -23,6 +23,7 @@ import {
   maximumRetainedProtections,
   ProtectionCloseBasisSchema,
   protectionCloseReducesPosition,
+  protectionReleaseCommitDeadlineAt,
 } from '../execution/protection-close-basis'
 import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
@@ -85,14 +86,19 @@ const frontierReasons = [
 ] as const
 
 const readbackRejectionReason = (
-  age: number,
+  nowMs: number,
   maximumObservationAgeMs: number,
   basis: RetainedReleaseBasis,
   verified: typeof VerifiedProtectionReleaseSchema.Type,
 ) => {
+  const age = nowMs - Date.parse(verified.root.evidence.observedAt)
   if (!Number.isFinite(age)) return 'invalid-age'
   if (age < 0) return 'clock-skew'
   if (age >= maximumObservationAgeMs) return 'stale-readback'
+  const acceptedSpan = Date.parse(verified.checkedAt) - Date.parse(verified.acceptedAt)
+  if (!Number.isFinite(acceptedSpan)) return 'invalid-age'
+  if (acceptedSpan < 0) return 'clock-skew'
+  if (acceptedSpan >= maximumObservationAgeMs) return 'expired-acceptance'
   if (!canonicalJsonEqualV1(basis.command, verified.command)) return 'command-mismatch'
   if (basis.acceptedAt !== verified.acceptedAt) return 'accepted-at-mismatch'
   return undefined
@@ -545,6 +551,7 @@ export const readProtectionReleaseBasis = (
       WHERE c.exit_target IS NOT NULL
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(LatchRows, strictParseOptions)))
     if (latch === undefined) return yield* reject('no-latch')
+    if (latch.command.requestedAt >= latch.trigger.commitDeadlineAt) return yield* reject('commit-deadline')
 
     const intents = yield* IntentStore
     const stored = yield* intents.read(latch.command.intentId)
@@ -576,7 +583,7 @@ export const readProtectionReleaseBasis = (
     if (probe !== undefined && probe.coalescingDelayMs > 0) {
       const now = yield* Clock.currentTimeMillis
       const accepted = Date.parse(latch.acceptedAt)
-      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const deadline = accepted + probe.maximumAgeMs
       const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
       if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
         initialWaitMs = waitMs
@@ -589,7 +596,7 @@ export const readProtectionReleaseBasis = (
     if (probe !== undefined && !checked.allCanceled) {
       const now = yield* Clock.currentTimeMillis
       const accepted = Date.parse(latch.acceptedAt)
-      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const deadline = accepted + probe.maximumAgeMs
       const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
       if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
         yield* Effect.sleep(waitMs)
@@ -691,8 +698,8 @@ export const recordProtectionReleaseProof = (
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
       const { command, trigger, frontier } = basis
-      const age = (yield* Clock.currentTimeMillis) - Date.parse(verified.root.evidence.observedAt)
-      const rejection = readbackRejectionReason(age, maximumObservationAgeMs, basis, verified)
+      const nowMs = yield* Clock.currentTimeMillis
+      const rejection = readbackRejectionReason(nowMs, maximumObservationAgeMs, basis, verified)
       if (rejection !== undefined) {
         yield* annotateProtectionReleaseRecord('rejected', rejection)
         return undefined
@@ -798,15 +805,21 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
       if (row === undefined || row.protection === null) return undefined
       const { evidence } = row
       const hash = canonicalHashV1Result(evidence)
-      const age = (yield* Clock.currentTimeMillis) - Date.parse(evidence.readback.root.evidence.observedAt)
+      const nowMs = yield* Clock.currentTimeMillis
+      const age = nowMs - Date.parse(evidence.readback.root.evidence.observedAt)
+      const acceptedSpan = Date.parse(evidence.readback.checkedAt) - Date.parse(evidence.readback.acceptedAt)
       if (
         Result.isFailure(hash) ||
         hash.success !== scope.proofId ||
         evidence.cycleId !== scope.cycleId ||
         evidence.readback.command.accountId !== scope.accountId ||
+        evidence.readback.command.requestedAt >= row.trigger.commitDeadlineAt ||
         !Number.isFinite(age) ||
         age < 0 ||
-        age >= maximumObservationAgeMs
+        age >= maximumObservationAgeMs ||
+        !Number.isFinite(acceptedSpan) ||
+        acceptedSpan < 0 ||
+        acceptedSpan >= maximumObservationAgeMs
       )
         return undefined
       const current = yield* readReleaseFrontier(
@@ -901,13 +914,17 @@ export const readProtectionSubmit = (
       (evidence, trigger) =>
         Effect.gen(function* () {
           const proven = deriveProtectionCloseBasis(proofId, evidence)
+          const commitDeadlineAt = Result.isSuccess(proven)
+            ? protectionReleaseCommitDeadlineAt(trigger, proven.success.checkedAt)
+            : undefined
           const now = yield* currentUtcInstant
           if (
             Result.isFailure(proven) ||
+            commitDeadlineAt === undefined ||
             !canonicalJsonEqualV1(proven.success, row.protectionClose) ||
             now >= row.expiresAt ||
-            now >= trigger.commitDeadlineAt ||
-            row.databaseAt >= trigger.commitDeadlineAt ||
+            now >= commitDeadlineAt ||
+            row.databaseAt >= commitDeadlineAt ||
             (submitExpiresAt !== undefined && now >= submitExpiresAt)
           )
             return undefined
@@ -925,14 +942,18 @@ export const readCurrentProtectionClose = (
   withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
     Effect.gen(function* () {
       const basis = deriveProtectionCloseBasis(reference.proofId, evidence)
+      const commitDeadlineAt = Result.isSuccess(basis)
+        ? protectionReleaseCommitDeadlineAt(trigger, basis.success.checkedAt)
+        : undefined
       const brokerState = trigger.evidence.portfolio.brokerState
       const now = yield* currentUtcInstant
       if (
         Result.isFailure(basis) ||
+        commitDeadlineAt === undefined ||
         reference.checkedAt !== basis.success.checkedAt ||
         trigger.entryDecisionHash !== evidence.entryDecisionHash ||
         brokerState.reconciliation.reconciliationId !== evidence.baselineReconciliationId ||
-        now >= trigger.commitDeadlineAt
+        now >= commitDeadlineAt
       )
         return undefined
       const sql = yield* PgClient.PgClient
