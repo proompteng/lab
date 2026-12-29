@@ -1,25 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
-import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { regularEquitySessions } from '../market-hours'
-import { incorporateMarketRecord } from '../market-data/streaming/projection'
-import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { WebullSession } from '../market-data/webull-contract'
-import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
-import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
-import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
 import { xenonV59RequestFromObservation } from './trading-signals'
 import { equityMacroContext, type MacroContext } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
-import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import {
   buildV59XenonJevRequest,
   lintV59XenonJevRequest,
@@ -35,11 +26,11 @@ import {
   type XenonMarketContext,
 } from './xenon-market-context'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { buildV60ObservedObservation, v60ObservedOffFlags, v60ObservedOnFlags } from './xenon-v60-context.test-support'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
 const openMs = Date.parse(session.openAt)
-const at = (minute: number, extraMs = 0) => new Date(openMs + minute * 60_000 + extraMs).toISOString()
 
 const WINDOW_END_MS = openMs + 181 * 60_000
 const WINDOW_START_AT = new Date(WINDOW_END_MS - 60_000).toISOString()
@@ -118,203 +109,8 @@ const makeFeatures = (overrides: Partial<XenonFeatureInputs> = {}): XenonFeature
   ...overrides,
 })
 
-const webullTopic = 'dorvud.webull.raw.v1'
-
-const makeWebullRecord = (
-  endMs: number,
-  offset: string,
-  bar: {
-    readonly symbol: string
-    readonly session?: WebullSession
-    readonly open: string
-    readonly high: string
-    readonly low: string
-    readonly close: string
-    readonly volume: string
-  },
-) => {
-  const receivedAtMs = endMs + 400
-  const bytes = Buffer.from(
-    JSON.stringify({
-      result: [
-        {
-          symbol: bar.symbol,
-          delay_minutes: '0',
-          result: [
-            {
-              time: new Date(endMs - 60_000).toISOString().replace('Z', '+0000'),
-              trading_session: bar.session ?? WebullSession.Regular,
-              open: bar.open,
-              high: bar.high,
-              low: bar.low,
-              close: bar.close,
-              volume: bar.volume,
-            },
-          ],
-        },
-      ],
-    }),
-  )
-  return {
-    topic: webullTopic,
-    partition: 0,
-    offset,
-    timestampMs: receivedAtMs,
-    value: JSON.stringify({
-      version: 1,
-      provider: 'webull',
-      feed: 'nasdaq_basic',
-      captureId: `9e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
-      receivedAt: new Date(receivedAtMs).toISOString(),
-      source: {
-        type: 'http',
-        endpoint: '/market-data/stocks/bars/list',
-        requestedSymbols: [bar.symbol],
-        requestBody: JSON.stringify({
-          symbols: [bar.symbol],
-          category: 'US_STOCK',
-          timespan: 'M1',
-          count: '5',
-          real_time_required: true,
-          trading_sessions: 'PRE,RTH,ATH',
-          start_time: endMs - 300_000,
-          end_time: endMs - 1,
-        }),
-      },
-      payloadBase64: bytes.toString('base64'),
-      payloadSha256: createHash('sha256').update(bytes).digest('hex'),
-    }),
-  }
-}
-
-const buildExecutableObservation = (options: {
-  readonly protocol: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document
-  readonly webullBar?: {
-    readonly session?: WebullSession
-    readonly open: string
-    readonly high: string
-    readonly low: string
-    readonly close: string
-    readonly volume: string
-  }
-  readonly spyReturnBps?: number
-  readonly includeSpy?: boolean
-}) => {
-  const minute = 180
-  const endMs = openMs + (minute + 1) * 60_000
-  const observedAt = at(minute + 1, 1_000)
-  const portfolio = xenonOpeningPortfolioAt(observedAt)
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, options.protocol)
-  const effectiveQuery = query
-  const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
-  const perSymbol = <T>(get: (symbol: string) => T) =>
-    Object.fromEntries(effectiveQuery.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
-  const raw = makeIntradayMomentumTestSnapshot(
-    protocol,
-    effectiveQuery,
-    perSymbol(() => 0.002),
-    100,
-    perSymbol(() => 10_000),
-  )
-  const startMs = Date.parse(effectiveQuery.rangeStartAt)
-  const retFor = (symbol: string) =>
-    symbol === 'SPY'
-      ? (options.spyReturnBps ?? 0)
-      : symbol === 'AMD'
-        ? 95
-        : symbol === 'MSFT'
-          ? 85
-          : symbol === 'QQQ'
-            ? 35
-            : symbol === 'NVDA'
-              ? 2
-              : 15
-  const closeAtMinute = (symbol: string, t: number) => {
-    if (symbol === 'SPY' && options.spyReturnBps !== undefined) {
-      // Move SPY cleanly across the last 5 minutes (175 -> 180) so equityMacroContext sees the causal return.
-      const frac = t <= 175 ? 0 : Math.min(1, (t - 175) / 5)
-      return 100 * (1 + (options.spyReturnBps * frac) / 10_000)
-    }
-    const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
-    return 100 * (1 + (retFor(symbol) * frac) / 10_000)
-  }
-  const bars = raw.bars
-    .filter((bar) => options.includeSpy !== false || bar.symbol !== 'SPY')
-    .map((bar) => {
-      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
-      const close = closeAtMinute(bar.symbol, t)
-      return {
-        ...bar,
-        open: close * 0.9999,
-        high: close * 1.0005,
-        low: close * 0.9995,
-        close,
-        volume: 2_000,
-        vwap: close,
-      }
-    })
-  const quotes = raw.quotes.map((quote) => {
-    const close = closeAtMinute(quote.symbol, minute)
-    return {
-      ...quote,
-      bidPrice: close - 0.01,
-      askPrice: close + 0.01,
-      bidSize: 500,
-      askSize: 700,
-    }
-  })
-  const trades = raw.trades.map((trade) => ({
-    ...trade,
-    price: closeAtMinute(trade.symbol, minute),
-  }))
-  const { cut } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, effectiveQuery)
-  let snapshotCut = cut
-  if (options.webullBar !== undefined) {
-    const source = cut.projection.sources.get(effectiveQuery.universeId)!
-    const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
-    const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
-    const projection = incorporateMarketRecord(
-      baseProjection,
-      makeWebullRecord(endMs, '0', { symbol: 'AMD', ...options.webullBar }),
-      universe,
-      endMs + 600,
-    )
-    const position = { topic: webullTopic, partition: 0, offset: '1' }
-    snapshotCut = {
-      ...cut,
-      projection,
-      positions: [...cut.positions, position].toSorted((a, b) => a.topic.localeCompare(b.topic)),
-      bootstrap: {
-        ...cut.bootstrap,
-        partitions: [
-          ...cut.bootstrap.partitions,
-          { topic: webullTopic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '1' },
-        ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
-      },
-    }
-  }
-  const snapshot = Result.getOrThrow(constructStreamingSnapshot(snapshotCut, effectiveQuery))
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
-    effectiveQuery.candidateSymbols,
-    portfolio.brokerState.account.accountId,
-    observedAt,
-    openMs,
-    true,
-    true,
-  )
-  const observation = Result.getOrThrow(
-    makeJevObservation({
-      cycleId: draft.identity.cycleId,
-      authorityGenerationHash: 'b'.repeat(64),
-      portfolio,
-      protocol,
-      snapshot,
-      xenonHistory,
-      equityShortEligibility,
-    }),
-  )
-  return Result.getOrThrow(ownJevObservation(observation.payload))
-}
+const buildExecutableObservation = (options: Parameters<typeof buildV60ObservedObservation>[0]) =>
+  buildV60ObservedObservation(options).owned
 
 describe('marketContextForCandidate', () => {
   const macroRising = Result.getOrThrow(equityMacroContext(makeSpyBars(100_000_000n, 100_200_000n), OBSERVED_AT))
@@ -601,8 +397,8 @@ describe('compact Jev request, lint, byte overhead, and hash preservation', () =
 })
 
 describe('executable V60 PAPER observed selection wiring', () => {
-  const onFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
-  const offFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false })
+  const onFlags = v60ObservedOnFlags
+  const offFlags = v60ObservedOffFlags
 
   test('Webull and macro changes alter actual executable V60 observed Jev request bytes without changing chart or policy', () => {
     const withWebullAndMacro = buildExecutableObservation({
@@ -789,21 +585,84 @@ describe('executable V60 PAPER observed selection wiring', () => {
     wrongMacro.numericalState.xenonCandidate.featureInputs.marketContext.benchmarkRegime = 'STRONG_HEADWIND'
     expect(Result.isFailure(buildMutated(wrongMacro))).toBe(true)
 
-    // Standalone verifier rejects inconsistent UNAVAILABLE pairing
+    // Standalone verifier derives from verified evidence (rejects forged fields and accepts exact matches).
+    const baseVerify = {
+      side: 'LONG' as const,
+      symbol: 'AMD',
+      windowEndAt: WINDOW_END_AT,
+      observedAt: OBSERVED_AT,
+      iexLastBarAtMs: WINDOW_END_MS - 60_000,
+      iexLastOpenMicros: 100_000_000n,
+      iexLastCloseMicros: 101_000_000n,
+      webullContext: makeWebullContext(),
+      macro: Result.getOrThrow(equityMacroContext(makeSpyBars(100_000_000n, 100_200_000n), OBSERVED_AT)),
+    }
     expect(
       verifyXenonMarketContextAgainstEvidence({
+        ...baseVerify,
+        marketContext: {
+          webullBarDirection: 'FAVORABLE',
+          webullCloseVsIex: 'ALIGNED',
+          webullBarAgreement: 'AGREES',
+          benchmarkRegime: 'STRONG_TAILWIND',
+        },
+      }),
+    ).toBe(true)
+    expect(
+      verifyXenonMarketContextAgainstEvidence({
+        ...baseVerify,
         marketContext: {
           webullBarDirection: 'FAVORABLE',
           webullCloseVsIex: 'ALIGNED',
           webullBarAgreement: 'UNAVAILABLE',
           benchmarkRegime: 'STRONG_TAILWIND',
         },
-        side: 'LONG',
-        symbol: 'AMD',
-        windowEndAt: WINDOW_END_AT,
-        observedAt: OBSERVED_AT,
-        webullContext: makeWebullContext(),
-        macro: Result.getOrThrow(equityMacroContext(makeSpyBars(100_000_000n, 100_200_000n), OBSERVED_AT)),
+      }),
+    ).toBe(false)
+    expect(
+      verifyXenonMarketContextAgainstEvidence({
+        ...baseVerify,
+        marketContext: {
+          webullBarDirection: 'FAVORABLE',
+          webullCloseVsIex: 'FAVORABLE_DIVERGENCE',
+          webullBarAgreement: 'AGREES',
+          benchmarkRegime: 'STRONG_TAILWIND',
+        },
+      }),
+    ).toBe(false)
+    expect(
+      verifyXenonMarketContextAgainstEvidence({
+        ...baseVerify,
+        marketContext: {
+          webullBarDirection: 'FAVORABLE',
+          webullCloseVsIex: 'ALIGNED',
+          webullBarAgreement: 'OPPOSES',
+          benchmarkRegime: 'STRONG_TAILWIND',
+        },
+      }),
+    ).toBe(false)
+    expect(
+      verifyXenonMarketContextAgainstEvidence({
+        ...baseVerify,
+        iexLastBarAtMs: WINDOW_END_MS - 120_000,
+        marketContext: {
+          webullBarDirection: 'FAVORABLE',
+          webullCloseVsIex: 'UNAVAILABLE',
+          webullBarAgreement: 'UNAVAILABLE',
+          benchmarkRegime: 'STRONG_TAILWIND',
+        },
+      }),
+    ).toBe(true)
+    expect(
+      verifyXenonMarketContextAgainstEvidence({
+        ...baseVerify,
+        iexLastBarAtMs: WINDOW_END_MS - 120_000,
+        marketContext: {
+          webullBarDirection: 'FAVORABLE',
+          webullCloseVsIex: 'ALIGNED',
+          webullBarAgreement: 'AGREES',
+          benchmarkRegime: 'STRONG_TAILWIND',
+        },
       }),
     ).toBe(false)
   })

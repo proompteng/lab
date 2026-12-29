@@ -1,9 +1,10 @@
-import { Result, Schema } from 'effect'
+import { BigDecimal, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
 import { isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import {
   computeXenonBoundedExcursionPrice,
   prewarmXenonCandidateChartBatch,
@@ -15,7 +16,7 @@ import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { MarketContextSchema, verifyXenonMarketContextAgainstEvidence } from './xenon-market-context'
-import { TapeContextSchema } from './xenon-tape-context'
+import { TapeContextSchema, tapeContextForCandidate, type XenonTapeContext } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
@@ -84,6 +85,25 @@ const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest
 
 type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState'>
 
+const positivePriceMicros = (value: number): bigint | undefined => {
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  const scaledCheck = Math.round(value * 1_000_000)
+  if (!Number.isSafeInteger(scaledCheck) || scaledCheck <= 0) return undefined
+  const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'half-ceil' })
+  const micros = BigDecimal.scale(rounded, 6).value
+  return micros > 0n && Number.isSafeInteger(Number(micros)) ? micros : undefined
+}
+
+const tapeContextEquals = (actual: XenonTapeContext, expected: XenonTapeContext): boolean =>
+  actual.mediumWindowPath === expected.mediumWindowPath &&
+  actual.shortWindowPath === expected.shortWindowPath &&
+  actual.latestMoveVsVolatility === expected.latestMoveVsVolatility &&
+  actual.priceRangeLocation === expected.priceRangeLocation &&
+  actual.volumeParticipation === expected.volumeParticipation &&
+  actual.windowCoverage === expected.windowCoverage &&
+  actual.quoteBalance === expected.quoteBalance &&
+  actual.latestPrintVsQuote === expected.latestPrintVsQuote
+
 const extractXenonChartParameters = (
   input: XenonEvidenceInput,
 ): Result.Result<
@@ -143,31 +163,6 @@ const extractXenonChartParameters = (
           new JevContractError({ message: 'Supplemental facts require the matching observed Xenon window' }),
         )
     }
-    if (context.featureInputs.marketContext !== undefined) {
-      const session = input.numericalState['session']
-      const observedAt =
-        typeof session === 'object' &&
-        session !== null &&
-        'observedAt' in session &&
-        typeof session['observedAt'] === 'string'
-          ? session['observedAt']
-          : undefined
-      if (
-        !verifyXenonMarketContextAgainstEvidence({
-          marketContext: context.featureInputs.marketContext,
-          side: context.side,
-          symbol: input.chartSource.symbol,
-          windowEndAt: input.chartSource.windowEndAt,
-          observedAt,
-          webullContext: input.numericalState['webullContext'],
-          macro: input.numericalState['macro'],
-        })
-      ) {
-        return yield* Result.fail(
-          new JevContractError({ message: 'Market context differs from the verified supplemental or macro evidence' }),
-        )
-      }
-    }
     const bars = input.chartSource.bars
     if (bars.length < 1 || bars.length > 120) {
       return yield* Result.fail(
@@ -218,11 +213,16 @@ const extractXenonChartParameters = (
       const currentSpan = context.signalMinute + 1
       let firstInLookback = -1
       let lastInLookback = -1
+      let previousOffset = Number.POSITIVE_INFINITY
       for (let i = 0; i < bars.length; i++) {
         const offset = bars[i]!.minuteBeforeWindowEnd
         if (offset > currentSpan) {
           return yield* Result.fail(new JevContractError({ message: 'Xenon v60 chart bar precedes session open' }))
         }
+        if (!Number.isInteger(offset) || offset < 1 || offset >= previousOffset) {
+          return yield* Result.fail(new JevContractError({ message: 'Xenon v60 chart bar timestamps are invalid' }))
+        }
+        previousOffset = offset
         const barMinute = currentSpan - offset
         if (barMinute >= context.lookbackStartMinute && barMinute <= context.lookbackEndMinute) {
           if (firstInLookback === -1) firstInLookback = i
@@ -233,6 +233,73 @@ const extractXenonChartParameters = (
         return yield* Result.fail(
           new JevContractError({ message: 'Xenon v60 chart contains no bars in lookback window' }),
         )
+      }
+      if (context.featureInputs.marketContext !== undefined || context.featureInputs.tapeContext !== undefined) {
+        const session = input.numericalState['session']
+        const observedAt =
+          typeof session === 'object' &&
+          session !== null &&
+          'observedAt' in session &&
+          typeof session['observedAt'] === 'string'
+            ? session['observedAt']
+            : undefined
+        const windowEndMs = parseUtcMillis(input.chartSource.windowEndAt)
+        const lastBar = bars[bars.length - 1]!
+        const iexLastOpenMicros = positivePriceMicros(lastBar.open)
+        const iexLastCloseMicros = positivePriceMicros(lastBar.close)
+        if (
+          observedAt === undefined ||
+          windowEndMs === undefined ||
+          !Number.isSafeInteger(windowEndMs) ||
+          windowEndMs % 60_000 !== 0 ||
+          iexLastOpenMicros === undefined ||
+          iexLastCloseMicros === undefined
+        ) {
+          return yield* Result.fail(
+            new JevContractError({
+              message: 'Observed supplemental context requires verified session timing and latest IEX bar evidence',
+            }),
+          )
+        }
+        const iexLastBarAtMs = windowEndMs - lastBar.minuteBeforeWindowEnd * 60_000
+        if (
+          context.featureInputs.marketContext !== undefined &&
+          !verifyXenonMarketContextAgainstEvidence({
+            marketContext: context.featureInputs.marketContext,
+            side: context.side,
+            symbol: input.chartSource.symbol,
+            windowEndAt: input.chartSource.windowEndAt,
+            observedAt,
+            iexLastBarAtMs,
+            iexLastOpenMicros,
+            iexLastCloseMicros,
+            webullContext: input.numericalState['webullContext'],
+            macro: input.numericalState['macro'],
+          })
+        ) {
+          return yield* Result.fail(
+            new JevContractError({
+              message: 'Market context differs from the verified supplemental or macro evidence',
+            }),
+          )
+        }
+        if (context.featureInputs.tapeContext !== undefined) {
+          const expectedTapeContext = tapeContextForCandidate({
+            symbol: input.chartSource.symbol,
+            observedAt,
+            windowEndAt: input.chartSource.windowEndAt,
+            lastBarEventAt: utcInstantFromEpochMillis(iexLastBarAtMs),
+            lastClose: lastBar.close,
+            maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
+            session,
+            candidate: input.numericalState['candidate'],
+          })
+          if (!tapeContextEquals(context.featureInputs.tapeContext, expectedTapeContext)) {
+            return yield* Result.fail(
+              new JevContractError({ message: 'Tape context differs from the verified candidate evidence' }),
+            )
+          }
+        }
       }
       const prior =
         history?.map(([minutes, open, high, low, close, volume]) => ({
