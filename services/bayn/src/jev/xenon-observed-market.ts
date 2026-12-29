@@ -14,7 +14,17 @@ import {
 } from '../market-data/features/technical-contract'
 import { isUtcSourceTimestamp } from '../schemas'
 
-const PriceComparisonSchema = Schema.Literals([
+export const RANGE_LOCATION_LITERALS = [
+  'AT_LOW',
+  'LOWER_THIRD',
+  'MIDDLE',
+  'UPPER_THIRD',
+  'AT_HIGH',
+  'FLAT_RANGE',
+] as const
+export const VOLUME_RATIO_LITERALS = ['ZERO_VOLUME', 'DRY', 'LIGHT', 'NORMAL', 'ELEVATED', 'SURGE'] as const
+
+const PRICE_COMPARISON_LITERALS = [
   'FAR_BELOW',
   'BELOW',
   'SLIGHTLY_BELOW',
@@ -22,38 +32,9 @@ const PriceComparisonSchema = Schema.Literals([
   'SLIGHTLY_ABOVE',
   'ABOVE',
   'FAR_ABOVE',
-  'WARMING',
-  'GAP',
-  'UNAVAILABLE',
-])
-const VwapComparisonSchema = Schema.Literals([
-  'FAR_BELOW',
-  'BELOW',
-  'SLIGHTLY_BELOW',
-  'AT',
-  'SLIGHTLY_ABOVE',
-  'ABOVE',
-  'FAR_ABOVE',
-  'SOURCE_MISSING',
-  'ZERO_VOLUME',
-  'WARMING',
-  'GAP',
-  'UNAVAILABLE',
-])
-const WeightedComparisonSchema = Schema.Literals([
-  'FAR_BELOW',
-  'BELOW',
-  'SLIGHTLY_BELOW',
-  'AT',
-  'SLIGHTLY_ABOVE',
-  'ABOVE',
-  'FAR_ABOVE',
-  'ZERO_VOLUME',
-  'WARMING',
-  'GAP',
-  'UNAVAILABLE',
-])
-const SignedLevelSchema = Schema.Literals([
+] as const
+const RETURN_BUCKET_LITERALS = ['FAR_DOWN', 'DOWN', 'SLIGHTLY_DOWN', 'FLAT', 'SLIGHTLY_UP', 'UP', 'FAR_UP'] as const
+const SIGNED_LEVEL_LITERALS = [
   'STRONGLY_NEGATIVE',
   'NEGATIVE',
   'SLIGHTLY_NEGATIVE',
@@ -61,43 +42,18 @@ const SignedLevelSchema = Schema.Literals([
   'SLIGHTLY_POSITIVE',
   'POSITIVE',
   'STRONGLY_POSITIVE',
-  'WARMING',
-  'GAP',
-  'UNAVAILABLE',
-])
-const ReturnBucketSchema = Schema.Literals([
-  'FAR_DOWN',
-  'DOWN',
-  'SLIGHTLY_DOWN',
-  'FLAT',
-  'SLIGHTLY_UP',
-  'UP',
-  'FAR_UP',
-  'WARMING',
-  'GAP',
-  'UNAVAILABLE',
-])
-const LookbackReturnBucketSchema = Schema.Literals([
-  'FAR_DOWN',
-  'DOWN',
-  'SLIGHTLY_DOWN',
-  'FLAT',
-  'SLIGHTLY_UP',
-  'UP',
-  'FAR_UP',
-  'GAP',
-  'UNAVAILABLE',
-])
-const QuoteVsCloseSchema = Schema.Literals([
-  'FAR_BELOW',
-  'BELOW',
-  'SLIGHTLY_BELOW',
-  'AT',
-  'SLIGHTLY_ABOVE',
-  'ABOVE',
-  'FAR_ABOVE',
-  'UNAVAILABLE',
-])
+] as const
+const NON_READY_PRICE = ['WARMING', 'GAP', 'UNAVAILABLE'] as const
+const NON_READY_WEIGHTED = ['ZERO_VOLUME', ...NON_READY_PRICE] as const
+const NON_READY_VWAP = ['SOURCE_MISSING', ...NON_READY_WEIGHTED] as const
+
+const PriceComparisonSchema = Schema.Literals([...PRICE_COMPARISON_LITERALS, ...NON_READY_PRICE])
+const VwapComparisonSchema = Schema.Literals([...PRICE_COMPARISON_LITERALS, ...NON_READY_VWAP])
+const WeightedComparisonSchema = Schema.Literals([...PRICE_COMPARISON_LITERALS, ...NON_READY_WEIGHTED])
+const SignedLevelSchema = Schema.Literals([...SIGNED_LEVEL_LITERALS, ...NON_READY_PRICE])
+const ReturnBucketSchema = Schema.Literals([...RETURN_BUCKET_LITERALS, ...NON_READY_PRICE])
+const LookbackReturnBucketSchema = Schema.Literals([...RETURN_BUCKET_LITERALS, 'GAP', 'UNAVAILABLE'])
+const QuoteVsCloseSchema = Schema.Literals([...PRICE_COMPARISON_LITERALS, 'UNAVAILABLE'])
 
 export const ObservedMarketSchema = Schema.Struct({
   minuteBars: Schema.Literals(['COMPLETE', 'GAPS']),
@@ -116,11 +72,8 @@ export const ObservedMarketSchema = Schema.Struct({
     'FIRM',
     'OVERBOUGHT',
     'EXTREME_OVERBOUGHT',
-    'WARMING',
-    'GAP',
-    'UNAVAILABLE',
+    ...NON_READY_PRICE,
   ]),
-  closeVsBollingerMiddle: PriceComparisonSchema,
   closeVsBollingerBands: Schema.Literals([
     'FAR_BELOW_LOWER',
     'BELOW_LOWER',
@@ -131,9 +84,7 @@ export const ObservedMarketSchema = Schema.Struct({
     'NEAR_UPPER',
     'ABOVE_UPPER',
     'FAR_ABOVE_UPPER',
-    'WARMING',
-    'GAP',
-    'UNAVAILABLE',
+    ...NON_READY_PRICE,
   ]),
   bollingerBandwidth: Schema.Literals([
     'ZERO_FLAT',
@@ -141,9 +92,7 @@ export const ObservedMarketSchema = Schema.Struct({
     'NORMAL',
     'WIDE',
     'EXTREME_WIDE',
-    'WARMING',
-    'GAP',
-    'UNAVAILABLE',
+    ...NON_READY_PRICE,
   ]),
   closeVsFiveMinuteVwap: VwapComparisonSchema,
   closeVsSessionVwap: VwapComparisonSchema,
@@ -157,47 +106,18 @@ export const ObservedMarketSchema = Schema.Struct({
     'MODERATE',
     'ELEVATED',
     'HIGH',
-    'WARMING',
-    'GAP',
-    'UNAVAILABLE',
+    ...NON_READY_PRICE,
   ]),
   recentFiveMinuteReturn: ReturnBucketSchema,
   lookbackReturn: LookbackReturnBucketSchema,
-  lookbackPathEfficiency: Schema.Literals([
-    'CHOPPY',
-    'MIXED',
-    'ORDERLY',
-    'CLEAN_TREND',
-    'WARMING',
-    'GAP',
-    'UNAVAILABLE',
-  ]),
-  sessionRangeLocation: Schema.Literals([
-    'AT_LOW',
-    'LOWER_THIRD',
-    'MIDDLE',
-    'UPPER_THIRD',
-    'AT_HIGH',
-    'FLAT_RANGE',
-    'GAP',
-    'UNAVAILABLE',
-  ]),
+  lookbackPathEfficiency: Schema.Literals(['CHOPPY', 'MIXED', 'ORDERLY', 'CLEAN_TREND', ...NON_READY_PRICE]),
+  sessionRangeLocation: Schema.Literals([...RANGE_LOCATION_LITERALS, 'GAP', 'UNAVAILABLE']),
   observedSpread: Schema.Literals(['TIGHT', 'NORMAL', 'MODERATE', 'WIDE', 'VERY_WIDE', 'UNAVAILABLE']),
   executionSideDepth: Schema.Literals(['THIN', 'LIGHT', 'MODERATE', 'DEEP', 'VERY_DEEP', 'UNAVAILABLE']),
   quoteDepthBalance: Schema.Literals(['HEAVY_BID', 'BID_LEAN', 'BALANCED', 'ASK_LEAN', 'HEAVY_ASK', 'UNAVAILABLE']),
   quoteVsLastClose: QuoteVsCloseSchema,
-  recentVolumeVsPrior: Schema.Literals([
-    'DRY',
-    'LIGHT',
-    'NORMAL',
-    'ELEVATED',
-    'SURGE',
-    'ZERO_VOLUME',
-    'WARMING',
-    'GAP',
-    'UNAVAILABLE',
-  ]),
-  sessionRelativeVolume: Schema.Literals(['DRY', 'LIGHT', 'NORMAL', 'ELEVATED', 'SURGE', 'ZERO_VOLUME', 'UNAVAILABLE']),
+  recentFiveMinuteVsPriorSessionShareVolume: Schema.Literals([...VOLUME_RATIO_LITERALS, ...NON_READY_PRICE]),
+  sessionVsHistoricalDollarVolume: Schema.Literals([...VOLUME_RATIO_LITERALS, 'UNAVAILABLE']),
 })
 
 export type ObservedMarket = typeof ObservedMarketSchema.Type
@@ -230,9 +150,13 @@ export interface ObservedMarketBarContextInput {
   readonly historicalAvgDollarVolumePerMinute: number | null
 }
 
+type RangeLocation = (typeof RANGE_LOCATION_LITERALS)[number] | 'UNAVAILABLE'
+type VolumeRatio = (typeof VOLUME_RATIO_LITERALS)[number] | 'UNAVAILABLE'
 type TechnicalValues = TechnicalMarketFeature['material']['values']
 type Scalar = TechnicalValues['ema12PriceMicros']
 type NonReadyStatus = 'UNAVAILABLE' | 'GAP' | 'SOURCE_MISSING' | 'ZERO_VOLUME' | 'WARMING'
+type ParsedScalar = { readonly ok: true; readonly value: bigint } | { readonly ok: false; readonly status: NonReadyStatus }
+type MagnitudeStep = -3 | -2 | -1 | 0 | 1 | 2 | 3
 
 const TECHNICAL_KEYS: readonly (keyof TechnicalValues)[] = [
   'ema12PriceMicros',
@@ -259,9 +183,83 @@ const STATUS_PRIORITY: Readonly<Record<NonReadyStatus, number>> = {
   WARMING: 1,
 }
 
-const readScalar = (
-  scalar: Scalar | undefined,
-): { readonly ok: true; readonly value: bigint } | { readonly ok: false; readonly status: NonReadyStatus } => {
+const PRICE_BY_STEP: Readonly<Record<MagnitudeStep, (typeof PRICE_COMPARISON_LITERALS)[number]>> = {
+  [-3]: 'FAR_BELOW',
+  [-2]: 'BELOW',
+  [-1]: 'SLIGHTLY_BELOW',
+  [0]: 'AT',
+  [1]: 'SLIGHTLY_ABOVE',
+  [2]: 'ABOVE',
+  [3]: 'FAR_ABOVE',
+}
+
+const SIGNED_BY_STEP: Readonly<Record<MagnitudeStep, (typeof SIGNED_LEVEL_LITERALS)[number]>> = {
+  [-3]: 'STRONGLY_NEGATIVE',
+  [-2]: 'NEGATIVE',
+  [-1]: 'SLIGHTLY_NEGATIVE',
+  [0]: 'FLAT',
+  [1]: 'SLIGHTLY_POSITIVE',
+  [2]: 'POSITIVE',
+  [3]: 'STRONGLY_POSITIVE',
+}
+
+export const parseUtcNanos = (value: unknown): bigint | null => {
+  if (typeof value !== 'string' || !isUtcSourceTimestamp(value)) return null
+  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
+  return intradayInstantNanos(value)
+}
+
+export const classifyRangeLocationFraction = (fraction: number | null): RangeLocation => {
+  if (fraction === null || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) return 'UNAVAILABLE'
+  if (fraction <= 0.1) return 'AT_LOW'
+  if (fraction <= 0.35) return 'LOWER_THIRD'
+  if (fraction < 0.65) return 'MIDDLE'
+  if (fraction < 0.9) return 'UPPER_THIRD'
+  return 'AT_HIGH'
+}
+
+export const classifyPriceRangeLocation = (
+  lastClose: number,
+  rangeLow: number | null,
+  rangeHigh: number | null,
+): RangeLocation => {
+  if (
+    !Number.isFinite(lastClose) ||
+    lastClose <= 0 ||
+    rangeLow === null ||
+    rangeHigh === null ||
+    !Number.isFinite(rangeLow) ||
+    !Number.isFinite(rangeHigh) ||
+    rangeLow <= 0 ||
+    rangeHigh < rangeLow ||
+    lastClose < rangeLow ||
+    lastClose > rangeHigh
+  ) {
+    return 'UNAVAILABLE'
+  }
+  const span = rangeHigh - rangeLow
+  return span === 0 ? 'FLAT_RANGE' : classifyRangeLocationFraction((lastClose - rangeLow) / span)
+}
+
+export const classifyVolumeRatioValue = (ratio: number | null): VolumeRatio => {
+  if (ratio === null || !Number.isFinite(ratio) || ratio < 0) return 'UNAVAILABLE'
+  if (ratio === 0) return 'ZERO_VOLUME'
+  if (ratio < 0.5) return 'DRY'
+  if (ratio < 0.85) return 'LIGHT'
+  if (ratio <= 1.25) return 'NORMAL'
+  if (ratio <= 2.0) return 'ELEVATED'
+  return 'SURGE'
+}
+
+export const classifyVolumeRatio = (observed: number | null, reference: number | null): VolumeRatio => {
+  if (observed === null || reference === null || !Number.isFinite(observed) || !Number.isFinite(reference)) {
+    return 'UNAVAILABLE'
+  }
+  if (observed < 0 || reference <= 0) return 'UNAVAILABLE'
+  return observed === 0 ? 'ZERO_VOLUME' : classifyVolumeRatioValue(observed / reference)
+}
+
+const readScalar = (scalar: Scalar | undefined): ParsedScalar => {
   if (scalar === undefined) return { ok: false, status: 'UNAVAILABLE' }
   if (scalar.status === TechnicalReadiness.Ready && scalar.value !== null) {
     try {
@@ -285,16 +283,16 @@ const readScalar = (
 }
 
 const combineNonReady = (statuses: readonly NonReadyStatus[]): NonReadyStatus => {
-  let chosen: NonReadyStatus = 'WARMING'
+  let chosen: NonReadyStatus = 'UNAVAILABLE'
   let maxPriority = 0
   for (const status of statuses) {
-    const p = STATUS_PRIORITY[status]
-    if (p > maxPriority) {
-      maxPriority = p
+    const priority = STATUS_PRIORITY[status]
+    if (priority > maxPriority) {
+      maxPriority = priority
       chosen = status
     }
   }
-  return maxPriority === 0 ? 'UNAVAILABLE' : chosen
+  return chosen
 }
 
 const toPriceNonReady = (status: NonReadyStatus): 'WARMING' | 'GAP' | 'UNAVAILABLE' =>
@@ -308,7 +306,13 @@ const toVwapNonReady = (status: NonReadyStatus): 'SOURCE_MISSING' | 'ZERO_VOLUME
     ? status
     : 'UNAVAILABLE'
 
-const absBigInt = (x: bigint): bigint => (x < 0n ? -x : x)
+const signedMagnitudeStep = (delta: bigint, denom: bigint, mildBps: bigint, strongBps: bigint): MagnitudeStep | null => {
+  if (denom <= 0n) return null
+  if (delta === 0n) return 0
+  const scaled = (delta < 0n ? -delta : delta) * 10_000n
+  const mag: 1 | 2 | 3 = scaled < mildBps * denom ? 1 : scaled < strongBps * denom ? 2 : 3
+  return delta > 0n ? mag : (-mag as MagnitudeStep)
+}
 
 const comparePriceMicros = (
   left: bigint,
@@ -316,19 +320,9 @@ const comparePriceMicros = (
   denom: bigint,
   mildBps: bigint,
   strongBps: bigint,
-): 'FAR_BELOW' | 'BELOW' | 'SLIGHTLY_BELOW' | 'AT' | 'SLIGHTLY_ABOVE' | 'ABOVE' | 'FAR_ABOVE' | 'UNAVAILABLE' => {
-  if (denom <= 0n) return 'UNAVAILABLE'
-  const delta = left - right
-  if (delta === 0n) return 'AT'
-  const scaled = absBigInt(delta) * 10_000n
-  if (delta > 0n) {
-    if (scaled < mildBps * denom) return 'SLIGHTLY_ABOVE'
-    if (scaled < strongBps * denom) return 'ABOVE'
-    return 'FAR_ABOVE'
-  }
-  if (scaled < mildBps * denom) return 'SLIGHTLY_BELOW'
-  if (scaled < strongBps * denom) return 'BELOW'
-  return 'FAR_BELOW'
+): (typeof PRICE_COMPARISON_LITERALS)[number] | 'UNAVAILABLE' => {
+  const step = signedMagnitudeStep(left - right, denom, mildBps, strongBps)
+  return step === null ? 'UNAVAILABLE' : PRICE_BY_STEP[step]
 }
 
 const compareSignedLevel = (
@@ -336,26 +330,9 @@ const compareSignedLevel = (
   denom: bigint,
   mildBps: bigint,
   strongBps: bigint,
-):
-  | 'STRONGLY_NEGATIVE'
-  | 'NEGATIVE'
-  | 'SLIGHTLY_NEGATIVE'
-  | 'FLAT'
-  | 'SLIGHTLY_POSITIVE'
-  | 'POSITIVE'
-  | 'STRONGLY_POSITIVE'
-  | 'UNAVAILABLE' => {
-  if (denom <= 0n) return 'UNAVAILABLE'
-  if (value === 0n) return 'FLAT'
-  const scaled = absBigInt(value) * 10_000n
-  if (value > 0n) {
-    if (scaled < mildBps * denom) return 'SLIGHTLY_POSITIVE'
-    if (scaled < strongBps * denom) return 'POSITIVE'
-    return 'STRONGLY_POSITIVE'
-  }
-  if (scaled < mildBps * denom) return 'SLIGHTLY_NEGATIVE'
-  if (scaled < strongBps * denom) return 'NEGATIVE'
-  return 'STRONGLY_NEGATIVE'
+): (typeof SIGNED_LEVEL_LITERALS)[number] | 'UNAVAILABLE' => {
+  const step = signedMagnitudeStep(value, denom, mildBps, strongBps)
+  return step === null ? 'UNAVAILABLE' : SIGNED_BY_STEP[step]
 }
 
 const technicalAvailabilityOf = (values: TechnicalValues | undefined): ObservedMarket['technicalAvailability'] => {
@@ -366,15 +343,10 @@ const technicalAvailabilityOf = (values: TechnicalValues | undefined): ObservedM
   let otherMissing = 0
   for (const key of TECHNICAL_KEYS) {
     const parsed = readScalar(values[key])
-    if (parsed.ok) {
-      ready += 1
-    } else if (parsed.status === 'GAP') {
-      gap += 1
-    } else if (parsed.status === 'WARMING') {
-      warming += 1
-    } else {
-      otherMissing += 1
-    }
+    if (parsed.ok) ready += 1
+    else if (parsed.status === 'GAP') gap += 1
+    else if (parsed.status === 'WARMING') warming += 1
+    else otherMissing += 1
   }
   if (ready === TECHNICAL_KEYS.length) return 'COMPLETE'
   if (gap > 0) return ready > 0 || warming > 0 || otherMissing > 0 ? 'PARTIAL_GAPS' : 'GAPS'
@@ -397,31 +369,38 @@ const classifyRsi = (scalar: Scalar | undefined): ObservedMarket['rsiRegime'] =>
   return 'EXTREME_OVERBOUGHT'
 }
 
-const classifyBollingerBands = (
-  close: bigint,
-  lowerScalar: Scalar | undefined,
-  middleScalar: Scalar | undefined,
-  upperScalar: Scalar | undefined,
-): ObservedMarket['closeVsBollingerBands'] => {
-  const lower = readScalar(lowerScalar)
-  const middle = readScalar(middleScalar)
-  const upper = readScalar(upperScalar)
+const readBollingerTriple = (
+  values: TechnicalValues | undefined,
+):
+  | { readonly ok: true; readonly lo: bigint; readonly mid: bigint; readonly hi: bigint }
+  | { readonly ok: false; readonly status: NonReadyStatus } => {
+  if (values === undefined) return { ok: false, status: 'UNAVAILABLE' }
+  const lower = readScalar(values.bollingerLowerPriceMicros)
+  const middle = readScalar(values.bollingerMiddlePriceMicros)
+  const upper = readScalar(values.bollingerUpperPriceMicros)
   const missing: NonReadyStatus[] = []
   if (!lower.ok) missing.push(lower.status)
   if (!middle.ok) missing.push(middle.status)
   if (!upper.ok) missing.push(upper.status)
-  if (missing.length > 0) return toPriceNonReady(combineNonReady(missing))
+  if (missing.length > 0) return { ok: false, status: combineNonReady(missing) }
   const lo = lower.ok ? lower.value : 0n
   const mid = middle.ok ? middle.value : 0n
   const hi = upper.ok ? upper.value : 0n
-  if (lo > mid || mid > hi || lo > hi) return 'UNAVAILABLE'
+  if (lo > mid || mid > hi || lo > hi) return { ok: false, status: 'UNAVAILABLE' }
+  return { ok: true, lo, mid, hi }
+}
+
+const classifyBollingerBands = (
+  close: bigint,
+  triple: ReturnType<typeof readBollingerTriple>,
+): ObservedMarket['closeVsBollingerBands'] => {
+  if (!triple.ok) return toPriceNonReady(triple.status)
+  const { lo, mid, hi } = triple
   if (close < lo) {
-    if (lo <= 0n) return 'BELOW_LOWER'
-    return (lo - close) * 10_000n >= 15n * lo ? 'FAR_BELOW_LOWER' : 'BELOW_LOWER'
+    return lo > 0n && (lo - close) * 10_000n >= 15n * lo ? 'FAR_BELOW_LOWER' : 'BELOW_LOWER'
   }
   if (close > hi) {
-    if (hi <= 0n) return 'ABOVE_UPPER'
-    return (close - hi) * 10_000n >= 15n * hi ? 'FAR_ABOVE_UPPER' : 'ABOVE_UPPER'
+    return hi > 0n && (close - hi) * 10_000n >= 15n * hi ? 'FAR_ABOVE_UPPER' : 'ABOVE_UPPER'
   }
   if (close === mid) return 'AT_MIDDLE'
   if (close < mid) {
@@ -433,22 +412,11 @@ const classifyBollingerBands = (
 }
 
 const classifyBollingerBandwidth = (
-  lowerScalar: Scalar | undefined,
-  middleScalar: Scalar | undefined,
-  upperScalar: Scalar | undefined,
+  triple: ReturnType<typeof readBollingerTriple>,
 ): ObservedMarket['bollingerBandwidth'] => {
-  const lower = readScalar(lowerScalar)
-  const middle = readScalar(middleScalar)
-  const upper = readScalar(upperScalar)
-  const missing: NonReadyStatus[] = []
-  if (!lower.ok) missing.push(lower.status)
-  if (!middle.ok) missing.push(middle.status)
-  if (!upper.ok) missing.push(upper.status)
-  if (missing.length > 0) return toPriceNonReady(combineNonReady(missing))
-  const lo = lower.ok ? lower.value : 0n
-  const mid = middle.ok ? middle.value : 0n
-  const hi = upper.ok ? upper.value : 0n
-  if (mid <= 0n || lo > mid || mid > hi || lo > hi) return 'UNAVAILABLE'
+  if (!triple.ok) return toPriceNonReady(triple.status)
+  const { lo, mid, hi } = triple
+  if (mid <= 0n) return 'UNAVAILABLE'
   const width = hi - lo
   if (width === 0n) return 'ZERO_FLAT'
   const scaled = width * 10_000n
@@ -471,37 +439,11 @@ const classifyRealizedVolatility = (scalar: Scalar | undefined): ObservedMarket[
   return 'HIGH'
 }
 
-const classifyReturnBps = (
-  bps: number | null,
-): 'FAR_DOWN' | 'DOWN' | 'SLIGHTLY_DOWN' | 'FLAT' | 'SLIGHTLY_UP' | 'UP' | 'FAR_UP' | 'UNAVAILABLE' => {
+const classifyReturnBps = (bps: number | null): (typeof RETURN_BUCKET_LITERALS)[number] | 'UNAVAILABLE' => {
   if (bps === null || !Number.isFinite(bps)) return 'UNAVAILABLE'
   if (bps === 0) return 'FLAT'
-  if (bps > 0) {
-    if (bps < 15) return 'SLIGHTLY_UP'
-    if (bps < 40) return 'UP'
-    return 'FAR_UP'
-  }
-  if (bps > -15) return 'SLIGHTLY_DOWN'
-  if (bps > -40) return 'DOWN'
-  return 'FAR_DOWN'
-}
-
-const classifyVolumeRatio = (
-  observed: number | null,
-  reference: number | null,
-): 'DRY' | 'LIGHT' | 'NORMAL' | 'ELEVATED' | 'SURGE' | 'ZERO_VOLUME' | 'UNAVAILABLE' => {
-  if (observed === null || reference === null || !Number.isFinite(observed) || !Number.isFinite(reference)) {
-    return 'UNAVAILABLE'
-  }
-  if (observed < 0 || reference <= 0) return 'UNAVAILABLE'
-  if (observed === 0) return 'ZERO_VOLUME'
-  const ratio = observed / reference
-  if (!Number.isFinite(ratio)) return 'UNAVAILABLE'
-  if (ratio < 0.5) return 'DRY'
-  if (ratio < 0.85) return 'LIGHT'
-  if (ratio <= 1.25) return 'NORMAL'
-  if (ratio <= 2.0) return 'ELEVATED'
-  return 'SURGE'
+  if (bps > 0) return bps < 15 ? 'SLIGHTLY_UP' : bps < 40 ? 'UP' : 'FAR_UP'
+  return bps > -15 ? 'SLIGHTLY_DOWN' : bps > -40 ? 'DOWN' : 'FAR_DOWN'
 }
 
 const classifySpreadBps = (spreadBps: number): ObservedMarket['observedSpread'] => {
@@ -534,10 +476,7 @@ const classifyDepthBalance = (bidNotional: number, askNotional: number): Observe
   return 'HEAVY_ASK'
 }
 
-const isValidQuote = (
-  quote: ObservedMarketQuoteInput | undefined,
-  symbol: string,
-): quote is ObservedMarketQuoteInput => {
+const isValidQuote = (quote: ObservedMarketQuoteInput | undefined, symbol: string): quote is ObservedMarketQuoteInput => {
   if (quote === undefined || quote.excluded === true) return false
   if (quote.symbol !== undefined && quote.symbol !== symbol) return false
   if (
@@ -554,14 +493,11 @@ const isValidQuote = (
   ) {
     return false
   }
-  if (quote.maximumQuoteAgeMs !== undefined) {
-    if (
-      !Number.isFinite(quote.maximumQuoteAgeMs) ||
-      quote.maximumQuoteAgeMs < 0 ||
-      quote.ageMs > quote.maximumQuoteAgeMs
-    ) {
-      return false
-    }
+  if (
+    quote.maximumQuoteAgeMs !== undefined &&
+    (!Number.isFinite(quote.maximumQuoteAgeMs) || quote.maximumQuoteAgeMs < 0 || quote.ageMs > quote.maximumQuoteAgeMs)
+  ) {
+    return false
   }
   if (quote.ingestedAgeMs !== undefined && (!Number.isFinite(quote.ingestedAgeMs) || quote.ingestedAgeMs < 0)) {
     return false
@@ -582,48 +518,36 @@ export const computeObservedMarketBarContext = (input: {
 }): ObservedMarketBarContextInput => {
   const { barsByMinute, signalMinute, lookbackStartMinute, totalSessionMinutes, dvol10Usd } = input
   const endBar = barsByMinute.get(signalMinute)
+  const returnBpsFrom = (refClose: number | undefined, endClose: number | undefined): number | null => {
+    if (
+      refClose === undefined ||
+      endClose === undefined ||
+      !Number.isFinite(refClose) ||
+      refClose <= 0 ||
+      !Number.isFinite(endClose) ||
+      endClose <= 0
+    ) {
+      return null
+    }
+    const ret = (endClose / refClose - 1) * 10_000
+    return Number.isFinite(ret) ? ret : null
+  }
 
   let recentFiveMinuteReturnBps: number | null = null
-  let recentFiveMinuteReturnStatus: ObservedMarketBarContextInput['recentFiveMinuteReturnStatus'] = 'GAP'
-  if (signalMinute < 5) {
-    recentFiveMinuteReturnStatus = 'WARMING'
-  } else {
-    const refBar = barsByMinute.get(signalMinute - 5)
-    if (
-      endBar !== undefined &&
-      refBar !== undefined &&
-      Number.isFinite(endBar.close) &&
-      endBar.close > 0 &&
-      Number.isFinite(refBar.close) &&
-      refBar.close > 0
-    ) {
-      const ret = (endBar.close / refBar.close - 1) * 10_000
-      if (Number.isFinite(ret)) {
-        recentFiveMinuteReturnBps = ret
-        recentFiveMinuteReturnStatus = 'READY'
-      }
-    }
+  let recentFiveMinuteReturnStatus: ObservedMarketBarContextInput['recentFiveMinuteReturnStatus'] =
+    signalMinute < 5 ? 'WARMING' : 'GAP'
+  if (signalMinute >= 5) {
+    recentFiveMinuteReturnBps = returnBpsFrom(barsByMinute.get(signalMinute - 5)?.close, endBar?.close)
+    if (recentFiveMinuteReturnBps !== null) recentFiveMinuteReturnStatus = 'READY'
   }
 
-  let lookbackReturnBps: number | null = null
-  let lookbackReturnStatus: ObservedMarketBarContextInput['lookbackReturnStatus'] = 'GAP'
   const startBar = barsByMinute.get(lookbackStartMinute)
-  if (
-    lookbackStartMinute >= 0 &&
-    lookbackStartMinute <= signalMinute &&
-    startBar !== undefined &&
-    endBar !== undefined &&
-    Number.isFinite(startBar.close) &&
-    startBar.close > 0 &&
-    Number.isFinite(endBar.close) &&
-    endBar.close > 0
-  ) {
-    const ret = (endBar.close / startBar.close - 1) * 10_000
-    if (Number.isFinite(ret)) {
-      lookbackReturnBps = ret
-      lookbackReturnStatus = 'READY'
-    }
-  }
+  const lookbackReturnBps =
+    lookbackStartMinute >= 0 && lookbackStartMinute <= signalMinute
+      ? returnBpsFrom(startBar?.close, endBar?.close)
+      : null
+  const lookbackReturnStatus: ObservedMarketBarContextInput['lookbackReturnStatus'] =
+    lookbackReturnBps !== null ? 'READY' : 'GAP'
 
   let lookbackPathEfficiency: number | null = null
   let lookbackPathEfficiencyStatus: ObservedMarketBarContextInput['lookbackPathEfficiencyStatus'] = 'GAP'
@@ -642,12 +566,9 @@ export const computeObservedMarketBarContext = (input: {
       }
       closes.push(bar.close)
     }
-    const minBars = Math.max(3, Math.ceil(lookbackSpan / 2))
-    if (valid && closes.length >= minBars) {
+    if (valid && closes.length >= Math.max(3, Math.ceil(lookbackSpan / 2))) {
       let path = 0
-      for (let i = 1; i < closes.length; i++) {
-        path += Math.abs(closes[i]! - closes[i - 1]!)
-      }
+      for (let i = 1; i < closes.length; i++) path += Math.abs(closes[i]! - closes[i - 1]!)
       const eff = path > 0 ? Math.abs(closes.at(-1)! - closes[0]!) / path : 0
       if (Number.isFinite(eff)) {
         lookbackPathEfficiency = eff
@@ -656,34 +577,53 @@ export const computeObservedMarketBarContext = (input: {
     }
   }
 
-  let sessionRangeLocation: number | null = null
-  let sessionRangeStatus: ObservedMarketBarContextInput['sessionRangeStatus'] = 'GAP'
   let sessionHigh = -Infinity
   let sessionLow = Infinity
   let sessionBars = 0
   let totalDollarVolume = 0
   let validSession = endBar !== undefined && Number.isFinite(endBar.close) && endBar.close > 0
+  let recentVol = 0
+  let recentCount = 0
+  let priorVol = 0
+  let priorCount = 0
+  let validRecentVolume = signalMinute >= 5
   for (let m = 0; m <= signalMinute; m++) {
     const bar = barsByMinute.get(m)
     if (bar === undefined) continue
-    if (
-      !Number.isFinite(bar.high) ||
-      !Number.isFinite(bar.low) ||
-      !Number.isFinite(bar.close) ||
-      bar.high < bar.low ||
-      bar.low <= 0 ||
-      bar.close <= 0 ||
-      !Number.isFinite(bar.volume) ||
-      bar.volume < 0
-    ) {
-      validSession = false
-      break
+    const volumeOk = Number.isFinite(bar.volume) && bar.volume >= 0
+    if (validSession) {
+      if (
+        !Number.isFinite(bar.high) ||
+        !Number.isFinite(bar.low) ||
+        !Number.isFinite(bar.close) ||
+        bar.high < bar.low ||
+        bar.low <= 0 ||
+        bar.close <= 0 ||
+        !volumeOk
+      ) {
+        validSession = false
+      } else {
+        sessionBars += 1
+        if (bar.high > sessionHigh) sessionHigh = bar.high
+        if (bar.low < sessionLow) sessionLow = bar.low
+        totalDollarVolume += bar.close * bar.volume
+      }
     }
-    sessionBars += 1
-    if (bar.high > sessionHigh) sessionHigh = bar.high
-    if (bar.low < sessionLow) sessionLow = bar.low
-    totalDollarVolume += bar.close * bar.volume
+    if (validRecentVolume) {
+      if (!volumeOk) {
+        validRecentVolume = false
+      } else if (m >= signalMinute - 4) {
+        recentVol += bar.volume
+        recentCount += 1
+      } else {
+        priorVol += bar.volume
+        priorCount += 1
+      }
+    }
   }
+
+  let sessionRangeLocation: number | null = null
+  let sessionRangeStatus: ObservedMarketBarContextInput['sessionRangeStatus'] = 'GAP'
   if (validSession && sessionBars > 0 && endBar !== undefined && sessionHigh >= sessionLow) {
     if (sessionHigh === sessionLow) {
       sessionRangeStatus = 'FLAT_RANGE'
@@ -696,45 +636,9 @@ export const computeObservedMarketBarContext = (input: {
     }
   }
 
-  let recentFiveMinuteAvgVolume: number | null = null
-  let priorSessionAvgVolume: number | null = null
-  let recentVolumeStatus: ObservedMarketBarContextInput['recentVolumeStatus'] = 'GAP'
-  if (signalMinute < 5) {
-    recentVolumeStatus = 'WARMING'
-  } else {
-    let recentVol = 0
-    let recentCount = 0
-    let priorVol = 0
-    let priorCount = 0
-    let volValid = true
-    for (let m = 0; m <= signalMinute; m++) {
-      const bar = barsByMinute.get(m)
-      if (bar === undefined) continue
-      if (!Number.isFinite(bar.volume) || bar.volume < 0) {
-        volValid = false
-        break
-      }
-      if (m >= signalMinute - 4) {
-        recentVol += bar.volume
-        recentCount += 1
-      } else {
-        priorVol += bar.volume
-        priorCount += 1
-      }
-    }
-    if (volValid && recentCount === 5 && priorCount > 0) {
-      recentFiveMinuteAvgVolume = recentVol / recentCount
-      priorSessionAvgVolume = priorVol / priorCount
-      recentVolumeStatus = 'READY'
-    }
-  }
-
-  const sessionAvgDollarVolumePerMinute =
-    validSession && sessionBars > 0 && Number.isFinite(totalDollarVolume) ? totalDollarVolume / sessionBars : null
-  const historicalAvgDollarVolumePerMinute =
-    Number.isFinite(totalSessionMinutes) && totalSessionMinutes > 0 && Number.isFinite(dvol10Usd) && dvol10Usd > 0
-      ? dvol10Usd / totalSessionMinutes
-      : null
+  const recentVolumeReady = validRecentVolume && recentCount === 5 && priorCount > 0
+  const recentVolumeStatus: ObservedMarketBarContextInput['recentVolumeStatus'] =
+    signalMinute < 5 ? 'WARMING' : recentVolumeReady ? 'READY' : 'GAP'
 
   return {
     recentFiveMinuteReturnBps,
@@ -745,18 +649,16 @@ export const computeObservedMarketBarContext = (input: {
     lookbackPathEfficiencyStatus,
     sessionRangeLocation,
     sessionRangeStatus,
-    recentFiveMinuteAvgVolume,
-    priorSessionAvgVolume,
+    recentFiveMinuteAvgVolume: recentVolumeReady ? recentVol / recentCount : null,
+    priorSessionAvgVolume: recentVolumeReady ? priorVol / priorCount : null,
     recentVolumeStatus,
-    sessionAvgDollarVolumePerMinute,
-    historicalAvgDollarVolumePerMinute,
+    sessionAvgDollarVolumePerMinute:
+      validSession && sessionBars > 0 && Number.isFinite(totalDollarVolume) ? totalDollarVolume / sessionBars : null,
+    historicalAvgDollarVolumePerMinute:
+      Number.isFinite(totalSessionMinutes) && totalSessionMinutes > 0 && Number.isFinite(dvol10Usd) && dvol10Usd > 0
+        ? dvol10Usd / totalSessionMinutes
+        : null,
   }
-}
-
-const parseUtcNanos = (value: string): bigint | null => {
-  if (!isUtcSourceTimestamp(value)) return null
-  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
-  return intradayInstantNanos(value)
 }
 
 const barCloseToMicros = (value: number): bigint | null => {
@@ -844,15 +746,12 @@ const verifiedTechnical = (input: ObservedMarketInput): TechnicalMarketFeature |
       if (eventNanos === lastBarNanos) lastBar = bar
     }
     const matched = technicalFeatureMatchesBars(verified, input.bars, matchWindowStartMs)
-    if (Result.isFailure(matched) || !matched.success) {
-      return undefined
-    }
-    if (lastBar === undefined || barCloseToMicros(lastBar.close) !== lastCloseMicros) {
-      return undefined
-    }
+    if (Result.isFailure(matched) || !matched.success) return undefined
+    if (lastBar === undefined || barCloseToMicros(lastBar.close) !== lastCloseMicros) return undefined
   }
   return verified
 }
+
 /** Encode comparisons only after verifying the feature, observation clock and source bars. */
 export const observedMarketForCandidate = (input: ObservedMarketInput): ObservedMarket => {
   const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
@@ -887,8 +786,9 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
     lastCloseMicros > 0n
   const compareClose = (scalar: Scalar | undefined) => {
     const parsed = readScalar(scalar)
-    if (!parsed.ok) return parsed
-    return { ok: true as const, value: comparePriceMicros(lastCloseMicros, parsed.value, parsed.value, 15n, 40n) }
+    return parsed.ok
+      ? { ok: true as const, value: comparePriceMicros(lastCloseMicros, parsed.value, parsed.value, 15n, 40n) }
+      : parsed
   }
   const comparePair = (
     leftScalar: Scalar | undefined,
@@ -899,10 +799,10 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
   ) => {
     const left = readScalar(leftScalar)
     const right = readScalar(rightScalar)
-    const missing: NonReadyStatus[] = []
-    if (!left.ok) missing.push(left.status)
-    if (!right.ok) missing.push(right.status)
-    if (missing.length > 0) return { ok: false as const, status: combineNonReady(missing) }
+    const missingStatuses: NonReadyStatus[] = []
+    if (!left.ok) missingStatuses.push(left.status)
+    if (!right.ok) missingStatuses.push(right.status)
+    if (missingStatuses.length > 0) return { ok: false as const, status: combineNonReady(missingStatuses) }
     const lVal = left.ok ? left.value : 0n
     const rVal = right.ok ? right.value : 0n
     return { ok: true as const, value: comparePriceMicros(lVal, rVal, denomOverride ?? rVal, mild, strong) }
@@ -914,15 +814,14 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
   const macdRaw = readScalar(values?.macdPriceMicros)
   const macdSig = comparePair(values?.macdPriceMicros, values?.macdSignalPriceMicros, lastCloseMicros, 2n, 8n)
   const macdHistRaw = readScalar(values?.macdHistogramPriceMicros)
-  const closeBbMid = compareClose(values?.bollingerMiddlePriceMicros)
+  const bollinger = readBollingerTriple(values)
   const closeVwap5m = compareClose(values?.vwap5mPriceMicros)
   const closeVwapSession = compareClose(values?.vwapSessionPriceMicros)
   const vwap5mSession = comparePair(values?.vwap5mPriceMicros, values?.vwapSessionPriceMicros)
   const closeWc5m = compareClose(values?.weightedClose5mPriceMicros)
   const closeWcSession = compareClose(values?.weightedCloseSessionPriceMicros)
 
-  const quoteValid = isValidQuote(input.quote, input.symbol)
-  const validQuote = quoteValid ? input.quote : undefined
+  const validQuote = isValidQuote(input.quote, input.symbol) ? input.quote : undefined
   const midPrice = validQuote === undefined ? Number.NaN : 0.5 * (validQuote.bidPrice + validQuote.askPrice)
   const spreadBps =
     validQuote === undefined || !Number.isFinite(midPrice) || midPrice <= 0
@@ -948,24 +847,8 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
       ? compareSignedLevel(macdHistRaw.value, lastCloseMicros, 2n, 8n)
       : toPriceNonReady(macdHistRaw.status),
     rsiRegime: classifyRsi(values?.rsi14Micros),
-    closeVsBollingerMiddle: closeBbMid.ok ? closeBbMid.value : toPriceNonReady(closeBbMid.status),
-    closeVsBollingerBands:
-      values === undefined
-        ? 'UNAVAILABLE'
-        : classifyBollingerBands(
-            lastCloseMicros,
-            values.bollingerLowerPriceMicros,
-            values.bollingerMiddlePriceMicros,
-            values.bollingerUpperPriceMicros,
-          ),
-    bollingerBandwidth:
-      values === undefined
-        ? 'UNAVAILABLE'
-        : classifyBollingerBandwidth(
-            values.bollingerLowerPriceMicros,
-            values.bollingerMiddlePriceMicros,
-            values.bollingerUpperPriceMicros,
-          ),
+    closeVsBollingerBands: classifyBollingerBands(lastCloseMicros, bollinger),
+    bollingerBandwidth: classifyBollingerBandwidth(bollinger),
     closeVsFiveMinuteVwap: closeVwap5m.ok ? closeVwap5m.value : toVwapNonReady(closeVwap5m.status),
     closeVsSessionVwap: closeVwapSession.ok ? closeVwapSession.value : toVwapNonReady(closeVwapSession.status),
     fiveMinuteVsSessionVwap: vwap5mSession.ok ? vwap5mSession.value : toVwapNonReady(vwap5mSession.status),
@@ -1002,30 +885,20 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
       barContext === undefined
         ? 'UNAVAILABLE'
         : barContext.sessionRangeStatus === 'READY'
-          ? barContext.sessionRangeLocation === null || !Number.isFinite(barContext.sessionRangeLocation)
-            ? 'UNAVAILABLE'
-            : barContext.sessionRangeLocation <= 0.1
-              ? 'AT_LOW'
-              : barContext.sessionRangeLocation <= 0.35
-                ? 'LOWER_THIRD'
-                : barContext.sessionRangeLocation < 0.65
-                  ? 'MIDDLE'
-                  : barContext.sessionRangeLocation < 0.9
-                    ? 'UPPER_THIRD'
-                    : 'AT_HIGH'
+          ? classifyRangeLocationFraction(barContext.sessionRangeLocation)
           : barContext.sessionRangeStatus,
     observedSpread: classifySpreadBps(spreadBps),
     executionSideDepth: classifyDepthUsd(sideNotional),
     quoteDepthBalance: classifyDepthBalance(bidNotional, askNotional),
     quoteVsLastClose:
       midMicros === null ? 'UNAVAILABLE' : comparePriceMicros(midMicros, lastCloseMicros, lastCloseMicros, 8n, 25n),
-    recentVolumeVsPrior:
+    recentFiveMinuteVsPriorSessionShareVolume:
       barContext === undefined
         ? 'UNAVAILABLE'
         : barContext.recentVolumeStatus === 'READY'
           ? classifyVolumeRatio(barContext.recentFiveMinuteAvgVolume, barContext.priorSessionAvgVolume)
           : barContext.recentVolumeStatus,
-    sessionRelativeVolume:
+    sessionVsHistoricalDollarVolume:
       barContext === undefined
         ? 'UNAVAILABLE'
         : classifyVolumeRatio(

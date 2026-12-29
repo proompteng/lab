@@ -115,19 +115,17 @@ const makeBaseInput = () => ({
 })
 
 const UNAVAILABLE_ALL: XenonTapeContext = {
-  mediumWindowPath: 'UNAVAILABLE',
-  shortWindowPath: 'UNAVAILABLE',
-  latestMoveVsVolatility: 'UNAVAILABLE',
-  priceRangeLocation: 'UNAVAILABLE',
-  volumeParticipation: 'UNAVAILABLE',
-  windowCoverage: 'UNAVAILABLE',
-  quoteBalance: 'UNAVAILABLE',
+  thirtyToFifteenMinutePath: 'UNAVAILABLE',
+  fiveToOneMinutePath: 'UNAVAILABLE',
+  latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
+  recentWindowRangeLocation: 'UNAVAILABLE',
+  fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
   latestPrintVsQuote: 'UNAVAILABLE',
 }
 
 describe('xenon tapeContext', () => {
   test('classifies exact-window follow-through and reversal without treating nulls as zero', () => {
-    const cases: readonly [number | null, number | null, XenonTapeContext['mediumWindowPath']][] = [
+    const cases: readonly [number | null, number | null, XenonTapeContext['thirtyToFifteenMinutePath']][] = [
       [80, 40, 'UP_FOLLOW_THROUGH'],
       [-80, -40, 'DOWN_FOLLOW_THROUGH'],
       [20, -10, 'UP_REVERSED_DOWN'],
@@ -148,55 +146,59 @@ describe('xenon tapeContext', () => {
       const input = makeBaseInput()
       input.candidate.returnsBps = { '1': 5, '5': 10, '15': inner, '30': outer }
       const result = tapeContextForCandidate(input)
-      expect(result.mediumWindowPath).toBe(expected)
+      expect(result.thirtyToFifteenMinutePath).toBe(expected)
     }
 
     const partial = makeBaseInput()
     partial.candidate.returnsBps = { '1': -5, '5': 10, '15': 20, '30': null }
     expect(tapeContextForCandidate(partial)).toMatchObject({
-      mediumWindowPath: 'UNAVAILABLE',
-      shortWindowPath: 'UP_REVERSED_DOWN',
+      thirtyToFifteenMinutePath: 'UNAVAILABLE',
+      fiveToOneMinutePath: 'UP_REVERSED_DOWN',
     })
 
     const flatToUp = makeBaseInput()
     flatToUp.candidate.returnsBps = { '1': 12, '5': 12, '15': 12, '30': 12 }
     expect(tapeContextForCandidate(flatToUp)).toMatchObject({
-      mediumWindowPath: 'FLAT_TO_UP',
-      shortWindowPath: 'FLAT_TO_UP',
+      thirtyToFifteenMinutePath: 'FLAT_TO_UP',
+      fiveToOneMinutePath: 'FLAT_TO_UP',
     })
   })
 
   test('classifies latest move vs volatility and rejects degenerate or missing bars', () => {
-    const cases: readonly [number | null, number | null, number, XenonTapeContext['latestMoveVsVolatility']][] = [
-      [0, 0, 30, 'FLAT'],
-      [5, 8, 30, 'WITHIN_VOLATILITY'],
-      [-8, 8, 30, 'WITHIN_VOLATILITY'],
-      [9, 8, 30, 'ELEVATED_VS_VOLATILITY'],
-      [-16, 8, 30, 'ELEVATED_VS_VOLATILITY'],
-      [17, 8, 30, 'OUTSIZED_VS_VOLATILITY'],
-      [-1, 0, 30, 'OUTSIZED_VS_VOLATILITY'],
-      [null, 8, 30, 'UNAVAILABLE'],
-      [5, null, 30, 'UNAVAILABLE'],
-      [5, -1, 30, 'UNAVAILABLE'],
-      [5, 8, 2, 'UNAVAILABLE'],
-    ]
+    const cases: readonly [number | null, number | null, number, XenonTapeContext['latestOneMinuteMoveVsVolatility']][] =
+      [
+        [0, 0, 30, 'FLAT'],
+        [5, 8, 30, 'WITHIN_VOLATILITY'],
+        [-8, 8, 30, 'WITHIN_VOLATILITY'],
+        [9, 8, 30, 'ELEVATED_VS_VOLATILITY'],
+        [-16, 8, 30, 'ELEVATED_VS_VOLATILITY'],
+        [17, 8, 30, 'OUTSIZED_VS_VOLATILITY'],
+        [-1, 0, 30, 'OUTSIZED_VS_VOLATILITY'],
+        [null, 8, 30, 'UNAVAILABLE'],
+        [5, null, 30, 'UNAVAILABLE'],
+        [5, -1, 30, 'UNAVAILABLE'],
+        [5, 8, 2, 'UNAVAILABLE'],
+      ]
     for (const [r1, vol, count, expected] of cases) {
       const input = makeBaseInput()
       input.candidate.returnsBps['1'] = r1
       input.candidate.minuteLogReturnVolatilityBps = vol
       input.candidate.priceWindow.observedBarCount = count
-      expect(tapeContextForCandidate(input).latestMoveVsVolatility).toBe(expected)
+      expect(tapeContextForCandidate(input).latestOneMinuteMoveVsVolatility).toBe(expected)
     }
   })
 
-  test('classifies price range location, window coverage, and volume participation strictly', () => {
-    const rangeCases: readonly [number, number, number, XenonTapeContext['priceRangeLocation']][] = [
-      [100, 100, 103, 'LOWER_THIRD'],
+  test('classifies recent range location, window coverage validation, and share volume ratio strictly', () => {
+    const rangeCases: readonly [number, number, number, XenonTapeContext['recentWindowRangeLocation']][] = [
+      [100, 100, 103, 'AT_LOW'],
+      [100.3, 100, 103, 'AT_LOW'],
       [100.99, 100, 103, 'LOWER_THIRD'],
-      [101, 100, 103, 'MIDDLE_THIRD'],
-      [102, 100, 103, 'MIDDLE_THIRD'],
+      [101.05, 100, 103, 'LOWER_THIRD'],
+      [101.06, 100, 103, 'MIDDLE'],
+      [101.94, 100, 103, 'MIDDLE'],
       [102.01, 100, 103, 'UPPER_THIRD'],
-      [103, 100, 103, 'UPPER_THIRD'],
+      [102.7, 100, 103, 'AT_HIGH'],
+      [103, 100, 103, 'AT_HIGH'],
       [100, 100, 100, 'FLAT_RANGE'],
       [99.99, 100, 103, 'UNAVAILABLE'],
       [103.01, 100, 103, 'UNAVAILABLE'],
@@ -208,69 +210,56 @@ describe('xenon tapeContext', () => {
       input.lastClose = close
       input.candidate.priceWindow.rangeLow = low
       input.candidate.priceWindow.rangeHigh = high
-      expect(tapeContextForCandidate(input).priceRangeLocation).toBe(expected)
+      expect(tapeContextForCandidate(input).recentWindowRangeLocation).toBe(expected)
     }
 
-    // Coverage: COMPLETE vs SPARSE vs inconsistent counts
+    // Sparse valid coverage still evaluates bar-window fields; corrupt counts/timestamps fail closed.
     const sparse = makeBaseInput()
     sparse.candidate.priceWindow.observedBarCount = 29
     sparse.candidate.priceWindow.missingMinuteAt = ['2026-09-04T16:10:00.000Z']
-    expect(tapeContextForCandidate(sparse).windowCoverage).toBe('SPARSE')
+    expect(tapeContextForCandidate(sparse).recentWindowRangeLocation).toBe('UPPER_THIRD')
+    expect(tapeContextForCandidate(sparse).fifteenMinuteVsPriorShareVolume).toBe('UNAVAILABLE')
 
     const inconsistent = makeBaseInput()
     inconsistent.candidate.priceWindow.observedBarCount = 28
     inconsistent.candidate.priceWindow.missingMinuteAt = ['2026-09-04T16:10:00.000Z']
-    expect(tapeContextForCandidate(inconsistent).windowCoverage).toBe('UNAVAILABLE')
+    expect(tapeContextForCandidate(inconsistent).recentWindowRangeLocation).toBe('UNAVAILABLE')
 
     const badMissingTs = makeBaseInput()
     badMissingTs.candidate.priceWindow.observedBarCount = 29
     badMissingTs.candidate.priceWindow.missingMinuteAt = ['not-a-timestamp']
-    expect(tapeContextForCandidate(badMissingTs).windowCoverage).toBe('UNAVAILABLE')
+    expect(tapeContextForCandidate(badMissingTs).recentWindowRangeLocation).toBe('UNAVAILABLE')
 
-    // Volume participation: never defaults missing ratio to 1.0
-    const volCases: readonly [number | null, number, number, number, XenonTapeContext['volumeParticipation']][] = [
-      [0, 30, 30, 10_000, 'ZERO_RECENT'],
-      [0.49, 30, 30, 10_000, 'SHARPLY_LOWER'],
-      [0.5, 30, 30, 10_000, 'LOWER'],
-      [0.99, 30, 30, 10_000, 'LOWER'],
-      [1, 30, 30, 10_000, 'MATCHING'],
-      [1.5, 30, 30, 10_000, 'HIGHER'],
-      [2, 30, 30, 10_000, 'HIGHER'],
-      [2.01, 30, 30, 10_000, 'SURGING'],
-      [null, 30, 30, 10_000, 'UNAVAILABLE'],
-      [-0.1, 30, 30, 10_000, 'UNAVAILABLE'],
-      [1.5, 29, 30, 10_000, 'UNAVAILABLE'],
-      [1.5, 30, 29, 10_000, 'UNAVAILABLE'],
-      [1.5, 30, 30, 0, 'UNAVAILABLE'],
-    ]
+    // Volume ratio uses shared dead-banded buckets and never defaults missing ratio to 1.0.
+    const volCases: readonly [number | null, number, number, number, XenonTapeContext['fifteenMinuteVsPriorShareVolume']][] =
+      [
+        [0, 30, 30, 10_000, 'ZERO_VOLUME'],
+        [0.49, 30, 30, 10_000, 'DRY'],
+        [0.5, 30, 30, 10_000, 'LIGHT'],
+        [0.84, 30, 30, 10_000, 'LIGHT'],
+        [0.85, 30, 30, 10_000, 'NORMAL'],
+        [1, 30, 30, 10_000, 'NORMAL'],
+        [1.25, 30, 30, 10_000, 'NORMAL'],
+        [1.5, 30, 30, 10_000, 'ELEVATED'],
+        [2, 30, 30, 10_000, 'ELEVATED'],
+        [2.01, 30, 30, 10_000, 'SURGE'],
+        [null, 30, 30, 10_000, 'UNAVAILABLE'],
+        [-0.1, 30, 30, 10_000, 'UNAVAILABLE'],
+        [1.5, 29, 30, 10_000, 'UNAVAILABLE'],
+        [1.5, 30, 29, 10_000, 'UNAVAILABLE'],
+        [1.5, 30, 30, 0, 'UNAVAILABLE'],
+      ]
     for (const [ratio, obs, exp, vol, expected] of volCases) {
       const input = makeBaseInput()
       input.candidate.recent15mVolumeToPrior15m = ratio
       input.candidate.priceWindow.observedBarCount = obs
       input.candidate.priceWindow.expectedBarCount = exp
       input.candidate.priceWindow.totalVolume = vol
-      expect(tapeContextForCandidate(input).volumeParticipation).toBe(expected)
+      expect(tapeContextForCandidate(input).fifteenMinuteVsPriorShareVolume).toBe(expected)
     }
   })
 
-  test('classifies two-sided quote balance and latest print vs quote with strict staleness checks', () => {
-    const quoteCases: readonly [number, number, number, number, number, XenonTapeContext['quoteBalance']][] = [
-      [100, 100.02, 201, 100, 100, 'BID_DOMINANT'],
-      [100, 100.02, 150, 100, 100, 'BID_HEAVY'],
-      [100, 100.02, 100, 100, 100, 'BALANCED'],
-      [100, 100.02, 100, 150, 100, 'ASK_HEAVY'],
-      [100, 100.02, 100, 201, 100, 'ASK_DOMINANT'],
-      [100, 100.02, 0, 100, 100, 'UNAVAILABLE'],
-      [100.02, 100, 100, 100, 100, 'UNAVAILABLE'],
-      [100, 100.02, 100, 100, -1, 'UNAVAILABLE'],
-      [100, 100.02, 100, 100, 10_001, 'UNAVAILABLE'],
-    ]
-    for (const [bid, ask, bidSize, askSize, ageMs, expected] of quoteCases) {
-      const input = makeBaseInput()
-      input.candidate.quote = { bid, ask, bidSize, askSize, ageMs }
-      expect(tapeContextForCandidate(input).quoteBalance).toBe(expected)
-    }
-
+  test('classifies latest print vs quote with strict staleness checks', () => {
     const printCases: readonly [number, number, number, number, number, XenonTapeContext['latestPrintVsQuote']][] = [
       [100, 100.02, 100.03, 10, 500, 'ABOVE_ASK'],
       [100, 100.02, 100.02, 10, 500, 'AT_ASK'],
@@ -284,7 +273,7 @@ describe('xenon tapeContext', () => {
     ]
     for (const [bid, ask, price, size, ageMs, expected] of printCases) {
       const input = makeBaseInput()
-      input.candidate.quote = { bid, ask, bidSize: 100, askSize: 100, ageMs: 500 }
+      input.candidate.quote = { bid, ask, bidSize: 100, askSize: 100, ageMs }
       input.candidate.latestTrade = { price, size, ageMs }
       expect(tapeContextForCandidate(input).latestPrintVsQuote).toBe(expected)
     }
@@ -297,7 +286,6 @@ describe('xenon tapeContext', () => {
     staleQuote.candidate.quote = { bid: 100, ask: 100.02, bidSize: 100, askSize: 100, ageMs: 10_001 }
     staleQuote.candidate.latestTrade = { price: 100.01, size: 10, ageMs: 100 }
     expect(tapeContextForCandidate(staleQuote)).toMatchObject({
-      quoteBalance: 'UNAVAILABLE',
       latestPrintVsQuote: 'UNAVAILABLE',
     })
   })
@@ -328,13 +316,11 @@ describe('xenon tapeContext', () => {
       const input = makeBaseInput()
       mutate(input)
       expect(tapeContextForCandidate(input)).toEqual({
-        mediumWindowPath: 'UNAVAILABLE',
-        shortWindowPath: 'UNAVAILABLE',
-        latestMoveVsVolatility: 'UNAVAILABLE',
-        priceRangeLocation: 'UNAVAILABLE',
-        volumeParticipation: 'UNAVAILABLE',
-        windowCoverage: 'UNAVAILABLE',
-        quoteBalance: 'BID_HEAVY',
+        thirtyToFifteenMinutePath: 'UNAVAILABLE',
+        fiveToOneMinutePath: 'UNAVAILABLE',
+        latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
+        recentWindowRangeLocation: 'UNAVAILABLE',
+        fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
         latestPrintVsQuote: 'AT_ASK',
       })
     }
@@ -357,13 +343,11 @@ describe('xenon tapeContext', () => {
 
   test('stays under byte budgets, passes jaggedness lint for all enum literals, and changes requestHash per field', () => {
     const worstCase: XenonTapeContext = {
-      mediumWindowPath: 'DOWN_FOLLOW_THROUGH',
-      shortWindowPath: 'DOWN_FOLLOW_THROUGH',
-      latestMoveVsVolatility: 'ELEVATED_VS_VOLATILITY',
-      priceRangeLocation: 'MIDDLE_THIRD',
-      volumeParticipation: 'SHARPLY_LOWER',
-      windowCoverage: 'UNAVAILABLE',
-      quoteBalance: 'BID_DOMINANT',
+      thirtyToFifteenMinutePath: 'DOWN_FOLLOW_THROUGH',
+      fiveToOneMinutePath: 'DOWN_FOLLOW_THROUGH',
+      latestOneMinuteMoveVsVolatility: 'ELEVATED_VS_VOLATILITY',
+      recentWindowRangeLocation: 'LOWER_THIRD',
+      fifteenMinuteVsPriorShareVolume: 'ZERO_VOLUME',
       latestPrintVsQuote: 'AT_LOCKED_QUOTE',
     }
     expect(Buffer.byteLength(JSON.stringify(worstCase), 'utf8')).toBeLessThan(TAPE_CONTEXT_MAX_BYTES)
@@ -374,13 +358,11 @@ describe('xenon tapeContext', () => {
     expect(baseline.request.state.candidate).not.toHaveProperty('tapeContext')
 
     const baseTape: XenonTapeContext = {
-      mediumWindowPath: 'UP_FOLLOW_THROUGH',
-      shortWindowPath: 'UP_FOLLOW_THROUGH',
-      latestMoveVsVolatility: 'WITHIN_VOLATILITY',
-      priceRangeLocation: 'UPPER_THIRD',
-      volumeParticipation: 'HIGHER',
-      windowCoverage: 'COMPLETE',
-      quoteBalance: 'BID_HEAVY',
+      thirtyToFifteenMinutePath: 'UP_FOLLOW_THROUGH',
+      fiveToOneMinutePath: 'UP_FOLLOW_THROUGH',
+      latestOneMinuteMoveVsVolatility: 'WITHIN_VOLATILITY',
+      recentWindowRangeLocation: 'UPPER_THIRD',
+      fifteenMinuteVsPriorShareVolume: 'ELEVATED',
       latestPrintVsQuote: 'AT_ASK',
     }
     const baseWithTape = Result.getOrThrow(
@@ -393,13 +375,11 @@ describe('xenon tapeContext', () => {
     expect(lintV59XenonJevRequest(baseWithTape.request)).toEqual([])
 
     const mutations: readonly [keyof XenonTapeContext, string][] = [
-      ['mediumWindowPath', 'DOWN_REVERSED_UP'],
-      ['shortWindowPath', 'UP_REVERSED_DOWN'],
-      ['latestMoveVsVolatility', 'OUTSIZED_VS_VOLATILITY'],
-      ['priceRangeLocation', 'LOWER_THIRD'],
-      ['volumeParticipation', 'SURGING'],
-      ['windowCoverage', 'SPARSE'],
-      ['quoteBalance', 'ASK_DOMINANT'],
+      ['thirtyToFifteenMinutePath', 'DOWN_REVERSED_UP'],
+      ['fiveToOneMinutePath', 'UP_REVERSED_DOWN'],
+      ['latestOneMinuteMoveVsVolatility', 'OUTSIZED_VS_VOLATILITY'],
+      ['recentWindowRangeLocation', 'LOWER_THIRD'],
+      ['fifteenMinuteVsPriorShareVolume', 'SURGE'],
       ['latestPrintVsQuote', 'BELOW_BID'],
     ]
     for (const [key, value] of mutations) {
@@ -526,13 +506,11 @@ describe('xenon tapeContext', () => {
     const builtOn = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdOn.input))
     const onState = builtOn.jevRequest.state as { readonly candidate?: { readonly tapeContext?: XenonTapeContext } }
     expect(onState.candidate?.tapeContext).toEqual({
-      mediumWindowPath: 'UP_FOLLOW_THROUGH',
-      shortWindowPath: 'UP_FOLLOW_THROUGH',
-      latestMoveVsVolatility: 'OUTSIZED_VS_VOLATILITY',
-      priceRangeLocation: 'UPPER_THIRD',
-      volumeParticipation: 'MATCHING',
-      windowCoverage: 'COMPLETE',
-      quoteBalance: 'ASK_HEAVY',
+      thirtyToFifteenMinutePath: 'UP_FOLLOW_THROUGH',
+      fiveToOneMinutePath: 'UP_FOLLOW_THROUGH',
+      latestOneMinuteMoveVsVolatility: 'OUTSIZED_VS_VOLATILITY',
+      recentWindowRangeLocation: 'AT_HIGH',
+      fifteenMinuteVsPriorShareVolume: 'NORMAL',
       latestPrintVsQuote: 'INSIDE_SPREAD',
     })
     expect(Buffer.byteLength(JSON.stringify(onState.candidate?.tapeContext), 'utf8')).toBeLessThan(
@@ -576,5 +554,188 @@ describe('xenon tapeContext', () => {
     const tamperedV59 = structuredClone(amdOn.input) as { protocol: unknown }
     tamperedV59.protocol = v59Owned.verified.protocol
     expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedV59 as never))).toBe(true)
+  })
+})
+
+describe('observedMarket and tapeContext semantic reconciliation', () => {
+  test('emits one canonical quote balance and one bar-coverage field while failing closed on corrupt window coverage', () => {
+    const { calendar, sessionDate } = streamingFixtureRequest()
+    const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
+    const openMs = Date.parse(session.openAt)
+    const minute = 180
+    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV60Document)
+    const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const raw = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 10_000),
+    )
+    const startMs = Date.parse(query.rangeStartAt)
+    const retFor = (symbol: string) =>
+      symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? 2 : 15
+    const closeAtMinute = (symbol: string, t: number) => {
+      const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+      return 100 * (1 + (retFor(symbol) * frac) / 10_000)
+    }
+    const bars = raw.bars.map((bar) => {
+      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
+      const close = closeAtMinute(bar.symbol, t)
+      const volume = t < 150 ? 3_000 : t < 165 ? 2_000 : t < 176 ? 2_500 : 1_200
+      return {
+        ...bar,
+        open: close * 0.9999,
+        high: close * 1.0005,
+        low: close * 0.9995,
+        close,
+        volume,
+        vwap: close,
+      }
+    })
+    const quotes = raw.quotes.map((quote) => {
+      const close = closeAtMinute(quote.symbol, minute)
+      return {
+        ...quote,
+        bidPrice: close - 0.01,
+        askPrice: close + 0.01,
+        bidSize: 300,
+        askSize: 250,
+      }
+    })
+    const trades = raw.trades.map((trade) => ({
+      ...trade,
+      price: closeAtMinute(trade.symbol, minute),
+    }))
+    const { snapshot } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      portfolio.brokerState.account.accountId,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    const contexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(owned.verified, {
+        graceMinutes: 2,
+        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
+      }),
+    )
+    const amdCtx = contexts.find((c) => c.order.symbol === 'AMD')!
+    const amdReq = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, amdCtx))
+    const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdReq.input))
+    const candidate = (
+      built.jevRequest.state as {
+        readonly candidate: {
+          readonly observedMarket: Record<string, unknown>
+          readonly tapeContext: Record<string, unknown>
+        }
+      }
+    ).candidate
+
+    // 1. Single canonical quote balance (no BALANCED vs BID_HEAVY contradiction).
+    expect(candidate.observedMarket['quoteDepthBalance']).toBe('BALANCED')
+    expect(candidate.tapeContext).not.toHaveProperty('quoteBalance')
+    expect(candidate.tapeContext['latestPrintVsQuote']).toBe('INSIDE_SPREAD')
+
+    // 2. Single canonical bar coverage.
+    expect(candidate.observedMarket['minuteBars']).toBe('COMPLETE')
+    expect(candidate.tapeContext).not.toHaveProperty('windowCoverage')
+
+    // 3. Exact 27 observedMarket keys (closeVsBollingerMiddle removed) and 6 tapeContext keys.
+    expect(Object.keys(candidate.observedMarket)).toHaveLength(27)
+    expect(candidate.observedMarket).not.toHaveProperty('closeVsBollingerMiddle')
+    expect(Object.keys(candidate.tapeContext).sort()).toEqual([
+      'fifteenMinuteVsPriorShareVolume',
+      'fiveToOneMinutePath',
+      'latestOneMinuteMoveVsVolatility',
+      'latestPrintVsQuote',
+      'recentWindowRangeLocation',
+      'thirtyToFifteenMinutePath',
+    ])
+
+    // 4. Aligned range-location scale: top of both ranges yields AT_HIGH in both objects.
+    expect(candidate.observedMarket['sessionRangeLocation']).toBe('AT_HIGH')
+    expect(candidate.tapeContext['recentWindowRangeLocation']).toBe('AT_HIGH')
+
+    // 5. Explicit horizon & unit volume labels with dead-banded ratio scale.
+    expect(candidate.observedMarket['recentFiveMinuteVsPriorSessionShareVolume']).toBe('DRY')
+    expect(candidate.observedMarket).not.toHaveProperty('recentVolumeVsPrior')
+    expect(candidate.observedMarket).not.toHaveProperty('sessionRelativeVolume')
+    expect(candidate.observedMarket['sessionVsHistoricalDollarVolume']).toBeDefined()
+    expect(candidate.tapeContext['fifteenMinuteVsPriorShareVolume']).toBe('NORMAL')
+
+    // Corrupt window coverage fails closed all bar-window tape fields while preserving fresh quote print.
+    const corruptCount = makeBaseInput()
+    corruptCount.candidate.priceWindow.observedBarCount = 28
+    corruptCount.candidate.priceWindow.missingMinuteAt = ['2026-09-04T16:10:00.000Z']
+    expect(tapeContextForCandidate(corruptCount)).toEqual({
+      thirtyToFifteenMinutePath: 'UNAVAILABLE',
+      fiveToOneMinutePath: 'UNAVAILABLE',
+      latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
+      recentWindowRangeLocation: 'UNAVAILABLE',
+      fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
+      latestPrintVsQuote: 'AT_ASK',
+    } as never)
+
+    const corruptTimestamp = makeBaseInput()
+    corruptTimestamp.candidate.priceWindow.observedBarCount = 29
+    corruptTimestamp.candidate.priceWindow.missingMinuteAt = ['not-a-timestamp']
+    expect(tapeContextForCandidate(corruptTimestamp)).toEqual({
+      thirtyToFifteenMinutePath: 'UNAVAILABLE',
+      fiveToOneMinutePath: 'UNAVAILABLE',
+      latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
+      recentWindowRangeLocation: 'UNAVAILABLE',
+      fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
+      latestPrintVsQuote: 'AT_ASK',
+    } as never)
+  })
+
+  test('aligns range-location and volume-ratio scales across horizons including dead band around one', () => {
+    const atHighRecent = makeBaseInput()
+    atHighRecent.lastClose = 103.8
+    atHighRecent.candidate.priceWindow.rangeLow = 100
+    atHighRecent.candidate.priceWindow.rangeHigh = 104
+    expect((tapeContextForCandidate(atHighRecent) as unknown as Record<string, unknown>)['recentWindowRangeLocation']).toBe(
+      'AT_HIGH',
+    )
+
+    for (const [ratio, expected] of [
+      [0, 'ZERO_VOLUME'],
+      [0.49, 'DRY'],
+      [0.5, 'LIGHT'],
+      [0.84, 'LIGHT'],
+      [0.85, 'NORMAL'],
+      [0.95, 'NORMAL'],
+      [1.0, 'NORMAL'],
+      [1.05, 'NORMAL'],
+      [1.25, 'NORMAL'],
+      [1.26, 'ELEVATED'],
+      [2.0, 'ELEVATED'],
+      [2.01, 'SURGE'],
+    ] as const) {
+      const sample = makeBaseInput()
+      sample.candidate.recent15mVolumeToPrior15m = ratio
+      expect(
+        (tapeContextForCandidate(sample) as unknown as Record<string, unknown>)['fifteenMinuteVsPriorShareVolume'],
+      ).toBe(expected)
+    }
   })
 })
