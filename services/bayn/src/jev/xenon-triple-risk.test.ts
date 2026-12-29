@@ -44,6 +44,7 @@ import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
 } from './protocol'
@@ -62,13 +63,13 @@ const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
 const PAPER_ACCOUNT_BP_MICROS = '372021120000' // 4x DTBP (~$372k)
 const TRIPLE_RISK_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
 
-const makeV59ScaleFixture = (options?: {
+const makeScaleFixture = (options?: {
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly barVolume?: number
   readonly equityMicros?: string
   readonly buyingPowerMicros?: string
-  readonly protocolDocument?: typeof candidateJevProtocolV59Document
+  readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
   readonly heldPositions?: readonly {
     readonly symbol: string
     readonly quantityAtoms: string
@@ -80,7 +81,7 @@ const makeV59ScaleFixture = (options?: {
   readonly filledSymbol?: string
 }) => {
   const minute = options?.minute ?? 1
-  const document = options?.protocolDocument ?? candidateJevProtocolV59Document
+  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
   const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
   const shortAllowed = options?.shortAllowed ?? true
   const { calendar, sessionDate } = streamingFixtureRequest()
@@ -314,7 +315,7 @@ const makeV59ScaleFixture = (options?: {
 }
 
 const buildBatchResultForFixture = async (
-  fixture: ReturnType<typeof makeV59ScaleFixture>,
+  fixture: ReturnType<typeof makeScaleFixture>,
   riskMultiplier: 1 | 3,
   vetoSymbols: ReadonlySet<string> = new Set(),
 ) => {
@@ -418,8 +419,9 @@ const buildBatchResultForFixture = async (
 }
 
 const buildAndDecodeExecutionDoc = async (
-  fixture: ReturnType<typeof makeV59ScaleFixture>,
+  fixture: ReturnType<typeof makeScaleFixture>,
   compiled: Result.Result.Success<ReturnType<typeof compileJevEntry>>,
+  peakEquityMicros = fixture.portfolio.brokerState.account.equityMicros,
 ) => {
   const { draft, portfolio, protocol, calendar, sessionDate } = fixture
   const { brokerState } = portfolio
@@ -458,7 +460,7 @@ const buildAndDecodeExecutionDoc = async (
       unknownMutationCount: 0,
       dailyTradedNotionalMicros: '0',
       dayStartEquityMicros: account.equityMicros,
-      peakEquityMicros: account.equityMicros,
+      peakEquityMicros,
     },
   }
   const decision = await Effect.runPromise(
@@ -484,19 +486,28 @@ const buildAndDecodeExecutionDoc = async (
   return Result.getOrThrow(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(decision))))
 }
 
-describe('Xenon v59 3x sizing and risk scale', () => {
-  test('effectiveXenonRiskMultiplier enables 3x strictly on v59 Sandbox when xenonTripleRisk=true', () => {
-    expect(effectiveXenonRiskMultiplier(candidateJevProtocolV59Document, defaultBaynFeatureFlags)).toBe(1)
-    expect(effectiveXenonRiskMultiplier(candidateJevProtocolV59Document, undefined)).toBe(1)
-    expect(effectiveXenonRiskMultiplier(candidateJevProtocolV59Document, TRIPLE_RISK_FLAGS)).toBe(3)
+describe('Xenon v60 3x sizing and risk scale', () => {
+  test('effectiveXenonRiskMultiplier enables 3x strictly on v60 Sandbox when xenonTripleRisk=true', () => {
+    expect(effectiveXenonRiskMultiplier(candidateJevProtocolV60Document, defaultBaynFeatureFlags)).toBe(1)
+    expect(effectiveXenonRiskMultiplier(candidateJevProtocolV60Document, undefined)).toBe(1)
+    expect(effectiveXenonRiskMultiplier(candidateJevProtocolV60Document, TRIPLE_RISK_FLAGS)).toBe(3)
     expect(
-      effectiveXenonRiskMultiplier(candidateJevProtocolV59Document, TRIPLE_RISK_FLAGS, BrokerEnvironment.Sandbox),
+      effectiveXenonRiskMultiplier(candidateJevProtocolV60Document, TRIPLE_RISK_FLAGS, BrokerEnvironment.Sandbox),
     ).toBe(3)
     expect(
-      effectiveXenonRiskMultiplier(candidateJevProtocolV59Document, TRIPLE_RISK_FLAGS, BrokerEnvironment.Live),
+      effectiveXenonRiskMultiplier(candidateJevProtocolV60Document, TRIPLE_RISK_FLAGS, BrokerEnvironment.Live),
     ).toBe(1)
     expect(effectiveXenonRiskMultiplier(candidateJevProtocolV58Document, TRIPLE_RISK_FLAGS)).toBe(1)
     expect(effectiveXenonRiskMultiplier(undefined, TRIPLE_RISK_FLAGS)).toBe(1)
+    expect(
+      effectiveXenonRiskMultiplier(candidateJevProtocolV59Document, TRIPLE_RISK_FLAGS, BrokerEnvironment.Sandbox),
+    ).toBe(1)
+    expect(
+      effectiveXenonRiskMultiplier(
+        { ...candidateJevProtocolV60Document, equityPolicyHash: v59EquityPolicyHash },
+        TRIPLE_RISK_FLAGS,
+      ),
+    ).toBe(1)
     // Historical policy hashes remain unchanged.
     expect(v58EquityPolicyHash).toMatch(/^[0-9a-f]{64}$/)
     expect(v59EquityPolicyHash).toMatch(/^[0-9a-f]{64}$/)
@@ -505,8 +516,8 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     )
   })
 
-  test('1-leg LONG at 3x produces ~3x planned shares (weight > 1.0) through full V7 production path and replay', async () => {
-    const fixture = makeV59ScaleFixture({ minute: 180, shortAllowed: false })
+  test('1-leg LONG at 3x produces ~3x planned shares (weight > 1.0) through full V8 production path and replay', async () => {
+    const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
     const batch1x = await buildBatchResultForFixture(fixture, 1)
     const batch3x = await buildBatchResultForFixture(fixture, 3)
 
@@ -599,7 +610,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
   })
 
   test('BaynFeatureFlagsService drives strategy.definition.decide 3x vs 1x planned shares', async () => {
-    const fixture = makeV59ScaleFixture({ minute: 180, shortAllowed: false })
+    const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
     const batch = await buildBatchResultForFixture(fixture, 3)
     const evidence = {
       observation: fixture.observation.payload,
@@ -638,7 +649,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
   })
 
   test('1-leg SHORT at 3x scales shares ~3x when buying power suffices and clips cleanly under tight collateral', async () => {
-    const plenty = makeV59ScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
+    const plenty = makeScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
     const batch1x = await buildBatchResultForFixture(plenty, 1)
     const batch3x = await buildBatchResultForFixture(plenty, 3)
 
@@ -683,7 +694,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     expect(doc3x.dispatchable).toBe(true)
 
     // Tight buying power ($93k BP -> max $62k short notional at 150% Reg-T collateral) clips 3x cleanly.
-    const tight = makeV59ScaleFixture({
+    const tight = makeScaleFixture({
       minute: 1,
       shortAllowed: true,
       barVolume: 50_000,
@@ -714,7 +725,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
   })
 
   test('F1 hedge rescales proportionally once at 3x when a directional leg is vetoed', async () => {
-    const fixture = makeV59ScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
+    const fixture = makeScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
     const plan1x = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2 }))
     const plan3x = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
@@ -764,17 +775,15 @@ describe('Xenon v59 3x sizing and risk scale', () => {
   })
 
   test('2-leg concurrent disjoint basket passes at full 3x when open risk fits and clips when headroom is tighter', async () => {
-    const base = makeV59ScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
+    const base = makeScaleFixture({ minute: 1, shortAllowed: true, barVolume: 50_000 })
     const plan3x = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(base.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
     )
     const hedge3x = plan3x.fullOriginatingOrders.find((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')!
     expect(hedge3x.action).toBe('ENTER')
-    // Case A: Held 3x SHORT with 150bp stop (~$1,631 open risk in entryCapacity, ~$1,858 with +20bp stop-limit
-    // collar in bracket-risk-sizing). On $93,005.28 equity, v56 maxAggregateOpenRiskBps=375 ($3,487.70) leaves
-    // ~$1,856 in entryCapacity (unclipped 1077 shares) and ~$1,630 in bracket-risk-sizing (which clips to fit!).
+    // A funded short hedge no longer consumes the V7 aggregate budget.
     const leg1QtyAtoms = (1080n * quantityScale).toString()
-    const fixture2 = makeV59ScaleFixture({
+    const fixture2 = makeScaleFixture({
       minute: 1,
       shortAllowed: true,
       barVolume: 50_000,
@@ -819,12 +828,19 @@ describe('Xenon v59 3x sizing and risk scale', () => {
     expect(doc2.deltaRisk.length).toBeGreaterThan(0)
     expect(doc2.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
     const plannedLeg2Shares = BigInt(doc2.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
-    // Bracket-risk-sizing clips Leg #2 below unclipped 3x shares (1077) so held+new stop-limit risk <= $3,487.70.
-    expect(plannedLeg2Shares).toBeGreaterThan(0n)
-    expect(plannedLeg2Shares).toBeLessThan(leg2Shares)
+    expect(plannedLeg2Shares).toBe(leg2Shares)
+    expect(plannedLeg2Shares).toBe(1076n)
 
-    // Case B: Tighter held stop risk (250bp) clips right inside entryCapacity as well.
-    const fixtureTight = makeV59ScaleFixture({
+    // A higher prior peak leaves only $3,000 of drawdown room, including the hedge.
+    const constrainedPeak = (BigInt(fixture2.portfolio.brokerState.account.equityMicros) + 13_867_370_000n).toString()
+    const limited = await buildAndDecodeExecutionDoc(fixture2, compiled2, constrainedPeak)
+    expect(limited.dispatchable).toBe(true)
+    const limitedShares = BigInt(limited.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
+    expect(limitedShares).toBeGreaterThan(0n)
+    expect(limitedShares).toBeLessThan(plannedLeg2Shares)
+
+    // Independently stress the 1,125 bp aggregate limit with a wider held stop.
+    const fixtureTight = makeScaleFixture({
       minute: 1,
       shortAllowed: true,
       barVolume: 50_000,
@@ -834,8 +850,8 @@ describe('Xenon v59 3x sizing and risk scale', () => {
           symbol: hedge3x.symbol,
           quantityAtoms: `-${leg1QtyAtoms}`,
           marketPriceMicros: '100200000',
-          stopPriceMicros: '102710000',
-          stopLimitPriceMicros: '102920000',
+          stopPriceMicros: '108950000',
+          stopLimitPriceMicros: '109160000',
           profitLimitPriceMicros: '85170000',
         },
       ],
@@ -869,7 +885,7 @@ describe('Xenon v59 3x sizing and risk scale', () => {
 
   test('v58 and Live environment refuse 3x scaling', () => {
     const strategy = makeJevStrategyRuntime(
-      nativeJevMarketInputs(JevPurpose.Entry, '2026-12-29T14:32:01.000Z', candidateJevProtocolV59Document).protocol,
+      nativeJevMarketInputs(JevPurpose.Entry, '2026-12-29T14:32:01.000Z', candidateJevProtocolV60Document).protocol,
       provenance,
     )
     expect(Result.isFailure(strategyExecutionRiskPolicy('acc-1', strategy, BrokerEnvironment.Live))).toBe(true)

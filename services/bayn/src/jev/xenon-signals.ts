@@ -12,11 +12,10 @@ import {
   rollingXenonSchedule,
   isRollingXenonMinute,
   XENON_BASE_RISK_MULTIPLIER,
-  XENON_TRIPLE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
-import { isJevProtocolV59, usesRollingXenon } from './protocol-features'
-import { usesReconciledXenonBaskets } from './protocol-schema'
+import { usesRollingXenon } from './protocol-features'
+import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
   type XenonOpenPosition,
@@ -66,16 +65,13 @@ const invalid = (message: string) => Result.fail(new JevContractError({ message 
 export type XenonGraceMinutes = 0 | 2
 
 export const effectiveXenonRiskMultiplier = (
-  protocol: { readonly schemaVersion: string } | undefined,
+  protocol: Parameters<typeof resolveXenonRiskScaleSelection>[0] | undefined,
   featureFlags: BaynFeatureFlags | undefined,
   environment?: BrokerEnvironment,
 ): XenonRiskMultiplier =>
-  protocol !== undefined &&
-  isJevProtocolV59(protocol) &&
-  featureFlags?.xenonTripleRisk === true &&
-  (environment === undefined || environment === BrokerEnvironment.Sandbox)
-    ? XENON_TRIPLE_RISK_MULTIPLIER
-    : XENON_BASE_RISK_MULTIPLIER
+  protocol === undefined || (environment !== undefined && environment !== BrokerEnvironment.Sandbox)
+    ? XENON_BASE_RISK_MULTIPLIER
+    : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
 
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
