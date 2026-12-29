@@ -55,6 +55,7 @@ import { IntentStore, planExecutionIntent, type StoredIntent } from './intents/d
 import { IntentStoreLive } from './intents/postgres'
 import { MutationEventType } from './mutations/model'
 import { makeMutationEventPostgres } from './mutations/postgres/events'
+import { makeMutationOutcomePostgres } from './mutations/postgres/outcome'
 import { makeMutationStartPostgres } from './mutations/postgres/start'
 import { makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
 import { SubmissionDenialReason } from './submission-denial'
@@ -550,19 +551,27 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         `.pipe(Effect.exit)
         expect(deleteAttempt._tag).toBe('Failure')
 
-        // Warm PL/pgSQL plan cache and catalog pages once before measuring EXPLAIN buffers
-        yield* sql`
-          SELECT
-            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
-            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
-        `
         const toastBeforeRead = yield* readToastBlocks(sql)
-        const explainDec = yield* sql<{ 'QUERY PLAN': string }>`
-          EXPLAIN (ANALYZE, BUFFERS)
-          SELECT
-            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
-            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
-        `
+        // Pin warm-up and EXPLAIN to one backend session so pool routing cannot invalidate the cache.
+        const explainDec = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const [warm] = yield* sql<{ pid: number }>`
+              SELECT
+                pg_backend_pid() AS pid,
+                paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
+                paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
+            `
+            const planRows = yield* sql<{ 'QUERY PLAN': string }>`
+              EXPLAIN (ANALYZE, BUFFERS)
+              SELECT
+                paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
+                paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
+            `
+            const [after] = yield* sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`
+            expect(after?.pid).toBe(warm?.pid)
+            return planRows
+          }),
+        )
         const explainText = explainDec.map((r) => r['QUERY PLAN']).join('\n')
         const hitMatch = /Buffers: shared hit=(\d+)/.exec(explainText)
         expect(hitMatch).not.toBeNull()
@@ -987,27 +996,100 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
     )
   })
 
+  const prepareSubmit = (sql: PgClient.PgClient) =>
+    Effect.gen(function* () {
+      const fixture = yield* seedLargeShadowDecisionFixture(sql, { label: 'rt-once', bigRowCount: 20 })
+      const body = Result.getOrThrow(
+        orderRequestBody({
+          clientOrderId: 'coid-rt-once',
+          symbol: 'AAPL',
+          side: OrderSide.Buy,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: '1000000000',
+          notionalLimitMicros: '200000000',
+          limitPriceMicros: '200000000',
+        }),
+      )
+      return { fixture, reqHash: Result.getOrThrow(canonicalHashV1Result(body)) }
+    })
+
+  test.each([
+    SubmissionDenialReason.ProjectedEntryRiskExceeded,
+    SubmissionDenialReason.EntryProtectionUnverified,
+    SubmissionDenialReason.ExpiredRiskDecision,
+  ])('the migrated ledger admits %s only on SUBMIT_DENIED and replays the exact denial', async (reason) => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const {
+          fixture: { intentId },
+          reqHash,
+        } = yield* prepareSubmit(sql)
+        const events = makeMutationEventPostgres(sql)
+        const at = new Date().toISOString()
+        yield* makeMutationStartPostgres(sql, fence, events).begin(
+          MutationOperation.Submit,
+          intentId,
+          reqHash,
+          1000,
+          at,
+        )
+
+        // Exercise the database constraint independently of the application decoder.
+        for (const [event, denial] of [
+          ['SUBMIT_UNKNOWN', reason],
+          ['SUBMIT_DENIED', reason + '_OTHER'],
+        ] as const) {
+          const rejected = yield* sql`INSERT INTO mutation_events (
+          event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+          request_hash, consistency_delay_ms, occurred_at, denial_reason
+        ) SELECT ${sha256('invalid')}, schema_version, mutation_id, intent_id, 2, operation, ${event},
+          request_hash, consistency_delay_ms, occurred_at, ${denial}
+          FROM mutation_events WHERE intent_id = ${intentId} AND sequence = 1`.pipe(Effect.result)
+          if (Result.isSuccess(rejected) || rejected.failure.reason._tag !== 'ConstraintError')
+            throw new Error('Expected denial reason constraint violation')
+          expect(rejected.failure.reason.cause).toMatchObject({
+            code: '23514',
+            constraint: 'mutation_events_denial_reason_check',
+          })
+        }
+
+        const append = makeMutationOutcomePostgres(sql, fence, events).appendOutcome
+        const deny = () => append({ _tag: 'SubmitDenied' }, intentId, reqHash, at, undefined, undefined, reason)
+        const recorded = yield* deny()
+        expect(recorded).toMatchObject({ eventType: MutationEventType.SubmitDenied, denialReason: reason })
+        const { eventId, ...material } = recorded
+        expect(eventId).toBe(Result.getOrThrow(canonicalHashV1Result(material)))
+        expect(yield* deny()).toEqual(recorded)
+        expect(
+          Result.isFailure(
+            yield* append(
+              { _tag: 'SubmitDenied' },
+              intentId,
+              reqHash,
+              at,
+              undefined,
+              undefined,
+              SubmissionDenialReason.ExecutionWindowExpired,
+            ).pipe(Effect.result),
+          ),
+        ).toBe(true)
+        expect(yield* events.latest(intentId, MutationOperation.Submit)).toEqual(recorded)
+        expect(
+          yield* sql`SELECT state, terminal_outcome, denial_reason, broker_order_id
+        FROM intents JOIN mutation_events USING (intent_id) WHERE intent_id = ${intentId} AND sequence > 1`,
+        ).toEqual([{ state: 'TERMINAL', terminal_outcome: 'REJECTED', denial_reason: reason, broker_order_id: null }])
+      }),
+    )
+  })
+
   test('beginSubmit reads intents once instead of re-querying inside appendEvent', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
-          label: 'rt-once',
-          bigRowCount: 20,
-        })
-        const body = Result.getOrThrow(
-          orderRequestBody({
-            clientOrderId: 'coid-rt-once',
-            symbol: 'AAPL',
-            side: OrderSide.Buy,
-            orderType: OrderType.Limit,
-            timeInForce: TimeInForce.Day,
-            quantityAtoms: '1000000000',
-            notionalLimitMicros: '200000000',
-            limitPriceMicros: '200000000',
-          }),
-        )
-        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+        const { fixture, reqHash } = yield* prepareSubmit(sql)
 
         const intentSelectQueries: string[] = []
         const countingSql = new Proxy(sql, {
@@ -1346,7 +1428,11 @@ describe('execution program close-only query deduplication', () => {
       writerFence: { check: Effect.void, transaction: (effect) => effect },
       riskPolicy,
       readFinalExecutionRiskContext: () =>
-        Effect.succeed({ dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' }),
+        Effect.succeed({
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: '1000000000',
+          peakEquityMicros: '1000000000',
+        }),
       persistedCapitalGrants: {
         lockForSubmit: () => Effect.die('unused'),
         read: () => Effect.die('unused'),

@@ -7,8 +7,14 @@ import { CapitalAuthoritySelection, resolveExecutionPolicy, type ExecutionPolicy
 import { strictParseOptions as StrictParseOptions, UtcInstantSchema } from '../schemas'
 import { validateNativeArrivalCaptureWindows } from '../market-data/streaming/native-arrival-schedule'
 import {
+  defaultFeatureFlagsRuntimeConfig,
+  maximumFeatureFlagsCacheTtlMs,
+  maximumFeatureFlagsTimeoutMs,
+  minimumFeatureFlagsCacheTtlMs,
+  minimumFeatureFlagsTimeoutMs,
   type AlpacaCredentialPresence,
   type AlpacaRuntimeConfig,
+  type FeatureFlagsRuntimeConfig,
   type LoadedRuntimeConfig,
   type ParsedRuntimeConfig,
   type RuntimeBuildMetadata,
@@ -154,6 +160,87 @@ const validateNativeArrivalCapture = (
   return Result.succeed(undefined)
 }
 
+const validateFeatureFlags = (
+  parsed: ParsedRuntimeConfig,
+): Result.Result<FeatureFlagsRuntimeConfig, RuntimeConfigResolutionFailure> => {
+  const raw = parsed.featureFlags ?? defaultFeatureFlagsRuntimeConfig
+  if (
+    !Number.isInteger(raw.timeoutMs) ||
+    raw.timeoutMs < minimumFeatureFlagsTimeoutMs ||
+    raw.timeoutMs > maximumFeatureFlagsTimeoutMs
+  ) {
+    return fail({
+      _tag: 'InvalidFeatureFlagsConfiguration',
+      field: 'timeoutMs',
+      message: `BAYN_FEATURE_FLAGS_TIMEOUT_MS must be an integer between ${minimumFeatureFlagsTimeoutMs.toString()} and ${maximumFeatureFlagsTimeoutMs.toString()}`,
+    })
+  }
+  if (
+    !Number.isInteger(raw.cacheTtlMs) ||
+    raw.cacheTtlMs < minimumFeatureFlagsCacheTtlMs ||
+    raw.cacheTtlMs > maximumFeatureFlagsCacheTtlMs
+  ) {
+    return fail({
+      _tag: 'InvalidFeatureFlagsConfiguration',
+      field: 'cacheTtlMs',
+      message: `BAYN_FEATURE_FLAGS_CACHE_TTL_MS must be an integer between ${minimumFeatureFlagsCacheTtlMs.toString()} and ${maximumFeatureFlagsCacheTtlMs.toString()}`,
+    })
+  }
+  const namespaceKey = raw.namespaceKey.trim()
+  if (namespaceKey.length === 0) {
+    return fail({
+      _tag: 'InvalidFeatureFlagsConfiguration',
+      field: 'namespaceKey',
+      message: 'BAYN_FEATURE_FLAGS_NAMESPACE must be a non-empty string',
+    })
+  }
+  const entityId = raw.entityId.trim()
+  if (entityId.length === 0) {
+    return fail({
+      _tag: 'InvalidFeatureFlagsConfiguration',
+      field: 'entityId',
+      message: 'BAYN_FEATURE_FLAGS_ENTITY_ID must be a non-empty string',
+    })
+  }
+  let normalizedUrl: string | undefined
+  if (raw.url === undefined) {
+    if (raw.enabled) {
+      return fail({ _tag: 'FeatureFlagsUrlRequired' })
+    }
+    normalizedUrl = undefined
+  } else {
+    const trimmedUrl = raw.url.trim()
+    if (trimmedUrl.length === 0) {
+      return fail({ _tag: 'InvalidFeatureFlagsUrl', value: raw.url, reason: 'INVALID_URL' })
+    }
+    const parsedUrl = Result.try({
+      try: () => new URL(trimmedUrl),
+      catch: () => 'INVALID_URL' as const,
+    })
+    if (Result.isFailure(parsedUrl)) {
+      return fail({ _tag: 'InvalidFeatureFlagsUrl', value: raw.url, reason: 'INVALID_URL' })
+    }
+    if (parsedUrl.success.protocol !== 'http:' && parsedUrl.success.protocol !== 'https:') {
+      return fail({ _tag: 'InvalidFeatureFlagsUrl', value: raw.url, reason: 'HTTP_OR_HTTPS_REQUIRED' })
+    }
+    if (parsedUrl.success.username !== '' || parsedUrl.success.password !== '') {
+      return fail({ _tag: 'InvalidFeatureFlagsUrl', value: raw.url, reason: 'CREDENTIALS_FORBIDDEN' })
+    }
+    if (parsedUrl.success.search !== '' || parsedUrl.success.hash !== '') {
+      return fail({ _tag: 'InvalidFeatureFlagsUrl', value: raw.url, reason: 'QUERY_OR_HASH_FORBIDDEN' })
+    }
+    normalizedUrl = trimmedUrl.replace(/\/+$/, '')
+  }
+  return Result.succeed({
+    enabled: raw.enabled,
+    url: normalizedUrl,
+    timeoutMs: raw.timeoutMs,
+    namespaceKey,
+    entityId,
+    cacheTtlMs: raw.cacheTtlMs,
+  })
+}
+
 const runtimeBuildMetadata = (
   parsed: ParsedRuntimeConfig,
   embedded: EmbeddedBuildMetadata | undefined,
@@ -207,6 +294,7 @@ const baseConfig = (
   execution: ExecutionPolicy,
   build: RuntimeBuildMetadata,
   alpaca: AlpacaRuntimeConfig | undefined,
+  featureFlags: FeatureFlagsRuntimeConfig,
 ) => ({
   host: parsed.host,
   port: parsed.port,
@@ -222,6 +310,7 @@ const baseConfig = (
   unknownMutationThresholdMs: parsed.unknownMutationThresholdMs,
   alpaca,
   kafka: parsed.kafka,
+  featureFlags,
   nativeArrivalCapture: parsed.nativeArrivalCapture ?? false,
   nativeArrivalCaptureUntil: parsed.nativeArrivalCaptureUntil,
   nativeArrivalCaptureWindows: parsed.nativeArrivalCaptureWindows,
@@ -236,8 +325,9 @@ const loadedConfig = (
   execution: ExecutionPolicy,
   build: RuntimeBuildMetadata,
   alpaca: AlpacaRuntimeConfig,
+  featureFlags: FeatureFlagsRuntimeConfig,
 ): Result.Result<LoadedRuntimeConfig, RuntimeConfigResolutionFailure> => {
-  const common = baseConfig(parsed, execution, build, alpaca)
+  const common = baseConfig(parsed, execution, build, alpaca, featureFlags)
   return Result.succeed({
     ...common,
     runtimeMode: 'AutonomousService',
@@ -263,9 +353,11 @@ export const resolveRuntimeConfig = (
   if (Result.isFailure(postgresTls)) return Result.fail(postgresTls.failure)
   const nativeArrivalCapture = validateNativeArrivalCapture(parsed)
   if (Result.isFailure(nativeArrivalCapture)) return Result.fail(nativeArrivalCapture.failure)
+  const featureFlags = validateFeatureFlags(parsed)
+  if (Result.isFailure(featureFlags)) return Result.fail(featureFlags.failure)
   const build = runtimeBuildMetadata(parsed, input.embeddedBuildMetadata)
   if (Result.isFailure(build)) return Result.fail(build.failure)
-  return loadedConfig(parsed, execution.success, build.success, alpaca.success)
+  return loadedConfig(parsed, execution.success, build.success, alpaca.success, featureFlags.success)
 }
 
 export type { BrokerConnection }

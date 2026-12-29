@@ -63,7 +63,7 @@ import { codexRunSchema, type TengriCodexRun } from './codex-run'
 import { parseCodexThreadPage } from './codex-threads'
 import { readCodexHistory, MAX_HISTORY_PAGES, type CodexHistoryPage } from './codex-history'
 import { generatedImageContent } from './generated-image-content'
-import { TENGRI_UNARY_TIMEOUT_MS } from './limits'
+import { CODEX_LOGIN_READ_TIMEOUT_MS, TENGRI_UNARY_TIMEOUT_MS } from './limits'
 
 const LIFECYCLE_GRPC_DEADLINE_MS = 310_000
 const MAX_GRPC_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -662,7 +662,7 @@ export async function getCodexAccount(
   agentId: string,
   signal?: AbortSignal,
 ): Promise<TengriCodexAccount> {
-  const response = await unary<RawRecord>('getCodexAccount', { agentId }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+  const response = await unary<RawRecord>('getCodexAccount', { agentId }, identity, CODEX_LOGIN_READ_TIMEOUT_MS, signal)
   return {
     authenticated: Boolean(response.authenticated),
     email: stringValue(response.email),
@@ -676,7 +676,7 @@ export async function getCodexLogin(
   signal?: AbortSignal,
 ): Promise<TengriCodexLogin | null> {
   try {
-    const response = await unary<RawRecord>('getCodexLogin', { agentId }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+    const response = await unary<RawRecord>('getCodexLogin', { agentId }, identity, CODEX_LOGIN_READ_TIMEOUT_MS, signal)
     return normalizeCodexLogin(response)
   } catch (error) {
     if (error instanceof TengriUnavailableError && error.status === 404) return null
@@ -1374,6 +1374,12 @@ function callOptions(deadlineMs: number): grpc.CallOptions {
 }
 
 function mapGrpcError(error: grpc.ServiceError, methodName: string) {
+  if (
+    (methodName === 'getCodexAccount' || methodName === 'getCodexLogin') &&
+    error.code === grpc.status.DEADLINE_EXCEEDED
+  ) {
+    return new TengriUnavailableError('The Codex login check timed out.', 504)
+  }
   if (methodName === 'publishApp') {
     if (error.code === grpc.status.DEADLINE_EXCEEDED && error.details === 'Publication file transfer cancelled') {
       return new TengriUnavailableError('Saving the app files timed out. Refresh and try publishing again.', 504)

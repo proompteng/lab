@@ -58,11 +58,17 @@ import {
 } from '../db/protection-release'
 import { PostgresClientLive } from '../db/postgres-client'
 import { IntentStoreLive } from '../execution/intents/postgres'
-import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
+import {
+  retryWriterAcquisition,
+  WriterFence,
+  WriterFenceLive,
+  type WriterFenceService,
+} from '../execution/writer-fence'
 import { readProtectionRelease } from '../execution/protection-release'
 import { BrokerEnvironment } from '../broker/identity'
 import {
   coalescingDelayMs,
+  maximumOrderPageHints,
   type BrokerObservationPoll,
   type BrokerObservationRuntime,
 } from '../restate/restate-broker-observations'
@@ -79,6 +85,7 @@ import {
   projectBrokerTradeUpdate,
   type BrokerSourceProjectionReceipt,
 } from '../broker/trade-update-projection'
+import { parseUtcMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { ValkeyCache, ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
@@ -131,12 +138,56 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
   const cause = diagnosticData(failure, 'cause')
   if (!isNativeError(cause) || Object.getPrototypeOf(cause) !== ReconciliationError.prototype) return {}
   const detail = diagnosticData(cause, 'failure')
-  if (diagnosticData(detail, '_tag') !== 'Snapshot') return {}
+  const tag = diagnosticData(detail, '_tag')
+  if (tag === 'Pagination') {
+    const reason = diagnosticData(detail, 'reason')
+    if (
+      typeof reason === 'string' &&
+      [
+        'OrderPageTooLarge',
+        'OrderSubmittedAtMissing',
+        'OrderHistoryNotDescending',
+        'OrderTimestampCursorDidNotAdvance',
+        'DuplicateOrder',
+        'OrderCursorDidNotAdvance',
+        'FillPageTooLarge',
+        'DuplicateFill',
+        'FillCursorDidNotAdvance',
+        'InvalidFeeHistory',
+      ].includes(reason)
+    ) {
+      return { 'broker.snapshot_failure_reason': reason }
+    }
+    return {}
+  }
+  if (tag === 'Validation') {
+    const reason = diagnosticData(detail, 'reason')
+    if (
+      typeof reason === 'string' &&
+      [
+        'DuplicateIntentClientOrderId',
+        'DuplicateBrokerClientOrderId',
+        'UnexpectedOrderEvent',
+        'FillOrderMissing',
+        'UnexpectedAccountEvent',
+      ].includes(reason)
+    ) {
+      return { 'broker.snapshot_failure_reason': reason }
+    }
+    return {}
+  }
+  if (tag !== 'Snapshot') return {}
   const reason = diagnosticData(detail, 'reason')
   if (
     typeof reason !== 'string' ||
     ![
       'HistoryChanged',
+      'ActivityVersionChanged',
+      'FeeWitnessVersionChanged',
+      'FeeAuthorityMismatch',
+      'OpenOrderHistoryRejected',
+      'OpenProtectionChildTimeMismatch',
+      'OpenProtectionChildConflict',
       'FillActivitiesPending',
       'FillOrderMissing',
       'AccountBaselineMissing',
@@ -237,14 +288,20 @@ export const captureBrokerObservationWithActivity = (
     read: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
+    options?: {
+      readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+    },
   ) => Effect.Effect<ObservedBrokerSnapshot, BrokerReadError>,
   read: BrokerReadShape,
   ticket: BrokerObservationTicket,
   timeoutMs: number,
   sandboxActivity?: SandboxActivityBinding,
+  options?: {
+    readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+  },
 ): Effect.Effect<{ readonly snapshot: ObservedBrokerSnapshot; readonly activityEvidence?: string }, BrokerReadError> =>
   Effect.gen(function* () {
-    if (sandboxActivity === undefined) return { snapshot: yield* capture(read, ticket, timeoutMs) }
+    if (sandboxActivity === undefined) return { snapshot: yield* capture(read, ticket, timeoutMs, options) }
     const durableActivity = yield* sandboxActivity.state
     if (durableActivity._tag !== 'Ready') {
       return {
@@ -252,6 +309,7 @@ export const captureBrokerObservationWithActivity = (
           { ...read, retainedFeeWitnesses: sandboxActivity.retainedFeeWitnesses },
           ticket,
           timeoutMs,
+          options,
         ),
       }
     }
@@ -284,7 +342,7 @@ export const captureBrokerObservationWithActivity = (
           observedActivityEvidence = undefined
         }).pipe(Effect.andThen(read.fillActivities(query))),
     }
-    const snapshot = yield* capture(trackedRead, ticket, timeoutMs)
+    const snapshot = yield* capture(trackedRead, ticket, timeoutMs, options)
     return confirmedActivityReads > 0 && observedActivityEvidence !== undefined
       ? { snapshot, activityEvidence: observedActivityEvidence }
       : { snapshot }
@@ -304,6 +362,17 @@ export const settleCompletedBrokerObservationPoll = <R>(
       })
     }),
   )
+
+export const runSourceEventProjectionWithFenceRetry = <A, E, R>(
+  fence: WriterFenceService,
+  work: Effect.Effect<A, E, R>,
+) =>
+  retryWriterAcquisition(fence, work, {
+    stage: 'bayn.broker.source-event.contention-backoff',
+    // Bounded retry only before entering `work` on transient PostgreSQL writer-fence contention.
+    acquisitionDelaysMs: [25, 50, 100, 200, 400],
+    mapFenceError: (error) => error,
+  })
 
 export const acquireBrokerObservationRuntime = (
   plan: ApplicationPlan,
@@ -510,6 +579,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
             { signal },
           ),
+        isMutationRefreshCovered: (signal, snapshotHash) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isMutationRefreshCovered(snapshotHash)),
+            { signal },
+          ),
         isActivityEventCovered: (signal, snapshotHash, eventId, activityEvidence) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
@@ -534,68 +608,67 @@ export const acquireBrokerObservationRuntime = (
                 retain(receipt).pipe(Effect.tap((recorded) => observeBrokerSourceProjection(recorded, false)))
               const notification = yield* source.readNotification(eventId)
               const writerFence = yield* WriterFence
-              const prepared = yield* writerFence
-                .transaction(
-                  Effect.gen(function* () {
-                    if (yield* source.isNotificationCovered(notification.eventId))
-                      return yield* retain({
-                        _tag: 'CanonicallyCovered',
-                        eventId: notification.eventId,
-                        observedAt: notification.receivedAt,
-                      })
-                    if (
-                      notification._tag === 'TradeUpdate' &&
-                      !(yield* source.isSessionBoundaryCovered(notification.session.sessionId))
-                    )
-                      return yield* retain({
-                        _tag: 'ReconcileRequired',
-                        eventId: notification.eventId,
-                        observedAt: notification.receivedAt,
-                        reason: BrokerStreamReconciliationReason.SessionBoundary,
-                      })
-                    if (
-                      notification._tag === 'TradeUpdate' &&
-                      (yield* source.hasSessionProjectionGap(notification.session.sessionId))
-                    )
-                      return yield* retain({
-                        _tag: 'ReconcileRequired',
-                        eventId: notification.eventId,
-                        observedAt: notification.receivedAt,
-                        reason: BrokerStreamReconciliationReason.UnresolvedGap,
-                      })
-                    const bindings = yield* (yield* IntentBindingStore).bindings(plan.config.alpaca.expectedAccountId)
-                    let decision = projectBrokerTradeUpdate(notification, bindings)
-                    if (decision._tag === 'ProtectionBindingRequired') {
-                      const protectionOrder = yield* source.readProtectionOrder(
-                        decision.brokerOrderId,
-                        decision.clientOrderId,
-                      )
-                      if (protectionOrder !== undefined)
-                        decision = projectBrokerTradeUpdate(notification, bindings, protectionOrder)
-                    }
-                    if (decision._tag === 'ProtectionBindingRequired')
-                      return yield* retain({
-                        _tag: 'ReconcileRequired',
-                        eventId: notification.eventId,
-                        observedAt: notification.receivedAt,
-                        reason: decision.canWait
-                          ? BrokerStreamReconciliationReason.ProtectionBindingPending
-                          : BrokerStreamReconciliationReason.MissingIntent,
-                      })
-                    if (decision._tag === 'ReconcileRequired') return yield* retain(decision)
-                    const events = yield* BrokerEventStore
-                    const orderEventId = (yield* events.ingest(decision.order)).eventId
-                    const fill = decision.fill
+              const prepared = yield* runSourceEventProjectionWithFenceRetry(
+                writerFence,
+                Effect.gen(function* () {
+                  if (yield* source.isNotificationCovered(notification.eventId))
                     return yield* retain({
-                      _tag: 'Projected',
-                      eventId: decision.eventId,
-                      observedAt: decision.observedAt,
-                      orderEventId,
-                      ...(fill === undefined ? {} : { fillEventId: (yield* events.ingest(fill)).eventId }),
+                      _tag: 'CanonicallyCovered',
+                      eventId: notification.eventId,
+                      observedAt: notification.receivedAt,
                     })
-                  }),
-                )
-                .pipe(Effect.result)
+                  if (
+                    notification._tag === 'TradeUpdate' &&
+                    !(yield* source.isSessionBoundaryCovered(notification.session.sessionId))
+                  )
+                    return yield* retain({
+                      _tag: 'ReconcileRequired',
+                      eventId: notification.eventId,
+                      observedAt: notification.receivedAt,
+                      reason: BrokerStreamReconciliationReason.SessionBoundary,
+                    })
+                  if (
+                    notification._tag === 'TradeUpdate' &&
+                    (yield* source.hasSessionProjectionGap(notification.session.sessionId))
+                  )
+                    return yield* retain({
+                      _tag: 'ReconcileRequired',
+                      eventId: notification.eventId,
+                      observedAt: notification.receivedAt,
+                      reason: BrokerStreamReconciliationReason.UnresolvedGap,
+                    })
+                  const bindings = yield* (yield* IntentBindingStore).bindings(plan.config.alpaca.expectedAccountId)
+                  let decision = projectBrokerTradeUpdate(notification, bindings)
+                  if (decision._tag === 'ProtectionBindingRequired') {
+                    const protectionOrder = yield* source.readProtectionOrder(
+                      decision.brokerOrderId,
+                      decision.clientOrderId,
+                    )
+                    if (protectionOrder !== undefined)
+                      decision = projectBrokerTradeUpdate(notification, bindings, protectionOrder)
+                  }
+                  if (decision._tag === 'ProtectionBindingRequired')
+                    return yield* retain({
+                      _tag: 'ReconcileRequired',
+                      eventId: notification.eventId,
+                      observedAt: notification.receivedAt,
+                      reason: decision.canWait
+                        ? BrokerStreamReconciliationReason.ProtectionBindingPending
+                        : BrokerStreamReconciliationReason.MissingIntent,
+                    })
+                  if (decision._tag === 'ReconcileRequired') return yield* retain(decision)
+                  const events = yield* BrokerEventStore
+                  const orderEventId = (yield* events.ingest(decision.order)).eventId
+                  const fill = decision.fill
+                  return yield* retain({
+                    _tag: 'Projected',
+                    eventId: decision.eventId,
+                    observedAt: decision.observedAt,
+                    orderEventId,
+                    ...(fill === undefined ? {} : { fillEventId: (yield* events.ingest(fill)).eventId }),
+                  })
+                }),
+              ).pipe(Effect.result)
               if (Result.isFailure(prepared)) {
                 const failure = prepared.failure
                 if (
@@ -645,14 +718,16 @@ export const acquireBrokerObservationRuntime = (
               const elapsed = now - Date.parse(basis.acceptedAt)
               if (elapsed < 0) return yield* rejectProtectionProbe('clock-skew')
               if (elapsed >= config.maxAgeMs) return yield* rejectProtectionProbe('expired-acceptance')
-              if (now >= Date.parse(basis.trigger.commitDeadlineAt))
+              const requestedAtMs = parseUtcMillis(basis.command.requestedAt)
+              const commitDeadlineMs = parseUtcMillis(basis.trigger.commitDeadlineAt)
+              if (requestedAtMs === undefined || commitDeadlineMs === undefined || requestedAtMs >= commitDeadlineMs)
                 return yield* rejectProtectionProbe('commit-deadline')
               const persistence = yield* store
               const paidAtMs = yield* persistence.reserveProtectionRead(
                 basis.command,
                 claimId,
                 maximumReadMs,
-                basis.retainedIntent !== undefined,
+                basis.retainedIntents.length,
               )
               if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
               const brokerBackoff = yield* Ref.make(0)
@@ -708,23 +783,26 @@ export const acquireBrokerObservationRuntime = (
           const poll = Effect.gen(function* () {
             // The durable claim must precede HTTP and remain outside completed-work error recovery.
             const persistence = yield* store
-            // A new PAPER feed can confirm an already complete cursor after ownership changes. Give it
-            // one heartbeat before spending quota on full fill history. Never hold a claim while waiting.
+            // A healthy predecessor gives the new PAPER feed time to reconnect before its first
+            // heartbeat. Recheck freshness while waiting and never hold a claim or spend broker quota.
             if (reservation.handoff === true && sandboxActivity !== undefined) {
               const started = yield* Clock.currentTimeMillis
-              const deadline = started + Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
-              while (yield* persistence.activityHandoffPending) {
+              const heartbeatMs = Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
+              let status = yield* persistence.activityHandoffStatus
+              while (status === 'AwaitHeartbeat' || status === 'AwaitReconnect') {
                 const now = yield* Clock.currentTimeMillis
                 if (now < started)
                   return yield* observationUnavailable('Broker clock regressed during activity handoff')
+                const deadline = started + (status === 'AwaitReconnect' ? 2 * heartbeatMs : heartbeatMs)
                 const remaining = deadline - now
                 if (remaining <= 0) break
                 yield* Effect.sleep(Math.min(1_000, remaining))
+                status = yield* persistence.activityHandoffStatus
               }
-              yield* Effect.annotateCurrentSpan(
-                'broker.activity_handoff_wait_ms',
-                (yield* Clock.currentTimeMillis) - started,
-              )
+              yield* Effect.annotateCurrentSpan({
+                'broker.activity_handoff_wait_ms': (yield* Clock.currentTimeMillis) - started,
+                'broker.activity_handoff_status': status,
+              })
             }
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
@@ -808,6 +886,27 @@ export const acquireBrokerObservationRuntime = (
                   captureClock = yield* Clock.Clock
                   captureWindow = classifyQuarterHourWindow(yield* Clock.currentTimeMillis)
                   captureStartedNanos = captureClock.monotonicTimeNanosUnsafe()
+                  if (pages.orders.length === 0 && reservation.orderPageHints !== undefined) {
+                    pages.orders = reservation.orderPageHints
+                    yield* Effect.annotateCurrentSpan('broker.order_page.restored_hints', pages.orders.length).pipe(
+                      Effect.ignoreCause,
+                    )
+                  }
+                  const minimumBracketSlideRemainingMs = 8_000
+                  const canSlideHistory = (estimatedAdditionalReads: number): Effect.Effect<boolean, BrokerReadError> =>
+                    Effect.gen(function* () {
+                      const elapsedMs = Math.max(
+                        0,
+                        Number(captureClock!.monotonicTimeNanosUnsafe() - captureStartedNanos) / 1_000_000,
+                      )
+                      if (captureTimeoutMs - elapsedMs < minimumBracketSlideRemainingMs) return false
+                      if (!(yield* budget.canSpendAdditionalReads(estimatedAdditionalReads))) return false
+                      return yield* runStoreActivity((value) => value.isTicketUnfenced(ticket)).pipe(
+                        Effect.catchCause((cause) =>
+                          Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(false),
+                        ),
+                      )
+                    })
                   let sessionVerified = false
                   const capture = Effect.gen(function* () {
                     const broker = yield* Ref.get(brokerRuntimes)
@@ -824,6 +923,7 @@ export const acquireBrokerObservationRuntime = (
                             ticket,
                             captureTimeoutMs,
                             sandboxActivity,
+                            { canSlideHistory },
                           )
                         }).pipe(Effect.withParentSpan(parent), Effect.annotateLogs(annotations)),
                         { signal: captureSignal },
@@ -909,6 +1009,7 @@ export const acquireBrokerObservationRuntime = (
                     if (resetPool) yield* runPoolReset
                     if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
                     const diagnostics = brokerPollFailureAnnotations(failure)
+                    yield* Effect.annotateCurrentSpan(diagnostics).pipe(Effect.ignoreCause)
                     yield* Effect.logWarning('Broker observation poll failed').pipe(
                       Effect.annotateLogs({
                         'broker.operation': failure.operation,
@@ -971,6 +1072,7 @@ export const acquireBrokerObservationRuntime = (
                     _tag: 'Published',
                     snapshotHash,
                     observedAt: snapshot.observedAt,
+                    orderPageHints: pages.orders.slice(0, maximumOrderPageHints),
                     ...(activityEvidence === undefined ? {} : { activityEvidence }),
                     nextPollNotBeforeMs,
                   } as const

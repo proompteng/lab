@@ -106,11 +106,12 @@ test('one cohort publisher prepares all indexes without weakening terminal or di
 })
 
 test('native image jobs prepare only platform tags', () => {
-  expect(workflow.jobs['broker-feed-validation']).toEqual({
+  expect(workflow.jobs['broker-feed-validation']).toMatchObject({
     needs: 'changes',
     if: "needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'",
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
+  expect(workflow.jobs['broker-feed-validation'].concurrency?.['cancel-in-progress']).toBe(true)
   for (const member of imageJobs) {
     const image = workflow.jobs[member]
     expect(image.uses).toBe('./.github/workflows/nix-oci-build-common.yml')

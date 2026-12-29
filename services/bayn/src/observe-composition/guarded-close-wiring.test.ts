@@ -43,6 +43,12 @@ import {
 } from '../jev/v47-equity-policy'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
+import {
+  decodeExecutionDecisionDocument,
+  executionDecisionPlannerInput,
+  executionRiskState,
+  makeExecutionDecisionDocument,
+} from '../shadow-decision-contract'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makePersistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
 import { TargetPlanStatus } from '../target-planner/model'
@@ -537,6 +543,27 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
     expect(closed.document.bindings.executionMarketData?.schemaVersion).not.toBe(
       'bayn.reconciled-position-liquidation-binding.v1',
     )
+    const risk = closed.document.deltaRisk[0]
+    if (risk?.facts === undefined) throw new Error('Expected close risk facts')
+    expect(risk.facts.state.orders).toBe('PLANNER')
+    const plannerInput = executionDecisionPlannerInput(closed.document)
+    expect(plannerInput).toBeDefined()
+    const rehydrated = JSON.parse(JSON.stringify(closed.document))
+    const decoded = decodeExecutionDecisionDocument(rehydrated)
+    expect(Result.isSuccess(decoded)).toBe(true)
+    if (Result.isSuccess(decoded)) {
+      expect(decoded.success.contentHash).toBe(closed.document.contentHash)
+      expect(executionRiskState(decoded.success.deltaRisk[0]!.facts!.state, plannerInput)?.orders).toEqual(
+        plannerInput!.brokerState.orders,
+      )
+    }
+    const { contentHash: _hash, ...material } = closed.document
+    expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, plannerInput: undefined }))).toBe(true)
+    const tamperedRisk = {
+      ...risk,
+      facts: { ...risk.facts, state: { ...risk.facts.state, ordersObservedAt: '2026-08-18T16:00:00.002Z' } },
+    }
+    expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, deltaRisk: [tamperedRisk] }))).toBe(true)
   })
 
   test('adverseClosingQuotePrices directly rejects >20bp AMZN/MU stub quotes and accepts crypto unchanged', () => {

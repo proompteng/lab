@@ -47,6 +47,30 @@ async fn identity_is_verified_over_authenticated_grpc() {
 }
 
 #[tokio::test]
+async fn codex_account_reads_current_state_without_forcing_refresh() {
+    let fixture = TestServer::start(TestService {
+        codex_call: Some(std::sync::Arc::new(|request| {
+            let request = request.into_inner();
+            assert_eq!(request.method, "account/read");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request.params_json).unwrap(),
+                serde_json::json!({"refreshToken": false})
+            );
+            Ok(proto::CodexResult {
+                result_json: br#"{"account":null}"#.to_vec(),
+                event_sequence: 0,
+            })
+        })),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        fixture.guest.codex_account().await.unwrap(),
+        serde_json::json!({"account": null})
+    );
+}
+
+#[tokio::test]
 async fn grpc_identified_question_control_preserves_the_exact_payload() {
     let params = serde_json::json!({"threadId":"thread-1","approvalId":"process:17","clientUserMessageId":"11111111-1111-4111-8111-111111111111","response":{"answers":{"target":{"answers":["Staging"]}}}});
     let expected = params.clone();

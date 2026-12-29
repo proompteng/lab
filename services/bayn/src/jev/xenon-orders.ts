@@ -4,6 +4,7 @@ import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { equityClockSession } from '../equity-hours'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -21,6 +22,7 @@ import { JevContractError } from './contract'
 import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import type { JevProtocolMaterial } from './protocol'
+import { jevProtocolDescriptor } from './protocol-registry'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
@@ -33,6 +35,7 @@ import {
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import {
   evaluateTradeAnchoredEntryPrice,
+  TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
   type TradeAnchoredEntryDecision,
   type TradeAnchoredEntryPolicyV2,
@@ -41,6 +44,7 @@ import { trailing5sTradeBucketForSymbol } from './trading-signals'
 import {
   protectiveStopLimitSlippageBps,
   v58SafetyTakeProfitBps,
+  v59MarketableTightTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
@@ -50,6 +54,7 @@ import { originatingXenonDecisionMinute } from './xenon-signals'
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
 
 export {
+  v59MarketableTightTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
@@ -68,6 +73,24 @@ export interface XenonGraceAntiChaseDecision {
     | null
 }
 
+export const isXenonPaperParityV2Protocol = (protocol: { readonly schemaVersion: string }): boolean => {
+  const descriptor = jevProtocolDescriptor(protocol)
+  return descriptor?.capabilities.xenonExecutionParityV2 === true && descriptor.sandboxOnly === true
+}
+
+export const resolveXenonTradeAnchoredEntryPolicy = (
+  basePolicy: TradeAnchoredEntryPolicyV2,
+  protocol: { readonly schemaVersion: string },
+  featureFlags?: BaynFeatureFlags,
+): TradeAnchoredEntryPolicyV2 => {
+  if (featureFlags?.xenonTightQuoteUnclampedEntry !== true || !isXenonPaperParityV2Protocol(protocol)) {
+    return basePolicy
+  }
+  return basePolicy === v59XenonTradeAnchoredEntryPolicy
+    ? v59MarketableTightTradeAnchoredEntryPolicy
+    : Object.freeze({ ...basePolicy, clampTightQuoteToDisplayedTouch: false })
+}
+
 export interface XenonFundingOptions {
   readonly executionParityMode?: XenonExecutionParityMode
   readonly minute?: number
@@ -76,6 +99,7 @@ export interface XenonFundingOptions {
   readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
   readonly tradeAnchoredEntryPolicy?: TradeAnchoredEntryPolicyV2
   readonly graceAntiChaseMaxDriftBps?: number
+  readonly featureFlags?: BaynFeatureFlags
 }
 
 export type XenonFundingObservation = {
@@ -202,7 +226,7 @@ export const fundXenonEntry = (
     const equity = BigInt(account.equityMicros)
     const short = side === 'SHORT'
 
-    let entry: bigint
+    let entry: bigint | undefined
     let stopPriceMicros: bigint
     let stopLimitPriceMicros: bigint
     let target: bigint
@@ -234,7 +258,10 @@ export const fundXenonEntry = (
       target = bracket.safetyTakeProfitPriceMicros
       const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
       const requestedShares = order.notionalMicros / entry
+      const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
+      const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
       shares = requestedShares < availableShares ? requestedShares : availableShares
+      if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
       if (shares <= 0n || equity <= 0n) return null
       quantityAtoms = shares * quantityScale
       if (short) {
@@ -288,7 +315,9 @@ export const fundXenonEntry = (
       }
 
       const shortLiquidityGatePolicy = options?.shortLiquidityGatePolicy ?? defaultShortLiquidityGatePolicyV2
-      const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
+      const tradeAnchoredPolicy =
+        options?.tradeAnchoredEntryPolicy ??
+        resolveXenonTradeAnchoredEntryPolicy(v59XenonTradeAnchoredEntryPolicy, protocol, options?.featureFlags)
 
       const bracket = planXenonProtectiveBracket({
         symbol,
@@ -337,8 +366,15 @@ export const fundXenonEntry = (
         quote.bidSize > 0 &&
         quote.askSize > 0 &&
         (ask - bid) * 20_000n <= BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) * (ask + bid)
+      const tightFreshEntryQuoteConfirmed =
+        quoteFresh &&
+        bid > 0n &&
+        ask >= bid &&
+        quote.bidSize > 0 &&
+        quote.askSize > 0 &&
+        (ask - bid) * 20_000n <= BigInt(tradeAnchoredPolicy.baselineFlatSpreadCapBps) * (ask + bid)
 
-      let antiChaseReferenceMicros: bigint
+      let antiChaseReferenceMicros: bigint | undefined
       if (latestTrade !== undefined && tradeMicros !== undefined) {
         const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
         const decision = yield* Result.try({
@@ -371,14 +407,33 @@ export const fundXenonEntry = (
           catch: (cause) =>
             new JevContractError({ message: `Trade-anchored entry evaluation failed for ${symbol}`, cause }),
         })
-        if (!decision.admitted || decision.entryLimitPriceMicros === null || decision.anchorPriceMicros === null)
+        if (!decision.admitted || decision.entryLimitPriceMicros === null || decision.anchorPriceMicros === null) {
+          if (
+            short ||
+            decision.rejectionReason !== TradeAnchoredEntryRejectionReason.StaleTrade ||
+            !tightFreshEntryQuoteConfirmed ||
+            snapshot.manifest.feed !== tradeAnchoredPolicy.feed
+          ) {
+            return null
+          }
+        } else {
+          if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
+          entry = BigInt(decision.entryLimitPriceMicros)
+          antiChaseReferenceMicros =
+            tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
+              ? short
+                ? bid
+                : ask
+              : BigInt(decision.anchorPriceMicros)
+          tradeAnchoredEntryDecision = decision
+        }
+      }
+      if (entry === undefined || antiChaseReferenceMicros === undefined) {
+        if (
+          !(short ? tightFreshQuoteConfirmed : tightFreshEntryQuoteConfirmed) ||
+          snapshot.manifest.feed !== tradeAnchoredPolicy.feed
+        )
           return null
-        if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
-        entry = BigInt(decision.entryLimitPriceMicros)
-        antiChaseReferenceMicros = BigInt(decision.anchorPriceMicros)
-        tradeAnchoredEntryDecision = decision
-      } else {
-        if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
         const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
         const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
         if (short) {
@@ -429,7 +484,10 @@ export const fundXenonEntry = (
 
       const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
       const requestedShares = order.notionalMicros / entry
+      const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
+      const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
       shares = requestedShares < availableShares ? requestedShares : availableShares
+      if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
       if (shares <= 0n || equity <= 0n) return null
       quantityAtoms = shares * quantityScale
       if (short) {

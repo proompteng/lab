@@ -47,6 +47,14 @@ describe('src/db/jsonb-paths', () => {
       `"closure"."document" #> '{document,orderedIntentIds}'`,
       [],
     ])
+    expect(compile(jsonbText('closure.document', ClosureDocumentPaths.strategySchemaVersion))).toEqual([
+      `"closure"."document" #>> '{document,strategyDecision,schemaVersion}'`,
+      [],
+    ])
+    expect(compile(jsonbText('closure.document', ClosureDocumentPaths.strategyExitReason))).toEqual([
+      `"closure"."document" #>> '{document,strategyDecision,reason}'`,
+      [],
+    ])
     expect(compile(jsonbText('f.data', FeeDataJsonbPaths.coinDebitSymbol))).toEqual([
       `"f"."data" #>> '{coinDebit,symbol}'`,
       [],

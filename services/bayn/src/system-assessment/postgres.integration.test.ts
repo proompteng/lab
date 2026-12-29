@@ -3253,7 +3253,8 @@ postgres('PostgreSQL prospective system qualification', () => {
       return { registrationHash, registration: value }
     })
 
-  const activeEvaluation = async (retained = false) => {
+  const activeEvaluation = async (schema: 'current' | 'retained' | 'beforeQueueUpgrade' = 'current') => {
+    const retained = schema === 'retained'
     if (!retained) await restorePriorAdmission(206)
     const base = retainedRegistration(20, retained ? JevAcceptanceVersion.RetainedV3 : JevAcceptanceVersion.Current)
     const { opens, sessions } = activeEvaluationSessions(Date.parse(await runtime.runPromise(databaseNow)))
@@ -3263,7 +3264,8 @@ postgres('PostgreSQL prospective system qualification', () => {
         const saved = yield* insertPriorRegistration(value)
         if (!retained) {
           const sql = yield* PgClient.PgClient
-          yield* postgresMigrations
+          if (schema === 'beforeQueueUpgrade') yield* migratePostgresSchemaWhere((id) => id <= 267)
+          else yield* postgresMigrations
           yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${sql(role)}`
           yield* sql`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${sql(role)}`
         }
@@ -3489,6 +3491,11 @@ postgres('PostgreSQL prospective system qualification', () => {
         const burstBatchSize = 50
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            // Transaction counters isolate this connection from the other suites on the shard.
+            const registrationReads = sql`SELECT coalesce(idx_scan, 0) + seq_scan AS reads
+              FROM pg_stat_xact_all_tables WHERE relid = (SELECT reltoastrelid FROM pg_class
+                WHERE oid = 'public.system_qualification_registrations'::regclass)`
+            const before = yield* registrationReads
             for (let seeded = 0; seeded < burstRows; seeded += burstBatchSize) {
               const batchSize = Math.min(burstBatchSize, burstRows - seeded)
               yield* sql`INSERT INTO execution_controller_observations(controller_key, status)
@@ -3496,6 +3503,10 @@ postgres('PostgreSQL prospective system qualification', () => {
                 FROM execution_controller_status status, generate_series(1, ${batchSize}::integer)
                 WHERE controller_key = ${sha256('identity')}`
             }
+            expect(yield* registrationReads).toEqual(before)
+            // Positive control proves the registration actually has out-of-line storage.
+            yield* sql`SELECT payload_text::jsonb->'policies' FROM system_qualification_registrations`
+            expect(yield* registrationReads).not.toEqual(before)
           }),
         )
         expect(
@@ -3518,7 +3529,11 @@ postgres('PostgreSQL prospective system qualification', () => {
           END $function$`
         yield* sql`UPDATE execution_controller_status SET epoch = 5 WHERE controller_key = ${sha256('identity')}`
         expect(yield* sql`SELECT count(*)::integer AS count FROM witness_commit_checks`).toEqual([{ count: 0 }])
-        expect(yield* sql`SELECT count(*)::integer AS count FROM system_durable_observations`).toEqual([{ count: 3 }])
+        expect(yield* sql`SELECT * FROM system_pending_evidence`).toEqual([])
+        expect(
+          yield* sql`SELECT registration_hash, kind, source_hash, correct,
+          witnessed_at::text, witnessed_at >= source_at AS after_source FROM system_durable_observations ORDER BY kind`,
+        ).toEqual(observed)
       }),
     )
     const exactAt = new Date(opens + 50).toISOString()
@@ -3932,7 +3947,7 @@ postgres('PostgreSQL prospective system qualification', () => {
 
   test('migration queues existing active evaluation sources without inventing historical witness times', async () => {
     await restorePriorAdmission(156, 'owner')
-    const { account, opens, registered } = await activeEvaluation(true)
+    const { account, opens, registered } = await activeEvaluation('retained')
     const source = sha256('evidence retained before migration 157')
     await runtime.runPromise(
       Effect.gen(function* () {
@@ -3962,8 +3977,8 @@ postgres('PostgreSQL prospective system qualification', () => {
     )
   }, 15_000)
 
-  test('pending witnesses retain out-of-order commits and discard rolled-back or deferred-rejected sources', async () => {
-    const { account } = await activeEvaluation()
+  test('pending witnesses retain out-of-order commits across upgrade and discard rolled-back or deferred-rejected sources', async () => {
+    const { account } = await activeEvaluation('beforeQueueUpgrade')
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -3992,6 +4007,10 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* Deferred.await(entered).pipe(Effect.timeout('5 seconds'))
         yield* asApplication(insertReconciliation(later))
         expect(yield* sql`SELECT source_hash FROM system_pending_evidence`).toEqual([{ source_hash: later }])
+        const pending = yield* sql`SELECT * FROM system_pending_evidence`
+        // One writer is still in flight. Replacing the function must preserve both receipts.
+        yield* postgresMigrations
+        expect(yield* sql`SELECT * FROM system_pending_evidence`).toEqual(pending)
         for (const query of [
           sql`DELETE FROM system_pending_evidence`,
           sql`UPDATE system_pending_evidence SET correct = false`,

@@ -79,6 +79,7 @@ import {
   type MutationReconciliationCadenceState,
   type RecoveryFirstDecisionBuilder,
 } from './reconciliation-cache'
+import { retainPositionMarks } from './position-marks'
 import { makeTimedExitTracker } from './timed-exit-tracker'
 
 /** Projection health is checked after the pass; a later failure owns its continuation timing. */
@@ -140,7 +141,17 @@ export const makeRecoveryFirstCycleDriverEffect = (
           : Effect.void,
       ),
     )
-    const observeReconciliationFailure = (error: CycleRunnerError) => {
+    const latestBoundCloseAt = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }): string | undefined =>
+      unfinished?.cycles
+        .filter(mutationBound)
+        .reduce<string | undefined>(
+          (latest, candidate) =>
+            latest === undefined || candidate.window.executionCloseAt > latest
+              ? candidate.window.executionCloseAt
+              : latest,
+          undefined,
+        )
+    const observeReconciliationFailure = (error: CycleRunnerError, activeBoundCloseAt?: string) => {
       const pending = pendingBrokerReconciliation(error)
       if (pending !== undefined)
         return currentUtcInstant.pipe(
@@ -167,12 +178,15 @@ export const makeRecoveryFirstCycleDriverEffect = (
         const observedAt = yield* currentUtcInstant
         yield* timedExitTracker.logObservationMiss(observedAt, reconciliationMissReason(error))
         const closeAt = yield* Ref.get(postExitCloseAt)
-        const remaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
-        const missingPostExitCut = remaining > 0 && isMissingBrokerObservation(error)
-        if (missingPostExitCut) yield* Ref.set(cadence, {})
-        else if (closeAt !== undefined && remaining <= 0) yield* Ref.set(postExitCloseAt, undefined)
+        const postExitRemaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
+        if (closeAt !== undefined && postExitRemaining <= 0) yield* Ref.set(postExitCloseAt, undefined)
+        const boundRemaining =
+          activeBoundCloseAt === undefined ? 0 : Date.parse(activeBoundCloseAt) - Date.parse(observedAt)
+        const remaining = Math.max(postExitRemaining, boundRemaining)
+        const missingActiveCut = remaining > 0 && isMissingBrokerObservation(error)
+        if (missingActiveCut) yield* Ref.set(cadence, {})
         const observation = yield* observeMutationPass(startup, { outcome: 'FAILED', observedAt, error })
-        if (missingPostExitCut)
+        if (missingActiveCut)
           return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs, remaining) }
         // A busy lease failed before preparation began. Wake off the broker's polling cadence
         // and run the full preflight again, preserving the failure until that pass succeeds.
@@ -280,21 +294,47 @@ export const makeRecoveryFirstCycleDriverEffect = (
           )
           return {
             result: deferPostMutationReconciliation(result),
+            origin: result.protectionExitOrigin,
             nextDelayMs:
               result.brokerRefreshRequired === false
                 ? Math.max(1, Math.min(input.reconciliationIntervalMs, result.delayMs))
                 : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
-        return { result }
+        return { result, origin: undefined }
       }).pipe(
-        Effect.flatMap(({ result, nextDelayMs }) =>
+        Effect.flatMap(({ result, nextDelayMs, origin }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
-            Effect.map((observation) => ({
-              observation,
-              result,
-              ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
-            })),
+            Effect.map((observation) => {
+              const retainedObservation = retainPositionMarks(
+                origin !== undefined &&
+                  observation.result === 'SUCCESS' &&
+                  observation.protectionReleaseCycleId !== undefined &&
+                  origin.acceptedAt <= observation.observedAt
+                  ? { ...observation, protectionExitOrigin: origin }
+                  : observation,
+                timedWaits,
+              )
+              const mergedHeldAdmissionWait =
+                result.outcome === 'RECOVERED' &&
+                result.action === 'WAITING' &&
+                'maximumHoldCycleId' in result &&
+                result.maximumHoldCycleId !== undefined &&
+                retainedObservation.result === 'SUCCESS' &&
+                retainedObservation.positionMarks === undefined &&
+                retainedObservation.readiness?.availableAt !== undefined
+              const finalObservation = mergedHeldAdmissionWait
+                ? (() => {
+                    const { availableAt: _entryAvailableAt, ...readiness } = retainedObservation.readiness!
+                    return { ...retainedObservation, readiness }
+                  })()
+                : retainedObservation
+              return {
+                observation: finalObservation,
+                result,
+                ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
+              }
+            }),
           ),
         ),
       )
@@ -366,11 +406,12 @@ export const makeRecoveryFirstCycleDriverEffect = (
         reconcile,
         requirePreflight,
       )
-    const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) =>
-      Ref.set(preflightInterrupt, 'Preflight').pipe(
+    const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) => {
+      const boundCloseAt = latestBoundCloseAt(unfinished)
+      return Ref.set(preflightInterrupt, 'Preflight').pipe(
         Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
         Effect.matchEffect({
-          onFailure: observeReconciliationFailure,
+          onFailure: (error) => observeReconciliationFailure(error, boundCloseAt),
           onSuccess: (preflight) =>
             Ref.set(preflightInterrupt, 'Idle').pipe(
               Effect.andThen(advanceCycle(preflight, unfinished)),
@@ -384,6 +425,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
             ),
         }),
       )
+    }
     const runCycleAdvance = Effect.gen(function* () {
       yield* Ref.set(preflightInterrupt, 'Idle')
       // Preserve cancellationContinuation until confirmation succeeds so failures/timeouts retain lookup confirmation.
@@ -437,6 +479,25 @@ export const makeRecoveryFirstCycleDriverEffect = (
         if (Result.isFailure(accelerated)) return yield* observeCycleFailure(accelerated.failure)
         if (accelerated.success?._tag === 'PostMutationReconciliation')
           return yield* completeCycleAdvance(accelerated.success)
+        if (
+          accelerated.success?._tag === 'Wait' &&
+          accelerated.success.waitReason === 'CLOSE_QUOTE_PENDING' &&
+          releaseCycle !== undefined
+        ) {
+          const waitResult: CycleRunResult = {
+            outcome: 'RECOVERED',
+            action: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+            observedAt: accelerated.success.observedAt,
+            cycle: releaseCycle,
+          }
+          const advanced = yield* completeCycleAdvance(waitResult)
+          return capability._tag !== 'Mutation' ||
+            input.intradayMarketData === undefined ||
+            advanced.observation.result === 'FAILURE'
+            ? advanced
+            : yield* checkAdvancedMarketProjection(advanced, input.intradayMarketData.check, observeCycleFailure)
+        }
       }
       for (const candidate of unfinished?.cycles ?? []) {
         const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(

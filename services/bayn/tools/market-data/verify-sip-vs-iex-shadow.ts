@@ -147,11 +147,12 @@ const queries = {
     FORMAT JSONEachRow`,
 } as const
 
-const readArchive = (session: typeof ShadowSessionSchema.Type, timeout: Duration.Input = '20 minutes') =>
+// Loading one archive consumer must not implicitly enable another daily study.
+export const makeMarketArchiveReader = (prefix: 'BAYN_CLICKHOUSE' | 'BAYN_GAIN_CLICKHOUSE') =>
   Effect.gen(function* () {
-    const endpoint = yield* Config.Redacted('BAYN_CLICKHOUSE_URL')
-    const username = yield* Config.Redacted('BAYN_CLICKHOUSE_USERNAME')
-    const password = yield* Config.Redacted('BAYN_CLICKHOUSE_PASSWORD')
+    const endpoint = yield* Config.Redacted(`${prefix}_URL`)
+    const username = yield* Config.Redacted(`${prefix}_USERNAME`)
+    const password = yield* Config.Redacted(`${prefix}_PASSWORD`)
     const url = URL.parse(Redacted.value(endpoint))
     if (
       url === null ||
@@ -161,26 +162,39 @@ const readArchive = (session: typeof ShadowSessionSchema.Type, timeout: Duration
       url.search !== '' ||
       url.hash !== ''
     )
-      return yield* failure('BAYN_CLICKHOUSE_URL must be an HTTP(S) endpoint without user info, query or fragment')
+      return yield* failure(`${prefix}_URL must be an HTTP(S) endpoint without user info, query or fragment`)
+    return (
+      kind: keyof typeof queries | 'gain quotes',
+      params: { readonly query: string } & Readonly<Record<`param_${string}`, string>>,
+    ) =>
+      readOnlyHttp(
+        HttpClientRequest.get(url).pipe(
+          HttpClientRequest.setUrlParams(params),
+          HttpClientRequest.setHeaders({
+            'X-ClickHouse-User': Redacted.value(username),
+            'X-ClickHouse-Key': Redacted.value(password),
+          }),
+        ),
+        `ClickHouse ${kind}`,
+      ).pipe(redactHttpHeaders)
+  })
+
+const readArchive = (session: typeof ShadowSessionSchema.Type, timeout: Duration.Input = '20 minutes') =>
+  Effect.gen(function* () {
+    const read = yield* makeMarketArchiveReader('BAYN_CLICKHOUSE')
     const comparison = makeShadowComparison(session)
     const query = (kind: keyof typeof queries) => {
-      const request = HttpClientRequest.get(url).pipe(
-        HttpClientRequest.setUrlParams({
-          query: queries[kind],
-          param_open: session.openAt,
-          param_close: session.closeAt,
-          param_iexTopic: iexTopics[kind],
-          param_sipTopic: sipTopics[kind],
-        }),
-        HttpClientRequest.setHeaders({
-          'X-ClickHouse-User': Redacted.value(username),
-          'X-ClickHouse-Key': Redacted.value(password),
-        }),
-      )
+      const params = {
+        query: queries[kind],
+        param_open: session.openAt,
+        param_close: session.closeAt,
+        param_iexTopic: iexTopics[kind],
+        param_sipTopic: sipTopics[kind],
+      }
       const limit = kind === 'bars' ? maxBars : maxQuotes
       let count = 0
       return Effect.gen(function* () {
-        const response = yield* readOnlyHttp(request, `ClickHouse ${kind}`)
+        const response = yield* read(kind, params)
         yield* response.stream.pipe(
           Stream.mapError((cause) => failure(`ClickHouse ${kind}: HTTP body read failed`, cause._tag)),
           Stream.decodeText(),

@@ -229,7 +229,13 @@ test.each([
                 return statement
               if (query.includes('FROM jev_batch_plans AS plan'))
                 return Effect.succeed([
-                  { plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: persisted },
+                  {
+                    plan,
+                    plan_pg_sha256: 'a'.repeat(64),
+                    plan_tuple_version: '1:1:(0,1):1:0',
+                    plan_matches: false,
+                    result: persisted,
+                  },
                 ])
               if (query.includes('SELECT batch_id FROM jev_batch_plans'))
                 return Effect.succeed([{ batch_id: plan.batchId }])
@@ -241,7 +247,11 @@ test.each([
                     content_hash: scenario.sourceMatches ? plan.observationHash : 'f'.repeat(64),
                     payload: fixture.observation.payload,
                     ...(query.includes('observation_pg_sha256')
-                      ? { observation_pg_sha256: 'b'.repeat(64), seal_verified: false }
+                      ? {
+                          observation_pg_sha256: 'b'.repeat(64),
+                          observation_tuple_version: '2:2:(0,1):1:0',
+                          seal_verified: false,
+                        }
                       : {}),
                     ...(query.includes('AS matching_request_ids')
                       ? { matching_request_ids: requests.map((request) => request.requestId) }
@@ -353,6 +363,7 @@ test.each([
               return Effect.succeed([
                 {
                   observation_payload: scenario.source === 'stored' ? storedObservation : null,
+                  observation_tuple_matches: false,
                   batch_exists: admitted,
                 },
               ])
@@ -368,7 +379,17 @@ test.each([
                 Object.assign(quote, { ask_price: 999999 })
               }
               return Effect.succeed(
-                admitted ? [{ plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: null }] : [],
+                admitted
+                  ? [
+                      {
+                        plan,
+                        plan_pg_sha256: 'a'.repeat(64),
+                        plan_tuple_version: '1:1:(0,1):1:0',
+                        plan_matches: false,
+                        result: null,
+                      },
+                    ]
+                  : [],
               )
             }
             if (query.includes('AS matches')) {
@@ -493,6 +514,7 @@ test.each([
                     observation_payload: scenario.corrupt
                       ? { ...fixture.observation.payload, observedAt: plan.expiresAt }
                       : fixture.observation.payload,
+                    observation_tuple_matches: false,
                     batch_exists: scenario.batchExists,
                   },
                 ])
@@ -584,7 +606,15 @@ test('batch finalization binds its observation lookup to the indexed cycle and m
             if (query.includes('SELECT batch_id FROM jev_batch_plans'))
               return Effect.succeed([{ batch_id: plan.batchId }])
             if (query.includes('FROM jev_batch_plans AS plan'))
-              return Effect.succeed([{ plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: null }])
+              return Effect.succeed([
+                {
+                  plan,
+                  plan_pg_sha256: 'a'.repeat(64),
+                  plan_tuple_version: '1:1:(0,1):1:0',
+                  plan_matches: false,
+                  result: null,
+                },
+              ])
             if (query.includes('SELECT payload FROM intraday_candidate_observations'))
               return Effect.succeed([{ payload: fixture.observation.payload }])
             if (query.includes('AS matching_symbols'))
@@ -720,12 +750,21 @@ test('terminal settlement walks past a full page of unexpired batches', async ()
                   {
                     plan,
                     plan_pg_sha256: 'a'.repeat(64),
+                    plan_tuple_version: '1:1:(0,1):1:0',
                     plan_matches: false,
                     result: expiredReads > 1 ? expiredResult : null,
                   },
                 ])
               }
-              return Effect.succeed([{ plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: null }])
+              return Effect.succeed([
+                {
+                  plan,
+                  plan_pg_sha256: 'a'.repeat(64),
+                  plan_tuple_version: '1:1:(0,1):1:0',
+                  plan_matches: false,
+                  result: null,
+                },
+              ])
             }
             if (query.includes('SELECT batch_id FROM jev_batch_plans WHERE batch_id'))
               return Effect.succeed([{ batch_id: expiredPlan.batchId }])
@@ -850,6 +889,7 @@ test('terminal settlement carries bounded progress across passes and retries aft
                 {
                   plan,
                   plan_pg_sha256: 'a'.repeat(64),
+                  plan_tuple_version: '1:1:(0,1):1:0',
                   plan_matches: false,
                   result: batchId === expiredPlan.batchId && reads > 1 ? expiredResult : null,
                 },

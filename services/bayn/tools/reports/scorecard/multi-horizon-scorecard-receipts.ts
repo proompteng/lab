@@ -317,6 +317,7 @@ const XenonAttributionSummary = Schema.Struct({
     grossMinusModeled2027FeesMicros: money,
   }),
   jevFilter: Schema.NullOr(XenonJevFilterSummary),
+  // Legacy read-only fields retained so bayn-daily-scorecard.ts --intraday-dir still decodes retained audit receipts.
   p2SingleLegShadow: Schema.optionalKey(XenonP2SingleLegShadowSummary),
   realizedPairShadow: Schema.optionalKey(XenonRealizedPairShadowSummary),
   cancellations: Schema.Struct({
@@ -408,6 +409,13 @@ const AuditSession = Schema.Struct({
   date: Date,
   asOf: At,
   calendar: Schema.NullOr(Schema.Struct(calendar)),
+  strategyProtocolHashes: Schema.optionalKey(
+    Schema.NonEmptyArray(Sha256Schema).check(
+      Schema.makeFilter((hashes) => new Set(hashes).size === hashes.length, {
+        expected: 'unique strategy protocol hashes',
+      }),
+    ),
+  ),
   verdict: Schema.Enum(AuditVerdict),
   metrics: Schema.Struct(metrics),
   extraCostSensitivity: Schema.Struct({
@@ -636,29 +644,6 @@ export const SipReceipt = Schema.Struct({
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...feedReports, medianSpreadCompressionBps: bps })),
 })
 export type SipReceipt = typeof SipReceipt.Type
-
-export const ShadowChallengerSessionReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.shadow-challenger-session.v1'),
-  mode: Schema.Literal('shadow'),
-  grantsLiveCapitalAuthority: Schema.Literal(false),
-  challengerId: Id,
-  strategyName: Id,
-  protocolSchemaVersion: NullableId,
-  sessionDate: Date,
-  status: Schema.Literals(['MEASURED', 'NO_FILLS', 'INCOMPLETE']),
-  entries: Count,
-  fills: Count,
-  grossPnlMicros: money,
-  feesMicros: UnsignedMicros,
-  netPnlMicros: money,
-  tradedNotionalMicros: UnsignedMicros,
-  entryFillRate: bps,
-  entryVsSignalMedianBps: bps,
-  entryVsReferenceMedianBps: bps,
-  roundTrip: Distribution,
-  contentHash: Sha256Schema,
-})
-export type ShadowChallengerSessionReceipt = typeof ShadowChallengerSessionReceipt.Type
 
 export const QualificationFile = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-horizon-qualification-evidence.v1'),

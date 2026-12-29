@@ -8,8 +8,8 @@ Data panels (NOT globally unseen out-of-sample data):
   1. DEV_SIP_5M_2016_2023    (2016-01-04..2023-12-29, 2,012 sessions, standalone; development)
   2. DEV_SIP_1M_2024_2025    (2024-01-02..2025-12-31, 502 sessions, stacked + standalone; development)
   3. CHRON_TEST_SIP_1M_2026  (2026-01-02..2026-11-25, 227 sessions, causal warmup from 2025)
-  4. CHRON_TEST_IEX_1M_2026  (2026-08-24..2026-12-18, 82 scored sessions, ClickHouse IEX 1m)
-  5. CHRON_TEST_HFT_5S_2026  (2026-11-16..2026-12-18, 23 HFT-covered sessions excl. 2026-12-04)
+  4. CHRON_TEST_IEX_1M_2026  (2026-08-25..2026-12-18, 82 scored sessions, ClickHouse IEX 1m)
+  5. CHRON_TEST_HFT_5S_2026  (2026-11-16..2026-12-18, 23 scheduled sessions excl. 2026-12-04)
 
 Today's earlier study already examined Jan 2 to Dec 18, 2026, and Dec 21 workers studied
 overlapping SIP, IEX, and quote panels. Those 2026 dates serve strictly as a chronological
@@ -42,6 +42,7 @@ import numpy as np
 from scipy.stats import norm
 
 from bayn_research.jev.compound_stack_w2 import resolve_session_close_minutes
+from bayn_research.jev.exchange_sessions import _get_exchange_calendar
 from bayn_research.jev.hft_ofi_microstructure import (
     EXPECTED_COMPOUND_MANIFEST_SHA256,
     EXPECTED_HFT_MANIFEST_SHA256,
@@ -186,7 +187,7 @@ PRODUCTION_VS_MODEL_CONTRAST: dict[str, dict[str, str]] = {
         "model": (
             "1m panels enforce session-long post-stop cooldown but omit Jev vetoes, quote/spread/short-liquidity "
             "rejections, and portfolio risk halts (upper bound on turnover). HFT 5s enforces spread/limit/depth/"
-            "short-liquidity rejections (fillRate=0.24), reducing absolute fills."
+            "short-liquidity rejections. HFT quote hits include attempts on incomplete dates."
         ),
         "impact": (
             "Modeled 1m turnover multiplier (~2.1-2.4x vs A0) measures uncapped signal turnover; realized PAPER "
@@ -216,7 +217,8 @@ PRODUCTION_VS_MODEL_CONTRAST: dict[str, dict[str, str]] = {
             "safety take-profit."
         ),
         "model": (
-            "1m panels use next-bar open / preserved planner o.stop_price / bar-close exits with flat "
+            "1m and 5m bar panels size whole shares at signal close and fill at next open. Gaps can shift "
+            "executed notional from the target. 1m retains the planner stop and uses bar-close exits with flat "
             "0/2/3/5/10 bp/side friction. HFT 5s panel uses completed 5s quote crossing at +20s latency, 5bp max "
             "spread, 10bp collar, displayed IEX depth cap, and evaluate_short_liquidity_gate_v2, still omitting "
             "wide-IEX-spread trade-anchored recovery, graceMinutes=2 retries, equityShortIsEligible, and "
@@ -707,13 +709,11 @@ def load_hft_5s_panels_for_dates(
 ) -> tuple[
     dict[tuple[str, str], dict[int, HftQuoteBucket5s]],
     dict[tuple[str, str], dict[int, HftTradeBucket5s]],
-    set[str],
 ]:
     """Stream 5s quote and trade archives once, loading every bucket for ``symbols`` on ``target_dates``."""
     sym_set = frozenset(symbols)
     q_panels: dict[tuple[str, str], dict[int, HftQuoteBucket5s]] = defaultdict(dict)
     t_panels: dict[tuple[str, str], dict[int, HftTradeBucket5s]] = defaultdict(dict)
-    q_dates: set[str] = set()
 
     q_path = hft_dir / "hft_5s_quotes_ofi_20261111_20261218.tsv.gz"
     with gzip.open(q_path, "rt", encoding="utf-8") as fh:
@@ -733,7 +733,6 @@ def load_hft_5s_panels_for_dates(
             cols = line.rstrip("\n").split("\t")
             ts = cols[i_ts]
             d = ts[:10]
-            q_dates.add(d)
             if d not in target_dates:
                 continue
             sym = cols[i_sym]
@@ -790,7 +789,7 @@ def load_hft_5s_panels_for_dates(
                 bucket_start_iso=ts,
             )
 
-    return q_panels, t_panels, q_dates
+    return q_panels, t_panels
 
 
 def _select_hft_quote(
@@ -1027,6 +1026,12 @@ def replay_arm_1m(
     if not math.isfinite(equity_usd) or equity_usd <= 0:
         raise ValueError("Replay equity must be finite and positive")
     _validate_strictly_increasing_sessions(sessions)
+    if (q_panels is None) != (t_panels is None):
+        raise ValueError("HFT replay requires both quote and trade panels")
+    if scored_dates is not None:
+        missing = scored_dates.difference(s.date for s in sessions)
+        if missing:
+            raise ValueError(f"Missing scored sessions: {sorted(missing)}")
     if arm == "A3_ROLLING_COST_GATED" and counterfactual_p2_returns is None:
         cf_out = replay_arm_1m(
             sessions,
@@ -1083,6 +1088,15 @@ def replay_arm_1m(
         session_incomplete = index <= incomplete_through
         if is_scored and session_incomplete:
             rejections["missing-candidate-session" if missing_candidate else "missing-candidate-history"] += 1
+        # A missing archive is not evidence that all orders would have been rejected.
+        # Keep its date and its actual 1m history, but exclude its returns from comparisons.
+        if is_scored and q_panels is not None and t_panels is not None:
+            if any(not q_panels.get((sym, sess.date)) for sym in sym_names):
+                session_incomplete = True
+                rejections["missing-hft-quote-session"] += 1
+            if any(not t_panels.get((sym, sess.date)) for sym in sym_names):
+                session_incomplete = True
+                rejections["missing-hft-trade-session"] += 1
         open_ms = _session_open_utc_ms(sess.date) if use_hft else 0
         total_m = sess.total_minutes
         flatten_m = max(1, total_m - pol.hard_flat_before_close_minutes)
@@ -1148,8 +1162,13 @@ def replay_arm_1m(
                 v_sum += bq.volume
 
             # 1. Process exits on open positions.
+            decision_ms = open_ms + (m + 1) * 60_000
             for sym in list(open_pos.keys()):
                 pos = open_pos[sym]
+                if "release_ms" in pos:
+                    if decision_ms >= pos["release_ms"]:
+                        del open_pos[sym]
+                    continue
                 if m < pos["entry_min"]:
                     continue
                 b = sess.bars_by_sym.get(sym, {}).get(m)
@@ -1208,7 +1227,7 @@ def replay_arm_1m(
                         if stop_trigger_ms is not None:
                             ex_ms = stop_trigger_ms + HFT_LATENCY_MS
                         elif exit_reason in ("STOP", "TIME", "FLATTEN"):
-                            ex_ms = open_ms + (m + 1) * 60_000 + HFT_LATENCY_MS
+                            ex_ms = decision_ms + HFT_LATENCY_MS
                         else:
                             ex_ms = open_ms + m * 60_000 + HFT_LATENCY_MS
                         eq = _select_hft_quote(q_panels.get((sym, sess.date)), ex_ms, max_stale_ms=30_000)
@@ -1217,6 +1236,9 @@ def replay_arm_1m(
                             q_ex = (eq.last_bid_micros if side_s == 1 else eq.last_ask_micros) / 1_000_000.0
                             exit_px = q_ex
                             hft_exit_hits += 1
+                            # Post-close fills cannot fund this minute's decision.
+                            if ex_ms > decision_ms:
+                                pos["release_ms"] = ex_ms
                         else:
                             hft_unpriced_exits += 1
                             session_incomplete = True
@@ -1225,7 +1247,7 @@ def replay_arm_1m(
                             if eq is not None:
                                 reason = "hft-zero-exit-depth" if exit_depth < 1 else "hft-insufficient-exit-depth"
                             rejections[reason] += 1
-                            del open_pos[sym]
+                            pos["release_ms"] = math.inf
                             continue
                     sh = int(pos["shares"])
                     ent_n = pos["entry_px"] * sh
@@ -1268,7 +1290,8 @@ def replay_arm_1m(
                                 quote_filled=pos["quote_filled"],
                             )
                         )
-                    del open_pos[sym]
+                    if "release_ms" not in pos:
+                        del open_pos[sym]
 
             # 2. Check phase-close exit latch.
             if m == phase_close and open_pos:
@@ -1437,12 +1460,16 @@ def replay_arm_1m(
                 spread_bps: float | None = None
                 drift_bps: float | None = None
                 quote_filled = False
+                if not _is_valid_minute_bar(sig_b):
+                    if is_scored:
+                        rejections["hft-missing-signal-bar" if use_hft else "missing-signal-bar"] += 1
+                    if sleeve_tag == "P2_ROLLING":
+                        p2_complete = False
+                    if not use_hft:
+                        session_incomplete = True
+                    continue
+                limit_px = None
                 if use_hft and is_scored:
-                    if not _is_valid_minute_bar(sig_b):
-                        rejections["hft-missing-signal-bar"] += 1
-                        if sleeve_tag == "P2_ROLLING":
-                            p2_complete = False
-                        continue
                     hft_entry_attempts += 1
                     anchor_res = _check_hft_pre_submission_anchor(
                         sym=o.symbol,
@@ -1458,15 +1485,22 @@ def replay_arm_1m(
                         if sleeve_tag == "P2_ROLLING":
                             p2_complete = False
                         continue
-                    submitted_this_decision += 1
                     limit_px, requested = anchor_res
-                    nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                    if not _is_valid_minute_bar(nb):
-                        session_incomplete = True
-                        if sleeve_tag == "P2_ROLLING":
-                            p2_complete = False
-                        rejections["missing-next-open"] += 1
+                else:
+                    requested = int(o.notional_usd // sig_b.close)
+                    if requested < 1:
                         continue
+
+                submitted_this_decision += 1
+                nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
+                if not _is_valid_minute_bar(nb):
+                    session_incomplete = True
+                    if sleeve_tag == "P2_ROLLING":
+                        p2_complete = False
+                    if is_scored:
+                        rejections["missing-next-open"] += 1
+                    continue
+                if limit_px is not None:
                     res = _execute_hft_submitted_order(
                         sym=o.symbol,
                         side=o.side,
@@ -1496,19 +1530,8 @@ def replay_arm_1m(
                     if drift_bps is not None:
                         hft_drifts.append(drift_bps)
                 else:
-                    submitted_this_decision += 1
-                    nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                    if not _is_valid_minute_bar(nb):
-                        session_incomplete = True
-                        if sleeve_tag == "P2_ROLLING":
-                            p2_complete = False
-                        if is_scored:
-                            rejections["missing-next-open"] += 1
-                        continue
+                    sh = requested
                     ent_px = nb.open
-                    sh = int(o.notional_usd // ent_px)
-                    if sh < 1:
-                        continue
 
                 stop_px = o.stop_price
                 if (o.side == "LONG" and ent_px <= stop_px) or (o.side == "SHORT" and ent_px >= stop_px):
@@ -1712,7 +1735,9 @@ def replay_5m_standalone(
                     del open_pos[sym]
 
             sig_end = m + 5
-            if variant in ("noise_area_qqq", "noise_area_qqq_smh"):
+            noise_area = variant in ("noise_area_qqq", "noise_area_qqq_smh")
+            cands: list[tuple[str, float]] = []
+            if noise_area:
                 if (
                     not open_pos
                     and not entered_na
@@ -1735,26 +1760,7 @@ def replay_5m_standalone(
                         if side != 0:
                             entered_na = True
                             tsyms = ("QQQ",) if variant == "noise_area_qqq" else ("QQQ", "SMH")
-                            sess_leaders[tsyms[0]] += 1
-                            cap = 0.96 * equity_usd / float(len(tsyms))
-                            for sym in tsyms:
-                                if (sym, side) in stopped_sides:
-                                    continue
-                                nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
-                                if not _is_valid_minute_bar(nb):
-                                    session_incomplete = True
-                                    continue
-                                sh = int(cap // nb.open)
-                                if sh < 1:
-                                    continue
-                                open_pos[sym] = {
-                                    "dir": side,
-                                    "shares": sh,
-                                    "ent_px": nb.open,
-                                    "entry_m": sig_end,
-                                    "stop": nb.open * (1.0 - side * 0.015),
-                                    "max_ex": flatten_m - 5,
-                                }
+                            cands = [(sym, 0.96 * equity_usd / len(tsyms)) for sym in tsyms]
             else:
                 is_win = (
                     (sig_end == 180 and sig_end < flatten_m - 30)
@@ -1783,32 +1789,42 @@ def replay_5m_standalone(
                             if etfs:
                                 # Live signals.ts:1180 scales etfCapUsd * vsc.
                                 cands.append((etfs[0][1], 45_000.0 * vsc))
-                            if cands:
-                                sess_leaders[cands[0][0]] += 1
-                                budget = 0.96 * equity_usd
-                                used = 0.0
-                                for sym, cap in cands:
-                                    if (sym, side) in stopped_sides:
-                                        continue
-                                    n_u = min(cap, budget - used)
-                                    if n_u < 3_000.0:
-                                        continue
-                                    nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
-                                    if not _is_valid_minute_bar(nb):
-                                        session_incomplete = True
-                                        continue
-                                    sh = int(n_u // nb.open)
-                                    if sh < 1:
-                                        continue
-                                    used += sh * nb.open
-                                    open_pos[sym] = {
-                                        "dir": side,
-                                        "shares": sh,
-                                        "ent_px": nb.open,
-                                        "entry_m": sig_end,
-                                        "stop": nb.open * (1.0 - side * 0.015),
-                                        "max_ex": min(sig_end + 150, phase_close),
-                                    }
+
+            if not cands:
+                continue
+            sess_leaders[cands[0][0]] += 1
+            # Lock every leg before reading any next open. A gap or missing fill
+            # on one symbol must not change a sibling's order.
+            remaining = 0.96 * equity_usd
+            orders: list[tuple[str, int]] = []
+            for sym, cap in cands:
+                if (sym, side) in stopped_sides:
+                    continue
+                target = min(cap, remaining)
+                if not noise_area and target < 3_000.0:
+                    continue
+                signal = sess.bars_by_sym.get(sym, {}).get(m)
+                if not _is_valid_minute_bar(signal):
+                    session_incomplete = True
+                    continue
+                sh = int(target // signal.close)
+                if sh > 0:
+                    orders.append((sym, sh))
+                    remaining -= sh * signal.close
+
+            for sym, sh in orders:
+                nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
+                if not _is_valid_minute_bar(nb):
+                    session_incomplete = True
+                    continue
+                open_pos[sym] = {
+                    "dir": side,
+                    "shares": sh,
+                    "ent_px": nb.open,
+                    "entry_m": sig_end,
+                    "stop": nb.open * (1.0 - side * 0.015),
+                    "max_ex": flatten_m - 5 if noise_area else min(sig_end + 150, phase_close),
+                }
 
         if open_pos:
             session_incomplete = True
@@ -1884,19 +1900,18 @@ def circular_block_bootstrap_ci(
     block_len: int = BOOTSTRAP_BLOCK_LEN,
     n_draws: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
-) -> dict[str, float]:
-    """10,000-draw circular moving-block bootstrap 95% CI on mean daily PnL difference."""
+) -> dict[str, float] | None:
+    """A single circular block only rotates the same sample, so it cannot estimate uncertainty."""
     arr = np.asarray(diffs, dtype=float)
     n = len(arr)
-    if n == 0:
-        return {"mean": 0.0, "ci95Low": 0.0, "ci95High": 0.0, "pPositive": 0.0}
-    eff_bl = min(block_len, n)
-    n_blocks = math.ceil(n / eff_bl)
+    if n <= block_len:
+        return None
+    n_blocks = math.ceil(n / block_len)
     rng = np.random.default_rng(seed)
     starts = rng.integers(0, n, size=(n_draws, n_blocks))
-    offsets = np.arange(eff_bl)[None, None, :]
+    offsets = np.arange(block_len)[None, None, :]
     idx = (starts[:, :, None] + offsets) % n
-    idx_flat = idx.reshape(n_draws, n_blocks * eff_bl)[:, :n]
+    idx_flat = idx.reshape(n_draws, n_blocks * block_len)[:, :n]
     means = arr[idx_flat].mean(axis=1)
     lo, hi = np.percentile(means, [2.5, 97.5])
     return {
@@ -2200,6 +2215,19 @@ def compute_dec23_and_jev_breakeven(
     }
 
 
+def _incremental_vs_a0(diffs: Sequence[float]) -> dict[str, float | None]:
+    boot = circular_block_bootstrap_ci(diffs)
+    return {
+        "completePairedSessions": len(diffs),
+        "totalUsd": round(float(sum(diffs)), 2),
+        "meanDailyUsd": round(float(np.mean(diffs)), 2) if diffs else None,
+        "ci95LowUsd": round(boot["ci95Low"], 2) if boot else None,
+        "ci95HighUsd": round(boot["ci95High"], 2) if boot else None,
+        "pPositive": round(boot["pPositive"], 4) if boot else None,
+        "pairedBlockSignFlipP": round(paired_block_sign_flip_p(diffs), 4) if diffs else None,
+    }
+
+
 def summarize_panel(
     panel_name: str,
     sessions: Sequence[XenonSessionData],
@@ -2270,8 +2298,6 @@ def summarize_panel(
         paired_a0_dates = [d for d in a0.dates if d in a0_net3_by_date and d in dn3_by_date]
         inc3 = [dn3_by_date[d] - a0_net3_by_date[d] for d in paired_a0_dates]
         inc_vs_a2 = [dn3_by_date[d] - a2_net3_by_date[d] for d in a0.dates if d in a2_net3_by_date and d in dn3_by_date]
-        boot = circular_block_bootstrap_ci(inc3)
-        p_vs_a0 = paired_block_sign_flip_p(inc3) if arm != "A0_RETIRE_OFF" else 1.0
         p_vs_a2 = paired_block_sign_flip_p(inc_vs_a2) if arm != "A2_ROLLING_CURRENT" else 1.0
         turn_tot = sum(out.daily_turnover[d] for d in comp_dates)
         gross_tot = sum(out.daily_gross[d] for d in comp_dates)
@@ -2290,15 +2316,7 @@ def summarize_panel(
             "turnoverUsd": round(turn_tot, 2),
             "turnoverMultVsA0": round(paired_turn_out / paired_turn_a0, 3) if paired_turn_a0 > 0 else 0.0,
             "costSurface": cost_surface,
-            "incrementalVsA0At3bp": {
-                "completePairedSessions": len(inc3),
-                "totalUsd": round(float(sum(inc3)), 2),
-                "meanDailyUsd": round(boot["mean"], 2),
-                "ci95LowUsd": round(boot["ci95Low"], 2),
-                "ci95HighUsd": round(boot["ci95High"], 2),
-                "pPositive": round(boot["pPositive"], 4),
-                "pairedBlockSignFlipP": round(p_vs_a0, 4),
-            },
+            "incrementalVsA0At3bp": _incremental_vs_a0(inc3),
             "pairedVsA2BlockSignFlipP": round(p_vs_a2, 4),
             "dsrAt3bp": round(deflated_sharpe_ratio(dn3, n_trials=len(ARM_NAMES)), 4),
             "concentration": compute_concentration(out.trades, out.leader_counts),
@@ -2349,8 +2367,6 @@ def summarize_panel(
         s_turn = sum(s_out.daily_turnover[d] for d in s_comp)
         s_paired_turn = sum(s_out.daily_turnover[d] for d in s_paired)
         s_paired_a0_turn = sum(s_a0.daily_turnover[d] for d in s_paired)
-        s_boot = circular_block_bootstrap_ci(s_inc3)
-        s_p = paired_block_sign_flip_p(s_inc3) if s_arm != "A0_RETIRE_OFF" else 1.0
         single_order_cmp[s_arm] = {
             "trades": len(s_out.trades),
             "completeSessions": len(s_comp),
@@ -2360,13 +2376,7 @@ def summarize_panel(
             "netUsdAt5bp": round(float(sum(s_dn5)), 2),
             "turnoverUsd": round(s_turn, 2),
             "turnoverMultVsA0": round(s_paired_turn / s_paired_a0_turn, 3) if s_paired_a0_turn > 0 else 0.0,
-            "incrementalVsA0At3bp": {
-                "completePairedSessions": len(s_inc3),
-                "totalUsd": round(float(sum(s_inc3)), 2),
-                "ci95LowUsd": round(s_boot["ci95Low"], 2),
-                "ci95HighUsd": round(s_boot["ci95High"], 2),
-                "pairedBlockSignFlipP": round(s_p, 4),
-            },
+            "incrementalVsA0At3bp": _incremental_vs_a0(s_inc3),
             "concentration": compute_concentration(s_out.trades, s_out.leader_counts),
         }
 
@@ -2480,6 +2490,7 @@ def evaluate_challenger_gates(metrics: Mapping[str, Any]) -> tuple[str, dict[str
         for arm in ("A0_RETIRE_OFF", "A5_NOISE_AREA_QQQ_K15")
     )
 
+    sip_inc = test1["incrementalVsA0At3bp"]
     gates = {
         "zero_incomplete_sessions": zero_incomplete,
         "dev_inc_pos_3bp": dev1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
@@ -2488,8 +2499,8 @@ def evaluate_challenger_gates(metrics: Mapping[str, Any]) -> tuple[str, dict[str
         "test_sip_inc_pos_3bp": test1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
         "test_sip_inc_pos_5bp": test1["costSurface"]["5bp"]["netUsd"]
         > panels["CHRON_TEST_SIP_1M_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["5bp"]["netUsd"],
-        "test_sip_boot_ci_low_gt_0": test1["incrementalVsA0At3bp"]["ci95LowUsd"] > 0.0,
-        "test_sip_p_le_005": test1["incrementalVsA0At3bp"]["pairedBlockSignFlipP"] <= 0.05,
+        "test_sip_boot_ci_low_gt_0": sip_inc["ci95LowUsd"] is not None and sip_inc["ci95LowUsd"] > 0.0,
+        "test_sip_p_le_005": sip_inc["pairedBlockSignFlipP"] is not None and sip_inc["pairedBlockSignFlipP"] <= 0.05,
         "test_sip_dsr_ge_095": test1["dsrAt3bp"] >= 0.95,
         "test_sip_ex_top5_gt_a0": test1["costSurface"]["3bp"]["exTop5Usd"]
         > panels["CHRON_TEST_SIP_1M_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["3bp"]["exTop5Usd"],
@@ -2500,6 +2511,49 @@ def evaluate_challenger_gates(metrics: Mapping[str, Any]) -> tuple[str, dict[str
     }
     verdict = "PROMOTE_CANDIDATE_RESEARCH" if all(gates.values()) else "NO_PROMOTION"
     return verdict, gates
+
+
+def _hft_gap_counts(
+    sessions: Sequence[XenonSessionData],
+    scored_dates: frozenset[str],
+    q_panels: Mapping[tuple[str, str], Mapping[int, HftQuoteBucket5s]],
+    t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]],
+) -> dict[str, int]:
+    """Count bucket presence across all missing candidate minutes, independent of trade selection.
+
+    Quote endpoints do not bound intrabucket prices or establish that a stop did not trade.
+    Never use this diagnostic to replace a missing bar.
+    """
+    gaps = no_quotes = partial_quotes = no_trades = full_trades = 0
+    for sess in sessions:
+        if sess.date not in scored_dates:
+            continue
+        open_ms = _session_open_utc_ms(sess.date)
+        for sym in XENON_CANDIDATE_SYMBOLS:
+            bars = sess.bars_by_sym.get(sym, {})
+            quotes = q_panels.get((sym, sess.date), {})
+            trades = t_panels.get((sym, sess.date), {})
+            for minute in range(sess.total_minutes):
+                if _is_valid_minute_bar(bars.get(minute)):
+                    continue
+                gaps += 1
+                start = open_ms + minute * 60_000
+                buckets = range(start, start + 60_000, 5_000)
+                nq = sum(t in quotes for t in buckets)
+                nt = sum(t in trades for t in buckets)
+                no_quotes += nq == 0
+                partial_quotes += 0 < nq < len(buckets)
+                no_trades += nt == 0
+                full_trades += nt == len(buckets)
+    return {
+        "missingOrInvalidCandidateMinutes": gaps,
+        "zeroQuoteBuckets": no_quotes,
+        "partialQuoteBuckets": partial_quotes,
+        "all12QuoteBuckets": gaps - no_quotes - partial_quotes,
+        "zeroTradeBuckets": no_trades,
+        "partialTradeBuckets": gaps - no_trades - full_trades,
+        "all12TradeBuckets": full_trades,
+    }
 
 
 def run_full_study(
@@ -2542,23 +2596,26 @@ def run_full_study(
         run_loso=True,
     )
 
-    # Panel 4: Chronological test split 2026 IEX 1m (ClickHouse)
+    # Use the original exchange sessions, independent of which archive rows survived.
+    # The pinned IEX capture began partway through Aug 24, without a regular open.
+    iex_dates = frozenset(
+        d.date().isoformat() for d in _get_exchange_calendar().sessions_in_range("2026-08-25", "2026-12-18")
+    )
     rth_bars, _pre, _prev_c, _vwap = load_iex_bars(iex_1m_path)
-    all_iex_dates = sorted({d for (_s, d) in rth_bars})
-    close_mins_iex = resolve_session_close_minutes(all_iex_dates)
+    close_mins_iex = resolve_session_close_minutes(sorted(iex_dates))
     iex_sessions = build_xenon_sessions_from_rth_bars(rth_bars, close_mins_iex)
-    iex_1m_panel = summarize_panel("CHRON_TEST_IEX_1M_2026", iex_sessions, equity_usd=equity_usd, run_loso=False)
+    iex_1m_panel = summarize_panel(
+        "CHRON_TEST_IEX_1M_2026", iex_sessions, scored_dates=iex_dates, equity_usd=equity_usd, run_loso=False
+    )
     iex_leader_audit = compute_rank_semis_leader_audit(iex_sessions, equity_usd=equity_usd)
 
     # Panel 5: Chronological test split 2026 HFT 5s quote-crossing (23 sessions excl. 2026-12-04)
-    hft_candidate_dates = [d for d in all_iex_dates if d >= "2026-11-16" and d != HFT_MISSING_QUOTE_DATE]
-    hft_scored = frozenset(hft_candidate_dates)
-    q_panels, t_panels, q_dates = load_hft_5s_panels_for_dates(hft_dir, XENON_CANDIDATE_SYMBOLS, hft_scored)
-    hft_active_dates = frozenset(d for d in hft_candidate_dates if d in q_dates)
+    hft_scored = frozenset(d for d in iex_dates if d >= "2026-11-16" and d != HFT_MISSING_QUOTE_DATE)
+    q_panels, t_panels = load_hft_5s_panels_for_dates(hft_dir, XENON_CANDIDATE_SYMBOLS, hft_scored)
     hft_5s_panel = summarize_panel(
         "CHRON_TEST_HFT_5S_2026",
         iex_sessions,
-        scored_dates=hft_active_dates,
+        scored_dates=hft_scored,
         equity_usd=equity_usd,
         q_panels=q_panels,
         t_panels=t_panels,
@@ -2566,9 +2623,10 @@ def run_full_study(
     )
 
     metrics: dict[str, Any] = {
-        "schemaVersion": "bayn.rolling-xenon-economics.v2",
+        "schemaVersion": "bayn.rolling-xenon-economics.v3",
         "studyDate": "2026-12-24",
         "vaultDigests": digests,
+        "hftMissingBarBucketCounts": _hft_gap_counts(iex_sessions, hft_scored, q_panels, t_panels),
         "dataSplitDisclosure": (
             "Today's earlier study already examined Jan 2 to Dec 18, 2026, and Dec 21 workers studied "
             "overlapping SIP, IEX, and quote panels. The 2026 panels are a chronological test split within "
@@ -2636,6 +2694,14 @@ def run_full_study(
     return metrics, proof
 
 
+def _render_increment(inc: Mapping[str, Any]) -> str:
+    n = inc["completePairedSessions"]
+    if not n:
+        return "paired=0 inc=unavailable"
+    ci = "unavailable" if inc["ci95LowUsd"] is None else f"[{inc['ci95LowUsd']:+.1f},{inc['ci95HighUsd']:+.1f}]"
+    return f"paired={n} inc=${inc['totalUsd']:+9,.2f} CI/day={ci} p={inc['pairedBlockSignFlipP']:.4f}"
+
+
 def _render_proof(metrics: Mapping[str, Any]) -> str:
     lines: list[str] = [
         "=== ROLLING XENON INDEPENDENT ECONOMIC INVESTIGATION ===",
@@ -2651,6 +2717,9 @@ def _render_proof(metrics: Mapping[str, Any]) -> str:
         lines.append(f"  {k}: {row['impact']}")
     lines.extend(
         [
+            "",
+            "--- HFT missing 1m candidate bars (bucket presence only, no substituted prices) ---",
+            json.dumps(metrics["hftMissingBarBucketCounts"], sort_keys=True),
             "",
             "--- IEX 2026 RANKSEMIS LEADER AUDIT ---",
             json.dumps(metrics["iexRankSemisLeaderAudit"], sort_keys=True),
@@ -2677,15 +2746,14 @@ def _render_proof(metrics: Mapping[str, Any]) -> str:
             if "hftExecution" in row:
                 he = row["hftExecution"]
                 hft_str = (
-                    f" | fill={he['fillRate']:.2f} unpriced={he['unpricedExits']}"
+                    f" | quoteHitsAll={he['entryQuoteHits']}/{he['entryAttempts']} unpriced={he['unpricedExits']}"
                     f" medSpd={he['medianSpreadBps']}bp drift={he['meanDelayDriftBps']}bp"
                 )
             inc_sess_str = f" incSess={row['incompleteSessionsCount']}" if row["incompleteSessionsCount"] else ""
-            ci_str = f"CI=[{inc['ci95LowUsd']:+.1f},{inc['ci95HighUsd']:+.1f}] p={inc['pairedBlockSignFlipP']:.4f}"
             lines.append(
                 f"  {arm:26s} | tr={row['trades']:4d} | g=${row['grossUsd']:+9,.2f} | 0bp=${c0['netUsd']:+9,.2f}"
                 f" | 3bp=${c3['netUsd']:+9,.2f} (SR={c3['sharpe']:+.2f}) | 5bp=${c5['netUsd']:+9,.2f}"
-                f" | inc=${inc['totalUsd']:+9,.2f} {ci_str}"
+                f" | {_render_increment(inc)}"
                 f" | DSR={row['dsrAt3bp']:.3f} | T={row['turnoverMultVsA0']:.2f}x{inc_sess_str}{hft_str}"
             )
         lines.append("  [single-order-per-decision matched comparison]")
@@ -2694,8 +2762,7 @@ def _render_proof(metrics: Mapping[str, Any]) -> str:
             lines.append(
                 f"    {s_arm:24s} | tr={s_row['trades']:4d} | g=${s_row['grossUsd']:+9,.2f}"
                 f" | 3bp=${s_row['netUsdAt3bp']:+9,.2f} | 5bp=${s_row['netUsdAt5bp']:+9,.2f}"
-                f" | inc=${s_inc['totalUsd']:+9,.2f} CI=[{s_inc['ci95LowUsd']:+.1f},{s_inc['ci95HighUsd']:+.1f}]"
-                f" p={s_inc['pairedBlockSignFlipP']:.4f} | T={s_row['turnoverMultVsA0']:.2f}x"
+                f" | {_render_increment(s_inc)} | T={s_row['turnoverMultVsA0']:.2f}x"
                 f" | incSess={s_row['incompleteSessionsCount']}"
             )
     lines.append("")

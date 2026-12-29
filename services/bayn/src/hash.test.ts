@@ -3,10 +3,12 @@ import { DateTime, Result } from 'effect'
 import fc from 'fast-check'
 
 import {
+  attachVerifiedFrozenCanonicalBytes,
   canonicalHashV1Result,
   canonicalJsonV1Result,
   canonicalJsonEqualV1,
   canonicalJsonWithHashV1Result,
+  canonicalUtf8BytesV1Result,
   renderCanonicalJsonFailure,
   sha256,
   stableU128,
@@ -844,5 +846,36 @@ describe('canonical hashing', () => {
       expect(hash).toBe(sha256(body))
       expect(hash).toBe(Result.getOrThrow(canonicalHashV1Result(candidate)))
     }
+  })
+
+  test('canonicalUtf8BytesV1Result returns defensive copies and attachVerifiedFrozenCanonicalBytes enforces immutability and digest parity', () => {
+    const frozen = freezeEvidence({ symbol: 'NVDA', price: 135.25, nested: { ok: true } })
+    const expectedHash = Result.getOrThrow(canonicalHashV1Result(frozen))
+    const firstBytes = Result.getOrThrow(canonicalUtf8BytesV1Result(frozen))
+    const expectedBytes = Uint8Array.from(firstBytes)
+
+    // Mutating returned bytes must not corrupt cached bytes or subsequent hashes.
+    firstBytes[0] = firstBytes[0]! ^ 0xff
+    const secondBytes = Result.getOrThrow(canonicalUtf8BytesV1Result(frozen))
+    expect(secondBytes).toEqual(expectedBytes)
+    expect(sha256(secondBytes)).toBe(expectedHash)
+    expect(Result.getOrThrow(canonicalHashV1Result(frozen))).toBe(expectedHash)
+
+    // Unfrozen objects and proxies are rejected.
+    expect(attachVerifiedFrozenCanonicalBytes({ a: 1 }, expectedBytes, expectedHash)).toBe(false)
+    expect(
+      attachVerifiedFrozenCanonicalBytes(new Proxy(freezeEvidence({ a: 1 }), {}), expectedBytes, expectedHash),
+    ).toBe(false)
+
+    // Digest mismatch is rejected at the hash boundary.
+    const target = freezeEvidence({ symbol: 'NVDA', price: 135.25, nested: { ok: true } })
+    expect(attachVerifiedFrozenCanonicalBytes(target, expectedBytes, '0'.repeat(64))).toBe(false)
+
+    // Mutating caller buffer after successful attach must not corrupt cached bytes.
+    const callerBuffer = Uint8Array.from(expectedBytes)
+    expect(attachVerifiedFrozenCanonicalBytes(target, callerBuffer, expectedHash)).toBe(true)
+    callerBuffer[0] = callerBuffer[0]! ^ 0xff
+    expect(Result.getOrThrow(canonicalUtf8BytesV1Result(target))).toEqual(expectedBytes)
+    expect(Result.getOrThrow(canonicalHashV1Result(target))).toBe(expectedHash)
   })
 })

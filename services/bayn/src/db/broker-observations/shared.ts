@@ -108,6 +108,10 @@ export const availableProjection = (ctx: BrokerObservationStoreContext, intentId
           SELECT 1 FROM native_protection_cancel_commands
           WHERE account_id = ${accountId} AND requested_at >= poll_started_at
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_receipts
+          WHERE account_id = ${accountId} AND observed_at >= poll_started_at
+        )
         AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
           AND observed_at > completed_at)
         AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}

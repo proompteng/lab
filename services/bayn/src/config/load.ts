@@ -102,6 +102,28 @@ const presentRuntimeConfigFailure = (failure: RuntimeConfigResolutionFailure): R
         operation: 'provenance',
         message: 'invalid build provenance: configured strategy parameter hash does not match embedded build metadata',
       }
+    case 'FeatureFlagsUrlRequired':
+      return {
+        operation: 'feature-flags',
+        message: 'feature flags require BAYN_FEATURE_FLAGS_URL when BAYN_FEATURE_FLAGS_ENABLED=true',
+      }
+    case 'InvalidFeatureFlagsUrl':
+      return {
+        operation: 'feature-flags',
+        message:
+          failure.reason === 'CREDENTIALS_FORBIDDEN'
+            ? 'feature flags URL must not embed credentials'
+            : failure.reason === 'HTTP_OR_HTTPS_REQUIRED'
+              ? 'feature flags URL must use the http: or https: scheme'
+              : failure.reason === 'QUERY_OR_HASH_FORBIDDEN'
+                ? 'feature flags URL must not include a query string or fragment'
+                : 'feature flags URL must be a valid http(s) URL',
+      }
+    case 'InvalidFeatureFlagsConfiguration':
+      return {
+        operation: 'feature-flags',
+        message: failure.message,
+      }
   }
 }
 

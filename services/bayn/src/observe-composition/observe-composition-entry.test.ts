@@ -243,12 +243,11 @@ describe('OBSERVE runtime composition — entry and startup', () => {
     const bounded = await executionLifecycleFixture((policy) => ({ ...policy, [limit]: cap }))
     expect(bounded.document.dispatchable).toBe(true)
     expect(bounded.risk.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
+    expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
+    expect(BigInt(bounded.risk.notionalLimitMicros)).toBeLessThanOrEqual(BigInt(cap))
     if (limit === 'maxOrderNotionalMicros') {
       expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThan(BigInt(baseline.intent.quantityAtoms))
-      expect(BigInt(bounded.risk.notionalLimitMicros)).toBeLessThanOrEqual(BigInt(cap))
-    } else {
-      expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
-      expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
     }
   })
 
@@ -2012,4 +2011,63 @@ test('entry basket failure immediately cancels remaining resting Pending sibling
     observedAt,
   })
   expect(restrictions).toHaveLength(1)
+})
+
+test('rejects an entry pricing quote whose remaining TTL is below execution headroom', async () => {
+  const fixture = await executionLifecycleFixture()
+  const buildWithAge = async (pricingQuoteAgeMs: number) => {
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(evaluatedAt))
+        return yield* buildMutationShadowCycleDecision({
+          authorityGenerationHash: generationHash,
+          cycle,
+          executionModel: fixture.preparation.executionModel,
+          policy: fixture.policy,
+          strategy: fixtureRuntime,
+          reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
+          intradayMarketData: {
+            ...fixture.input.intradayMarketData,
+            loadSnapshot: (query) =>
+              Effect.gen(function* () {
+                const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+                if (query.purpose !== IntradaySnapshotPurpose.EntryPricing) return snapshot
+                const agedAt = new Date(Date.parse(query.observedAt) - pricingQuoteAgeMs).toISOString()
+                return streamingFixtureFromRaw(
+                  {
+                    ...snapshot,
+                    quotes: snapshot.quotes.map((quote) =>
+                      quote.symbol === 'NVDA' ? { ...quote, eventAt: agedAt, ingestedAt: agedAt } : quote,
+                    ),
+                  },
+                  query,
+                ).snapshot
+              }),
+          },
+        })
+      }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+    )
+    return exit
+  }
+
+  // Reproduces Dec 24 TSLA #2: 8,998ms old quote leaves only 1,002ms (< 2,000ms) TTL.
+  const staleExit = await buildWithAge(8_998)
+  expect(Exit.isFailure(staleExit)).toBe(true)
+  if (Exit.isSuccess(staleExit)) throw new Error('stale entry quote must not be admitted')
+  expect(Option.getOrThrow(Cause.findErrorOption(staleExit.cause))).toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: {
+      reason: DecisionReadinessReason.SnapshotStale,
+      message: expect.stringContaining('insufficient remaining TTL headroom'),
+    },
+  })
+
+  // Just below the boundary: 8,001ms old quote leaves 1,999ms (< 2,000ms) headroom and is rejected.
+  const boundaryStaleExit = await buildWithAge(8_001)
+  expect(Exit.isFailure(boundaryStaleExit)).toBe(true)
+  if (Exit.isSuccess(boundaryStaleExit)) throw new Error('quote below 2,000ms TTL headroom must not be admitted')
+
+  // Exactly at the boundary: 8,000ms old quote leaves 2,000ms (>= 2,000ms) headroom and is admitted.
+  const freshExit = await buildWithAge(8_000)
+  expect(Exit.isSuccess(freshExit)).toBe(true)
 })

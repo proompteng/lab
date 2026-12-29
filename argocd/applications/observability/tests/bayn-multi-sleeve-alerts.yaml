@@ -21,11 +21,12 @@ tests:
               team: trading
               severity: critical
               notify: email
-            exp_annotations: &burst_annotations
-              summary: Bayn execution controller is repeatedly failing a stage
-              description: A cycle pass, broker reconciliation stage, or liquidation snapshot read recorded an estimated four or more failures or interruptions per three minutes for one minute. Compare the stage rates, controller observations and corresponding worker logs before intervening.
-              runbook_url: docs/runbooks/bayn-cycle-operations.md
-              dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
+            exp_annotations:
+              summary: &burst_summary Bayn execution controller is repeatedly failing a stage
+              email_title: &burst_email_title Bayn broker snapshot errors
+              description: &burst_description For at least one minute, a stage registered an estimated four or more errors or interruptions in a rolling three-minute window. Check the controller trace and verify current broker positions and orders before intervening.
+              runbook_url: &burst_runbook_url docs/runbooks/bayn-cycle-operations.md
+              dashboard_url: &burst_dashboard_url https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
       - eval_time: 8m
         alertname: BaynExecutionControllerErrorBurst
         exp_alerts: []
@@ -45,7 +46,12 @@ tests:
         alertname: BaynExecutionControllerErrorBurst
         exp_alerts:
           - exp_labels: *burst_labels
-            exp_annotations: *burst_annotations
+            exp_annotations:
+              summary: *burst_summary
+              runbook_url: *burst_runbook_url
+              dashboard_url: *burst_dashboard_url
+              description: *burst_description
+              email_title: Bayn close quote errors
 
   - name: repeated cycle-pass interruptions across workers keep one alert identity
     interval: 30s
@@ -59,7 +65,68 @@ tests:
         alertname: BaynExecutionControllerErrorBurst
         exp_alerts:
           - exp_labels: *burst_labels
-            exp_annotations: *burst_annotations
+            exp_annotations:
+              summary: *burst_summary
+              runbook_url: *burst_runbook_url
+              dashboard_url: *burst_dashboard_url
+              description: *burst_description
+              email_title: Bayn cycle pass errors
+
+  - name: reconciliation persistence errors outrank a lower concurrent cycle pass failure rate
+    interval: 30s
+    input_series:
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.reconciliation.persist",outcome="failed"}
+        values: '0+5x12'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="failed"}
+        values: '0+2x12'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts:
+          - exp_labels: *burst_labels
+            exp_annotations:
+              summary: *burst_summary
+              runbook_url: *burst_runbook_url
+              dashboard_url: *burst_dashboard_url
+              description: *burst_description
+              email_title: Bayn reconciliation write errors
+
+  - name: snapshot rejection with stale reconciliation identifies the failure despite stale position data
+    interval: 30s
+    input_series:
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.reconciliation.broker-snapshot",outcome="failed"}
+        values: '0+10x12'
+      - series: bayn_broker_observation_captures_total{namespace="bayn",service="bayn-execution-controller",operation="preflight",failure_reason="snapshot_rejected",outcome="capture_failed"}
+        values: '0+1x12'
+      - series: bayn_broker_observation_captures_total{namespace="other",service="bayn-execution-controller",operation="orders",failure_reason="transport",outcome="capture_failed"}
+        values: '0+5x12'
+      - series: bayn_broker_observation_captures_total{namespace="bayn",service="bayn-execution-controller",operation="orders",failure_reason="transport",outcome="capture_failed"}
+        values: '8+0x12'
+      - series: bayn_reconciliation_age_seconds{namespace="bayn",service="bayn",pod="a"}
+        values: '0+30x12'
+      - series: bayn_reconciliation_stale_threshold_seconds{namespace="bayn",service="bayn",pod="a"}
+        values: '120+0x12'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts:
+          - exp_labels: *burst_labels
+            exp_annotations:
+              summary: *burst_summary
+              runbook_url: *burst_runbook_url
+              dashboard_url: *burst_dashboard_url
+              email_title: *burst_email_title
+              description: For at least one minute, a stage registered an estimated four or more errors or interruptions in a rolling three-minute window. Recent capture failure at preflight (snapshot_rejected). Check the controller trace and verify current broker positions and orders before intervening.
+      - eval_time: 3m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts:
+          - exp_labels: *burst_labels
+            exp_annotations:
+              summary: *burst_summary
+              runbook_url: *burst_runbook_url
+              dashboard_url: *burst_dashboard_url
+              email_title: *burst_email_title
+              description: For at least one minute, a stage registered an estimated four or more errors or interruptions in a rolling three-minute window. Recent capture failure at preflight (snapshot_rejected). A Bayn replica reports stale reconciliation. Saved position counts may be outdated. Check the controller trace and verify current broker positions and orders before intervening.
 
   - name: pending broker snapshots, healthy volume, entry reads and single nested errors do not page
     interval: 30s

@@ -16,6 +16,7 @@ import {
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
 import { lastEntryAllocationQuery } from './entry-allocation-query'
+import { releasedStopQuery } from './released-stop-query'
 import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
   IsoDateSchema,
@@ -183,6 +184,7 @@ const ProjectionRowSchema = Schema.Struct({
   selected_account_id: Schema.NullOr(StrictNonEmptyStringSchema),
   account_mismatch: Schema.Boolean,
   unfinished_cycle_count: NonNegativeIntegerSchema,
+  released_stop_gap: Schema.Struct({ awaitingMs: NonNegativeIntegerSchema, confirmedMs: NonNegativeIntegerSchema }),
   concurrent_holdings: Schema.NullOr(Schema.Array(ConcurrentHolding)),
   authority_generation_hash: NullableSha256,
   authority_maximum: Schema.NullOr(Schema.Enum(Authority)),
@@ -465,6 +467,7 @@ export const projectCycleObservabilityRow = (
       current,
       last,
       unfinishedCycleCount: row.unfinished_cycle_count,
+      releasedStopGap: row.released_stop_gap,
       ...(row.concurrent_holdings === null ? {} : { concurrentHoldings: row.concurrent_holdings }),
       authority,
       reconciliation,
@@ -864,6 +867,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               )
             ) AS account_mismatch,
             (SELECT count(*)::integer FROM unfinished_cycles) AS unfinished_cycle_count,
+            (${releasedStopQuery(sql)}) AS released_stop_gap,
             -- Only the newest attempt may still be looking for an entry. Every other
             -- cycle must own protected orders on distinct symbols in this same session.
             CASE WHEN (SELECT count(*) FROM unfinished_cycles)

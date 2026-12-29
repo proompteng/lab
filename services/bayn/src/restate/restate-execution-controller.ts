@@ -1476,6 +1476,11 @@ export const makeBaynExecutionController = (
                 ...(result.observation.protectionReleaseCycleId === undefined
                   ? {}
                   : { cycleId: result.observation.protectionReleaseCycleId }),
+                ...(result.observation.waitReason === 'PROTECTION_EXIT_COMMITTED'
+                  ? { forceRefresh: true as const }
+                  : completed.lastBrokerSnapshotHash === undefined
+                    ? {}
+                    : { supersededSnapshotHash: completed.lastBrokerSnapshotHash }),
               },
               inputSerde: brokerObservationJsonSerde,
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,

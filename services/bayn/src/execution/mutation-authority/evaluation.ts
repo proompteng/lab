@@ -1,8 +1,12 @@
 import { Result } from 'effect'
 
+import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import { MarketKind, instrumentMarket } from '../../instruments'
+import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
+import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
-import { OrderSide as IntentOrderSide, submittedBrokerOrderCount, type Intent } from '../contracts'
+import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
+import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
 import { validateIntentAuthorityBinding, validateSnapshotBindings } from './binding'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 import {
@@ -11,11 +15,10 @@ import {
   maximumAbsoluteExposureAcrossPendingFills,
   ocoOrderGroupKey,
   signedIntentNotional,
-  sumGroupedWorstCase,
   symbolQuantityEnvelopeAfterPendingOrders,
   validatePendingSellCoverage,
-  type PendingSymbolExposure,
 } from './order-pricing'
+import { pendingExposureBySymbol, type PendingOrderAmount } from '../pending-exposure'
 
 export const validateExecutionCapitalLimits = (
   authority: MutationExecutionAuthority,
@@ -31,8 +34,10 @@ export const validateExecutionCapitalLimits = (
   if (Result.isFailure(binding)) return Result.fail(binding.failure)
   const snapshotBinding = validateSnapshotBindings(authority, snapshot)
   if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
-  const pendingSellCoverage = validatePendingSellCoverage(snapshot)
-  if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
+  if (!context.closeOnly) {
+    const pendingSellCoverage = validatePendingSellCoverage(snapshot)
+    if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
+  }
 
   const prospectiveOrderCount = snapshot.openOrders.length + submittedBrokerOrderCount(intent.protection)
   if (prospectiveOrderCount > limits.maxOpenOrders) {
@@ -50,13 +55,7 @@ export const validateExecutionCapitalLimits = (
       (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.marketValueMicros),
     )
   }
-  const pendingEntriesBySymbol = new Map<
-    string,
-    {
-      readonly buys: { readonly group: string | undefined; readonly amount: bigint }[]
-      readonly sells: { readonly group: string | undefined; readonly amount: bigint }[]
-    }
-  >()
+  const pendingOrders: PendingOrderAmount[] = []
   for (const order of snapshot.openOrders) {
     const notional = openOrderNotionals.get(order.brokerOrderId)
     if (notional === undefined) {
@@ -66,46 +65,51 @@ export const validateExecutionCapitalLimits = (
         symbol: order.symbol,
       })
     }
-    const bucket = pendingEntriesBySymbol.get(order.symbol) ?? { buys: [], sells: [] }
-    const entry = { group: ocoOrderGroupKey(order), amount: absolute(notional) }
-    if (notional > 0n) bucket.buys.push(entry)
-    else bucket.sells.push(entry)
-    pendingEntriesBySymbol.set(order.symbol, bucket)
-  }
-  const pendingBySymbol = new Map<string, PendingSymbolExposure>()
-  for (const [symbol, bucket] of pendingEntriesBySymbol) {
-    pendingBySymbol.set(symbol, {
-      buyMicros: sumGroupedWorstCase(bucket.buys),
-      sellMicros: sumGroupedWorstCase(bucket.sells),
+    pendingOrders.push({
+      symbol: order.symbol,
+      side: alpacaOrderSideToContract(order.side) === IntentOrderSide.Buy ? 'BUY' : 'SELL',
+      amount: absolute(notional),
+      group: ocoOrderGroupKey(order),
+      remainingAtoms:
+        order.quantityAtoms === undefined ? undefined : BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms),
     })
   }
+  const pendingBySymbol = pendingExposureBySymbol(snapshot.positions, pendingOrders)
 
-  const symbols = new Set([...currentBySymbol.keys(), ...pendingBySymbol.keys(), intent.symbol])
-  const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
-  const worstCaseGross = (includeProposed: boolean): bigint => {
-    let gross = 0n
-    for (const symbol of symbols) {
-      gross += maximumAbsoluteExposureAcrossPendingFills(
-        currentBySymbol.get(symbol) ?? 0n,
-        pendingBySymbol.get(symbol) ?? emptyPendingSymbolExposure,
-        includeProposed && symbol === intent.symbol ? proposedSignedNotional : 0n,
-      )
-    }
-    return gross
-  }
+  const quantityEnvelope = symbolQuantityEnvelopeAfterPendingOrders(intent, snapshot)
+  if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
+  const envelope = quantityEnvelope.success
+  const { currentQuantityAtoms, signedIntentQuantityAtoms } = envelope
+  const symbolValue = currentBySymbol.get(intent.symbol) ?? 0n
   const pendingForIntent = pendingBySymbol.get(intent.symbol) ?? emptyPendingSymbolExposure
-  const currentSymbol = maximumAbsoluteExposureAcrossPendingFills(
-    currentBySymbol.get(intent.symbol) ?? 0n,
-    pendingForIntent,
-    0n,
-  )
-  const projectedSymbol = maximumAbsoluteExposureAcrossPendingFills(
-    currentBySymbol.get(intent.symbol) ?? 0n,
-    pendingForIntent,
-    proposedSignedNotional,
-  )
-  const currentGross = worstCaseGross(false)
-  const projectedGross = worstCaseGross(true)
+  const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
+  // Price both ends of the fill envelope at the same broker mark, rounding up.
+  // The independent order ceiling still uses the executable price below.
+  const symbolExposure = (after: boolean) => {
+    if (!context.closeOnly || currentQuantityAtoms === 0n)
+      return maximumAbsoluteExposureAcrossPendingFills(
+        symbolValue,
+        pendingForIntent,
+        after ? proposedSignedNotional : 0n,
+      )
+    const lower = absolute(after ? envelope.afterIntentMinimumAtoms : envelope.beforeIntentMinimumAtoms)
+    const upper = absolute(after ? envelope.afterIntentMaximumAtoms : envelope.beforeIntentMaximumAtoms)
+    const held = absolute(currentQuantityAtoms)
+    return (absolute(symbolValue) * (lower > upper ? lower : upper) + held - 1n) / held
+  }
+  const currentSymbol = symbolExposure(false)
+  const projectedSymbol = symbolExposure(true)
+  let otherGross = 0n
+  for (const symbol of new Set([...currentBySymbol.keys(), ...pendingBySymbol.keys()])) {
+    if (symbol === intent.symbol) continue
+    otherGross += maximumAbsoluteExposureAcrossPendingFills(
+      currentBySymbol.get(symbol) ?? 0n,
+      pendingBySymbol.get(symbol) ?? emptyPendingSymbolExposure,
+      0n,
+    )
+  }
+  const currentGross = otherGross + currentSymbol
+  const projectedGross = otherGross + projectedSymbol
   const currentNet = [...currentBySymbol.values()].reduce((total, notional) => total + notional, 0n)
   const pendingNetExposure = [...pendingBySymbol.values()].reduce(
     (total, pending) => ({
@@ -120,27 +124,21 @@ export const validateExecutionCapitalLimits = (
     pendingNetExposure,
     proposedSignedNotional,
   )
-  const quantityEnvelope = symbolQuantityEnvelopeAfterPendingOrders(intent, snapshot)
-  if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
-  const currentQuantityAtoms = snapshot.positions
-    .filter((position) => position.symbol === intent.symbol)
-    .reduce((total, position) => total + BigInt(position.quantityAtoms), 0n)
-  const projectedQuantityAtoms =
-    currentQuantityAtoms +
-    (intent.side === IntentOrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms))
-  const strictlyReducingClose =
+  const projectedQuantityAtoms = currentQuantityAtoms + signedIntentQuantityAtoms
+  const exposureReducingClose =
     context.closeOnly &&
+    !isBracketProtection(intent.protection) &&
+    currentQuantityAtoms * symbolValue > 0n &&
     (intent.side === IntentOrderSide.Sell
-      ? quantityEnvelope.success.beforeIntentMinimumMicros > 0n &&
-        quantityEnvelope.success.afterIntentMinimumMicros >= 0n &&
-        quantityEnvelope.success.afterIntentMaximumMicros < quantityEnvelope.success.beforeIntentMaximumMicros
-      : quantityEnvelope.success.beforeIntentMaximumMicros < 0n &&
-        quantityEnvelope.success.afterIntentMaximumMicros <= 0n &&
-        quantityEnvelope.success.afterIntentMinimumMicros > quantityEnvelope.success.beforeIntentMinimumMicros) &&
-    projectedSymbol < currentSymbol
-  const exposureReducingClose = strictlyReducingClose && projectedGross < currentGross
+      ? envelope.beforeIntentMinimumAtoms > 0n &&
+        envelope.afterIntentMinimumAtoms >= 0n &&
+        envelope.afterIntentMaximumAtoms < envelope.beforeIntentMaximumAtoms
+      : envelope.beforeIntentMaximumAtoms < 0n &&
+        envelope.afterIntentMaximumAtoms <= 0n &&
+        envelope.afterIntentMinimumAtoms > envelope.beforeIntentMinimumAtoms) &&
+    projectedGross < currentGross
 
-  if (context.closeOnly && !strictlyReducingClose) {
+  if (context.closeOnly && !exposureReducingClose) {
     return Result.fail({
       _tag: 'CloseOnlyOrderNotReducing',
       symbol: intent.symbol,
@@ -161,7 +159,7 @@ export const validateExecutionCapitalLimits = (
     })
   }
   if (
-    !strictlyReducingClose &&
+    !exposureReducingClose &&
     intent.side === IntentOrderSide.Buy &&
     proposedOrderNotional > BigInt(snapshot.account.buyingPowerMicros)
   ) {
@@ -185,12 +183,12 @@ export const validateExecutionCapitalLimits = (
       availableMicros: snapshot.account.buyingPowerMicros,
       proposedMicros: collateral.toString(),
     })
-  if (intent.side === IntentOrderSide.Sell && quantityEnvelope.success.afterIntentMinimumMicros < 0n && !openingShort) {
+  if (intent.side === IntentOrderSide.Sell && envelope.afterIntentMinimumAtoms < 0n && !openingShort) {
     return Result.fail({
       _tag: 'IncreasingSellUnsupported',
       symbol: intent.symbol,
-      currentQuantityAtoms: quantityEnvelope.success.beforeIntentMinimumMicros.toString(),
-      projectedQuantityAtoms: quantityEnvelope.success.afterIntentMinimumMicros.toString(),
+      currentQuantityAtoms: envelope.beforeIntentMinimumAtoms.toString(),
+      projectedQuantityAtoms: envelope.afterIntentMinimumAtoms.toString(),
     })
   }
 
@@ -256,6 +254,32 @@ export const validateExecutionCapitalLimits = (
       limitMicros: context.maxDrawdownMicros,
       observedMicros: observedDrawdown.toString(),
     })
+  }
+  // Recheck the final order and current broker marks without changing sealed Jev decisions.
+  if (!context.closeOnly && authority.strategy.name === 'jev' && isBracketProtection(intent.protection)) {
+    const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+    if (isJevProtocolV52OrNewer(protocol)) {
+      if (context.dayStartEquityMicros === null)
+        return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+      const equityMicros = BigInt(snapshot.account.equityMicros)
+      const lastEquityMicros = BigInt(snapshot.account.lastEquityMicros)
+      const dayStartEquityMicros = BigInt(context.dayStartEquityMicros)
+      const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
+      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol)
+      return validateBracketRisk(
+        snapshot,
+        intent,
+        intent.protection,
+        jevBracketRiskBudgets({
+          equityMicros,
+          maxAggregateOpenRiskBps,
+          maxDailyLossMicros: BigInt(limits.maxDailyLossMicros),
+          dailyAnchorEquityMicros,
+          maxDrawdownMicros: BigInt(context.maxDrawdownMicros),
+          peakEquityMicros: BigInt(context.peakEquityMicros),
+        }),
+      )
+    }
   }
   return Result.succeed(undefined)
 }

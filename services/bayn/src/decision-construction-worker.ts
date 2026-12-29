@@ -1,8 +1,15 @@
 import { parentPort } from 'node:worker_threads'
 import { NodeRuntime } from '@effect/platform-node'
-import { Cause, Effect, Layer, Logger, Match, Queue, Result } from 'effect'
+import { Cause, Effect, Layer, Logger, Match, Queue, Result, Schema } from 'effect'
 
-import { retainOwnedWorkerEntryTarget } from './jev/decision'
+import { attachVerifiedFrozenCanonicalBytes, sha256 } from './hash'
+import { retainCompactOwnedWorkerEntryTarget, retainOwnedWorkerEntryTarget } from './jev/decision'
+import { ExecutionMarketDataBindingSchema, type ExecutionMarketDataBinding } from './shadow-decision-contract'
+import {
+  ExecutionMarketDataBindingBase,
+  markOwnedExecutionMarketDataBinding,
+} from './shadow-decision-contract/market-data-binding'
+import { strictParseOptions } from './schemas'
 import { constructExecutionDecision, constructObserveShadowDecision } from './shadow-decision'
 import { sampleRuntimeMemory } from './telemetry-memory'
 import type {
@@ -10,7 +17,17 @@ import type {
   DecisionConstructionReply,
   DecisionConstructionRequest,
   DecisionConstructionResponse,
+  OwnedWorkerPayloadDigest,
 } from './decision-construction'
+
+const decodeExecutionMarketDataBinding = Schema.decodeUnknownResult(
+  ExecutionMarketDataBindingSchema,
+  strictParseOptions,
+)
+const decodeCompactExecutionMarketDataBinding = Schema.decodeUnknownResult(
+  ExecutionMarketDataBindingBase,
+  strictParseOptions,
+)
 
 export const constructDecision = (request: DecisionConstructionRequest) =>
   Match.value(request).pipe(
@@ -39,12 +56,46 @@ export const constructDecision = (request: DecisionConstructionRequest) =>
     }),
   )
 
+const retainCompactOwnedDecisionMarketData = (
+  input: unknown,
+  transport: OwnedWorkerPayloadDigest,
+  strippedEqualManifest: boolean | undefined,
+): ExecutionMarketDataBinding | undefined => {
+  if (!(transport.canonicalBytes instanceof Uint8Array) || typeof transport.hash !== 'string') return undefined
+  if (sha256(transport.canonicalBytes) !== transport.hash) return undefined
+  const decoded =
+    strippedEqualManifest === true
+      ? decodeCompactExecutionMarketDataBinding(input)
+      : decodeExecutionMarketDataBinding(input)
+  if (Result.isFailure(decoded)) return undefined
+  const owned = markOwnedExecutionMarketDataBinding(decoded.success as ExecutionMarketDataBinding)
+  if (!attachVerifiedFrozenCanonicalBytes(owned, transport.canonicalBytes, transport.hash)) return undefined
+  return owned
+}
+
 const withOwnedWorkerEntryTarget = (
   request: DecisionConstructionRequest,
+  ownedTargetTransport: OwnedWorkerPayloadDigest | undefined,
 ): {
   readonly request: DecisionConstructionRequest
   readonly ownedTarget?: ReturnType<typeof retainOwnedWorkerEntryTarget>
+  readonly invalidTransport?: true
 } => {
+  if (ownedTargetTransport !== undefined) {
+    const target = retainCompactOwnedWorkerEntryTarget(
+      request.input.compiledDecision,
+      ownedTargetTransport.canonicalBytes,
+      ownedTargetTransport.hash,
+    )
+    if (target === undefined) return { request, invalidTransport: true }
+    return {
+      request:
+        request._tag === 'Observe'
+          ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
+          : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } },
+      ownedTarget: target,
+    }
+  }
   const target = retainOwnedWorkerEntryTarget(request.input.compiledDecision)
   if (target === undefined) return { request }
   return {
@@ -54,6 +105,100 @@ const withOwnedWorkerEntryTarget = (
         : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } },
     ownedTarget: target,
   }
+}
+
+const withOwnedWorkerDecisionMarketData = (
+  request: DecisionConstructionRequest,
+  transport: OwnedWorkerPayloadDigest | undefined,
+  strippedEqualManifest: boolean | undefined,
+): {
+  readonly request: DecisionConstructionRequest
+  readonly ownedDecisionMarketData?: ExecutionMarketDataBinding
+  readonly invalidTransport?: true
+} => {
+  if (transport === undefined) return { request }
+  const binding = retainCompactOwnedDecisionMarketData(
+    request.input.decisionMarketData,
+    transport,
+    strippedEqualManifest,
+  )
+  if (binding === undefined) return { request, invalidTransport: true }
+  return {
+    request:
+      request._tag === 'Observe'
+        ? { _tag: 'Observe', input: { ...request.input, decisionMarketData: binding } }
+        : { _tag: 'Execution', input: { ...request.input, decisionMarketData: binding } },
+    ownedDecisionMarketData: binding,
+  }
+}
+
+const restoreSharedOrderArrays = (
+  request: DecisionConstructionRequest,
+  sharedOrderRiskIndices: readonly number[] | undefined,
+  sharedObservationOrders: boolean | undefined,
+): DecisionConstructionRequest => {
+  const plannerOrders = request.input.plannerInput?.brokerState?.orders
+  if (!Array.isArray(plannerOrders)) return request
+  let nextInput = request.input
+  if (
+    sharedOrderRiskIndices !== undefined &&
+    sharedOrderRiskIndices.length > 0 &&
+    Array.isArray(nextInput.riskInputs)
+  ) {
+    const restored = [...nextInput.riskInputs]
+    for (const index of sharedOrderRiskIndices) {
+      const riskInput = restored[index]
+      if (riskInput === undefined || riskInput.state === undefined) continue
+      restored[index] = { ...riskInput, state: { ...riskInput.state, orders: plannerOrders } }
+    }
+    nextInput = { ...nextInput, riskInputs: restored }
+  }
+  if (sharedObservationOrders === true) {
+    const compiled: unknown = nextInput.compiledDecision
+    if (
+      typeof compiled === 'object' &&
+      compiled !== null &&
+      'evidence' in compiled &&
+      typeof compiled.evidence === 'object' &&
+      compiled.evidence !== null &&
+      'observation' in compiled.evidence &&
+      typeof compiled.evidence.observation === 'object' &&
+      compiled.evidence.observation !== null &&
+      'portfolio' in compiled.evidence.observation &&
+      typeof compiled.evidence.observation.portfolio === 'object' &&
+      compiled.evidence.observation.portfolio !== null &&
+      'brokerState' in compiled.evidence.observation.portfolio &&
+      typeof compiled.evidence.observation.portfolio.brokerState === 'object' &&
+      compiled.evidence.observation.portfolio.brokerState !== null
+    ) {
+      const obs = compiled.evidence.observation as Record<string, unknown>
+      const portfolio = obs['portfolio'] as Record<string, unknown>
+      const brokerState = portfolio['brokerState'] as Record<string, unknown>
+      nextInput = {
+        ...nextInput,
+        compiledDecision: {
+          ...compiled,
+          evidence: {
+            ...compiled.evidence,
+            observation: {
+              ...obs,
+              portfolio: {
+                ...portfolio,
+                brokerState: {
+                  ...brokerState,
+                  orders: plannerOrders,
+                },
+              },
+            },
+          },
+        } as unknown as typeof nextInput.compiledDecision,
+      }
+    }
+  }
+  if (nextInput === request.input) return request
+  return request._tag === 'Observe'
+    ? { _tag: 'Observe', input: nextInput as typeof request.input }
+    : { _tag: 'Execution', input: nextInput as typeof request.input }
 }
 
 if (parentPort !== null) {
@@ -75,34 +220,85 @@ if (parentPort !== null) {
     )
     return yield* Effect.forever(
       Queue.take(queue).pipe(
-        Effect.flatMap(({ id, request, ownedEntryTarget }) => {
-          const prepared =
-            ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : { request, ownedTarget: undefined }
-          return constructDecision(prepared.request).pipe(
-            Effect.flatMap((response) =>
-              sampleRuntimeMemory.pipe(
-                Effect.flatMap((memory) =>
-                  Effect.sync(() => {
-                    const wireResponse: DecisionConstructionResponse =
-                      response._tag === 'Executed' &&
-                      prepared.ownedTarget !== undefined &&
-                      response.document.strategyDecision === prepared.ownedTarget
-                        ? (() => {
-                            const { strategyDecision: _omitted, ...compactDocument } = response.document
-                            return {
-                              _tag: 'Executed',
-                              document: compactDocument,
-                              omittedOwnedStrategyDecision: true,
-                            }
-                          })()
-                        : response
-                    port.postMessage({ id, response: wireResponse, memory } satisfies DecisionConstructionReply)
-                  }),
+        Effect.flatMap(
+          ({
+            id,
+            request,
+            ownedEntryTarget,
+            ownedTargetTransport,
+            sharedObservationOrders,
+            ownedDecisionMarketDataTransport,
+            strippedEqualManifest,
+            sharedOrderRiskIndices,
+          }) => {
+            const withOrders = restoreSharedOrderArrays(request, sharedOrderRiskIndices, sharedObservationOrders)
+            const withTarget =
+              ownedEntryTarget === true
+                ? withOwnedWorkerEntryTarget(withOrders, ownedTargetTransport)
+                : { request: withOrders, ownedTarget: undefined, invalidTransport: undefined }
+            const withMarketData =
+              withTarget.invalidTransport === true
+                ? { request: withTarget.request, ownedDecisionMarketData: undefined, invalidTransport: true as const }
+                : withOwnedWorkerDecisionMarketData(
+                    withTarget.request,
+                    ownedDecisionMarketDataTransport,
+                    strippedEqualManifest,
+                  )
+            const responseEffect: Effect.Effect<DecisionConstructionResponse> =
+              withTarget.invalidTransport === true
+                ? Effect.succeed<DecisionConstructionResponse>({
+                    _tag: 'Failure',
+                    failure: 'contract',
+                    message: 'compact owned worker entry target failed integrity verification',
+                    cause: 'ownedTargetTransport mismatch',
+                  })
+                : withMarketData.invalidTransport === true
+                  ? Effect.succeed<DecisionConstructionResponse>({
+                      _tag: 'Failure',
+                      failure: 'contract',
+                      message: 'compact owned worker decision market data failed integrity verification',
+                      cause: 'ownedDecisionMarketDataTransport mismatch',
+                    })
+                  : constructDecision(withMarketData.request)
+            return responseEffect.pipe(
+              Effect.flatMap((response) =>
+                sampleRuntimeMemory.pipe(
+                  Effect.flatMap((memory) =>
+                    Effect.sync(() => {
+                      let wireResponse: DecisionConstructionResponse = response
+                      if (response._tag === 'Executed') {
+                        const omitTarget =
+                          withTarget.ownedTarget !== undefined &&
+                          response.document.strategyDecision === withTarget.ownedTarget
+                        const omitMarketData =
+                          withMarketData.ownedDecisionMarketData !== undefined &&
+                          response.document.bindings.decisionMarketData === withMarketData.ownedDecisionMarketData
+                        if (omitTarget || omitMarketData) {
+                          let compactDocument = response.document
+                          if (omitTarget) {
+                            const { strategyDecision: _omitted, ...rest } = compactDocument
+                            compactDocument = rest
+                          }
+                          if (omitMarketData) {
+                            const { decisionMarketData: _omittedMd, ...restBindings } = compactDocument.bindings
+                            compactDocument = { ...compactDocument, bindings: restBindings }
+                          }
+                          wireResponse = {
+                            _tag: 'Executed',
+                            document: compactDocument,
+                            ...(omitTarget ? { omittedOwnedStrategyDecision: true as const } : {}),
+                            ...(omitMarketData ? { omittedOwnedDecisionMarketData: true as const } : {}),
+                          }
+                        }
+                      }
+                      port.postMessage({ id, response: wireResponse, memory } satisfies DecisionConstructionReply)
+                    }),
+                  ),
                 ),
               ),
-            ),
-          )
-        }),
+            )
+          },
+        ),
       ),
     )
   })

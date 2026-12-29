@@ -21,7 +21,40 @@ export const researchHeartbeat = Metric.gauge('bayn_research_worker_heartbeat_se
 
 export const researchUnpriced = Metric.gauge('bayn_research_unpriced_attempts')
 export const researchUnpricedReason = Metric.gauge('bayn_research_unpriced_by_reason')
+export const researchReceiptsByCostStatus = Metric.gauge('bayn_research_receipts_by_cost_status')
 export const researchLastUnpriced = Metric.gauge('bayn_research_last_unpriced_timestamp_seconds')
 export const researchPendingExpenses = Metric.gauge('bayn_research_pending_expense_receipts')
 export const researchExpenseLag = Metric.gauge('bayn_research_oldest_pending_expense_seconds')
 export const researchAmbiguous = Metric.gauge('bayn_research_ambiguous_attempts')
+
+export interface ResearchCoverageSnapshot {
+  readonly unpriced: number
+  readonly unallocated: number
+  readonly unsuccessful: number
+  readonly verified: number
+  readonly activeVerified: number
+  readonly activePending: number
+  readonly activeUnpriced: number
+  readonly activeUnallocated: number
+  readonly activeUnsuccessful: number
+  readonly lastUnpriced: number
+  readonly pending: number
+  readonly lag: number
+  readonly ambiguous: number
+}
+
+export const researchCostCoverageSamples = (row: ResearchCoverageSnapshot) => ({
+  byReason: [
+    { reason: 'missing_allocation', value: row.unallocated },
+    { reason: 'incomplete', value: row.unsuccessful },
+    { reason: 'unexplained', value: row.unpriced - row.unallocated - row.unsuccessful },
+  ] as const,
+  byContractStatus: [
+    { contract: 'active', status: 'verified_priced', value: row.activeVerified },
+    { contract: 'active', status: 'pending_priced', value: row.activePending },
+    { contract: 'active', status: 'unpriced', value: row.activeUnpriced },
+    { contract: 'historical', status: 'verified_priced', value: row.verified - row.activeVerified },
+    { contract: 'historical', status: 'pending_priced', value: row.pending - row.activePending },
+    { contract: 'historical', status: 'unpriced', value: row.unpriced - row.activeUnpriced },
+  ] as const,
+})

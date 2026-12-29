@@ -6,6 +6,7 @@ import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
   PositiveMicrosSchema,
+  Sha256Schema,
   SignedMicrosSchema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
@@ -110,6 +111,7 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
+  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
   p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
@@ -155,6 +157,7 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
   p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
@@ -248,6 +251,7 @@ export const MarketEvidence = Schema.Struct({
     Schema.Struct({
       symbol: SymbolSchema,
       at: UtcSourceTimestampSchema,
+      ingestedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
       feed: Feed,
       bidMicros: Price,
       askMicros: Price,
@@ -276,6 +280,10 @@ export const MarketEvidence = Schema.Struct({
     }),
   ),
 })
+
+export const quoteArrival = (quote?: typeof MarketEvidence.fields.quotes.value.Type) =>
+  quote?.ingestedAt != null && atOrBefore(quote.at, quote.ingestedAt) ? quote.ingestedAt : null
+
 const Controller = Schema.Struct({
   id: Id,
   at: At,
@@ -311,6 +319,7 @@ const Session = Schema.Struct({
   pendingFees: Count,
   missingFillEvents: Count,
   unverifiedDecisions: Count,
+  strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
 }).check(
   Schema.makeFilter(
     (row) =>
@@ -341,7 +350,9 @@ const Session = Schema.Struct({
       unique(row.orders.map(({ id }) => id)) &&
       unique(row.fills.map(({ id }) => id)) &&
       unique(row.controller.map(({ id }) => id)) &&
-      unique(row.openingPositions.map(({ symbol }) => symbol)),
+      unique(row.openingPositions.map(({ symbol }) => symbol)) &&
+      (row.strategyProtocolHashes === undefined ||
+        (row.strategyProtocolHashes.length > 0 && unique(row.strategyProtocolHashes))),
     { expected: 'one consistent time cut with unique durable row identities' },
   ),
 )
