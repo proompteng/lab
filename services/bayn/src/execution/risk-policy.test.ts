@@ -614,7 +614,7 @@ describe('V8 sandbox paper execution risk policy', () => {
     ).toEqual(v8)
   })
 
-  test('build contract helpers preserve V7 hash for v59 and compute distinct V8 hash, and approved hashes include V8', () => {
+  test('build contract helpers preserve V7 hash for v59 and compute distinct V8 hash, and approved hashes are scoped to protocol', () => {
     const universe = candidateJevProtocolV59Document.universe
     const v7Contract = Result.getOrThrow(makeBuildContractRiskPolicy(universe, candidateJevProtocolV59Document))
     const v8Contract = Result.getOrThrow(makeBuildContractRiskPolicy(universe, candidateJevProtocolV60Document))
@@ -627,15 +627,54 @@ describe('V8 sandbox paper execution risk policy', () => {
     expect(v8Contract.accountId).toBe('build-contract')
     expect(v8Hash).not.toBe(v7Hash)
 
-    const approved = Result.getOrThrow(approvedExecutionRiskPolicyHashes(accountId, universe))
     const accountV8Hash = Result.getOrThrow(
       canonicalHashV1Result(Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))),
     )
     const accountV7Hash = Result.getOrThrow(
       canonicalHashV1Result(Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))),
     )
-    expect(approved).toContain(accountV8Hash)
-    expect(approved).toContain(accountV7Hash)
+    const accountV6Hash = Result.getOrThrow(
+      canonicalHashV1Result(Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Sandbox))),
+    )
+    const accountV4LiveHash = Result.getOrThrow(
+      canonicalHashV1Result(Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Live))),
+    )
+    const accountV4LiveEtfHash = Result.getOrThrow(
+      canonicalHashV1Result(
+        Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Live, true)),
+      ),
+    )
+
+    // Omitted / legacy v50 protocol approves standard and V7 hashes, never V8.
+    const defaultApproved = Result.getOrThrow(approvedExecutionRiskPolicyHashes(accountId, universe))
+    expect(defaultApproved).toContain(accountV7Hash)
+    expect(defaultApproved).toContain(accountV6Hash)
+    expect(defaultApproved).toContain(accountV4LiveHash)
+    expect(defaultApproved).not.toContain(accountV8Hash)
+
+    const v50Approved = Result.getOrThrow(approvedExecutionRiskPolicyHashes(accountId, universe, fixtureProtocol))
+    expect(v50Approved).toContain(accountV7Hash)
+    expect(v50Approved).toContain(accountV4LiveHash)
+    expect(v50Approved).not.toContain(accountV8Hash)
+
+    // Retained v59 (xenon, sandboxOnly) approves V7 and sandbox policies, never V8 or Live v4.
+    const v59Approved = Result.getOrThrow(
+      approvedExecutionRiskPolicyHashes(accountId, universe, candidateJevProtocolV59Document),
+    )
+    expect(v59Approved).toContain(accountV7Hash)
+    expect(v59Approved).toContain(accountV6Hash)
+    expect(v59Approved).not.toContain(accountV8Hash)
+    expect(v59Approved).not.toContain(accountV4LiveHash)
+    expect(v59Approved).not.toContain(accountV4LiveEtfHash)
+
+    // v60 (xenon, sandboxOnly, v8 envelope) approves ONLY V8.
+    const v60Approved = Result.getOrThrow(
+      approvedExecutionRiskPolicyHashes(accountId, universe, candidateJevProtocolV60Document),
+    )
+    expect(v60Approved).toEqual([accountV8Hash])
+    expect(v60Approved).not.toContain(accountV7Hash)
+    expect(v60Approved).not.toContain(accountV6Hash)
+    expect(v60Approved).not.toContain(accountV4LiveHash)
     expect(v8Hash).not.toBe(accountV8Hash)
   })
 })

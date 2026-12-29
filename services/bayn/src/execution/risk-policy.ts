@@ -158,19 +158,59 @@ export const makeBuildContractRiskPolicy = (symbols: readonly string[], protocol
     ? makeV8PaperExecutionRiskPolicy('build-contract', symbols)
     : makeV7PaperExecutionRiskPolicy('build-contract', symbols)
 
-export const approvedExecutionRiskPolicyHashes = (accountId: string, allowedSymbols: readonly string[]) =>
-  Result.all(
-    [
-      makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Live),
-      makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox),
-      makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox, true),
-      makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Live, true),
-      makeV7PaperExecutionRiskPolicy(accountId, allowedSymbols),
-      makeV8PaperExecutionRiskPolicy(accountId, allowedSymbols),
-      retainedUncappedPaperRiskPolicy(accountId, allowedSymbols),
-      retainedPaperRiskPolicy(accountId, allowedSymbols),
-    ].map((policy) => Result.flatMap(policy, canonicalHashV1Result)),
+export const approvedExecutionRiskPolicyHashes = (
+  accountId: string,
+  allowedSymbols: readonly string[],
+  protocol?: { readonly schemaVersion: string },
+): Result.Result<string[], OperationalError> => {
+  const descriptor = protocol === undefined ? undefined : jevProtocolDescriptor(protocol)
+  const envelope = descriptor?.executionRiskEnvelope ?? 'standard'
+  if (envelope === 'v8') {
+    if (descriptor?.sandboxOnly !== true)
+      return Result.fail(
+        operationalError({
+          component: 'strategy',
+          operation: 'risk-policy',
+          message: 'V8 paper execution risk policy requires a sandbox-only protocol',
+        }),
+      )
+    return Result.all([
+      Result.flatMap(makeV8PaperExecutionRiskPolicy(accountId, allowedSymbols), canonicalHashV1Result),
+    ]).pipe(
+      Result.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'risk-policy',
+          message: 'source-controlled execution risk policy is invalid',
+          cause,
+        }),
+      ),
+    )
+  }
+  const policies = [
+    ...(descriptor?.capabilities.xenon === true
+      ? []
+      : [
+          makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Live),
+          makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Live, true),
+        ]),
+    makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox),
+    makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox, true),
+    makeV7PaperExecutionRiskPolicy(accountId, allowedSymbols),
+    retainedUncappedPaperRiskPolicy(accountId, allowedSymbols),
+    retainedPaperRiskPolicy(accountId, allowedSymbols),
+  ]
+  return Result.all(policies.map((policy) => Result.flatMap(policy, canonicalHashV1Result))).pipe(
+    Result.mapError((cause) =>
+      operationalError({
+        component: 'strategy',
+        operation: 'risk-policy',
+        message: 'source-controlled execution risk policy is invalid',
+        cause,
+      }),
+    ),
   )
+}
 
 export const resolveExecutionRiskPolicy = (
   accountId: string,
