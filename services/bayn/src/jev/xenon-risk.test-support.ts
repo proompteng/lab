@@ -57,7 +57,6 @@ export interface HeldPositionSpec {
 }
 
 export interface ScaleFixtureOptions {
-  readonly brokerState?: ReconciliationPassResult['brokerState']
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly trending?: boolean
@@ -91,7 +90,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   const openMs = Date.parse(open)
   const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = (options?.brokerState ?? basePortfolio.brokerState).account.accountId
+  const accountId = basePortfolio.brokerState.account.accountId
   const equityMicros = options?.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
   const cashMicros = options?.cashMicros ?? equityMicros
   const buyingPowerMicros = options?.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
@@ -234,7 +233,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   const portfolio = Result.getOrThrow(
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
-      brokerState: options?.brokerState ?? brokerState,
+      brokerState,
       concurrentDisjointPositions: true,
       ...(options?.sessionStoppedSides === undefined || options.sessionStoppedSides.length === 0
         ? {}
