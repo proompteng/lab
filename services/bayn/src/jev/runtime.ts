@@ -1724,7 +1724,9 @@ export const evaluateJevPositionManagement = (input: {
       Effect.gen(function* () {
         if (winnerHoldWindow === undefined || Date.parse(at) >= winnerHoldWindow.flattenAtMs) return undefined
         const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
-        const targetCrossed = stopped ? false : yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol))
+        const targetCrossed = stopped
+          ? false
+          : yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol))
         if (stopped || targetCrossed) {
           const target = yield* Effect.fromResult(
             decideJevExit({
@@ -1778,9 +1780,12 @@ export const evaluateJevPositionManagement = (input: {
           ),
         )
         if (!decision.extended) return undefined
+        const includeEarlyExitAt =
+          schedule.maximumHoldExitAt !== undefined && at >= schedule.maximumHoldExitAt && at < schedule.maximumHoldDueAt
         const positionHold = yield* Effect.fromResult(
           decideJevPositionHold({
             ...evidence,
+            ...(includeEarlyExitAt ? { maximumHoldExitAt: schedule.maximumHoldExitAt } : {}),
             observedAt: at,
             authorityGenerationHash: input.authorityGenerationHash,
             source: {

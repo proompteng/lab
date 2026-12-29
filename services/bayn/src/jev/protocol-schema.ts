@@ -267,7 +267,8 @@ const equityPolicyHashForProtocol = (protocol: {
   if (profile === 'none') return undefined
   if (profile === 'v59') {
     if (protocol.entryMaxMinutesFromOpen !== undefined) return morningV59EquityPolicyHash
-    if (protocol.equityPolicyHash === retainedReconciledV59EquityPolicyHash) return retainedReconciledV59EquityPolicyHash
+    if (protocol.equityPolicyHash === retainedReconciledV59EquityPolicyHash)
+      return retainedReconciledV59EquityPolicyHash
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59EquityPolicyHash
     return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? retainedRollingV59EquityPolicyHash

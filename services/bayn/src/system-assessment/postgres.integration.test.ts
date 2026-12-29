@@ -4009,7 +4009,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         expect(yield* sql`SELECT source_hash FROM system_pending_evidence`).toEqual([{ source_hash: later }])
         const pending = yield* sql`SELECT * FROM system_pending_evidence`
         // One writer is still in flight. Replacing the function must preserve both receipts.
-        yield* postgresMigrations
+        yield* migratePostgresSchemaWhere((id) => id <= 268)
         expect(yield* sql`SELECT * FROM system_pending_evidence`).toEqual(pending)
         for (const query of [
           sql`DELETE FROM system_pending_evidence`,

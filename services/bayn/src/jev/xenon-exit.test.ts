@@ -743,8 +743,7 @@ test('active v59 extends profitable F1_DIR_SEMI past MaximumHold, keeps stop act
     entry.observedAt,
     {
       check: Effect.void,
-      loadSnapshot: (q) =>
-        Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? winnerSnap : pricing),
+      loadSnapshot: (q) => Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? winnerSnap : pricing),
       verifyReference: () => Effect.die('unused'),
     },
     v59,
@@ -823,8 +822,7 @@ test('active v59 extends profitable P2_MID_SEMI at XenonPhaseClose and exits unp
     p2.observedAt,
     {
       check: Effect.void,
-      loadSnapshot: (q) =>
-        Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? losingBars : pricing),
+      loadSnapshot: (q) => Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? losingBars : pricing),
       verifyReference: () => Effect.die('unused'),
     },
     v59,
@@ -902,4 +900,62 @@ test('non-directional tags, EOD flatten, and retained protocols never activate w
   expect(exitedAtFlatten._tag).toBe('Exit')
   if (exitedAtFlatten._tag !== 'Exit') throw new Error('Expected MaximumHold at flatten boundary')
   expect(exitedAtFlatten.target.reason).toBe(JevExitReason.MaximumHold)
+})
+
+test('active v59 binds early-lead winner hold to maximumHoldExitAt and declines missing exact checkpoint bars', async () => {
+  const early = managed(121, 'F1_DIR_SEMI', 119, 2, 15)
+  const entryPx = Number(early.portfolio.brokerState.positions[0]!.averageEntryPriceMicros) / 1_000_000
+  const profitableClose = entryPx + 0.5
+  const earlyPricing = makePricingSnapshotAt(early.fixture, early.observedAt, undefined, v59)
+  const earlyBars = makeWinnerHoldSnapshot(early.fixture, early.observedAt, profitableClose)
+  const earlyHeld = await runPositionManagement(
+    early.fixture,
+    early.portfolio,
+    early.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (q) =>
+        q.purpose === IntradaySnapshotPurpose.BreadthRegime ? Effect.succeed(earlyBars) : Effect.succeed(earlyPricing),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(earlyHeld._tag).toBe('Wait')
+  if (earlyHeld._tag !== 'Wait') throw new Error('Expected early-lead winner hold')
+  const earlyHold = earlyHeld.details.positionHold
+  if (earlyHold === undefined) throw new Error('Expected early-lead positionHold receipt')
+  expect(earlyHold.evidence.maximumHoldExitAt).toBe(at(121, 10))
+  expect(earlyHold.evidence.winnerHoldSource).toBeDefined()
+  expect(Result.getOrThrow(Schema.decodeUnknownResult(JevPositionHoldSchema)(earlyHold))).toEqual(earlyHold)
+
+  const afterDue = managed(122, 'F1_DIR_SEMI', 119, 2, 10)
+  const q = Result.getOrThrow(jevWinnerHoldQuery(afterDue.fixture.draft, v59, calendar, afterDue.observedAt, 'AAPL'))
+  const raw = makeIntradayMomentumTestSnapshot(v59, { ...q, archiveWatermarks: [] })
+  const missingCheckpointMs = Date.parse(at(121, 0))
+  const sparseBars = raw.bars
+    .filter((bar) => Date.parse(bar.eventAt) + 60_000 !== missingCheckpointMs)
+    .map((bar) => ({
+      ...bar,
+      open: profitableClose,
+      close: profitableClose,
+      high: Math.max(profitableClose, bar.open),
+      low: Math.min(profitableClose, bar.open),
+    }))
+  const sparseSnapshot = streamingFixtureFromRaw({ ...raw, bars: sparseBars }, q).snapshot
+  const afterPricing = makePricingSnapshotAt(afterDue.fixture, afterDue.observedAt, undefined, v59)
+  const declined = await runPositionManagement(
+    afterDue.fixture,
+    afterDue.portfolio,
+    afterDue.observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.succeed(query.purpose === IntradaySnapshotPurpose.BreadthRegime ? sparseSnapshot : afterPricing),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+  expect(declined._tag).toBe('Exit')
+  if (declined._tag !== 'Exit') throw new Error('Expected MaximumHold when exact checkpoint bar is missing')
+  expect(declined.target.reason).toBe(JevExitReason.MaximumHold)
 })

@@ -402,7 +402,6 @@ export const evaluateLiveXenonWinnerHold = (
     }
     const firstFillMs = Date.parse(input.firstFillOccurredAt)
     let checkpointBar: (typeof snapshot.bars)[number] | undefined
-    let checkpointBarEnd = -1
     for (const bar of snapshot.bars) {
       if (bar.symbol !== input.position.symbol) continue
       const barEndMs = Date.parse(bar.eventAt) + 60_000
@@ -411,14 +410,12 @@ export const evaluateLiveXenonWinnerHold = (
         bar.close <= 0 ||
         !Number.isFinite(barEndMs) ||
         barEndMs <= firstFillMs ||
-        barEndMs > window.checkpointBarEndMs ||
+        barEndMs !== window.checkpointBarEndMs ||
         intradayAgeNanos(bar.ingestedAt, bar.eventAt) < 0n
       )
         continue
-      if (barEndMs > checkpointBarEnd) {
-        checkpointBar = bar
-        checkpointBarEnd = barEndMs
-      }
+      checkpointBar = bar
+      break
     }
     if (checkpointBar === undefined) {
       return { extended: false, flattenAtMs: window.flattenAtMs }
