@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../../../../', import.meta.url))
 const image = readFileSync(join(root, 'nix/images/bayn.nix'), 'utf8')
-const dailyBundles = ['bayn-daily-scorecard'] as const
+const dailyBundles = ['restate-daily-sleeves-server', 'bayn-daily-scorecard'] as const
 const temporary: string[] = []
 const scratch = () => {
   const path = mkdtempSync(join(tmpdir(), 'bayn-study-image-'))

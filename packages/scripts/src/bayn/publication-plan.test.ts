@@ -322,8 +322,8 @@ test('scopes broker-feed validation to Dorvud and broker-feed build inputs while
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
     commit({
-      'services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts': 'renamed service\n',
-      'argocd/applications/bayn/research-worker.yaml': 'kind: RestateDeployment\n',
+      'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts': 'renamed service\n',
+      'argocd/applications/bayn/daily-scorecard-worker.yaml': 'kind: RestateDeployment\n',
     })
     expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
 

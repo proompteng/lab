@@ -123,6 +123,8 @@ const successful = {
   LEDGER_RELEVANT: 'true',
   FAST_RELEVANT: 'false',
   FAST_RESULT: 'skipped',
+  DAILY_SCORECARD_RELEVANT: 'false',
+  DAILY_SCORECARD_RESULT: 'skipped',
   PR_CHECKS_RELEVANT: 'true',
   PR_CHECKS_RESULT: 'success',
   POSTGRES_RELEVANT: 'true',
@@ -191,6 +193,31 @@ test('exact-revision callers must select full validation and all specialty suite
       'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.',
     )
   }
+})
+
+test('daily-scorecard changes require pr-checks and daily-scorecard-tests without full or fast tiers', async () => {
+  const scorecardOnly = {
+    ...noChecks,
+    PR_CHECKS_RELEVANT: 'true',
+    PR_CHECKS_RESULT: 'success',
+    DAILY_SCORECARD_RELEVANT: 'true',
+    DAILY_SCORECARD_RESULT: 'success',
+  }
+  expect((await run(scorecardOnly)).exit).toBe(0)
+  for (const outcome of ['failure', 'cancelled', 'skipped', '']) {
+    const failed = await run({ ...scorecardOnly, DAILY_SCORECARD_RESULT: outcome })
+    expect(failed.exit).toBe(1)
+    expect(failed.stderr).toContain('DAILY_SCORECARD_RESULT must be success')
+  }
+  expect((await run({ ...scorecardOnly, PR_CHECKS_RELEVANT: 'false', PR_CHECKS_RESULT: 'skipped' })).exit).toBe(1)
+  expect((await run({ ...successful, DAILY_SCORECARD_RELEVANT: 'true', DAILY_SCORECARD_RESULT: 'success' })).exit).toBe(
+    1,
+  )
+  const scorecardJob = workflow.jobs['daily-scorecard-tests']
+  expect(scorecardJob?.steps?.some((step) => step.run?.includes('restate-daily-sleeves.test.ts'))).toBe(true)
+  expect(scorecardJob?.steps?.some((step) => step.run?.includes('position-gains.test.ts'))).toBe(true)
+  expect(scorecardJob?.steps?.some((step) => step.run?.includes('gain-quotes.test.ts'))).toBe(true)
+  expect(scorecardJob?.steps?.some((step) => step.run?.includes('-u BAYN_ALPACA_KEY_ID'))).toBe(true)
 })
 
 test('the full tier must select every full check and cannot select the fast tier', async () => {
@@ -427,6 +454,7 @@ test('market-data fixture runs in isolated matrix groups for Bayn changes and pa
     ['gepa', 'GEPA_RESULT', 'gepa'],
     ['research', 'RESEARCH_RESULT', 'research'],
     ['formal-verification', 'FORMAL_RESULT', 'formal'],
+    ['daily-scorecard-tests', 'DAILY_SCORECARD_RESULT', 'daily_scorecard'],
     ['unit-tests', 'UNIT_RESULT'],
     ['archive-integration', 'ARCHIVE_RESULT', 'archive'],
     ['ledger-integration', 'LEDGER_RESULT', 'ledger'],
@@ -440,7 +468,7 @@ test('market-data fixture runs in isolated matrix groups for Bayn changes and pa
     expect(gate.env?.[result]).toBe(`\${{ needs.${job}.result }}`)
   }
   expect(workflow.jobs['postgres-integration']?.strategy?.matrix?.shard).toEqual([1, 2, 3])
-  for (const job of ['changes', 'gepa', 'research', 'required']) {
+  for (const job of ['changes', 'daily-scorecard-tests', 'gepa', 'research', 'required']) {
     expect(workflow.jobs[job]?.['runs-on'], job).toBe('arc-amd64')
   }
 })

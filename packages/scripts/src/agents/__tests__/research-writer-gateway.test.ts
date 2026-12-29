@@ -333,10 +333,10 @@ test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact age
     expect(allowed('auto-ontology', { 'app.kubernetes.io/name': 'auto-ontology' }, 'bayn', activePrimary, 5432)).toBe(
       false,
     )
-    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-intraday-shadow' }, 'bayn', activeReplica, 5432)).toBe(
-      false,
+    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-scorecard' }, 'bayn', activeReplica, 5432)).toBe(
+      true,
     )
-    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-intraday-shadow' }, 'bayn', activePrimary, 5432)).toBe(
+    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-scorecard' }, 'bayn', activePrimary, 5432)).toBe(
       false,
     )
     expect(
