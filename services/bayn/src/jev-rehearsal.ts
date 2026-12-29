@@ -8,7 +8,8 @@ import {
 import { JevClient, JevClientLive, type JevError } from './jev/client'
 import { JevHttpClientLive } from './jev/http'
 import { candidateJevProtocolV60Document } from './jev/protocol'
-import { buildV59XenonJevRequest, decodeV59JevResponse } from './jev/v59-xenon-jev-questions'
+import { buildV59XenonJevRequestCompact, decodeV59JevResponse } from './jev/v59-xenon-prompt'
+import { observedMarketForCandidate } from './jev/xenon-observed-market'
 
 const budget = candidateJevProtocolV60Document.inferenceValidityMs
 
@@ -21,6 +22,9 @@ const openingInference = Effect.gen(function* () {
     close: 100.2,
     volume: 5000,
   }))
+  // Exercise the same warm-up path as a real 09:32 entry without consulting market or account data.
+  const windowEndMs = Date.UTC(2026, 0, 5, 14, 32)
+  const symbol = 'AAPL'
   const side = 'SHORT'
   const stopBps = 150
   const chart = yield* Effect.fromResult(
@@ -36,11 +40,20 @@ const openingInference = Effect.gen(function* () {
     }),
   )
   const { request, requestHash } = yield* Effect.fromResult(
-    buildV59XenonJevRequest({
+    buildV59XenonJevRequestCompact({
       pngBase64: chart.dataBase64,
       pngHash: chart.pngHash,
       features: {
-        symbol: 'AAPL',
+        symbol,
+        observedMarket: observedMarketForCandidate({
+          technical: undefined,
+          symbol,
+          windowEndMs,
+          observedAtMs: windowEndMs,
+          lastBarAtMs: windowEndMs - 60_000,
+          lastCloseMicros: 100_200_000n,
+          hasMinuteGaps: false,
+        }),
         tag: 'F1_MEGA_HEDGE',
         side,
         stopBps,
