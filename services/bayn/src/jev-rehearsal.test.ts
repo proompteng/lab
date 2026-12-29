@@ -5,7 +5,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 
 import { JevClientLive } from './jev/client'
 import { makeV59Response } from './jev/v59-xenon-cutover.test-support'
-import { V59XenonJevRequestSchema } from './jev/v59-xenon-jev-questions'
+import { buildV60XenonQuestions, V59XenonJevRequestSchema } from './jev/v59-xenon-jev-questions'
 import { rehearseJev } from './jev-rehearsal'
 
 const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid-usage') => {
@@ -16,6 +16,7 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
     const value = Schema.decodeUnknownSync(V59XenonJevRequestSchema)(JSON.parse(json))
     if (mode === 'veto') {
       expect(value.state.symbol).toBe('AAPL')
+      expect(value.questions).toEqual(buildV60XenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET'))
       expect(value.state.candidate.direction).toBe('SHORT')
       expect(value.state.candidate.observedMarket?.minuteBars).toBe('COMPLETE')
       expect(value.state.candidate.observedMarket?.closeVsFiveMinuteVwap).toBe('UNAVAILABLE')
@@ -45,7 +46,7 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
 test('rehearses the observed opening request with unavailable warm-up evidence and accepts a valid veto', async () => {
   const result = await replay('veto')
   if (Exit.isFailure(result)) throw new Error('Expected a valid veto')
-  expect(result.value.requestHash).toBe('974367dbfa6d123a12439f39336759c5f73be2746ae7d5015139be8bfd75956a')
+  expect(result.value.requestHash).toBe('f98689e1c252ddbc030a2ae55f2f651173befffb141b58a6e27d476dfd1ac4d8')
   expect(result.value.usage).toEqual({
     model: 'jev-1.16.0',
     startedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),

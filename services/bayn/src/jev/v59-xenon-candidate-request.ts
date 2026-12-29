@@ -10,7 +10,7 @@ import {
   type XenonCandidateChartInput,
 } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
-import { JevContractError, type JevRequest } from './contract'
+import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { ObservedMarketSchema } from './xenon-observed-market'
@@ -18,7 +18,11 @@ import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
-import { buildV59XenonJevRequestCompact, type XenonQuestionSetVersion } from './v59-xenon-prompt'
+import {
+  buildV59XenonJevRequestCompact,
+  type V59XenonJevRequest,
+  type XenonQuestionSetVersion,
+} from './v59-xenon-prompt'
 
 export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.xenon-v59-candidate-context.v1'),
@@ -62,7 +66,7 @@ const decodeXenonV59CandidateNumericalContext = Schema.decodeUnknownResult(
 
 export interface BuiltV59XenonCandidateRequest {
   readonly context: XenonV59CandidateNumericalContext
-  readonly jevRequest: JevRequest
+  readonly jevRequest: V59XenonJevRequest
   readonly jevRequestHash: string
   readonly chartHash: string
   readonly policyHash: string
@@ -71,8 +75,10 @@ export interface BuiltV59XenonCandidateRequest {
 // Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 
+type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState'>
+
 const extractXenonChartParameters = (
-  input: EntryInferenceMaterial,
+  input: XenonEvidenceInput,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -105,11 +111,10 @@ const extractXenonChartParameters = (
         (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
       ),
     )
-    if (
-      context.featureInputs.observedMarket !== undefined &&
-      (!isJevProtocolV60(input.protocol) || !context.tag.startsWith('P2_MID'))
-    ) {
-      return yield* Result.fail(new JevContractError({ message: 'Observed market facts require a v60 rolling entry' }))
+    if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
+      )
     }
     if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
@@ -295,7 +300,7 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
  * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
  */
 export const buildV59XenonJevRequestFromEntryInput = (
-  input: EntryInferenceMaterial,
+  input: XenonEvidenceInput,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
   const frozen = isFrozenEvidence(input)
   if (frozen) {
