@@ -43,17 +43,23 @@ export const conservativeXenonEntryEconomics = (input: {
     const quantityAtoms = input.shares * quantityScale
     const notionalMicros = input.shares * input.entryPriceMicros
     const exposureNotionalMicros = input.shares * input.exposurePriceMicros
-    const entryFees = yield* calculateSessionFees(
-      [{ symbol: input.symbol, side: short ? 'sell' : 'buy', quantityAtoms, notionalMicros }],
-      input.protocol.executionModel,
-      1_000_000n,
-      cryptoMaximumTakerFeeBps,
-      input.feeAt,
-    )
+    const feesAt = (value: bigint) =>
+      calculateSessionFees(
+        [{ symbol: input.symbol, side: short ? 'sell' : 'buy', quantityAtoms, notionalMicros: value }],
+        input.protocol.executionModel,
+        1_000_000n,
+        cryptoMaximumTakerFeeBps,
+        input.feeAt,
+      )
+    const entryFees = yield* feesAt(notionalMicros)
+    // The worst short proceeds and the highest collateral debit occur at opposite prices.
+    const fundingNotional = exposureNotionalMicros > notionalMicros ? exposureNotionalMicros : notionalMicros
+    const fundingFees = fundingNotional === notionalMicros ? entryFees : yield* feesAt(fundingNotional)
+    const requiredBuyingPowerMicros =
+      (short ? (fundingNotional * 3n + 1n) / 2n : fundingNotional) + fundingFees.cashMicros
     if (short) {
       const saleNetProceedsMicros = notionalMicros - entryFees.cashMicros
       const collateralMicros = (notionalMicros * 3n + 1n) / 2n
-      const exposureCollateralMicros = (exposureNotionalMicros * 3n + 1n) / 2n
       const stopCoverCostMicrosValue = yield* shortCoverCostMicros({
         protocol: input.protocol,
         symbol: input.symbol,
@@ -63,9 +69,6 @@ export const conservativeXenonEntryEconomics = (input: {
       })
       const conservativeStopLossMicros =
         stopCoverCostMicrosValue > saleNetProceedsMicros ? stopCoverCostMicrosValue - saleNetProceedsMicros : 0n
-      const requiredBuyingPowerMicros =
-        (collateralMicros > exposureCollateralMicros ? collateralMicros : exposureCollateralMicros) +
-        entryFees.cashMicros
       const result: ConservativeXenonEntryEconomics = {
         side: 'SHORT',
         quantityAtoms,
@@ -92,9 +95,6 @@ export const conservativeXenonEntryEconomics = (input: {
       acquisitionCostMicros > stopExit.conservativeNetMicros
         ? acquisitionCostMicros - stopExit.conservativeNetMicros
         : 0n
-    const exposureWithFeesMicros = exposureNotionalMicros + entryFees.cashMicros
-    const requiredBuyingPowerMicros =
-      acquisitionCostMicros > exposureWithFeesMicros ? acquisitionCostMicros : exposureWithFeesMicros
     const result: ConservativeXenonEntryEconomics = {
       side: 'LONG',
       quantityAtoms,

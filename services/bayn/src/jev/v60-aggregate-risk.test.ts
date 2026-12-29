@@ -169,6 +169,21 @@ describe('V60 aggregate executable funding', () => {
       })
       expect(funded?.exitPlan.maximumQuantityAtoms).toBe((shares * quantityScale).toString())
     }
+
+    // At 996 shares the $100 bid crosses a cent of sell fees that the $99.90 limit does not.
+    // Reserve collateral and fees together at the bid, but keep the lower proceeds for stop loss.
+    const power = 149_402_270_000n
+    const size = (buyingPowerMicros: bigint) => {
+      const capacity = { ...entryCapacity(withoutPrint, options)!, buyingPowerMicros }
+      return Result.getOrThrow(fundV59Order(withoutPrint, capacity, ctx.order, ctx, options))?.conservativeEconomics
+    }
+    expect(size(power)).toMatchObject({
+      quantityAtoms: 996n * quantityScale,
+      requiredBuyingPowerMicros: power,
+      entryFeeMicros: 2_260_000n,
+      saleNetProceedsMicros: 99_498_140_000n,
+    })
+    expect(size(power - 1n)?.quantityAtoms).toBe(995n * quantityScale)
   })
 
   test('a mixed F3 basket funds whole shares at the exact gross, collateral and stop-loss boundaries', async () => {
