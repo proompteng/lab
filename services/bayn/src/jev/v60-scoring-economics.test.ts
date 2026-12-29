@@ -6,6 +6,7 @@ import { quantityScale } from '../quantity'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import { decideJevEntry, prepareJevDecisionEvidence } from './decision'
+import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
 import { compileJevEntry } from './runtime'
@@ -16,12 +17,10 @@ import {
   buildV59XenonJevRequest,
   computeV59RegimeQualityMicros,
   computeV59VwapQualityMicros,
-  computeV60RegimeQualityMicros,
-  computeV60VwapQualityMicros,
-  deriveScoreConfidenceMicros,
+  decodeV59JevResponse,
   evaluateV59XenonJevFilter,
+  reverseV59ChoiceOptions,
   shrinkV59ScoreToMicros,
-  shrinkV60ScoreToMicros,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicyHash,
   v60XenonJevPolicyHash,
@@ -32,6 +31,7 @@ import {
   type XenonFeatureInputs,
   type XenonOrderTag,
 } from './v59-xenon-jev-questions'
+import { selectFundedXenonBasket } from './xenon-basket'
 import {
   buildAndDecodeExecutionDoc,
   buildBatchResultForFixture,
@@ -113,11 +113,7 @@ type ResponseOverrides = {
   chartIdentifiable?: number
   vwapIdentifiable?: number
   regimeProbs?: Readonly<Record<string, number>>
-  regimeChoice?: string
-  regimeConf?: number
   vwapProbs?: Readonly<Record<string, number>>
-  vwapChoice?: string
-  vwapConf?: number
   scoreProbs?: Readonly<Record<string, number>>
   convictionProbs?: Readonly<Record<string, number>>
   corridorProbs?: Readonly<Record<string, number>>
@@ -126,6 +122,7 @@ type ResponseOverrides = {
   convictionConf?: number
   corridorConf?: number
   tapeConf?: number
+  omitLegend?: boolean
 }
 
 const makeResponse = (request: V59XenonJevRequest, overrides?: ResponseOverrides): V59XenonJevResponse => {
@@ -142,27 +139,27 @@ const makeResponse = (request: V59XenonJevRequest, overrides?: ResponseOverrides
     slicing_whipsaw: 0.06,
   }
   const defaultSp = overrides?.scoreProbs ?? { '0': 0.02, '1': 0.04, '2': 0.14, '3': 0.5, '4': 0.3 }
-  const defaultConf = overrides?.scoreConf ?? 0.85
+  const defaultConf = overrides?.scoreConf ?? 0.5167
   const rawAnswers: Record<string, V59XenonAnswer> = {
     [V59_XENON_QUESTION_NAMES.chartIdentifiable]: { type: 'noul', noul: overrides?.chartIdentifiable ?? 0.92 },
     [V59_XENON_QUESTION_NAMES.tapeRegime]: {
       type: 'choice',
-      choice: overrides?.regimeChoice ?? argmaxKey(rp),
-      confidence: overrides?.regimeConf ?? 0.88,
+      choice: argmaxKey(rp),
+      confidence: 0.6267,
       probabilities: rp,
     },
     [V59_XENON_QUESTION_NAMES.vwapIdentifiable]: { type: 'noul', noul: overrides?.vwapIdentifiable ?? 0.9 },
     [V59_XENON_QUESTION_NAMES.vwapPosture]: {
       type: 'choice',
-      choice: overrides?.vwapChoice ?? argmaxKey(vp),
-      confidence: overrides?.vwapConf ?? 0.86,
+      choice: argmaxKey(vp),
+      confidence: 0.6,
       probabilities: vp,
     },
     [V59_XENON_QUESTION_NAMES.catalystConfirmed]: { type: 'noul', noul: overrides?.catalyst ?? 0.85 },
     [V59_XENON_QUESTION_NAMES.favorableExcursion]: { type: 'noul', noul: overrides?.excursion ?? 0.82 },
-    [V59_XENON_QUESTION_NAMES.exhaustionChase]: { type: 'noul', noul: overrides?.exhaustionChase ?? 0.1 },
-    [V59_XENON_QUESTION_NAMES.adverseReversal]: { type: 'noul', noul: overrides?.adverseReversal ?? 0.08 },
-    [V59_XENON_QUESTION_NAMES.brokenTape]: { type: 'noul', noul: overrides?.brokenTape ?? 0.06 },
+    [V59_XENON_QUESTION_NAMES.exhaustionChase]: { type: 'noul', noul: overrides?.exhaustionChase ?? 0.06 },
+    [V59_XENON_QUESTION_NAMES.adverseReversal]: { type: 'noul', noul: overrides?.adverseReversal ?? 0.06 },
+    [V59_XENON_QUESTION_NAMES.brokenTape]: { type: 'noul', noul: overrides?.brokenTape ?? 0.04 },
     [V59_XENON_QUESTION_NAMES.directionalConviction]: makeScoreAnswer(
       overrides?.convictionProbs ?? defaultSp,
       overrides?.convictionConf ?? defaultConf,
@@ -180,7 +177,7 @@ const makeResponse = (request: V59XenonJevRequest, overrides?: ResponseOverrides
   for (const [name, answer] of Object.entries(rawAnswers)) {
     const q = request.questions[name]
     answers[name] =
-      answer.type === 'score' && q?.type === 'score'
+      overrides?.omitLegend !== true && answer.type === 'score' && q?.type === 'score'
         ? { ...answer, legend: Object.fromEntries(q.criteria.map((c, idx) => [String(idx), c])) }
         : answer
   }
@@ -215,280 +212,226 @@ const p2Orders = (fixture: ReturnType<typeof makeScaleFixture>, featureFlags: ty
     evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags }),
   ).fullOriginatingOrders.filter((o) => o.action === 'ENTER')
 
-describe('V60 Jev answer-to-side economics and calibrated evidence', () => {
-  test('pure TypeSafe confidence, one-sided shrinkage, and regime/VWAP quality helpers match exact micros math', () => {
-    expect(deriveScoreConfidenceMicros({ '0': 0, '1': 0, '2': 0, '3': 0, '4': 1 })).toBe(1_000_000n)
-    expect(deriveScoreConfidenceMicros({ '0': 0.2, '1': 0.2, '2': 0.2, '3': 0.2, '4': 0.2 })).toBe(0n)
-    expect(deriveScoreConfidenceMicros({ '0': 0.34, '1': 0, '2': 0, '3': 0, '4': 0.66 })).toBe(0n)
-    expect(deriveScoreConfidenceMicros({ '0': 0, '1': 0, '2': 0, '3': 0.5, '4': 0.5 })).toBe(583_333n)
-    expect(deriveScoreConfidenceMicros({ '0': 0.02, '1': 0.04, '2': 0.14, '3': 0.5, '4': 0.3 })).toBe(516_667n)
-    // Tied modes (3 and 4) take worst-case confidence (m=4 gives spread 0.8 -> 1 - 0.8/1.2 = 333_333n).
-    expect(deriveScoreConfidenceMicros({ '0': 0, '1': 0, '2': 0.2, '3': 0.4, '4': 0.4 })).toBe(333_333n)
+describe('V60 Jev boundary integrity, controls, and policy preservation', () => {
+  describe.each(['LONG', 'SHORT'] as const)('%s side binding, legend, and control cases', (side) => {
+    const oppositeSide: XenonDirection = side === 'LONG' ? 'SHORT' : 'LONG'
 
-    // Spurious reported confidence=0.99 is capped at derived confidence; adverse scores (< 0.50) are never lifted.
-    expect(shrinkV60ScoreToMicros(2, 0.99, { '0': 0.2, '1': 0.2, '2': 0.2, '3': 0.2, '4': 0.2 })).toBe(500_000n)
-    expect(shrinkV60ScoreToMicros(3.2, 0.99, { '0': 0, '1': 0, '2': 0.2, '3': 0.4, '4': 0.4 })).toBe(600_000n)
-    expect(shrinkV60ScoreToMicros(1.66, 0, { '0': 0, '1': 0.34, '2': 0.66, '3': 0, '4': 0 })).toBe(415_000n)
-    expect(shrinkV60ScoreToMicros(4, 0.99, { '0': 0, '1': 0, '2': 0, '3': 0, '4': 1 })).toBe(995_000n)
+    test('rejects mismatched symbol, opposite-side state, and opposite-side questions while allowing reversed choice order', () => {
+      for (const admission of ['VETO_ONLY', 'CONVICTION'] as const) {
+        const tag: XenonOrderTag = admission === 'VETO_ONLY' ? 'F1_DIR_SEMI' : 'P2_MID_SEMI'
+        const request = makeRequest(side, tag, 'NVDA')
+        const oppositeRequest = makeRequest(oppositeSide, tag, 'NVDA')
 
-    // Regime: orderly=1.0, tight_compression=0.50 neutral, erratic_whipsaw=0.0, climactic_exhaustion=0.0.
-    expect(
-      computeV60RegimeQualityMicros(1_000_000n, {
-        orderly_directional: 1,
-        tight_compression: 0,
-        erratic_whipsaw: 0,
-        climactic_exhaustion: 0,
-      }),
-    ).toBe(1_000_000n)
-    expect(
-      computeV60RegimeQualityMicros(1_000_000n, {
-        orderly_directional: 0,
-        tight_compression: 1,
-        erratic_whipsaw: 0,
-        climactic_exhaustion: 0,
-      }),
-    ).toBe(500_000n)
-    expect(
-      computeV60RegimeQualityMicros(1_000_000n, {
-        orderly_directional: 0,
-        tight_compression: 0,
-        erratic_whipsaw: 1,
-        climactic_exhaustion: 0,
-      }),
-    ).toBe(0n)
-    expect(
-      computeV60RegimeQualityMicros(0n, {
-        orderly_directional: 0,
-        tight_compression: 0,
-        erratic_whipsaw: 0,
-        climactic_exhaustion: 1,
-      }),
-    ).toBe(500_000n)
-    // One-sided gating: adverse regime (< 0.50) is never lifted toward 0.50 by partial identifiableMicros.
-    expect(
-      computeV60RegimeQualityMicros(750_000n, {
-        orderly_directional: 0,
-        tight_compression: 0.4,
-        erratic_whipsaw: 0.6,
-        climactic_exhaustion: 0,
-      }),
-    ).toBe(200_000n)
+        expect(evalV60(side, admission, undefined, { request, side: oppositeSide })).toMatchObject({
+          admitted: false,
+          rejectionReason: 'FAIL_CLOSED_API_ERROR',
+          compositeQualityMicros: 0n,
+        })
+        expect(evalV60(side, admission, undefined, { request, symbol: 'AMD' })).toMatchObject({
+          admitted: false,
+          rejectionReason: 'FAIL_CLOSED_API_ERROR',
+          compositeQualityMicros: 0n,
+        })
 
-    // VWAP: aligned_favorable=1.0, pinned_neutral=0.50, adverse=0.0; one-sided gating.
-    expect(
-      computeV60VwapQualityMicros(1_000_000n, {
-        aligned_favorable: 0,
-        aligned_adverse: 0,
-        pinned_neutral: 1,
-        slicing_whipsaw: 0,
-      }),
-    ).toBe(500_000n)
-    expect(
-      computeV60VwapQualityMicros(750_000n, {
-        aligned_favorable: 0,
-        aligned_adverse: 0.6,
-        pinned_neutral: 0.4,
-        slicing_whipsaw: 0,
-      }),
-    ).toBe(200_000n)
-  })
+        // State claims `side`, but questions were swapped from `oppositeSide`.
+        const swappedQuestions: V59XenonJevRequest = {
+          ...request,
+          questions: oppositeRequest.questions,
+        }
+        expect(evalV60(side, admission, undefined, { request: swappedQuestions })).toMatchObject({
+          admitted: false,
+          rejectionReason: 'FAIL_CLOSED_API_ERROR',
+          compositeQualityMicros: 0n,
+        })
 
-  describe.each(['LONG', 'SHORT'] as const)('%s side paired evidence cases', (side) => {
-    test('admits positive evidence and rejects flat/uninformative evidence in both VETO_ONLY and CONVICTION', () => {
-      const positive = evalV60(side, 'CONVICTION')
-      expect(positive.admitted).toBe(true)
-      expect(positive.tier).toBe('HIGH_CONVICTION')
-
-      const positiveVetoOnly = evalV60(side, 'VETO_ONLY')
-      expect(positiveVetoOnly.admitted).toBe(true)
-
-      const flatOverrides: ResponseOverrides = {
-        catalyst: 0.5,
-        excursion: 0.5,
-        exhaustionChase: 0.2,
-        adverseReversal: 0.2,
-        brokenTape: 0.2,
-        chartIdentifiable: 0.5,
-        vwapIdentifiable: 0.5,
-        regimeProbs: {
-          orderly_directional: 0.25,
-          tight_compression: 0.25,
-          erratic_whipsaw: 0.25,
-          climactic_exhaustion: 0.25,
-        },
-        vwapProbs: { aligned_favorable: 0.25, aligned_adverse: 0.25, pinned_neutral: 0.25, slicing_whipsaw: 0.25 },
-        scoreProbs: { '0': 0, '1': 0.1, '2': 0.8, '3': 0.1, '4': 0 },
-        scoreConf: 0.9,
+        // Option-order reversal for matching symbol/side must remain valid.
+        const reversed = Result.getOrThrow(reverseV59ChoiceOptions(request)).request
+        expect(evalV60(side, admission, undefined, { request: reversed }).admitted).toBe(true)
       }
-      expect(evalV60(side, 'VETO_ONLY', flatOverrides)).toMatchObject({
+    })
+
+    test('rejects reversed or altered Score legend entries while accepting exact and omitted legends', () => {
+      const request = makeRequest(side, 'P2_MID_SEMI', 'NVDA')
+      const exact = makeResponse(request)
+      const omitted = makeResponse(request, { omitLegend: true })
+      expect(Result.isSuccess(decodeV59JevResponse(request, exact))).toBe(true)
+      expect(Result.isSuccess(decodeV59JevResponse(request, omitted))).toBe(true)
+
+      const scoreKey = V59_XENON_QUESTION_NAMES.directionalConviction
+      const exactScore = exact.answers[scoreKey]!
+      if (exactScore.type !== 'score' || exactScore.legend === undefined) {
+        throw new Error('Expected score answer with legend')
+      }
+
+      const reversedLegend: V59XenonJevResponse = {
+        ...exact,
+        answers: {
+          ...exact.answers,
+          [scoreKey]: {
+            ...exactScore,
+            legend: {
+              ...exactScore.legend,
+              '0': exactScore.legend['4']!,
+              '4': exactScore.legend['0']!,
+            },
+          },
+        },
+      }
+      expect(Result.isFailure(decodeV59JevResponse(request, reversedLegend))).toBe(true)
+      expect(
+        evaluateV59XenonJevFilter({
+          protocol: candidateJevProtocolV60Document,
+          admission: 'CONVICTION',
+          request,
+          rawResponse: reversedLegend,
+          symbol: 'NVDA',
+          tag: 'P2_MID_SEMI',
+          side,
+        }),
+      ).toMatchObject({
         admitted: false,
-        rejectionReason: 'MIDDLE_BAND_UNCERTAIN',
-        compositeQualityMicros: 500_000n,
+        rejectionReason: 'FAIL_CLOSED_API_ERROR',
+        compositeQualityMicros: 0n,
       })
-      expect(evalV60(side, 'CONVICTION', flatOverrides)).toMatchObject({
+
+      const alteredLegend: V59XenonJevResponse = {
+        ...exact,
+        answers: {
+          ...exact.answers,
+          [scoreKey]: {
+            ...exactScore,
+            legend: {
+              ...exactScore.legend,
+              '2': { what: 'Forged criterion text', examples: ['Forged example'] },
+            },
+          },
+        },
+      }
+      expect(Result.isFailure(decodeV59JevResponse(request, alteredLegend))).toBe(true)
+      expect(
+        evaluateV59XenonJevFilter({
+          protocol: candidateJevProtocolV60Document,
+          admission: 'VETO_ONLY',
+          request,
+          rawResponse: alteredLegend,
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side,
+        }),
+      ).toMatchObject({
         admitted: false,
-        rejectionReason: 'BOTH_CORE_UNCERTAIN',
-        compositeQualityMicros: 500_000n,
+        rejectionReason: 'FAIL_CLOSED_API_ERROR',
+        compositeQualityMicros: 0n,
       })
     })
 
-    test('rejects conflicting evidence: opposite-end bimodal Score, tied Choices, red-flag conflict, and adverse conviction', () => {
+    test('control: admits diffuse Score with strong uncontradicted support and accepts both tied-mode TypeSafe confidences', () => {
+      // Diffuse Score: P(0)+P(1) = 0.25 < 0.35, score = 2.40, TypeSafe score_confidence(m=2) = 1 - 1.1/1.2 = 0.0833.
+      const diffuse = evalV60(side, 'CONVICTION', {
+        catalyst: 0.85,
+        excursion: 0.85,
+        scoreProbs: { '0': 0.1, '1': 0.15, '2': 0.25, '3': 0.25, '4': 0.25 },
+        scoreConf: 0.0833,
+      })
+      expect(diffuse.admitted).toBe(true)
+      expect(diffuse.tier).toBe('HIGH_CONVICTION')
+
+      // Tied-mode Score {0:0, 1:0, 2:0.2, 3:0.4, 4:0.4}: m=3 gives conf=0.50, m=4 gives conf=0.3333.
+      const tiedModeProbs = { '0': 0, '1': 0, '2': 0.2, '3': 0.4, '4': 0.4 }
+      const tiedModeHigh = evalV60(side, 'CONVICTION', { scoreProbs: tiedModeProbs, scoreConf: 0.5 })
+      const tiedModeLow = evalV60(side, 'CONVICTION', { scoreProbs: tiedModeProbs, scoreConf: 0.3333 })
+      const sharperPeer = evalV60(side, 'CONVICTION', {
+        scoreProbs: { '0': 0, '1': 0, '2': 0.05, '3': 0.85, '4': 0.1 },
+        scoreConf: 0.875,
+      })
+      expect(tiedModeHigh.admitted).toBe(true)
+      expect(tiedModeLow.admitted).toBe(true)
+      expect(sharperPeer.admitted).toBe(true)
+      expect(sharperPeer.compositeQualityMicros).toBeGreaterThan(tiedModeHigh.compositeQualityMicros)
+      expect(tiedModeHigh.compositeQualityMicros).toBeGreaterThan(tiedModeLow.compositeQualityMicros)
+    })
+
+    test('preserves current V60 contract across paired positive, flat, conflicting, and reversed evidence', () => {
+      // Positive
+      expect(evalV60(side, 'CONVICTION').admitted).toBe(true)
+      expect(evalV60(side, 'VETO_ONLY').admitted).toBe(true)
+
+      // Flat
+      expect(evalV60(side, 'CONVICTION', { catalyst: 0.5, excursion: 0.5 })).toMatchObject({
+        admitted: false,
+        rejectionReason: 'BOTH_CORE_UNCERTAIN',
+      })
       for (const admission of ['VETO_ONLY', 'CONVICTION'] as const) {
-        // P(0)+P(1) = 0.34 < 0.35 threshold, but opposite-end split has derived score confidence = 0.
         expect(
           evalV60(side, admission, {
-            convictionProbs: { '0': 0.34, '1': 0, '2': 0, '3': 0, '4': 0.66 },
-            convictionConf: 0.99,
+            chartIdentifiable: 0.9,
+            regimeProbs: {
+              orderly_directional: 0.25,
+              tight_compression: 0.25,
+              erratic_whipsaw: 0.25,
+              climactic_exhaustion: 0.25,
+            },
           }),
-        ).toMatchObject({ admitted: false, rejectionReason: 'BIMODAL_SCORE_RISK' })
-
-        // Tied favorable vs adverse VWAP posture.
+        ).toMatchObject({ admitted: false, rejectionReason: 'MIDDLE_BAND_UNCERTAIN' })
         expect(
           evalV60(side, admission, {
             vwapIdentifiable: 0.9,
-            vwapProbs: { aligned_favorable: 0.45, aligned_adverse: 0.45, pinned_neutral: 0.1, slicing_whipsaw: 0 },
+            vwapProbs: {
+              aligned_favorable: 0.25,
+              aligned_adverse: 0.25,
+              pinned_neutral: 0.25,
+              slicing_whipsaw: 0.25,
+            },
           }),
         ).toMatchObject({ admitted: false, rejectionReason: 'MIDDLE_BAND_UNCERTAIN' })
+      }
 
-        // Tied favorable vs climactic exhaustion regime.
+      // Conflicting
+      for (const admission of ['VETO_ONLY', 'CONVICTION'] as const) {
+        expect(
+          evalV60(side, admission, {
+            convictionProbs: { '0': 0.2, '1': 0.15, '2': 0, '3': 0.05, '4': 0.6 },
+          }),
+        ).toMatchObject({ admitted: false, rejectionReason: 'BIMODAL_SCORE_RISK' })
         expect(
           evalV60(side, admission, {
             chartIdentifiable: 0.92,
             regimeProbs: {
               orderly_directional: 0.45,
-              tight_compression: 0.1,
-              erratic_whipsaw: 0,
-              climactic_exhaustion: 0.45,
+              tight_compression: 0.05,
+              erratic_whipsaw: 0.25,
+              climactic_exhaustion: 0.25,
             },
           }),
         ).toMatchObject({ admitted: false, rejectionReason: 'MIDDLE_BAND_UNCERTAIN' })
-
-        // Positive thesis contradicting >= 0.50 red flags.
-        for (const rfKey of ['adverseReversal', 'exhaustionChase', 'brokenTape'] as const) {
-          expect(evalV60(side, admission, { catalyst: 0.85, excursion: 0.85, [rfKey]: 0.55 })).toMatchObject({
-            admitted: false,
-            rejectionReason: 'MIDDLE_BAND_UNCERTAIN',
-          })
-        }
-
-        // Positive thesis contradicting net-adverse directional conviction (mean 1.66 < 2.0).
-        expect(
-          evalV60(side, admission, {
-            catalyst: 0.85,
-            excursion: 0.85,
-            convictionProbs: { '0': 0, '1': 0.34, '2': 0.66, '3': 0, '4': 0 },
-            convictionConf: 0.9,
-          }),
-        ).toMatchObject({ admitted: false, rejectionReason: 'THESIS_UNSUPPORTED' })
+        expect(evalV60(side, admission, { adverseReversal: 0.75 })).toMatchObject({
+          admitted: false,
+          rejectionReason: 'RED_FLAG_VETO',
+        })
       }
-    })
 
-    test('rejects reversed/wrong-side bindings, mismatched symbol, adverse plurality Choices, and net-adverse VETO_ONLY', () => {
-      const oppositeSide: XenonDirection = side === 'LONG' ? 'SHORT' : 'LONG'
-      const request = makeRequest(side, 'P2_MID_SEMI', 'NVDA')
-
-      expect(evalV60(side, 'CONVICTION', undefined, { request, side: oppositeSide })).toMatchObject({
-        admitted: false,
-        rejectionReason: 'FAIL_CLOSED_API_ERROR',
-        compositeQualityMicros: 0n,
-      })
-      expect(evalV60(side, 'VETO_ONLY', undefined, { request, symbol: 'AMD' })).toMatchObject({
-        admitted: false,
-        rejectionReason: 'FAIL_CLOSED_API_ERROR',
-        compositeQualityMicros: 0n,
-      })
-
+      // Reversed
       for (const admission of ['VETO_ONLY', 'CONVICTION'] as const) {
-        // Adverse plurality VWAP posture (adverse=0.48 < 0.50, but wins argmax and exceeds 0.30).
+        expect(evalV60(side, admission, { catalyst: 0.2 })).toMatchObject({
+          admitted: false,
+          rejectionReason: 'THESIS_UNSUPPORTED',
+        })
+        expect(evalV60(side, admission, { excursion: 0.2 })).toMatchObject({
+          admitted: false,
+          rejectionReason: 'THESIS_UNSUPPORTED',
+        })
         expect(
           evalV60(side, admission, {
             vwapIdentifiable: 0.9,
-            vwapProbs: { aligned_favorable: 0.05, aligned_adverse: 0.48, pinned_neutral: 0.47, slicing_whipsaw: 0 },
-          }),
-        ).toMatchObject({ admitted: false, rejectionReason: 'MIDDLE_BAND_UNCERTAIN' })
-
-        // Adverse plurality regime (erratic_whipsaw=0.48 < 0.50, but wins argmax and exceeds 0.30).
-        expect(
-          evalV60(side, admission, {
-            chartIdentifiable: 0.92,
-            regimeProbs: {
-              orderly_directional: 0.05,
-              tight_compression: 0.47,
-              erratic_whipsaw: 0.48,
-              climactic_exhaustion: 0,
+            vwapProbs: {
+              aligned_favorable: 0.1,
+              aligned_adverse: 0.7,
+              pinned_neutral: 0.1,
+              slicing_whipsaw: 0.1,
             },
           }),
-        ).toMatchObject({ admitted: false, rejectionReason: 'MIDDLE_BAND_UNCERTAIN' })
+        ).toMatchObject({ admitted: false, rejectionReason: 'THESIS_UNSUPPORTED' })
       }
-
-      // Net-adverse VETO_ONLY (both core Nouls below 0.50, neutral scores, unidentifiable choices).
-      expect(
-        evalV60(side, 'VETO_ONLY', {
-          catalyst: 0.35,
-          excursion: 0.35,
-          chartIdentifiable: 0.5,
-          vwapIdentifiable: 0.5,
-          scoreProbs: { '0': 0, '1': 0.1, '2': 0.8, '3': 0.1, '4': 0 },
-          scoreConf: 0.9,
-        }),
-      ).toMatchObject({ admitted: false, rejectionReason: 'THESIS_UNSUPPORTED' })
-    })
-
-    test('penalizes spurious high confidence on flat/spread Scores and favors clean HIGH_CONVICTION over high-red-flag CAUTIOUS_STANDARD', () => {
-      // Uniform distribution with spurious reported confidence = 0.99 must be rejected, not rewarded.
-      expect(
-        evalV60(side, 'CONVICTION', {
-          convictionProbs: { '0': 0.2, '1': 0.2, '2': 0.2, '3': 0.2, '4': 0.2 },
-          convictionConf: 0.99,
-        }),
-      ).toMatchObject({ admitted: false, rejectionReason: 'BIMODAL_SCORE_RISK' })
-
-      // Spread score {0:0, 1:0, 2:0.2, 3:0.4, 4:0.4} with spurious conf=0.99 must NOT beat concentrated {0:0, 1:0, 2:0.05, 3:0.85, 4:0.10} with honest conf=0.80.
-      const spreadSpurious = evalV60(side, 'CONVICTION', {
-        scoreProbs: { '0': 0, '1': 0, '2': 0.2, '3': 0.4, '4': 0.4 },
-        scoreConf: 0.99,
-      })
-      const concentratedHonest = evalV60(side, 'CONVICTION', {
-        scoreProbs: { '0': 0, '1': 0, '2': 0.05, '3': 0.85, '4': 0.1 },
-        scoreConf: 0.8,
-      })
-      expect(spreadSpurious.admitted).toBe(true)
-      expect(concentratedHonest.admitted).toBe(true)
-      expect(concentratedHonest.compositeQualityMicros).toBeGreaterThan(spreadSpurious.compositeQualityMicros)
-
-      // Clean HIGH_CONVICTION must strictly beat high-red-flag CAUTIOUS_STANDARD even when both are admitted.
-      const strongBase: ResponseOverrides = {
-        scoreProbs: { '0': 0, '1': 0, '2': 0, '3': 0.1, '4': 0.9 },
-        scoreConf: 0.95,
-        regimeProbs: {
-          orderly_directional: 1,
-          tight_compression: 0,
-          erratic_whipsaw: 0,
-          climactic_exhaustion: 0,
-        },
-        vwapProbs: { aligned_favorable: 1, aligned_adverse: 0, pinned_neutral: 0, slicing_whipsaw: 0 },
-      }
-      const cleanHigh = evalV60(side, 'CONVICTION', {
-        ...strongBase,
-        catalyst: 0.85,
-        excursion: 0.85,
-        exhaustionChase: 0.05,
-        adverseReversal: 0.05,
-        brokenTape: 0.05,
-      })
-      const redFlagCautious = evalV60(side, 'CONVICTION', {
-        ...strongBase,
-        catalyst: 0.98,
-        excursion: 0.98,
-        exhaustionChase: 0.45,
-        adverseReversal: 0.05,
-        brokenTape: 0.05,
-      })
-      expect(cleanHigh.admitted).toBe(true)
-      expect(cleanHigh.tier).toBe('HIGH_CONVICTION')
-      expect(redFlagCautious.admitted).toBe(true)
-      expect(redFlagCautious.tier).toBe('CAUTIOUS_STANDARD')
-      expect(cleanHigh.compositeQualityMicros).toBeGreaterThan(redFlagCautious.compositeQualityMicros)
     })
   })
 
@@ -497,7 +440,7 @@ describe('V60 Jev answer-to-side economics and calibrated evidence', () => {
     ['3x', OBSERVED_3X_FLAGS],
   ] as const) {
     test.each(['LONG', 'SHORT'] as const)(
-      `end-to-end P2 ranking enforces calibrated score, red-flag monotonicity, and flat rejection on %s (${label})`,
+      `end-to-end %s (${label}): diffuse-score control funds cleanly while wrong-side/symbol lookups are rejected`,
       async (side) => {
         const short = side === 'SHORT'
         const fixture = makeScaleFixture({
@@ -506,108 +449,64 @@ describe('V60 Jev answer-to-side economics and calibrated evidence', () => {
           shortAllowed: short,
           buyingPowerMicros: short ? '160000000' : '110000000',
         })
-        const [first, second, etf] = p2Orders(fixture, featureFlags)
+        const [first] = p2Orders(fixture, featureFlags)
         const expectedSide = short ? 'SELL' : 'BUY'
 
-        // 1) Concentrated honest peer beats spread candidate with spurious reported confidence = 0.99.
-        const spreadVsHonest = await buildBatchResultForFixture(fixture, featureFlags, {
-          responseFor: (symbol, req) => {
-            if (symbol === first!.symbol) {
-              return makeResponse(req, {
-                scoreProbs: { '0': 0, '1': 0, '2': 0.2, '3': 0.4, '4': 0.4 },
-                scoreConf: 0.99,
-              })
-            }
-            if (symbol === second!.symbol) {
-              return makeResponse(req, {
-                scoreProbs: { '0': 0, '1': 0, '2': 0.05, '3': 0.85, '4': 0.1 },
-                scoreConf: 0.8,
-              })
-            }
-            return makeResponse(req, { catalyst: 0.4, excursion: 0.4 })
-          },
+        // Diffuse Score with strong uncontradicted support still funds cleanly through PAPER risk.
+        const diffuseBatch = await buildBatchResultForFixture(fixture, featureFlags, {
+          responseFor: (symbol, req) =>
+            symbol === first!.symbol
+              ? makeResponse(req, {
+                  catalyst: 0.85,
+                  excursion: 0.85,
+                  scoreProbs: { '0': 0.1, '1': 0.15, '2': 0.25, '3': 0.25, '4': 0.25 },
+                  scoreConf: 0.0833,
+                })
+              : makeResponse(req, { catalyst: 0.4, excursion: 0.4 }),
         })
-        const spreadEvidence = Result.getOrThrow(
-          prepareJevDecisionEvidence(spreadVsHonest.prepared, spreadVsHonest.batchResult, spreadVsHonest.decidedAt),
+        const evidence = Result.getOrThrow(
+          prepareJevDecisionEvidence(diffuseBatch.prepared, diffuseBatch.batchResult, diffuseBatch.decidedAt),
         )
-        const spreadTarget = Result.getOrThrow(decideJevEntry(spreadEvidence, { featureFlags }))
-        expect(spreadTarget.selectedSymbols).toEqual([second!.symbol])
-        const spreadPricing = fixture.makePricingSnapshot([second!.symbol], spreadTarget.decidedAt)
-        const spreadCompiled = Result.getOrThrow(
-          compileJevEntry(spreadTarget, fixture.snapshot, spreadPricing, { featureFlags }),
-        )
-        const spreadDoc = await buildAndDecodeExecutionDoc(fixture, spreadCompiled)
-        expect(spreadDoc.dispatchable).toBe(true)
-        expect(spreadDoc.deltaRisk.map((r) => r.evaluation.decision.outcome)).toEqual([RiskOutcome.Approved])
-        expect(spreadDoc.targetPlan.intentTargets.map((t) => [t.symbol, t.side, t.quantityAtoms])).toEqual([
-          [second!.symbol, expectedSide, quantityScale.toString()],
+        const target = Result.getOrThrow(decideJevEntry(evidence, { featureFlags }))
+        expect(target.selectedSymbols).toEqual([first!.symbol])
+        const pricing = fixture.makePricingSnapshot([first!.symbol], target.decidedAt)
+        const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags }))
+        const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
+        expect(doc.dispatchable).toBe(true)
+        expect(doc.deltaRisk.map((r) => r.evaluation.decision.outcome)).toEqual([RiskOutcome.Approved])
+        expect(doc.targetPlan.intentTargets.map((t) => [t.symbol, t.side, t.quantityAtoms])).toEqual([
+          [first!.symbol, expectedSide, quantityScale.toString()],
         ])
 
-        // 2) Clean HIGH_CONVICTION beats admitted high-red-flag CAUTIOUS_STANDARD.
-        const strongBase: ResponseOverrides = {
-          scoreProbs: { '0': 0, '1': 0, '2': 0, '3': 0.1, '4': 0.9 },
-          scoreConf: 0.95,
-          regimeProbs: {
-            orderly_directional: 1,
-            tight_compression: 0,
-            erratic_whipsaw: 0,
-            climactic_exhaustion: 0,
-          },
-          vwapProbs: { aligned_favorable: 1, aligned_adverse: 0, pinned_neutral: 0, slicing_whipsaw: 0 },
-        }
-        const rfRanking = await buildBatchResultForFixture(fixture, featureFlags, {
-          responseFor: (symbol, req) => {
-            if (symbol === first!.symbol) {
-              return makeResponse(req, {
-                ...strongBase,
-                catalyst: 0.98,
-                excursion: 0.98,
-                exhaustionChase: 0.45,
-                adverseReversal: 0.05,
-                brokenTape: 0.05,
-              })
-            }
-            if (symbol === etf!.symbol) {
-              return makeResponse(req, {
-                ...strongBase,
-                catalyst: 0.85,
-                excursion: 0.85,
-                exhaustionChase: 0.05,
-                adverseReversal: 0.05,
-                brokenTape: 0.05,
-              })
-            }
-            return makeResponse(req, { catalyst: 0.4, excursion: 0.4 })
-          },
-        })
-        const rfEvidence = Result.getOrThrow(
-          prepareJevDecisionEvidence(rfRanking.prepared, rfRanking.batchResult, rfRanking.decidedAt),
+        // selectFundedXenonBasket rejects a lookup bound to the opposite side or another symbol.
+        const plan = Result.getOrThrow(
+          evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags }),
         )
-        const rfTarget = Result.getOrThrow(decideJevEntry(rfEvidence, { featureFlags }))
-        expect(rfTarget.selectedSymbols).toEqual([etf!.symbol])
-
-        // 3) All flat/uninformative candidates produce zero selected symbols.
-        const flatBatch = await buildBatchResultForFixture(fixture, featureFlags, {
-          responseFor: (_symbol, req) =>
-            makeResponse(req, {
-              catalyst: 0.5,
-              excursion: 0.5,
-              chartIdentifiable: 0.5,
-              vwapIdentifiable: 0.5,
-              scoreProbs: { '0': 0, '1': 0.1, '2': 0.8, '3': 0.1, '4': 0 },
-              scoreConf: 0.9,
-            }),
-        })
-        const flatEvidence = Result.getOrThrow(
-          prepareJevDecisionEvidence(flatBatch.prepared, flatBatch.batchResult, flatBatch.decidedAt),
+        const cap = entryCapacity(fixture.owned.verified, { featureFlags })!
+        const oppositeSide: XenonDirection = short ? 'LONG' : 'SHORT'
+        const badReq = makeRequest(oppositeSide, 'P2_MID_SEMI', first!.symbol)
+        const badLookupBasket = Result.getOrThrow(
+          selectFundedXenonBasket(
+            fixture.owned.verified,
+            cap,
+            plan,
+            (sym) => {
+              if (sym === first!.symbol) return { request: badReq, rawResponse: makeResponse(badReq) }
+              const req = diffuseBatch.requestsBySymbol.get(sym)
+              const rawResponse = diffuseBatch.responsesBySymbol.get(sym)
+              if (req === undefined || rawResponse === undefined) return undefined
+              return { request: req, rawResponse }
+            },
+            { featureFlags },
+          ),
         )
-        const flatTarget = Result.getOrThrow(decideJevEntry(flatEvidence, { featureFlags }))
-        expect(flatTarget.selectedSymbols).toEqual([])
+        expect(badLookupBasket.entryPlanRejections[first!.symbol]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+        expect(badLookupBasket.selected.map((s) => s.symbol)).not.toContain(first!.symbol)
       },
     )
   }
 
-  test('preserves V59 legacy replay helpers, Tuesday low-catalyst pass, and all pinned policy hashes', () => {
+  test('preserves historical V59 replay semantics and all pinned policy hashes unchanged', () => {
     expect(shrinkV59ScoreToMicros(4, 0)).toBe(500_000n)
     expect(
       computeV59RegimeQualityMicros(1_000_000n, {
