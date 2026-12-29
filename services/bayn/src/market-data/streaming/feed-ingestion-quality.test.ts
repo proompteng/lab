@@ -305,7 +305,7 @@ describe('IEX WS + REST feed ingestion quality', () => {
 
   test('retains earlier ingestion timestamp on late identical same-eventAt redelivery and avoids OFI double-counting', () => {
     const t = end + 1_000
-    const tradePayload = { p: 130.01, s: 100 }
+    const tradePayload = { i: 5001, p: 130.01, s: 100 }
     const quotePayload = { bp: 130.0, bs: 200, ap: 130.02, as: 200 }
 
     const firstTrade = rawRecord('trades', 10, t, tradePayload, { source: 'rest_latest', ingestAtMs: t + 1_297 })
@@ -330,6 +330,7 @@ describe('IEX WS + REST feed ingestion quality', () => {
     expect(state.quotes.get('AAPL')?.value.ingestedAt).toBe(new Date(t + 500).toISOString().replace('Z', '000000Z'))
     expect(state.trades.get('AAPL')?.value.sourceOffset).toBe('10')
     expect(state.trades.get('AAPL')?.value.ingestedAt).toBe(new Date(t + 1_297).toISOString().replace('Z', '000000Z'))
+    expect(state.trades.get('AAPL')?.executionId).toBe('5001')
 
     // Late redelivery must not inflate HFT OFI bucket maxAvailableAtMs or trade volume/count.
     const internalQuoteBucket = state.hftOfi.quotes.get('AAPL')?.buckets[0]
@@ -354,7 +355,7 @@ describe('IEX WS + REST feed ingestion quality', () => {
   test('prefers earlier-ingested ws observation over slower rest_latest for identical same-eventAt tick without double-counting OFI', () => {
     const t = end + 1_000
     const quotePayload = { bp: 130.0, bs: 200, ap: 130.02, as: 200 }
-    const tradePayload = { p: 130.01, s: 100 }
+    const tradePayload = { i: 5002, p: 130.01, s: 100 }
 
     const restQuote = rawRecord('quotes', 10, t, quotePayload, { source: 'rest_latest', ingestAtMs: t + 900 })
     const wsQuote = rawRecord('quotes', 11, t, quotePayload, { source: 'ws', ingestAtMs: t + 40 })
@@ -374,6 +375,44 @@ describe('IEX WS + REST feed ingestion quality', () => {
     expect(state.hftOfi.quotes.get('AAPL')?.buckets[0]?.quoteCount).toBe(1)
     expect(state.hftOfi.trades.get('AAPL')?.buckets[0]?.tradeCount).toBe(1)
     expect(state.hftOfi.trades.get('AAPL')?.buckets[0]?.volumeAtoms).toBe(String(100n * 1_000_000_000n))
+  })
+
+  test('preserves distinct same-eventAt executions with different 64-bit trade IDs or missing IDs', () => {
+    const t = end + 1_000
+    const tradeWithRawId = (offset: number, rawId: string, ingestAtMs: number): KafkaMarketRecord => {
+      const base = rawRecord('trades', offset, t, { p: 130.01, s: 100 }, { source: 'ws', ingestAtMs })
+      return {
+        ...base,
+        value: base.value.replace('"payload":{', `"payload":{"i":${rawId},`),
+      }
+    }
+
+    const first = tradeWithRawId(10, '9007199254740993', t + 40)
+    const distinctLater = tradeWithRawId(11, '9007199254740994', t + 80)
+    const distinctEqual = tradeWithRawId(12, '9007199254740995', t + 80)
+    const redeliveryOfFirst = tradeWithRawId(13, '9007199254740993', t + 120)
+    const missingIdA = rawRecord('trades', 14, t, { p: 130.01, s: 100 }, { source: 'ws', ingestAtMs: t + 130 })
+    const missingIdB = rawRecord('trades', 15, t, { p: 130.01, s: 100 }, { source: 'ws', ingestAtMs: t + 140 })
+
+    let state = incorporate([...baseBars(), featureRecord, first], t + 50)
+    state = incorporateMarketRecord(state, distinctLater, universe, t + 90)
+    state = incorporateMarketRecord(state, distinctEqual, universe, t + 90)
+    state = incorporateMarketRecord(state, redeliveryOfFirst, universe, t + 130)
+    state = incorporateMarketRecord(state, missingIdA, universe, t + 140)
+    state = incorporateMarketRecord(state, missingIdB, universe, t + 150)
+
+    const history = state.tradeHistory.get('AAPL') ?? []
+    expect(history.map((entry) => entry.value.sourceOffset)).toEqual(['10', '11', '12', '14', '15'])
+    expect(history.map((entry) => entry.executionId)).toEqual([
+      '9007199254740993',
+      '9007199254740994',
+      '9007199254740995',
+      undefined,
+      undefined,
+    ])
+    const tradeBucket = state.hftOfi.trades.get('AAPL')?.buckets[0]
+    expect(tradeBucket?.tradeCount).toBe(5)
+    expect(tradeBucket?.volumeAtoms).toBe(String(500n * 1_000_000_000n))
   })
 
   test('valid control: distinct same-eventAt quote update replaces prior wide quote and updates spread and print direction', () => {

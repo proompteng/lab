@@ -55,6 +55,9 @@ export interface ObservedQuoteSource {
   readonly offset: string
   readonly availableAtMs: number
 }
+export interface ObservedTrade extends ObservedMarketValue<IntradayTrade> {
+  readonly executionId?: string
+}
 export interface ObservedBar extends ObservedMarketValue<IntradayBar> {
   readonly firstPublication?: ObservedMarketValue<IntradayBar>
 }
@@ -75,9 +78,9 @@ export interface StreamingProjection {
   readonly lastUnretainedBarSequence: number
   readonly bars: ReadonlyMap<string, readonly ObservedBar[]>
   readonly quotes: ReadonlyMap<string, ObservedMarketValue<IntradayQuote>>
-  readonly trades: ReadonlyMap<string, ObservedMarketValue<IntradayTrade>>
+  readonly trades: ReadonlyMap<string, ObservedTrade>
   readonly quoteHistory: ReadonlyMap<string, readonly ObservedMarketValue<IntradayQuote>[]>
-  readonly tradeHistory: ReadonlyMap<string, readonly ObservedMarketValue<IntradayTrade>[]>
+  readonly tradeHistory: ReadonlyMap<string, readonly ObservedTrade[]>
   readonly minimumObservationMs: number
   /** Oldest minute once a symbol fills its retained window. Survives worker transfers and compact cuts. */
   readonly fullBarWindowStarts: ReadonlyMap<string, string>
@@ -233,6 +236,20 @@ export const sameQuoteMarketValues = (a: IntradayQuote, b: IntradayQuote): boole
 
 export const sameTradeMarketValues = (a: IntradayTrade, b: IntradayTrade): boolean =>
   sameQuoteOrTradeIdentity(a, b) && Object.is(a.price, b.price) && Object.is(a.size, b.size)
+
+const findMatchingSameEventTrade = (
+  history: readonly ObservedTrade[] | undefined,
+  trade: IntradayTrade,
+  executionId: string,
+): ObservedTrade | undefined => {
+  if (history === undefined || history.length === 0) return undefined
+  for (let index = history.length - 1; index >= 0; index--) {
+    const entry = history[index]!
+    if (!sameIntradayInstant(entry.value.eventAt, trade.eventAt)) break
+    if (entry.executionId === executionId && sameTradeMarketValues(trade, entry.value)) return entry
+  }
+  return undefined
+}
 
 /** Copy a bounded immutable FIFO without triggering a second backing-store grow at capacity. */
 const appendBoundedHistory = <A>(previous: readonly A[] | undefined, entry: A, limit: number): readonly A[] => {
@@ -645,17 +662,25 @@ const incorporateDecodedRecord = (
       const symbol = event.value.symbol
       const current = state.trades.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
-      const duplicateValues = current !== undefined && sameTradeMarketValues(event.value, current.value)
-      if (duplicateValues && compareIntradayInstants(event.value.ingestedAt, current.value.ingestedAt) > 0) {
+      const previousHistory = state.tradeHistory.get(symbol)
+      const matchedDuplicate =
+        event.executionId === undefined
+          ? undefined
+          : findMatchingSameEventTrade(previousHistory, event.value, event.executionId)
+      const duplicateValues = matchedDuplicate !== undefined
+      if (
+        matchedDuplicate !== undefined &&
+        compareIntradayInstants(event.value.ingestedAt, matchedDuplicate.value.ingestedAt) > 0
+      ) {
         return recordDuplicateCoordinate(state, record)
       }
-      const entry: ObservedMarketValue<IntradayTrade> = {
+      const entry: ObservedTrade = {
         value: event.value,
         availableAtMs,
         sequence,
         recordHash: sha256(record.value),
+        ...(event.executionId === undefined ? {} : { executionId: event.executionId }),
       }
-      const previousHistory = state.tradeHistory.get(symbol)
       const evicted =
         previousHistory !== undefined && previousHistory.length >= 512
           ? previousHistory[previousHistory.length - 512]
