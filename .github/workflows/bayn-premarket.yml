@@ -70,7 +70,7 @@ jobs:
         if: always()
         run: bun services/bayn/scripts/bayn-readiness.mjs --shadows | tee -a "$GITHUB_STEP_SUMMARY"
 
-  replay:
+  replay-session:
     needs: preflight
     if: >-
       (success() && needs.preflight.outputs.revision != '' && needs.preflight.outputs.session != '' &&
@@ -83,6 +83,12 @@ jobs:
         needs.preflight.outputs.provider_transport == 'UNVERIFIED')
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - late
+          - short
     steps:
       - uses: actions/checkout@v5
         with:
@@ -104,14 +110,66 @@ jobs:
             services/dorvud/gradle/**
             services/bayn/scripts/replay-market-feed.sh
       - run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/bayn
-      - name: Replay the deployed BAYN revision with an isolated broker
+      - name: Replay deployed BAYN session group with an isolated broker
         env:
-          SESSION: ${{ needs.preflight.outputs.session }}
+          GROUP: ${{ matrix.group }}
+          EXPECTED_REVISION: ${{ needs.preflight.outputs.revision }}
         run: |
           set -euo pipefail
-          bash services/bayn/scripts/test-market-data-replay.sh --session | tee "$RUNNER_TEMP/replay.log"
-          grep -E '^\{"scenario"|^Replay fill' "$RUNNER_TEMP/replay.log" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "${{ needs.preflight.outputs.provider_transport }}" != PASS ]]; then
+          actual_revision=$(git rev-parse HEAD)
+          if [[ "$actual_revision" != "$EXPECTED_REVISION" ]]; then
+            echo "Checked-out revision $actual_revision does not match verified preflight revision $EXPECTED_REVISION" >&2
+            exit 1
+          fi
+          case "$GROUP" in
+            late) expected_scenarios='["late"]' ;;
+            short) expected_scenarios='["first","missing","open","veto"]' ;;
+            *) echo "Unexpected session group: $GROUP" >&2; exit 1 ;;
+          esac
+          bash services/bayn/scripts/test-market-data-replay.sh --session "$GROUP" | tee "$RUNNER_TEMP/replay.log"
+          { grep -E '^\{"scenario"|^Replay fill' "$RUNNER_TEMP/replay.log" || true; } >> "$GITHUB_STEP_SUMMARY"
+          actual_scenarios=$(
+            { grep -E '^\{"scenario"' "$RUNNER_TEMP/replay.log" || true; } \
+              | jq -sc 'map(.scenario) | sort'
+          )
+          if [[ "$actual_scenarios" != "$expected_scenarios" ]]; then
+            echo "Session group $GROUP scenarios mismatch: expected $expected_scenarios got $actual_scenarios" >&2
+            exit 1
+          fi
+
+  replay:
+    needs: [preflight, replay-session]
+    if: >-
+      needs.replay-session.result == 'success' &&
+      ((success() && needs.preflight.outputs.revision != '' && needs.preflight.outputs.session != '' &&
+        needs.preflight.outputs.execution_readiness == 'PASS' && needs.preflight.outputs.provider_transport == 'PASS') ||
+      (failure() && github.event_name == 'workflow_dispatch' && inputs.mode == 'diagnostic' &&
+        needs.preflight.result == 'failure' &&
+        needs.preflight.outputs.revision != '' &&
+        needs.preflight.outputs.session != '' &&
+        needs.preflight.outputs.execution_readiness == 'PASS' &&
+        needs.preflight.outputs.provider_transport == 'UNVERIFIED'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.preflight.outputs.revision }}
+          persist-credentials: false
+          sparse-checkout: services/bayn/scripts
+      - name: Verify full premarket replay completion and deadline
+        env:
+          SESSION: ${{ needs.preflight.outputs.session }}
+          EXPECTED_REVISION: ${{ needs.preflight.outputs.revision }}
+          PROVIDER_TRANSPORT: ${{ needs.preflight.outputs.provider_transport }}
+        run: |
+          set -euo pipefail
+          actual_revision=$(git rev-parse HEAD)
+          if [[ "$actual_revision" != "$EXPECTED_REVISION" ]]; then
+            echo "Checked-out revision $actual_revision does not match verified preflight revision $EXPECTED_REVISION" >&2
+            exit 1
+          fi
+          if [[ "$PROVIDER_TRANSPORT" != PASS ]]; then
             echo '{"providerTransport":"UNVERIFIED"}' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ "$BAYN_PREMARKET_MODE" == preopen ]]; then
