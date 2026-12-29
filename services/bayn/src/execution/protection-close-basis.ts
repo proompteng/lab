@@ -8,10 +8,31 @@ import {
   SymbolSchema,
   UtcInstantSchema,
 } from '../schemas'
-import { parseUtcMillis } from '../time'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 
 // The active Jev book holds at most four disjoint symbols, including the close.
 export const maximumRetainedProtections = 3
+
+/** Bound a post-release close window from the verified live broker readback while preserving the original trigger deadline. */
+export const protectionReleaseCommitDeadlineAt = (
+  trigger: {
+    readonly commitDeadlineAt: string
+    readonly evidence: { readonly protocol: { readonly maximumQuoteAgeMs: number } }
+  },
+  checkedAt: string,
+): string | undefined => {
+  const triggerDeadlineMs = parseUtcMillis(trigger.commitDeadlineAt)
+  const checkedAtMs = parseUtcMillis(checkedAt)
+  const maximumQuoteAgeMs = trigger.evidence.protocol.maximumQuoteAgeMs
+  if (
+    triggerDeadlineMs === undefined ||
+    checkedAtMs === undefined ||
+    !Number.isSafeInteger(maximumQuoteAgeMs) ||
+    maximumQuoteAgeMs <= 0
+  )
+    return undefined
+  return utcInstantFromEpochMillis(Math.max(triggerDeadlineMs, checkedAtMs + maximumQuoteAgeMs))
+}
 
 export const ProtectionCloseBasisSchema = Schema.Struct({
   proofId: Sha256Schema,

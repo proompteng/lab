@@ -23,7 +23,7 @@ import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant } from '../../time'
 import type { ValkeyCache } from '../../valkey-cache'
 import { unreconciledCashFeeCount } from '../fee-posting'
-import { ClosureDocumentPaths, jsonbText, jsonbTimestamptz, jsonbValue } from '../jsonb-paths'
+import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbTimestamptz, jsonbValue } from '../jsonb-paths'
 import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
 import type { BrokerPayloadCache } from './payload-cache'
 import {
@@ -208,7 +208,14 @@ export const makeCaptureLeaseStore = (
       JOIN risk_decisions AS risk ON risk.decision_id = intent.risk_decision_id AND risk.intent_id = intent.intent_id
       CROSS JOIN LATERAL (SELECT LEAST(closure.expires_at, risk.expires_at,
         ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)},
-        ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
+        COALESCE(
+          GREATEST(
+            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)},
+            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.protectionCloseCheckedAt)}
+              + ${jsonbInteger('closure.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} * interval '1 millisecond'
+          ),
+          ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
+        )
       ) AS deadline) AS active
       WHERE intent.state = ${IntentState.IoStarted}
         AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
