@@ -11,7 +11,9 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  feesSettled,
   quoteArrival,
+  unpostedFeeStatus,
   type AuditInput,
   type AuditSession as Session,
   type AuditEntry as Entry,
@@ -786,7 +788,6 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const modeledFeeMicros = Result.isSuccess(modeledSessionFees) ? modeledSessionFees.success.totalMicros : null
   const modeledSessionDateFeesMicros = modeledFeeMicros?.toString() ?? null
   const hasPostedFees = BigInt(all.directFeesMicros) !== 0n || BigInt(session.postedFeeDebitMicros) !== 0n
-  const hasPositiveModeledSessionFees = modeledFeeMicros !== null && modeledFeeMicros > 0n
   const feeSettlementStatus: FeeSettlementStatus =
     session.pendingFees > 0
       ? 'PENDING'
@@ -794,10 +795,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         ? 'UNSETTLED_EOD'
         : hasPostedFees
           ? 'SETTLED_POSTED_FEES'
-          : hasPositiveModeledSessionFees
-            ? 'AWAITING_POSTING'
-            : 'SETTLED_NO_POSTED_FEES'
-  const awaitingFeePosting = feeSettlementStatus === 'AWAITING_POSTING'
+          : unpostedFeeStatus(fills.length, modeledSessionDateFeesMicros)
+  const verifiedFees = feesSettled(feeSettlementStatus)
   const inB0 = ({ sleeve, symbol }: { sleeve: string; symbol: string }) =>
     sleeve === IntradayAlphaPhase.NoiseAreaTrend &&
     intradayAlphaNoiseAreaSymbols.some((candidate) => candidate === symbol)
@@ -874,8 +873,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     unresolvedFills === 0 &&
     unresolvedOrders === 0 &&
     session.unverifiedDecisions === 0 &&
-    session.pendingFees === 0 &&
-    !awaitingFeePosting
+    verifiedFees
   const settledNet = settledFlat && all.netRealizedMicros !== null ? BigInt(all.netRealizedMicros) : null
   const losses = all.netRealizedMicros !== null && BigInt(all.netRealizedMicros) < 0n
   const observedTags = [
@@ -1090,8 +1088,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       directFeesMicros: all.directFeesMicros,
       unallocatedPostedFeesMicros: session.postedFeeDebitMicros,
       pendingFees: session.pendingFees,
-      subScopeNetExcludesUnallocatedFees:
-        session.postedFeeDebitMicros !== '0' || session.pendingFees > 0 || awaitingFeePosting,
+      subScopeNetExcludesUnallocatedFees: session.postedFeeDebitMicros !== '0' || !verifiedFees,
       feeSettlementStatus,
       modeledSessionDateFeesMicros,
       modeledResumedTaf2027FeesMicros: modeled2027Micros?.toString() ?? null,
@@ -1266,11 +1263,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     verdict:
       alerts.length > 0 || losses || slippageGate.promotion === 'FAIL'
         ? 'FAIL'
-        : incomplete ||
-            session.pendingFees > 0 ||
-            awaitingFeePosting ||
-            slippageGate.promotion !== 'PASS' ||
-            all.netRealizedMicros === '0'
+        : incomplete || !verifiedFees || slippageGate.promotion !== 'PASS' || all.netRealizedMicros === '0'
           ? 'INSUFFICIENT_EVIDENCE'
           : 'PASS',
     metrics: all,

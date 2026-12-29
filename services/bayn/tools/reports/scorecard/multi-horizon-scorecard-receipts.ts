@@ -15,7 +15,10 @@ import {
   EntryEvidenceDriftShadowSchema,
   EntrySkipReasonSchema,
   EvidenceDriftShadowCandidateIdSchema,
+  type FeeSettlementStatus,
   FeeSettlementStatusSchema,
+  feesSettled,
+  unpostedFeeStatus,
   XenonEntryTagSchema,
 } from '@/tools/reports/live-profitability/evidence'
 
@@ -516,29 +519,21 @@ export const AuditReceipt = Schema.Struct({
 })
 export type AuditSession = typeof AuditSession.Type
 
-export const auditAwaitingFeePosting = (audit: AuditSession): boolean => {
-  if (audit.evidence.pendingFees > 0) return false
-  if (audit.evidence.feeSettlementStatus !== undefined) return audit.evidence.feeSettlementStatus === 'AWAITING_POSTING'
-  const fees = audit.xenonAttribution?.fees
-  if (fees?.feeSettlementStatus !== 'SETTLED_NO_POSTED_FEES') return fees?.feeSettlementStatus === 'AWAITING_POSTING'
-  // Older Xenon receipts did not distinguish an unposted estimate from a verified zero.
-  return (
-    audit.metrics.fills > 0 &&
-    BigInt(audit.metrics.directFeesMicros) === 0n &&
-    BigInt(audit.metrics.unallocatedPostedFeesMicros) === 0n &&
-    BigInt(fees.modeledSessionDateFeesMicros ?? '0') > 0n
+export const auditFeeStatus = ({ evidence, metrics, xenonAttribution }: AuditSession): FeeSettlementStatus => {
+  if (evidence.pendingFees > 0) return 'PENDING'
+  const fees = xenonAttribution?.fees
+  const status = evidence.feeSettlementStatus ?? fees?.feeSettlementStatus
+  if (status !== undefined && !feesSettled(status)) return status
+  if (BigInt(metrics.directFeesMicros) !== 0n || BigInt(metrics.unallocatedPostedFeesMicros) !== 0n)
+    return 'SETTLED_POSTED_FEES'
+  // Older receipts did not distinguish a missing estimate or an unposted fee from a verified zero.
+  return unpostedFeeStatus(
+    metrics.fills,
+    evidence.modeledSessionDateFeesMicros ?? fees?.modeledSessionDateFeesMicros ?? null,
   )
 }
 
-export const auditFeesUnverified = (audit: AuditSession): boolean => {
-  const status = audit.evidence.feeSettlementStatus ?? audit.xenonAttribution?.fees.feeSettlementStatus
-  return (
-    audit.evidence.pendingFees > 0 ||
-    status === 'PENDING' ||
-    status === 'UNSETTLED_EOD' ||
-    auditAwaitingFeePosting(audit)
-  )
-}
+export const auditFeesUnverified = (audit: AuditSession) => !feesSettled(auditFeeStatus(audit))
 
 const NullableId = Schema.NullOr(Id)
 export const ExecutionQualityFillSlippageRow = Schema.Struct({

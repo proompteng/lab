@@ -20,7 +20,7 @@ import {
 } from '@/tools/reports/scorecard/jev-cohort'
 import {
   AuditAlert,
-  auditAwaitingFeePosting,
+  auditFeeStatus,
   auditFeesUnverified,
   AuditReceipt,
   type AuditSession,
@@ -219,7 +219,9 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, je
     ['Unverified decisions', evidence.unverifiedDecisions],
   ] as const)
     if (count > 0) missing.push(`${label}: ${count}`)
-  if (auditAwaitingFeePosting(audit)) {
+  const feeStatus = auditFeeStatus(audit)
+  if (feeStatus === 'UNVERIFIED_FEES') missing.push('Session fees are unverified because no fee estimate is available')
+  if (feeStatus === 'AWAITING_POSTING') {
     const modeled =
       evidence.modeledSessionDateFeesMicros ?? audit.xenonAttribution?.fees.modeledSessionDateFeesMicros ?? null
     missing.push(
@@ -267,7 +269,9 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, je
     missing,
     gap,
     stranded,
-    net: jev === undefined || (validScope && ledger.settled && matchesFees) ? net : null,
+    net: validScope && ledger.settled && matchesFees ? net : null,
+    // Outstanding debits cannot turn a losing B0 window into a profitable one.
+    beforeOutstandingFees: matchesFees && ledger.exactPostClose ? net : null,
     samples: samples ?? [],
   }
 }
@@ -408,7 +412,7 @@ const aggregateExecutionQualityGroup = (
 
 const summarizeExecutionQuality = (
   input: ExecutionQualityInput | undefined,
-  audits?: ReadonlyMap<string, AuditSession>,
+  audits: ReadonlyMap<string, AuditSession>,
 ) => {
   if (input === undefined) return null
   const executionDates = [
@@ -499,9 +503,12 @@ const summarizeExecutionQuality = (
     // Activity counts can rule out coverage, but cannot establish a fee-to-fill link.
     // Keep all observed costs at account level, including on equity/crypto overlap days.
     const cryptoFills = new Map<ExecutionQualityFillSlippageRow['sessionDate'], number>()
-    for (const { sessionDate, symbol, fillCount } of input.fillSlippage) {
+    const equityFees = new Map<ExecutionQualityFillSlippageRow['sessionDate'], bigint>()
+    for (const { sessionDate, symbol, fillCount, totalFillFeeMicros } of input.fillSlippage) {
       const count = instrumentMarket(symbol) === MarketKind.Crypto ? fillCount : 0
       cryptoFills.set(sessionDate, (cryptoFills.get(sessionDate) ?? 0) + count)
+      if (count === 0 && fillCount > 0)
+        equityFees.set(sessionDate, (equityFees.get(sessionDate) ?? 0n) + BigInt(totalFillFeeMicros))
     }
     const postedFeeByDate = new Map(input.postedFees.map((row) => [row.sessionDate, row]))
     const unverifiedFeeDates = new Set<string>()
@@ -511,15 +518,20 @@ const summarizeExecutionQuality = (
     for (const [date, count] of cryptoFills) {
       if (count > 0 && !feeDates.has(date)) unverifiedFeeDates.add(date)
     }
-    if (audits !== undefined) {
-      for (const date of executionDates) {
-        const audit = audits.get(date)
-        if (audit === undefined || !auditFeesUnverified(audit)) continue
-        const postedRow = postedFeeByDate.get(date)
-        if (postedRow === undefined || (postedRow.postedFeeDebitMicros === '0' && postedRow.pendingFeeCount === 0)) {
-          unverifiedFeeDates.add(date)
-        }
-      }
+    // The daily audit covers one date. Earlier equity fills with no recorded charges need their own zero-fee evidence.
+    for (const [date, direct] of equityFees) {
+      const posted = postedFeeByDate.get(date)
+      if (posted !== undefined && (posted.postedFeeDebitMicros !== '0' || posted.pendingFeeCount > 0)) continue
+      const audit = audits.get(date)
+      if (
+        audit === undefined
+          ? direct === 0n
+          : auditFeesUnverified(audit) ||
+            audit.metrics.fills === 0 ||
+            BigInt(audit.metrics.unallocatedPostedFeesMicros) !== 0n ||
+            BigInt(audit.metrics.directFeesMicros) !== direct
+      )
+        unverifiedFeeDates.add(date)
     }
     unverifiedFeeDateCount = unverifiedFeeDates.size
     // The audit role sees statement cash and posted coin inventory, but not unmatched
@@ -912,6 +924,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         critical.push('Reported intraday peak gross is zero despite fills')
 
       const net = intraday?.net ?? null
+      const beforeOutstandingFees = intraday?.beforeOutstandingFees ?? null
       return {
         date,
         registered: session !== undefined,
@@ -925,6 +938,10 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         intradayPeakGrossMicros: str(peak),
         net,
         adjusted: net === null || proof === undefined ? null : net - BigInt(proof.riskCostMicros),
+        adjustedBeforeFees:
+          beforeOutstandingFees === null || proof === undefined
+            ? null
+            : beforeOutstandingFees - BigInt(proof.riskCostMicros),
         samples: intraday?.samples ?? [],
         gapThroughCount: intraday?.gap ?? null,
         noAdmissibleCutCount: audit?.controller.noAdmissibleCut ?? null,
@@ -983,7 +1000,8 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       else if (slippage.medianBps > promotionBps)
         critical.push(`Pooled B0 median ${slippage.medianBps} bp exceeds ${promotionBps} bp`)
       if (adjusted === null) missing.push('Cumulative risk-adjusted net is unavailable for the registered window')
-      else if (adjusted <= 0n && qualified.length >= sessionMinimum)
+      const beforeFees = adjusted ?? total(qualified.map((row) => row.adjustedBeforeFees))
+      if (beforeFees !== null && beforeFees <= 0n && qualified.length >= sessionMinimum)
         critical.push('Cumulative risk-adjusted net is not positive')
     }
     const count = (key: 'gapThroughCount' | 'noAdmissibleCutCount' | 'eodStrandedCount') =>
@@ -1029,7 +1047,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       executionQuality: summarizeExecutionQuality(receipts.executionQuality, audits),
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
       ...(protocolCohorts === undefined ? {} : { protocolCohorts }),
-      sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
+      sessions: rows.map(({ net, adjusted, adjustedBeforeFees: _adjustedBeforeFees, samples, ...row }) => ({
         ...row,
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
         netMicros: str(net),

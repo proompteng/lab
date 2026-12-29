@@ -9,6 +9,7 @@ interface Ledger {
 }
 
 export const paperSettlementFailure = ({ evidence, flatToFlat, overnightCash, netRealizedMicros }: Ledger) => {
+  if (evidence.feeSettlementStatus === 'UNVERIFIED_FEES') return 'Cash fees cannot be verified for the trading date'
   if (evidence.pendingFees > 0 || evidence.feeSettlementStatus === 'AWAITING_POSTING')
     return 'Cash fees are still pending'
   if (overnightCash === null) return 'Missing fresh overnight broker cash'

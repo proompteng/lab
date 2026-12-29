@@ -44,6 +44,9 @@ const report = (
   holdMinutes = 120,
   fees?: { readonly postedFeeDebitMicros: string; readonly pendingFees: number },
 ) => {
+  // Standard fixtures target settled net. Explicit settlement scenarios specify gross and fees separately.
+  const postedFeeDebitMicros = fees?.postedFeeDebitMicros ?? '10000'
+  const gross = fees === undefined ? (BigInt(pnl) + BigInt(postedFeeDebitMicros)).toString() : pnl
   const input = Result.getOrThrow(
     decodeAuditInput({
       schemaVersion: 'bayn.live-profitability-evidence.v3',
@@ -112,7 +115,7 @@ const report = (
               side: OrderSide.Sell,
               at: at(date, '15:40:00.000000002'),
               priceAtoms: '100000000000',
-              realizedMicros: pnl,
+              realizedMicros: gross,
             },
           ].map((fill) => ({ ...fill, symbol, quantityAtoms: '1000000000', feeMicros: '0' })),
           reconciliation: {
@@ -133,7 +136,7 @@ const report = (
             },
           ],
           market: { bars: [], quotes: [] },
-          postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
+          postedFeeDebitMicros,
           pendingFees: fees?.pendingFees ?? 0,
           missingFillEvents: 0,
           unverifiedDecisions: 0,
@@ -414,7 +417,7 @@ test('reports true pooled median rather than the mean or a median of daily media
   const data = campaign(21)
   changeAudit(data, 0, (audit) => {
     audit.metrics.netRealizedMicros = '-3000000'
-    audit.metrics.realizedMicros = '-3000000'
+    audit.metrics.realizedMicros = '-2990000'
   })
   for (let i = 0; i < 20; i++) setSlip(data, i, [5])
   setSlip(
@@ -1126,6 +1129,20 @@ test('includes session-level posted broker fees in execution quality totals and 
   expect(result.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
   expect(renderScorecardMarkdown(result)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12)')
 
+  // A daily receipt may cover only the latest day in the 30-session window.
+  for (const partial of [postedFees.slice(1), [{ ...postedFees[0], postedFeeDebitMicros: '0' }, postedFees[1]]]) {
+    const snapshot = score({
+      intraday: [],
+      executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [], postedFees: partial },
+    })
+    expect(snapshot.executionQuality?.summary).toMatchObject({
+      unverifiedFeeDateCount: 1,
+      observedFeeMicros: '1730000',
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
+    })
+  }
+
   const combined = score({
     intraday: [],
     executionQuality: {
@@ -1570,10 +1587,10 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       },
       fees: {
         directFeesMicros: '0',
-        unallocatedPostedFeesMicros: '0',
+        unallocatedPostedFeesMicros: '10000',
         pendingFees: 0,
-        subScopeNetExcludesUnallocatedFees: false,
-        feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+        subScopeNetExcludesUnallocatedFees: true,
+        feeSettlementStatus: 'SETTLED_POSTED_FEES',
         modeledSessionDateFeesMicros: '1000',
         modeledResumedTaf2027FeesMicros: '2000',
         grossMinusModeled2027FeesMicros: '14178000',
@@ -1958,6 +1975,30 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
   expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badDup))).toBe(true)
 })
 
+test('a missing fee schedule cannot qualify a no-debit campaign, including legacy receipts', () => {
+  const dates = calendar.slice(0, 20)
+  const receipts = dates.map((day) =>
+    report(day, '2000000', IntradayAlphaPhase.NoiseAreaTrend, 'QQQ', 120, {
+      postedFeeDebitMicros: '0',
+      pendingFees: 0,
+    }),
+  )
+  for (const receipt of receipts) expect(receipt.sessions[0]!.evidence.feeSettlementStatus).toBe('UNVERIFIED_FEES')
+  for (const legacy of [false, true]) {
+    if (legacy) {
+      for (const { sessions } of receipts) {
+        Reflect.deleteProperty(sessions[0]!.evidence, 'feeSettlementStatus')
+        Reflect.deleteProperty(sessions[0]!.evidence, 'modeledSessionDateFeesMicros')
+      }
+    }
+    const card = score(campaignFor(dates, receipts))
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+    expect(card.cleanPaperSessions).toBe(0)
+    expect(card.intraday.cumulativeNetMicros).toBeNull()
+    expect(card.blockingReasons.some((reason) => reason.includes('no fee estimate'))).toBe(true)
+  }
+})
+
 test('blocks scorecard qualification, Jev net, and execution quality fee totals when modeled session fees await posting', () => {
   const effectiveDays = Array.from({ length: 30 }, (_, i) => new Date(Date.UTC(2026, 10, i + 2)))
     .filter((row) => row.getUTCDay() > 0 && row.getUTCDay() < 6)
@@ -1985,6 +2026,10 @@ test('blocks scorecard qualification, Jev net, and execution quality fee totals 
   const b0Before = score(makeCampaign('0', 0))
   expect(b0Before.QUALIFICATION_GATE).toBe(Gate.Incomplete)
   expect(b0Before.cleanPaperSessions).toBe(0)
+  expect(b0Before.sessions.every((row) => row.netMicros === null && row.riskAdjustedNetMicros === null)).toBe(true)
+  expect(b0Before.intraday.cumulativeNetMicros).toBeNull()
+  expect(b0Before.intraday.cumulativeRiskAdjustedNetMicros).toBeNull()
+  expect(b0Before.intraday.rolling20NetMicros).toBeNull()
   expect(b0Before.blockingReasons.some((r) => r.includes('awaiting posting') && r.includes('modeled estimate'))).toBe(
     true,
   )
@@ -1992,10 +2037,12 @@ test('blocks scorecard qualification, Jev net, and execution quality fee totals 
   // Unposted costs cannot erase an observed loss.
   const b0Loss = score(makeCampaign('0', 0, '-2000000'))
   expect(b0Loss.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(b0Loss.intraday.cumulativeNetMicros).toBeNull()
 
   // Partial posting remains Gate.Incomplete with Pending fees blocker.
   const b0Partial = score(makeCampaign('10000', 1))
   expect(b0Partial.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(b0Partial.intraday.cumulativeNetMicros).toBeNull()
   expect(b0Partial.blockingReasons.some((r) => r.includes('Pending fees: 1'))).toBe(true)
 
   // After actual posting: 20-session B0 campaign passes with exact ledger net (no double counting).

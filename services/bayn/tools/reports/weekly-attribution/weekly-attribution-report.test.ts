@@ -899,6 +899,13 @@ test('gates weekly attribution on awaiting-posting modeled fees across before, l
   const beforeCard = Result.getOrThrow(buildScorecard({ intraday: [beforeInput.audit] }))
   Schema.decodeUnknownSync(ScorecardReceipt, strictParseOptions)(beforeCard)
 
+  const unpriced = makeBound([zeroFeeAuditSession('2026-01-05', 20)])
+  expect(unpriced.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('UNVERIFIED_FEES')
+  const unpricedReport = Result.getOrThrow(buildWeeklyAttributionReport(unpriced))
+  expect(unpricedReport.status).toBe(AttributionStatus.Watch)
+  expect(unpricedReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(Result.isFailure(buildWeeklyKnowledgeDelta(unpricedReport, commit))).toBe(true)
+
   // Loss before posting: stays Breach while net remains null.
   const lossInput = makeBound([zeroFeeAuditSession('2026-12-07', -20, '0', 0)])
   const lossReport = Result.getOrThrow(buildWeeklyAttributionReport(lossInput))

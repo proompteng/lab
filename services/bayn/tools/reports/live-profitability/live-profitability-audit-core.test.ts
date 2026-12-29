@@ -1765,6 +1765,29 @@ test('decodes legacy AuditInput shadow fields and strips them from emitted Audit
   expect('realizedPairShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
 })
 
+test.each(['2026-01-05', '2029-01-02'])('withholds unpriced fee evidence on %s until the ledger posts', (date) => {
+  const fixture = {
+    ...healthy,
+    fills: healthy.fills.map((row) => ({ ...row, feeMicros: '0' })),
+    pendingFees: 0,
+    postedFeeDebitMicros: '0',
+  }
+  const input = Result.getOrThrow(
+    decodeAuditInput(JSON.parse(JSON.stringify(wrap(fixture)).replaceAll(blackFriday, date))),
+  )
+  const audit = analyzeProfitability(input)
+  const before = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(audit)).sessions[0]!
+  expect(before.evidence.modeledSessionDateFeesMicros).toBeNull()
+  expect(before.evidence.feeSettlementStatus).toBe('UNVERIFIED_FEES')
+  expect(before.verdict).toBe(AuditVerdict.Insufficient)
+  expect(before.extraCostSensitivity.breakEvenBpsPerSide).toBeNull()
+  expect(before.decisionPriceSensitivity.repricedNetRealizedMicros).toBeNull()
+  const after = analyzeProfitability(wrap({ ...input.sessions[0]!, postedFeeDebitMicros: '10000' })).sessions[0]!
+  expect(after.evidence.feeSettlementStatus).toBe('SETTLED_POSTED_FEES')
+  expect(after.verdict).toBe(AuditVerdict.Pass)
+  expect(after.metrics.netRealizedMicros).toBe('39690000')
+})
+
 test('exposes awaiting-posting modeled session fees without fabricating ledger debits or passing profitable sessions', () => {
   const unpostedB0: Session = {
     ...healthy,
