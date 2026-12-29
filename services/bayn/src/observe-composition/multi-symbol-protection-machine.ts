@@ -180,6 +180,7 @@ export const liquidationReasonUrgency = (reason: JevExitReason | undefined): num
     case JevExitReason.OppositeBandExit:
       return 3
     case JevExitReason.RegimeFlipExit:
+    case JevExitReason.XenonThesisInvalidation:
       return 4
     case JevExitReason.ProfitTarget:
       return 5

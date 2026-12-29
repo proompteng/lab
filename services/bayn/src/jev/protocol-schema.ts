@@ -80,6 +80,7 @@ import {
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
 import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { defaultXenonRollingThesisInvalidationPolicy } from './xenon-rolling-thesis-policy'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -270,6 +271,14 @@ export const v60EquityPolicy = Object.freeze({
 })
 export const v60EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy))
 
+export const v60RollingThesisExitEquityPolicy = Object.freeze({
+  ...v60EquityPolicy,
+  heldLossExit: defaultXenonRollingThesisInvalidationPolicy,
+})
+export const v60RollingThesisExitEquityPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(v60RollingThesisExitEquityPolicy),
+)
+
 export const reconciledXenonEquityPolicyHashes = Object.freeze([v59EquityPolicyHash, v60EquityPolicyHash] as const)
 
 interface XenonPolicyIdentity {
@@ -277,16 +286,24 @@ interface XenonPolicyIdentity {
   readonly equityPolicyHash?: string
 }
 
+export const usesXenonRollingThesisInvalidation = (protocol: XenonPolicyIdentity): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+  protocol.equityPolicyHash === v60RollingThesisExitEquityPolicyHash
+
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||
-  (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash)
+  (protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+    (protocol.equityPolicyHash === v60EquityPolicyHash ||
+      protocol.equityPolicyHash === v60RollingThesisExitEquityPolicyHash))
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
 
 export const canSelectXenonTripleRisk = (protocol: XenonPolicyIdentity): boolean =>
-  supportsXenonTripleRiskSizing(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash
+  supportsXenonTripleRiskSizing(protocol) &&
+  (protocol.equityPolicyHash === v60EquityPolicyHash ||
+    protocol.equityPolicyHash === v60RollingThesisExitEquityPolicyHash)
 
 export const resolveXenonRiskScaleSelection = (
   protocol: XenonPolicyIdentity,
@@ -381,6 +398,11 @@ const equityPolicyHashForProtocol = (protocol: {
     return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? retainedRollingV59EquityPolicyHash
       : v59EquityPolicyHash
+  }
+  if (profile === 'v60') {
+    return protocol.equityPolicyHash === v60RollingThesisExitEquityPolicyHash
+      ? v60RollingThesisExitEquityPolicyHash
+      : v60EquityPolicyHash
   }
   return equityPolicyHashByProfile[profile]
 }
@@ -607,6 +629,7 @@ export const JevProtocolSchema = Schema.Struct({
       retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
       v60EquityPolicyHash,
+      v60RollingThesisExitEquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([

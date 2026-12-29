@@ -61,6 +61,7 @@ const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | u
     !(
       target.reason === JevExitReason.XenonPhaseClose ||
       target.reason === JevExitReason.XenonRebalance ||
+      target.reason === JevExitReason.XenonThesisInvalidation ||
       (target.reason === JevExitReason.MaximumHold && target.evidence.maximumHoldExitAt !== undefined)
     )
   )

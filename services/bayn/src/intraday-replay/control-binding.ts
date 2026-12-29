@@ -6,6 +6,7 @@ import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
 import { AccountProtectionInputsSchema } from '../jev/account-protection'
 import {
+  candidateJevProtocolV60RollingThesisExitDocument,
   defaultJevProtocolDocument,
   jevBehaviorHash,
   jevDocumentsByVersion,
@@ -99,6 +100,7 @@ for (const protocol of [
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
+  candidateJevProtocolV60RollingThesisExitDocument,
 ]) {
   const hash = canonicalHashV1Result(protocol)
   if (Result.isSuccess(hash)) sourceJevProtocolsByParameterHash.set(hash.success, protocol)

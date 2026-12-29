@@ -197,13 +197,13 @@ const rawSignalValueForOrder = (
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
 
-const parseUtcNanos = (value: string): bigint | null => {
+export const parseUtcNanos = (value: string): bigint | null => {
   if (!isUtcSourceTimestamp(value)) return null
   if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
   return intradayInstantNanos(value)
 }
 
-const indexXenonBarsBySymbol = (
+export const indexXenonBarsBySymbol = (
   bars: readonly Bar[],
   open: number,
   openNanos: bigint,
@@ -245,7 +245,7 @@ const indexXenonBarsBySymbol = (
   return Result.succeed(bySymbol)
 }
 
-const extractObservedQuote = (
+export const extractObservedQuote = (
   symbol: string,
   quote: ObservedSnapshotQuote | undefined,
   cutoffNanos: bigint,
@@ -306,7 +306,7 @@ const extractObservedQuote = (
   }
 }
 
-const extractObservedWindowStats = (
+export const extractObservedWindowStats = (
   byMinute: ReadonlyMap<number, Bar>,
   startMinute: number,
   endMinute: number,

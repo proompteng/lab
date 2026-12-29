@@ -38,6 +38,7 @@ import {
   v58EquityPolicyHash,
   v59EquityPolicyHash,
   v60EquityPolicyHash,
+  v60RollingThesisExitEquityPolicyHash,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -135,12 +136,15 @@ export {
   resolveXenonRiskScaleSelection,
   symmetricQuestionPolicyHash,
   usesReconciledXenonBaskets,
+  usesXenonRollingThesisInvalidation,
   usesXenonVetoes,
   v58EquityPolicyHash,
   v59EquityPolicy,
   v59EquityPolicyHash,
   v60EquityPolicy,
   v60EquityPolicyHash,
+  v60RollingThesisExitEquityPolicy,
+  v60RollingThesisExitEquityPolicyHash,
   v60XenonScaledSizingPolicy,
   verifiedStopQuestionPolicyHash,
   xenonBaselineRiskSelection,
@@ -390,6 +394,11 @@ export const candidateJevProtocolV60Document = Object.freeze({
   maximumSymbolWeight: v60MaximumSymbolWeight,
 } as const)
 
+export const candidateJevProtocolV60RollingThesisExitDocument = Object.freeze({
+  ...candidateJevProtocolV60Document,
+  equityPolicyHash: v60RollingThesisExitEquityPolicyHash,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -443,6 +452,12 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === morningV59EquityPolicyHash) return retainedMorningV59Document
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
+  }
+  if (
+    protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+    protocol.equityPolicyHash === v60RollingThesisExitEquityPolicyHash
+  ) {
+    return candidateJevProtocolV60RollingThesisExitDocument
   }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }
@@ -549,4 +564,8 @@ export const candidateJevProtocolV59Identity = makeCandidateJevProtocolIdentity(
 export const candidateJevProtocolV60Identity = makeCandidateJevProtocolIdentity(
   candidateJevProtocolV60Document,
   v60EquityPolicyHash,
+)
+export const candidateJevProtocolV60RollingThesisExitIdentity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV60RollingThesisExitDocument,
+  v60RollingThesisExitEquityPolicyHash,
 )

@@ -39,6 +39,7 @@ import { intradayAlphaCandidateSymbols } from '../strategy/intraday-alpha/consta
 import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
+import { evaluateXenonRollingThesisInvalidation } from './xenon-rolling-thesis-exit'
 
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
@@ -50,6 +51,7 @@ export enum JevExitReason {
   XenonRebalance = 'F3_W1B_DROP',
   XenonUnmatchedOpening = 'XENON_UNMATCHED_OPENING',
   XenonPhaseClose = 'P2_EXIT',
+  XenonThesisInvalidation = 'XENON_THESIS_INVALIDATION',
 }
 
 const TriggerSchema = Schema.Union([
@@ -63,6 +65,7 @@ const TriggerSchema = Schema.Union([
       JevExitReason.XenonRebalance,
       JevExitReason.XenonUnmatchedOpening,
       JevExitReason.XenonPhaseClose,
+      JevExitReason.XenonThesisInvalidation,
     ]),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
@@ -98,6 +101,8 @@ export type JevExitEvidenceMaterial = Omit<JevExitEvidence, 'protocol'> & {
         | 'decisionDelaySeconds'
         | 'inferenceValidityMs'
         | 'flattenBeforeCloseMinutes'
+        | 'maximumEntryLimitSlippageBps'
+        | 'executionModel'
       >
     > & { readonly schemaVersion?: string }
 }
@@ -551,6 +556,43 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const reason = yield* jevBasketExitReason(protocol, entryPlan, portfolio, snapshot)
         if (reason !== trigger.reason)
           return yield* invalid('The basket exit decision does not reproduce for this held symbol')
+        break
+      }
+      case JevExitReason.XenonThesisInvalidation: {
+        const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
+        const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
+        const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+        const firstFillOccurredMs = firstFill === undefined ? undefined : parseUtcMillis(firstFill.occurredAt)
+        if (
+          firstFill === undefined ||
+          firstFillOccurredMs === undefined ||
+          snapshot.manifest.maximumQuoteAgeMs !== protocol.maximumQuoteAgeMs ||
+          !verifyBreadthRegimeSnapshot({
+            protocol,
+            symbol: position.symbol,
+            sessionDate: evidence.sessionDate,
+            observedAt: evidence.observedAt,
+            nowMs: now,
+            firstFillMs: firstFillOccurredMs,
+            snapshot,
+            mode: 'full',
+          })
+        )
+          return yield* invalid('Thesis invalidation requires a fresh post-fill full-session IEX snapshot')
+        const evaluation = yield* evaluateXenonRollingThesisInvalidation({
+          protocol,
+          plan: entryPlan,
+          portfolio,
+          snapshot,
+          sessionDate: evidence.sessionDate,
+          observedAt: evidence.observedAt,
+          symbol: position.symbol,
+        })
+        if (!evaluation.invalidated || evaluation.symbolQuote === undefined)
+          return yield* invalid(`The rolling thesis invalidation decision does not reproduce (${evaluation.reason})`)
+        commitDeadlineAt = new Date(
+          Date.parse(evaluation.symbolQuote.eventAt) + protocol.maximumQuoteAgeMs,
+        ).toISOString()
         break
       }
       case JevExitReason.ProtectiveStop:

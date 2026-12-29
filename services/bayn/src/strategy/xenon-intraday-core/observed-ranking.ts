@@ -183,7 +183,42 @@ const relativeBps = (price: number, reference: number) => (price * 10_000) / ref
 const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
   a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
 
-export const selectObservedP2Candidates = (input: {
+export interface XenonObservedP2CounterDirectionResult {
+  readonly qualified: boolean
+  readonly reason:
+    | 'invalid-inputs'
+    | 'unknown-symbol'
+    | 'insufficient-valid-universe'
+    | 'weak-benchmark-return'
+    | 'direction-not-counter'
+    | 'breadth-not-aligned'
+    | 'target-not-qualified'
+    | null
+  readonly rqBps: number | null
+  readonly rqBenchmarkAtr10Bps: number | null
+  readonly universeMedianRetBps: number | null
+  readonly counterSide: 1 | -1
+  readonly candidate: Extract<XenonObservedRankedCandidate, { readonly pinned: false }> | null
+}
+
+type ScoredObservedCandidate = Extract<XenonObservedRankedCandidate, { readonly pinned: false }>
+
+interface AnalyzedObservedP2Universe {
+  readonly status: 'invalid-inputs' | 'insufficient-valid-universe' | 'evaluated'
+  readonly rqBps: number | null
+  readonly rqBenchmarkAtr10Bps: number | null
+  readonly universeMedianRetBps: number | null
+  readonly side: 1 | -1 | null
+  readonly minBenchBps: number
+  readonly admitted: boolean
+  readonly possibleShortFallback: boolean
+  readonly shortEligibilitySymbols: string[]
+  readonly corePool: XenonObservedRankedCandidate[]
+  readonly etfPool: XenonObservedRankedCandidate[]
+  readonly scoredBySymbol: Map<string, ScoredObservedCandidate>
+}
+
+const analyzeObservedP2Universe = (input: {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
   readonly cm: readonly number[]
@@ -195,9 +230,15 @@ export const selectObservedP2Candidates = (input: {
   readonly observed: XenonObservedP2Input
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
-}): XenonObservedP2Selection => {
+}): AnalyzedObservedP2Universe => {
   const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
   const nSym = symbols.length
+  const config = OBSERVED_P2_RANKING_CONFIG
+  const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
+  const corePool: XenonObservedRankedCandidate[] = []
+  const etfPool: XenonObservedRankedCandidate[] = []
+  const shortEligibilitySymbols: string[] = []
+  const scoredBySymbol = new Map<string, ScoredObservedCandidate>()
   if (
     !Number.isFinite(policy.minOrderNotionalUsd) ||
     policy.minOrderNotionalUsd <= 0 ||
@@ -210,21 +251,46 @@ export const selectObservedP2Candidates = (input: {
     observed.quotes.length !== nSym ||
     observed.windowStats.length !== nSym
   ) {
-    return emptySelection(null, null)
+    return {
+      status: 'invalid-inputs',
+      rqBps: null,
+      rqBenchmarkAtr10Bps: null,
+      universeMedianRetBps: null,
+      side: null,
+      minBenchBps,
+      admitted: false,
+      possibleShortFallback: false,
+      shortEligibilitySymbols,
+      corePool,
+      etfPool,
+      scoredBySymbol,
+    }
   }
 
-  const config = OBSERVED_P2_RANKING_CONFIG
   const approved = new Set(policy.candidateSymbols)
   const seen = new Set<string>()
   const validReturns: number[] = []
   const benchmarks: (ObservedOpportunity & { readonly needsBorrow: boolean })[] = []
   const opportunities: ObservedOpportunity[] = []
-  const corePool: XenonObservedRankedCandidate[] = []
-  const etfPool: XenonObservedRankedCandidate[] = []
 
   for (const [si, meta] of symbols.entries()) {
     if (meta.candidateSymbol === false || !approved.has(meta.symbol)) continue
-    if (seen.has(meta.symbol)) return emptySelection(null, null)
+    if (seen.has(meta.symbol)) {
+      return {
+        status: 'invalid-inputs',
+        rqBps: null,
+        rqBenchmarkAtr10Bps: null,
+        universeMedianRetBps: null,
+        side: null,
+        minBenchBps,
+        admitted: false,
+        possibleShortFallback: false,
+        shortEligibilitySymbols,
+        corePool,
+        etfPool,
+        scoredBySymbol,
+      }
+    }
     seen.add(meta.symbol)
     const px = cm[si]
     if (valM[si] !== true || px === undefined || !Number.isFinite(px) || px <= 0) continue
@@ -289,16 +355,44 @@ export const selectObservedP2Candidates = (input: {
     if (!pinned) opportunities.push(opportunity)
   }
 
-  if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
+  if (validReturns.length < config.minValidUniverseSymbols) {
+    return {
+      status: 'insufficient-valid-universe',
+      rqBps: null,
+      rqBenchmarkAtr10Bps: null,
+      universeMedianRetBps: null,
+      side: null,
+      minBenchBps,
+      admitted: false,
+      possibleShortFallback: false,
+      shortEligibilitySymbols,
+      corePool,
+      etfPool,
+      scoredBySymbol,
+    }
+  }
   const universeMedianRetBps = medianFinite(validReturns)
-  if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null)
+  if (!Number.isFinite(universeMedianRetBps)) {
+    return {
+      status: 'insufficient-valid-universe',
+      rqBps: null,
+      rqBenchmarkAtr10Bps: null,
+      universeMedianRetBps: null,
+      side: null,
+      minBenchBps,
+      admitted: false,
+      possibleShortFallback: false,
+      shortEligibilitySymbols,
+      corePool,
+      etfPool,
+      scoredBySymbol,
+    }
+  }
   const benchmark = benchmarks.sort(compareBenchmarks)[0]
   const rqBps = benchmark?.retBps ?? universeMedianRetBps
   const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
-  const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
-  const side = rqBps > 0 ? 1 : -1
+  const side: 1 | -1 = rqBps > 0 ? 1 : -1
   // Resolve the provisional benchmark and possible substitutes before trusting a veto or fallback.
-  const shortEligibilitySymbols: string[] = []
   if (benchmark?.needsBorrow === true) {
     for (const row of benchmarks) {
       if (pinnedSymbols?.has(row.sym) === true) break
@@ -311,7 +405,20 @@ export const selectObservedP2Candidates = (input: {
     universeMedianRetBps <= 0 &&
     (universeMedianRetBps <= -minBenchBps || benchmarks.some((row) => row.retBps <= -minBenchBps))
   if (!admitted && !possibleShortFallback) {
-    return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
+    return {
+      status: 'evaluated',
+      rqBps,
+      rqBenchmarkAtr10Bps,
+      universeMedianRetBps,
+      side,
+      minBenchBps,
+      admitted,
+      possibleShortFallback,
+      shortEligibilitySymbols,
+      corePool,
+      etfPool,
+      scoredBySymbol,
+    }
   }
 
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
@@ -332,11 +439,172 @@ export const selectObservedP2Candidates = (input: {
     if (!Number.isFinite(score) || score <= 0) continue
 
     if (side < 0 && !etf && !pinnedClusters.has(cluster)) shortEligibilitySymbols.push(sym)
+    const candidate: ScoredObservedCandidate = {
+      si,
+      sym,
+      cluster,
+      px,
+      score,
+      netRet30Bps,
+      spreadBps,
+      sideTobUsd,
+      pinned: false,
+    }
+    scoredBySymbol.set(sym, candidate)
     const pool = etf ? etfPool : corePool
-    pool.push({ si, sym, cluster, px, score, netRet30Bps, spreadBps, sideTobUsd, pinned: false })
+    pool.push(candidate)
   }
 
+  return {
+    status: 'evaluated',
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    universeMedianRetBps,
+    side,
+    minBenchBps,
+    admitted,
+    possibleShortFallback,
+    shortEligibilitySymbols,
+    corePool,
+    etfPool,
+    scoredBySymbol,
+  }
+}
+
+export const evaluateObservedP2CounterDirectionCandidate = (input: {
+  readonly policy: XenonIntradayCorePolicy
+  readonly symbols: readonly XenonSymbolMeta[]
+  readonly targetSymbol: string
+  readonly heldSide: XenonOrderSide
+  readonly cm: readonly number[]
+  readonly c150: readonly number[]
+  readonly valM: readonly boolean[]
+  readonly val150: readonly boolean[]
+  readonly atr: readonly number[]
+  readonly dvol: readonly number[]
+  readonly observed: XenonObservedP2Input
+}): XenonObservedP2CounterDirectionResult => {
+  const { policy, symbols, targetSymbol, heldSide, cm, c150, valM, val150, atr, dvol, observed } = input
+  const counterSide: 1 | -1 = heldSide === 'LONG' ? -1 : 1
+  if (!policy.candidateSymbols.includes(targetSymbol) || !symbols.some((meta) => meta.symbol === targetSymbol)) {
+    return {
+      qualified: false,
+      reason: 'unknown-symbol',
+      rqBps: null,
+      rqBenchmarkAtr10Bps: null,
+      universeMedianRetBps: null,
+      counterSide,
+      candidate: null,
+    }
+  }
+  const analyzed = analyzeObservedP2Universe({
+    policy,
+    symbols,
+    cm,
+    c150,
+    valM,
+    val150,
+    atr,
+    dvol,
+    observed,
+  })
+  if (analyzed.status === 'invalid-inputs' || analyzed.status === 'insufficient-valid-universe') {
+    return {
+      qualified: false,
+      reason: analyzed.status,
+      rqBps: analyzed.rqBps,
+      rqBenchmarkAtr10Bps: analyzed.rqBenchmarkAtr10Bps,
+      universeMedianRetBps: analyzed.universeMedianRetBps,
+      counterSide,
+      candidate: null,
+    }
+  }
+  if (analyzed.rqBps === null || Math.abs(analyzed.rqBps) < analyzed.minBenchBps) {
+    return {
+      qualified: false,
+      reason: 'weak-benchmark-return',
+      rqBps: analyzed.rqBps,
+      rqBenchmarkAtr10Bps: analyzed.rqBenchmarkAtr10Bps,
+      universeMedianRetBps: analyzed.universeMedianRetBps,
+      counterSide,
+      candidate: null,
+    }
+  }
+  if (analyzed.side !== counterSide) {
+    return {
+      qualified: false,
+      reason: 'direction-not-counter',
+      rqBps: analyzed.rqBps,
+      rqBenchmarkAtr10Bps: analyzed.rqBenchmarkAtr10Bps,
+      universeMedianRetBps: analyzed.universeMedianRetBps,
+      counterSide,
+      candidate: null,
+    }
+  }
+  if (analyzed.universeMedianRetBps === null || analyzed.universeMedianRetBps * counterSide < 0) {
+    return {
+      qualified: false,
+      reason: 'breadth-not-aligned',
+      rqBps: analyzed.rqBps,
+      rqBenchmarkAtr10Bps: analyzed.rqBenchmarkAtr10Bps,
+      universeMedianRetBps: analyzed.universeMedianRetBps,
+      counterSide,
+      candidate: null,
+    }
+  }
+  const candidate = analyzed.scoredBySymbol.get(targetSymbol) ?? null
+  if (candidate === null) {
+    return {
+      qualified: false,
+      reason: 'target-not-qualified',
+      rqBps: analyzed.rqBps,
+      rqBenchmarkAtr10Bps: analyzed.rqBenchmarkAtr10Bps,
+      universeMedianRetBps: analyzed.universeMedianRetBps,
+      counterSide,
+      candidate: null,
+    }
+  }
+  return {
+    qualified: true,
+    reason: null,
+    rqBps: analyzed.rqBps,
+    rqBenchmarkAtr10Bps: analyzed.rqBenchmarkAtr10Bps,
+    universeMedianRetBps: analyzed.universeMedianRetBps,
+    counterSide,
+    candidate,
+  }
+}
+
+export const selectObservedP2Candidates = (input: {
+  readonly policy: XenonIntradayCorePolicy
+  readonly symbols: readonly XenonSymbolMeta[]
+  readonly cm: readonly number[]
+  readonly c150: readonly number[]
+  readonly valM: readonly boolean[]
+  readonly val150: readonly boolean[]
+  readonly atr: readonly number[]
+  readonly dvol: readonly number[]
+  readonly observed: XenonObservedP2Input
+  readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
+  readonly pinnedSymbols?: ReadonlySet<string>
+}): XenonObservedP2Selection => {
+  const analyzed = analyzeObservedP2Universe(input)
+  if (analyzed.status !== 'evaluated') return emptySelection(null, null)
+  const {
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    side,
+    admitted,
+    possibleShortFallback,
+    shortEligibilitySymbols,
+    corePool,
+    etfPool,
+  } = analyzed
+  if ((!admitted && !possibleShortFallback) || side === null) {
+    return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
+  }
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
+  const config = OBSERVED_P2_RANKING_CONFIG
   const coreLegs: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
   for (const candidate of corePool.sort(compareRankedCandidates)) {

@@ -159,6 +159,10 @@ import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
+import {
+  evaluateXenonRollingThesisInvalidation,
+  isEligibleXenonRollingThesisCheckpoint,
+} from './xenon-rolling-thesis-exit'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
@@ -1740,8 +1744,19 @@ export const evaluateJevPositionManagement = (input: {
       const tryBasketExit = (allowRegimeFlip: boolean) =>
         Effect.gen(function* () {
           const allowXenonRebalance = checkpoint === JevExitReason.XenonRebalance
+          const allowRollingThesis =
+            allowRegimeFlip &&
+            isEligibleXenonRollingThesisCheckpoint({
+              protocol: input.protocol,
+              plan: exitPlan,
+              portfolio,
+              calendar: input.calendar,
+              sessionDate: evidence.sessionDate,
+              observedAt,
+              symbol: position.symbol,
+            })
           if (
-            (!allowXenonRebalance && (!allowRegimeFlip || regimePolicy === undefined)) ||
+            (!allowXenonRebalance && !allowRollingThesis && (!allowRegimeFlip || regimePolicy === undefined)) ||
             isContinuousMarket(input.calendar)
           )
             return undefined
@@ -1770,11 +1785,29 @@ export const evaluateJevPositionManagement = (input: {
             ),
           )
           if (breadthSnapshot === undefined) return undefined
-          const basketReason = yield* Effect.fromResult(
+          let basketReason = yield* Effect.fromResult(
             jevBasketExitReason(input.protocol, exitPlan, portfolio, breadthSnapshot),
           )
+          if (basketReason === undefined && allowRollingThesis) {
+            const thesis = yield* Effect.fromResult(
+              evaluateXenonRollingThesisInvalidation({
+                protocol: input.protocol,
+                plan: exitPlan,
+                portfolio,
+                snapshot: breadthSnapshot,
+                sessionDate: evidence.sessionDate,
+                observedAt,
+                symbol: position.symbol,
+              }),
+            )
+            if (thesis.invalidated) basketReason = JevExitReason.XenonThesisInvalidation
+          }
           if (basketReason === undefined) return undefined
-          if (basketReason === JevExitReason.RegimeFlipExit && !allowRegimeFlip) return undefined
+          if (
+            (basketReason === JevExitReason.RegimeFlipExit || basketReason === JevExitReason.XenonThesisInvalidation) &&
+            !allowRegimeFlip
+          )
+            return undefined
           return yield* Effect.fromResult(
             decideJevExit({
               ...activeEvidence,
