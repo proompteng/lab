@@ -12,8 +12,14 @@ import {
   snapshotFailure,
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
-import { deriveSessionClosedRoundTrips, extractCanonicalSessionFills } from '../jev/session-reentry-policy'
+import {
+  canonicalizeSessionClosedRoundTrips,
+  deriveSessionClosedRoundTrips,
+  extractCanonicalSessionCarryFills,
+  extractCanonicalSessionFills,
+} from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import { accountTradingDate } from '../time'
 
@@ -84,15 +90,35 @@ const makePassResult = (
     asOf: decision.snapshot.reconciledAt,
     asOfInclusive: true,
   })
-  const closedRoundTripsResult = Result.isSuccess(extractedFills)
-    ? deriveSessionClosedRoundTrips({
-        fills: extractedFills.success,
-        sessionDate,
-        accountId: decision.snapshot.account.accountId,
-        asOf: decision.snapshot.reconciledAt,
-        feeModel: intradayExecutionModel,
-      })
-    : Result.fail(extractedFills.failure)
+  const extractedCarryFills = extractCanonicalSessionCarryFills({
+    fills: decision.snapshot.fills,
+    sessionDate,
+    accountId: decision.snapshot.account.accountId,
+    asOf: decision.snapshot.reconciledAt,
+    asOfInclusive: true,
+  })
+  const verifiedClosedRoundTripsResult = Result.isFailure(extractedFills)
+    ? Result.fail(extractedFills.failure)
+    : Result.isFailure(extractedCarryFills)
+      ? Result.fail(extractedCarryFills.failure)
+      : deriveSessionClosedRoundTrips({
+          fills: extractedFills.success,
+          priorSessionFills: extractedCarryFills.success,
+          expectedPositions: decision.snapshot.positions,
+          requireCompletePositionCoverage: true,
+          brokerOrders: decision.snapshot.orders,
+          sessionDate,
+          accountId: decision.snapshot.account.accountId,
+          asOf: decision.snapshot.reconciledAt,
+          asOfInclusive: true,
+          feeModel: intradayExecutionModel,
+        }).pipe(Result.map(canonicalizeSessionClosedRoundTrips))
+  const strictClosedRoundTripsResult = Result.map(verifiedClosedRoundTripsResult, (trips) =>
+    trips.filter(
+      (trip) =>
+        trip.closedAt === undefined || compareIntradayInstants(trip.closedAt, decision.snapshot.reconciledAt) < 0,
+    ),
+  )
   return {
     report,
     brokerState: {
@@ -108,12 +134,15 @@ const makePassResult = (
     riskContext: persisted.riskContext,
     protectionGroups,
     ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
-    ...(Result.isSuccess(closedRoundTripsResult)
-      ? closedRoundTripsResult.success.length > 0
-        ? { sessionClosedRoundTrips: closedRoundTripsResult.success }
+    ...(Result.isSuccess(strictClosedRoundTripsResult)
+      ? strictClosedRoundTripsResult.success.length > 0
+        ? { sessionClosedRoundTrips: strictClosedRoundTripsResult.success }
         : {}
-      : { sessionClosedRoundTripsError: closedRoundTripsResult.failure }),
+      : { sessionClosedRoundTripsError: strictClosedRoundTripsResult.failure }),
     ...(Result.isSuccess(extractedFills) ? { sessionFills: extractedFills.success } : {}),
+    ...(Result.isSuccess(extractedCarryFills) && extractedCarryFills.success.length > 0
+      ? { sessionCarryFills: extractedCarryFills.success }
+      : {}),
   }
 }
 

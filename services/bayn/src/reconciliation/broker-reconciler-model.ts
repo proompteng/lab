@@ -82,6 +82,8 @@ export interface ReconciliationPassResult {
   readonly sessionClosedRoundTripsError?: SessionReentryError
   /** Canonical positive-quantity same-session reconciled broker fills with `occurredAt <= reconciledAt` (including `[]` when flat). */
   readonly sessionFills?: readonly Fill[]
+  /** Unclosed prior-session carry fills (`tradingDate < sessionDate`) entering the session non-flat. */
+  readonly sessionCarryFills?: readonly Fill[]
 }
 
 export type PaginationFailureReason =

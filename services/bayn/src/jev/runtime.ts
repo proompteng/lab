@@ -75,12 +75,8 @@ import {
 } from './observation-query'
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
-import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
-import {
-  isXenonSessionReentryGateProtocol,
-  type SessionClosedRoundTrip,
-  type SessionReentryError,
-} from './session-reentry-policy'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { isXenonSessionReentryGateProtocol, type SessionReentrySourceOptions } from './session-reentry-policy'
 import {
   hasEnabledBaynFeatureFlag,
   recordedEntryFeatureFlagsToSnapshot,
@@ -341,13 +337,11 @@ export type JevEntrySessionContext = {
   readonly sessionDate: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']['manifest']['sessionDate']
 }
 
-export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
-  readonly sessionContext?: JevEntrySessionContext
-  readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
-}
+export type JevObservationEvaluationOptions = JevBatchEvaluationOptions &
+  SessionReentrySourceOptions & {
+    readonly sessionContext?: JevEntrySessionContext
+    readonly featureFlags?: BaynFeatureFlags
+  }
 
 export type JevEntryEligibilityLoader<E, R> =
   | Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>
@@ -568,7 +562,7 @@ export const loadNativeEntryObservation = <E, R>(
               if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
               // Observed ranking can replace a blocked short across the whole eligible universe.
               if (needObservedShortPeers) {
-                if (v60PreflightOptions?.eligibleCandidate?.(symbol) === true) shortSymbolSet.add(symbol)
+                if (v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === true) shortSymbolSet.add(symbol)
                 continue
               }
               const cluster = portfolioRiskClusterForSymbol(symbol)

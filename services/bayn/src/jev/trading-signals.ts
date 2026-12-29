@@ -43,14 +43,14 @@ import { buildPeerContextIndex, peerContextFromIndex, type PeerContextIndex } fr
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
-import type { Fill } from '../execution/contracts'
 import {
   defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
+  pickSessionReentrySourceOptions,
   resolveCausalSessionClosedRoundTrips,
   type SessionClosedRoundTrip,
-  type SessionReentryError,
+  type SessionReentrySourceOptions,
 } from './session-reentry-policy'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -1090,13 +1090,9 @@ export const resolveXenonV59LiveSignalOptions = (
           cutoffAt: manifest.observedAt,
           cutoffMinute: signalMinute,
           feeModel: protocol.executionModel,
-          ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-          ...(options?.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-          ...(options?.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+          expectedPositions: portfolio.brokerState.positions,
+          brokerOrders: portfolio.brokerState.orders,
+          ...pickSessionReentrySourceOptions(options),
         }).pipe(
           Result.mapError(
             (cause) =>
@@ -1641,31 +1637,18 @@ export const reproduceJevRequestFromVerifiedObservation = (
     return prepared
   })
 
-export interface JevTradingSignalOptions {
+export interface JevTradingSignalOptions extends SessionReentrySourceOptions {
   readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
 }
 
 export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
-  if (
-    options?.featureFlags === undefined &&
-    options?.sessionClosedRoundTrips === undefined &&
-    options?.sessionClosedRoundTripsError === undefined &&
-    options?.sessionFills === undefined
-  ) {
+  const reentry = pickSessionReentrySourceOptions(options)
+  if (options?.featureFlags === undefined && Object.keys(reentry).length === 0) {
     return undefined
   }
   return {
-    ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-    ...(options.sessionClosedRoundTrips === undefined
-      ? {}
-      : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-    ...(options.sessionClosedRoundTripsError === undefined
-      ? {}
-      : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-    ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+    ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...reentry,
   }
 }
 

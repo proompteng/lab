@@ -23,6 +23,7 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import {
   isXenonSessionReentryGateProtocol,
+  pickSessionReentrySourceOptions,
   resolveCausalSessionClosedRoundTrips,
   SessionClosedRoundTripsSchema,
 } from './session-reentry-policy'
@@ -1283,19 +1284,17 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
         : undefined
     const effectiveSessionFills = options?.sessionFills
     const reentryGateActive = isXenonSessionReentryGateProtocol(source.observation.protocol)
+    const reentrySource = pickSessionReentrySourceOptions(options)
+    const hasFillSource = reentrySource.sessionFills !== undefined || reentrySource.sessionCarryFills !== undefined
     const resolvedRoundTrips = reentryGateActive
       ? yield* resolveCausalSessionClosedRoundTrips({
           sessionDate: source.observation.snapshot.manifest.sessionDate,
           accountId: source.observation.portfolio.brokerState.account.accountId,
           cutoffAt: source.observation.snapshot.manifest.observedAt,
           feeModel: source.observation.protocol.executionModel,
-          ...(effectiveSessionFills === undefined ? {} : { sessionFills: effectiveSessionFills }),
-          ...(options?.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-          ...(options?.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+          brokerOrders: source.observation.portfolio.brokerState.orders,
+          ...(hasFillSource ? { expectedPositions: source.observation.portfolio.brokerState.positions } : {}),
+          ...reentrySource,
         }).pipe(
           Result.mapError(
             (cause) =>
@@ -1544,16 +1543,26 @@ const makeChartDefinition = (
   name: 'jev',
   holdingPeriod: 'INTRADAY',
   parameters: protocol,
-  decide: ({ market, featureFlags, sessionClosedRoundTrips, sessionClosedRoundTripsError, sessionFills }) =>
+  decide: ({
+    market,
+    featureFlags,
+    sessionClosedRoundTrips,
+    sessionClosedRoundTripsError,
+    sessionFills,
+    sessionCarryFills,
+  }) =>
     Result.gen(function* () {
       const expected = yield* canonicalHashV1Result(protocol)
       const actual = yield* canonicalHashV1Result(market.observation.protocol)
       if (expected !== actual) return yield* unavailable('Jev observation protocol differs from the active strategy')
       const options = pickJevTradingSignalOptions({
         ...(featureFlags === undefined ? {} : { featureFlags }),
-        ...(sessionClosedRoundTrips === undefined ? {} : { sessionClosedRoundTrips }),
-        ...(sessionClosedRoundTripsError === undefined ? {} : { sessionClosedRoundTripsError }),
-        ...(sessionFills === undefined ? {} : { sessionFills }),
+        ...pickSessionReentrySourceOptions({
+          ...(sessionClosedRoundTrips === undefined ? {} : { sessionClosedRoundTrips }),
+          ...(sessionClosedRoundTripsError === undefined ? {} : { sessionClosedRoundTripsError }),
+          ...(sessionFills === undefined ? {} : { sessionFills }),
+          ...(sessionCarryFills === undefined ? {} : { sessionCarryFills }),
+        }),
       })
       return yield* decideJevEntry(market, options)
     }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev strategy decision failed', cause }))),

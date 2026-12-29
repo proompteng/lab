@@ -3,7 +3,7 @@ import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
-import type { Fill, Order } from '../execution/contracts'
+import type { Order } from '../execution/contracts'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -42,10 +42,11 @@ import {
   defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
+  pickSessionReentrySourceOptions,
   resolveCausalSessionClosedRoundTrips,
   type SessionClosedRoundTrip,
-  type SessionReentryError,
   type SessionReentryFeeModel,
+  type SessionReentrySourceOptions,
 } from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
@@ -87,7 +88,7 @@ interface XenonObservation {
         JevPortfolio['brokerState']['positions'][number],
         'symbol' | 'quantityAtoms' | 'marketPriceMicros'
       >[]
-      readonly orders?: readonly Pick<
+      readonly orders?: readonly (Pick<
         Order,
         | 'brokerOrderId'
         | 'clientOrderId'
@@ -97,7 +98,7 @@ interface XenonObservation {
         | 'side'
         | 'parentBrokerOrderId'
         | 'filledQuantityAtoms'
-      >[]
+      > & { readonly status?: Order['status'] })[]
     }
   }
   readonly xenonHistory?: XenonHistory
@@ -118,12 +119,9 @@ export const effectiveXenonRiskMultiplier = (
     ? XENON_BASE_RISK_MULTIPLIER
     : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
 
-export interface XenonSignalOptions {
+export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
 }
@@ -578,13 +576,9 @@ export const evaluateXenonPlanWithFullBasket = (
       cutoffAt: reentryCutoffAt,
       cutoffMinute: minute,
       ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
-      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-      ...(options?.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-      ...(options?.sessionClosedRoundTripsError === undefined
-        ? {}
-        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+      ...(portfolio === undefined ? {} : { expectedPositions: portfolio.brokerState.positions }),
+      ...(portfolio?.brokerState.orders === undefined ? {} : { brokerOrders: portfolio.brokerState.orders }),
+      ...pickSessionReentrySourceOptions(options),
     })
     if (Result.isFailure(resolved)) {
       return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
@@ -912,7 +906,7 @@ export const evaluateXenonPlanWithFullBasket = (
     }
   }
 
-  if (!observedP2Active && resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
+  if (resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
     const admitsOrder = (order: XenonPlannedOrder): boolean =>
       order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
     fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
