@@ -4,7 +4,7 @@ One Pelican server supervises the forest (`Master`) and caves (`Caves`) in the s
 Docker container on the existing Wings VM. The game uses 4 GiB RAM, up to four CPUs,
 12 GiB server storage, no swap, and the two existing UDP allocations 10999/11000.
 Defaults: two players, Survival, PvP off, pause while empty, autosave, no mods.
-Gameplay stays private to the home LAN (`100.100.244.184`) and tailnet (`pelican-games.ide-newton.ts.net`).
+Gameplay stays private to the home LAN (`100.100.244.185`) and tailnet (`pelican-games.ide-newton.ts.net`).
 
 ## Provision
 
@@ -53,11 +53,11 @@ there is no automatic fallback to offline authentication.
 
 The generated game password is the `cluster_password` value in the adjacent `cluster.ini`.
 Retrieve it privately in the file manager. Start the server, then connect using DST's
-console — prefer the direct LAN MetalLB address (`100.100.244.184`) when at home for
+console — prefer the direct LAN MetalLB address (`100.100.244.185`) when at home for
 `<1 ms` UDP, or the `pelican-games` tailnet IPv4 when remote:
 
 ```lua
-c_connect("100.100.244.184", 10999, "<cluster_password>")
+c_connect("100.100.244.185", 10999, "<cluster_password>")
 ```
 
 Changing world generation after a world exists does not regenerate its saves. Preserve
