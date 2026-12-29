@@ -256,6 +256,10 @@ interface ExtractedFillEntry {
   readonly tradingDate: string
 }
 
+interface PricedSessionFill extends ExtractedFillEntry {
+  readonly feeLeg: SessionFeeLeg
+}
+
 interface SessionFillCut {
   readonly fills: readonly SessionFill[]
   readonly sessionDate: string
@@ -347,6 +351,22 @@ export const extractSessionReentryFills = (input: SessionFillCut) =>
     }),
   )
 
+// A flat balance after a complete prior instant settles inventory regardless of execution
+// order within it. Keep that activity in the order and fee checks, not today's lot replay.
+const firstUnsettledFill = (fills: readonly PricedSessionFill[], sessionDate: string): number => {
+  let balance = 0n
+  let start = 0
+  for (let i = 0; i < fills.length; i++) {
+    const { fill, tradingDate, feeLeg } = fills[i]!
+    if (tradingDate === sessionDate) break
+    balance += fill.side === OrderSide.Buy ? feeLeg.quantityAtoms : -feeLeg.quantityAtoms
+    const next = fills[i + 1]
+    if (balance === 0n && (next === undefined || compareIntradayInstants(fill.occurredAt, next.fill.occurredAt) !== 0))
+      start = i + 1
+  }
+  return start
+}
+
 const deriveSessionReentryHistory = (input: {
   readonly fills: readonly SessionFill[]
   readonly priorSessionFills?: readonly SessionFill[]
@@ -379,7 +399,7 @@ const deriveSessionReentryHistory = (input: {
   })
   if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
 
-  const priced: (ExtractedFillEntry & { feeLeg: SessionFeeLeg })[] = []
+  const priced: PricedSessionFill[] = []
   const incomplete = new Set<string>()
   const replayedQtyByOrder = new Map<string, bigint>()
   for (const entry of extracted.success) {
@@ -447,7 +467,8 @@ const deriveSessionReentryHistory = (input: {
     let grossCashMicros = 0n
     let roundTripLegs: SessionFeeLeg[] = []
 
-    for (const { fill, tradingDate, feeLeg } of symbolFills) {
+    for (let i = firstUnsettledFill(symbolFills, input.sessionDate); i < symbolFills.length; i++) {
+      const { fill, tradingDate, feeLeg } = symbolFills[i]!
       if (
         previous !== undefined &&
         previous.side !== fill.side &&

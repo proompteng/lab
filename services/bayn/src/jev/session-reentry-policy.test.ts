@@ -796,6 +796,18 @@ describe('session-reentry-policy', () => {
     expect(current.sessionClosedRoundTrips[0]?.symbol).toBe('SMH')
     expect(BigInt(current.sessionClosedRoundTrips[0]!.netPnlMicros)).toBeGreaterThan(0n)
 
+    // Yesterday's tied executions prove flat before the carry, but not if they share its instant.
+    const tied = prior.map((fill) => ({ ...fill, symbol: buy.symbol, occurredAt: prior[0]!.occurredAt }))
+    expect(Result.getOrThrow(resolveCausalSessionReentry({ ...source, sessionPriorFills: [...tied, buy] }))).toEqual(
+      current,
+    )
+    const ambiguousCarry = resolveCausalSessionReentry({
+      ...source,
+      sessionPriorFills: [...tied, { ...buy, fillId: 'z-carry', occurredAt: tied[0]!.occurredAt }],
+    })
+    expect(Result.isFailure(ambiguousCarry)).toBe(true)
+    if (Result.isFailure(ambiguousCarry)) expect(ambiguousCarry.failure.message).toContain('Ambiguous same-instant')
+
     // Older crypto inventory settled through a coin debit, not a SELL execution.
     const coin = {
       ...buy,
