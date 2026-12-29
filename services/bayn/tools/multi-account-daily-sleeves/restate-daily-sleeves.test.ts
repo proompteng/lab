@@ -143,6 +143,8 @@ describe('versioned schedule bootstrap', () => {
         const fiber = yield* bootstrapSchedule('http://ingress.test', sourceRevision, async (_url, init) => {
           const key = new Headers(init.headers).get('idempotency-key')
           if (key === null || key.length === 0) throw new Error('Missing schedule bootstrap key')
+          expect(key.startsWith('bayn-daily-scorecard-')).toBe(true)
+          expect(key).not.toContain('bayn-intraday-shadow')
           expect(observedKeys.has(key)).toBe(false)
           observedKeys.add(key)
           const old = incompatible[attempts++]
