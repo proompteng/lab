@@ -567,3 +567,220 @@ test('persistStableSnapshot threads persisted.protectiveStopIntentIds into sessi
   const result = await Effect.runPromise(persistStableSnapshot(cooldownStore, stopCut, Effect.succeed(observedAt)))
   expect(result.sessionStoppedSides).toEqual([{ symbol: 'NVDA', side: 'LONG', stoppedAt: stopFillAt }])
 })
+
+test('persistStableSnapshot filters sessionFills and sessionClosedRoundTrips strictly by broker transactionTime before reconciledAt', async () => {
+  const reconciledAt = '2026-07-30T14:35:00.000Z'
+  const pollObservedAt = '2026-07-30T15:00:00.000Z'
+  const priorSessionOpenAt = '2026-07-29T18:00:00.000Z'
+  const priorSessionCloseAt = '2026-07-29T18:10:00.000Z'
+  const sameSessionOpenAt = '2026-07-30T14:00:00.000Z'
+  const sameSessionCloseAt = '2026-07-30T14:20:00.000Z'
+  const boundaryOpenAt = '2026-07-30T14:25:00.000Z'
+  const boundaryCloseAt = reconciledAt
+  const futureOpenAt = '2026-07-30T14:40:00.000Z'
+  const futureCloseAt = '2026-07-30T14:45:00.000Z'
+
+  const makeOrder = (brokerOrderId: string, symbol: string, side: OrderSide, at: string) => ({
+    value: {
+      accountId,
+      brokerOrderId,
+      clientOrderId: `client-${brokerOrderId}`,
+      assetId: `asset-${symbol.toLowerCase()}`,
+      symbol,
+      assetClass: AssetClass.UsEquity as const,
+      createdAt: at,
+      updatedAt: at,
+      submittedAt: at,
+      filledAt: at,
+      quantityAtoms: '10000000000',
+      filledQuantityAtoms: '10000000000',
+      filledAveragePriceMicros: '100000000',
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      side,
+      timeInForce: TimeInForce.Day,
+      limitPriceMicros: '100000000',
+      status: OrderStatus.Filled,
+      extendedHours: false,
+      observedAt: pollObservedAt,
+    },
+    evidence: { ...evidence(`order-${brokerOrderId}`), observedAt: pollObservedAt },
+  })
+  const makeFillRow = (
+    activityId: string,
+    brokerOrderId: string,
+    symbol: string,
+    side: OrderSide,
+    priceMicros: string,
+    transactionTime: string,
+  ) => ({
+    value: {
+      accountId,
+      activityId,
+      cumulativeQuantityAtoms: '10000000000',
+      leavesQuantityAtoms: '0',
+      priceAtoms: `${priceMicros}000`,
+      quantityAtoms: '10000000000',
+      side,
+      symbol,
+      transactionTime,
+      brokerOrderId,
+      type: TradeActivityType.Fill,
+      orderStatus: OrderStatus.Filled,
+    },
+    evidence: { ...evidence(`fill-${activityId}`), observedAt: pollObservedAt },
+  })
+
+  const { snapshot: cut } = observedBrokerSnapshotFixture(accountId, reconciledAt, '2026-07-30T14:34:59.000000Z')
+  const reentryCut: StableBrokerSnapshot = {
+    ...cut,
+    account: {
+      value: { ...cut.account.value, observedAt: reconciledAt },
+      evidence: { ...evidence('acct'), observedAt: reconciledAt },
+    },
+    positions: { value: [], evidence: { ...evidence('pos'), observedAt: reconciledAt } },
+    history: {
+      orders: {
+        observedAt: reconciledAt,
+        rows: [
+          makeOrder('ord-prior-open', 'AAPL', OrderSide.Buy, priorSessionOpenAt),
+          makeOrder('ord-prior-close', 'AAPL', OrderSide.Sell, priorSessionCloseAt),
+          makeOrder('ord-same-open', 'NVDA', OrderSide.Buy, sameSessionOpenAt),
+          makeOrder('ord-same-close', 'NVDA', OrderSide.Sell, sameSessionCloseAt),
+          makeOrder('ord-eq-open', 'QQQ', OrderSide.Buy, boundaryOpenAt),
+          makeOrder('ord-eq-close', 'QQQ', OrderSide.Sell, boundaryCloseAt),
+          makeOrder('ord-fut-open', 'MSFT', OrderSide.Buy, futureOpenAt),
+          makeOrder('ord-fut-close', 'MSFT', OrderSide.Sell, futureCloseAt),
+        ],
+      },
+      fills: [
+        makeFillRow('f-prior-open', 'ord-prior-open', 'AAPL', OrderSide.Buy, '100000000', priorSessionOpenAt),
+        makeFillRow('f-prior-close', 'ord-prior-close', 'AAPL', OrderSide.Sell, '105000000', priorSessionCloseAt),
+        makeFillRow('f-same-open', 'ord-same-open', 'NVDA', OrderSide.Buy, '100000000', sameSessionOpenAt),
+        makeFillRow('f-same-close', 'ord-same-close', 'NVDA', OrderSide.Sell, '103000000', sameSessionCloseAt),
+        makeFillRow('f-eq-open', 'ord-eq-open', 'QQQ', OrderSide.Buy, '100000000', boundaryOpenAt),
+        makeFillRow('f-eq-close', 'ord-eq-close', 'QQQ', OrderSide.Sell, '102000000', boundaryCloseAt),
+        makeFillRow('f-fut-open', 'ord-fut-open', 'MSFT', OrderSide.Buy, '100000000', futureOpenAt),
+        makeFillRow('f-fut-close', 'ord-fut-close', 'MSFT', OrderSide.Sell, '104000000', futureCloseAt),
+      ],
+      fees: [],
+    },
+  }
+  const reentryStore: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
+    },
+    valuation: { ...store.valuation, hasAccountBaseline: () => Effect.succeed(true) },
+    reconciliation: {
+      ...store.reconciliation,
+      reconcile: (_, nextSnapshot) =>
+        nextSnapshot.pipe(Effect.map((persisted) => ({ snapshot: persisted, persisted: writeResult(persisted) }))),
+    },
+  }
+  const result = await Effect.runPromise(persistStableSnapshot(reentryStore, reentryCut, Effect.succeed(reconciledAt)))
+  expect(result.sessionClosedRoundTripsError).toBeUndefined()
+  // Strict cutoff `< reconciledAt`: excludes prior session AAPL, same-instant QQQ close, and future MSFT.
+  expect(result.sessionClosedRoundTrips).toEqual([
+    {
+      symbol: 'NVDA',
+      side: 'LONG',
+      netPnlMicros: '30000000',
+      closedAt: sameSessionCloseAt,
+    },
+  ])
+  expect(result.sessionFills?.map((fill) => fill.fillId)).toEqual([
+    'f-same-open',
+    'f-same-close',
+    'f-eq-open',
+    'f-eq-close',
+  ])
+})
+
+test('persistStableSnapshot surfaces sessionClosedRoundTripsError instead of swallowing cross-zero derivation failure to []', async () => {
+  const reconciledAt = '2026-07-30T14:35:00.000Z'
+  const { snapshot: cut } = observedBrokerSnapshotFixture(accountId, reconciledAt, '2026-07-30T14:34:59.000000Z')
+  const makeOrder = (brokerOrderId: string, side: OrderSide, qty: string, at: string) => ({
+    value: {
+      accountId,
+      brokerOrderId,
+      clientOrderId: `client-${brokerOrderId}`,
+      assetId: 'asset-nvda',
+      symbol: 'NVDA',
+      assetClass: AssetClass.UsEquity as const,
+      createdAt: at,
+      updatedAt: at,
+      submittedAt: at,
+      filledAt: at,
+      quantityAtoms: qty,
+      filledQuantityAtoms: qty,
+      filledAveragePriceMicros: '100000000',
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      side,
+      timeInForce: TimeInForce.Day,
+      limitPriceMicros: '100000000',
+      status: OrderStatus.Filled,
+      extendedHours: false,
+      observedAt: reconciledAt,
+    },
+    evidence: { ...evidence(`order-${brokerOrderId}`), observedAt: reconciledAt },
+  })
+  const makeFillRow = (activityId: string, brokerOrderId: string, side: OrderSide, qty: string, at: string) => ({
+    value: {
+      accountId,
+      activityId,
+      cumulativeQuantityAtoms: qty,
+      leavesQuantityAtoms: '0',
+      priceAtoms: '100000000000',
+      quantityAtoms: qty,
+      side,
+      symbol: 'NVDA',
+      transactionTime: at,
+      brokerOrderId,
+      type: TradeActivityType.Fill,
+      orderStatus: OrderStatus.Filled,
+    },
+    evidence: { ...evidence(`fill-${activityId}`), observedAt: reconciledAt },
+  })
+  const crossZeroCut: StableBrokerSnapshot = {
+    ...cut,
+    account: {
+      value: { ...cut.account.value, observedAt: reconciledAt },
+      evidence: { ...evidence('acct-cz'), observedAt: reconciledAt },
+    },
+    positions: { value: [], evidence: { ...evidence('pos-cz'), observedAt: reconciledAt } },
+    history: {
+      orders: {
+        observedAt: reconciledAt,
+        rows: [
+          makeOrder('ord-cz-1', OrderSide.Buy, '10000000000', '2026-07-30T14:00:00.000Z'),
+          makeOrder('ord-cz-2', OrderSide.Sell, '20000000000', '2026-07-30T14:10:00.000Z'),
+        ],
+      },
+      fills: [
+        makeFillRow('f-cz-1', 'ord-cz-1', OrderSide.Buy, '10000000000', '2026-07-30T14:00:00.000Z'),
+        makeFillRow('f-cz-2', 'ord-cz-2', OrderSide.Sell, '20000000000', '2026-07-30T14:10:00.000Z'),
+      ],
+      fees: [],
+    },
+  }
+  const errorStore: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
+    },
+    valuation: { ...store.valuation, hasAccountBaseline: () => Effect.succeed(true) },
+    reconciliation: {
+      ...store.reconciliation,
+      reconcile: (_, nextSnapshot) =>
+        nextSnapshot.pipe(Effect.map((persisted) => ({ snapshot: persisted, persisted: writeResult(persisted) }))),
+    },
+  }
+  const result = await Effect.runPromise(persistStableSnapshot(errorStore, crossZeroCut, Effect.succeed(reconciledAt)))
+  expect(result.sessionClosedRoundTrips).toBeUndefined()
+  expect(result.sessionClosedRoundTripsError?._tag).toBe('SessionReentryError')
+  expect(result.sessionClosedRoundTripsError?.message).toContain('flips position across zero')
+})

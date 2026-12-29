@@ -3,7 +3,7 @@ import { Cause, Data, Result, pipe } from 'effect'
 import type { RatchetedStopLineage, VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import type { BrokerReadError } from '../broker/alpaca/failures'
 import type { Observed, Order as BrokerOrder, ReadEvidence } from '../broker/alpaca/model'
-import type { NativeProtection, OrderStatus } from '../execution/contracts'
+import type { Fill, NativeProtection, OrderStatus } from '../execution/contracts'
 import {
   renderBrokerObservationError,
   sourceTimestamp,
@@ -18,6 +18,7 @@ import type { BrokerSnapshot, ReconciliationReport } from '../db/reconciliation'
 import type { WriterFenceError } from '../execution/writer-fence'
 import type { CanonicalHashFailure } from '../hash'
 import type { ReconciledBrokerState, ReconciliationRiskContext } from './broker-model'
+import type { SessionClosedRoundTrip, SessionReentryError } from '../jev/session-reentry-policy'
 import type { SessionStoppedSide } from '../jev/session-stop-cooldown'
 
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
@@ -75,6 +76,12 @@ export interface ReconciliationPassResult {
   readonly protectionGroups?: readonly ReconciledProtectionGroup[]
   /** Protective stop-out `(symbol, side)` pairs observed earlier in the current ET trading session. */
   readonly sessionStoppedSides?: readonly SessionStoppedSide[]
+  /** Completed flat-to-flat round trips derived from reconciled broker fills strictly before `reconciledAt`. */
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  /** Failure from deriving session closed round trips (never swallowed to `[]`). */
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  /** Same-session reconciled broker fills with `occurredAt <= reconciledAt` for causal strategy gates. */
+  readonly sessionFills?: readonly Fill[]
 }
 
 export type PaginationFailureReason =

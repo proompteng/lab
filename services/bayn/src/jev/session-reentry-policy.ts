@@ -2,6 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { compareCodePoint } from '../compare'
 import { type Fill, OrderSide } from '../execution/contracts'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
@@ -14,6 +15,7 @@ import {
 } from '../schemas'
 import { accountTradingDate } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
+import { jevProtocolDescriptor } from './protocol-registry'
 
 export const SESSION_REENTRY_POLICY_SCHEMA_VERSION = 'bayn.jev-session-reentry-policy.v1' as const
 
@@ -73,6 +75,66 @@ export const SessionClosedRoundTripSchema = Schema.Struct({
   closedMinute: Schema.optionalKey(NonNegativeIntegerSchema),
 })
 export type SessionClosedRoundTrip = typeof SessionClosedRoundTripSchema.Type
+
+export type XenonSessionReentryFlagsInput = BaynFeatureFlags & {
+  readonly xenonSessionReentryGate?: boolean | undefined
+}
+
+export const isXenonSessionReentryGateEnabled = (flags: XenonSessionReentryFlagsInput | undefined): boolean =>
+  flags?.xenonSessionReentryGate === true
+
+export const isXenonSessionReentryGateProtocol = (
+  protocol: { readonly schemaVersion: string } | undefined,
+): boolean => {
+  if (protocol === undefined) return false
+  const descriptor = jevProtocolDescriptor(protocol)
+  return (
+    descriptor !== undefined &&
+    descriptor.sandboxOnly === true &&
+    descriptor.capabilities.xenon === true &&
+    descriptor.capabilities.xenonJevSystemOneFilter === true &&
+    descriptor.versionNumber >= 59
+  )
+}
+
+export const compareSessionClosedRoundTrips = (left: SessionClosedRoundTrip, right: SessionClosedRoundTrip): number => {
+  const bySymbol = compareCodePoint(left.symbol, right.symbol)
+  if (bySymbol !== 0) return bySymbol
+  if (left.closedAt !== undefined && right.closedAt !== undefined) {
+    const byTime = compareIntradayInstants(left.closedAt, right.closedAt)
+    if (byTime !== 0) return byTime
+  } else if (left.closedAt !== undefined || right.closedAt !== undefined) {
+    return left.closedAt !== undefined ? -1 : 1
+  }
+  if (left.closedMinute !== undefined && right.closedMinute !== undefined) {
+    if (left.closedMinute !== right.closedMinute) return left.closedMinute - right.closedMinute
+  } else if (left.closedMinute !== undefined || right.closedMinute !== undefined) {
+    return left.closedMinute !== undefined ? -1 : 1
+  }
+  const bySide = compareCodePoint(left.side, right.side)
+  if (bySide !== 0) return bySide
+  return compareCodePoint(left.netPnlMicros, right.netPnlMicros)
+}
+
+export const canonicalizeSessionClosedRoundTrips = (
+  trips: readonly SessionClosedRoundTrip[],
+): readonly SessionClosedRoundTrip[] => trips.toSorted(compareSessionClosedRoundTrips)
+
+const isCanonicalClosedRoundTrips = (trips: readonly SessionClosedRoundTrip[]): boolean => {
+  for (let index = 1; index < trips.length; index += 1) {
+    const previous = trips[index - 1]
+    const current = trips[index]
+    if (previous === undefined || current === undefined) return false
+    if (compareSessionClosedRoundTrips(previous, current) > 0) return false
+  }
+  return true
+}
+
+export const SessionClosedRoundTripsSchema = Schema.Array(SessionClosedRoundTripSchema).check(
+  Schema.makeFilter(isCanonicalClosedRoundTrips, {
+    expected: 'canonically sorted session closed round trips',
+  }),
+)
 
 export interface SessionReentryGateDecision {
   readonly admitted: boolean
@@ -194,6 +256,63 @@ export const deriveSessionClosedRoundTrips = (input: {
   }
 
   return Result.succeed(closedTrips)
+}
+
+/**
+ * Resolve canonically sorted, strictly causal closed round trips for `sessionDate`.
+ *
+ * Precedence (fail-closed):
+ * 1. If `sessionClosedRoundTripsError` is present, propagate it immediately (never swallow).
+ * 2. Else if `sessionFills` is present, derive strictly before `cutoffAt` using broker `occurredAt`.
+ * 3. Else if `sessionClosedRoundTrips` is present, validate every entry belongs to `sessionDate`
+ *    and strictly precedes `cutoffAt` (or `<= cutoffMinute` for minute-only bar replay), then
+ *    return canonically sorted trips.
+ * 4. Else return `[]`.
+ */
+export const resolveCausalSessionClosedRoundTrips = (input: {
+  readonly sessionDate: string
+  readonly cutoffAt?: string
+  readonly cutoffMinute?: number
+  readonly sessionFills?: readonly Fill[]
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+}): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
+  if (input.sessionClosedRoundTripsError !== undefined) {
+    return Result.fail(input.sessionClosedRoundTripsError)
+  }
+  if (input.sessionFills !== undefined) {
+    return deriveSessionClosedRoundTrips({
+      fills: input.sessionFills,
+      sessionDate: input.sessionDate,
+      ...(input.cutoffAt === undefined ? {} : { asOf: input.cutoffAt }),
+    }).pipe(Result.map(canonicalizeSessionClosedRoundTrips))
+  }
+  if (input.sessionClosedRoundTrips !== undefined) {
+    for (const trip of input.sessionClosedRoundTrips) {
+      if (parseBigIntStrict(trip.netPnlMicros) === null) {
+        return fail(`Invalid netPnlMicros in session closed round trip for ${trip.symbol}`)
+      }
+      if (trip.closedAt !== undefined) {
+        if (accountTradingDate(trip.closedAt) !== input.sessionDate) {
+          return fail(`Session closed round trip for ${trip.symbol} is outside session ${input.sessionDate}`)
+        }
+        if (input.cutoffAt !== undefined && compareIntradayInstants(trip.closedAt, input.cutoffAt) >= 0) {
+          return fail(`Non-causal session closed round trip for ${trip.symbol} at ${trip.closedAt}`)
+        }
+      } else if (trip.closedMinute !== undefined) {
+        if (!Number.isInteger(trip.closedMinute) || trip.closedMinute < 0) {
+          return fail(`Invalid closedMinute in session closed round trip for ${trip.symbol}`)
+        }
+        if (input.cutoffMinute !== undefined && trip.closedMinute > input.cutoffMinute) {
+          return fail(`Non-causal session closed round trip for ${trip.symbol} at minute ${trip.closedMinute}`)
+        }
+      } else if (input.cutoffAt !== undefined || input.cutoffMinute !== undefined) {
+        return fail(`Missing causal close timestamp in session closed round trip for ${trip.symbol}`)
+      }
+    }
+    return Result.succeed(canonicalizeSessionClosedRoundTrips(input.sessionClosedRoundTrips))
+  }
+  return Result.succeed([])
 }
 
 const rejectDecision = (
