@@ -23,6 +23,7 @@ import {
   AccountId,
   AuditAlert,
   AuditReceipt,
+  auditAwaitingFeePosting,
   type AuditSession,
   Micros,
   SipReceipt,
@@ -261,7 +262,8 @@ const inspectB0 = (
     for (const detail of missing) findings.gaps.push({ code: FindingCode.AuditGap, date, detail })
     if (compareAt(audit.asOf, now) > 0)
       findings.gaps.push({ code: FindingCode.Stale, date, detail: 'Future audit cut' })
-    if (audit.evidence.pendingFees > 0) findings.blockers.push({ code: FindingCode.Fees, date })
+    if (audit.evidence.pendingFees > 0 || auditAwaitingFeePosting(audit))
+      findings.blockers.push({ code: FindingCode.Fees, date })
     if (audit.bySleeve.reduce((total, row) => total + row.fills, 0) !== audit.metrics.fills)
       findings.blockers.push({ code: FindingCode.AuditBreach, date, detail: 'Audit fills are not fully attributed' })
     if (

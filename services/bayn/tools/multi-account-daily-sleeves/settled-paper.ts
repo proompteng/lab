@@ -9,7 +9,8 @@ interface Ledger {
 }
 
 export const paperSettlementFailure = ({ evidence, flatToFlat, overnightCash, netRealizedMicros }: Ledger) => {
-  if (evidence.pendingFees > 0) return 'Cash fees are still pending'
+  if (evidence.pendingFees > 0 || evidence.feeSettlementStatus === 'AWAITING_POSTING')
+    return 'Cash fees are still pending'
   if (overnightCash === null) return 'Missing fresh overnight broker cash'
   if (
     !evidence.eodEvidence ||

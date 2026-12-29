@@ -144,6 +144,14 @@ export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
   Schema.Enum(jevSleeves),
 ])
+export const FeeSettlementStatusSchema = Schema.Literals([
+  'PENDING',
+  'UNSETTLED_EOD',
+  'AWAITING_POSTING',
+  'SETTLED_NO_POSTED_FEES',
+  'SETTLED_POSTED_FEES',
+])
+export type FeeSettlementStatus = typeof FeeSettlementStatusSchema.Type
 const Entry = Schema.Struct({
   id: Id,
   sleeve: AuditEntrySleeve,

@@ -39,7 +39,14 @@ const plus = (at: string, minutes: number) => new Date(Date.parse(at) + minutes 
 const openingEquityMicros = '10000000000'
 const dateOnly = Schema.decodeUnknownSync(IsoDateSchema)
 
-const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_000, postedFeeDebit = 10_000) => {
+const audit = (
+  session: Session,
+  slipBps: number,
+  stranded: boolean,
+  net = 925_000,
+  postedFeeDebit = 10_000,
+  fillFee = 20_000,
+) => {
   const { date, regularOpenAt: openAt, regularCloseAt: closeAt } = session
   const order = {
     parentId: null,
@@ -51,7 +58,7 @@ const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_0
     stopMicros: null,
     protective: false,
   }
-  const fill = { symbol: 'QQQ', quantityAtoms: order.quantityAtoms, feeMicros: '20000' }
+  const fill = { symbol: 'QQQ', quantityAtoms: order.quantityAtoms, feeMicros: String(fillFee) }
   const input = Result.getOrThrow(
     decodeAuditInput({
       schemaVersion: 'bayn.live-profitability-evidence.v3',
@@ -138,7 +145,7 @@ const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_0
               at: plus(openAt, 30),
               side: OrderSide.Sell,
               priceAtoms: '101000000000',
-              realizedMicros: String(net + 40_000 + postedFeeDebit),
+              realizedMicros: String(net + 2 * fillFee + postedFeeDebit),
             },
           ],
         },
@@ -338,6 +345,14 @@ test('fails closed on a pre-close cut, missing settlement, and a calendar that n
   expect(stale.sleeves[0].gaps).toContainEqual(expect.objectContaining({ code: FindingCode.Stale, date: blackFriday }))
   expect(evaluate(original, '2026-11-30T23:00:00.000Z').verdict).toBe(Verdict.Insufficient)
   expect(evaluate({ ...original, settlement: [] }).verdict).toBe(Verdict.Insufficient)
+})
+
+test('blocks graduation while a modeled fee has no posted debit or pending row', () => {
+  const unposted = audit(original.b0.at(-1)!, 1, false, 925_000, 0, 0)
+  expect(unposted.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  const report = evaluate(replaceAudit(original, unposted))
+  expect(report.verdict).toBe(Verdict.Blocked)
+  expect(report.sleeves[0].blockers).toContainEqual({ code: FindingCode.Fees, date: blackFriday })
 })
 
 test('rejects known settlement mismatches and unmatched fees independently of SIP', () => {

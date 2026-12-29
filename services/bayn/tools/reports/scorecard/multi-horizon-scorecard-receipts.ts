@@ -15,6 +15,7 @@ import {
   EntryEvidenceDriftShadowSchema,
   EntrySkipReasonSchema,
   EvidenceDriftShadowCandidateIdSchema,
+  FeeSettlementStatusSchema,
   XenonEntryTagSchema,
 } from '@/tools/reports/live-profitability/evidence'
 
@@ -311,7 +312,7 @@ const XenonAttributionSummary = Schema.Struct({
     unallocatedPostedFeesMicros: Micros,
     pendingFees: Count,
     subScopeNetExcludesUnallocatedFees: Bool,
-    feeSettlementStatus: Schema.Literals(['PENDING', 'UNSETTLED_EOD', 'SETTLED_NO_POSTED_FEES', 'SETTLED_POSTED_FEES']),
+    feeSettlementStatus: FeeSettlementStatusSchema,
     modeledSessionDateFeesMicros: money,
     modeledResumedTaf2027FeesMicros: money,
     grossMinusModeled2027FeesMicros: money,
@@ -492,6 +493,8 @@ const AuditSession = Schema.Struct({
   evidence: Schema.Struct({
     openingEquityMicros: price,
     pendingFees: Count,
+    feeSettlementStatus: Schema.optionalKey(FeeSettlementStatusSchema),
+    modeledSessionDateFeesMicros: Schema.optionalKey(Schema.NullOr(UnsignedMicros)),
     missingFillEvents: Count,
     unresolvedFills: Count,
     unverifiedDecisions: Count,
@@ -512,6 +515,21 @@ export const AuditReceipt = Schema.Struct({
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type
+
+export const auditAwaitingFeePosting = (audit: AuditSession): boolean => {
+  if (audit.evidence.pendingFees > 0) return false
+  if (
+    audit.evidence.feeSettlementStatus === 'AWAITING_POSTING' ||
+    audit.xenonAttribution?.fees.feeSettlementStatus === 'AWAITING_POSTING'
+  )
+    return true
+  const hasPostedFees =
+    BigInt(audit.metrics.directFeesMicros) !== 0n || BigInt(audit.metrics.unallocatedPostedFeesMicros) !== 0n
+  if (hasPostedFees || audit.metrics.fills === 0) return false
+  const modeledRaw =
+    audit.evidence.modeledSessionDateFeesMicros ?? audit.xenonAttribution?.fees.modeledSessionDateFeesMicros ?? null
+  return modeledRaw !== null && BigInt(modeledRaw) > 0n
+}
 
 const NullableId = Schema.NullOr(Id)
 export const ExecutionQualityFillSlippageRow = Schema.Struct({

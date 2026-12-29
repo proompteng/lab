@@ -354,6 +354,12 @@ describe('scorePaperDay', () => {
     expect(
       paperSettlementFailure({
         ...result.intraday,
+        evidence: { ...result.intraday.evidence, pendingFees: 0, feeSettlementStatus: 'AWAITING_POSTING' },
+      }),
+    ).toBe('Cash fees are still pending')
+    expect(
+      paperSettlementFailure({
+        ...result.intraday,
         evidence: { ...result.intraday.evidence, pendingFees: 1 },
       }),
     ).toBe('Cash fees are still pending')

@@ -87,6 +87,8 @@ const emptyDay = (date: IntradayResult['date'], scheduledFor: string): IntradayR
     missingFillEvents: 0,
     openingEquityMicros: '1000000',
     pendingFees: 0,
+    feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+    modeledSessionDateFeesMicros: '0',
     positionEvidence: true,
     positionsAt: scheduledFor,
     reconciliationAt: scheduledFor,
