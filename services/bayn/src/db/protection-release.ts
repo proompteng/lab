@@ -29,6 +29,7 @@ import { protectionWrite, WriterFence, withWriterFence } from '../execution/writ
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { createBoundedLruMap } from '../lru'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
 import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbValue } from './jsonb-paths'
 import { currentUtcInstant, parseUtcMillis } from '../time'
@@ -38,6 +39,7 @@ import {
   StrictNonEmptyStringSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  isUtcSourceTimestamp,
   strictParseOptions,
 } from '../schemas'
 
@@ -390,7 +392,6 @@ const verifyPostReconciliationCancelEvents = (
       const prior = allowedById.get(row.brokerOrderId)
       if (
         prior === undefined ||
-        (row.status !== OrderStatus.Canceled && row.status !== OrderStatus.Pending) ||
         row.clientOrderId !== prior.clientOrderId ||
         (row.parentBrokerOrderId ?? null) !== (prior.parentBrokerOrderId ?? null) ||
         row.symbol !== prior.symbol ||
@@ -404,8 +405,20 @@ const verifyPostReconciliationCancelEvents = (
       )
         return brokerEvent('broker-order')
       verifiedOrderEventBrokerId.set(row.eventId, row.brokerOrderId)
-      if (row.status === OrderStatus.Pending) pendingOrderEventIds.add(row.eventId)
-      else canceledLegIds.add(row.brokerOrderId)
+      if (row.status === OrderStatus.Canceled) {
+        canceledLegIds.add(row.brokerOrderId)
+        continue
+      }
+      // orderObservation projects pending_cancel with an existing fill as PARTIALLY_FILLED.
+      // Neither representation is terminal; both need the exact fill-free source projection below.
+      const pending =
+        prior.filledQuantityAtoms === '0'
+          ? row.status === OrderStatus.Pending
+          : prior.status === OrderStatus.PartiallyFilled &&
+            row.status === OrderStatus.PartiallyFilled &&
+            BigInt(prior.filledQuantityAtoms) < BigInt(prior.quantityAtoms ?? '0')
+      if (!pending) return brokerEvent('broker-order')
+      pendingOrderEventIds.add(row.eventId)
     }
 
     const notificationRows = yield* sql`
@@ -443,9 +456,28 @@ const verifyPostReconciliationCancelEvents = (
         decoded.order.replacedBy !== undefined
       )
         return notification('cancel-order-mismatch')
-      const eventAtMs = parseUtcMillis(decoded.order.canceledAt ?? decoded.order.updatedAt ?? decoded.eventTimestamp)
+      const eventAt = decoded.order.canceledAt ?? decoded.order.updatedAt ?? decoded.eventTimestamp
+      const eventAtMs = parseUtcMillis(eventAt)
       if (eventAtMs === undefined || eventAtMs < requestedMs || eventAtMs > nowMs) return notification('cancel-time')
-      if (decoded.brokerEvent === 'canceled') terminalCancels.push(decoded)
+      if (decoded.brokerEvent === 'canceled') {
+        terminalCancels.push(decoded)
+      } else if (input.readback !== undefined) {
+        // A pending update may arrive late, but it cannot supersede the broker's terminal observation.
+        const { root } = input.readback
+        const leg =
+          root.value.brokerOrderId === prior.brokerOrderId
+            ? root.value
+            : root.value.legs?.find((order) => order.brokerOrderId === prior.brokerOrderId)
+        const terminalAt = leg?.canceledAt ?? leg?.updatedAt ?? root.evidence.observedAt
+        if (
+          leg === undefined ||
+          decoded.order.canceledAt !== undefined ||
+          !isUtcSourceTimestamp(eventAt) ||
+          !isUtcSourceTimestamp(terminalAt) ||
+          compareIntradayInstants(eventAt, terminalAt) > 0
+        )
+          return notification('cancel-time')
+      }
       return Result.succeed(decoded)
     }
 
