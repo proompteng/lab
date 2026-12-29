@@ -6,11 +6,19 @@ import { TestClock } from 'effect/testing'
 import { JevCandidatePlanStatus } from './batch'
 import { JevBatchStore, evaluateAdmittedJevBatch } from './batch-evaluation'
 import { JevClientLive } from './client'
+import { prepareJevRequest } from './contract'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { JevEvaluationStore, makeJevDispatch, type JevDispatch } from './evaluation'
 import type { PreparedJevBatch } from './trading-signals'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
-import { V59XenonJevRequestSchema } from './v59-xenon-jev-questions'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { V59XenonJevRequestSchema, type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import {
+  makeObservedEntryFixture,
+  prepareObservedBatchRequests,
+  type ObservedEntryFixtureOptions,
+} from './xenon-observed.test-support'
+import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
 const decodeWire = Schema.decodeUnknownSync(V59XenonJevRequestSchema)
 
@@ -62,4 +70,26 @@ export const captureXenonWire = async (
     }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer()), Effect.result),
   )
   return { bodies, outcome }
+}
+
+// Match by exact provider bytes, not by completion order. The wire never carries a ticker.
+export const captureObservedWire = async (options: ObservedEntryFixtureOptions) => {
+  const { prepared, builtBySymbol } = prepareObservedBatchRequests(makeObservedEntryFixture(options), {
+    featureFlags: OBSERVED_ON_FLAGS,
+  })
+  const { bodies, outcome } = await captureXenonWire(prepared)
+  Result.getOrThrow(outcome)
+  const sent = new Map<string, { request: V59XenonJevRequest; requestHash: string }>()
+  for (const entry of prepared.plan.candidates) {
+    if (entry.status !== JevCandidatePlanStatus.Requested) continue
+    const cold = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(structuredClone(entry.request.request)))
+    const { body, requestHash } = Result.getOrThrow(prepareJevRequest(cold.jevRequest))
+    const index = bodies.indexOf(body)
+    if (index < 0 || requestHash !== builtBySymbol.get(entry.symbol)?.jevRequestHash)
+      throw new Error(`Mismatched live, prepared or cold Jev request for ${entry.symbol}`)
+    const [wire] = bodies.splice(index, 1)
+    sent.set(entry.symbol, { request: decodeWire(JSON.parse(wire!)), requestHash })
+  }
+  if (sent.size === 0 || bodies.length !== 0) throw new Error('Unexpected Jev dispatch count')
+  return sent
 }

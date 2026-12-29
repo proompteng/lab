@@ -298,6 +298,7 @@ export interface ObservedEntryFixtureOptions {
   readonly xenonFilledSymbols?: readonly string[]
   readonly heldPosition?: { readonly symbol: string; readonly side: 'LONG' | 'SHORT' }
   readonly attachTechnicalSymbol?: string
+  readonly technicalValues?: TechnicalMarketFeature['material']['values']
   readonly patchCut?: (
     cut: StreamingFixtureCut,
     ctx: {
@@ -460,7 +461,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       query: builtQuery,
       symbol: options.attachTechnicalSymbol,
       symbolBars: baseSnapshot.bars.filter((bar) => bar.symbol === options.attachTechnicalSymbol),
-      values: DEFAULT_ABLATION_TECHNICAL_VALUES,
+      values: options.technicalValues ?? DEFAULT_ABLATION_TECHNICAL_VALUES,
       producerRevision: 'observed-market-ablation-fixture',
     })
   }

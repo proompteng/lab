@@ -566,25 +566,21 @@ export const computeObservedMarketBarContext = (input: {
   if (lookbackSpan < 3) {
     lookbackPathEfficiencyStatus = 'WARMING'
   } else if (startBar !== undefined && endBar !== undefined) {
-    const closes: number[] = []
-    let valid = true
+    // Endpoint returns survive an interior gap; total distance travelled does not.
+    let path = 0
+    let previous = startBar.close
     for (let m = lookbackStartMinute; m <= signalMinute; m++) {
       const bar = barsByMinute.get(m)
-      if (bar === undefined) continue
-      if (!Number.isFinite(bar.close) || bar.close <= 0) {
-        valid = false
+      if (bar === undefined || !Number.isFinite(bar.close) || bar.close <= 0) {
+        path = Number.NaN
         break
       }
-      closes.push(bar.close)
+      path += Math.abs(bar.close - previous)
+      previous = bar.close
     }
-    if (valid && closes.length >= Math.max(3, Math.ceil(lookbackSpan / 2))) {
-      let path = 0
-      for (let i = 1; i < closes.length; i++) path += Math.abs(closes[i]! - closes[i - 1]!)
-      const eff = path > 0 ? Math.abs(closes.at(-1)! - closes[0]!) / path : 0
-      if (Number.isFinite(eff)) {
-        lookbackPathEfficiency = eff
-        lookbackPathEfficiencyStatus = 'READY'
-      }
+    if (Number.isFinite(path)) {
+      lookbackPathEfficiency = path > 0 ? Math.abs(endBar.close - startBar.close) / path : 0
+      lookbackPathEfficiencyStatus = 'READY'
     }
   }
 
