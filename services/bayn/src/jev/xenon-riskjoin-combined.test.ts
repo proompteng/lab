@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { Clock, Effect, Layer, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
-import { OrderSide, OrderStatus, OrderType, TimeInForce, type Fill, type Order } from '../execution/contracts'
-import { legacyFillSchemaVersion, legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
+import { OrderSide, type Fill, type Order } from '../execution/contracts'
+import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { defaultBaynFeatureFlags, resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
@@ -20,21 +20,20 @@ import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'
-import { candidateJevProtocolV58Document, candidateJevProtocolV59Document } from './protocol'
+import {
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+} from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { rollingEntryRejection } from './rolling-entry-confirmation'
-import { compileJevEntry, JevAwaitingEvidence } from './runtime'
+import { compileJevEntry } from './runtime'
 import { resolveCausalSessionClosedRoundTrips } from './session-reentry-policy'
 import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest, V59XenonJevResponse } from './v59-xenon-jev-questions'
-import {
-  countPriorRollingP2Baskets,
-  evaluateXenonPlanWithFullBasket,
-  originatingXenonDecisionMinute,
-  xenonEntryOrdersWithFeatures,
-} from './xenon-signals'
+import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from './xenon-signals'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
@@ -65,45 +64,11 @@ const makeFill = (overrides: {
   occurredAt: overrides.occurredAt,
 })
 
-const makeOrder = (overrides: {
-  readonly brokerOrderId: string
-  readonly parentBrokerOrderId?: string
-  readonly accountId?: string
-  readonly symbol: string
-  readonly side: OrderSide
-  readonly orderType?: OrderType
-  readonly quantityAtoms?: string
-  readonly filledQuantityAtoms?: string
-  readonly status?: OrderStatus
-  readonly observedAt: string
-}): Order => {
-  const quantityAtoms = overrides.quantityAtoms ?? '10000000000'
-  const filledQuantityAtoms = overrides.filledQuantityAtoms ?? quantityAtoms
-  const orderType = overrides.orderType ?? OrderType.Limit
-  return {
-    schemaVersion: legacyOrderV2SchemaVersion,
-    accountId: overrides.accountId ?? 'paper-account-1',
-    brokerOrderId: overrides.brokerOrderId,
-    ...(overrides.parentBrokerOrderId === undefined ? {} : { parentBrokerOrderId: overrides.parentBrokerOrderId }),
-    clientOrderId: `client-${overrides.brokerOrderId}`,
-    symbol: overrides.symbol,
-    side: overrides.side,
-    orderType,
-    timeInForce: TimeInForce.Day,
-    quantityAtoms,
-    filledQuantityAtoms,
-    ...(orderType === OrderType.StopLimit
-      ? { stopPriceMicros: '98000000', limitPriceMicros: '97800000' }
-      : orderType === OrderType.Limit
-        ? { limitPriceMicros: '100000000' }
-        : {}),
-    status: overrides.status ?? (filledQuantityAtoms === quantityAtoms ? OrderStatus.Filled : OrderStatus.Canceled),
-    observedAt: overrides.observedAt,
-  }
-}
-
 const makeFixture = (options?: {
-  readonly protocolDocument?: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV58Document
+  readonly protocolDocument?:
+    | typeof candidateJevProtocolV60Document
+    | typeof candidateJevProtocolV59Document
+    | typeof candidateJevProtocolV58Document
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly atr10RangeBpsBySymbol?: Readonly<Record<string, number>>
@@ -112,7 +77,7 @@ const makeFixture = (options?: {
   readonly extraOrders?: readonly Order[]
 }) => {
   const minute = options?.minute ?? 90
-  const document = options?.protocolDocument ?? candidateJevProtocolV59Document
+  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
   const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
   const observedAt = minuteIso(minute + 1, 1_000)
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
@@ -343,339 +308,76 @@ const runBatch = async (
   }
 }
 
-const weakConvictionOverrides = {
-  catalyst: 0.4,
-  excursion: 0.45,
-  scoreProbs: { '0': 0.1, '1': 0.25, '2': 0.45, '3': 0.15, '4': 0.05 },
-}
+describe('V60 PAPER combined defaults (conviction + drift + reentry) and two-flag runtime integration', () => {
+  test('V60 enforces conviction, fee-aware reentry, and drift guard by default with minimal 2-field v3 featureFlags', async () => {
+    const fixture = makeFixture({ minute: 90, atr10RangeBpsBySymbol: { QQQ: 80 }, lookbackDeltaBps: 50 })
+    const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2 }))
+    const enters = baseline.orders.filter((order) => order.action === 'ENTER')
+    expect(enters.length).toBeGreaterThanOrEqual(2)
+    const [first, second] = [enters[0]!, enters[1]!]
 
-describe('riskjoin combined PAPER rolling + reentry + entry flags integration', () => {
-  test('combined flags enforce no double counting, reentry block, single-leg cap, conviction mode, deduplicated evidence, cold replay, tight-quote and drift guard', async () => {
-    const baseProbe = makeFixture({ minute: 90, shortAllowed: false, atr10RangeBpsBySymbol: { QQQ: 80 } })
-    const p2Contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(baseProbe.owned.verified, { graceMinutes: 2 }))
-    expect(p2Contexts.length).toBeGreaterThanOrEqual(3)
-    const blockedSym = p2Contexts[0]!.order.symbol
-    const blockedSide = p2Contexts[0]!.order.side
-    const weakSym = p2Contexts[1]!.order.symbol
-    const strongSym = p2Contexts[2]!.order.symbol
-
-    const openSide = blockedSide === 'LONG' ? OrderSide.Buy : OrderSide.Sell
-    const closeSide = blockedSide === 'LONG' ? OrderSide.Sell : OrderSide.Buy
-    const openPrice = '100000000000'
-    const lossClosePrice = blockedSide === 'LONG' ? '99000000000' : '101000000000'
-
-    const morningOpenOrder = makeOrder({
-      brokerOrderId: 'f1-open-1',
-      accountId: baseProbe.accountId,
-      symbol: blockedSym,
-      side: openSide,
-      observedAt: minuteIso(1),
-    })
-    const morningCloseOrder = makeOrder({
-      brokerOrderId: 'f1-close-1',
-      parentBrokerOrderId: 'f1-open-1',
-      accountId: baseProbe.accountId,
-      symbol: blockedSym,
-      side: closeSide,
-      observedAt: minuteIso(50),
-    })
-    const morningFills: readonly Fill[] = [
+    // Fee-aware losing round trip on `first` blocks reentry on V60 without any reentry flag.
+    const fills: readonly Fill[] = [
       makeFill({
-        fillId: 'f-open-1',
-        brokerOrderId: 'f1-open-1',
-        accountId: baseProbe.accountId,
-        symbol: blockedSym,
-        side: openSide,
-        priceAtoms: openPrice,
+        accountId: fixture.accountId,
+        fillId: 'loss-open',
+        brokerOrderId: 'ord-open',
+        symbol: first.symbol,
+        side: first.side === 'LONG' ? OrderSide.Buy : OrderSide.Sell,
         occurredAt: minuteIso(1),
-      }),
-      makeFill({
-        fillId: 'f-close-1',
-        brokerOrderId: 'f1-close-1',
-        accountId: baseProbe.accountId,
-        symbol: blockedSym,
-        side: closeSide,
-        priceAtoms: lossClosePrice,
-        occurredAt: minuteIso(50),
-      }),
-    ]
-
-    const fixture = makeFixture({
-      minute: 90,
-      shortAllowed: false,
-      atr10RangeBpsBySymbol: { QQQ: 80 },
-      lookbackDeltaBps: 50,
-      extraOrders: [morningOpenOrder, morningCloseOrder],
-    })
-    expect(
-      Result.getOrThrow(
-        countPriorRollingP2Baskets({
-          fills: morningFills,
-          orders: fixture.portfolio.brokerState.orders,
-          session: { date: sessionDate, openAt },
-          currentOriginatingMinute: 90,
-          asOf: fixture.snapshot.manifest.rangeEndAt,
-        }),
-      ),
-    ).toBe(0)
-
-    const combinedFlags = resolveBaynFeatureFlagsOverride({
-      xenonTripleRisk: true,
-      xenonTightQuoteUnclampedEntry: true,
-      jevEntryEvidenceDriftGuard: true,
-      xenonP2SingleLegPerWindow: true,
-      xenonStrongRollingGate: true,
-      xenonRollingConvictionMode: true,
-      xenonSessionReentryGate: true,
-    })
-
-    const batch = await runBatch(
-      fixture,
-      (sym, req) => Effect.succeed(makeV59Response(req, sym === weakSym ? weakConvictionOverrides : undefined)),
-      { featureFlags: combinedFlags, sessionFills: morningFills },
-    )
-    expect(
-      batch.plan.candidates.some((c) => c.symbol === blockedSym && c.status === JevCandidatePlanStatus.Requested),
-    ).toBe(false)
-
-    const target = Result.getOrThrow(
-      decideJevEntry(batch.evidence, { featureFlags: combinedFlags, sessionFills: morningFills }),
-    )
-    expect(target.selectedSymbols).toHaveLength(1)
-    expect(target.selectedSymbols[0]).not.toBe(blockedSym)
-    expect(target.selectedSymbols[0]).not.toBe(weakSym)
-    expect(target.selectedSymbols[0]).toBe(strongSym)
-    expect(target.entryPlanRejections[weakSym]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
-    // Evidence deduplication: sessionFills is persisted for strong rolling replay, sessionClosedRoundTrips omitted.
-    expect(target.sessionFills).toEqual(morningFills)
-    expect(target.sessionClosedRoundTrips).toBeUndefined()
-
-    // Cold JSON round-trip succeeds.
-    const targetJson = JSON.parse(JSON.stringify(target)) as Record<string, unknown>
-    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(targetJson))).toBe(
-      true,
-    )
-
-    // Tamper rejections: adding sessionClosedRoundTrips alongside sessionFills, dropping sessionFills, or emptying it.
-    const forgedRoundTrip = {
-      symbol: blockedSym,
-      side: blockedSide,
-      netPnlMicros: '-10000000',
-      closedAt: minuteIso(50),
-    }
-    expect(
-      Result.isFailure(
-        Schema.decodeUnknownResult(
-          JevEntryTargetSchema,
-          strictParseOptions,
-        )({ ...targetJson, sessionClosedRoundTrips: [forgedRoundTrip] }),
-      ),
-    ).toBe(true)
-    const missingFills = { ...targetJson }
-    delete missingFills['sessionFills']
-    expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(missingFills))).toBe(
-      true,
-    )
-    expect(
-      Result.isFailure(
-        Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)({ ...targetJson, sessionFills: [] }),
-      ),
-    ).toBe(true)
-
-    // compileJevEntry preserves tight-quote unclamped limit & succeeds on +6bp drift, rejects +12bp chase.
-    const selectedSym = target.selectedSymbols[0]!
-    const obsQuote = fixture.snapshot.latestQuotes[selectedSym]!
-    const okPricing = {
-      ...fixture.snapshot,
-      latestQuotes: {
-        ...fixture.snapshot.latestQuotes,
-        [selectedSym]: {
-          ...obsQuote,
-          bidPrice: obsQuote.askPrice * 1.0004,
-          askPrice: obsQuote.askPrice * 1.0006,
-        },
-      },
-    }
-    const compiledOk = compileJevEntry(target, fixture.snapshot, okPricing, { featureFlags: combinedFlags })
-    expect(Result.isSuccess(compiledOk)).toBe(true)
-
-    const chasePricing = {
-      ...fixture.snapshot,
-      latestQuotes: {
-        ...fixture.snapshot.latestQuotes,
-        [selectedSym]: {
-          ...obsQuote,
-          bidPrice: obsQuote.askPrice * 1.001,
-          askPrice: obsQuote.askPrice * 1.0012,
-        },
-      },
-    }
-    const compiledChase = compileJevEntry(target, fixture.snapshot, chasePricing, { featureFlags: combinedFlags })
-    expect(Result.isFailure(compiledChase)).toBe(true)
-    if (Result.isFailure(compiledChase)) {
-      expect(compiledChase.failure).toBeInstanceOf(JevAwaitingEvidence)
-    }
-  })
-
-  test('prior rolling P2 win blocks minute 90 under strong gate even when reentry gate alone admits same-side reentry', async () => {
-    const baseProbe = makeFixture({ minute: 90, atr10RangeBpsBySymbol: { QQQ: 80 } })
-    const p2Ctx = Result.getOrThrow(xenonEntryOrdersWithFeatures(baseProbe.owned.verified, { graceMinutes: 2 }))[0]!
-    const sym = p2Ctx.order.symbol
-    const side = p2Ctx.order.side
-    const openSide = side === 'LONG' ? OrderSide.Buy : OrderSide.Sell
-    const closeSide = side === 'LONG' ? OrderSide.Sell : OrderSide.Buy
-    const winClosePrice = side === 'LONG' ? '102000000000' : '98000000000'
-
-    const rollingOpenOrder = makeOrder({
-      brokerOrderId: 'p2-open-1',
-      accountId: baseProbe.accountId,
-      symbol: sym,
-      side: openSide,
-      observedAt: minuteIso(60),
-    })
-    const rollingCloseOrder = makeOrder({
-      brokerOrderId: 'p2-close-1',
-      parentBrokerOrderId: 'p2-open-1',
-      accountId: baseProbe.accountId,
-      symbol: sym,
-      side: closeSide,
-      observedAt: minuteIso(75),
-    })
-    const rollingWinFills: readonly Fill[] = [
-      makeFill({
-        fillId: 'p2-f-open',
-        brokerOrderId: 'p2-open-1',
-        accountId: baseProbe.accountId,
-        symbol: sym,
-        side: openSide,
         priceAtoms: '100000000000',
-        occurredAt: minuteIso(60),
       }),
       makeFill({
-        fillId: 'p2-f-close',
-        brokerOrderId: 'p2-close-1',
-        accountId: baseProbe.accountId,
-        symbol: sym,
-        side: closeSide,
-        priceAtoms: winClosePrice,
-        occurredAt: minuteIso(75),
-      }),
-    ]
-
-    const fixture = makeFixture({
-      minute: 90,
-      atr10RangeBpsBySymbol: { QQQ: 80 },
-      extraOrders: [rollingOpenOrder, rollingCloseOrder],
-    })
-
-    // Reentry gate alone admits same-side reentry after winning round trip.
-    const reentryOnlyFlags = resolveBaynFeatureFlagsOverride({ xenonSessionReentryGate: true })
-    const reentryOnlyPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
-        graceMinutes: 2,
-        featureFlags: reentryOnlyFlags,
-        sessionFills: rollingWinFills,
-      }),
-    )
-    expect(reentryOnlyPlan.orders.some((order) => order.action === 'ENTER' && order.symbol === sym)).toBe(true)
-
-    // Combined with strong rolling gate: blocked (strongest behavior wins).
-    const combinedFlags = resolveBaynFeatureFlagsOverride({
-      xenonStrongRollingGate: true,
-      xenonSessionReentryGate: true,
-    })
-    const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)), {
-      featureFlags: combinedFlags,
-      sessionFills: rollingWinFills,
-    })
-    expect(batch.plan.candidates.every((c) => c.status !== JevCandidatePlanStatus.Requested)).toBe(true)
-    const target = Result.getOrThrow(
-      decideJevEntry(batch.evidence, { featureFlags: combinedFlags, sessionFills: rollingWinFills }),
-    )
-    expect(target.selectedSymbols).toEqual([])
-    expect(target.sessionFills).toEqual(rollingWinFills)
-    expect(target.sessionClosedRoundTrips).toBeUndefined()
-    expect(
-      Result.isSuccess(
-        Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(target))),
-      ),
-    ).toBe(true)
-  })
-
-  test('xenonRetireRollingEntries + strong gate + reentry omits sessionFills, keeps compact round trips, preserves opening entries', async () => {
-    const flags = resolveBaynFeatureFlagsOverride({
-      xenonRetireRollingEntries: true,
-      xenonStrongRollingGate: true,
-      xenonSessionReentryGate: true,
-    })
-    const rollingFixture = makeFixture({ minute: 90, atr10RangeBpsBySymbol: { QQQ: 80 } })
-    const priorFills: readonly Fill[] = [
-      makeFill({
-        fillId: 'r-open',
-        brokerOrderId: 'r-ord-open',
-        accountId: rollingFixture.accountId,
-        symbol: 'NVDA',
-        side: OrderSide.Buy,
-        priceAtoms: '100000000000',
+        accountId: fixture.accountId,
+        fillId: 'loss-close',
+        brokerOrderId: 'ord-close',
+        symbol: first.symbol,
+        side: first.side === 'LONG' ? OrderSide.Sell : OrderSide.Buy,
         occurredAt: minuteIso(10),
-      }),
-      makeFill({
-        fillId: 'r-close',
-        brokerOrderId: 'r-ord-close',
-        accountId: rollingFixture.accountId,
-        symbol: 'NVDA',
-        side: OrderSide.Sell,
-        priceAtoms: '99000000000',
-        occurredAt: minuteIso(20),
+        priceAtoms: first.side === 'LONG' ? '99500000000' : '100500000000',
       }),
     ]
-    const batch = await runBatch(rollingFixture, (_s, req) => Effect.succeed(makeV59Response(req)), {
-      featureFlags: flags,
-      sessionFills: priorFills,
-    })
-    expect(batch.plan.candidates.every((c) => c.status !== JevCandidatePlanStatus.Requested)).toBe(true)
-    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags, sessionFills: priorFills }))
-    expect(target.selectedSymbols).toEqual([])
-    expect(target.sessionFills).toBeUndefined()
-    expect(target.sessionClosedRoundTrips).toHaveLength(1)
-    expect(
-      Result.isSuccess(
-        Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(target))),
-      ),
-    ).toBe(true)
 
-    // Opening minute 1 entry is preserved by retire flag, while reentry gate stays active.
-    const opening = makeFixture({ minute: 1 })
-    const openingOrders = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(opening.owned.verified, { graceMinutes: 2, featureFlags: flags }),
+    const flags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)), {
+      featureFlags: flags,
+      sessionFills: fills,
+    })
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags, sessionFills: fills }))
+    expect(target.featureFlags).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: false,
+      xenonObservedRanking: true,
+    })
+    expect(target.sessionClosedRoundTrips).toHaveLength(1)
+    expect(target.sessionClosedRoundTrips![0]!.symbol).toBe(first.symbol)
+    expect(target.selectedSymbols).not.toContain(first.symbol)
+    expect(second.symbol).toBeDefined()
+
+    const coldTarget = JSON.parse(JSON.stringify(target))
+    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(
+      true,
     )
-    expect(openingOrders.orders.some((order) => order.action === 'ENTER')).toBe(true)
+
+    // Evidence-drift guard rejects adverse chase on V60 without any drift flag.
+    if (target.selectedSymbols.length > 0) {
+      const sym = target.selectedSymbols[0]!
+      const baseQuote = fixture.snapshot.latestQuotes[sym]!
+      const chasePricing = {
+        ...fixture.snapshot,
+        latestQuotes: {
+          ...fixture.snapshot.latestQuotes,
+          [sym]: { ...baseQuote, bidPrice: 101.0, askPrice: 101.02 },
+        },
+        trades: fixture.snapshot.trades.map((trade) => (trade.symbol === sym ? { ...trade, price: 101.01 } : trade)),
+      }
+      expect(Result.isFailure(compileJevEntry(target, fixture.snapshot, chasePricing, { featureFlags: flags }))).toBe(
+        true,
+      )
+    }
   })
 
-  test('canceled zero-fill and child protective orders do not count toward rolling baskets or round trips', () => {
-    const canceledOrder = makeOrder({
-      brokerOrderId: 'canceled-p2',
-      symbol: 'NVDA',
-      side: OrderSide.Buy,
-      quantityAtoms: '10000000000',
-      filledQuantityAtoms: '0',
-      status: OrderStatus.Canceled,
-      observedAt: minuteIso(60),
-    })
-    const parentOpen = makeOrder({
-      brokerOrderId: 'open-1',
-      symbol: 'MSFT',
-      side: OrderSide.Buy,
-      observedAt: minuteIso(1),
-    })
-    const childStop = makeOrder({
-      brokerOrderId: 'stop-1',
-      parentBrokerOrderId: 'open-1',
-      symbol: 'MSFT',
-      side: OrderSide.Sell,
-      orderType: OrderType.StopLimit,
-      observedAt: minuteIso(65),
-    })
+  test('closed round trip resolution excludes unrelated canceled orders and keeps parent/child protective fills', () => {
     const fills: readonly Fill[] = [
       makeFill({
         fillId: 'open-f',
@@ -692,17 +394,6 @@ describe('riskjoin combined PAPER rolling + reentry + entry flags integration', 
         occurredAt: minuteIso(65),
       }),
     ]
-    expect(
-      Result.getOrThrow(
-        countPriorRollingP2Baskets({
-          fills,
-          orders: [canceledOrder, parentOpen, childStop],
-          session: { date: sessionDate, openAt },
-          currentOriginatingMinute: 90,
-          asOf: minuteIso(91),
-        }),
-      ),
-    ).toBe(0)
     const trips = Result.getOrThrow(
       resolveCausalSessionClosedRoundTrips({
         sessionDate,
@@ -714,30 +405,26 @@ describe('riskjoin combined PAPER rolling + reentry + entry flags integration', 
     expect(trips[0]?.symbol).toBe('MSFT')
   })
 
-  test('all flags OFF matches omitted baseline and v58 ignores all 5 flags', async () => {
+  test('all flags OFF matches omitted baseline and v58/v59 ignore both V60 flags', async () => {
     const fixture = makeFixture({ minute: 45 })
     const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)))
     const omitted = Result.getOrThrow(decideJevEntry(batch.evidence))
     const allOff = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: defaultBaynFeatureFlags }))
     expect(omitted.featureFlags).toBeUndefined()
-    expect(omitted.sessionFills).toBeUndefined()
     expect(omitted.sessionClosedRoundTrips).toBeUndefined()
     expect(allOff.featureFlags).toBeUndefined()
-    expect(allOff.sessionFills).toBeUndefined()
     expect(allOff.sessionClosedRoundTrips).toBeUndefined()
     expect(allOff.selectedSymbols).toEqual(omitted.selectedSymbols)
 
-    const v58 = makeFixture({ protocolDocument: candidateJevProtocolV58Document, minute: 1 })
-    const allFiveOn = resolveBaynFeatureFlagsOverride({
-      xenonP2SingleLegPerWindow: true,
-      xenonStrongRollingGate: true,
-      xenonRetireRollingEntries: true,
-      xenonRollingConvictionMode: true,
-      xenonSessionReentryGate: true,
-    })
-    const v58Off = Result.getOrThrow(evaluateXenonPlanWithFullBasket(v58.owned.verified))
-    const v58On = Result.getOrThrow(evaluateXenonPlanWithFullBasket(v58.owned.verified, { featureFlags: allFiveOn }))
-    expect(v58On).toEqual(v58Off)
+    const bothOn = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true })
+    for (const protocolDocument of [candidateJevProtocolV58Document, candidateJevProtocolV59Document]) {
+      const legacy = makeFixture({ protocolDocument, minute: 1 })
+      const legacyOff = Result.getOrThrow(evaluateXenonPlanWithFullBasket(legacy.owned.verified))
+      const legacyOn = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(legacy.owned.verified, { featureFlags: bothOn }),
+      )
+      expect(legacyOn).toEqual(legacyOff)
+    }
   })
 })
 

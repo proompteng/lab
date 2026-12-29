@@ -237,11 +237,20 @@ export const V7LeveragedPaperRiskPolicySchema = Schema.Struct({
   maxDailyTradedNotionalMicros: Schema.Null,
 })
 
+/** Approved 3× leveraged paper policy (`V8_3X_PAPER`, Sandbox only). */
+export const V8LeveragedPaperRiskPolicySchema = Schema.Struct({
+  ...ExecutionRiskPolicySchema.fields,
+  schemaVersion: Schema.Literal('bayn.execution-risk-policy.v8'),
+  maxDailyTradedNotionalMicros: Schema.Null,
+})
+export type V8LeveragedPaperRiskPolicy = typeof V8LeveragedPaperRiskPolicySchema.Type
+
 export const PolicySchema = Schema.Union([
   ExecutionRiskPolicySchema,
   UncappedTurnoverRiskPolicySchema,
   MultiSleevePaperRiskPolicySchema,
   V7LeveragedPaperRiskPolicySchema,
+  V8LeveragedPaperRiskPolicySchema,
 ])
 export type Policy = typeof PolicySchema.Type
 

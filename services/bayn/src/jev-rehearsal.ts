@@ -1,16 +1,15 @@
 import { Effect, Exit, Layer, Logger, Redacted } from 'effect'
 
-import {
-  computeCausalSessionVwap,
-  computeXenonBoundedExcursionPrice,
-  renderXenonCandidateChart,
-} from './jev/annotated-chart-renderer'
+import { computeCausalSessionVwap } from './jev/annotated-chart-renderer'
+import { pinnedChartPngGolden } from './jev/chart-runtime'
+import { buildV59XenonJevRequestFromEntryInput } from './jev/v59-xenon-candidate-request'
 import { JevClient, JevClientLive, type JevError } from './jev/client'
 import { JevHttpClientLive } from './jev/http'
-import { candidateJevProtocolV59Document } from './jev/protocol'
-import { buildV59XenonJevRequest, decodeV59JevResponse } from './jev/v59-xenon-jev-questions'
+import { candidateJevProtocolV60Document } from './jev/protocol'
+import { decodeV59JevResponse } from './jev/v59-xenon-prompt'
+import { observedMarketForCandidate } from './jev/xenon-observed-market'
 
-const budget = candidateJevProtocolV59Document.inferenceValidityMs
+const budget = candidateJevProtocolV60Document.inferenceValidityMs
 
 const openingInference = Effect.gen(function* () {
   const bars = [2, 1].map((minuteBeforeWindowEnd) => ({
@@ -21,36 +20,63 @@ const openingInference = Effect.gen(function* () {
     close: 100.2,
     volume: 5000,
   }))
+  // Exercise the same warm-up path as a real 09:32 entry without consulting market or account data.
+  const windowEndAt = '2026-01-05T14:32:00.000Z'
+  const windowEndMs = Date.parse(windowEndAt)
+  const symbol = 'AAPL'
   const side = 'SHORT'
   const stopBps = 150
-  const chart = yield* Effect.fromResult(
-    renderXenonCandidateChart(bars, {
-      referencePrice: 100.2,
-      stopPrice: 101.71,
-      stopBps,
-      direction: side,
-      vwapSeries: computeCausalSessionVwap(bars),
-      lookbackStartIndex: 0,
-      lookbackEndIndex: 1,
-      favorableExcursionPrice: computeXenonBoundedExcursionPrice(100.2, side, stopBps),
+  const tag = 'F1_MEGA_HEDGE'
+  const featureInputs = {
+    symbol,
+    observedMarket: observedMarketForCandidate({
+      technical: undefined,
+      symbol,
+      windowEndMs,
+      observedAtMs: windowEndMs,
+      lastBarAtMs: windowEndMs - 60_000,
+      lastCloseMicros: 100_200_000n,
+      hasMinuteGaps: false,
     }),
-  )
-  const { request, requestHash } = yield* Effect.fromResult(
-    buildV59XenonJevRequest({
-      pngBase64: chart.dataBase64,
-      pngHash: chart.pngHash,
-      features: {
-        symbol: 'AAPL',
-        tag: 'F1_MEGA_HEDGE',
-        side,
-        stopBps,
-        rawSignalValue: 350.2,
-        atr10Bps: 180,
-        volScale: 1,
-        dvol10Usd: 9_450_000,
-        tobUsd: 45_000,
-        spreadBps: 2,
-        wideRecovered: false,
+    tag,
+    side,
+    stopBps,
+    rawSignalValue: 350.2,
+    atr10Bps: 180,
+    volScale: 1,
+    dvol10Usd: 9_450_000,
+    tobUsd: 45_000,
+    spreadBps: 2,
+    wideRecovered: false,
+  }
+  const { jevRequest: request, jevRequestHash: requestHash } = yield* Effect.fromResult(
+    buildV59XenonJevRequestFromEntryInput({
+      protocol: candidateJevProtocolV60Document,
+      chartSource: { symbol, windowEndAt, bars },
+      numericalState: {
+        xenonCandidate: {
+          schemaVersion: 'bayn.xenon-v59-candidate-context.v1',
+          tag,
+          side,
+          stopBps,
+          signalMinute: 1,
+          originatingMinute: 1,
+          lookbackStartMinute: 0,
+          lookbackEndMinute: 1,
+          entryPriceMicros: '100200000',
+          originatingBarCloseMicros: '100200000',
+          stopPriceMicros: '101710000',
+          openingHistory: pinnedChartPngGolden.bars.map((b) => [
+            b.minuteBeforeWindowEnd,
+            b.open,
+            b.high,
+            b.low,
+            b.close,
+            b.volume,
+          ]),
+          visibleSessionVwap: [...computeCausalSessionVwap(bars)],
+          featureInputs,
+        },
       },
     }),
   )

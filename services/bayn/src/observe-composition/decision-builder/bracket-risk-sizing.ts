@@ -1,3 +1,4 @@
+import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { Result } from 'effect'
 
 import { OrderSide, OrderType, type NativeProtection } from '../../execution/contracts'
@@ -10,7 +11,7 @@ import {
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -79,9 +80,10 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (Result.isFailure(held)) {
     return Result.fail(`Held position protection is unverified or stop limit is breached for ${held.failure.symbol}`)
   }
-  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol({
-    schemaVersion: input.protocolSchemaVersion,
-  })
+  const protocol = { schemaVersion: input.protocolSchemaVersion }
+  const triple = committedTripleRisk(input.entryDecision)
+  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, triple)
+  const paperLimits = isJevProtocolV60(protocol) ? xenonPaperEntryLimits(input.equityMicros, triple) : undefined
   const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
   const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
   const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)
@@ -89,9 +91,15 @@ export const constrainAllocationCapitalByBracketRisk = (
   const budgets = jevBracketRiskBudgets({
     equityMicros: input.equityMicros,
     maxAggregateOpenRiskBps,
-    maxDailyLossMicros: BigInt(input.maxDailyLossMicros),
+    maxDailyLossMicros:
+      paperLimits === undefined
+        ? BigInt(input.maxDailyLossMicros)
+        : cappedMicros(BigInt(input.maxDailyLossMicros), paperLimits.maxDailyLossMicros),
     dailyAnchorEquityMicros,
-    maxDrawdownMicros: BigInt(input.maxDrawdownMicros),
+    maxDrawdownMicros:
+      paperLimits === undefined
+        ? BigInt(input.maxDrawdownMicros)
+        : cappedMicros(BigInt(input.maxDrawdownMicros), paperLimits.maxDrawdownMicros),
     peakEquityMicros: BigInt(input.reconciliation.riskContext.peakEquityMicros),
   })
   const budgetLimit = (['daily', 'drawdown'] as const).reduce(

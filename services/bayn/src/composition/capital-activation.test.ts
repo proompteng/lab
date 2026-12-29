@@ -267,7 +267,9 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
 })
 
 test('held OBSERVE records a rejected build contract while strict capital validation rejects it', async () => {
-  const placeholder = Result.getOrThrow(makeBuildContractRiskPolicy(fixtureRuntime.definition.parameters.universe))
+  const placeholder = Result.getOrThrow(
+    makeBuildContractRiskPolicy(fixtureRuntime.definition.parameters.universe, fixtureRuntime.definition.parameters),
+  )
   const current = plan(JSON.stringify(request({}, Result.getOrThrow(canonicalHashV1Result(placeholder)))))
   const configured = Result.getOrThrow(configuredCapitalActivation(current))
   if (configured === null) throw new Error('fixture lacks a configured mandate')

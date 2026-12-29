@@ -10,6 +10,7 @@ import bracketRiskDenialReasons from '../../migrations/0267_bracket_risk_denial_
 import queueUnwitnessedEvidence from '../../migrations/0268_queue_unwitnessed_evidence'
 import stagePaperCycleCompletionChecks from '../../migrations/0269_stage_paper_cycle_completion_checks'
 import protectionReleaseCommitDeadline from '../../migrations/0270_protection_release_commit_deadline'
+import v60ProtocolCutover from '../../migrations/0271_v60_protocol_cutover'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -288,6 +289,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '268_queue_unwitnessed_evidence': queueUnwitnessedEvidence,
   '269_stage_paper_cycle_completion_checks': stagePaperCycleCompletionChecks,
   '270_protection_release_commit_deadline': protectionReleaseCommitDeadline,
+  '271_v60_protocol_cutover': v60ProtocolCutover,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

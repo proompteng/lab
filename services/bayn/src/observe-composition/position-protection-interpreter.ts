@@ -59,7 +59,7 @@ import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
 import {
   decideJevExit,
-  effectiveMaximumHoldScheduleFromEvidence,
+  jevMaximumHoldSchedule,
   oppositeAlphaBandCrossed,
   JevExitReason,
   type JevExitTarget,
@@ -803,7 +803,6 @@ export const advancePositionProtection = (request: {
           brokerState: state,
           marketData: input.intradayMarketData,
           symbol,
-          ...(input.brokerEnvironment === undefined ? {} : { brokerEnvironment: input.brokerEnvironment }),
         })
         if (management._tag === 'Wait' && management.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           pushWait(symbol, management.details)
@@ -1065,26 +1064,31 @@ export const advancePositionProtection = (request: {
             ...(stopPartiallyFilled ? { stopPartiallyFilled: true as const } : {}),
           }
         } else if (stop !== undefined && stop.intentId !== undefined) {
-          if (owner !== undefined && owner.intent.protection !== undefined)
-            protection = {
-              _tag: 'Armed',
-              intentId: stop.intentId,
-              method: isBracketProtection(owner.intent.protection)
-                ? 'BRACKET'
-                : isOcoProtection(owner.intent.protection)
-                  ? 'OCO'
-                  : 'STOP_LIMIT',
-              quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
-              stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
-              stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
-              profitLimitPriceMicros: isStopProtection(owner.intent.protection)
-                ? null
-                : BigInt(
-                    open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
-                      ?.limitPriceMicros ?? '0',
-                  ),
-              ...(stopPartiallyFilled ? { stopPartiallyFilled: true as const } : {}),
+          if (owner !== undefined && owner.intent.protection !== undefined) {
+            const method = isBracketProtection(owner.intent.protection)
+              ? 'BRACKET'
+              : isOcoProtection(owner.intent.protection)
+                ? 'OCO'
+                : 'STOP_LIMIT'
+            const expectedTimeInForce = protectionTimeInForce(method === 'STOP_LIMIT' ? 'STOP_LIMIT' : 'OCO', symbol)
+            if (open.every((order) => order.timeInForce === expectedTimeInForce)) {
+              protection = {
+                _tag: 'Armed',
+                intentId: stop.intentId,
+                method,
+                quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
+                stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
+                stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
+                profitLimitPriceMicros: isStopProtection(owner.intent.protection)
+                  ? null
+                  : BigInt(
+                      open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
+                        ?.limitPriceMicros ?? '0',
+                    ),
+                ...(stopPartiallyFilled ? { stopPartiallyFilled: true as const } : {}),
+              }
             }
+          }
         }
         if (protection._tag === 'Absent') {
           const orphan = open[0]
@@ -1241,7 +1245,7 @@ export const advancePositionProtection = (request: {
             : undefined
         const schedule =
           firstFill !== undefined && targetPortfolio.purpose === JevPurpose.Manage
-            ? effectiveMaximumHoldScheduleFromEvidence(management.target.evidence, firstFill.occurredAt, plan, protocol)
+            ? jevMaximumHoldSchedule(firstFill.occurredAt, plan, protocol)
             : undefined
         yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
           Effect.annotateLogs({

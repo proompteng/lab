@@ -111,9 +111,7 @@ The B0 thresholds and 20-session rule apply only to the historical ETF cohort. T
 qualification inputs. Jev requires a [registered forward assessment](src/system-assessment/README.md) with
 prospective session boundaries, costs, risk, controls and statistical evidence.
 
-The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
-Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
-expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+The daily worker schedules evening scorecard runs and fee refreshes under `BaynDailySleeves/daily`.
 For closed V59 trades, `positionGains` compares gross fills with full-size IEX bids for longs and asks for shorts.
 The broker mark, the quotes recorded on each `HOLD` and the archive are reported separately. Only the broker
 mark explains the account display. It has no depth and cannot trigger a reversal. The controller records each
@@ -153,23 +151,6 @@ If exchange depth had already disappeared at that price, the estimate stays null
 a later quote or change a decision. The review includes estimates
 with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
 These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
-
-`rollingClusterShadow.convictionOnly` compares the selected rolling entries with the same entries filtered
-by their recorded Jev conviction judgments. It leaves opening trades, unfilled attempts and posted session
-costs in place. Excluding a trade removes its fills and direct fees without assuming a replacement.
-An unverified conviction decision makes the comparison unavailable. The controls overlap, so compare each
-one with the original result independently.
-
-When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
-only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
-leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.
-The Rolling Xenon report groups the first selected order of each of the last 20 complete prior sessions
-by symbol in `priorFirstSelectionsBySymbol`. Only matching account and protocol observations enter the
-15-minute markout. Missing or mixed identities return `UNAVAILABLE`. This estimate has no order authority.
-A missing or late capture stays missing for that session. Opening evidence binds the observed basket, prior
-data, chart hashes and proposed questions. The daily reader never invokes a model or submits orders. An
-unanswered question remains `UNKNOWN`. For an offline study, `replayOpeningCut` returns the prepared inputs
-and checks any supplied response digests before computing admission and funding. Daily receipts omit the inputs.
 
 The evening scorecard refreshes after fees post. A late zero-fill replacement can use the following morning's
 latest exact flat reconciliation before 09:30 New York time. The original session bounds still determine orders
