@@ -33,6 +33,7 @@ import {
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import {
   evaluateTradeAnchoredEntryPrice,
+  TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
   type TradeAnchoredEntryDecision,
   type TradeAnchoredEntryPolicyV2,
@@ -244,7 +245,7 @@ export const fundXenonEntry = (
     const equity = BigInt(account.equityMicros)
     const short = side === 'SHORT'
 
-    let entry: bigint
+    let entry: bigint | undefined
     let stopPriceMicros: bigint
     let stopLimitPriceMicros: bigint
     let target: bigint
@@ -379,8 +380,15 @@ export const fundXenonEntry = (
         quote.bidSize > 0 &&
         quote.askSize > 0 &&
         (ask - bid) * 20_000n <= BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) * (ask + bid)
+      const tightFreshEntryQuoteConfirmed =
+        quoteFresh &&
+        bid > 0n &&
+        ask >= bid &&
+        quote.bidSize > 0 &&
+        quote.askSize > 0 &&
+        (ask - bid) * 20_000n <= BigInt(tradeAnchoredPolicy.baselineFlatSpreadCapBps) * (ask + bid)
 
-      let antiChaseReferenceMicros: bigint
+      let antiChaseReferenceMicros: bigint | undefined
       if (latestTrade !== undefined && tradeMicros !== undefined) {
         const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
         const decision = yield* Result.try({
@@ -413,19 +421,33 @@ export const fundXenonEntry = (
           catch: (cause) =>
             new JevContractError({ message: `Trade-anchored entry evaluation failed for ${symbol}`, cause }),
         })
-        if (!decision.admitted || decision.entryLimitPriceMicros === null || decision.anchorPriceMicros === null)
+        if (!decision.admitted || decision.entryLimitPriceMicros === null || decision.anchorPriceMicros === null) {
+          if (
+            short ||
+            decision.rejectionReason !== TradeAnchoredEntryRejectionReason.StaleTrade ||
+            !tightFreshEntryQuoteConfirmed ||
+            snapshot.manifest.feed !== tradeAnchoredPolicy.feed
+          ) {
+            return null
+          }
+        } else {
+          if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
+          entry = BigInt(decision.entryLimitPriceMicros)
+          antiChaseReferenceMicros =
+            tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
+              ? short
+                ? bid
+                : ask
+              : BigInt(decision.anchorPriceMicros)
+          tradeAnchoredEntryDecision = decision
+        }
+      }
+      if (entry === undefined || antiChaseReferenceMicros === undefined) {
+        if (
+          !(short ? tightFreshQuoteConfirmed : tightFreshEntryQuoteConfirmed) ||
+          snapshot.manifest.feed !== tradeAnchoredPolicy.feed
+        )
           return null
-        if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
-        entry = BigInt(decision.entryLimitPriceMicros)
-        antiChaseReferenceMicros =
-          tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
-            ? short
-              ? bid
-              : ask
-            : BigInt(decision.anchorPriceMicros)
-        tradeAnchoredEntryDecision = decision
-      } else {
-        if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
         const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
         const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
         if (short) {
