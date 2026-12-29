@@ -166,7 +166,12 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
     const slips = scorecard?.intraday.slippage
     const reported = slips !== undefined && 'cohort' in slips ? slips : undefined
     const jev = selectJevProgram(audit.sessions, reported?.strategyProtocol)
-    if (jev === 'MIXED' || (reported !== undefined && jev?.cohort !== reported.cohort))
+    if (
+      jev === 'MIXED' ||
+      (reported !== undefined &&
+        (jev?.cohort !== reported.cohort ||
+          (reported.strategyProtocol != null && jev?.strategyProtocol !== reported.strategyProtocol)))
+    )
       return yield* reject('Cannot pool different Jev protocols', 'MixedJevProtocols')
     const audits = new Map<string, ReturnType<typeof intradayObservation>>()
     for (const session of audit.sessions) {

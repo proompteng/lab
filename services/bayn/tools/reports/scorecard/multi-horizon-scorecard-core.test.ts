@@ -15,7 +15,7 @@ import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
-import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import {
   buildScorecard,
   Gate,
@@ -1774,4 +1774,44 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(md).toContain('Xenon phase gross: Opening $14.18')
   expect(md).toContain('unhedged opening legs: 1')
   expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
+})
+
+test('rejects pooling distinct v59 protocol hashes and binds uniform v59 cohorts', () => {
+  const v59Hash = jevPrograms.JEV_V59.strategyProtocol
+  const morningHash = morningV59.strategyProtocol
+  const dayOne = report(calendar[0], '10000000', 'JEV_V59', 'NVDA', 119)
+  const dayTwo = report(calendar[1], '20000000', 'JEV_V59', 'NVDA', 119)
+  const withHash = (audit: ReturnType<typeof report>, hashes: readonly string[]) => ({
+    ...audit,
+    sessions: audit.sessions.map((s) => ({ ...s, strategyProtocolHashes: [...hashes] })),
+  })
+
+  const mixed = buildScorecard({
+    intraday: [withHash(dayOne, [morningHash]), withHash(dayTwo, [v59Hash])],
+  })
+  expect(Result.isFailure(mixed)).toBe(true)
+  if (Result.isFailure(mixed)) {
+    expect(Redacted.value(mixed.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
+
+  const dailyMismatch = buildScorecard(
+    { intraday: [withHash(dayOne, [morningHash])] },
+    { ...jevScope, strategyProtocol: v59Hash },
+  )
+  expect(Result.isFailure(dailyMismatch)).toBe(true)
+  if (Result.isFailure(dailyMismatch)) {
+    expect(Redacted.value(dailyMismatch.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
+
+  const uniform = Result.getOrThrow(
+    buildScorecard({
+      intraday: [withHash(dayOne, [v59Hash]), withHash(dayTwo, [v59Hash])],
+    }),
+  )
+  expect(uniform.intraday.slippage).toMatchObject({
+    cohort: 'JEV_V59',
+    strategyProtocol: v59Hash,
+    samples: 2,
+  })
+  expect(uniform.blockingReasons.some((r) => r.includes('strategy protocol is unverified'))).toBe(false)
 })

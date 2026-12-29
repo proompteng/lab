@@ -112,6 +112,32 @@ export const selectJevProgram = (audits: readonly AuditSession[], strategyProtoc
   }
   const observed = observedPrograms.at(0)
   const bound = strategyProtocol == null ? undefined : jevProgramForHash(strategyProtocol)
+  const observedHashes = new Set<string>()
+  let hasAnyHash = false
+  let missingHashWithJev = false
+  for (const audit of audits) {
+    const hashes = audit.strategyProtocolHashes ?? []
+    if (hashes.length > 0) {
+      hasAnyHash = true
+      for (const hash of hashes) observedHashes.add(hash)
+    } else if (
+      audit.entries.some((entry) => isJevAuditSleeve(entry.sleeve)) ||
+      audit.bySleeve.some((row) => isJevAuditSleeve(row.sleeve))
+    ) {
+      missingHashWithJev = true
+    }
+  }
+  if (hasAnyHash) {
+    if (observedHashes.size > 1 || missingHashWithJev) return 'MIXED' as const
+    const [hash] = observedHashes
+    if (hash !== undefined) {
+      if (strategyProtocol != null && strategyProtocol !== hash) return 'MIXED' as const
+      const byHash = jevProgramForHash(hash)
+      if (byHash === undefined) return observed !== undefined || bound !== undefined ? ('MIXED' as const) : undefined
+      if (observed !== undefined && byHash.cohort !== observed.cohort) return 'MIXED' as const
+      return byHash
+    }
+  }
   return observed === undefined || observed.cohort === bound?.cohort ? bound : observed
 }
 

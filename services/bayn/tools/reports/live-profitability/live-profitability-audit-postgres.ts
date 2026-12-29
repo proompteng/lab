@@ -1583,6 +1583,7 @@ const readDecisions = (
         decisions,
         v53ExitPlans,
         strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
+        strategyProtocols: [...protocols].sort(),
         nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
       }
     }),
@@ -1906,6 +1907,7 @@ const readSession = (
     exits,
     unverifiedDecisions,
     entryBindings,
+    strategyProtocols,
   }: Effect.Success<ReturnType<typeof readDecisions>>,
 ) =>
   Effect.gen(function* () {
@@ -2169,6 +2171,7 @@ const readSession = (
       pendingFees: fees?.pendingFees ?? 0,
       missingFillEvents: missing.count,
       unverifiedDecisions,
+      ...(strategyProtocols.length > 0 ? { strategyProtocolHashes: strategyProtocols } : {}),
     }
   })
 

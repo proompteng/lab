@@ -408,6 +408,7 @@ const AuditSession = Schema.Struct({
   date: Date,
   asOf: At,
   calendar: Schema.NullOr(Schema.Struct(calendar)),
+  strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
   verdict: Schema.Enum(AuditVerdict),
   metrics: Schema.Struct(metrics),
   extraCostSensitivity: Schema.Struct({

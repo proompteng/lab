@@ -11,7 +11,7 @@ import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { AuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, morningV59, xenonV59Protocols } from '@/tools/reports/scorecard/jev-cohort'
 import { buildScorecard, Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { runWeeklyAttribution } from '@/tools/reports/weekly-attribution/bayn-weekly-attribution-report'
 import { ScorecardReceipt } from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
@@ -190,6 +190,19 @@ test('weekly attribution accepts the exact historical v59 daily receipt and reje
   const slippage = { ...scorecard.intraday.slippage, strategyProtocol: jevPrograms.JEV_V58.strategyProtocol }
   const wrong = { ...scorecard, intraday: { ...scorecard.intraday, slippage } }
   expect(Result.isFailure(buildWeeklyAttributionReport({ audit, scorecard: wrong }))).toBe(true)
+})
+
+test('weekly attribution rejects pooling distinct v59 protocol hashes in one week', () => {
+  const vetoV59Hash = xenonV59Protocols[2]!
+  const currentV59Hash = jevPrograms.JEV_V59.strategyProtocol
+  expect(vetoV59Hash).not.toBe(currentV59Hash)
+  const dayOne = { ...jevAudit(dates[0], 100, 'JEV_V59'), strategyProtocolHashes: [vetoV59Hash] }
+  const dayTwo = { ...jevAudit(dates[1], 200, 'JEV_V59'), strategyProtocolHashes: [currentV59Hash] }
+  const audit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [dayOne, dayTwo],
+  })
+  rejects({ audit }, 'MixedJevProtocols')
 })
 
 const jevCohorts = [

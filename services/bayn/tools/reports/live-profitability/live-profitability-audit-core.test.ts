@@ -5208,3 +5208,13 @@ test('preserves PRE_SUBMIT WindowExpiry and keeps evidenceDriftShadow independen
     ),
   ).toBe(true)
 })
+
+test('propagates sorted unique strategyProtocolHashes and omits when absent', () => {
+  const hashA = 'a'.repeat(64)
+  const hashB = 'b'.repeat(64)
+  expect('strategyProtocolHashes' in audited(session)).toBe(false)
+  const withHashes = audited({ ...session, strategyProtocolHashes: [hashB, hashA] })
+  expect(withHashes.strategyProtocolHashes).toEqual([hashA, hashB])
+  expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [] })))).toBe(true)
+  expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [hashA, hashA] })))).toBe(true)
+})

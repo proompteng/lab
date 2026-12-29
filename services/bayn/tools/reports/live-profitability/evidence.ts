@@ -6,6 +6,7 @@ import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
   PositiveMicrosSchema,
+  Sha256Schema,
   SignedMicrosSchema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
@@ -316,6 +317,7 @@ const Session = Schema.Struct({
   pendingFees: Count,
   missingFillEvents: Count,
   unverifiedDecisions: Count,
+  strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
 }).check(
   Schema.makeFilter(
     (row) =>
@@ -346,7 +348,9 @@ const Session = Schema.Struct({
       unique(row.orders.map(({ id }) => id)) &&
       unique(row.fills.map(({ id }) => id)) &&
       unique(row.controller.map(({ id }) => id)) &&
-      unique(row.openingPositions.map(({ symbol }) => symbol)),
+      unique(row.openingPositions.map(({ symbol }) => symbol)) &&
+      (row.strategyProtocolHashes === undefined ||
+        (row.strategyProtocolHashes.length > 0 && unique(row.strategyProtocolHashes))),
     { expected: 'one consistent time cut with unique durable row identities' },
   ),
 )

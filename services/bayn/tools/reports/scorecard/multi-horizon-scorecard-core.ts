@@ -788,7 +788,15 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const program = selectJevProgram([...audits.values()], daily?.strategyProtocol)
     if (program === 'MIXED') return yield* fail('Cannot pool different Jev protocols', { _tag: 'MixedJevProtocols' })
     const jev = receipts.qualification === undefined ? program : undefined
-    const boundJev = jev !== undefined && daily?.strategyProtocol === jev.strategyProtocol
+    const boundJev =
+      jev !== undefined &&
+      (daily !== undefined
+        ? daily.strategyProtocol === jev.strategyProtocol
+        : audits.size > 0 &&
+          [...audits.values()].every(
+            (audit) =>
+              audit.strategyProtocolHashes?.length === 1 && audit.strategyProtocolHashes[0] === jev.strategyProtocol,
+          ))
     if (jev !== undefined && daily !== undefined && (audits.size !== 1 || !audits.has(daily.date)))
       return yield* fail(`${jev.label} protocol must bind one matching audit session`, { _tag: 'InvalidDailyScope' })
     const sip = yield* index(receipts.sip ?? [], (receipt) => receipt.session.date, 'SIP shadow')
@@ -844,7 +852,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         if (jev !== undefined) {
           if (daily !== undefined && !boundJev)
             critical.push(`Missing, mixed or invalid ${jev.label} strategy protocol`)
-          if (daily === undefined) missing.push(`${jev.label} strategy protocol is unverified`)
+          if (daily === undefined && !boundJev) missing.push(`${jev.label} strategy protocol is unverified`)
         } else if (proof === undefined)
           missing.push('Receipt-bound PAPER v3 scope, peak gross and risk/cost proof is missing')
         else if (!proof.stopEvidenceComplete) missing.push('Stop-limit gap-through observation coverage is incomplete')
