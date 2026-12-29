@@ -187,7 +187,7 @@ const ratioDiff = (a: number, b: number) => Math.abs(a - b)
 
 describe('Xenon v60 3x proportional basket funding', () => {
   test('only independent reservations consume buying power across successive PAPER fills', async () => {
-    const run = (shared: boolean) =>
+    const run = (movement: Readonly<Record<string, readonly [drift: number, signs: string]>>) =>
       executeBasketSequentially({
         featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
         maxLegs: 3,
@@ -197,16 +197,14 @@ describe('Xenon v60 3x proportional basket funding', () => {
           buyingPowerMicros: '135000000000',
           closeAtMinute: (symbol, minute) => {
             const step = Math.max(0, minute - 30)
-            const drift = symbol === 'SMH' ? 3 : symbol === 'MSFT' ? 2 : symbol === 'QQQ' ? 1 : 0.5
-            const signs =
-              symbol === 'SMH' ? '++++++++' : shared ? '+++++++-' : symbol === 'MSFT' ? '+-+-+-+-' : '++--++--'
+            const [drift, signs] = movement[symbol] ?? [0.5, '']
             const pulse = step % 3 === 2 ? signs[Math.floor(step / 3)] : undefined
             return (10_020 - (30 - step) * drift + (pulse === '+' ? 5 : pulse === '-' ? -5 : 0)) / 100
           },
         },
       })
-    const independent = await run(false)
-    const duplicated = await run(true)
+    const independent = await run({ SMH: [3, '++++++++'], MSFT: [2, '+-+-+-+-'], QQQ: [1, '++--++--'] })
+    const duplicated = await run({ SMH: [3, '++++++++'], MSFT: [2, '+++++++-'], QQQ: [1, '+++++++-'] })
     expect(independent.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'MSFT', 'QQQ'])
     expect(duplicated.executed.map((leg) => leg.symbol)).toEqual(['SMH'])
     const [first] = duplicated.executed
@@ -215,6 +213,18 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(first!.shares).toBeGreaterThan(independent.executed[0]!.shares)
     expect(duplicated.remainingBpMicros).toBeGreaterThan(independent.remainingBpMicros)
     expect(independent.remainingBpMicros).toBeGreaterThanOrEqual(0n)
+
+    // Neither substitute works alone: AMZN tracks QQQ, IWM tracks MSFT.
+    // Reserving both together recovers the independent basket's sizing.
+    const substitutes = await run({
+      SMH: [3, '++++++++'],
+      MSFT: [2, '++..++..'],
+      QQQ: [1.5, '+.+.+.+.'],
+      AMZN: [0.7, '+-+-+-+-'],
+      IWM: [1, '++--++--'],
+    })
+    expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'AMZN', 'IWM'])
+    expect(substitutes.executed.map((leg) => leg.shares)).toEqual(independent.executed.map((leg) => leg.shares))
   }, 60_000)
 
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {

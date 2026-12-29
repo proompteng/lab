@@ -1486,7 +1486,7 @@ export class XenonIntradayCorePlanner {
           )
           const topEtf =
             prefer !== undefined && etfs[0] !== undefined
-              ? prefer(etfs[0], etfs.slice(1), dAm > 0 ? 'LONG' : 'SHORT', positions)
+              ? prefer([{ leader: etfs[0], alternatives: etfs.slice(1) }], dAm > 0 ? 'LONG' : 'SHORT', positions)[0]
               : etfs[0]
           if (topEtf !== undefined) {
             const qNot = Math.min(this.sizing.etfCapUsd, remG, remN)

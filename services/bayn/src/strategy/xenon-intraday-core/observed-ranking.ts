@@ -2,11 +2,10 @@ import type { XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOpenPosition, XenonOrderSide, XenonSymbolMeta } from './signals'
 
 export type XenonExposurePreference = <T extends { readonly sym: string }>(
-  leader: T,
-  ranked: readonly T[],
+  slots: readonly { readonly leader: T; readonly alternatives: readonly T[] }[],
   side: XenonOrderSide,
-  reserved: readonly Pick<XenonOpenPosition, 'symbol' | 'side'>[],
-) => T
+  held: readonly Pick<XenonOpenPosition, 'symbol' | 'side'>[],
+) => readonly T[]
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   minValidUniverseSymbols: 4,
@@ -426,7 +425,7 @@ export const selectObservedP2Candidates = (input: {
   }
 
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
-  const selected: XenonObservedRankedCandidate[] = []
+  let selected: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
   for (const candidate of corePool.sort(compareRankedCandidates)) {
     if (selected.length >= config.maxCoreLegs) break
@@ -439,17 +438,16 @@ export const selectObservedP2Candidates = (input: {
   selected.push(...etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs))
   if (input.preferIndependent !== undefined) {
     const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
-    // Try the lowest-priority slot first. Replacements must have cleared the same
-    // eligibility and signal tests and cannot change the basket's cluster mix.
-    for (let i = selected.length - 1; i >= 0; i--) {
-      const leader = selected[i]!
-      if (leader.pinned) continue
-      const pool = leader.cluster === 'BROAD_INDEX' ? etfPool : corePool
-      const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
-      if (alternatives.length === 0) continue
-      const reserved = selected.filter((leg) => leg !== leader).map((leg) => ({ symbol: leg.sym, side: orderSide }))
-      selected[i] = input.preferIndependent(leader, alternatives, orderSide, reserved)
-    }
+    const pinned = selected.filter((leg) => leg.pinned)
+    const held = pinned.map((leg) => ({ symbol: leg.sym, side: orderSide }))
+    const slots = selected
+      .filter((leg) => !leg.pinned)
+      .map((leader) => {
+        const pool = leader.cluster === 'BROAD_INDEX' ? etfPool : corePool
+        const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
+        return { leader, alternatives }
+      })
+    selected = [...pinned, ...input.preferIndependent(slots, orderSide, held)]
   }
   const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareRankedCandidates)
   const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX')

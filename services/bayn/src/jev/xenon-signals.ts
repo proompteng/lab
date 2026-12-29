@@ -49,7 +49,7 @@ import {
   type SessionReentryFeeModel,
 } from './session-reentry-policy'
 import { portfolioRiskPolicyForProtocol, v52CandidateSymbols } from './v47-equity-policy'
-import { preferIndependentXenonLeg } from './xenon-concentration'
+import { preferIndependentXenonLegs } from './xenon-concentration'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 import type { PeerContextIndex } from './xenon-peer-context'
 
@@ -738,7 +738,7 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(peers == null || protocol === undefined
       ? {}
       : {
-          preferIndependent: preferIndependentXenonLeg(
+          preferIndependent: preferIndependentXenonLegs(
             peers,
             originatingMinute,
             phaseTwo,
