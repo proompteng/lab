@@ -563,7 +563,10 @@ describe('xenon-parity-shadow', () => {
     const inLimitBars = series.map((bar, m) =>
       m === mark ? { ...bar, open: bar.open * inLimitShift, high: Math.max(bar.high, bar.open * inLimitShift) } : bar,
     )
-    const inLimitLeg = run(approvals, { ...bars, [sample.symbol]: inLimitBars }).v59ApprovalParity!.v59GatedTrajectoryLegs.find(
+    const inLimitLeg = run(approvals, {
+      ...bars,
+      [sample.symbol]: inLimitBars,
+    }).v59ApprovalParity!.v59GatedTrajectoryLegs.find(
       (leg) => leg.signalMinute === sample.signalMinute && leg.symbol === sample.symbol,
     )
     expect(inLimitLeg?.shares).toBe(sample.shares)
@@ -3971,7 +3974,13 @@ describe('decoupled execution feed, scoped decision checks, and gap attribution'
           Array.from({ length: 390 }, (_, m) => {
             const open = m === 0 ? prevClose * (1 + drift) : prevClose * (1 + drift - m * 0.00002)
             const close = open * (m < 120 ? 0.9997 : 1.0001)
-            return { open, high: Math.max(open, close) * 1.0005, low: Math.min(open, close) * 0.9995, close, volume: 10_000 }
+            return {
+              open,
+              high: Math.max(open, close) * 1.0005,
+              low: Math.min(open, close) * 0.9995,
+              close,
+              volume: 10_000,
+            }
           }),
         ]
       }),

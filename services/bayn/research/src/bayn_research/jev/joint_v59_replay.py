@@ -1720,10 +1720,9 @@ def replay_joint_1m(
                 drift_bps: float | None = None
                 quote_filled = False
                 wide_recovered = False
-                limit_offset_bps = (
-                    20.0 if spec.entry_execution == "unclamped_10bp_wide_20bp" else rxe.HFT_ENTRY_LIMIT_OFFSET_BPS
-                )
-                limit_px = _entry_limit_price(sig_b.close, o.side, limit_offset_bps)
+                # Keep the 10bp tight-quote limit in 1m panels (no spread classification);
+                # _hft_pre_submission_anchor applies the conditional 20bp wide-recovery limit in HFT 5s.
+                limit_px = _entry_limit_price(sig_b.close, o.side, rxe.HFT_ENTRY_LIMIT_OFFSET_BPS)
                 if use_hft and is_scored:
                     entry_attempts += 1
                     anc = _hft_pre_submission_anchor(
@@ -2603,12 +2602,16 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             )
         dc = report["diagnostics"].get("DIAG_DEC28_CONFIRMED")
         if dc:
+            ref_3x = dc["reference3xMixedPerDayUsd"]
+            ref_3x_str = f"${ref_3x:.10f}/d" if ref_3x is not None else "unavailable"
+            cur_avg = dc["currentProtocolAvgNetPerDayUsd"]
+            cur_avg_str = f"${cur_avg:.5f}/d" if cur_avg is not None else "unavailable"
             lines.append(
                 f"- **Verified 5-Date Ledger & Dec 28 Bound Answers (`/tmp/bayn-confirmed`)**: "
                 f"`{dc['eligibleSessions']}` sessions net **`${dc['total5dNetUsd']:.9f}`** "
-                f"(`${dc['avg5dNetPerDayUsd']:.3f}/d`, 3x ref `${dc['reference3xMixedPerDayUsd']:.10f}/d`), "
+                f"(`${dc['avg5dNetPerDayUsd']:.3f}/d`, 3x ref `{ref_3x_str}`), "
                 f"current `{dc['currentProtocol']}` (`{dc['currentProtocolSessions']}`d): "
-                f"**`${dc['currentProtocolAvgNetPerDayUsd']:.5f}/d`** "
+                f"**`{cur_avg_str}`** "
                 f"(multiple valid: `{dc['currentProtocolMultipleValid']}`). "
                 f"Dec 28 Jev answers: `{dc['dec28JevAnswersTotal']}` (`{dc['dec28JevBoundCount']}` bound, "
                 f"`{dc['dec28JevUnboundCount']}` unbound no-decision, `{dc['dec28IntentCount']}` intents); "

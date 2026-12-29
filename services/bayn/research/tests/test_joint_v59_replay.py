@@ -651,3 +651,82 @@ def test_confirmed_5date_control_ledger_metrics(tmp_path: Path) -> None:
     assert out["currentProtocolMultipleValid"] is False
     assert out["dec28JevBoundCount"] == 1
     assert out["dec28JevUnboundCount"] == 1
+
+
+def test_1m_wide_20bp_keeps_10bp_tight_quote_limit() -> None:
+    sessions = _make_synthetic_sessions(30)
+    last = sessions[-1]
+    # Force a +15bp jump from m=1 close to m=2 open: above 10bp tight-quote limit, below 20bp wide limit.
+    gapped_bars: dict[str, dict[int, MinuteBar]] = {}
+    for sym, bmap in last.bars_by_sym.items():
+        nb: dict[int, MinuteBar] = {}
+        for m, b in bmap.items():
+            if m in (2, 3, 4):
+                mult = 1.0015
+                nb[m] = MinuteBar(
+                    open=b.open * mult,
+                    high=b.high * mult,
+                    low=b.low * mult,
+                    close=b.close * mult,
+                    vwap=b.vwap * mult,
+                    volume=b.volume,
+                )
+            else:
+                nb[m] = b
+        gapped_bars[sym] = nb
+    s_test = [*sessions[:-1], XenonSessionData(last.date, last.total_minutes, gapped_bars)]
+    res = replay_joint_1m(
+        s_test,
+        ContenderSpec(
+            id="WIDE_20BP_1M",
+            description="wide 20bp stays 10bp in 1m without spread classification",
+            rolling_gate="retire_off",
+            entry_execution="unclamped_10bp_wide_20bp",
+        ),
+        panel_name="SYNTH",
+        scored_dates=frozenset([last.date]),
+    )
+    assert res.binding_counts.get("missed_limit_1m_open", 0) >= 1
+    for tr in res.trades:
+        sb = gapped_bars[tr.symbol][tr.signal_minute]
+        if tr.side == "LONG":
+            assert tr.entry_price <= sb.close * 1.0010 + 0.01
+        else:
+            assert tr.entry_price >= sb.close * 0.9990 - 0.01
+
+
+def test_render_joint_markdown_handles_none_confirmed_multiples() -> None:
+    from bayn_research.jev.joint_v59_replay import render_joint_markdown
+
+    report = {
+        "schemaVersion": "bayn.joint-replay.v1",
+        "generatedAt": "2026-12-29T00:00:00Z",
+        "referenceEquityUsd": 93005.28,
+        "headlineCostBps": 3.0,
+        "hftLatencyMs": 2000,
+        "vaultDigests": {},
+        "causalityCheck": {"passed": True, "panel": "SYNTH", "sessionDate": "2026-03-28"},
+        "diagnostics": {
+            "DIAG_DEC28_CONFIRMED": {
+                "eligibleSessions": 2,
+                "total5dNetUsd": -10.5,
+                "avg5dNetPerDayUsd": -5.25,
+                "reference3xMixedPerDayUsd": None,
+                "currentProtocol": "f6b0f64f3302",
+                "currentProtocolSessions": 0,
+                "currentProtocolAvgNetPerDayUsd": None,
+                "currentProtocolMultipleValid": False,
+                "dec28JevAnswersTotal": 0,
+                "dec28JevBoundCount": 0,
+                "dec28JevUnboundCount": 0,
+                "dec28IntentCount": 0,
+                "dec28BarToSampleMsP50": None,
+                "dec28BarToSampleMsP95": None,
+                "dec28SampleToDecisionMsP50": None,
+                "dec28SampleToDecisionMsP95": None,
+            }
+        },
+        "panels": {},
+    }
+    md = render_joint_markdown(report)
+    assert "unavailable" in md
