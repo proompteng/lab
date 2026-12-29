@@ -1,6 +1,9 @@
 import { Effect } from 'effect'
 
-import { analyzeProfitability, type ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import {
+  analyzeProfitability,
+  type ClosedEpisode,
+} from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
 
@@ -17,13 +20,7 @@ export interface ScorePaperDayOptions {
 
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
-  {
-    input,
-    executionQuality,
-    daily,
-    overnightCash,
-    clocks,
-  }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  { input, executionQuality, daily, overnightCash, clocks }: Effect.Success<ReturnType<typeof readPaperDay>>,
   options?: ScorePaperDayOptions,
 ) {
   const session = input.sessions[0]

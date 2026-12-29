@@ -81,9 +81,9 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
   test('catalog defines the exact 10 fail-closed flags matching BaynFeatureFlags schema and excludes 4 retired flags', () => {
     expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(10)
     expect(BAYN_FEATURE_FLAG_CATALOG[0]?.flagKey).toBe(BAYN_XENON_TRIPLE_RISK_FLAG_KEY)
-    expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, entry.flagKey] as const)).toEqual(
-      [...EXPECTED_CATALOG_PAIRS],
-    )
+    expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, entry.flagKey] as const)).toEqual([
+      ...EXPECTED_CATALOG_PAIRS,
+    ])
 
     const fields: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.field)
     const keys: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)
