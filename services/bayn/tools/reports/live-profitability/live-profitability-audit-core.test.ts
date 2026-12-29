@@ -5212,9 +5212,18 @@ test('preserves PRE_SUBMIT WindowExpiry and keeps evidenceDriftShadow independen
 test('propagates sorted unique strategyProtocolHashes and omits when absent', () => {
   const hashA = 'a'.repeat(64)
   const hashB = 'b'.repeat(64)
-  expect('strategyProtocolHashes' in audited(session)).toBe(false)
-  const withHashes = audited({ ...session, strategyProtocolHashes: [hashB, hashA] })
-  expect(withHashes.strategyProtocolHashes).toEqual([hashA, hashB])
+  const baseReport = analyzeProfitability(wrap(session))
+  expect('strategyProtocolHashes' in baseReport.sessions[0]!).toBe(false)
+  expect(renderAuditMarkdown(baseReport)).not.toContain('protocol')
+
+  const singleReport = analyzeProfitability(wrap({ ...session, strategyProtocolHashes: [hashA] }))
+  expect(singleReport.sessions[0]!.strategyProtocolHashes).toEqual([hashA])
+  expect(renderAuditMarkdown(singleReport)).toContain(`; protocol: ${hashA.slice(0, 12)}.`)
+
+  const multiReport = analyzeProfitability(wrap({ ...session, strategyProtocolHashes: [hashB, hashA] }))
+  expect(multiReport.sessions[0]!.strategyProtocolHashes).toEqual([hashA, hashB])
+  expect(renderAuditMarkdown(multiReport)).toContain(`; protocols: ${hashA.slice(0, 12)}, ${hashB.slice(0, 12)}.`)
+
   expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [] })))).toBe(true)
   expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [hashA, hashA] })))).toBe(true)
 })

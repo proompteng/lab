@@ -3,11 +3,14 @@ import { Result, Schema } from 'effect'
 import { GitSourceRevisionSchema, IsoDateSchema, strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import {
+  analyzeJevCohort,
   inJevScope,
   jevPrograms,
   jevSlippage,
-  selectJevProgram,
+  sessionJevProgram,
+  summarizeJevProtocolCohorts,
   type JevProgram,
+  type JevProtocolCohortSummary,
 } from '@/tools/reports/scorecard/jev-cohort'
 import { intradayLedger, intradaySymbols } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
@@ -165,14 +168,19 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
     const dates = new Set<string>()
     const slips = scorecard?.intraday.slippage
     const reported = slips !== undefined && 'cohort' in slips ? slips : undefined
-    const jev = selectJevProgram(audit.sessions, reported?.strategyProtocol)
+    const cohortSelection = analyzeJevCohort(audit.sessions, reported?.strategyProtocol)
     if (
-      jev === 'MIXED' ||
-      (reported !== undefined &&
-        (jev?.cohort !== reported.cohort ||
-          (reported.strategyProtocol != null && jev?.strategyProtocol !== reported.strategyProtocol)))
+      cohortSelection === 'MIXED' ||
+      (reported !== undefined && cohortSelection?.program.cohort !== reported.cohort) ||
+      (reported?.strategyProtocol != null &&
+        cohortSelection !== undefined &&
+        !cohortSelection.mixedProtocols &&
+        cohortSelection.singleProtocolHash !== null &&
+        cohortSelection.singleProtocolHash !== reported.strategyProtocol)
     )
       return yield* reject('Cannot pool different Jev protocols', 'MixedJevProtocols')
+    const jev = cohortSelection?.program
+    const mixedJevProtocols = jev !== undefined && (cohortSelection?.mixedProtocols ?? false)
     const audits = new Map<string, ReturnType<typeof intradayObservation>>()
     for (const session of audit.sessions) {
       const { date, slippageGate, metrics } = session
@@ -188,7 +196,7 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
       )
         return yield* reject('Audit samples or net P&L do not reconcile', 'InvalidAuditTotals')
       dates.add(date)
-      audits.set(date, intradayObservation(session, jev))
+      audits.set(date, intradayObservation(session, jev === undefined ? undefined : sessionJevProgram(session, jev)))
     }
 
     const binding = accountEvidence?.intraday
@@ -208,8 +216,23 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
         if (session === undefined || row.auditSessionSha256 === null) continue
         if ((yield* receiptHash(session)) !== row.auditSessionSha256)
           return yield* reject('Scorecard and audit disagree on session evidence', 'ScorecardBindingMismatch')
+        if (
+          reported?.strategyProtocol != null &&
+          session.strategyProtocolHashes !== undefined &&
+          (session.strategyProtocolHashes.length !== 1 ||
+            session.strategyProtocolHashes[0] !== reported.strategyProtocol)
+        )
+          return yield* reject('Cannot pool different Jev protocols', 'MixedJevProtocols')
         matchedAuditSessions++
       }
+      if (
+        matchedAuditSessions === 0 &&
+        reported?.strategyProtocol != null &&
+        mixedJevProtocols &&
+        cohortSelection!.distinctProtocolHashes.length > 0 &&
+        !cohortSelection!.distinctProtocolHashes.includes(reported.strategyProtocol)
+      )
+        return yield* reject('Cannot pool different Jev protocols', 'MixedJevProtocols')
     }
 
     const sortedDates = [...dates].sort()
@@ -219,16 +242,48 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
     }))
     const slippage =
       jev !== undefined
-        ? {
-            ...jevSlippage(audit.sessions, jev),
-            cohort: jev.cohort,
-            budgetBps: null,
-            complete: false,
-            status: AttributionStatus.Watch,
-          }
+        ? mixedJevProtocols
+          ? {
+              samples: 0,
+              meanBps: null,
+              medianBps: null,
+              cohort: jev.cohort,
+              strategyProtocol: null,
+              budgetBps: null,
+              complete: false,
+              status: AttributionStatus.Watch,
+            }
+          : {
+              ...jevSlippage(audit.sessions, jev),
+              cohort: jev.cohort,
+              ...(cohortSelection!.singleProtocolHash === null
+                ? {}
+                : { strategyProtocol: cohortSelection!.singleProtocolHash }),
+              budgetBps: null,
+              complete: false,
+              status: AttributionStatus.Watch,
+            }
         : pooledSlippage([...audits.values()], sessions.length)
 
-    const intraday = performance(sessions.map((row) => row.intraday))
+    const intraday = mixedJevProtocols
+      ? {
+          netPnlMicros: null,
+          annualizedSharpe: null,
+          maxDrawdown: null,
+          tradedNotionalMicros: null,
+          turnover: null,
+          sessionsWithNetPnl: sessions.filter((row) => row.intraday.net !== null).length,
+          sessionsWithReturns: 0,
+        }
+      : performance(sessions.map((row) => row.intraday))
+    const protocolCohorts =
+      jev !== undefined && (mixedJevProtocols || (cohortSelection?.distinctProtocolHashes.length ?? 0) > 0)
+        ? summarizeJevProtocolCohorts(
+            audit.sessions,
+            jev,
+            new Map([...audits.entries()].map(([date, observation]) => [date, observation.day.net])),
+          )
+        : undefined
     const complete = (summary: ReturnType<typeof performance>) =>
       summary.sessionsWithReturns === sessions.length &&
       summary.turnover !== null &&
@@ -243,7 +298,13 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
       week: { start, end: dateAt(6), sessions: sortedDates },
       status: intradayStatus,
       accounts: {
-        intraday: { ...intraday, status: intradayStatus, identityBound: binding !== undefined, slippage },
+        intraday: {
+          ...intraday,
+          status: intradayStatus,
+          identityBound: binding !== undefined,
+          slippage,
+          ...(protocolCohorts === undefined ? {} : { protocolCohorts }),
+        },
       },
       scorecard: scorecard === undefined ? null : { gate: scorecard.QUALIFICATION_GATE, matchedAuditSessions },
     } as const
@@ -253,12 +314,36 @@ export type WeeklyAttributionReport = Result.Result.Success<ReturnType<typeof bu
 
 export const renderWeeklyAttributionJson = (report: WeeklyAttributionReport) => JSON.stringify(report, null, 2)
 
+const cohortLabel = (cohort: JevProtocolCohortSummary) =>
+  cohort.strategyProtocol !== null
+    ? cohort.strategyProtocol.slice(0, 12)
+    : cohort.strategyProtocolHashes.length > 1
+      ? `MIXED (${cohort.strategyProtocolHashes.map((h) => h.slice(0, 12)).join(', ')})`
+      : 'UNVERIFIED'
+
 export const renderWeeklyAttributionMarkdown = ({ week, status, accounts, scorecard }: WeeklyAttributionReport) => {
   const { slippage, identityBound } = accounts.intraday
+  const protocolCohorts = 'protocolCohorts' in accounts.intraday ? accounts.intraday.protocolCohorts : undefined
+  const showCohorts =
+    protocolCohorts !== undefined &&
+    (protocolCohorts.length > 1 || protocolCohorts.some((row) => row.strategyProtocol === null))
   const decimal = (n: number | null, scale = 1, suffix = '') =>
     n === null ? '—' : `${(n * scale).toFixed(4)}${suffix}`
   const usd = (n: string | null) => (n === null ? '—' : `$${(Number(n) / micros).toFixed(2)}`)
   const label = slippage.budgetBps === null ? `#1 ${jevPrograms[slippage.cohort].label}` : '#1 Intraday v3 (QQQ + SMH)'
+  const cohortLines = showCohorts
+    ? [
+        '',
+        '- Pooled weekly totals and slippage are withheld because the week spans distinct or mixed protocol histories. Trading net excludes operating/inference costs.',
+        '',
+        '| Protocol | Sessions (0-fill) | Fills | Gross | Fees | Trading net | Traded notional | RT mean bp (n) | Dates |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+        ...protocolCohorts.map(
+          (row) =>
+            `| ${cohortLabel(row)} | ${row.sessions} (${row.zeroFillSessions}) | ${row.fills} | ${usd(row.grossRealizedMicros)} | ${usd(row.feesMicros)} | ${usd(row.netRealizedMicros)} | ${usd(row.tradedNotionalMicros)} | ${decimal(row.slippage.meanBps)} (${row.slippage.samples}) | ${row.dates.join(', ')} |`,
+        ),
+      ]
+    : []
   return [
     '# Bayn weekly attribution',
     '',
@@ -267,6 +352,7 @@ export const renderWeeklyAttributionMarkdown = ({ week, status, accounts, scorec
     '| Account | Status | Net P&L | Annualized Sharpe | Max drawdown | Traded notional | Weekly turnover | P&L sessions |',
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     `| ${label} | **${accounts.intraday.status}** | ${usd(accounts.intraday.netPnlMicros)} | ${decimal(accounts.intraday.annualizedSharpe)} | ${decimal(accounts.intraday.maxDrawdown, 100, '%')} | ${usd(accounts.intraday.tradedNotionalMicros)} | ${decimal(accounts.intraday.turnover, 100, '%')} | ${accounts.intraday.sessionsWithNetPnl}/${week.sessions.length} |`,
+    ...cohortLines,
     '',
     slippage.budgetBps === null
       ? `- **#1 ${jevPrograms[slippage.cohort].label} slippage** averaged ${decimal(slippage.meanBps)} bp across ${slippage.samples} measured round trips. Daily summaries alone cannot establish a pooled median or qualification. The audit account is ${identityBound ? 'matched' : 'unattested'}.`

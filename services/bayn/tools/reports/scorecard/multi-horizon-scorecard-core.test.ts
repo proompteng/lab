@@ -15,7 +15,7 @@ import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
-import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, xenonV59Protocols } from '@/tools/reports/scorecard/jev-cohort'
 import {
   buildScorecard,
   Gate,
@@ -1776,42 +1776,205 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
 })
 
-test('rejects pooling distinct v59 protocol hashes and binds uniform v59 cohorts', () => {
-  const v59Hash = jevPrograms.JEV_V59.strategyProtocol
-  const morningHash = morningV59.strategyProtocol
-  const dayOne = report(calendar[0], '10000000', 'JEV_V59', 'NVDA', 119)
-  const dayTwo = report(calendar[1], '20000000', 'JEV_V59', 'NVDA', 119)
-  const withHash = (audit: ReturnType<typeof report>, hashes: readonly string[]) => ({
-    ...audit,
-    sessions: audit.sessions.map((s) => ({ ...s, strategyProtocolHashes: [...hashes] })),
+test('isolates the four v59 protocol hashes across the five-date live shape without misleading pooling', () => {
+  const [morningHash, rollingHash, vetoHash, currentHash] = xenonV59Protocols as [string, string, string, string]
+  const makeDate = (date: string) => ({
+    date,
+    openAt: at(date, '14:30:00.000000000'),
+    closeAt: at(date, '21:00:00.000'),
   })
-
-  const mixed = buildScorecard({
-    intraday: [withHash(dayOne, [morningHash]), withHash(dayTwo, [v59Hash])],
-  })
-  expect(Result.isFailure(mixed)).toBe(true)
-  if (Result.isFailure(mixed)) {
-    expect(Redacted.value(mixed.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  const zeroFillDay = (date: string, protocolHash: string) => {
+    const base = report(makeDate(date), '0', 'JEV_V59', 'NVDA', 119)
+    const s = base.sessions[0]!
+    return {
+      ...base,
+      sessions: [
+        {
+          ...s,
+          strategyProtocolHashes: [protocolHash],
+          entries: [],
+          bySleeve: [],
+          bySymbol: [],
+          metrics: {
+            ...s.metrics,
+            fills: 0,
+            entries: 0,
+            realizedMicros: '0',
+            directFeesMicros: '0',
+            unallocatedPostedFeesMicros: '0',
+            netRealizedMicros: '0',
+            tradedNotionalMicros: '0',
+            entryFillRate: null,
+            entryFullFillRate: null,
+            collarMissRate: null,
+            entryVsSignal: { samples: 0, meanBps: null, medianBps: null },
+            entryVsReference: { samples: 0, meanBps: null, medianBps: null },
+            entryVsLimit: { samples: 0, meanBps: null, medianBps: null },
+            roundTrip: { samples: 0, meanBps: null, medianBps: null },
+            unmeasuredRoundTrips: 0,
+          },
+        },
+      ],
+    }
+  }
+  const tradedDay = (
+    date: string,
+    protocolHash: string,
+    grossMicros: string,
+    postedFeeMicros: string,
+    pendingFees = 0,
+  ) => {
+    const netMicros = (BigInt(grossMicros) - BigInt(postedFeeMicros)).toString()
+    const base = report(makeDate(date), grossMicros, 'JEV_V59', 'NVDA', 119)
+    const s = base.sessions[0]!
+    return {
+      ...base,
+      sessions: [
+        {
+          ...s,
+          strategyProtocolHashes: [protocolHash],
+          evidence: { ...s.evidence, pendingFees },
+          metrics: {
+            ...s.metrics,
+            realizedMicros: grossMicros,
+            directFeesMicros: '0',
+            unallocatedPostedFeesMicros: postedFeeMicros,
+            netRealizedMicros: netMicros,
+          },
+          bySleeve: s.bySleeve.map((row) => ({
+            ...row,
+            realizedMicros: grossMicros,
+            directFeesMicros: '0',
+            unallocatedPostedFeesMicros: '0',
+            netRealizedMicros: grossMicros,
+          })),
+          bySymbol: s.bySymbol.map((row) => ({
+            ...row,
+            realizedMicros: grossMicros,
+            directFeesMicros: '0',
+            unallocatedPostedFeesMicros: '0',
+            netRealizedMicros: grossMicros,
+          })),
+        },
+      ],
+    }
   }
 
-  const dailyMismatch = buildScorecard(
-    { intraday: [withHash(dayOne, [morningHash])] },
-    { ...jevScope, strategyProtocol: v59Hash },
-  )
-  expect(Result.isFailure(dailyMismatch)).toBe(true)
-  if (Result.isFailure(dailyMismatch)) {
-    expect(Redacted.value(dailyMismatch.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
-  }
+  const d21 = zeroFillDay('2026-12-21', morningHash)
+  const d22 = zeroFillDay('2026-12-22', rollingHash)
+  const d23 = tradedDay('2026-12-23', vetoHash, '671520000', '2390000')
+  const d24 = tradedDay('2026-12-24', currentHash, '-567890000', '1730000')
+  const d28 = tradedDay('2026-12-28', currentHash, '513060000', '3680000')
 
-  const uniform = Result.getOrThrow(
-    buildScorecard({
-      intraday: [withHash(dayOne, [v59Hash]), withHash(dayTwo, [v59Hash])],
-    }),
-  )
+  const fiveDate = Result.getOrThrow(buildScorecard({ intraday: [d21, d22, d23, d24, d28] }))
+  expect(fiveDate.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(fiveDate.intraday.cumulativeNetMicros).toBeNull()
+  expect(fiveDate.intraday.rolling20NetMicros).toBeNull()
+  expect(fiveDate.intraday.slippage).toEqual({
+    samples: 0,
+    meanBps: null,
+    medianBps: null,
+    cohort: 'JEV_V59',
+    strategyProtocol: null,
+  })
+  expect('xenonDiagnostics' in fiveDate).toBe(false)
+  expect(fiveDate.blockingReasons.some((r) => r.includes('4 distinct hashes'))).toBe(true)
+  expect(fiveDate.sessions.map((s) => [s.date, s.netMicros, s.strategyProtocolHashes])).toEqual([
+    ['2026-12-21', '0', [morningHash]],
+    ['2026-12-22', '0', [rollingHash]],
+    ['2026-12-23', '669130000', [vetoHash]],
+    ['2026-12-24', '-569620000', [currentHash]],
+    ['2026-12-28', '509380000', [currentHash]],
+  ])
+  expect(fiveDate.protocolCohorts).toHaveLength(4)
+  expect(
+    fiveDate.protocolCohorts?.map((c) => [c.strategyProtocol, c.sessions, c.zeroFillSessions, c.netRealizedMicros]),
+  ).toEqual([
+    [morningHash, 1, 1, '0'],
+    [rollingHash, 1, 1, '0'],
+    [vetoHash, 1, 0, '669130000'],
+    [currentHash, 2, 0, '-60240000'],
+  ])
+  const md = renderScorecardMarkdown(fiveDate)
+  expect(md).toContain('Protocol cohorts (isolated; trading net excludes operating/inference costs)')
+  expect(md).toContain(currentHash.slice(0, 12))
+  expect(md).toContain('-$60.24')
+
+  const uniform = Result.getOrThrow(buildScorecard({ intraday: [d24, d28] }))
+  expect(uniform.intraday.cumulativeNetMicros).toBe('-60240000')
   expect(uniform.intraday.slippage).toMatchObject({
     cohort: 'JEV_V59',
-    strategyProtocol: v59Hash,
+    strategyProtocol: currentHash,
     samples: 2,
   })
   expect(uniform.blockingReasons.some((r) => r.includes('strategy protocol is unverified'))).toBe(false)
+  expect(uniform.protocolCohorts).toHaveLength(1)
+  expect(uniform.protocolCohorts?.[0]).toMatchObject({
+    strategyProtocol: currentHash,
+    sessions: 2,
+    zeroFillSessions: 0,
+    netRealizedMicros: '-60240000',
+  })
+
+  // Pending fees never count as free or settled.
+  const pendingDay = tradedDay('2026-12-28', currentHash, '513060000', '0', 1)
+  const withPending = Result.getOrThrow(buildScorecard({ intraday: [d24, pendingDay] }))
+  expect(withPending.protocolCohorts?.[0]).toMatchObject({
+    strategyProtocol: currentHash,
+    sessions: 2,
+    settledSessions: 1,
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+
+  // Single zero-fill v59 day without daily scope binds its protocol hash instead of Pure-ETF v3.
+  const singleZero = Result.getOrThrow(buildScorecard({ intraday: [d21] }))
+  expect(singleZero.intraday.slippage).toMatchObject({
+    cohort: 'JEV_V59',
+    strategyProtocol: morningHash,
+    samples: 0,
+  })
+  expect(singleZero.blockingReasons.some((r) => r.includes('Pure-ETF v3'))).toBe(false)
+
+  // Daily scope on an intraday 2-hash cutover or mismatched hash returns Gate.Fail without crashing.
+  const cutoverDay = {
+    ...d24,
+    sessions: [{ ...d24.sessions[0]!, strategyProtocolHashes: [morningHash, currentHash] }],
+  }
+  const dailyCutover = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [cutoverDay] },
+      { date: '2026-12-24', intradayAccountId: 'paper', strategyProtocol: null },
+    ),
+  )
+  expect(dailyCutover.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyCutover.intraday.cumulativeNetMicros).toBeNull()
+  expect(dailyCutover.protocolCohorts?.[0]?.strategyProtocolHashes).toEqual([morningHash, currentHash])
+
+  const dailyMismatch = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [d23] },
+      { date: '2026-12-23', intradayAccountId: 'paper', strategyProtocol: currentHash },
+    ),
+  )
+  expect(dailyMismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyMismatch.sessions[0]?.critical.some((c) => c.includes('strategy protocol'))).toBe(true)
+
+  // Cross-cohort hash mixing (v58 vs v59) still fails closed with MixedJevProtocols.
+  const v58Base = report(makeDate('2026-12-22'), '10000000', 'JEV_V58', 'NVDA', 119)
+  const v58Hashed = {
+    ...v58Base,
+    sessions: [{ ...v58Base.sessions[0]!, strategyProtocolHashes: [jevPrograms.JEV_V58.strategyProtocol] }],
+  }
+  const crossCohort = buildScorecard({ intraday: [v58Hashed, d23] })
+  expect(Result.isFailure(crossCohort)).toBe(true)
+  if (Result.isFailure(crossCohort)) {
+    expect(Redacted.value(crossCohort.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
+
+  // Receipt schema rejects empty or duplicate strategyProtocolHashes.
+  const badEmpty = { ...d21, sessions: [{ ...d21.sessions[0]!, strategyProtocolHashes: [] }] }
+  const badDup = { ...d21, sessions: [{ ...d21.sessions[0]!, strategyProtocolHashes: [morningHash, morningHash] }] }
+  expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badEmpty))).toBe(true)
+  expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badDup))).toBe(true)
 })
