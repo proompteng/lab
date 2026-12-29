@@ -135,6 +135,17 @@ describe('intraday archive row decoding', () => {
     }
 
     // Detached copy: mutating input does not mutate decoded output.
+    const snapshots = [bar, { ...bar, native_payload: '{}' }]
+    const reads: string[] = []
+    const archived = new Proxy(snapshots, {
+      get(rows, key, receiver) {
+        if (key === '0' || key === '1') reads.push(key)
+        return Reflect.get(rows, key, receiver)
+      },
+    })
+    expect(Result.getOrThrow(decodeIntradayBarRows(archived))).toEqual(snapshots)
+    expect(reads).toEqual(['0', '1'])
+
     const mutableBar = { ...bar }
     const decodedBar = Result.getOrThrow(decodeIntradayBarRows([mutableBar]))[0]!
     mutableBar.open = 999

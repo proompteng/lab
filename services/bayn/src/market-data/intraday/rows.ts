@@ -210,6 +210,11 @@ const isExpectedDelayClass = (
   (marketSession === 'regular' && feed === 'delayed_sip' && delayClass === 'delayed_15m_consolidated') ||
   (feed === 'us' && delayClass === 'real_time_crypto' && marketSession === 'continuous' && hasNativePayload)
 
+const barFieldCount = Object.keys(IntradayBarRowSchema.fields).length
+const quoteFieldCount = Object.keys(IntradayQuoteRowSchema.fields).length
+const tradeFieldCount = Object.keys(IntradayTradeRowSchema.fields).length
+const watermarkFieldCount = Object.keys(IntradayArchiveWatermarkRowSchema.fields).length
+
 const hasStrictOwnKeys = (row: Record<string, unknown>, expectedCount: number): boolean =>
   Object.keys(row).length === expectedCount && Object.getOwnPropertySymbols(row).length === 0
 
@@ -218,7 +223,7 @@ const fastDecodeBarRow = (raw: unknown, strict: boolean): IntradayBarRow | undef
   const hasNative = Object.hasOwn(raw, 'native_payload')
   const nativePayload = hasNative ? raw['native_payload'] : undefined
   if (hasNative && typeof nativePayload !== 'string') return undefined
-  if (strict && !hasStrictOwnKeys(raw, hasNative ? 22 : 21)) return undefined
+  if (strict && !hasStrictOwnKeys(raw, hasNative ? barFieldCount : barFieldCount - 1)) return undefined
 
   const provider = raw['provider']
   const universeId = raw['universe_id']
@@ -315,7 +320,7 @@ const fastDecodeQuoteRow = (raw: unknown, strict: boolean): IntradayQuoteRow | u
   const hasNative = Object.hasOwn(raw, 'native_payload')
   const nativePayload = hasNative ? raw['native_payload'] : undefined
   if (hasNative && typeof nativePayload !== 'string') return undefined
-  if (strict && !hasStrictOwnKeys(raw, hasNative ? 18 : 17)) return undefined
+  if (strict && !hasStrictOwnKeys(raw, hasNative ? quoteFieldCount : quoteFieldCount - 1)) return undefined
 
   const provider = raw['provider']
   const universeId = raw['universe_id']
@@ -396,7 +401,7 @@ const fastDecodeTradeRow = (raw: unknown, strict: boolean): IntradayTradeRow | u
   const hasNative = Object.hasOwn(raw, 'native_payload')
   const nativePayload = hasNative ? raw['native_payload'] : undefined
   if (hasNative && typeof nativePayload !== 'string') return undefined
-  if (strict && !hasStrictOwnKeys(raw, hasNative ? 16 : 15)) return undefined
+  if (strict && !hasStrictOwnKeys(raw, hasNative ? tradeFieldCount : tradeFieldCount - 1)) return undefined
 
   const provider = raw['provider']
   const universeId = raw['universe_id']
@@ -459,7 +464,7 @@ const fastDecodeTradeRow = (raw: unknown, strict: boolean): IntradayTradeRow | u
 
 const fastDecodeWatermarkRow = (raw: unknown, strict: boolean): IntradayArchiveWatermarkRow | undefined => {
   if (!isPlainObject(raw)) return undefined
-  if (strict && !hasStrictOwnKeys(raw, 3)) return undefined
+  if (strict && !hasStrictOwnKeys(raw, watermarkFieldCount)) return undefined
   const sourceTopic = raw['source_topic']
   const sourcePartition = raw['source_partition']
   const inclusiveLastOffset = raw['inclusive_last_offset']
