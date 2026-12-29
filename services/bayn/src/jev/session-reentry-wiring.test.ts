@@ -12,6 +12,7 @@ import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { defaultBaynFeatureFlags, featureFlagValueFromSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
+import { prepareSignalStudyBatch, SignalScreenRule } from '../intraday-replay/signal-study'
 import { regularEquitySessions } from '../market-hours'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -124,6 +125,8 @@ const makeXenonFixture = (options?: {
     | typeof candidateJevProtocolV59Document
     | typeof candidateJevProtocolV58Document
   readonly minute?: number
+  readonly requireBenchmark?: boolean
+  readonly trending?: boolean
 }) => {
   const minute = options?.minute ?? 90
   const document = options?.protocolDocument ?? candidateJevProtocolV60Document
@@ -134,7 +137,9 @@ const makeXenonFixture = (options?: {
   const observedAt = new Date(openMs + (minute + 1) * 60_000 + 2_000).toISOString()
   const portfolio = xenonOpeningPortfolioAt(observedAt)
   const accountId = portfolio.brokerState.account.accountId
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+  const { protocol, query: entryQuery } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+  const { benchmarkSymbols: _symbols, benchmarkEvidencePolicy: _policy, ...momentumQuery } = entryQuery
+  const query = options?.requireBenchmark === true ? momentumQuery : entryQuery
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
   const raw = makeIntradayMomentumTestSnapshot(
@@ -160,7 +165,7 @@ const makeXenonFixture = (options?: {
     observedAt,
     openMs,
     true,
-    true,
+    options?.trending ?? true,
   )
   const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
   const observation = Result.getOrThrow(
@@ -586,6 +591,27 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
       ],
     }
     expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(nonCausal))).toBe(true)
+  })
+
+  test('a completed signal study keeps the eligible long after an earlier loss', () => {
+    const fx = makeXenonFixture({ minute: 1, requireBenchmark: true, trending: false })
+    const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
+    const sessionFills = makeClosedRoundTripFills({
+      accountId: fx.portfolio.brokerState.account.accountId,
+      prefix: 'study-loss',
+      symbol: 'TSLA',
+      side: 'LONG',
+      openAt: new Date(rangeEndMs - 60_000).toISOString(),
+      closeAt: new Date(rangeEndMs + 500).toISOString(),
+      winner: false,
+    })
+    const { evidence } = makeV59DecisionEvidence(fx, { sessionFills })
+    const decision = Result.getOrThrow(decideJevEntry(evidence, { sessionFills }))
+    expect(decision.selectedSymbols).toEqual(['SMH'])
+    const { decidedAt: _decidedAt, ...saved } = evidence
+    const screen = Result.getOrThrow(prepareSignalStudyBatch(JSON.parse(JSON.stringify(saved))))
+    expect(screen.modelStatus).toBe('AVAILABLE')
+    expect(screen.selected[SignalScreenRule.Jev]).toBe('SMH')
   })
 
   test('observeChartEntry and compileObserveStrategyDecision propagate reentry error and post-inference gate', async () => {
