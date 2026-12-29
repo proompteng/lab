@@ -1,7 +1,12 @@
 import { Schema } from 'effect'
 
-import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
-import { isUtcSourceTimestamp } from '../schemas'
+import {
+  RANGE_LOCATION_LITERALS,
+  VOLUME_RATIO_LITERALS,
+  classifyPriceRangeLocation,
+  classifyVolumeRatioValue,
+  parseUtcNanos,
+} from './xenon-observed-market'
 
 export const TAPE_CONTEXT_MAX_BYTES = 500
 
@@ -21,27 +26,17 @@ export const ExactWindowPathSchema = Schema.Literals([
 ])
 
 export const TapeContextSchema = Schema.Struct({
-  mediumWindowPath: ExactWindowPathSchema,
-  shortWindowPath: ExactWindowPathSchema,
-  latestMoveVsVolatility: Schema.Literals([
+  thirtyToFifteenMinutePath: ExactWindowPathSchema,
+  fiveToOneMinutePath: ExactWindowPathSchema,
+  latestOneMinuteMoveVsVolatility: Schema.Literals([
     'FLAT',
     'WITHIN_VOLATILITY',
     'ELEVATED_VS_VOLATILITY',
     'OUTSIZED_VS_VOLATILITY',
     'UNAVAILABLE',
   ]),
-  priceRangeLocation: Schema.Literals(['LOWER_THIRD', 'MIDDLE_THIRD', 'UPPER_THIRD', 'FLAT_RANGE', 'UNAVAILABLE']),
-  volumeParticipation: Schema.Literals([
-    'ZERO_RECENT',
-    'SHARPLY_LOWER',
-    'LOWER',
-    'MATCHING',
-    'HIGHER',
-    'SURGING',
-    'UNAVAILABLE',
-  ]),
-  windowCoverage: Schema.Literals(['COMPLETE', 'SPARSE', 'UNAVAILABLE']),
-  quoteBalance: Schema.Literals(['BID_DOMINANT', 'BID_HEAVY', 'BALANCED', 'ASK_HEAVY', 'ASK_DOMINANT', 'UNAVAILABLE']),
+  recentWindowRangeLocation: Schema.Literals([...RANGE_LOCATION_LITERALS, 'UNAVAILABLE']),
+  fifteenMinuteVsPriorShareVolume: Schema.Literals([...VOLUME_RATIO_LITERALS, 'UNAVAILABLE']),
   latestPrintVsQuote: Schema.Literals([
     'ABOVE_ASK',
     'AT_ASK',
@@ -55,16 +50,12 @@ export const TapeContextSchema = Schema.Struct({
 
 export type XenonTapeContext = typeof TapeContextSchema.Type
 
-type WindowPath = typeof ExactWindowPathSchema.Type
-
 const UNAVAILABLE_TAPE_CONTEXT: XenonTapeContext = Object.freeze({
-  mediumWindowPath: 'UNAVAILABLE',
-  shortWindowPath: 'UNAVAILABLE',
-  latestMoveVsVolatility: 'UNAVAILABLE',
-  priceRangeLocation: 'UNAVAILABLE',
-  volumeParticipation: 'UNAVAILABLE',
-  windowCoverage: 'UNAVAILABLE',
-  quoteBalance: 'UNAVAILABLE',
+  thirtyToFifteenMinutePath: 'UNAVAILABLE',
+  fiveToOneMinutePath: 'UNAVAILABLE',
+  latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
+  recentWindowRangeLocation: 'UNAVAILABLE',
+  fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
   latestPrintVsQuote: 'UNAVAILABLE',
 })
 
@@ -79,15 +70,12 @@ const finiteNumber = (value: unknown): number | null =>
 const nonNegativeInt = (value: unknown): number | null =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
 
-const parseUtcNanos = (value: unknown): bigint | null => {
-  if (typeof value !== 'string' || !isUtcSourceTimestamp(value)) return null
-  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
-  return intradayInstantNanos(value)
-}
-
 const isValidReturnBps = (value: number | null): value is number => value !== null && value > -10_000
 
-const classifyExactWindowPath = (outerReturnBps: number | null, innerReturnBps: number | null): WindowPath => {
+const classifyExactWindowPath = (
+  outerReturnBps: number | null,
+  innerReturnBps: number | null,
+): typeof ExactWindowPathSchema.Type => {
   if (!isValidReturnBps(outerReturnBps) || !isValidReturnBps(innerReturnBps)) return 'UNAVAILABLE'
   const priorDelta = outerReturnBps - innerReturnBps
   if (priorDelta > 0) {
@@ -99,11 +87,11 @@ const classifyExactWindowPath = (outerReturnBps: number | null, innerReturnBps: 
   return innerReturnBps > 0 ? 'FLAT_TO_UP' : innerReturnBps < 0 ? 'FLAT_TO_DOWN' : 'FLAT'
 }
 
-const classifyLatestMoveVsVolatility = (
+const classifyLatestOneMinuteMoveVsVolatility = (
   ret1Bps: number | null,
   volBps: number | null,
   observedBarCount: number | null,
-): XenonTapeContext['latestMoveVsVolatility'] => {
+): XenonTapeContext['latestOneMinuteMoveVsVolatility'] => {
   if (observedBarCount === null || observedBarCount < 3) return 'UNAVAILABLE'
   if (!isValidReturnBps(ret1Bps) || volBps === null || volBps < 0) return 'UNAVAILABLE'
   const move = Math.abs(ret1Bps)
@@ -113,36 +101,11 @@ const classifyLatestMoveVsVolatility = (
   return 'OUTSIZED_VS_VOLATILITY'
 }
 
-const classifyPriceRangeLocation = (
-  lastClose: number,
-  rangeLow: number | null,
-  rangeHigh: number | null,
-): XenonTapeContext['priceRangeLocation'] => {
-  if (
-    !Number.isFinite(lastClose) ||
-    lastClose <= 0 ||
-    rangeLow === null ||
-    rangeHigh === null ||
-    rangeLow <= 0 ||
-    rangeHigh < rangeLow ||
-    lastClose < rangeLow ||
-    lastClose > rangeHigh
-  ) {
-    return 'UNAVAILABLE'
-  }
-  const span = rangeHigh - rangeLow
-  if (span === 0) return 'FLAT_RANGE'
-  const offset = lastClose - rangeLow
-  if (offset * 3 < span) return 'LOWER_THIRD'
-  if (offset * 3 > span * 2) return 'UPPER_THIRD'
-  return 'MIDDLE_THIRD'
-}
-
-const classifyWindowCoverage = (
+const hasValidPriceWindowCoverage = (
   observedBarCount: number | null,
   expectedBarCount: number | null,
   missingMinuteAt: unknown,
-): XenonTapeContext['windowCoverage'] => {
+): boolean => {
   if (
     observedBarCount === null ||
     expectedBarCount === null ||
@@ -150,24 +113,21 @@ const classifyWindowCoverage = (
     observedBarCount > expectedBarCount ||
     !Array.isArray(missingMinuteAt)
   ) {
-    return 'UNAVAILABLE'
+    return false
   }
   for (const entry of missingMinuteAt) {
-    if (parseUtcNanos(entry) === null) return 'UNAVAILABLE'
+    if (parseUtcNanos(entry) === null) return false
   }
-  if (observedBarCount + missingMinuteAt.length !== expectedBarCount) return 'UNAVAILABLE'
-  return observedBarCount === expectedBarCount && missingMinuteAt.length === 0 ? 'COMPLETE' : 'SPARSE'
+  return observedBarCount + missingMinuteAt.length === expectedBarCount
 }
 
-const classifyVolumeParticipation = (
+const classifyFifteenMinuteShareVolume = (
   ratio: number | null,
   observedBarCount: number | null,
   expectedBarCount: number | null,
   totalVolume: number | null,
-): XenonTapeContext['volumeParticipation'] => {
+): XenonTapeContext['fifteenMinuteVsPriorShareVolume'] => {
   if (
-    ratio === null ||
-    ratio < 0 ||
     observedBarCount === null ||
     expectedBarCount === null ||
     expectedBarCount < 30 ||
@@ -177,82 +137,52 @@ const classifyVolumeParticipation = (
   ) {
     return 'UNAVAILABLE'
   }
-  if (ratio === 0) return 'ZERO_RECENT'
-  if (ratio < 0.5) return 'SHARPLY_LOWER'
-  if (ratio < 1) return 'LOWER'
-  if (ratio === 1) return 'MATCHING'
-  if (ratio <= 2) return 'HIGHER'
-  return 'SURGING'
+  return classifyVolumeRatioValue(ratio)
 }
 
-interface ParsedQuote {
-  readonly bid: number
-  readonly ask: number
-  readonly bidSize: number
-  readonly askSize: number
-}
-
-const parseFreshQuote = (raw: unknown, maximumQuoteAgeMs: number): ParsedQuote | null => {
-  const quote = asRecord(raw)
-  if (quote === undefined) return null
+const classifyLatestPrintVsQuote = (
+  rawTrade: unknown,
+  rawQuote: unknown,
+  maximumQuoteAgeMs: number,
+): XenonTapeContext['latestPrintVsQuote'] => {
+  const quote = asRecord(rawQuote)
+  const trade = asRecord(rawTrade)
+  if (quote === undefined || trade === undefined) return 'UNAVAILABLE'
   const bid = finiteNumber(quote['bid'])
   const ask = finiteNumber(quote['ask'])
   const bidSize = finiteNumber(quote['bidSize'])
   const askSize = finiteNumber(quote['askSize'])
-  const ageMs = finiteNumber(quote['ageMs'])
+  const quoteAgeMs = finiteNumber(quote['ageMs'])
+  const price = finiteNumber(trade['price'])
+  const size = finiteNumber(trade['size'])
+  const tradeAgeMs = finiteNumber(trade['ageMs'])
   if (
     bid === null ||
     ask === null ||
     bidSize === null ||
     askSize === null ||
-    ageMs === null ||
+    quoteAgeMs === null ||
     bid <= 0 ||
     ask < bid ||
     bidSize <= 0 ||
     askSize <= 0 ||
-    ageMs < 0 ||
-    ageMs > maximumQuoteAgeMs
-  ) {
-    return null
-  }
-  return { bid, ask, bidSize, askSize }
-}
-
-const classifyQuoteBalance = (quote: ParsedQuote | null): XenonTapeContext['quoteBalance'] => {
-  if (quote === null) return 'UNAVAILABLE'
-  if (quote.bidSize > quote.askSize * 2) return 'BID_DOMINANT'
-  if (quote.askSize > quote.bidSize * 2) return 'ASK_DOMINANT'
-  if (quote.bidSize > quote.askSize) return 'BID_HEAVY'
-  if (quote.askSize > quote.bidSize) return 'ASK_HEAVY'
-  return 'BALANCED'
-}
-
-const classifyLatestPrintVsQuote = (
-  rawTrade: unknown,
-  quote: ParsedQuote | null,
-  maximumQuoteAgeMs: number,
-): XenonTapeContext['latestPrintVsQuote'] => {
-  const trade = asRecord(rawTrade)
-  if (quote === null || trade === undefined) return 'UNAVAILABLE'
-  const price = finiteNumber(trade['price'])
-  const size = finiteNumber(trade['size'])
-  const ageMs = finiteNumber(trade['ageMs'])
-  if (
+    quoteAgeMs < 0 ||
+    quoteAgeMs > maximumQuoteAgeMs ||
     price === null ||
     size === null ||
-    ageMs === null ||
+    tradeAgeMs === null ||
     price <= 0 ||
     size <= 0 ||
-    ageMs < 0 ||
-    ageMs > maximumQuoteAgeMs
+    tradeAgeMs < 0 ||
+    tradeAgeMs > maximumQuoteAgeMs
   ) {
     return 'UNAVAILABLE'
   }
-  if (price > quote.ask) return 'ABOVE_ASK'
-  if (price < quote.bid) return 'BELOW_BID'
-  if (quote.bid === quote.ask) return 'AT_LOCKED_QUOTE'
-  if (price === quote.ask) return 'AT_ASK'
-  if (price === quote.bid) return 'AT_BID'
+  if (price > ask) return 'ABOVE_ASK'
+  if (price < bid) return 'BELOW_BID'
+  if (bid === ask) return 'AT_LOCKED_QUOTE'
+  if (price === ask) return 'AT_ASK'
+  if (price === bid) return 'AT_BID'
   return 'INSIDE_SPREAD'
 }
 
@@ -270,17 +200,22 @@ export const tapeContextForCandidate = (input: {
   const candidate = asRecord(input.candidate)
   const observedNanos = parseUtcNanos(input.observedAt)
   const sessionObservedNanos = parseUtcNanos(session?.['observedAt'])
-  const quoteClockValid =
-    observedNanos !== null &&
-    sessionObservedNanos === observedNanos &&
-    candidate?.['symbol'] === input.symbol &&
-    Number.isFinite(input.maximumQuoteAgeMs) &&
-    input.maximumQuoteAgeMs >= 0
-  if (!quoteClockValid || candidate === undefined) return UNAVAILABLE_TAPE_CONTEXT
+  if (
+    observedNanos === null ||
+    sessionObservedNanos !== observedNanos ||
+    candidate === undefined ||
+    candidate['symbol'] !== input.symbol ||
+    !Number.isFinite(input.maximumQuoteAgeMs) ||
+    input.maximumQuoteAgeMs < 0
+  ) {
+    return UNAVAILABLE_TAPE_CONTEXT
+  }
 
-  const quote = parseFreshQuote(candidate['quote'], input.maximumQuoteAgeMs)
-  const quoteBalance = classifyQuoteBalance(quote)
-  const latestPrintVsQuote = classifyLatestPrintVsQuote(candidate['latestTrade'], quote, input.maximumQuoteAgeMs)
+  const latestPrintVsQuote = classifyLatestPrintVsQuote(
+    candidate['latestTrade'],
+    candidate['quote'],
+    input.maximumQuoteAgeMs,
+  )
 
   const priceWindow = asRecord(candidate['priceWindow'])
   const windowEndNanos = parseUtcNanos(input.windowEndAt)
@@ -288,8 +223,11 @@ export const tapeContextForCandidate = (input: {
   const priceWindowEndNanos = parseUtcNanos(priceWindow?.['contextEndAt'])
   const priceWindowStartNanos = parseUtcNanos(priceWindow?.['contextStartAt'])
   const lastBarNanos = parseUtcNanos(input.lastBarEventAt)
+  const observedBarCount = nonNegativeInt(priceWindow?.['observedBarCount'])
+  const expectedBarCount = nonNegativeInt(priceWindow?.['expectedBarCount'])
 
-  const barClockValid =
+  const barWindowValid =
+    priceWindow !== undefined &&
     windowEndNanos !== null &&
     windowEndNanos <= observedNanos &&
     sessionWindowEndNanos === windowEndNanos &&
@@ -297,46 +235,34 @@ export const tapeContextForCandidate = (input: {
     priceWindowStartNanos !== null &&
     priceWindowStartNanos < windowEndNanos &&
     lastBarNanos !== null &&
-    lastBarNanos + MINUTE_NANOS === windowEndNanos
+    lastBarNanos + MINUTE_NANOS === windowEndNanos &&
+    hasValidPriceWindowCoverage(observedBarCount, expectedBarCount, priceWindow['missingMinuteAt'])
 
-  if (!barClockValid || priceWindow === undefined) {
-    return {
-      ...UNAVAILABLE_TAPE_CONTEXT,
-      quoteBalance,
-      latestPrintVsQuote,
-    }
+  if (!barWindowValid) {
+    return { ...UNAVAILABLE_TAPE_CONTEXT, latestPrintVsQuote }
   }
 
   const returnsBps = asRecord(candidate['returnsBps'])
   const ret1 = finiteNumber(returnsBps?.['1'])
-  const ret5 = finiteNumber(returnsBps?.['5'])
-  const ret15 = finiteNumber(returnsBps?.['15'])
-  const ret30 = finiteNumber(returnsBps?.['30'])
-  const observedBarCount = nonNegativeInt(priceWindow['observedBarCount'])
-  const expectedBarCount = nonNegativeInt(priceWindow['expectedBarCount'])
-  const totalVolume = finiteNumber(priceWindow['totalVolume'])
-
   return {
-    mediumWindowPath: classifyExactWindowPath(ret30, ret15),
-    shortWindowPath: classifyExactWindowPath(ret5, ret1),
-    latestMoveVsVolatility: classifyLatestMoveVsVolatility(
+    thirtyToFifteenMinutePath: classifyExactWindowPath(finiteNumber(returnsBps?.['30']), finiteNumber(returnsBps?.['15'])),
+    fiveToOneMinutePath: classifyExactWindowPath(finiteNumber(returnsBps?.['5']), ret1),
+    latestOneMinuteMoveVsVolatility: classifyLatestOneMinuteMoveVsVolatility(
       ret1,
       finiteNumber(candidate['minuteLogReturnVolatilityBps']),
       observedBarCount,
     ),
-    priceRangeLocation: classifyPriceRangeLocation(
+    recentWindowRangeLocation: classifyPriceRangeLocation(
       input.lastClose,
       finiteNumber(priceWindow['rangeLow']),
       finiteNumber(priceWindow['rangeHigh']),
     ),
-    volumeParticipation: classifyVolumeParticipation(
+    fifteenMinuteVsPriorShareVolume: classifyFifteenMinuteShareVolume(
       finiteNumber(candidate['recent15mVolumeToPrior15m']),
       observedBarCount,
       expectedBarCount,
-      totalVolume,
+      finiteNumber(priceWindow['totalVolume']),
     ),
-    windowCoverage: classifyWindowCoverage(observedBarCount, expectedBarCount, priceWindow['missingMinuteAt']),
-    quoteBalance,
     latestPrintVsQuote,
   }
 }
