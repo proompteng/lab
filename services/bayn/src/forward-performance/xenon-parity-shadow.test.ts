@@ -559,11 +559,19 @@ describe('xenon-parity-shadow', () => {
     expect(entered?.entryPriceMicros).toBe(String(Math.round(series[mark]!.high * 1_000_000)))
     expect(entered?.entryPriceMicros).not.toBe(sample.entryPriceMicros)
     expect(entered?.shares).toBe(sample.shares)
+    const inLimitShift = sample.side === 'LONG' ? 1.0005 : 0.9995
+    const inLimitBars = series.map((bar, m) =>
+      m === mark ? { ...bar, open: bar.open * inLimitShift, high: Math.max(bar.high, bar.open * inLimitShift) } : bar,
+    )
+    const inLimitLeg = run(approvals, { ...bars, [sample.symbol]: inLimitBars }).v59ApprovalParity!.v59GatedTrajectoryLegs.find(
+      (leg) => leg.signalMinute === sample.signalMinute && leg.symbol === sample.symbol,
+    )
+    expect(inLimitLeg?.shares).toBe(sample.shares)
     const gap = series.map((bar, m) => (m === mark ? { ...bar, open: bar.open * 1.05, high: bar.high * 1.05 } : bar))
     const changed = run(approvals, { ...bars, [sample.symbol]: gap }).v59ApprovalParity!.v59GatedTrajectoryLegs.find(
       (leg) => leg.signalMinute === sample.signalMinute && leg.symbol === sample.symbol,
     )
-    expect(changed?.shares).toBe(sample.shares)
+    expect(changed).toBeUndefined()
     expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(withDelay)).entryFillRate).toBeNull()
     const missing = run(approvals, { ...bars, [sample.symbol]: series.map((bar, m) => (m === mark ? null : bar)) })
     expect(missing.v59ApprovalParity!.v59GatedCoverageGaps).toContain(`MISSING_ENTRY_BAR:${sample.symbol}:m${mark}`)
@@ -1129,11 +1137,11 @@ describe('xenon-parity-shadow', () => {
     expect(diversifiedSummary.cumulativeV59GatedTrajectoryNetPnlMicros).toBe('0')
     expect(diversifiedSummary.verdict).toBe('POSITIVE_INCREMENTAL_EDGE')
 
-    // Time-causality perturbation: mutating all bars strictly after m=1 cannot change m=1 planned entries.
+    // Time-causality perturbation: mutating all bars strictly after the m=1 entry open (m > 2) cannot change m=1 entries.
     const perturbedBars: Record<string, XenonMinuteBar[]> = {}
     for (const [sym, series] of Object.entries(bars)) {
       perturbedBars[sym] = series.map((bar, m) =>
-        m > 1
+        m > 2
           ? {
               open: bar.open * 1.5,
               high: bar.high * 1.5,
@@ -2891,6 +2899,7 @@ describe('paired v59 attribution validity regressions', () => {
     const makeDelayedLossBars = (
       extraDropFactor: number,
       loserDropFactor: number,
+      approvedGainFactor = 0,
     ): Record<string, XenonMinuteBar[]> => {
       const copy: Record<string, XenonMinuteBar[]> = {}
       const approvedBySym = new Map<string, XenonTheoreticalLeg>()
@@ -2911,6 +2920,22 @@ describe('paired v59 attribution validity regressions', () => {
             const factor = appLeg.side === 'LONG' ? 1 + extraDropFactor : 1 - extraDropFactor
             const px = b.open * factor
             return { open: px, high: Math.max(b.high, px), low: Math.min(b.low, px), close: b.close, volume: b.volume }
+          }
+          if (
+            appLeg !== undefined &&
+            loseLeg === undefined &&
+            approvedGainFactor > 0 &&
+            m >= appLeg.entryMinute + 2 &&
+            m <= appLeg.exitMinute
+          ) {
+            const factor = appLeg.side === 'LONG' ? 1 + approvedGainFactor : 1 - approvedGainFactor
+            return {
+              open: b.open * factor,
+              high: b.high * factor,
+              low: b.low * factor,
+              close: b.close * factor,
+              volume: b.volume,
+            }
           }
           if (loseLeg !== undefined && m >= 35 && m <= 65) {
             const factor = loseLeg.side === 'LONG' ? 1 - loserDropFactor : 1 + loserDropFactor
@@ -2947,7 +2972,7 @@ describe('paired v59 attribution validity regressions', () => {
     }
 
     // The gated gain survives removing the top symbol, but vanishes without the best day.
-    const smallBars = makeDelayedLossBars(0.002, 0)
+    const smallBars = makeDelayedLossBars(0.002, 0, 0.002)
     const bigBars = makeDelayedLossBars(0, 0.05)
     const outlierReceipts = dates.map((d, i) =>
       runSim(d, i === 4 ? bigBars : smallBars, {
@@ -3901,5 +3926,92 @@ describe('decoupled execution feed, scoped decision checks, and gap attribution'
       { symbol: 'SMH', count: 2 },
       { symbol: 'QQQ', count: 1 },
     ])
+  })
+
+  test('never fills pending LONG or SHORT entries beyond entryLimitPriceMicros and caps adverse slippage at limit', () => {
+    const history = makeFlatHistory()
+    const baseInput = {
+      sessionDate: '2026-12-23',
+      sessionOpenAt: '2026-12-23T14:30:00.000Z',
+      totalMinutes: 390 as const,
+      openingEquityMicros: '93005280000',
+      priorHistory: { ...history, histCloses: history.histCloses.map((row, d) => row.map((p) => p + d * 0.1)) },
+      minuteBarsBySymbol: makeSyntheticBars(390),
+      feeBpsPerSide: 0,
+      slippageBps: 0,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      liveLegs: [],
+    }
+    const baseline = Result.getOrThrow(simulateXenonParityShadow(baseInput))
+    const sampleLong = baseline.theoreticalLegs.find((l) => l.side === 'LONG' && l.signalMinute === 1)
+    expect(sampleLong).toBeDefined()
+    const entryM = sampleLong!.entryMinute
+    const sym = sampleLong!.symbol
+
+    // Gap entry bar open +30bp above signal close (exceeds 10bp entry limit): must NOT fill.
+    const gappedLongBars = {
+      ...baseInput.minuteBarsBySymbol,
+      [sym]: baseInput.minuteBarsBySymbol[sym]!.map((b, m) =>
+        m === entryM ? { ...b, open: b.open * 1.003, high: Math.max(b.high, b.open * 1.004) } : b,
+      ),
+    }
+    const gappedLong = Result.getOrThrow(
+      simulateXenonParityShadow({ ...baseInput, minuteBarsBySymbol: gappedLongBars }),
+    )
+    expect(gappedLong.theoreticalLegs.find((l) => l.symbol === sym && l.signalMinute === 1)).toBeUndefined()
+
+    // Short limit breach: gap entry bar open -30bp below signal close (below 10bp short limit): must NOT fill.
+    const shortHistory = { ...history, histCloses: history.histCloses.map((row, d) => row.map((p) => p - d * 0.1)) }
+    const shortBars = Object.fromEntries(
+      v52CandidateSymbols.map((symbol, i) => {
+        const prevClose = 100 + i * 2 + (19 % 3) * 0.1
+        const drift = symbol === 'QQQ' ? -0.004 : ['NVDA', 'AMD', 'SMH', 'AVGO'].includes(symbol) ? -0.012 : -0.002
+        return [
+          symbol,
+          Array.from({ length: 390 }, (_, m) => {
+            const open = m === 0 ? prevClose * (1 + drift) : prevClose * (1 + drift - m * 0.00002)
+            const close = open * (m < 120 ? 0.9997 : 1.0001)
+            return { open, high: Math.max(open, close) * 1.0005, low: Math.min(open, close) * 0.9995, close, volume: 10_000 }
+          }),
+        ]
+      }),
+    )
+    const shortBase = Result.getOrThrow(
+      simulateXenonParityShadow({ ...baseInput, priorHistory: shortHistory, minuteBarsBySymbol: shortBars }),
+    )
+    const sampleShort = shortBase.theoreticalLegs.find((l) => l.side === 'SHORT' && l.signalMinute === 1)
+    expect(sampleShort).toBeDefined()
+    const shortSym = sampleShort!.symbol
+    const shortEntryM = sampleShort!.entryMinute
+    const gappedShortBars = {
+      ...shortBars,
+      [shortSym]: shortBars[shortSym]!.map((b, m) =>
+        m === shortEntryM ? { ...b, open: b.open * 0.997, low: Math.min(b.low, b.open * 0.996) } : b,
+      ),
+    }
+    const gappedShort = Result.getOrThrow(
+      simulateXenonParityShadow({ ...baseInput, priorHistory: shortHistory, minuteBarsBySymbol: gappedShortBars }),
+    )
+    expect(gappedShort.theoreticalLegs.find((l) => l.symbol === shortSym && l.signalMinute === 1)).toBeUndefined()
+
+    // Slippage cap: open sits 2bp inside the 10bp limit, slippageBps=20 would exceed limit, fill caps at limit.
+    const cappedSlip = Result.getOrThrow(simulateXenonParityShadow({ ...baseInput, slippageBps: 20 }))
+    const cappedLeg = cappedSlip.theoreticalLegs.find((l) => l.symbol === sym && l.signalMinute === 1)
+    expect(cappedLeg).toBeDefined()
+    const sigPrice = BigInt(cappedLeg!.signalPriceMicros!)
+    const maxExpectedLong = (sigPrice * 10_010n) / 10_000n
+    expect(BigInt(cappedLeg!.entryPriceMicros)).toBeLessThanOrEqual(maxExpectedLong)
+
+    // Inverted bracket: open gaps past protective stopPriceMicros (below stop for LONG): must NOT fill.
+    const stopGapLongBars = {
+      ...baseInput.minuteBarsBySymbol,
+      [sym]: baseInput.minuteBarsBySymbol[sym]!.map((b, m) =>
+        m === entryM ? { ...b, open: b.open * 0.95, low: b.open * 0.94 } : b,
+      ),
+    }
+    const stopGapLong = Result.getOrThrow(
+      simulateXenonParityShadow({ ...baseInput, minuteBarsBySymbol: stopGapLongBars }),
+    )
+    expect(stopGapLong.theoreticalLegs.find((l) => l.symbol === sym && l.signalMinute === 1)).toBeUndefined()
   })
 })

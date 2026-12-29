@@ -995,6 +995,7 @@ interface TrajectoryResult {
   readonly extendedLegCount: number
   readonly matureGivebackExitCount: number
   readonly p2ConcentrationDroppedCount: number
+  readonly missedEntryLimitCount: number
   readonly occupiedDecisionMinutes: ReadonlySet<number>
   readonly attemptedCandidateKeys: ReadonlySet<string>
   readonly rollingGateStats?: RollingGateTrajectoryStats
@@ -1090,6 +1091,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   let extendedLegCount = 0
   let matureGivebackExitCount = 0
   let p2ConcentrationDroppedCount = 0
+  let missedEntryLimitCount = 0
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
     coverageGaps.push('INCOMPLETE_PRIOR_HISTORY')
   }
@@ -1145,12 +1147,30 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           coverageGaps.push(`MISSING_ENTRY_BAR:${pending.order.symbol}:m${m}`)
           continue
         }
+        const isLong = pending.order.side === 'LONG'
+        const limitMicros = pending.order.bracketMicros.entryLimitPriceMicros
+        const stopMicros = pending.order.bracketMicros.stopPriceMicros
         const rawEntry = toMicros(bar.open)
-        const entryPriceMicros = applyAdverseSlippage(rawEntry, pending.order.side === 'LONG', input.slippageBps)
+        if ((isLong && rawEntry > limitMicros) || (!isLong && rawEntry < limitMicros)) {
+          missedEntryLimitCount += 1
+          continue
+        }
+        const slipped = applyAdverseSlippage(rawEntry, isLong, input.slippageBps)
+        const entryPriceMicros = isLong
+          ? slipped > limitMicros
+            ? limitMicros
+            : slipped
+          : slipped < limitMicros
+            ? limitMicros
+            : slipped
+        if ((isLong && entryPriceMicros <= stopMicros) || (!isLong && entryPriceMicros >= stopMicros)) {
+          missedEntryLimitCount += 1
+          continue
+        }
         openPositions.set(pending.order.symbol, {
           ...pending,
           entryPriceMicros,
-          stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
+          stopPriceMicros: stopMicros,
           peakCompletedCloseMicros: entryPriceMicros,
           exitDeadlineMinute: lastHoldBar(m, pending.order.maxHoldMinutes),
           winnerExtended: false,
@@ -1658,6 +1678,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     extendedLegCount,
     matureGivebackExitCount,
     p2ConcentrationDroppedCount,
+    missedEntryLimitCount,
     occupiedDecisionMinutes,
     attemptedCandidateKeys,
     ...(rollingOpportunityGatePolicy !== undefined

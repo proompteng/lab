@@ -357,15 +357,19 @@ def test_sequential_p2_basket_counts_as_one_basket() -> None:
     strong_bars: dict[str, dict[int, MinuteBar]] = {}
     for sym, bmap in last.bars_by_sym.items():
         nb: dict[int, MinuteBar] = {}
+        anchor = bmap[115].close
         for m, b in bmap.items():
-            # Strong intraday uptrend after morning wave exits (m=121) to clear max(30bp, 0.25*ATR10).
-            mult = 1.0 + 0.0015 * max(0, m - 115)
+            if m <= 115:
+                nb[m] = b
+                continue
+            # Smooth +7bp/min uptrend stays inside the 10bp entry limit while clearing max(30bp, 0.25*ATR10).
+            px = anchor * (1.0 + 0.0007 * (m - 115))
             nb[m] = MinuteBar(
-                open=b.open * mult,
-                high=b.high * mult * 1.0005,
-                low=b.low * mult * 0.9995,
-                close=b.close * mult,
-                vwap=b.vwap * mult,
+                open=px,
+                high=px * 1.0005,
+                low=px * 0.9995,
+                close=px,
+                vwap=px,
                 volume=50_000.0,
             )
         strong_bars[sym] = nb
@@ -567,3 +571,83 @@ def test_sharpe_float_noise_guard_on_zero_trade_days() -> None:
     )
     summary = summarize_result(res)
     assert summary["costGrid"]["3"]["sharpe"] == 0.0
+
+
+def test_1m_replay_rejects_next_open_beyond_order_limit() -> None:
+    sessions = _make_synthetic_sessions(30)
+    last = sessions[-1]
+    # Force a large +50bp jump from m=1 close to m=2 open (exceeding 10bp LONG limit) across all symbols.
+    gapped_bars: dict[str, dict[int, MinuteBar]] = {}
+    for sym, bmap in last.bars_by_sym.items():
+        nb: dict[int, MinuteBar] = {}
+        for m, b in bmap.items():
+            if m in (2, 3, 4):
+                mult = 1.005
+                nb[m] = MinuteBar(
+                    open=b.open * mult,
+                    high=b.high * mult,
+                    low=b.low * mult,
+                    close=b.close * mult,
+                    vwap=b.vwap * mult,
+                    volume=b.volume,
+                )
+            else:
+                nb[m] = b
+        gapped_bars[sym] = nb
+    s_test = [*sessions[:-1], XenonSessionData(last.date, last.total_minutes, gapped_bars)]
+    res = replay_joint_1m(
+        s_test,
+        ContenderSpec(id="LIMIT_TEST", description="test 1m limit", rolling_gate="retire_off"),
+        panel_name="SYNTH",
+        scored_dates=frozenset([last.date]),
+    )
+    assert res.binding_counts.get("missed_limit_1m_open", 0) >= 1
+    assert res.entry_fills < res.entry_attempts
+    for tr in res.trades:
+        sb = gapped_bars[tr.symbol][tr.signal_minute]
+        if tr.side == "LONG":
+            assert tr.entry_price <= sb.close * 1.0010 + 0.01
+        else:
+            assert tr.entry_price >= sb.close * 0.9990 - 0.01
+
+
+def test_confirmed_5date_control_ledger_metrics(tmp_path: Path) -> None:
+    import hashlib
+
+    from bayn_research.jev.joint_v59_replay import eval_bayn_confirmed_diagnostic
+
+    (tmp_path / "READY").write_text("ok\n", encoding="utf-8")
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "current").mkdir()
+    control_csv = (
+        "date,protocol,cycles,fills,gross_usd,charges_usd,requests,inference_estimate_usd,net_usd,turnover_usd\n"
+        "2026-12-21,3a89ed161395,2,0,0,0,3,0.000215439,-0.000215439,0\n"
+        "2026-12-22,fb57f34a40ef,383,0,0,0,148,0.010623543,-0.010623543,0\n"
+        "2026-12-23,73eb82de000d,322,19,671.52,2.39,17,0.001220604,669.128779396,229771.5\n"
+        "2026-12-24,f6b0f64f3302,35,9,-567.89,1.73,13,0.00093303,-569.62093303,167549.97\n"
+        "2026-12-28,f6b0f64f3302,59,33,513.06,3.68,28,0.002009301,509.377990699,355341.08\n"
+    )
+    (tmp_path / "control.csv").write_text(control_csv, encoding="utf-8")
+    (tmp_path / "scratch/bound-answers.json").write_text(
+        json.dumps([{"binding": "bound", "intent": True}, {"binding": "no-decision", "intent": False}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "decision.jsonl").write_text(
+        json.dumps({"bar": 1000, "sample": 2500, "dec": 3700}) + "\n", encoding="utf-8"
+    )
+    (tmp_path / "current/market.json").write_text(json.dumps([]), encoding="utf-8")
+    sums = []
+    for rel in ("control.csv", "scratch/bound-answers.json", "decision.jsonl", "current/market.json"):
+        digest = hashlib.sha256((tmp_path / rel).read_bytes()).hexdigest()
+        sums.append(f"{digest}  {rel}")
+    (tmp_path / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+    out = eval_bayn_confirmed_diagnostic(tmp_path)
+    assert out["eligibleSessions"] == 5
+    assert abs(out["total5dNetUsd"] - 608.874998083) < 1e-8
+    assert abs(out["reference3xMixedPerDayUsd"] - 365.3249988498) < 1e-8
+    assert out["currentProtocolSessions"] == 2
+    assert abs(out["currentProtocolAvgNetPerDayUsd"] - (-30.1214711655)) < 1e-6
+    assert out["currentProtocolMultipleValid"] is False
+    assert out["dec28JevBoundCount"] == 1
+    assert out["dec28JevUnboundCount"] == 1

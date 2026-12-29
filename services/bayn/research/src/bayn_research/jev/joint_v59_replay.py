@@ -117,6 +117,7 @@ DEFAULT_COMPOUND_VAULT = Path("/var/cache/agents-shared/bayn/jev-compound-v1")
 DEFAULT_HFT_VAULT = Path("/var/cache/agents-shared/bayn/jev-hft-pack-v1")
 DEFAULT_CURRENT_DIR = Path("/tmp/bayn-current")
 DEFAULT_SESSION_DIR = Path("/tmp/bayn-session")
+DEFAULT_CONFIRMED_DIR = Path("/tmp/bayn-confirmed")
 DEFAULT_OUT_JSON = Path("/tmp/joint-metrics.json")
 DEFAULT_OUT_MD = Path("/tmp/joint.md")
 DEFAULT_OUT_PER_DATE = Path("/tmp/joint-per-date.tsv")
@@ -129,6 +130,7 @@ ALL_PANELS: tuple[str, ...] = (
     "CHRON_HFT_5S_2026",
     "DIAG_DEC21_24_1S",
     "DIAG_DEC28_1S",
+    "DIAG_DEC28_CONFIRMED",
 )
 
 RollingGateKind = Literal["current", "retire_off", "strong_1x", "fixed_m180", "p2_single_leg", "custom"]
@@ -1718,7 +1720,10 @@ def replay_joint_1m(
                 drift_bps: float | None = None
                 quote_filled = False
                 wide_recovered = False
-                limit_px = _entry_limit_price(sig_b.close, o.side, rxe.HFT_ENTRY_LIMIT_OFFSET_BPS)
+                limit_offset_bps = (
+                    20.0 if spec.entry_execution == "unclamped_10bp_wide_20bp" else rxe.HFT_ENTRY_LIMIT_OFFSET_BPS
+                )
+                limit_px = _entry_limit_price(sig_b.close, o.side, limit_offset_bps)
                 if use_hft and is_scored:
                     entry_attempts += 1
                     anc = _hft_pre_submission_anchor(
@@ -1739,7 +1744,8 @@ def replay_joint_1m(
                         continue
                     limit_px, requested, _anchor_px, wide_recovered = anc
                 else:
-                    requested = int(o.notional_usd // sig_b.close)
+                    # Match xenon-parity-shadow.ts plannedShares: size whole shares at the entry limit.
+                    requested = int(o.notional_usd // limit_px) if limit_px > 0.0 else 0
                     if requested < 1:
                         if is_scored:
                             binding["min_notional"] += 1
@@ -1813,6 +1819,12 @@ def replay_joint_1m(
                 else:
                     if not use_hft and is_scored:
                         entry_attempts += 1
+                    # Enforce order limit on 1m next-open fills (never fill beyond limit_px).
+                    if (side_s > 0 and nb.open > limit_px) or (side_s < 0 and nb.open < limit_px):
+                        if is_scored:
+                            binding["missed_limit_1m_open"] += 1
+                        continue
+                    if not use_hft and is_scored:
                         entry_fills += 1
                     sh = requested
                     ent_px = nb.open
@@ -2252,8 +2264,6 @@ def eval_dec21_24_diagnostic(current_dir: Path) -> dict[str, Any]:
         "inferenceUsd": ESTIMATED_JEV_BILL_4D_USD,
         "actualNetUsd": round(total_net, 2),
         "actualNetPerDayUsd": round(total_net / 4.0, 2),
-        "target3xNetPerDayUsd": round(3.0 * total_net / 4.0, 2),
-        "target5xNetPerDayUsd": round(5.0 * total_net / 4.0, 2),
         "exBestWinnerNetUsd": round(total_net - max(d["actualGrossUsd"] for d in epl_details), 2),
         "perDateGrossUsd": {d: round(base_gross[d], 2) for d in dates},
         "epl50GrossUsd": round(sum(epl_gross.values()), 2),
@@ -2362,6 +2372,90 @@ def eval_dec28_diagnostic(session_dir: Path) -> dict[str, Any]:
     }
 
 
+def eval_bayn_confirmed_diagnostic(confirmed_dir: Path) -> dict[str, Any]:
+    """Parse verified 5-date control ledger and Dec 28 bound Jev answers from /tmp/bayn-confirmed."""
+    ready_path = confirmed_dir / "READY"
+    if not ready_path.is_file():
+        raise FileNotFoundError(f"Missing READY marker in {confirmed_dir}")
+    _verify_sha256sums(confirmed_dir)
+
+    control_rows: list[dict[str, Any]] = []
+    with (confirmed_dir / "control.csv").open(encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            control_rows.append(
+                {
+                    "date": row["date"],
+                    "protocol": row["protocol"],
+                    "cycles": int(row["cycles"]),
+                    "fills": int(row["fills"]),
+                    "grossUsd": float(row["gross_usd"]),
+                    "chargesUsd": float(row["charges_usd"]),
+                    "requests": int(row["requests"]),
+                    "inferenceEstimateUsd": float(row["inference_estimate_usd"]),
+                    "netUsd": float(row["net_usd"]),
+                    "turnoverUsd": float(row["turnover_usd"]),
+                }
+            )
+    n_days = len(control_rows)
+    total_net = sum(r["netUsd"] for r in control_rows)
+    avg_net = total_net / n_days if n_days else 0.0
+    curr_rows = [r for r in control_rows if r["protocol"] == "f6b0f64f3302"]
+    curr_total = sum(r["netUsd"] for r in curr_rows)
+    curr_avg = curr_total / len(curr_rows) if curr_rows else None
+
+    bound_answers = json.loads((confirmed_dir / "scratch/bound-answers.json").read_text(encoding="utf-8"))
+    bound_count = sum(1 for r in bound_answers if r.get("binding") == "bound")
+    unbound_count = sum(1 for r in bound_answers if r.get("binding") != "bound")
+    intent_count = sum(1 for r in bound_answers if r.get("intent") is True)
+
+    decision_rows = [
+        json.loads(line)
+        for line in (confirmed_dir / "decision.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    b2s = sorted(
+        r["sample"] - r["bar"] for r in decision_rows if r.get("sample") is not None and r.get("bar") is not None
+    )
+    s2d = sorted(
+        r["dec"] - r["sample"] for r in decision_rows if r.get("dec") is not None and r.get("sample") is not None
+    )
+
+    def _pct(vals: list[int], q: float) -> float | None:
+        if not vals:
+            return None
+        idx = min(len(vals) - 1, max(0, round(q * (len(vals) - 1))))
+        return round(float(vals[idx]), 1)
+
+    market_meta = json.loads((confirmed_dir / "current/market.json").read_text(encoding="utf-8"))
+    market_digests = {entry["file"]: entry["sha256"] for entry in market_meta}
+
+    return {
+        "panel": "DIAG_DEC28_CONFIRMED",
+        "diagnosticOnly": True,
+        "includedInPromotionGates": False,
+        "eligibleSessions": n_days,
+        "controlRows": control_rows,
+        "total5dNetUsd": round(total_net, 9),
+        "avg5dNetPerDayUsd": round(avg_net, 9),
+        "reference3xMixedPerDayUsd": round(3.0 * avg_net, 10) if avg_net > 0 else None,
+        "currentProtocol": "f6b0f64f3302",
+        "currentProtocolSessions": len(curr_rows),
+        "currentProtocolTotalNetUsd": round(curr_total, 9),
+        "currentProtocolAvgNetPerDayUsd": round(curr_avg, 9) if curr_avg is not None else None,
+        "currentProtocolMultipleValid": bool(curr_avg is not None and curr_avg > 0),
+        "dec28JevAnswersTotal": len(bound_answers),
+        "dec28JevBoundCount": bound_count,
+        "dec28JevUnboundCount": unbound_count,
+        "dec28IntentCount": intent_count,
+        "dec28DecisionRows": len(decision_rows),
+        "dec28BarToSampleMsP50": _pct(b2s, 0.5),
+        "dec28BarToSampleMsP95": _pct(b2s, 0.95),
+        "dec28SampleToDecisionMsP50": _pct(s2d, 0.5),
+        "dec28SampleToDecisionMsP95": _pct(s2d, 0.95),
+        "marketTapeDigests": market_digests,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Causality self-test & markdown report renderer
 # ---------------------------------------------------------------------------
@@ -2425,8 +2519,10 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             "`$4,000` daily loss, `$10,000` DD)."
         ),
         (
-            "- **3x Bar**: Dec 21-24 mixed-v59 PAPER observed `+$99.51` net / 4d = **`+$24.87/d`** "
-            "-> 3x = **`+$74.62/d`**. Never report multiples on nonpositive bases; use paired dollar delta."
+            "- **Verified 5-Date Control Ledger (diagnostic only, NOT unseen)**: Dec 21,22,23,24,28 total "
+            "**`$608.874998083`** (`$121.775/d` mixed-version avg, 3x reference **`$365.3249988498/d`**). "
+            "Current protocol `f6b0f64f3302` (Dec 24 & 28 only): **`-$30.12147/d`** "
+            "(ratio invalid on nonpositive base; use paired same-policy `B0` net delta)."
         ),
         f"- **Causality Self-Test**: `{'PASS' if report.get('causalityCheck', {}).get('passed') else 'FAIL'}`",
         "",
@@ -2504,6 +2600,21 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
                 f"Actual gross **`${d28['actualGrossUsd']:.2f}`** (flat.psv `${d28['flatReportedGrossUsd']:.2f}`). "
                 f"Stop-to-flat risk gap: **`{d28['minStopToFlatSec']:.2f}s`-`{d28['maxStopToFlatSec']:.2f}s`**. "
                 f"EPL50 quote trace delta gross: **`${d28['epl50DeltaGrossUsd']:+.2f}`**."
+            )
+        dc = report["diagnostics"].get("DIAG_DEC28_CONFIRMED")
+        if dc:
+            lines.append(
+                f"- **Verified 5-Date Ledger & Dec 28 Bound Answers (`/tmp/bayn-confirmed`)**: "
+                f"`{dc['eligibleSessions']}` sessions net **`${dc['total5dNetUsd']:.9f}`** "
+                f"(`${dc['avg5dNetPerDayUsd']:.3f}/d`, 3x ref `${dc['reference3xMixedPerDayUsd']:.10f}/d`), "
+                f"current `{dc['currentProtocol']}` (`{dc['currentProtocolSessions']}`d): "
+                f"**`${dc['currentProtocolAvgNetPerDayUsd']:.5f}/d`** "
+                f"(multiple valid: `{dc['currentProtocolMultipleValid']}`). "
+                f"Dec 28 Jev answers: `{dc['dec28JevAnswersTotal']}` (`{dc['dec28JevBoundCount']}` bound, "
+                f"`{dc['dec28JevUnboundCount']}` unbound no-decision, `{dc['dec28IntentCount']}` intents); "
+                f"bar-to-sample p50/p95 `{dc['dec28BarToSampleMsP50']}/{dc['dec28BarToSampleMsP95']}` ms, "
+                f"sample-to-decision p50/p95 "
+                f"`{dc['dec28SampleToDecisionMsP50']}/{dc['dec28SampleToDecisionMsP95']}` ms."
             )
         lines.append("")
 
@@ -2693,6 +2804,7 @@ def run_joint_study(
     hft_vault: Path = DEFAULT_HFT_VAULT,
     current_dir: Path = DEFAULT_CURRENT_DIR,
     session_dir: Path = DEFAULT_SESSION_DIR,
+    confirmed_dir: Path = DEFAULT_CONFIRMED_DIR,
     hft_latency_ms: int = rxe.HFT_LATENCY_MS,
 ) -> tuple[dict[str, Any], list[JointReplayResult]]:
     digests = rxe.verify_vaults(compound_vault, hft_vault)
@@ -2708,6 +2820,8 @@ def run_joint_study(
         diagnostics["DIAG_DEC21_24_1S"] = eval_dec21_24_diagnostic(current_dir)
     if "DIAG_DEC28_1S" in want and session_dir.is_dir():
         diagnostics["DIAG_DEC28_1S"] = eval_dec28_diagnostic(session_dir)
+    if "DIAG_DEC28_CONFIRMED" in want and (confirmed_dir / "READY").is_file():
+        diagnostics["DIAG_DEC28_CONFIRMED"] = eval_bayn_confirmed_diagnostic(confirmed_dir)
 
     sip_5m_path = compound_vault / "sip-multiyear/alpaca_sip_5m_rth_exact62_20160104_20231229.tsv.gz"
     cal_5m_path = compound_vault / "sip-multiyear/calendar_2016_2023.json"
@@ -2856,6 +2970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--hft-vault", type=Path, default=DEFAULT_HFT_VAULT)
     parser.add_argument("--current-dir", type=Path, default=DEFAULT_CURRENT_DIR)
     parser.add_argument("--session-dir", type=Path, default=DEFAULT_SESSION_DIR)
+    parser.add_argument("--confirmed-dir", type=Path, default=DEFAULT_CONFIRMED_DIR)
     parser.add_argument("--hft-latency-ms", type=int, default=rxe.HFT_LATENCY_MS)
     parser.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     parser.add_argument("--out-md", type=Path, default=DEFAULT_OUT_MD)
@@ -2871,6 +2986,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hft_vault=args.hft_vault,
         current_dir=args.current_dir,
         session_dir=args.session_dir,
+        confirmed_dir=args.confirmed_dir,
         hft_latency_ms=args.hft_latency_ms,
     )
     json_bytes = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
