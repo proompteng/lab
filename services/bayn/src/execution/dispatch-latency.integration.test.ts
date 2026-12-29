@@ -551,19 +551,27 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         `.pipe(Effect.exit)
         expect(deleteAttempt._tag).toBe('Failure')
 
-        // Warm PL/pgSQL plan cache and catalog pages once before measuring EXPLAIN buffers
-        yield* sql`
-          SELECT
-            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
-            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
-        `
         const toastBeforeRead = yield* readToastBlocks(sql)
-        const explainDec = yield* sql<{ 'QUERY PLAN': string }>`
-          EXPLAIN (ANALYZE, BUFFERS)
-          SELECT
-            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
-            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
-        `
+        // Pin warm-up and EXPLAIN to one backend session so pool routing cannot invalidate the cache.
+        const explainDec = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const [warm] = yield* sql<{ pid: number }>`
+              SELECT
+                pg_backend_pid() AS pid,
+                paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
+                paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
+            `
+            const planRows = yield* sql<{ 'QUERY PLAN': string }>`
+              EXPLAIN (ANALYZE, BUFFERS)
+              SELECT
+                paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
+                paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
+            `
+            const [after] = yield* sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`
+            expect(after?.pid).toBe(warm?.pid)
+            return planRows
+          }),
+        )
         const explainText = explainDec.map((r) => r['QUERY PLAN']).join('\n')
         const hitMatch = /Buffers: shared hit=(\d+)/.exec(explainText)
         expect(hitMatch).not.toBeNull()
