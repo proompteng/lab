@@ -585,10 +585,10 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const quoteDisplayedSpreadBps =
       closeExecutionMarketData.displayedSpreadBps === undefined
         ? undefined
-        : symbols.reduce<bigint | undefined>((minSpread, symbol) => {
+        : symbols.reduce<bigint | undefined>((maxSpread, symbol) => {
             const spread = closeExecutionMarketData.displayedSpreadBps?.[symbol]
-            if (spread === undefined) return minSpread
-            return minSpread === undefined || spread < minSpread ? spread : minSpread
+            if (spread === undefined) return maxSpread
+            return maxSpread === undefined || spread > maxSpread ? spread : maxSpread
           }, undefined)
     const closeLimitSlippageBps = deriveClosingLimitSlippageBps({
       market: closingMarket,

@@ -1680,4 +1680,68 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
     expect(stub.message).toContain('ADVERSE_STUB_QUOTE')
     expect((stub as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
   })
+
+  test('V8 multi-symbol close uses the widest leg spread so a tight quote cannot bypass the wide-quote taper', async () => {
+    const policy = v8Policy()
+    const outsideCloseMs = Date.parse(at) + 60_000
+    const quotesBySymbol = new Map<string, { readonly bidPrice: number; readonly askPrice: number }>([
+      ['QQQ', { bidPrice: 675.52, askPrice: 675.66 }],
+      ['SMH', { bidPrice: 445.0, askPrice: 445.82 }],
+    ])
+    const multiMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeJevMarketTestSnapshot(
+            native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { QQQ: 0.02, SMH: 0.02 },
+            10,
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => {
+                const override = quotesBySymbol.get(quote.symbol)
+                return override === undefined ? quote : { ...quote, ...override }
+              }),
+            },
+            query,
+          ).snapshot
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const multiReconcile = currentUtcInstant.pipe(
+      Effect.map((observedAt) => {
+        const qqqFacts = makeHeldFacts(observedAt, 'QQQ', '46000000000', '675590000')
+        const smhFacts = makeHeldFacts(observedAt, 'SMH', '64000000000', '445410000')
+        return withBrokerCut(qqqFacts, {
+          ...qqqFacts.brokerState,
+          positions: [...qqqFacts.brokerState.positions, ...smhFacts.brokerState.positions],
+        })
+      }),
+    )
+
+    const result = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: multiMarket },
+          reconcile: multiReconcile,
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+
+    expect(result.document.closeLimitSlippageBps).toBe(5)
+    const bySymbol = new Map(
+      result.document.targetPlan.intentTargets.map((target, index) => [
+        target.symbol,
+        result.document.deltaRisk[index]?.limitPriceMicros,
+      ]),
+    )
+    expect(bySymbol.size).toBe(2)
+    expect(bySymbol.get('QQQ')).toBe('675190000')
+    expect(bySymbol.get('SMH')).toBe('444780000')
+  })
 })
