@@ -4742,28 +4742,19 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     expect(twoFillPages.orderByIdCalls).toBe(2)
   })
 
-  test('prefetchAsset deduplicates ExecutionAuthorization reads, expires after 10s, skips errors, and leaves EntryEligibility/fresh live', async () => {
+  test('makeProjectedBrokerRead always delegates assetBySymbol live without caching stale authorization', async () => {
     const source = fixture()
     let freshCalls = 0
-    let failNext = false
+    let tradable = true
     const authPurposes: AssetReadPurpose[] = []
     const observedAt = '2026-12-28T18:32:00.000Z'
     const baseRead: BrokerReadShape = {
       ...source.read,
       assetBySymbol: (symbol, purpose) =>
-        Effect.gen(function* () {
+        Effect.sync(() => {
           freshCalls += 1
           authPurposes.push(purpose)
-          if (failNext) {
-            failNext = false
-            return yield* new BrokerReadError({
-              kind: BrokerReadErrorKind.Server,
-              operation: 'asset-by-symbol',
-              retryable: true,
-              message: 'transient asset error',
-            })
-          }
-          const asset = brokerAssetFixture(symbol, observedAt)
+          const asset = { ...brokerAssetFixture(symbol, observedAt), tradable }
           return {
             value: asset,
             evidence: {
@@ -4787,40 +4778,22 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(observedAt))
         const projected = yield* makeProjectedBrokerRead(baseRead)
-        const prefetch = projected.projection?.prefetchAsset
-        if (prefetch === undefined) throw new Error('Expected prefetchAsset')
 
-        // Prefetch + ExecutionAuthorization share one upstream call.
-        yield* prefetch('NVDA')
         const first = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
-        const second = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
-        expect(first.value.symbol).toBe('NVDA')
-        expect(second.evidence.requestId).toBe(first.evidence.requestId)
-        expect(freshCalls).toBe(1)
+        expect(first.value.tradable).toBe(true)
 
-        // EntryEligibility and projection.fresh bypass the ExecutionAuthorization cache.
+        tradable = false
+        const second = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
+        expect(second.value.tradable).toBe(false)
+        expect(second.evidence.requestId).not.toBe(first.evidence.requestId)
+
         yield* projected.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
         yield* projected.projection!.fresh.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
-        expect(freshCalls).toBe(3)
-
-        // TTL expiry at 10s forces a fresh ExecutionAuthorization read.
-        yield* TestClock.adjust(10_000)
-        const afterExpiry = yield* projected.assetBySymbol('NVDA', AssetReadPurpose.ExecutionAuthorization)
-        expect(afterExpiry.evidence.requestId).not.toBe(first.evidence.requestId)
         expect(freshCalls).toBe(4)
-
-        // Failed prefetch is never cached; next read retries fresh and succeeds.
-        failNext = true
-        yield* prefetch('TSLA')
-        const afterRetry = yield* projected.assetBySymbol('TSLA', AssetReadPurpose.ExecutionAuthorization)
-        expect(afterRetry.value.symbol).toBe('TSLA')
-        expect(freshCalls).toBe(6)
         expect(authPurposes).toEqual([
           AssetReadPurpose.ExecutionAuthorization,
+          AssetReadPurpose.ExecutionAuthorization,
           AssetReadPurpose.EntryEligibility,
-          AssetReadPurpose.ExecutionAuthorization,
-          AssetReadPurpose.ExecutionAuthorization,
-          AssetReadPurpose.ExecutionAuthorization,
           AssetReadPurpose.ExecutionAuthorization,
         ])
       }).pipe(Effect.provideService(BrokerObservations, fakeObservations), Effect.provide(TestClock.layer())),

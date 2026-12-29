@@ -118,7 +118,7 @@ const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<
 )
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
-  ownedSnapshotFlag.has(snapshot)
+  isFrozenEvidence(snapshot) && ownedSnapshotFlag.has(snapshot)
 
 /** Read side-channel completed 5s CKS OFI & trade buckets captured with a live streaming snapshot. */
 export const hftOfiBucketsForSnapshot = (
