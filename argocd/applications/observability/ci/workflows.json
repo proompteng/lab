@@ -119,6 +119,10 @@
       "pattern": "^fast-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
+      "id": "daily-scorecard-tests",
+      "pattern": "^daily-scorecard-tests(?: \\(.*\\))?$"
+    },
+    {
       "id": "formal-verification",
       "pattern": "^formal-verification(?: \\(.*\\))?(?: /.*)?$"
     },

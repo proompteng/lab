@@ -1029,7 +1029,17 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
   const onlyPaths: unknown = Bun.YAML.parse(text(property(inputs, 'only-paths')))
   if (!Array.isArray(onlyPaths)) throw new Error('Missing Bayn fast path allowlist')
-  const outputNames = ['fast', 'full', 'ledger', 'pr_checks', 'postgres', 'archive', 'formal', 'gepa']
+  const outputNames = [
+    'fast',
+    'full',
+    'ledger',
+    'daily_scorecard',
+    'pr_checks',
+    'postgres',
+    'archive',
+    'formal',
+    'gepa',
+  ]
   const selected = (paths: string[], event = 'pull_request', head = lock, baseSha = '') => {
     const useRange = event === 'pull_request' || (event === 'push' && baseSha !== '')
     const outputs = useRange
@@ -1062,7 +1072,18 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     expect(selected(paths)).toEqual(['fast'])
   for (const event of ['merge_group', 'workflow_dispatch', 'push']) expect(selected([tool], event)).toEqual(complete)
 
-  // Manifest-only changes skip trading-only replay/ledger/formal suites on scoped pushes.
+  // Daily-scorecard and manifest-only changes skip trading-only replay/ledger/formal suites on scoped pushes.
+  const scorecardServer = 'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts'
+  const scorecardManifest = 'argocd/applications/bayn/daily-scorecard-worker.yaml'
+  const clickhouseIngressManifest = 'argocd/applications/torghut/clickhouse/bayn-daily-scorecard-networkpolicy.yaml'
+  expect(selected([scorecardServer])).toEqual(['daily_scorecard', 'pr_checks'])
+  expect(selected([scorecardServer, scorecardManifest])).toEqual(['daily_scorecard', 'pr_checks'])
+  expect(selected([scorecardServer, scorecardManifest], 'push', lock, verifiedBase)).toEqual([
+    'daily_scorecard',
+    'pr_checks',
+  ])
+  expect(selected([scorecardManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
+  expect(selected([clickhouseIngressManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
   const workerManifest = 'argocd/applications/bayn/research-worker.yaml'
   expect(selected([workerManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
   expect(selected(['services/bayn/src/execution/controller.ts'], 'push', lock, verifiedBase)).toEqual([
@@ -1185,6 +1206,8 @@ test('the Bayn release gate permits a skipped ledger only when the PR selector d
     FULL_RELEVANT: 'true',
     FAST_RELEVANT: 'false',
     FAST_RESULT: 'skipped',
+    DAILY_SCORECARD_RELEVANT: 'false',
+    DAILY_SCORECARD_RESULT: 'skipped',
     PR_CHECKS_RELEVANT: 'true',
     PR_CHECKS_RESULT: 'success',
     POSTGRES_RELEVANT: 'true',

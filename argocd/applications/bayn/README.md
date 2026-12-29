@@ -38,25 +38,39 @@ Both `bayn` (`deployment.yaml`) and `bayn-execution-controller` (`execution-cont
 rules to `feature-flags/flipt-v2` in `networkpolicy.yaml` and `execution-controller-networkpolicy.yaml`. All `bayn_*`
 boolean flags default to `false` and fail closed to their disabled baseline if Flipt is unreachable.
 
-The retired counterfactual shadow worker (`bayn-intraday-shadow`) and its separate Restate services (`BaynDailySleeves`,
-`BaynIntradayShadow`, `BaynV4Shadow`) have been removed; candidate strategy and execution changes are gated directly
-through Flipt flags rather than parallel shadow deployments. The `bayn-research` image retains the read-only
-`dist/bayn-daily-scorecard.js` CLI for on-demand standby audits via `bayn-audit-ro-db`.
+`bayn-daily-scorecard` (`daily-scorecard-worker.yaml`) is the dedicated read-only `RestateDeployment` running
+`node dist/restate-daily-sleeves-server.js` from the `bayn-research` image alias selected by the Bayn Kargo Stage. It
+hosts only `BaynDailySleeves` (`BaynDailySleeves/daily`), self-scheduled weekdays at 20:20 `America/New_York` (with its
+existing 05:20 and 06:50 fee-refresh follow-ups), reading Paper Account #1 (`BAYN_AUDIT_ACCOUNT_ID`) from the
+TLS-verified `bayn-db` standby replica via SELECT-only `bayn_audit_ro` (`bayn-audit-ro-db`) and archived IEX quotes from
+`torghut-clickhouse` via `bayn-clickhouse-auth` (`BAYN_GAIN_CLICKHOUSE_*`). It verifies incoming Restate requests with
+`RESTATE_REQUEST_IDENTITY_KEYS`, sends traces to `bayn-telemetry` and errors to GlitchTip, and holds no Alpaca/broker
+credentials, no `bayn-db-app` secret, and no `bayn-egress-proxy` access. The `bayn-research` image also retains the
+read-only `dist/bayn-daily-scorecard.js` CLI for on-demand standby audits.
 
-Safe Restate retirement procedure for `bayn-intraday-shadow`:
+Paired least-privilege networking lives in `daily-scorecard-networkpolicy.yaml` (`bayn-daily-scorecard` egress and
+replica-only `bayn-db-daily-scorecard-ingress`) and
+`argocd/applications/torghut/clickhouse/bayn-daily-scorecard-networkpolicy.yaml` (ClickHouse TCP 8123 ingress). Because
+`argocd/applications/bayn` promotes via `kargo/bayn` while `argocd/applications/torghut/clickhouse` promotes via
+`kargo/torghut`, ensure the Torghut promotion also includes `torghut-clickhouse-bayn-daily-scorecard-ingress` so
+`positionGains` quote reads stay reachable after cutover.
+
+Safe Restate cutover from retired `bayn-intraday-shadow` (do **not** cancel, kill, or unregister `BaynDailySleeves`):
 
 1. Read-only inventory via Restate Admin API: list deployments matching `bayn-intraday-shadow`, active/scheduled/paused
    invocations for `BaynDailySleeves`, `BaynIntradayShadow`, and `BaynV4Shadow`, and any held VirtualObject locks.
-2. Promote the image cohort that omits `dist/restate-daily-sleeves-server.js` and allow Argo CD to prune
-   `RestateDeployment/bayn-intraday-shadow` so no new self-wakes are scheduled.
+2. Promote the `bayn` cohort that deploys `RestateDeployment/bayn-daily-scorecard` (`dist/restate-daily-sleeves-server.js`
+   hosting `BaynDailySleeves` only) and prunes `RestateDeployment/bayn-intraday-shadow`. Confirm `bayn-daily-scorecard`
+   is registered and healthy and that `POST /BaynDailySleeves/daily/status` preserves the existing schedule.
 3. On Restate 1.8.1, scheduled or paused calls for removed handlers can retain object locks. Cancel/kill only verified
-   invocations for `BaynDailySleeves`, `BaynIntradayShadow`, and `BaynV4Shadow` (never `BaynBrokerObservations`,
-   execution-controller handlers, `BaynJevRehearsal`, or `BaynResearchRun`) and confirm zero remaining invocations or
-   locks for those three services.
-4. Unregister the obsolete `bayn-intraday-shadow` deployment and the three retired service registrations in Restate
-   Admin once drained.
-5. Verify `bayn-db` (`bayn-audit-ro-db`), `torghut-clickhouse` (`bayn-clickhouse-auth`), `bayn-research`, and on-demand
-   `bayn-daily-scorecard` remain intact; archived historical receipts remain retained in object storage.
+   invocations for the two retired shadow services `BaynIntradayShadow` and `BaynV4Shadow` (**never** `BaynDailySleeves`,
+   `BaynBrokerObservations`, execution-controller handlers, `BaynJevRehearsal`, or `BaynResearchRun`) and confirm zero
+   remaining invocations or locks for those two shadow services.
+4. Unregister only the obsolete `bayn-intraday-shadow` deployment and the two retired shadow service registrations
+   (`BaynIntradayShadow`, `BaynV4Shadow`) in Restate Admin once drained.
+5. Verify `BaynDailySleeves/daily`, `bayn-db` (`bayn-audit-ro-db` replica-only), `torghut-clickhouse`
+   (`bayn-clickhouse-auth`), `bayn-research`, and on-demand `bayn-daily-scorecard` CLI remain intact; archived
+   historical receipts remain retained in object storage.
 
 ## Streaming broker delivery
 

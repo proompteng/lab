@@ -35,6 +35,8 @@ resources:
   - bayn-research-writer-db-sealedsecret.yaml
   - bayn-research-authority-sealedsecret.yaml
   - research-worker.yaml
+  - daily-scorecard-worker.yaml
+  - daily-scorecard-networkpolicy.yaml
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml
   - research-writer-networkpolicy.yaml

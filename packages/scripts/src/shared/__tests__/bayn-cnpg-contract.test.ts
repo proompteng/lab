@@ -153,6 +153,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     'argocd/applications/bayn/execution-controller.yaml',
     'argocd/applications/bayn/execution-activation.yaml',
     'argocd/applications/bayn/research-worker.yaml',
+    'argocd/applications/bayn/daily-scorecard-worker.yaml',
     'argocd/applications/bayn/broker-feed.yaml',
   ]) {
     expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
