@@ -174,7 +174,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     }
   })
 
-  test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with both defaulting false', () => {
+  test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with both enabled for V60 PAPER', () => {
     const raw = Bun.YAML.parse(readFileSync(featuresYamlUrl, 'utf8'))
     const decoded = decodeFliptFeaturesDocument(raw)
     expect(Result.isSuccess(decoded)).toBe(true)
@@ -198,7 +198,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       expect(flag.type, `${flag.key} must have type BOOLEAN_FLAG_TYPE`).toBe('BOOLEAN_FLAG_TYPE')
       expect(flag.name.trim().length, `${flag.key} must have a non-empty name`).toBeGreaterThan(0)
       expect(flag.description.trim().length, `${flag.key} must have a non-empty description`).toBeGreaterThan(0)
-      expect(flag.enabled, `${flag.key} must default to false until reviewed rollout`).toBe(false)
+      expect(flag.enabled, `${flag.key} must be enabled for the reviewed V60 PAPER rollout`).toBe(true)
     }
   })
 
