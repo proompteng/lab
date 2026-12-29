@@ -1,6 +1,7 @@
 import { Clock, Context, Effect, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
+import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
 import { Sha256Schema, UtcInstantSchema } from '../schemas'
 import { utcInstantFromEpochMillis } from '../time'
 import {
@@ -106,14 +107,14 @@ export const executeJevInferenceWork = (jobId: string, controller?: JevInference
     const job = claimed?.job ?? (yield* work.read(jobId))
     if (job === null) return null
     const batches = yield* JevBatchStore
+    const featureFlags = yield* readBaynFeatureFlagsSnapshot
     const evidence =
       claimed === null
         ? yield* batches.finish(job.batchId)
-        : yield* evaluateAdmittedJevBatch(
-            claimed.admission,
-            claimed.completionSource,
-            job.admissionDeadlineAt === undefined ? {} : { admissionDeadlineAt: job.admissionDeadlineAt },
-          )
+        : yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource, {
+            ...(job.admissionDeadlineAt === undefined ? {} : { admissionDeadlineAt: job.admissionDeadlineAt }),
+            featureFlags,
+          })
     const identity = {
       schemaVersion: 'bayn.jev-inference-completion.v1' as const,
       jobId: job.jobId,

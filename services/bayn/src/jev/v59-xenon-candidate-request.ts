@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { type BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
@@ -14,12 +15,26 @@ import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { usesXenonVetoes } from './protocol-schema'
+import {
+  bucketTapeContinuity,
+  renderV59ContextV2CandidateRequest,
+  v59ContextV2Policy,
+  type V59ContextV2TapeContinuity,
+} from './v59-context-v2'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
 import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
 
+const V59ContextV2WindowMetadataSchema = Schema.Struct({
+  lookbackStartIndex: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  lookbackEndIndex: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  tapeContinuity: Schema.Literals(['COMPLETE_CONTINUOUS', 'MINOR_GAPS', 'SPARSE_GAPS']),
+})
+
 export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.xenon-v59-candidate-context.v1'),
+  contextVersion: Schema.optionalKey(Schema.Literal('v2')),
+  v2Window: Schema.optionalKey(V59ContextV2WindowMetadataSchema),
   tag: Schema.Literals(V59_XENON_ORDER_TAGS),
   side: Schema.Literals(['LONG', 'SHORT']),
   stopBps: Schema.Finite.check(Schema.isGreaterThan(0)),
@@ -65,16 +80,91 @@ export interface BuiltV59XenonCandidateRequest {
   readonly policyHash: string
 }
 
-// Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
+// Pure read-time memoization caches keyed ONLY by already-frozen EntryInferenceMaterial objects.
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+const frozenBuiltV59V2Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+
+const resolveContextV2Window = (
+  context: XenonV59CandidateNumericalContext,
+  bars: readonly VisualBar[],
+): Result.Result<
+  {
+    readonly lookbackStartIndex: number
+    readonly lookbackEndIndex: number
+    readonly tapeContinuity: V59ContextV2TapeContinuity
+  },
+  JevContractError
+> => {
+  if (context.v2Window !== undefined) {
+    const { lookbackStartIndex, lookbackEndIndex, tapeContinuity } = context.v2Window
+    if (lookbackStartIndex > lookbackEndIndex || lookbackEndIndex >= bars.length) {
+      return Result.fail(new JevContractError({ message: 'Xenon v59 v2Window indices are out of bounds' }))
+    }
+    return Result.succeed({ lookbackStartIndex, lookbackEndIndex, tapeContinuity })
+  }
+  const barMinutes = bars.map((bar) => context.signalMinute - bar.minuteBeforeWindowEnd + 1)
+  if (
+    barMinutes.some(
+      (minute, idx) =>
+        !Number.isInteger(minute) ||
+        minute < 0 ||
+        minute > context.signalMinute ||
+        (idx > 0 && minute <= barMinutes[idx - 1]!),
+    )
+  ) {
+    return Result.fail(
+      new JevContractError({ message: 'Xenon v59 v2 bars must have strictly increasing valid session minutes' }),
+    )
+  }
+  const calendarWindowStartMinute = Math.max(
+    0,
+    context.signalMinute - v59ContextV2Policy.visibleWindowCalendarMinutes + 1,
+  )
+  const expectedVisibleBars = context.signalMinute - calendarWindowStartMinute + 1
+  const missingVisibleBars = Math.max(0, expectedVisibleBars - bars.length)
+  const effectiveLookbackStartMinute = Math.max(context.lookbackStartMinute, calendarWindowStartMinute)
+  const lookbackStartIndex = barMinutes.findIndex((minute) => minute >= effectiveLookbackStartMinute)
+  if (lookbackStartIndex < 0) {
+    return Result.fail(new JevContractError({ message: 'Xenon v59 v2 window does not cover lookbackStartMinute' }))
+  }
+  let lookbackEndIndex = bars.length - 1
+  for (let i = bars.length - 1; i >= lookbackStartIndex; i--) {
+    if (barMinutes[i]! <= context.lookbackEndMinute) {
+      lookbackEndIndex = i
+      break
+    }
+  }
+  const expectedLookbackBars = context.signalMinute - effectiveLookbackStartMinute + 1
+  const presentLookbackBars = bars.length - lookbackStartIndex
+  const missingLookbackBars = Math.max(0, expectedLookbackBars - presentLookbackBars)
+  return Result.succeed({
+    lookbackStartIndex,
+    lookbackEndIndex,
+    tapeContinuity: bucketTapeContinuity(
+      missingLookbackBars,
+      expectedLookbackBars,
+      missingVisibleBars,
+      expectedVisibleBars,
+    ),
+  })
+}
 
 const extractXenonChartParameters = (
   input: EntryInferenceMaterial,
+  useContextV2 = false,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
+    readonly useV2: boolean
+    readonly visibleBars: readonly VisualBar[]
+    readonly priorBars: readonly VisualBar[]
     readonly bars: readonly VisualBar[]
     readonly chartInput: XenonCandidateChartInput
+    readonly v2Window?: {
+      readonly lookbackStartIndex: number
+      readonly lookbackEndIndex: number
+      readonly tapeContinuity: V59ContextV2TapeContinuity
+    }
   },
   JevContractError
 > =>
@@ -116,16 +206,20 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
       )
     }
-    const windowStartMinute = context.signalMinute - bars.length + 1
-    if (context.lookbackStartMinute < windowStartMinute) {
+    const useV2 = useContextV2 || context.contextVersion === 'v2'
+    const v2Window = useV2 ? yield* resolveContextV2Window(context, bars) : undefined
+    const windowStartMinute = useV2
+      ? context.signalMinute - bars[0]!.minuteBeforeWindowEnd + 1
+      : context.signalMinute - bars.length + 1
+    if (!useV2 && context.lookbackStartMinute < windowStartMinute) {
       return yield* Result.fail(
         new JevContractError({
           message: 'Xenon v59 chart window does not cover signal lookbackStartMinute',
         }),
       )
     }
-    const lookbackStartIndex = context.lookbackStartMinute - windowStartMinute
-    const lookbackEndIndex = context.lookbackEndMinute - windowStartMinute
+    const lookbackStartIndex = v2Window?.lookbackStartIndex ?? context.lookbackStartMinute - windowStartMinute
+    const lookbackEndIndex = v2Window?.lookbackEndIndex ?? context.lookbackEndMinute - windowStartMinute
     const referencePrice = Number(context.entryPriceMicros) / 1_000_000
     const stopPrice = Number(context.stopPriceMicros) / 1_000_000
     const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)
@@ -137,9 +231,10 @@ const extractXenonChartParameters = (
       return yield* Result.fail(
         new JevContractError({ message: 'Xenon opening history does not match the entry policy' }),
       )
+    const firstBarOffset = useV2 ? bars[0]!.minuteBeforeWindowEnd : bars.length
     const prior =
       history?.map(([minutes, open, high, low, close, volume]) => ({
-        minuteBeforeWindowEnd: bars.length + minutes + 1,
+        minuteBeforeWindowEnd: firstBarOffset + minutes + 1,
         open,
         high,
         low,
@@ -156,6 +251,9 @@ const extractXenonChartParameters = (
       return yield* Result.fail(new JevContractError({ message: 'Discontinuous Xenon opening chart' }))
     return {
       context,
+      useV2,
+      visibleBars: bars,
+      priorBars: prior,
       bars: prior.length === 0 ? bars : [...prior, ...bars],
       chartInput: {
         referencePrice,
@@ -167,6 +265,7 @@ const extractXenonChartParameters = (
         lookbackEndIndex: prior.length + lookbackEndIndex,
         favorableExcursionPrice,
       },
+      ...(v2Window === undefined ? {} : { v2Window }),
     }
   })
 
@@ -174,11 +273,16 @@ const extractXenonChartParameters = (
  * Concurrently renders and caches `XENON_CANDIDATE` PNGs for a batch of v59 inputs.
  * Malformed or non-v59 entries are skipped so callers continue to enforce fail-closed validation.
  */
-export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
+export const prewarmV59XenonChartBatch = (
+  inputs: readonly unknown[],
+  options?: { readonly featureFlags?: BaynFeatureFlags },
+) => {
+  const useV2Flag = options?.featureFlags?.xenonV59ContextChartV2 === true
   const entries: { readonly bars: readonly VisualBar[]; readonly input: XenonCandidateChartInput }[] = []
   for (const raw of inputs) {
     if (typeof raw !== 'object' || raw === null) continue
-    if (isFrozenEvidence(raw) && frozenBuiltV59Requests.has(raw)) continue
+    if (isFrozenEvidence(raw) && (useV2Flag ? frozenBuiltV59V2Requests.has(raw) : frozenBuiltV59Requests.has(raw)))
+      continue
     const candidate = raw as EntryInferenceMaterial
     if (
       candidate.protocol === undefined ||
@@ -187,8 +291,8 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
       !Array.isArray(candidate.chartSource.bars)
     )
       continue
-    const extracted = extractXenonChartParameters(candidate)
-    if (Result.isFailure(extracted)) continue
+    const extracted = extractXenonChartParameters(candidate, useV2Flag)
+    if (Result.isFailure(extracted) || extracted.success.useV2) continue
     entries.push({ bars: extracted.success.bars, input: extracted.success.chartInput })
   }
   return prewarmXenonCandidateChartBatch(entries)
@@ -200,14 +304,40 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
  */
 export const buildV59XenonJevRequestFromEntryInput = (
   input: EntryInferenceMaterial,
+  options?: { readonly featureFlags?: BaynFeatureFlags },
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  const useV2Flag = options?.featureFlags?.xenonV59ContextChartV2 === true
   const frozen = isFrozenEvidence(input)
   if (frozen) {
-    const cached = frozenBuiltV59Requests.get(input)
+    const cached = useV2Flag ? frozenBuiltV59V2Requests.get(input) : frozenBuiltV59Requests.get(input)
     if (cached !== undefined) return Result.succeed(cached)
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput } = yield* extractXenonChartParameters(input)
+    const extracted = yield* extractXenonChartParameters(input, useV2Flag)
+    const { context, useV2, visibleBars, priorBars, bars, chartInput, v2Window } = extracted
+    if (useV2 && v2Window !== undefined) {
+      const renderedV2 = yield* renderV59ContextV2CandidateRequest({
+        features: context.featureInputs,
+        visibleBars,
+        priorBars,
+        visibleSessionVwap: context.visibleSessionVwap,
+        lookbackStartIndex: v2Window.lookbackStartIndex,
+        lookbackEndIndex: v2Window.lookbackEndIndex,
+        tapeContinuity: v2Window.tapeContinuity,
+      })
+      const result: BuiltV59XenonCandidateRequest = Object.freeze({
+        context,
+        jevRequest: renderedV2.request,
+        jevRequestHash: renderedV2.requestHash,
+        chartHash: renderedV2.chartHash,
+        policyHash: renderedV2.policyHash,
+      })
+      if (frozen) {
+        frozenBuiltV59V2Requests.set(input, result)
+        if (!useV2Flag) frozenBuiltV59Requests.set(input, result)
+      }
+      return result
+    }
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
     const prepared = yield* buildV59XenonJevRequestCompact({

@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { OrderSide, OrderType, TimeInForce } from '../execution/contracts'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { protectedEntryBuyPriceCeilings, protectedEntrySellPriceFloors } from '../strategy/runtime-decision'
 import {
   planXenonProtectiveBracket,
@@ -16,10 +17,8 @@ import { ShortLiquidityGateMode } from './short-liquidity-gate'
 import { TradeAnchoredEntrySide } from './trade-anchored-entry'
 import { xenonEntryFixture } from './xenon-entry.test-support'
 import {
-  compareXenonEntryExecutionShadow,
   evaluateXenonGraceAntiChaseGuard,
   fundXenonEntry,
-  v59MarketableTightEntryShadowCandidate,
   v59MarketableTightTradeAnchoredEntryPolicy,
 } from './xenon-orders'
 import { xenonEntryOrders } from './xenon-signals'
@@ -531,7 +530,7 @@ test('v59 L3 anti-chase grace guard enforces <= 25bp adverse drift fail-closed',
   expect(chasedGrace).toBeNull()
 })
 
-test('paired shadow comparator exposes unclamped tight-quote headroom without mutating control', () => {
+test('xenonTightQuoteUnclampedEntry feature flag enables unclamped tight-quote headroom while default remains clamped', () => {
   const { fundingObservation, signalObservation } = fixtureFunding(true, 1, 1000)
   const longOrder = Result.getOrThrow(xenonEntryOrders(signalObservation)).find((o) => o.side === 'LONG')!
   const symbol = longOrder.symbol
@@ -547,51 +546,40 @@ test('paired shadow comparator exposes unclamped tight-quote headroom without mu
     ),
   }
   const tightObservation = { ...fundingObservation, snapshot: tightSnapshot }
-  const first = Result.getOrThrow(
-    compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
-      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-    }),
-  )
-  const second = Result.getOrThrow(
-    compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
-      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-    }),
-  )
-  expect(first.comparison.contentHash).toBe(second.comparison.contentHash)
-  expect(first.comparison.grantsLiveCapitalAuthority).toBe(false)
-  expect(first.comparison.mode).toBe('shadow')
-  expect(first.comparison.candidatePolicyHash).toBe(v59MarketableTightEntryShadowCandidate.policyHash)
-  expect(first.comparison.controlAdmitted).toBe(true)
-  expect(first.comparison.candidateAdmitted).toBe(true)
-  // Control clamps 100.19 + 10bp down to pre-Jev ask 100.20; candidate preserves 100.20 + 10bp = 100.30.
-  expect(first.comparison.controlClampedToDisplayedQuote).toBe(true)
-  expect(first.comparison.candidateClampedToDisplayedQuote).toBe(false)
-  expect(first.comparison.controlEntryLimitMicros).toBe('100200000')
-  expect(first.comparison.candidateEntryLimitMicros).toBe('100300000')
-  expect(first.comparison.diverged).toBe(true)
-  expect(BigInt(first.comparison.limitHeadroomGainBpsMicros!)).toBeGreaterThan(9_000_000n)
-
-  // Standalone control fundXenonEntry must match comparison.control byte-for-byte.
-  const controlOnly = Result.getOrThrow(
+  const control = Result.getOrThrow(
     fundXenonEntry(tightObservation, longOrder, plentyOfShares, {
       executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     }),
   )
-  expect(first.control).toEqual(controlOnly)
+  const flagOff = Result.getOrThrow(
+    fundXenonEntry(tightObservation, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      featureFlags: resolveBaynFeatureFlagsOverride({ xenonTightQuoteUnclampedEntry: false }),
+    }),
+  )
+  const flagOn = Result.getOrThrow(
+    fundXenonEntry(tightObservation, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      featureFlags: resolveBaynFeatureFlagsOverride({ xenonTightQuoteUnclampedEntry: true }),
+    }),
+  )
+  expect(flagOff).toEqual(control)
+  expect(control).not.toBeNull()
+  expect(flagOn).not.toBeNull()
+  // Default clamps 100.19 + 10bp down to pre-Jev ask 100.20; flag enabled preserves 100.20 + 10bp = 100.30.
+  expect(control!.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(true)
+  expect(flagOn!.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
+  const controlLimit =
+    'maximumEntryPriceMicros' in control!.exitPlan.levels
+      ? control!.exitPlan.levels.maximumEntryPriceMicros
+      : control!.exitPlan.levels.minimumEntryPriceMicros
+  const flagOnLimit =
+    'maximumEntryPriceMicros' in flagOn!.exitPlan.levels
+      ? flagOn!.exitPlan.levels.maximumEntryPriceMicros
+      : flagOn!.exitPlan.levels.minimumEntryPriceMicros
+  expect(controlLimit).toBe('100200000')
+  expect(flagOnLimit).toBe('100300000')
   expect(v59MarketableTightTradeAnchoredEntryPolicy.clampTightQuoteToDisplayedTouch).toBe(false)
-
-  // Omitting options defaults to v59_bundle_l1_l2t10_l3_g2 and yields the identical comparison hash.
-  const omittedMode = Result.getOrThrow(compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares))
-  expect(omittedMode.comparison).toEqual(first.comparison)
-
-  // Explicitly passing v58_legacy fails closed instead of silently skipping the candidate policy.
-  const legacyMode = compareXenonEntryExecutionShadow(tightObservation, longOrder, plentyOfShares, {
-    executionParityMode: 'v58_legacy',
-  })
-  expect(Result.isFailure(legacyMode)).toBe(true)
-  if (Result.isFailure(legacyMode)) {
-    expect(legacyMode.failure.message).toContain('v59_bundle_l1_l2t10_l3_g2')
-  }
 })
 
 test('unclamped tight-quote candidate applies grace anti-chase guard to displayed touch reference', () => {

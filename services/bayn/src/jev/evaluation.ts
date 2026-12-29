@@ -1,6 +1,7 @@
 import { Clock, Context, Effect, Result } from 'effect'
 
 import type { OperationalError } from '../errors'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { prepareClaimedEntry } from './entry-inference'
 import {
@@ -27,16 +28,23 @@ export class JevEvaluationStore extends Context.Service<
   }
 >()('@proompteng/bayn/JevEvaluationStore') {}
 
-export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest; readonly claimedAt: string }) =>
+export const makeJevDispatch = (input: {
+  readonly request: JevEvaluationRequest
+  readonly claimedAt: string
+  readonly featureFlags?: BaynFeatureFlags
+}) =>
   Result.gen(function* () {
-    const { request, claimedAt } = input
-    const entry = yield* prepareClaimedEntry({
-      requestId: request.requestId,
-      input: request.request,
-      observedAt: request.observedAt,
-      expiresAt: request.expiresAt,
-      claimedAt,
-    })
+    const { request, claimedAt, featureFlags } = input
+    const entry = yield* prepareClaimedEntry(
+      {
+        requestId: request.requestId,
+        input: request.request,
+        observedAt: request.observedAt,
+        expiresAt: request.expiresAt,
+        claimedAt,
+      },
+      featureFlags === undefined ? undefined : { featureFlags },
+    )
     const detachedInput = entry.prepared.input
     const visualClaim = entry.visualClaim === null ? null : Object.freeze(entry.visualClaim)
     // Only the single-use dispatch can release the detached request and its verified chart.

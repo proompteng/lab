@@ -28,74 +28,20 @@ Only `bayn-research` sets `BAYN_JEV_REHEARSAL_ENABLED=true`. Check `POST /BaynJe
 on Restate ingress for the next scheduled time. During rollback disable the probe through GitOps first,
 verify it has drained and avoid restoring another owner within the same slot. An ambiguous result stays unverified.
 
-## Intraday shadow worker and scorecard
+## Feature flags and daily scorecard
 
-`bayn-intraday-shadow` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
-`bayn-research` image alias selected by the Bayn Kargo Stage. Bayn is strictly a pure intraday high-frequency quant
-system; standalone macro strategies, macro ETF sleeves (`F4`, `O1`, `Macro V3`), and macro broker credentials have been
-removed. The worker hosts:
+Bayn evaluates runtime strategy and execution-policy gates through the in-cluster Flipt v2 service
+(`http://feature-flags.feature-flags.svc.cluster.local:8013`) declared in
+[`argocd/applications/feature-flags/gitops/default/features.yaml`](../feature-flags/gitops/default/features.yaml).
+Both `bayn` (`deployment.yaml`) and `bayn-execution-controller` (`execution-controller.yaml`) configure
+`BAYN_FEATURE_FLAGS_*` with a 500 ms request timeout and 15 s cache TTL, paired with least-privilege TCP 8080 egress
+rules to `feature-flags/flipt-v2` in `networkpolicy.yaml` and `execution-controller-networkpolicy.yaml`. All 13 `bayn_*`
+boolean flags default to `false` and fail closed to their disabled baseline if Flipt is unreachable.
 
-- `BaynDailySleeves/daily` — self-scheduled weekdays at 20:20 `America/New_York` (after the SIP embargo) to run the
-  intraday scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
-  the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`).
-- `BaynIntradayShadow` — pure market-data intraday shadow evaluation (`iex`).
-- `BaynV4Shadow` — pure intraday Jev shadow evaluation.
-
-`bayn-intraday-shadow` uses the existing Alpaca data configuration and verifies incoming Restate requests using
-`RESTATE_REQUEST_IDENTITY_KEYS`. It does not mount `bayn-db-app`. The evening review reads archived IEX quotes
-from Torghut ClickHouse using `bayn-clickhouse-auth` through `BAYN_GAIN_CLICKHOUSE_*` for `positionGains`.
-The paired egress and ingress rules select only this worker and the default ClickHouse cluster on TCP 8123.
-That read adds no model calls or order submissions. Query current receipts and schedule state via the read-only shared
-handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
-
-The two retired daily sleeve receipt claims preserve historical evidence. Keep them unmounted with
-`Prune=false,Delete=false` and their original storage specifications. Restate owns current receipts.
-
-The recurring handler arms the following weekday before current-session work. Read an intraday result with
-`POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
-`latestScorecard.intraday` shows fills, net P&L, unallocated fees, sleeve totals and reconciliation evidence.
-`sip` compares each fill to the last consolidated quote strictly before it, at most two seconds old. Positive
-slippage is adverse. Check coverage, excess size and limit violations. This comparison has no qualification weight.
-
-The evening result is provisional. At 05:20 New York time, `refreshScorecard` reads the same session again
-to include posted fees. Opening equity plus the day's net must match `overnightCash.cashMicros` on a fresh,
-flat broker reconciliation. A missing or mismatched balance keeps the earlier result and allows one retry
-at 06:50. Check `scorecardRefresh.error` and `completedAt` in daily status. This read cannot submit orders.
-`alerts` retains execution failures and `extraCostSensitivity` shows the effect of one extra basis point per side.
-Later fees still require reconciliation.
-
-Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
-An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
-the revision matches. The handler arms the intraday shadows; read each object's status to verify its next run.
-
-### Intraday shadow results
-
-The same worker hosts `BaynIntradayShadow/iex` on its own schedule. It measures sector catch-up (`W92-06`),
-core catch-up (`W81-01`) and opening gaps with a conditional QQQ hedge (`W9-1`). The object uses the existing W10
-admission order and a separate unit of starting capital for each strategy. It reads market data only and never
-submits orders. The primary paper strategy runs independently.
-
-Use the two read-only handlers on Restate ingress.
-
-- POST `/BaynIntradayShadow/iex/status` with `{}` for the exchange session, next wake in Unix milliseconds, pending
-  decision, latest recorded day and any scheduler fault. Preparation starts 15 minutes before the regular open.
-- POST `/BaynIntradayShadow/iex/results` with `{"session":"YYYY-MM-DD"}` for that New York trading date.
-  A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
-  input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
-  check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
-  Turnover and modeled fees include every priced entry and exit leg, including open tickets; realized P&L
-  includes completed tickets only, and net and stress P&L remain unavailable while any ticket is open.
-
-The first check runs five seconds after the first regular minute closes. The worker records each opening minute
-through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible
-IEX ask for a buy or bid for a sale strictly after the decision, within ten seconds and before the close.
-A paired hedge requires both quotes. Displayed prices do not guarantee fills or depth. Scores use basis points
-of starting capital. Net subtracts one basis point per side from simulated P&L, with five and ten basis point
-round-trip stress cases. Open positions leave net unset.
-
-Twenty minutes after close, `comparison` reprices closed tickets against historical consolidated quotes at the
-same decision times and share quantities. Compare `iex` and `sip` only on the reported matched subset. Missing
-quotes remain visible. This comparison never changes forward tickets.
+The retired counterfactual shadow worker (`bayn-intraday-shadow`) and its separate shadow Restate services have been
+removed; candidate strategy and execution changes are gated directly through Flipt flags rather than parallel shadow
+deployments. The `bayn-research` image retains the read-only `dist/bayn-daily-scorecard.js` CLI for on-demand standby
+audits via `bayn-audit-ro-db`.
 
 ## Streaming broker delivery
 

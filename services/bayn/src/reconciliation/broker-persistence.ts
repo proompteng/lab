@@ -12,6 +12,7 @@ import {
   snapshotFailure,
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
+import { deriveSessionClosedRoundTrips } from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
 import { accountTradingDate } from '../time'
 
@@ -66,11 +67,17 @@ const makePassResult = (
     reconciliation: persisted.reconciliation,
     metrics: persisted.metrics,
   }
+  const sessionDate = accountTradingDate(decision.snapshot.reconciledAt)
   const sessionStoppedSides = deriveSessionStoppedSides({
     orders: decision.snapshot.orders,
     fills: decision.snapshot.fills,
-    sessionDate: accountTradingDate(decision.snapshot.reconciledAt),
+    sessionDate,
   })
+  const closedRoundTripsResult = deriveSessionClosedRoundTrips({
+    fills: decision.snapshot.fills,
+    sessionDate,
+  })
+  const sessionClosedRoundTrips = Result.isSuccess(closedRoundTripsResult) ? closedRoundTripsResult.success : []
   return {
     report,
     brokerState: {
@@ -86,6 +93,8 @@ const makePassResult = (
     riskContext: persisted.riskContext,
     protectionGroups,
     ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
+    ...(sessionClosedRoundTrips.length > 0 ? { sessionClosedRoundTrips } : {}),
+    ...(decision.snapshot.fills.length > 0 ? { sessionFills: decision.snapshot.fills } : {}),
   }
 }
 

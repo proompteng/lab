@@ -5,6 +5,7 @@ import {
   hasCompositeEntryProtocol,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { v59ContextV2PolicyHash } from './v59-context-v2'
 import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
@@ -548,8 +549,18 @@ const hashJevBatchQuestionSet = (
     if (
       requested.length > 0 &&
       requested.every((candidate) => usesXenonJevSystemOneFilter(candidate.request!.request.protocol))
-    )
-      return v59XenonJevPolicyHash
+    ) {
+      const usesContextV2 = requested.some((candidate) => {
+        const xenonCandidate = candidate.request!.request.numericalState['xenonCandidate']
+        return (
+          typeof xenonCandidate === 'object' &&
+          xenonCandidate !== null &&
+          'contextVersion' in xenonCandidate &&
+          (xenonCandidate as { readonly contextVersion?: unknown }).contextVersion === 'v2'
+        )
+      })
+      return usesContextV2 ? v59ContextV2PolicyHash : v59XenonJevPolicyHash
+    }
     const specifications = []
     for (const [index, candidate] of candidates.entries()) {
       if (candidate.request === undefined) continue

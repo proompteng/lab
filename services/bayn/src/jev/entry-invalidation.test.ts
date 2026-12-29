@@ -1,21 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
 import { decideJevEntry } from './decision'
 import {
-  compositeReversalDriftShadowCandidate,
+  compositeReversalDriftPolicy,
   evaluateJevEntryEvidenceDrift,
   isXenonMiddayContinuationPlan,
   JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
-  JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION,
   jevEligibleEntryBoundaryCrossed,
-  jevEntryEvidenceShadowCandidates,
   jevPendingEntryBoundaryCrossed,
   latestFreshTradeMicros,
-  v59EvidenceDriftP2ReversalShadowCandidate,
-  verifyJevEntryEvidenceShadowCandidate,
-  type JevEntryEvidenceShadowCandidate,
+  v59EvidenceDriftP2ReversalPolicy,
 } from './entry-invalidation'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { shortNativeEntryFixture } from './short-entry.test-support'
@@ -456,66 +451,26 @@ describe('spread-immune Jev entry evidence drift and thesis-reversal invalidatio
     )
   })
 
-  test('verifies registered opt-in shadow candidates and fails closed on tampering', () => {
-    expect(Object.keys(jevEntryEvidenceShadowCandidates).sort()).toEqual([
-      'jev-composite-reversal-drift.v1',
-      'jev-v59-evidence-drift-p2-reversal.v1',
-    ])
-    for (const candidate of [v59EvidenceDriftP2ReversalShadowCandidate, compositeReversalDriftShadowCandidate]) {
-      expect(candidate.schemaVersion).toBe(JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION)
-      expect(candidate.mode).toBe('shadow')
-      expect(candidate.grantsLiveCapitalAuthority).toBe(false)
-      expect(Result.getOrThrow(verifyJevEntryEvidenceShadowCandidate(candidate))).toEqual(candidate)
-    }
-
-    // Tampered threshold with original hash fails closed.
-    expect(
-      Result.isFailure(
-        verifyJevEntryEvidenceShadowCandidate({
-          ...v59EvidenceDriftP2ReversalShadowCandidate,
-          maximumReversalDriftBps: 25,
-        }),
-      ),
-    ).toBe(true)
-
-    // Tampered threshold even with recomputed hash under existing candidateId fails closed.
-    const { policyHash: _origHash, ...origSpec } = v59EvidenceDriftP2ReversalShadowCandidate
-    const mutatedSpec = { ...origSpec, maximumReversalDriftBps: 25 }
-    expect(
-      Result.isFailure(
-        verifyJevEntryEvidenceShadowCandidate({
-          ...mutatedSpec,
-          policyHash: Result.getOrThrow(canonicalHashV1Result(mutatedSpec)),
-        }),
-      ),
-    ).toBe(true)
-
-    // Unknown candidateId fails closed.
-    expect(
-      Result.isFailure(
-        verifyJevEntryEvidenceShadowCandidate({
-          ...v59EvidenceDriftP2ReversalShadowCandidate,
-          candidateId: 'jev-unknown-shadow.v1' as JevEntryEvidenceShadowCandidate['candidateId'],
-        }),
-      ),
-    ).toBe(true)
-
-    // Non-shadow mode or live capital authority fails closed.
-    expect(
-      Result.isFailure(
-        verifyJevEntryEvidenceShadowCandidate({
-          ...v59EvidenceDriftP2ReversalShadowCandidate,
-          mode: 'live' as unknown as 'shadow',
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        verifyJevEntryEvidenceShadowCandidate({
-          ...v59EvidenceDriftP2ReversalShadowCandidate,
-          grantsLiveCapitalAuthority: true as unknown as false,
-        }),
-      ),
-    ).toBe(true)
+  test('exposes immutable evidence-drift policy presets for v59 Xenon and composite protocols', () => {
+    expect(v59EvidenceDriftP2ReversalPolicy).toEqual({
+      policyId: 'jev-v59-evidence-drift-p2-reversal.v1',
+      targetScope: 'v59_xenon',
+      maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
+      enforceSpreadImmuneChase: true,
+      maximumChaseDriftBps: 10,
+      reversalScope: 'xenon_p2_midday_only',
+      maximumReversalDriftBps: 10,
+      enforceOriginatingSignalBarReversal: true,
+    })
+    expect(compositeReversalDriftPolicy).toEqual({
+      policyId: 'jev-composite-reversal-drift.v1',
+      targetScope: 'composite_non_xenon',
+      maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
+      enforceSpreadImmuneChase: false,
+      maximumChaseDriftBps: null,
+      reversalScope: 'all_target_plans',
+      maximumReversalDriftBps: 10,
+      enforceOriginatingSignalBarReversal: false,
+    })
   })
 })

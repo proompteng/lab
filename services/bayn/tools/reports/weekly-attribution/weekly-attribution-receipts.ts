@@ -7,7 +7,6 @@ import {
   Sha256Schema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
-  UnsignedMicrosSchema,
 } from '@/src/schemas'
 import { jevProgramForHash, jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
@@ -165,37 +164,6 @@ const XenonDiagnosticsScorecardSummary = Schema.Struct({
     }),
   ),
 })
-const ShadowChallengerComparisonRowSchema = Schema.Struct({
-  challengerId: Text,
-  strategyName: Text,
-  protocolSchemaVersion: Schema.NullOr(Text),
-  matchedSessions: Count,
-  incompleteSessions: Count,
-  cumulativeLiveNetMicros: Micros,
-  cumulativeChallengerNetMicros: Micros,
-  cumulativeExcessNetMicros: Micros,
-  netExcludingBestThreeMicros: Money,
-  excessExcludingBestThreeMicros: Money,
-  meanDailyExcessBps: FiniteOrNull,
-  entryFillRateDelta: FiniteOrNull,
-  entryVsSignalSlippageDeltaBps: FiniteOrNull,
-  roundTripSlippageDeltaBps: FiniteOrNull,
-  eProcessWealth: UnsignedMicrosSchema,
-  eProcessInitialWealth: UnsignedMicrosSchema,
-  qualified: Bool,
-  decayed: Bool,
-  firstSelectionStep: Schema.NullOr(Count),
-  status: Schema.Literals(['PROMOTED_SIGNAL', 'DECAYED', 'CONTINUE', 'INSUFFICIENT_DATA']),
-})
-const ShadowComparisonScorecardSummary = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v2'),
-  mode: Schema.Literal('shadow'),
-  grantsLiveCapitalAuthority: Schema.Literal(false),
-  cohortId: Text,
-  totalLiveSessions: Count,
-  challengers: Schema.Array(ShadowChallengerComparisonRowSchema),
-  contentHash: Sha256Schema,
-})
 
 const KnownJevCohort = Schema.Literals(Object.keys(jevPrograms) as (keyof typeof jevPrograms)[])
 const FutureJevCohort = Schema.String.check(Schema.isPattern(/^JEV_V(?:6\d|[7-9]\d|\d{3,})$/))
@@ -243,7 +211,6 @@ export const ScorecardReceipt = Schema.Struct({
   }),
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
-  shadowComparison: Schema.optionalKey(Schema.NullOr(ShadowComparisonScorecardSummary)),
   sessions: Schema.Array(
     Schema.Struct({
       date: Date,

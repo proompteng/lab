@@ -1,6 +1,7 @@
 import { Clock, Context, Data, Effect, Exit } from 'effect'
 
 import type { OperationalError } from '../errors'
+import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalSlot } from '../internal-brand'
 import {
@@ -165,11 +166,13 @@ export class JevBatchStore extends Context.Service<
 
 export const evaluateJevBatch = (batch: PreparedJevBatch, options: JevBatchEvaluationOptions = {}) =>
   Effect.gen(function* () {
+    const featureFlags = options.featureFlags ?? (yield* readBaynFeatureFlagsSnapshot)
+    const effectiveOptions: JevBatchEvaluationOptions = { ...options, featureFlags }
     const store = yield* JevBatchStore
-    const saved = yield* store.begin(batch, options)
+    const saved = yield* store.begin(batch, effectiveOptions)
     const disposition = classifyJevBatchAdmission(saved)
     if (disposition.kind === 'AlreadyCompleted') return { plan: disposition.plan, result: disposition.result }
-    return yield* evaluateAdmittedJevBatch(saved, batch.source.payload, options)
+    return yield* evaluateAdmittedJevBatch(saved, batch.source.payload, effectiveOptions)
   })
 
 /** The same admitted cohort is used by local replay and the provider-only durable worker. */
@@ -179,6 +182,8 @@ export const evaluateAdmittedJevBatch = (
   options: JevBatchEvaluationOptions = {},
 ) =>
   Effect.gen(function* () {
+    const featureFlags = options.featureFlags ?? (yield* readBaynFeatureFlagsSnapshot)
+    const effectiveOptions: JevBatchEvaluationOptions = { ...options, featureFlags }
     const store = yield* JevBatchStore
     const disposition = classifyJevBatchAdmission(saved)
     switch (disposition.kind) {
@@ -191,7 +196,7 @@ export const evaluateAdmittedJevBatch = (
     }
     const { dispatches, requiresFinishRecovery } = disposition
     if (requiresFinishRecovery) return yield* store.finish(saved.plan.batchId)
-    const completions = yield* evaluateClaimedEntryInferences(dispatches, options).pipe(
+    const completions = yield* evaluateClaimedEntryInferences(dispatches, effectiveOptions).pipe(
       Effect.catchTag('EntryInferenceError', () => Effect.succeed(null)),
     )
     if (completions === null) return yield* store.finish(saved.plan.batchId)

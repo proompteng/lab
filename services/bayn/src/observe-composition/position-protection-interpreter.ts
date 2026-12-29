@@ -1,5 +1,5 @@
 import { advanceBe30 } from './be30'
-import { hasBreakevenRatchetProtocol } from '../jev/protocol-features'
+import { hasBreakevenRatchetProtocol, isXenonProtocol } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
 import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
@@ -7,12 +7,22 @@ import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option, Schema } from 'effect'
+import { Effect, Option, Result, Schema } from 'effect'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
+import { alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
+import { readBaynFeatureFlagsSnapshot } from '../feature-flags/service'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import { planXenonExecutableProfitLockAlpacaReplacement } from '../execution/dynamic-exit-policy'
+import {
+  executableProfitLockQuotesFromIntradayQuotes,
+  type ExecutableProfitLockQuote,
+} from '../jev/executable-profit-lock'
+import { isXenonDirectionalWinnerHoldTag } from '../jev/exit-economics'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   intentPlanSchemaVersion,
@@ -284,6 +294,91 @@ type Be30Candidate = {
   readonly hold: JevPositionHold
 }
 
+type XenonProfitLockCandidate = {
+  readonly symbol: string
+  readonly short: boolean
+  readonly group: ReconciledProtectionGroup
+  readonly plan: FundedEntryExitPlan
+  readonly hold: JevPositionHold
+  readonly quantityAtoms: bigint
+}
+
+/**
+ * Evaluates a mature directional Xenon protection group under the `xenonExecutableProfitLock`
+ * feature flag, producing an atomic resting stop-limit replacement request when the sustained
+ * tight-quote peak locks strictly tighter protection without loosening the initial stop.
+ */
+export const evaluateXenonProfitLockProtectionReplacement = (input: {
+  readonly featureFlags?: BaynFeatureFlags
+  readonly candidate: XenonProfitLockCandidate
+  readonly observedAt: string
+  readonly quotes: readonly ExecutableProfitLockQuote[]
+}) => {
+  const { candidate, observedAt, quotes } = input
+  const { group, plan, hold, symbol, short } = candidate
+  const parent = group.parent.value
+  const stop = parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
+  const profit = isBracketProtection(group.protection)
+    ? parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
+    : isOcoProtection(group.protection)
+      ? parent
+      : undefined
+  const portfolio = hold.evidence.portfolio
+  if (portfolio.purpose !== JevPurpose.Manage || stop === undefined) return Result.succeed(null)
+  const position = portfolio.brokerState.positions.find(
+    (pos) => pos.symbol === symbol && BigInt(pos.quantityAtoms) !== 0n,
+  )
+  const firstFill = portfolio.entryFills.find((fill) => fill.symbol === symbol) ?? portfolio.entryFills[0]
+  if (position === undefined || firstFill === undefined) return Result.succeed(null)
+  const absQtyAtoms = candidate.quantityAtoms < 0n ? -candidate.quantityAtoms : candidate.quantityAtoms
+  const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
+  const entryNotionalMicros = (avgEntryMicros * absQtyAtoms) / quantityScale
+  if (absQtyAtoms <= 0n || entryNotionalMicros <= 0n) return Result.succeed(null)
+  const currentStopMicros = BigInt(stop.stopPriceMicros ?? plan.levels.stopPriceMicros)
+  const currentStopLimitMicros = BigInt(stop.limitPriceMicros ?? plan.levels.stopLimitPriceMicros)
+  return planXenonExecutableProfitLockAlpacaReplacement({
+    ...(input.featureFlags === undefined ? {} : { featureFlags: input.featureFlags }),
+    quoteTrace: {
+      symbol,
+      side: short ? 'SHORT' : 'LONG',
+      entryNotionalMicros,
+      quantityAtoms: absQtyAtoms,
+      entryCompletedAt: firstFill.occurredAt,
+      firstExitAt: observedAt,
+      actualGrossMicros: 0n,
+      initialStopPriceMicros: BigInt(plan.levels.stopPriceMicros),
+      quotes,
+    },
+    protection: {
+      observedAt: group.parent.evidence.observedAt,
+      openQuantityAtoms: absQtyAtoms,
+      stopQuantityAtoms: BigInt(stop.quantityAtoms ?? absQtyAtoms.toString()),
+      stopFilledQuantityAtoms: BigInt(stop.filledQuantityAtoms),
+      stopStatus: stop.status,
+      initialStopPriceMicros: BigInt(plan.levels.stopPriceMicros),
+      stopPriceMicros: currentStopMicros,
+      stopLimitPriceMicros: currentStopLimitMicros,
+      ...(profit === undefined
+        ? {}
+        : {
+            takeProfit: {
+              priceMicros: BigInt(profit.limitPriceMicros ?? plan.levels.profitLimitPriceMicros),
+              quantityAtoms: BigInt(profit.quantityAtoms ?? absQtyAtoms.toString()),
+              filledQuantityAtoms: BigInt(profit.filledQuantityAtoms),
+              status: profit.status,
+            },
+          }),
+      identity: {
+        brokerOrderId: stop.brokerOrderId,
+        currentClientOrderId: stop.clientOrderId,
+        existingClientOrderIds: [
+          ...new Set([parent.clientOrderId, ...(profit === undefined ? [] : [profit.clientOrderId])]),
+        ],
+      },
+    },
+  })
+}
+
 type CoordinatorAction =
   | {
       readonly _tag: 'Execute'
@@ -319,6 +414,7 @@ type CoordinatorAction =
       readonly _tag: 'Wait'
       readonly details: CycleWaitingDetails
       readonly be30Candidate?: Be30Candidate
+      readonly profitLockCandidate?: XenonProfitLockCandidate
     }
 
 const mergeWaitHoldTiming = (
@@ -419,6 +515,7 @@ export const advancePositionProtection = (request: {
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
     const { input, cycle, document, protocol, policy, reconciliation, capability } = request
+    const featureFlags = yield* readBaynFeatureFlagsSnapshot
     const target = document.strategyDecision
     if (!isProtectedEntryTarget(target) || Object.keys(target.exitPolicy.plans).length === 0)
       return { _tag: 'Ready' } as const
@@ -460,7 +557,12 @@ export const advancePositionProtection = (request: {
     const pendingProtectionSymbols = new Set<string>()
     let envelopeSequence = 0
     const nextId = (prefix: string, symbol: string) => `${prefix}:${symbol}:${++envelopeSequence}`
-    const pushWait = (symbol: string, details: CycleWaitingDetails, be30Candidate?: Be30Candidate) => {
+    const pushWait = (
+      symbol: string,
+      details: CycleWaitingDetails,
+      be30Candidate?: Be30Candidate,
+      profitLockCandidate?: XenonProfitLockCandidate,
+    ) => {
       const wakeAt = maximumHoldWakeAt(details)
       const subRank = details.waitReason === undefined ? 0 : waitReasonSubRank(details.waitReason)
       envelopes.push({
@@ -475,6 +577,7 @@ export const advancePositionProtection = (request: {
           _tag: 'Wait',
           details,
           ...(be30Candidate === undefined ? {} : { be30Candidate }),
+          ...(profitLockCandidate === undefined ? {} : { profitLockCandidate }),
         },
       })
     }
@@ -765,6 +868,7 @@ export const advancePositionProtection = (request: {
           brokerState: state,
           marketData: input.intradayMarketData,
           symbol,
+          featureFlags,
         })
         if (management._tag === 'Wait' && management.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           pushWait(symbol, management.details)
@@ -1176,6 +1280,21 @@ export const advancePositionProtection = (request: {
         openSymbolStopOrderCount === 1
           ? { group, openSymbolStopOrderCount, hold: management.details.positionHold }
           : undefined
+      const profitLockCandidate: XenonProfitLockCandidate | undefined =
+        featureFlags.xenonExecutableProfitLock &&
+        isXenonProtocol(protocol) &&
+        'setup' in plan.levels.source &&
+        plan.levels.source.setup === 'XENON_V2D' &&
+        isXenonDirectionalWinnerHoldTag(plan.levels.source.tag) &&
+        !request.closeDue &&
+        group !== undefined &&
+        action._tag === 'Wait' &&
+        action.reason === 'PROTECTED' &&
+        management._tag === 'Wait' &&
+        management.details.positionHold !== undefined &&
+        openSymbolStopOrderCount === 1
+          ? { symbol, short, group, plan, hold: management.details.positionHold, quantityAtoms }
+          : undefined
       if (action._tag === 'Wait' && action.reason === 'IEX_STOP_UNCONFIRMED' && management._tag === 'Exit') {
         const targetPortfolio = management.target.evidence.portfolio
         const firstFill =
@@ -1365,7 +1484,7 @@ export const advancePositionProtection = (request: {
         continue
       }
       if (action._tag === 'Wait' && management._tag === 'Wait') {
-        pushWait(symbol, management.details, be30Candidate)
+        pushWait(symbol, management.details, be30Candidate, profitLockCandidate)
       }
     }
 
@@ -1585,6 +1704,43 @@ export const advancePositionProtection = (request: {
                 replace: capability.executionProgram.ratchetProtectionStopOrder,
               })
               if (be30Outcome._tag === 'Triggered') return be30Outcome.reconciliation
+            }
+          }
+          if (featureFlags.xenonExecutableProfitLock && winner.details.waitReason === 'JEV_POSITION_HELD') {
+            const profitLockCandidates = envelopes.flatMap((envelope) =>
+              envelope.payload._tag === 'Wait' && envelope.payload.profitLockCandidate !== undefined
+                ? [envelope.payload.profitLockCandidate]
+                : [],
+            )
+            for (const candidate of profitLockCandidates) {
+              const reproduced = reproduceStrategySnapshot(
+                candidate.hold.evidence.source.manifest,
+                candidate.hold.evidence.source.rows,
+              )
+              if (Result.isFailure(reproduced)) continue
+              const quoteTrace = executableProfitLockQuotesFromIntradayQuotes(
+                reproduced.success.quotes,
+                candidate.symbol,
+                candidate.short ? 'SHORT' : 'LONG',
+              )
+              const planned = evaluateXenonProfitLockProtectionReplacement({
+                featureFlags,
+                candidate,
+                observedAt,
+                quotes: quoteTrace,
+              })
+              if (Result.isSuccess(planned) && planned.success !== null && planned.success.shouldReplace) {
+                yield* Effect.logInfo('Xenon executable profit-lock stop replacement planned').pipe(
+                  Effect.annotateLogs({
+                    cycleId: cycle.identity.cycleId,
+                    symbol: candidate.symbol,
+                    brokerOrderId: planned.success.request.brokerOrderId,
+                    stopPriceMicros: planned.success.stopPriceMicros.toString(),
+                    stopLimitPriceMicros: planned.success.stopLimitPriceMicros.toString(),
+                    requestHash: planned.success.request.requestHash,
+                  }),
+                )
+              }
             }
           }
           const earliestWakeDetails =

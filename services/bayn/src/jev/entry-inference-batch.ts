@@ -3,6 +3,7 @@ import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { JevClient, type JevError } from './client'
 import { decodeJevResponse, isVerifiedJevResponse, JevFailure, JevResponseSchema } from './contract'
@@ -33,6 +34,7 @@ export interface EntryInferenceEvaluationOptions {
    * This is deliberately not part of the persisted request or claim contract.
    */
   readonly admissionDeadlineAt?: number
+  readonly featureFlags?: BaynFeatureFlags
 }
 
 const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) => {
@@ -500,10 +502,11 @@ const evaluateHandedOffEntry = (
     const omitJev = claim.input.schemaVersion === 'bayn.entry-ablation-input.v1'
     const disposition = handoff.disposition
     const completed = (jev: EntryInferenceCompletion['jev']) =>
-      Effect.map(
-        Clock.currentTimeMillis,
-        (at): EntryInferenceCompletion => ({ handoff, completedAt: utcInstantFromEpochMillis(at), jev }),
-      )
+      Effect.map(Clock.currentTimeMillis, (at): EntryInferenceCompletion => ({
+        handoff,
+        completedAt: utcInstantFromEpochMillis(at),
+        jev,
+      }))
     if (disposition.status !== 'READY') return yield* completed({ status: 'NOT_REQUESTED' })
     const jevNow = yield* Clock.currentTimeMillis
     const recordedAtMs = parseUtcMillis(handoff.recordedAt)

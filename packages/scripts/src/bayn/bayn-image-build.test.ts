@@ -40,7 +40,7 @@ const renderBaynBuildScript = (
   },
 ): string => {
   const bundled = research
-    ? 'src/restate/restate-research-server.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts src/verify-build-contract.ts'
+    ? 'src/restate/restate-research-server.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts src/verify-build-contract.ts'
     : 'src/index.ts src/restate/restate-execution-server.ts src/restate/restate-execution-activate.ts src/market-data/streaming/market-projection-worker.ts src/decision-construction-worker.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts src/verify-build-contract.ts'
   const helpCommands = research
     ? 'backtest-command research-command system-assessment-command jev-evaluation-command frozen-control-command control-study-command bayn-daily-scorecard'
@@ -135,7 +135,7 @@ fi
 if [[ "$*" == *" build "* ]]; then
   [[ "\${BAYN_FAIL_STEP:-}" != bun-build ]] || { echo "synthetic bun-build failure" >&2; exit 14; }
   mkdir -p services/bayn/dist
-  for name in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker forward-performance-command forward-performance-verification-worker control-opening-command valkey-command restate-research-server restate-daily-sleeves-server research-command system-assessment-command jev-evaluation-command bayn-daily-scorecard verify-build-contract; do
+  for name in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker forward-performance-command forward-performance-verification-worker control-opening-command valkey-command restate-research-server research-command system-assessment-command jev-evaluation-command bayn-daily-scorecard verify-build-contract; do
     printf '// %s %s %s %s %s %s\\n' '${revision}' '${constants.strategyName}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' '${constants.strategyProtocolHash}' '${constants.executionRiskPolicyHash}' > "services/bayn/dist/\${name}.js"
   done
   exit 0

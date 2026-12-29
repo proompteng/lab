@@ -1,4 +1,5 @@
 import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } from './protocol-features'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonOrders } from './xenon-signals'
@@ -22,6 +23,19 @@ import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { JevContractError } from './contract'
+import {
+  planXenonExecutableProfitLockStopReplacement,
+  type ExecutableProfitLockInput,
+  type XenonExecutableProfitLockPolicy,
+  type XenonExecutableProfitLockStopPlan,
+} from './executable-profit-lock'
+import {
+  evaluateXenonMatureGivebackExit,
+  evaluateXenonWinnerHoldExtension,
+  isXenonDirectionalWinnerHoldTag,
+  xenonDirectionalWinnerHoldPolicy,
+  xenonMatureGivebackPolicy,
+} from './exit-economics'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevProfitTargetCrossed } from './profit-target'
 import { JevObservationSchema } from './observation-contract'
@@ -50,6 +64,7 @@ export enum JevExitReason {
   XenonRebalance = 'F3_W1B_DROP',
   XenonUnmatchedOpening = 'XENON_UNMATCHED_OPENING',
   XenonPhaseClose = 'P2_EXIT',
+  XenonMatureGiveback = 'XENON_MATURE_GIVEBACK',
 }
 
 const TriggerSchema = Schema.Union([
@@ -63,6 +78,7 @@ const TriggerSchema = Schema.Union([
       JevExitReason.XenonRebalance,
       JevExitReason.XenonUnmatchedOpening,
       JevExitReason.XenonPhaseClose,
+      JevExitReason.XenonMatureGiveback,
     ]),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
@@ -154,6 +170,15 @@ const isolatedOpeningLeg = (portfolio: JevManagedPortfolio, symbol: string, dead
   return stops.length === 1 && BigInt(stops[0]?.quantityAtoms ?? '0') === (quantity < 0n ? -quantity : quantity)
 }
 
+export interface XenonWinnerHoldContext {
+  readonly calendar: MarketHours
+  readonly sessionDate: string
+  readonly observedAt: string
+  readonly entryPriceMicros: bigint
+  readonly completedBarCloseMicros: bigint
+  readonly alreadyExtended?: boolean
+}
+
 /** The frozen planner observes zero-based, completed bars and acts at the next minute open. */
 export const xenonExitCheckpoint = (
   protocol: Partial<JevExitEvidenceMaterial['protocol']>,
@@ -162,6 +187,12 @@ export const xenonExitCheckpoint = (
   sessionDate: string,
   observedAt: string,
   portfolio?: JevManagedPortfolio,
+  options?: {
+    readonly featureFlags?: BaynFeatureFlags
+    readonly entryPriceMicros?: bigint
+    readonly completedBarCloseMicros?: bigint
+    readonly alreadyExtended?: boolean
+  },
 ) => {
   const source = plan.levels.source
   if (
@@ -200,8 +231,28 @@ export const xenonExitCheckpoint = (
   if (source.tag.startsWith('F3_W1A_') && minute + 1 >= xenonRebalanceMinutes) return JevExitReason.XenonRebalance
   const flatten =
     (Date.parse(session.closeAt) - open) / 60_000 - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
-  if (source.tag.startsWith('P2_') && minute >= Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flatten - 5))
+  if (source.tag.startsWith('P2_') && minute >= Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flatten - 5)) {
+    if (
+      options?.featureFlags?.xenonWinnerHoldExtension === true &&
+      options.entryPriceMicros !== undefined &&
+      options.completedBarCloseMicros !== undefined
+    ) {
+      const extension = evaluateXenonWinnerHoldExtension(
+        {
+          tag: source.tag,
+          side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+          entryPriceMicros: options.entryPriceMicros,
+          completedBarCloseMicros: options.completedBarCloseMicros,
+          currentMinute: minute,
+          flattenMinute: flatten,
+          alreadyExtended: options.alreadyExtended === true,
+        },
+        xenonDirectionalWinnerHoldPolicy,
+      )
+      if (extension.extendToFlatten) return undefined
+    }
     return JevExitReason.XenonPhaseClose
+  }
   return undefined
 }
 
@@ -278,6 +329,188 @@ export const jevMaximumHoldSchedule = (
     maximumHoldExitAt: new Date(Date.parse(maximumHoldDueAt) - maximumHoldExecutionLeadMs).toISOString(),
   }
 }
+
+/**
+ * Evaluates flag-gated (`xenonWinnerHoldExtension`) hold extension for profitable directional
+ * Xenon positions (`F1_DIR_*`, `P2_MID_*`) to session flatten (`close - 5m`) while preserving
+ * the original protective stop. Returns the exact baseline schedule when the flag is `false`.
+ */
+export const jevEffectiveMaximumHoldSchedule = (
+  firstFillAt: string,
+  plan: FundedEntryExitPlan,
+  protocol: { readonly schemaVersion?: string },
+  options?: {
+    readonly featureFlags?: BaynFeatureFlags
+    readonly winnerHoldContext?: XenonWinnerHoldContext
+  },
+): { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string; readonly extendedToFlatten: boolean } => {
+  const base = jevMaximumHoldSchedule(firstFillAt, plan, protocol)
+  const ctx = options?.winnerHoldContext
+  if (options?.featureFlags?.xenonWinnerHoldExtension !== true || ctx === undefined) {
+    return { ...base, extendedToFlatten: false }
+  }
+  const source = plan.levels.source
+  if (
+    protocol.schemaVersion === undefined ||
+    !isXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+    !('setup' in source) ||
+    source.setup !== 'XENON_V2D' ||
+    !isXenonDirectionalWinnerHoldTag(source.tag) ||
+    isContinuousMarket(ctx.calendar)
+  ) {
+    return { ...base, extendedToFlatten: false }
+  }
+  const session = regularEquitySessions(ctx.calendar).find(({ date }) => date === ctx.sessionDate)
+  if (session === undefined || ctx.observedAt >= session.closeAt) {
+    return { ...base, extendedToFlatten: false }
+  }
+  const openMs = Date.parse(session.openAt)
+  const closeMs = Date.parse(session.closeAt)
+  const totalMinutes = (closeMs - openMs) / 60_000
+  const flattenMinute = totalMinutes - xenonDirectionalWinnerHoldPolicy.flattenBeforeCloseMinutes
+  const currentMinute = Math.floor((Date.parse(ctx.observedAt) - openMs) / 60_000) - 1
+  const decision = evaluateXenonWinnerHoldExtension(
+    {
+      tag: source.tag,
+      side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+      entryPriceMicros: ctx.entryPriceMicros,
+      completedBarCloseMicros: ctx.completedBarCloseMicros,
+      currentMinute,
+      flattenMinute,
+      alreadyExtended: ctx.alreadyExtended === true,
+    },
+    xenonDirectionalWinnerHoldPolicy,
+  )
+  if (!decision.extendToFlatten) {
+    return { ...base, extendedToFlatten: false }
+  }
+  const flattenDueMs = openMs + flattenMinute * 60_000
+  if (flattenDueMs <= Date.parse(base.maximumHoldDueAt)) {
+    return { ...base, extendedToFlatten: false }
+  }
+  return {
+    maximumHoldDueAt: new Date(flattenDueMs).toISOString(),
+    ...(base.maximumHoldExitAt === undefined
+      ? {}
+      : { maximumHoldExitAt: new Date(flattenDueMs - maximumHoldExecutionLeadMs).toISOString() }),
+    extendedToFlatten: true,
+  }
+}
+
+/**
+ * Evaluates flag-gated (`xenonMatureGivebackExit`) mature peak giveback exit on directional Xenon
+ * positions using strictly causal completed post-fill 1m bar closes.
+ */
+export const xenonMatureGivebackCrossed = (input: {
+  readonly protocol: Partial<JevExitEvidenceMaterial['protocol']>
+  readonly plan: FundedEntryExitPlan
+  readonly portfolio: JevManagedPortfolio
+  readonly snapshot: import('../market-data/streaming/snapshot').StrategyMarketSnapshot
+  readonly observedAt: string
+  readonly featureFlags?: BaynFeatureFlags
+}): Result.Result<boolean, JevContractError> =>
+  Result.gen(function* () {
+    if (input.featureFlags?.xenonMatureGivebackExit !== true) return false
+    const { protocol, plan, portfolio, snapshot, observedAt } = input
+    const source = plan.levels.source
+    if (
+      protocol.schemaVersion === undefined ||
+      !isXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+      !('setup' in source) ||
+      source.setup !== 'XENON_V2D' ||
+      !isXenonDirectionalWinnerHoldTag(source.tag) ||
+      isContinuousMarket(snapshot.manifest.calendar)
+    )
+      return false
+    const session = regularEquitySessions(snapshot.manifest.calendar).find(
+      ({ date }) => date === snapshot.manifest.sessionDate,
+    )
+    if (session === undefined || observedAt >= session.closeAt) return false
+    const openMs = Date.parse(session.openAt)
+    const totalMinutes = (Date.parse(session.closeAt) - openMs) / 60_000
+    const flattenMinute = totalMinutes - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
+    const observedMs = Date.parse(observedAt)
+    const currentMinute = Math.floor((observedMs - openMs) / 60_000) - 1
+    const symbol = plan.levels.symbol
+    const position = portfolio.brokerState.positions.find(
+      (entry) => entry.symbol === symbol && BigInt(entry.quantityAtoms) !== 0n,
+    )
+    const firstFill = portfolio.entryFills.find((fill) => fill.symbol === symbol) ?? portfolio.entryFills[0]
+    if (position === undefined || firstFill === undefined) return false
+    const firstFillMs = Date.parse(firstFill.occurredAt)
+    const holdMinutes = Math.floor((observedMs - firstFillMs) / 60_000)
+    if (holdMinutes < xenonMatureGivebackPolicy.minimumHoldMinutes) return false
+    const firstFullBarMs = Math.ceil(firstFillMs / 60_000) * 60_000
+    const minuteEndMs = Math.floor(observedMs / 60_000) * 60_000
+    const symbolBars = snapshot.bars
+      .filter((bar) => {
+        if (bar.symbol !== symbol || !bar.final) return false
+        const barMs = Date.parse(bar.eventAt)
+        return barMs >= firstFullBarMs && barMs < minuteEndMs
+      })
+      .toSorted((left, right) => Date.parse(left.eventAt) - Date.parse(right.eventAt))
+    if (symbolBars.length === 0) return false
+    const short = isShortExitPlan(plan)
+    let peakCompletedCloseMicros: bigint | undefined
+    let latestCloseMicros: bigint | undefined
+    for (const bar of symbolBars) {
+      const closeMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST').pipe(
+        Result.mapError((cause) => new JevContractError({ message: `Invalid bar close for ${symbol}`, cause })),
+      )
+      latestCloseMicros = closeMicros
+      if (
+        peakCompletedCloseMicros === undefined ||
+        (short ? closeMicros < peakCompletedCloseMicros : closeMicros > peakCompletedCloseMicros)
+      ) {
+        peakCompletedCloseMicros = closeMicros
+      }
+    }
+    if (peakCompletedCloseMicros === undefined || latestCloseMicros === undefined) return false
+    const entryPriceMicros = BigInt(position.averageEntryPriceMicros)
+    const decision = evaluateXenonMatureGivebackExit(
+      {
+        tag: source.tag,
+        side: short ? 'SHORT' : 'LONG',
+        entryPriceMicros,
+        peakCompletedCloseMicros,
+        completedBarCloseMicros: latestCloseMicros,
+        holdMinutes,
+        currentMinute,
+        flattenMinute,
+      },
+      xenonMatureGivebackPolicy,
+    )
+    return decision.shouldExit
+  })
+
+/**
+ * Evaluates flag-gated (`xenonExecutableProfitLock`) resting stop-limit replacement against a
+ * managed Xenon position's current protective stop without ever loosening the initial stop.
+ */
+export const evaluateXenonExecutableProfitLockForPosition = (input: {
+  readonly portfolio: JevManagedPortfolio
+  readonly symbol?: string
+  readonly quoteTrace: ExecutableProfitLockInput
+  readonly featureFlags?: BaynFeatureFlags
+  readonly policy?: XenonExecutableProfitLockPolicy
+}): Result.Result<XenonExecutableProfitLockStopPlan, JevContractError> =>
+  Result.gen(function* () {
+    const plan = yield* jevManagedExitPlan(input.portfolio, input.symbol)
+    const currentStopPriceMicros = BigInt(input.portfolio.be30Command?.stopPriceMicros ?? plan.levels.stopPriceMicros)
+    const currentStopLimitPriceMicros = BigInt(
+      input.portfolio.be30Command?.stopLimitPriceMicros ?? plan.levels.stopLimitPriceMicros,
+    )
+    return planXenonExecutableProfitLockStopReplacement({
+      ...(input.featureFlags === undefined ? {} : { featureFlags: input.featureFlags }),
+      quoteTrace: {
+        ...input.quoteTrace,
+        initialStopPriceMicros: input.quoteTrace.initialStopPriceMicros ?? BigInt(plan.levels.stopPriceMicros),
+      },
+      currentStopPriceMicros,
+      currentStopLimitPriceMicros,
+      ...(input.policy === undefined ? {} : { policy: input.policy }),
+    })
+  })
 
 export const jevBrokerEvidenceFreshUntilMs = (state: {
   readonly account: { readonly observedAt: string }
@@ -456,7 +689,10 @@ export const oppositeAlphaBandCrossed = (
     return isShortExitPlan(plan) ? bar.close > upperBand : bar.close < lowerBand
   })
 
-export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMaterial>(evidence: Evidence) =>
+export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMaterial>(
+  evidence: Evidence,
+  options?: { readonly featureFlags?: BaynFeatureFlags },
+) =>
   Result.gen(function* () {
     const { protocol, trigger } = evidence
     const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
@@ -471,6 +707,29 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
       case JevExitReason.MaximumHold: {
         const exitAtMs = parseUtcMillis(exitAt)
         if (exitAtMs === undefined || now < exitAtMs) return yield* invalid('The entry-bound timed exit is not due')
+        break
+      }
+      case JevExitReason.XenonMatureGiveback: {
+        const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
+        const m = snapshot.manifest
+        if (
+          m.purpose !== IntradaySnapshotPurpose.BreadthRegime ||
+          m.observedAt !== evidence.observedAt ||
+          m.sessionDate !== evidence.sessionDate ||
+          !m.symbols.includes(position.symbol)
+        )
+          return yield* invalid(
+            'Mature giveback exit requires a fresh post-fill full-session snapshot for the held symbol',
+          )
+        const crossed = yield* xenonMatureGivebackCrossed({
+          protocol,
+          plan: entryPlan,
+          portfolio,
+          snapshot,
+          observedAt: evidence.observedAt,
+          ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        })
+        if (!crossed) return yield* invalid('Mature giveback exit threshold has not been crossed')
         break
       }
       case JevExitReason.XenonRebalance:
@@ -569,12 +828,12 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
     }
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev exit evidence does not reproduce', cause })))
 
-export const decideJevExit = (input: unknown) =>
+export const decideJevExit = (input: unknown, options?: { readonly featureFlags?: BaynFeatureFlags }) =>
   Schema.decodeUnknownResult(
     JevExitEvidenceSchema,
     strictParseOptions,
   )(input).pipe(
-    Result.flatMap(deriveJevExitTargetMaterial),
+    Result.flatMap((evidence) => deriveJevExitTargetMaterial(evidence, options)),
     Result.mapError((cause) => new JevContractError({ message: 'Jev exit evidence does not reproduce', cause })),
   )
 
@@ -592,7 +851,12 @@ export const JevExitTargetSchema = Schema.Struct({
   evidence: JevExitEvidenceSchema,
 }).check(
   Schema.makeFilter((target) => {
-    const reproduced = decideJevExit(target.evidence)
+    const reproduced = decideJevExit(
+      target.evidence,
+      target.reason === JevExitReason.XenonMatureGiveback
+        ? { featureFlags: { ...defaultBaynFeatureFlags, xenonMatureGivebackExit: true } }
+        : undefined,
+    )
     return Result.isSuccess(reproduced) && equal(reproduced.success, target)
       ? []
       : [{ path: ['evidence'], issue: 'the complete exit evidence must reproduce the exact flat target' }]

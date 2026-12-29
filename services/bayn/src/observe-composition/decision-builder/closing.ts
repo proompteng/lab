@@ -12,11 +12,13 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import type { ProtectionCloseBasis } from '../../execution/protection-close-basis'
 import type { CycleExecutionModel } from '../../execution-model-contract'
 import { bindCycleExecutionSession, type ExecutionSessionBinding } from '../../execution-session'
+import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { canonicalJsonEqualV1 } from '../../hash'
 import { MarketKind, instrumentMarket } from '../../instruments'
 import {
   JevExitReason,
   JevExitTargetSchema,
+  jevEffectiveMaximumHoldSchedule,
   jevMaximumHoldDueAt,
   jevProfitTargetLimitCeilings,
   jevProfitTargetLimitFloors,
@@ -196,6 +198,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
 > => {
   const { input, preparation, policy, cycle, entryDocument, closeExpiresAt, replanGenerationHash } = request
   return Effect.gen(function* () {
+    const featureFlags = yield* readBaynFeatureFlagsSnapshot
     const executionModel = preparation.executionModel
     if (executionModel.schemaVersion !== 'bayn.execution-model.v6') {
       return yield* mutationRunnerError({
@@ -240,18 +243,45 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         portfolio?.purpose === JevPurpose.Manage && targetSymbol !== undefined
           ? portfolio.exitPolicy.plans[targetSymbol]
           : undefined
+      const heldPosition =
+        portfolio?.purpose === JevPurpose.Manage && targetSymbol !== undefined
+          ? portfolio.brokerState.positions.find(
+              (pos) => pos.symbol === targetSymbol && BigInt(pos.quantityAtoms) !== 0n,
+            )
+          : undefined
+      const persistedCalendar =
+        entryDocument.executionSession?.schemaVersion === 'bayn.execution-session-binding.v3'
+          ? entryDocument.executionSession.calendar
+          : undefined
+      const effectiveHoldDueAt =
+        firstFill === undefined
+          ? undefined
+          : managedPlan !== undefined &&
+              featureFlags.xenonWinnerHoldExtension &&
+              heldPosition !== undefined &&
+              persistedCalendar !== undefined
+            ? jevEffectiveMaximumHoldSchedule(firstFill.occurredAt, managedPlan, intradayParameters, {
+                featureFlags,
+                winnerHoldContext: {
+                  calendar: persistedCalendar,
+                  sessionDate: cycle.identity.executionSessionDate,
+                  observedAt,
+                  entryPriceMicros: BigInt(heldPosition.averageEntryPriceMicros),
+                  completedBarCloseMicros: BigInt(heldPosition.marketPriceMicros),
+                },
+              }).maximumHoldDueAt
+            : jevMaximumHoldDueAt(
+                firstFill.occurredAt,
+                managedPlan?.levels.maximumHoldingMinutes ??
+                  (portfolio?.purpose === JevPurpose.Manage ? portfolio.exitPolicy.maximumHoldingMinutes : 0),
+              )
       // The sealed first-fill deadline authorizes a timed exit independently of any price trigger.
       // Before it elapses, a mark may only resume an already committed non-profit exit.
       const resumeMandatoryExit =
         mandatoryExit !== undefined &&
         portfolio?.purpose === JevPurpose.Manage &&
         mandatoryExit.observedAt <= observedAt &&
-        ((firstFill !== undefined &&
-          observedAt >=
-            jevMaximumHoldDueAt(
-              firstFill.occurredAt,
-              managedPlan?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
-            )) ||
+        ((effectiveHoldDueAt !== undefined && observedAt >= effectiveHoldDueAt) ||
           (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
             portfolio.exitRequestedAt !== null &&
             !portfolio.profitExitRequested))

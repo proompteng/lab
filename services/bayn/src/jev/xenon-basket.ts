@@ -1,4 +1,5 @@
 import { Result } from 'effect'
+import { type BaynFeatureFlags } from '../feature-flags/catalog'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
@@ -9,7 +10,12 @@ import {
 } from './v59-xenon-jev-questions'
 import type { entryCapacity } from './entry-capacity'
 import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } from './xenon-signals'
-import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import {
+  fundXenonEntry,
+  v59MarketableTightTradeAnchoredEntryPolicy,
+  type FundedXenonEntry,
+  type XenonFundingObservation,
+} from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -22,6 +28,7 @@ export const fundV59Order = (
   capacity: Capacity,
   order: XenonCandidateFeatureContext['order'],
   ctx?: XenonCandidateFeatureContext,
+  options?: { readonly featureFlags?: BaynFeatureFlags },
 ) => {
   const cluster = portfolioRiskClusterForSymbol(order.symbol)
   if (
@@ -31,7 +38,10 @@ export const fundV59Order = (
   )
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
-  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const tradeAnchoredPolicy =
+    options?.featureFlags?.xenonTightQuoteUnclampedEntry === true
+      ? v59MarketableTightTradeAnchoredEntryPolicy
+      : tradeAnchoredEntryPolicyForProtocol(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -43,6 +53,7 @@ export const fundV59Order = (
         }),
     ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
     ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy } : {}),
+    ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
   })
 }
 
@@ -50,8 +61,10 @@ export const selectFundedXenonBasket = (
   observation: XenonFundingObservation & { readonly xenonFilledSymbols?: readonly string[] },
   capacity: Capacity,
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
-  lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
-  options?: { readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy },
+  lookup: (
+    symbol: string,
+  ) => { readonly request: Pick<V59XenonJevRequest, 'model' | 'questions'>; readonly rawResponse: unknown } | undefined,
+  options?: { readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy; readonly featureFlags?: BaynFeatureFlags },
 ) =>
   Result.gen(function* () {
     const { equityMicros, heldSymbols } = capacity
@@ -98,12 +111,15 @@ export const selectFundedXenonBasket = (
         symbol,
         tag,
         side: order.side,
+        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
       })
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
-    const p2ConcentrationPolicy = options?.p2ConcentrationPolicy
+    const p2ConcentrationPolicy =
+      options?.p2ConcentrationPolicy ??
+      (options?.featureFlags?.xenonP2SingleLegPerWindow === true ? 'SINGLE_LEG_PER_WINDOW' : undefined)
     const hasP2Mid = orders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_'))
     const p2OccupiedFills =
       !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid
@@ -151,7 +167,16 @@ export const selectFundedXenonBasket = (
         const prior = fundedBySymbol.get(order.symbol)
         if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
         const ctx = contextBySymbol.get(order.symbol)
-        const funded = ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx)
+        const funded =
+          ctx === undefined
+            ? null
+            : yield* fundV59Order(
+                observation,
+                capacity,
+                order,
+                ctx,
+                options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+              )
         if (funded === null) {
           changed = true
           fundedBySymbol.delete(order.symbol)

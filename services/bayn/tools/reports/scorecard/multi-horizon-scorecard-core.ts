@@ -14,7 +14,6 @@ import {
   selectJevProgram,
   type JevProgram,
 } from '@/tools/reports/scorecard/jev-cohort'
-import { compareLiveVsShadowChallengers } from '@/src/forward-performance/prospective-shadow-challenger'
 import {
   AuditAlert,
   AuditReceipt,
@@ -24,7 +23,6 @@ import {
   type ExecutionQualityOrderChurnRow,
   QualificationFile,
   SessionCalendar,
-  ShadowChallengerSessionReceipt,
   SipReceipt,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
@@ -52,7 +50,6 @@ export const scorecardError = (message: string, cause: unknown) =>
 const Input = Schema.Struct({
   intraday: Schema.Array(AuditReceipt),
   executionQuality: Schema.optionalKey(ExecutionQualityInput),
-  shadowChallengers: Schema.optionalKey(Schema.Array(ShadowChallengerSessionReceipt)),
   sip: Schema.optionalKey(Schema.Array(SipReceipt)),
   qualification: Schema.optionalKey(QualificationFile),
 })
@@ -928,12 +925,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const auditValues = [...audits.values()]
     const xenonDiag = summarizeXenonDiagnostics(auditValues)
     const includeXenonDiagnostics = jev?.cohort === 'JEV_V58' || jev?.cohort === 'JEV_V59' || xenonDiag.hasAny
-    const shadowComparison =
-      receipts.shadowChallengers !== undefined && receipts.shadowChallengers.length > 0
-        ? yield* compareLiveVsShadowChallengers(auditValues, receipts.shadowChallengers).pipe(
-            Result.mapError((cause) => scorecardError(cause.message, cause)),
-          )
-        : undefined
     return {
       schemaVersion: 'bayn.multi-horizon-scorecard.v1',
       QUALIFICATION_GATE: critical.length > 0 ? Gate.Fail : missing.length > 0 ? Gate.Incomplete : Gate.Pass,
@@ -953,7 +944,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       },
       executionQuality: summarizeExecutionQuality(receipts.executionQuality),
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
-      ...(shadowComparison === undefined ? {} : { shadowComparison }),
       sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
         ...row,
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
@@ -1045,17 +1035,6 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
               ]),
         ]
       : []
-  const shadowLines =
-    'shadowComparison' in scorecard && scorecard.shadowComparison !== undefined
-      ? [
-          `- Shadow challenger comparison (${scorecard.shadowComparison.challengers.length} challengers, ${scorecard.shadowComparison.totalLiveSessions} live sessions): ${scorecard.shadowComparison.challengers
-            .map(
-              (c) =>
-                `${c.challengerId} [${c.status}] matched=${c.matchedSessions} live=${dollars(c.cumulativeLiveNetMicros)} shadow=${dollars(c.cumulativeChallengerNetMicros)} excess=${dollars(c.cumulativeExcessNetMicros)} (${bp(c.meanDailyExcessBps)} bp/d) excluding each metric’s best three dates shadow=${dollars(c.netExcludingBestThreeMicros)} excess=${dollars(c.excessExcludingBestThreeMicros)}`,
-            )
-            .join('; ')}.`,
-        ]
-      : []
   return [
     '# Bayn multi-horizon daily paper qualification',
     '',
@@ -1070,7 +1049,6 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
     ...eqLine,
     ...xenonDiagLines,
-    ...shadowLines,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
     '',
     '| Execution session | Intraday net | Cumulative | Rolling 20 | Intraday peak | SIP shadow |',

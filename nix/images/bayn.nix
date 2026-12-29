@@ -23,7 +23,6 @@ let
     "src/native-arrival-export-command.ts"
     "src/jev-study-export-command.ts"
     "tools/research/equities/equity-edge-screen.ts"
-    "tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts"
     "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
@@ -261,7 +260,6 @@ let
 
         ${if research then ''
         grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-research-server.js
-        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-daily-sleeves-server.js
         '' else ''
         node --check services/bayn/dist/market-projection-worker.js
         node --check services/bayn/dist/decision-construction-worker.js

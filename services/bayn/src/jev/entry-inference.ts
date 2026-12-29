@@ -2,6 +2,7 @@ import type { ChartStageInferenceSchema, ChartStageUsageSchema } from './chart-s
 import { Context, Data, type Effect, Option, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { parseUtcMillis } from '../time'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
@@ -158,7 +159,10 @@ export interface EntryInferenceClaim {
   readonly claimedAt: string
 }
 
-export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
+export const prepareClaimedEntry = (
+  claim: EntryInferenceClaim,
+  options?: { readonly featureFlags?: BaynFeatureFlags },
+) =>
   Result.gen(function* () {
     const prepared = yield* prepareEntryInferenceInput(claim.input)
     const observed = parseUtcMillis(claim.observedAt)
@@ -183,7 +187,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }),
       )
     if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
-      const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input)
+      const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input, options)
       return {
         claim,
         prepared,

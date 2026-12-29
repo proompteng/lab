@@ -16,15 +16,14 @@ import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { OrderSide, OrderType, TimeInForce } from '../execution/contracts'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { OrderType as AlpacaOrderType, TimeInForce as AlpacaTimeInForce } from '../broker/alpaca/model'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { JevBatchPlanVersion, JevCandidatePlanStatus } from './batch'
 import { JevBatchStore } from './batch-evaluation'
 import { JevClient } from './client'
 import { decideJevEntry } from './decision'
 import { JevEvaluationStore } from './evaluation'
-import { compositeReversalDriftShadowCandidate, v59EvidenceDriftP2ReversalShadowCandidate } from './entry-invalidation'
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import {
-  compareJevEntryWithEvidenceShadow,
   compileJevEntry,
   evaluateJevObservationFromSnapshot,
   JevAwaitingEvidence,
@@ -473,57 +472,30 @@ describe('Jev entry execution quote eligibility', () => {
     )
   })
 
-  test('default v50 admits a -12bp drop while opt-in composite shadow candidate rejects it and preserves rejections', () => {
+  test('default v50 admits a -12bp drop while jevEntryEvidenceDriftGuard flag rejects it and preserves baseline rejections', () => {
     const { fixture, decision, pricing } = pricingFixture(99.88, 99.9) // mid 99.89 (-12bp vs 100.01)
     expect(Result.isSuccess(compileJevEntry(decision, fixture.snapshot, pricing))).toBe(true)
 
-    const compared = Result.getOrThrow(
-      compareJevEntryWithEvidenceShadow(decision, fixture.snapshot, pricing, compositeReversalDriftShadowCandidate),
-    )
-    expect(Result.isSuccess(compared.control)).toBe(true)
-    expect(compared.comparison).toMatchObject({
-      mode: 'shadow',
-      grantsLiveCapitalAuthority: false,
-      candidateId: compositeReversalDriftShadowCandidate.candidateId,
-      candidatePolicyHash: compositeReversalDriftShadowCandidate.policyHash,
-      controlProtocolSchemaVersion: 'bayn.jev.protocol.v50',
-      controlOutcome: 'ADMITTED',
-      shadowOutcome: 'REJECTED',
-      diverged: true,
-      controlRejectionReason: null,
-      shadowRejectionKind: 'POST_OBSERVATION_REVERSAL',
-      shadowRejectionReason: 'Jev post-observation thesis reversal',
-      shadowRejectedSymbol: 'AAPL',
+    const driftGuarded = compileJevEntry(decision, fixture.snapshot, pricing, {
+      featureFlags: resolveBaynFeatureFlagsOverride({ jevEntryEvidenceDriftGuard: true }),
     })
+    expect(Result.isFailure(driftGuarded)).toBe(true)
+    if (Result.isFailure(driftGuarded)) {
+      expect(driftGuarded.failure).toBeInstanceOf(JevAwaitingEvidence)
+      if (driftGuarded.failure instanceof JevAwaitingEvidence) {
+        expect(driftGuarded.failure.message).toContain('POST_OBSERVATION_REVERSAL')
+        expect(driftGuarded.failure.message).toContain('Jev post-observation thesis reversal')
+      }
+    }
 
-    // Control rejection (wide spread quote exclusion) stays monotonically rejected in shadow.
+    // Control rejection (wide spread quote exclusion) stays rejected with flag enabled too.
     const wide = pricingFixture(99.0, 101.0)
-    const wideCompared = Result.getOrThrow(
-      compareJevEntryWithEvidenceShadow(
-        wide.decision,
-        wide.fixture.snapshot,
-        wide.pricing,
-        compositeReversalDriftShadowCandidate,
-      ),
-    )
-    expect(Result.isFailure(wideCompared.control)).toBe(true)
-    expect(wideCompared.comparison).toMatchObject({
-      controlOutcome: 'REJECTED',
-      shadowOutcome: 'REJECTED',
-      diverged: false,
-      shadowRejectedSymbol: null,
-      symbols: [],
-    })
-
-    // Wrong candidate scope (v59 candidate on v50 target) fails closed.
+    expect(Result.isFailure(compileJevEntry(wide.decision, wide.fixture.snapshot, wide.pricing))).toBe(true)
     expect(
       Result.isFailure(
-        compareJevEntryWithEvidenceShadow(
-          decision,
-          fixture.snapshot,
-          pricing,
-          v59EvidenceDriftP2ReversalShadowCandidate,
-        ),
+        compileJevEntry(wide.decision, wide.fixture.snapshot, wide.pricing, {
+          featureFlags: resolveBaynFeatureFlagsOverride({ jevEntryEvidenceDriftGuard: true }),
+        }),
       ),
     ).toBe(true)
   })

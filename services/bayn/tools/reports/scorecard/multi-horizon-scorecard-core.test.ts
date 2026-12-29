@@ -1410,7 +1410,7 @@ test('JEV_V58 accepts multi-horizon Xenon v2d hold durations and rejects mismatc
   }
 })
 
-test('scorecard attaches shadowComparison and renders Xenon diagnostics & challenger markdown', () => {
+test('scorecard attaches and renders Xenon diagnostics markdown', () => {
   const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
   const audit = report(calendar[0], '14180000', 'JEV_V58', 'NVDA', 119)
   audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
@@ -1444,53 +1444,15 @@ test('scorecard attaches shadowComparison and renders Xenon diagnostics & challe
       },
     ],
   }
-  const challengerMaterial = {
-    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
-    mode: 'shadow' as const,
-    grantsLiveCapitalAuthority: false as const,
-    challengerId: 'jev-v57-shadow',
-    strategyName: 'jev',
-    protocolSchemaVersion: 'bayn.jev.protocol.v57',
-    sessionDate: calendar[0].date,
-    status: 'MEASURED' as const,
-    entries: 1,
-    fills: 2,
-    grossPnlMicros: '25000000',
-    feesMicros: '0',
-    netPnlMicros: '25000000',
-    tradedNotionalMicros: '10000000000',
-    entryFillRate: 1,
-    entryVsSignalMedianBps: 0.5,
-    entryVsReferenceMedianBps: 0.25,
-    roundTrip: { samples: 1, meanBps: 1.5, medianBps: 1.5 },
-  }
-  const card = Result.getOrThrow(
-    buildScorecard(
-      {
-        intraday: [audit],
-        shadowChallengers: [{ ...challengerMaterial, contentHash: hash(challengerMaterial) }],
-      },
-      { ...jevScope, strategyProtocol: v58Protocol },
-    ),
-  )
-  expect(card.shadowComparison?.challengers[0]).toMatchObject({
-    challengerId: 'jev-v57-shadow',
-    matchedSessions: 1,
-    cumulativeLiveNetMicros: '14180000',
-    cumulativeChallengerNetMicros: '25000000',
-    cumulativeExcessNetMicros: '10820000',
-  })
+  const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v58Protocol }))
   const md = renderScorecardMarkdown(card)
   expect(md).toContain('Xenon v2d per-tag attribution')
   expect(md).toContain('F1_DIR_SEMI')
   expect(md).toContain('SHORT_BID_DEPTH=1')
-  expect(md).toContain('jev-v57-shadow')
-  expect(md).toContain('excluding each metric’s best three dates shadow=— excess=—')
 
-  // Legacy JEV_V49 scorecard must NOT include xenonDiagnostics or shadowComparison keys.
+  // Legacy JEV_V49 scorecard must NOT include xenonDiagnostics.
   const legacyCard = scoreJevDay(jevDay())
   expect('xenonDiagnostics' in legacyCard).toBe(false)
-  expect('shadowComparison' in legacyCard).toBe(false)
 })
 
 test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => {
@@ -1499,44 +1461,6 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   audit.sessions[0]!.entries[0] = {
     ...audit.sessions[0]!.entries[0]!,
     xenonTag: 'F1_DIR_SEMI',
-    p2SingleLegShadowSelected: true,
-    p2SingleLegShadowPolicyHash: 'a'.repeat(64),
-    p2SingleLegShadowRevisitedFilledWindow: false,
-    evidenceDriftShadow: {
-      candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
-      policyHash: 'b'.repeat(64),
-      comparisonHash: 'c'.repeat(64),
-      admitted: true,
-      rejectionKind: null,
-      rejectedSymbol: null,
-      observationAnchorKind: 'tight-quote-midpoint',
-      pricingAnchorKind: 'tight-quote-midpoint',
-      originatingSignalMinute: null,
-    },
-  }
-  audit.sessions[0]!.evidenceDriftShadow = {
-    basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
-    candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
-    policyHash: 'b'.repeat(64),
-    eligibleEntries: 1,
-    evaluatedEntries: 1,
-    unevaluatedEligibleEntries: 0,
-    matchRate: 1,
-    admittedEntries: 1,
-    rejectedEntries: 0,
-    rejectedByKind: {},
-    rejectedFilledEntries: 0,
-    rejectedUnfilledEntries: 0,
-    admittedUnfilledEntries: 0,
-    unattributedRejectedFilledEntries: 0,
-    missingAnchorEntries: 0,
-    rejectedSymbols: [],
-    actualGrossRealizedMicros: '14180000',
-    rejectedActualGrossRealizedMicros: '0',
-    matchedCounterfactualGrossRealizedMicros: '14180000',
-    matchedCounterfactualGrossDeltaMicros: '0',
-    matchedCounterfactualDirectFeesSavedMicros: '0',
-    unallocatedSessionPostedFeesMicros: '0',
   }
   audit.sessions[0]!.xenonAttribution = {
     byPhase: {
@@ -1613,130 +1537,6 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       basketDropped: 0,
       basketDroppedByReason: {},
     },
-    p2SingleLegShadow: {
-      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
-      policyHash: 'a'.repeat(64),
-      evaluatedEntries: 1,
-      unevaluatedV59Entries: 0,
-      retainedEntries: 1,
-      droppedEntries: 0,
-      revisitedFilledWindowDroppedEntries: 0,
-      revisitedFilledWindowEvaluations: 0,
-      droppedFilledEntries: 0,
-      unattributedDroppedFilledEntries: 0,
-      droppedSymbols: [],
-      actualGrossRealizedMicros: '14180000',
-      droppedActualGrossRealizedMicros: '0',
-      matchedCounterfactualGrossRealizedMicros: '14180000',
-      matchedCounterfactualGrossDeltaMicros: '0',
-      matchedCounterfactualDirectFeesSavedMicros: '0',
-    },
-    realizedPairShadow: {
-      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
-      p2PolicyHash: 'a'.repeat(64),
-      reentryPolicyHash: 'b'.repeat(64),
-      evaluatedV59Entries: 1,
-      missingDecidedAtEntries: 0,
-      unevaluatedP2Entries: 0,
-      nonCausalDecisionEntries: 0,
-      priorSessionCarryPositions: 0,
-      residualOpenPositions: 0,
-      unattributedFills: 0,
-      roundTripDerivationFailed: false,
-      preventedReentryUnblockedEntries: 0,
-      p2ReentryWindowInteractionEntries: 0,
-      reentryRejectionByReason: {},
-      dominantWinner: { entryId: 'e1', symbol: 'NVDA', grossRealizedMicros: '14180000' },
-      actualGrossRealizedMicros: '14180000',
-      controlModeledSessionNetMicros: '14179000',
-      overlap: { entries: 0, filledEntries: 0, symbols: [], actualGrossRealizedMicros: '0' },
-      p2Only: {
-        computable: true,
-        retainedEntries: 1,
-        droppedEntries: 0,
-        droppedFilledEntries: 0,
-        droppedUnfilledEntries: 0,
-        unattributedDroppedFilledEntries: 0,
-        droppedSymbols: [],
-        droppedActualGrossRealizedMicros: '0',
-        avoidedLossGrossMicros: '0',
-        foregoneGainGrossMicros: '0',
-        counterfactualGrossRealizedMicros: '14180000',
-        counterfactualGrossDeltaMicros: '0',
-        directFeesSavedMicros: '0',
-        counterfactualModeledSessionFeesMicros: '1000',
-        modeledSessionFeesSavedMicros: '0',
-        counterfactualModeled2027FeesMicros: '2000',
-        modeled2027FeesSavedMicros: '0',
-        counterfactualNetHoldingPostedFeesMicros: '14180000',
-        counterfactualNetAfterModeledSessionFeesMicros: '14179000',
-        counterfactualNetAfterModeled2027FeesMicros: '14178000',
-        counterfactualGrossExcludingDominantWinnerMicros: '0',
-        counterfactualGrossExcludingTopSymbolMicros: '0',
-      },
-      reentryOnly: {
-        computable: true,
-        retainedEntries: 1,
-        droppedEntries: 0,
-        droppedFilledEntries: 0,
-        droppedUnfilledEntries: 0,
-        unattributedDroppedFilledEntries: 0,
-        droppedSymbols: [],
-        droppedActualGrossRealizedMicros: '0',
-        avoidedLossGrossMicros: '0',
-        foregoneGainGrossMicros: '0',
-        counterfactualGrossRealizedMicros: '14180000',
-        counterfactualGrossDeltaMicros: '0',
-        directFeesSavedMicros: '0',
-        counterfactualModeledSessionFeesMicros: '1000',
-        modeledSessionFeesSavedMicros: '0',
-        counterfactualModeled2027FeesMicros: '2000',
-        modeled2027FeesSavedMicros: '0',
-        counterfactualNetHoldingPostedFeesMicros: '14180000',
-        counterfactualNetAfterModeledSessionFeesMicros: '14179000',
-        counterfactualNetAfterModeled2027FeesMicros: '14178000',
-        counterfactualGrossExcludingDominantWinnerMicros: '0',
-        counterfactualGrossExcludingTopSymbolMicros: '0',
-      },
-      joint: {
-        computable: true,
-        retainedEntries: 1,
-        droppedEntries: 0,
-        droppedFilledEntries: 0,
-        droppedUnfilledEntries: 0,
-        unattributedDroppedFilledEntries: 0,
-        droppedSymbols: [],
-        droppedActualGrossRealizedMicros: '0',
-        avoidedLossGrossMicros: '0',
-        foregoneGainGrossMicros: '0',
-        counterfactualGrossRealizedMicros: '14180000',
-        counterfactualGrossDeltaMicros: '0',
-        directFeesSavedMicros: '0',
-        counterfactualModeledSessionFeesMicros: '1000',
-        modeledSessionFeesSavedMicros: '0',
-        counterfactualModeled2027FeesMicros: '2000',
-        modeled2027FeesSavedMicros: '0',
-        counterfactualNetHoldingPostedFeesMicros: '14180000',
-        counterfactualNetAfterModeledSessionFeesMicros: '14179000',
-        counterfactualNetAfterModeled2027FeesMicros: '14178000',
-        counterfactualGrossExcludingDominantWinnerMicros: '0',
-        counterfactualGrossExcludingTopSymbolMicros: '0',
-      },
-      incrementalGrossDeltaMicros: {
-        p2OverControl: '0',
-        reentryOverControl: '0',
-        jointOverControl: '0',
-        jointOverP2: '0',
-        jointOverReentry: '0',
-      },
-      incrementalModeledSessionNetDeltaMicros: {
-        p2OverControl: '0',
-        reentryOverControl: '0',
-        jointOverControl: '0',
-        jointOverP2: '0',
-        jointOverReentry: '0',
-      },
-    },
     cancellations: {
       submittedEntryOrders: 1,
       filledEntryOrders: 1,
@@ -1755,10 +1555,7 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       sessions: [audit.sessions[0]!],
     }),
   )
-  expect(decodedReceipt.sessions[0]!.xenonAttribution?.realizedPairShadow?.basis).toBe(
-    'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
-  )
-  expect(decodedReceipt.sessions[0]!.evidenceDriftShadow?.basis).toBe('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY')
+  expect(decodedReceipt.sessions[0]!.xenonAttribution?.byPhase.openingBasket.unhedgedOpeningLegs).toEqual(['NVDA'])
   const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v59Protocol }))
   expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
   expect(card.intraday.slippage).toEqual({

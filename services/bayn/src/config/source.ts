@@ -15,8 +15,17 @@ import {
 } from '../schemas'
 import {
   CapitalAuthoritySelectionSchema,
+  defaultFeatureFlagsCacheTtlMs,
+  defaultFeatureFlagsEntityId,
+  defaultFeatureFlagsNamespaceKey,
+  defaultFeatureFlagsTimeoutMs,
+  maximumFeatureFlagsCacheTtlMs,
+  maximumFeatureFlagsTimeoutMs,
   maximumOperationalThresholdMs,
+  minimumFeatureFlagsCacheTtlMs,
+  minimumFeatureFlagsTimeoutMs,
   minimumOperationalThresholdMs,
+  type FeatureFlagsRuntimeConfig,
   type ParsedRuntimeConfig,
 } from './model'
 import { kafkaBootstrapDeadlineMs, KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
@@ -27,6 +36,12 @@ const ProvenanceMode = Schema.Literals(['production', 'development'])
 const RetryAttempts = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))
 const OperationalThresholdMs = Schema.Int.check(
   Schema.isBetween({ minimum: minimumOperationalThresholdMs, maximum: maximumOperationalThresholdMs }),
+)
+const FeatureFlagsTimeoutMs = Schema.Int.check(
+  Schema.isBetween({ minimum: minimumFeatureFlagsTimeoutMs, maximum: maximumFeatureFlagsTimeoutMs }),
+)
+const FeatureFlagsCacheTtlMs = Schema.Int.check(
+  Schema.isBetween({ minimum: minimumFeatureFlagsCacheTtlMs, maximum: maximumFeatureFlagsCacheTtlMs }),
 )
 
 export const ReplicaAddresses = Schema.Trim.pipe(
@@ -51,36 +66,51 @@ const operationalThreshold = (name: string, fallback: number) =>
   Config.schema(OperationalThresholdMs, name).pipe(Config.withDefault(fallback))
 
 export const kafkaMarketConfig = Config.option(Config.schema(ReplicaAddresses, 'BAYN_KAFKA_BROKERS')).pipe(
-  Config.flatMap(
-    (brokers): Config.Config<KafkaMarketConfig | undefined> =>
-      Option.isNone(brokers)
-        ? Config.succeed(undefined)
-        : Config.all({
-            brokers: Config.succeed(brokers.value),
-            technicalFeaturesTopic: Config.option(nonEmptyString('BAYN_KAFKA_TECHNICAL_FEATURES_TOPIC')).pipe(
-              Config.map(Option.getOrUndefined),
-            ),
-            webullBarsTopic: Config.option(nonEmptyString('BAYN_KAFKA_WEBULL_BARS_TOPIC')).pipe(
-              Config.map(Option.getOrUndefined),
-            ),
-            username: nonEmptyString('BAYN_KAFKA_USERNAME'),
-            password: secretString('BAYN_KAFKA_PASSWORD'),
-            groupPrefix: nonEmptyString('BAYN_KAFKA_GROUP_PREFIX').pipe(Config.withDefault('bayn-market-v1')),
-            operationTimeoutMs: operationalThreshold('BAYN_KAFKA_OPERATION_TIMEOUT_MS', 10_000),
-            bootstrapTimeoutMs: Config.schema(
-              Schema.Literal(kafkaBootstrapDeadlineMs),
-              'BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS',
-            ).pipe(Config.withDefault(kafkaBootstrapDeadlineMs)),
-            timestampPolicy: Config.schema(
-              Schema.Literal(KafkaBootstrapTimestampPolicy.ProducerClock),
-              'BAYN_KAFKA_TIMESTAMP_POLICY',
-            ),
-          }),
+  Config.flatMap((brokers): Config.Config<KafkaMarketConfig | undefined> =>
+    Option.isNone(brokers)
+      ? Config.succeed(undefined)
+      : Config.all({
+          brokers: Config.succeed(brokers.value),
+          technicalFeaturesTopic: Config.option(nonEmptyString('BAYN_KAFKA_TECHNICAL_FEATURES_TOPIC')).pipe(
+            Config.map(Option.getOrUndefined),
+          ),
+          webullBarsTopic: Config.option(nonEmptyString('BAYN_KAFKA_WEBULL_BARS_TOPIC')).pipe(
+            Config.map(Option.getOrUndefined),
+          ),
+          username: nonEmptyString('BAYN_KAFKA_USERNAME'),
+          password: secretString('BAYN_KAFKA_PASSWORD'),
+          groupPrefix: nonEmptyString('BAYN_KAFKA_GROUP_PREFIX').pipe(Config.withDefault('bayn-market-v1')),
+          operationTimeoutMs: operationalThreshold('BAYN_KAFKA_OPERATION_TIMEOUT_MS', 10_000),
+          bootstrapTimeoutMs: Config.schema(
+            Schema.Literal(kafkaBootstrapDeadlineMs),
+            'BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS',
+          ).pipe(Config.withDefault(kafkaBootstrapDeadlineMs)),
+          timestampPolicy: Config.schema(
+            Schema.Literal(KafkaBootstrapTimestampPolicy.ProducerClock),
+            'BAYN_KAFKA_TIMESTAMP_POLICY',
+          ),
+        }),
   ),
 )
 
+export const featureFlagsConfig: Config.Config<FeatureFlagsRuntimeConfig> = Config.all({
+  enabled: Config.Boolean('BAYN_FEATURE_FLAGS_ENABLED').pipe(Config.withDefault(false)),
+  url: Config.option(nonEmptyString('BAYN_FEATURE_FLAGS_URL')).pipe(Config.map(Option.getOrUndefined)),
+  timeoutMs: Config.schema(FeatureFlagsTimeoutMs, 'BAYN_FEATURE_FLAGS_TIMEOUT_MS').pipe(
+    Config.withDefault(defaultFeatureFlagsTimeoutMs),
+  ),
+  namespaceKey: nonEmptyString('BAYN_FEATURE_FLAGS_NAMESPACE').pipe(
+    Config.withDefault(defaultFeatureFlagsNamespaceKey),
+  ),
+  entityId: nonEmptyString('BAYN_FEATURE_FLAGS_ENTITY_ID').pipe(Config.withDefault(defaultFeatureFlagsEntityId)),
+  cacheTtlMs: Config.schema(FeatureFlagsCacheTtlMs, 'BAYN_FEATURE_FLAGS_CACHE_TTL_MS').pipe(
+    Config.withDefault(defaultFeatureFlagsCacheTtlMs),
+  ),
+})
+
 export const runtimeConfigSource = Config.all({
   kafka: kafkaMarketConfig,
+  featureFlags: featureFlagsConfig,
   nativeArrivalCapture: Config.Boolean('BAYN_NATIVE_ARRIVAL_CAPTURE').pipe(Config.withDefault(false)),
   nativeArrivalCaptureUntil: Config.option(Config.schema(UtcInstantSchema, 'BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL')),
   nativeArrivalCaptureWindows: Config.option(
@@ -138,61 +168,60 @@ export const runtimeConfigSource = Config.all({
   tigerBeetleReplicaAddresses: Config.schema(ReplicaAddresses, 'BAYN_TIGERBEETLE_ADDRESSES'),
   tigerBeetleLedger: positiveInteger('BAYN_TIGERBEETLE_LEDGER', 7001),
 }).pipe(
-  Config.map(
-    (config): ParsedRuntimeConfig => ({
-      kafka: config.kafka,
-      nativeArrivalCapture: config.nativeArrivalCapture,
-      nativeArrivalCaptureUntil: Option.getOrUndefined(config.nativeArrivalCaptureUntil),
-      nativeArrivalCaptureWindows: Option.getOrUndefined(config.nativeArrivalCaptureWindows),
-      jevKey: Option.getOrUndefined(config.jevKey),
-      host: config.host,
-      port: config.port,
-      capitalActivationRequestJson: Option.getOrUndefined(config.capitalActivationRequestJson),
-      researchCapitalBuildLineageJson: Option.getOrUndefined(config.researchCapitalBuildLineageJson),
-      brokerAccess: config.brokerAccess,
-      capitalAuthority: config.capitalAuthority,
-      persistedCapitalGrantHash: Option.getOrUndefined(config.persistedCapitalGrantHash),
-      configuredBuild: {
-        sourceRevision: config.sourceRevision,
-        imageRepository: config.imageRepository,
-        imageDigest: config.imageDigest,
-        strategyBehaviorHash: config.strategyBehaviorHash,
-        strategyParameterHash: config.strategyParameterHash,
-      },
-      provenanceMode: config.provenanceMode,
-      healthIntervalMs: config.healthIntervalMs,
-      operationTimeoutMs: config.operationTimeoutMs,
-      expectedExecutionControllerPlanHash: Option.getOrUndefined(config.expectedExecutionControllerPlanHash),
-      cycleStallThresholdMs: config.cycleStallThresholdMs,
-      reconciliationStaleThresholdMs: config.reconciliationStaleThresholdMs,
-      unknownMutationThresholdMs: config.unknownMutationThresholdMs,
-      authorityGenerationHash: Option.getOrUndefined(config.authorityGenerationHash),
-      configuredAlpaca: {
-        provider: config.brokerProvider,
-        environment: config.brokerEnvironment,
-        baseUrl: config.alpacaBaseUrl,
-        accountId: Option.getOrUndefined(config.alpacaAccountId),
-        key: Option.getOrUndefined(config.alpacaKey),
-        secret: Option.getOrUndefined(config.alpacaSecret),
-        proxyUrl: config.alpacaProxyUrl,
-        retryAttempts: config.alpacaRetryAttempts,
-        reconciliationIntervalMs: config.reconciliationIntervalMs,
-      },
-      clickhouse: {
-        url: config.clickhouseUrl,
-        username: config.clickhouseUsername,
-        password: config.clickhousePassword,
-      },
-      postgres: {
-        url: config.postgresUrl,
-        tls: config.postgresTls,
-        caPath: config.postgresCaPath,
-      },
-      tigerBeetle: {
-        clusterId: config.tigerBeetleClusterId,
-        replicaAddresses: config.tigerBeetleReplicaAddresses,
-        ledger: config.tigerBeetleLedger,
-      },
-    }),
-  ),
+  Config.map((config): ParsedRuntimeConfig => ({
+    kafka: config.kafka,
+    featureFlags: config.featureFlags,
+    nativeArrivalCapture: config.nativeArrivalCapture,
+    nativeArrivalCaptureUntil: Option.getOrUndefined(config.nativeArrivalCaptureUntil),
+    nativeArrivalCaptureWindows: Option.getOrUndefined(config.nativeArrivalCaptureWindows),
+    jevKey: Option.getOrUndefined(config.jevKey),
+    host: config.host,
+    port: config.port,
+    capitalActivationRequestJson: Option.getOrUndefined(config.capitalActivationRequestJson),
+    researchCapitalBuildLineageJson: Option.getOrUndefined(config.researchCapitalBuildLineageJson),
+    brokerAccess: config.brokerAccess,
+    capitalAuthority: config.capitalAuthority,
+    persistedCapitalGrantHash: Option.getOrUndefined(config.persistedCapitalGrantHash),
+    configuredBuild: {
+      sourceRevision: config.sourceRevision,
+      imageRepository: config.imageRepository,
+      imageDigest: config.imageDigest,
+      strategyBehaviorHash: config.strategyBehaviorHash,
+      strategyParameterHash: config.strategyParameterHash,
+    },
+    provenanceMode: config.provenanceMode,
+    healthIntervalMs: config.healthIntervalMs,
+    operationTimeoutMs: config.operationTimeoutMs,
+    expectedExecutionControllerPlanHash: Option.getOrUndefined(config.expectedExecutionControllerPlanHash),
+    cycleStallThresholdMs: config.cycleStallThresholdMs,
+    reconciliationStaleThresholdMs: config.reconciliationStaleThresholdMs,
+    unknownMutationThresholdMs: config.unknownMutationThresholdMs,
+    authorityGenerationHash: Option.getOrUndefined(config.authorityGenerationHash),
+    configuredAlpaca: {
+      provider: config.brokerProvider,
+      environment: config.brokerEnvironment,
+      baseUrl: config.alpacaBaseUrl,
+      accountId: Option.getOrUndefined(config.alpacaAccountId),
+      key: Option.getOrUndefined(config.alpacaKey),
+      secret: Option.getOrUndefined(config.alpacaSecret),
+      proxyUrl: config.alpacaProxyUrl,
+      retryAttempts: config.alpacaRetryAttempts,
+      reconciliationIntervalMs: config.reconciliationIntervalMs,
+    },
+    clickhouse: {
+      url: config.clickhouseUrl,
+      username: config.clickhouseUsername,
+      password: config.clickhousePassword,
+    },
+    postgres: {
+      url: config.postgresUrl,
+      tls: config.postgresTls,
+      caPath: config.postgresCaPath,
+    },
+    tigerBeetle: {
+      clusterId: config.tigerBeetleClusterId,
+      replicaAddresses: config.tigerBeetleReplicaAddresses,
+      ledger: config.tigerBeetleLedger,
+    },
+  })),
 )

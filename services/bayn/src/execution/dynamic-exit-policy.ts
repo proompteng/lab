@@ -15,8 +15,15 @@ import {
   isAlpacaWorkingLegStatus,
 } from '../broker/alpaca/wire-adapters'
 import { OrderStatus } from './contracts'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
+import {
+  planXenonExecutableProfitLockStopReplacement,
+  type ExecutableProfitLockInput,
+  type XenonExecutableProfitLockPolicy,
+  type XenonExecutableProfitLockStopPlan,
+} from '../jev/executable-profit-lock'
 import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import {
   NonNegativeIntegerSchema,
@@ -510,3 +517,97 @@ export const closeTrail50SessionHoldDynamicExitPolicy: DynamicExitPolicy = Objec
 export const closeTrail50SessionHoldDynamicExitPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(closeTrail50SessionHoldDynamicExitPolicy),
 )
+
+export type XenonExecutableProfitLockAlpacaReplacement =
+  | Extract<XenonExecutableProfitLockStopPlan, { readonly shouldReplace: false }>
+  | (Extract<XenonExecutableProfitLockStopPlan, { readonly shouldReplace: true }> & {
+      readonly request: AtomicStopReplaceRequest
+    })
+
+/**
+ * Flag-gated (`xenonExecutableProfitLock`) resting stop-limit PATCH replacement builder for mature
+ * directional Xenon positions. Preserves initial stop monotonicity and `$0.01` take-profit separation.
+ */
+export const planXenonExecutableProfitLockAlpacaReplacement = (input: {
+  readonly featureFlags?: BaynFeatureFlags
+  readonly quoteTrace: ExecutableProfitLockInput
+  readonly protection: DynamicExitSnapshot['protection']
+  readonly policy?: XenonExecutableProfitLockPolicy
+}): Result.Result<XenonExecutableProfitLockAlpacaReplacement, DynamicExitError> =>
+  Result.gen(function* () {
+    const { protection, quoteTrace } = input
+    const planned = planXenonExecutableProfitLockStopReplacement({
+      ...(input.featureFlags === undefined ? {} : { featureFlags: input.featureFlags }),
+      quoteTrace: {
+        ...quoteTrace,
+        initialStopPriceMicros: quoteTrace.initialStopPriceMicros ?? protection.initialStopPriceMicros,
+      },
+      currentStopPriceMicros: protection.stopPriceMicros,
+      currentStopLimitPriceMicros: protection.stopLimitPriceMicros,
+      ...(input.policy === undefined ? {} : { policy: input.policy }),
+    })
+    if (!planned.shouldReplace) return planned
+    const long = quoteTrace.side === 'LONG'
+    const direction = long ? 1n : -1n
+    if (
+      protection.takeProfit !== undefined &&
+      direction * (protection.takeProfit.priceMicros - planned.stopPriceMicros) < MIN_STOP_SEPARATION_MICROS
+    ) {
+      return { shouldReplace: false, reason: 'NO_TIGHTENING', trace: planned.trace } as const
+    }
+    const identity = protection.identity
+    if (identity === undefined) {
+      return yield* fail('REPLACE_REQUEST_REJECTED', 'active stop has no broker identity')
+    }
+    const positionSide = long ? PositionSide.Long : PositionSide.Short
+    const { brokerOrderId, currentClientOrderId, existingClientOrderIds } = identity
+    const { stopPriceMicros, stopLimitPriceMicros } = planned
+    const clientOrderId = yield* deriveStopReplaceClientOrderId({
+      brokerOrderId,
+      symbol: quoteTrace.symbol,
+      side: positionSide,
+      stopPriceMicros,
+      stopLimitPriceMicros,
+    }).pipe(
+      Result.mapError(
+        (error) =>
+          new DynamicExitError({
+            reason: 'REPLACE_REQUEST_REJECTED',
+            message: error.message,
+          }),
+      ),
+    )
+    if (clientOrderId === currentClientOrderId || existingClientOrderIds?.includes(clientOrderId) === true) {
+      return yield* fail('REPLACE_REQUEST_REJECTED', 'derived client order ID collides with an observed order')
+    }
+    const path = replaceOrderPath(brokerOrderId)
+    const body = {
+      stop_price: microsToAlpacaDecimal(stopPriceMicros),
+      limit_price: microsToAlpacaDecimal(stopLimitPriceMicros),
+      client_order_id: clientOrderId,
+    }
+    const wire = { method: 'PATCH' as const, path, body }
+    const requestHash = yield* canonicalHashV1Result(wire).pipe(
+      Result.mapError(
+        () =>
+          new DynamicExitError({
+            reason: 'REPLACE_REQUEST_REJECTED',
+            message: 'could not hash the profit-lock replacement request',
+          }),
+      ),
+    )
+    const request: AtomicStopReplaceRequest = {
+      ...wire,
+      requestHash,
+      brokerOrderId,
+      symbol: quoteTrace.symbol,
+      positionSide,
+      orderSide: exitOrderSideForPosition(positionSide),
+      currentStopPriceMicros: protection.stopPriceMicros,
+      stopPriceMicros,
+      stopLimitPriceMicros,
+      ...(protection.takeProfit === undefined ? {} : { takeProfitLimitPriceMicros: protection.takeProfit.priceMicros }),
+      clientOrderId,
+    }
+    return { ...planned, request }
+  })

@@ -139,6 +139,18 @@ spec:
               value: "30000"
             - name: BAYN_OPERATION_TIMEOUT_MS
               value: "30000"
+            - name: BAYN_FEATURE_FLAGS_ENABLED
+              value: "true"
+            - name: BAYN_FEATURE_FLAGS_URL
+              value: http://feature-flags.feature-flags.svc.cluster.local:8013
+            - name: BAYN_FEATURE_FLAGS_TIMEOUT_MS
+              value: "500"
+            - name: BAYN_FEATURE_FLAGS_NAMESPACE
+              value: default
+            - name: BAYN_FEATURE_FLAGS_ENTITY_ID
+              value: bayn
+            - name: BAYN_FEATURE_FLAGS_CACHE_TTL_MS
+              value: "15000"
             - name: BAYN_CLICKHOUSE_URL
               value: http://torghut-clickhouse.torghut.svc.cluster.local:8123
             - name: BAYN_CLICKHOUSE_USERNAME

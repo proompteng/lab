@@ -5,9 +5,9 @@ import { cryptoMaximumTakerFeeBps } from '../../src/broker/crypto-fees'
 import { computeCausalSessionVwapFromHistory } from '../../src/jev/annotated-chart-renderer'
 import {
   estimateRollingXenonEdge,
-  evaluateRollingXenonCostShadow,
+  evaluateRollingXenonCostHurdle,
   type RollingXenonSessionReturn,
-} from '../../src/jev/rolling-xenon-cost-shadow'
+} from '../../src/jev/rolling-xenon-cost-hurdle'
 import { portfolioRiskClusterForSymbol, portfolioShortCollateralBps } from '../../src/jev/portfolio-risk-allocator'
 import { candidateJevProtocolV59Document as protocol } from '../../src/jev/protocol'
 import { evaluateShortLiquidityGateV2 } from '../../src/jev/short-liquidity-gate'
@@ -510,7 +510,7 @@ export const createRollingXenonStudy = (mode: Mode, valuationDate?: Session['ses
       spreadBps: 6,
       slippageBps: 6,
     }
-    const cost = { ...costs, ...evaluateRollingXenonCostShadow(costs) }
+    const cost = { ...costs, ...evaluateRollingXenonCostHurdle(costs) }
     const feeDate = valuationDate ?? sessionDate
     const run = (schedule: Schedule) => replayRollingXenon(plan, schedule, mode, feeDate)
     const off = run('off')

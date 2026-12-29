@@ -1,12 +1,15 @@
 import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { ceilDivSigned } from '../fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { intradayInstantNanos as ns, millisecondsAsNanos } from '../market-data/intraday/time'
+import type { IntradayQuote } from '../market-data/intraday/model'
+import { compareIntradayInstants, intradayInstantNanos as ns, millisecondsAsNanos } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp, NonNegativeIntegerSchema, PositiveIntegerSchema, strictParseOptions } from '../schemas'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 
 const BPS_SCALE = 10_000n
 const MIN_STOP_SEPARATION_MICROS = 10_000n
@@ -377,5 +380,133 @@ export const evaluateExecutableProfitLockQuoteTrace = (
     finalStopPriceMicros: activeStopMicros === null ? null : activeStopMicros.toString(),
     ratchetUpdateCount,
     triggered,
+  }
+}
+
+export type XenonExecutableProfitLockStopPlan =
+  | {
+      readonly shouldReplace: false
+      readonly reason: 'FLAG_DISABLED' | 'INVALID_TRACE' | 'NOT_ARMED' | 'NO_TIGHTENING' | 'UNREPRESENTABLE_STOP_LIMIT'
+      readonly trace: ExecutableProfitLockResult | null
+    }
+  | {
+      readonly shouldReplace: true
+      readonly reason: 'PROFIT_LOCK_RATCHET'
+      readonly stopPriceMicros: bigint
+      readonly stopLimitPriceMicros: bigint
+      readonly trace: ExecutableProfitLockResult
+    }
+
+/**
+ * Converts received intraday quotes for `symbol` into causal `ExecutableProfitLockQuote` samples.
+ */
+export const executableProfitLockQuotesFromIntradayQuotes = (
+  quotes: readonly Pick<
+    IntradayQuote,
+    'symbol' | 'eventAt' | 'ingestedAt' | 'bidPrice' | 'askPrice' | 'bidSize' | 'askSize'
+  >[],
+  symbol: string,
+  side: 'LONG' | 'SHORT',
+): readonly ExecutableProfitLockQuote[] => {
+  const long = side === 'LONG'
+  const filtered = quotes
+    .filter((quote) => quote.symbol === symbol)
+    .toSorted((left, right) => {
+      const leftTick = left.ingestedAt ?? left.eventAt
+      const rightTick = right.ingestedAt ?? right.eventAt
+      const byTick = compareIntradayInstants(leftTick, rightTick)
+      return byTick !== 0 ? byTick : compareIntradayInstants(left.eventAt, right.eventAt)
+    })
+  const converted: ExecutableProfitLockQuote[] = []
+  let previousTickAt: string | undefined
+  for (const quote of filtered) {
+    const tickAt = quote.ingestedAt ?? quote.eventAt
+    if (previousTickAt !== undefined && compareIntradayInstants(tickAt, previousTickAt) <= 0) continue
+    const bidRes = priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+    const askRes = priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+    if (Result.isFailure(bidRes) || Result.isFailure(askRes)) continue
+    const bid = bidRes.success
+    const ask = askRes.success
+    const displayedShares = Math.floor(long ? quote.bidSize : quote.askSize)
+    if (bid <= 0n || ask < bid || !Number.isSafeInteger(displayedShares) || displayedShares <= 0) continue
+    previousTickAt = tickAt
+    converted.push({
+      tickAt,
+      eventAt: quote.eventAt,
+      ingestedAt: tickAt,
+      priceMicros: (long ? bid : ask).toString(),
+      oppositePriceMicros: (long ? ask : bid).toString(),
+      displayedShares,
+    })
+  }
+  return converted
+}
+
+/**
+ * Pure, flag-gated stop-limit replacement planner backed by `evaluateExecutableProfitLockQuoteTrace`.
+ * Returns `shouldReplace: false` when `xenonExecutableProfitLock` is `false` or when no strictly
+ * tighter, tick-aligned, separation-safe profit-lock stop exists; never loosens the initial or current stop.
+ */
+export const planXenonExecutableProfitLockStopReplacement = (input: {
+  readonly featureFlags?: BaynFeatureFlags
+  readonly quoteTrace: ExecutableProfitLockInput
+  readonly currentStopPriceMicros: bigint
+  readonly currentStopLimitPriceMicros: bigint
+  readonly policy?: XenonExecutableProfitLockPolicy
+}): XenonExecutableProfitLockStopPlan => {
+  if (input.featureFlags?.xenonExecutableProfitLock !== true) {
+    return { shouldReplace: false, reason: 'FLAG_DISABLED', trace: null }
+  }
+  const long = input.quoteTrace.side === 'LONG'
+  const sign = long ? 1n : -1n
+  const collarOffset = sign * (input.currentStopPriceMicros - input.currentStopLimitPriceMicros)
+  if (input.currentStopPriceMicros <= 0n || input.currentStopLimitPriceMicros <= 0n || collarOffset < 0n) {
+    return { shouldReplace: false, reason: 'UNREPRESENTABLE_STOP_LIMIT', trace: null }
+  }
+  const floorStop =
+    input.quoteTrace.initialStopPriceMicros == null
+      ? input.currentStopPriceMicros
+      : sign * (input.currentStopPriceMicros - input.quoteTrace.initialStopPriceMicros) >= 0n
+        ? input.currentStopPriceMicros
+        : input.quoteTrace.initialStopPriceMicros
+  const trace = evaluateExecutableProfitLockQuoteTrace(
+    { ...input.quoteTrace, initialStopPriceMicros: floorStop },
+    input.policy ?? xenonExecutableProfitLockPolicy,
+  )
+  if (trace === null) {
+    return { shouldReplace: false, reason: 'INVALID_TRACE', trace: null }
+  }
+  if (trace.finalStopPriceMicros === null) {
+    return { shouldReplace: false, reason: 'NOT_ARMED', trace }
+  }
+  const nextStopPriceMicros = BigInt(trace.finalStopPriceMicros)
+  if (
+    sign * (nextStopPriceMicros - input.currentStopPriceMicros) <= 0n ||
+    sign * (nextStopPriceMicros - floorStop) <= 0n
+  ) {
+    return { shouldReplace: false, reason: 'NO_TIGHTENING', trace }
+  }
+  const rawStopLimit = nextStopPriceMicros - sign * collarOffset
+  if (rawStopLimit <= 0n) {
+    return { shouldReplace: false, reason: 'UNREPRESENTABLE_STOP_LIMIT', trace }
+  }
+  const nextStopLimitPriceMicros = quantizeInstrumentPriceMicros(
+    input.quoteTrace.symbol,
+    rawStopLimit,
+    long ? 'DOWN' : 'UP',
+  )
+  if (
+    nextStopLimitPriceMicros <= 0n ||
+    quantizeInstrumentPriceMicros(input.quoteTrace.symbol, nextStopPriceMicros, 'DOWN') !== nextStopPriceMicros ||
+    sign * (nextStopPriceMicros - nextStopLimitPriceMicros) < 0n
+  ) {
+    return { shouldReplace: false, reason: 'UNREPRESENTABLE_STOP_LIMIT', trace }
+  }
+  return {
+    shouldReplace: true,
+    reason: 'PROFIT_LOCK_RATCHET',
+    stopPriceMicros: nextStopPriceMicros,
+    stopLimitPriceMicros: nextStopLimitPriceMicros,
+    trace,
   }
 }

@@ -12,8 +12,12 @@ import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap } from './xenon-history'
 import { xenonEntryOrdersWithFeatures, type XenonCandidateFeatureContext } from './xenon-signals'
+import { buildWallClockVisibleWindow } from './v59-context-v2'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
+import type { SessionClosedRoundTrip } from './session-reentry-policy'
+import type { Fill } from '../execution/contracts'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
@@ -923,11 +927,20 @@ const openingHistoryFor = (
   return bars
 }
 
+export interface JevTradingSignalOptions {
+  readonly featureFlags?: BaynFeatureFlags
+  readonly completedP2Baskets?: number
+  readonly priorRollingClusters?: readonly string[]
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionFills?: readonly Fill[]
+}
+
 export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex = signalIndexFor(observation.snapshot),
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     const { symbol } = ctx.order
@@ -939,7 +952,14 @@ export const xenonV59RequestFromObservation = (
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
         : 0
-    const built = yield* buildXenonV59CandidateContext(snapshot, index, ctx, wideRecovered, spreadBps)
+    const built = yield* buildXenonV59CandidateContext(
+      snapshot,
+      index,
+      ctx,
+      wideRecovered,
+      spreadBps,
+      options?.featureFlags?.xenonV59ContextChartV2 === true,
+    )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
       return yield* unavailable('Missing history or price discontinuity at the Xenon open for ' + symbol)
@@ -964,6 +984,7 @@ const buildXenonV59CandidateContext = (
   ctx: XenonCandidateFeatureContext,
   wideRecovered: boolean,
   spreadBps: number,
+  useContextV2 = false,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -993,37 +1014,71 @@ const buildXenonV59CandidateContext = (
       if (!Number.isInteger(minuteIndex) || minuteIndex < 0 || minuteIndex > ctx.signalMinute) continue
       byMinute.set(minuteIndex, bar)
     }
-    const orderedMinutes = [...byMinute.keys()].sort((a, b) => a - b)
-    if (orderedMinutes.length === 0)
-      return yield* unavailable(`Xenon v59 lacks causal session bars for ${ctx.order.symbol}`)
-    const fullAscending = orderedMinutes.map((m, idx) => {
-      const b = byMinute.get(m)!
-      return {
-        minuteBeforeWindowEnd: orderedMinutes.length - idx,
-        open: b.open,
-        high: b.high,
-        low: b.low,
-        close: b.close,
-        volume: b.volume,
+    let visibleBars: readonly {
+      readonly minuteBeforeWindowEnd: number
+      readonly open: number
+      readonly high: number
+      readonly low: number
+      readonly close: number
+      readonly volume: number
+    }[]
+    let visibleVwap: readonly number[]
+    let lookbackStartMinute: number
+    let v2Window:
+      | {
+          readonly lookbackStartIndex: number
+          readonly lookbackEndIndex: number
+          readonly tapeContinuity: 'COMPLETE_CONTINUOUS' | 'MINOR_GAPS' | 'SPARSE_GAPS'
+        }
+      | undefined
+    if (useContextV2) {
+      const window = yield* buildWallClockVisibleWindow({
+        barsByMinute: byMinute,
+        signalMinute: ctx.signalMinute,
+        signalLookbackStartMinute: ctx.signalLookbackStartMinute,
+      })
+      visibleBars = window.visibleBars
+      visibleVwap = window.visibleSessionVwap
+      lookbackStartMinute = window.lookbackStartMinute
+      v2Window = {
+        lookbackStartIndex: window.lookbackStartIndex,
+        lookbackEndIndex: window.lookbackEndIndex,
+        tapeContinuity: window.tapeContinuity,
       }
-    })
-    const fullVwap = computeCausalSessionVwap(fullAscending)
-    const visibleStart = Math.max(0, fullAscending.length - 120)
-    const visibleRaw = fullAscending.slice(visibleStart)
-    const visibleVwap = fullVwap.slice(visibleStart)
-    const visibleBars = visibleRaw.map((b, i) => ({
-      ...b,
-      minuteBeforeWindowEnd: visibleRaw.length - i,
-    }))
+    } else {
+      const orderedMinutes = [...byMinute.keys()].sort((a, b) => a - b)
+      if (orderedMinutes.length === 0)
+        return yield* unavailable(`Xenon v59 lacks causal session bars for ${ctx.order.symbol}`)
+      const fullAscending = orderedMinutes.map((m, idx) => {
+        const b = byMinute.get(m)!
+        return {
+          minuteBeforeWindowEnd: orderedMinutes.length - idx,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+        }
+      })
+      const fullVwap = computeCausalSessionVwap(fullAscending)
+      const visibleStart = Math.max(0, fullAscending.length - 120)
+      const visibleRaw = fullAscending.slice(visibleStart)
+      visibleVwap = fullVwap.slice(visibleStart)
+      visibleBars = visibleRaw.map((b, i) => ({
+        ...b,
+        minuteBeforeWindowEnd: visibleRaw.length - i,
+      }))
+      const windowStartMinute = ctx.signalMinute - visibleBars.length + 1
+      lookbackStartMinute = Math.max(ctx.signalLookbackStartMinute, windowStartMinute)
+    }
     const lookbackEndMinute = ctx.signalMinute
-    const windowStartMinute = ctx.signalMinute - visibleBars.length + 1
-    const lookbackStartMinute = Math.max(ctx.signalLookbackStartMinute, windowStartMinute)
     const entryPriceMicros = ctx.originatingBarCloseMicros
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros
     if (entryPriceMicros <= 0n || stopPriceMicros <= 0n)
       return yield* unavailable(`Xenon v59 candidate ${ctx.order.symbol} lacks positive entry/stop prices`)
     const context: XenonV59CandidateNumericalContext = {
       schemaVersion: 'bayn.xenon-v59-candidate-context.v1',
+      ...(useContextV2 && v2Window !== undefined ? { contextVersion: 'v2' as const, v2Window } : {}),
       tag: ctx.order.tag as XenonOrderTag,
       side: ctx.order.side,
       stopBps: ctx.stopBps,
@@ -1055,33 +1110,48 @@ const buildXenonV59CandidateContext = (
 const xenonV59RequestForSymbol = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   symbol: string,
+  options?: JevTradingSignalOptions,
 ) =>
-  xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 }).pipe(
+  xenonEntryOrdersWithFeatures(observation, {
+    graceMinutes: 2,
+    ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...(options?.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+    ...(options?.priorRollingClusters === undefined ? {} : { priorRollingClusters: options.priorRollingClusters }),
+    ...(options?.sessionClosedRoundTrips === undefined
+      ? {}
+      : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+    ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+  }).pipe(
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return xenonV59RequestFromObservation(observation, ctx)
+      return xenonV59RequestFromObservation(observation, ctx, undefined, undefined, options)
     }),
   )
 
-export const makeJevTradingSignalRequest = (input: unknown, symbol: string) =>
+export const makeJevTradingSignalRequest = (input: unknown, symbol: string, options?: JevTradingSignalOptions) =>
   reproduceJevCandidateObservation(input).pipe(
     Result.flatMap((observation) => {
       if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-        return xenonV59RequestForSymbol(observation, symbol)
+        return xenonV59RequestForSymbol(observation, symbol, options)
       }
       return requestFromSnapshot(observation.snapshot, symbol, observation, null)
     }),
   )
 
-export const reproduceJevRequestFromObservation = (request: JevEvaluationRequest, input: unknown) =>
+export const reproduceJevRequestFromObservation = (
+  request: JevEvaluationRequest,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) =>
   reproduceJevCandidateObservation(input).pipe(
-    Result.flatMap((observation) => reproduceJevRequestFromVerifiedObservation(request, observation)),
+    Result.flatMap((observation) => reproduceJevRequestFromVerifiedObservation(request, observation, options)),
   )
 
 export const reproduceJevRequestFromVerifiedObservation = (
   request: JevEvaluationRequest,
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     if (
@@ -1092,9 +1162,21 @@ export const reproduceJevRequestFromVerifiedObservation = (
       !observation.protocol.candidateSymbols.includes(request.symbol)
     )
       return yield* unavailable('Jev request does not belong to its reproduced observation')
+    const rawXenonCandidate = request.request.numericalState['xenonCandidate']
+    const requestUsesContextV2 =
+      typeof rawXenonCandidate === 'object' &&
+      rawXenonCandidate !== null &&
+      'contextVersion' in rawXenonCandidate &&
+      (rawXenonCandidate as { readonly contextVersion?: unknown }).contextVersion === 'v2'
+    const effectiveOptions: JevTradingSignalOptions | undefined =
+      options !== undefined
+        ? options
+        : requestUsesContextV2
+          ? { featureFlags: { ...defaultBaynFeatureFlags, xenonV59ContextChartV2: true } }
+          : undefined
     const prepared =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
-        ? yield* xenonV59RequestForSymbol(observation, request.symbol)
+        ? yield* xenonV59RequestForSymbol(observation, request.symbol, effectiveOptions)
         : yield* requestFromSnapshot(
             observation.snapshot,
             request.symbol,
@@ -1110,6 +1192,7 @@ const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     const { snapshot, protocol } = observation
@@ -1138,7 +1221,18 @@ const batchFromObservation = (
       usesXenonJevSystemOneFilter(protocol)
     const xenonV59Contexts = xenonJevFilter
       ? new Map(
-          (yield* xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 })).map((ctx) => [ctx.order.symbol, ctx]),
+          (yield* xenonEntryOrdersWithFeatures(observation, {
+            graceMinutes: 2,
+            ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+            ...(options?.completedP2Baskets === undefined ? {} : { completedP2Baskets: options.completedP2Baskets }),
+            ...(options?.priorRollingClusters === undefined
+              ? {}
+              : { priorRollingClusters: options.priorRollingClusters }),
+            ...(options?.sessionClosedRoundTrips === undefined
+              ? {}
+              : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+            ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+          })).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined
     const candidates: PreparedJevBatchCandidate[] = []
@@ -1295,7 +1389,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index, openingHistory)
+          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index, openingHistory, options)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({
@@ -1341,9 +1435,12 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
+  readonly options?: JevTradingSignalOptions
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
+    Result.flatMap((observation) =>
+      batchFromObservation(observation, input.expiresAt, input.planVersion, input.options),
+    ),
     Result.map(({ plan }) => plan),
   )
 
@@ -1365,10 +1462,11 @@ export const prepareJevTradingSignalBatch = (
   source: OwnedJevObservation,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     if (!isOwnedJevObservation(source)) return yield* unavailable('Jev batch requires an independently verified source')
-    const preparedPlan = yield* batchFromObservation(source.verified, expiresAt, planVersion)
+    const preparedPlan = yield* batchFromObservation(source.verified, expiresAt, planVersion, options)
     const batch: PreparedJevBatch = {
       [PreparedBatchTypeId]: true,
       plan: preparedPlan.plan,
@@ -1382,19 +1480,24 @@ export const prepareJevTradingSignalBatch = (
 export const reproduceDecodedJevTradingSignalBatchEvidence = (
   inputObservation: Parameters<typeof reproduceDecodedJevCandidateObservation>[0],
   plan: JevBatchPlan,
+  options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
     const { batchId, ...material } = plan
     if ((yield* canonicalHashV1Result(material)) !== batchId)
       return yield* unavailable('Stored Jev batch identity differs')
     const observation = yield* reproduceDecodedJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
+    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion, options)
     if (preparedPlan.plan.batchId !== batchId)
       return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
-export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>
+export const reproduceJevTradingSignalBatchEvidence = (
+  inputObservation: unknown,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) =>
   Result.gen(function* () {
     const plan = isVerifiedJevBatchPlan(input)
       ? input
@@ -1407,11 +1510,14 @@ export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown
         })
     // The matching rebuilt plan verifies the supplied requests through the original observation.
     const observation = yield* reproduceJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
+    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion, options)
     if (preparedPlan.plan.batchId !== plan.batchId)
       return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
-export const reproduceJevTradingSignalBatch = (observation: unknown, input: unknown) =>
-  reproduceJevTradingSignalBatchEvidence(observation, input).pipe(Result.map(({ plan }) => plan))
+export const reproduceJevTradingSignalBatch = (
+  observation: unknown,
+  input: unknown,
+  options?: JevTradingSignalOptions,
+) => reproduceJevTradingSignalBatchEvidence(observation, input, options).pipe(Result.map(({ plan }) => plan))

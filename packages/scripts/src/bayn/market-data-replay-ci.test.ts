@@ -123,8 +123,6 @@ const successful = {
   LEDGER_RELEVANT: 'true',
   FAST_RELEVANT: 'false',
   FAST_RESULT: 'skipped',
-  SHADOW_WORKER_RELEVANT: 'false',
-  SHADOW_WORKER_RESULT: 'skipped',
   PR_CHECKS_RELEVANT: 'true',
   PR_CHECKS_RESULT: 'success',
   POSTGRES_RELEVANT: 'true',
@@ -193,24 +191,6 @@ test('exact-revision callers must select full validation and all specialty suite
       'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.',
     )
   }
-})
-
-test('shadow-worker changes require pr-checks and shadow-worker-tests without full or fast tiers', async () => {
-  const shadowOnly = {
-    ...noChecks,
-    PR_CHECKS_RELEVANT: 'true',
-    PR_CHECKS_RESULT: 'success',
-    SHADOW_WORKER_RELEVANT: 'true',
-    SHADOW_WORKER_RESULT: 'success',
-  }
-  expect((await run(shadowOnly)).exit).toBe(0)
-  for (const outcome of ['failure', 'cancelled', 'skipped', '']) {
-    const failed = await run({ ...shadowOnly, SHADOW_WORKER_RESULT: outcome })
-    expect(failed.exit).toBe(1)
-    expect(failed.stderr).toContain('SHADOW_WORKER_RESULT must be success')
-  }
-  expect((await run({ ...shadowOnly, PR_CHECKS_RELEVANT: 'false', PR_CHECKS_RESULT: 'skipped' })).exit).toBe(1)
-  expect((await run({ ...successful, SHADOW_WORKER_RELEVANT: 'true', SHADOW_WORKER_RESULT: 'success' })).exit).toBe(1)
 })
 
 test('the full tier must select every full check and cannot select the fast tier', async () => {
@@ -446,7 +426,6 @@ test('market-data fixture runs in isolated matrix groups for Bayn changes and pa
     ['gepa', 'GEPA_RESULT', 'gepa'],
     ['research', 'RESEARCH_RESULT', 'research'],
     ['formal-verification', 'FORMAL_RESULT', 'formal'],
-    ['shadow-worker-tests', 'SHADOW_WORKER_RESULT', 'shadow_worker'],
     ['unit-tests', 'UNIT_RESULT'],
     ['archive-integration', 'ARCHIVE_RESULT', 'archive'],
     ['ledger-integration', 'LEDGER_RESULT', 'ledger'],
@@ -460,7 +439,7 @@ test('market-data fixture runs in isolated matrix groups for Bayn changes and pa
     expect(gate.env?.[result]).toBe(`\${{ needs.${job}.result }}`)
   }
   expect(workflow.jobs['postgres-integration']?.strategy?.matrix?.shard).toEqual([1, 2, 3])
-  for (const job of ['changes', 'shadow-worker-tests', 'gepa', 'research', 'required']) {
+  for (const job of ['changes', 'gepa', 'research', 'required']) {
     expect(workflow.jobs[job]?.['runs-on'], job).toBe('arc-amd64')
   }
 })

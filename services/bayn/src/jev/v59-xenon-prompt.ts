@@ -698,6 +698,6 @@ export const evaluateV59ChoiceOrderInvariance = (
   })
 
 export const decodeV59JevResponse = (
-  request: V59XenonJevRequest,
+  request: Pick<V59XenonJevRequest, 'model' | 'questions'>,
   input: unknown,
 ): Result.Result<V59XenonJevResponse, JevContractError> => decodeSingleStageJevResponse(request, input, 'v59')
