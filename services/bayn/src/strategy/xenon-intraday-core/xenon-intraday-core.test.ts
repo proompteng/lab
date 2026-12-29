@@ -934,4 +934,55 @@ describe('bayn.xenon-intraday-core-policy.v1 — Causality, Continuity, SPY Excl
     expect(entered).toBeGreaterThan(1_000)
     expect(amdOrders).toBe(0)
   })
+
+  test('eligibleCandidate and pinnedSymbols promote sector substitutes without altering rqBps benchmark math', () => {
+    const policy = Result.getOrThrow(makeXenonIntradayCorePolicy('v2d_2phase'))
+    const nSym = SYNTHETIC_SYMBOLS.length
+    const allValid = Array.from({ length: nSym }, (): boolean => true)
+    const closes150 = Array.from({ length: nSym }, () => 100.0)
+    const closes180 = Array.from({ length: nSym }, () => 100.0)
+    const vol180 = Array.from({ length: nSym }, () => 10_000)
+    const qqqIdx = SYNTHETIC_SYMBOLS.findIndex((s) => s.symbol === 'QQQ')
+    const iwmIdx = SYNTHETIC_SYMBOLS.findIndex((s) => s.symbol === 'IWM')
+    // QQQ rallies +50bp while IWM is flat; QQQ MUST remain the benchmark for rqBps even when excluded as an order leg.
+    closes180[qqqIdx] = 100.5
+    closes180[iwmIdx] = 100.0
+
+    const run = (eligibleCandidate?: (sym: string) => boolean, pinnedSymbols?: ReadonlySet<string>) => {
+      const planner = new XenonIntradayCorePlanner(policy)
+      planner.onSessionStart({
+        date: '2026-12-29',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols: SYNTHETIC_SYMBOLS,
+        hasPrevDay: false,
+        prevDay: null,
+      })
+      const orders = planner.onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: closes180,
+        vm: vol180,
+        c150: closes150,
+        valM: allValid,
+        val150: allValid,
+        ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
+        ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+      })
+      return { orders, rqBps: planner.exportSignalMetrics().rqBps }
+    }
+
+    const control = run()
+    expect(control.rqBps).toBeCloseTo(50, 6)
+    expect(control.orders.map((o) => o.symbol)).toEqual(['NVDA', 'INTC', 'QQQ'])
+
+    const promoted = run((sym) => sym !== 'INTC' && sym !== 'QQQ')
+    expect(promoted.rqBps).toBeCloseTo(50, 6)
+    expect(promoted.orders.map((o) => o.symbol)).toEqual(['NVDA', 'SMH', 'IWM'])
+
+    const pinned = run(undefined, new Set(['SMH', 'IWM']))
+    expect(pinned.rqBps).toBeCloseTo(50, 6)
+    expect(pinned.orders.map((o) => o.symbol)).toEqual(['NVDA', 'SMH', 'IWM'])
+  })
 })

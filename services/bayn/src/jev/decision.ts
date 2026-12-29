@@ -49,6 +49,7 @@ import {
   jevTradeAnchoredQuoteExclusion,
   reproduceDecodedJevTradingSignalBatchEvidence,
   reproduceJevTradingSignalBatchEvidence,
+  resolveXenonV59LiveSignalOptions,
   signalPriceMicros,
   type PreparedJevBatch,
 } from './trading-signals'
@@ -843,7 +844,8 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
-      const plan = yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+      const xenonOptions = yield* resolveXenonV59LiveSignalOptions(observation)
+      const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       return yield* selectFundedXenonBasket(
         observation,

@@ -361,9 +361,13 @@ describe('offline F1 hedge research', () => {
     })
     expect(original.plan.candidates.find((c) => c.symbol === 'NFLX')).toMatchObject({
       status: JevCandidatePlanStatus.Excluded,
-      reason: JevEntryExclusion.Spread,
+      reason: JevEntryExclusion.DeterministicSignal,
     })
-    expect([...originalHashes.keys()].sort()).toEqual(['NVDA', 'QQQ', 'SMH'])
+    expect(original.plan.candidates.find((c) => c.symbol === 'TSLA')).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.DeterministicSignal,
+    })
+    expect([...originalHashes.keys()].sort()).toEqual(['AMZN', 'NVDA', 'QQQ', 'SMH'])
     expect(
       Result.getOrThrow(
         decideJevEntry({
@@ -373,14 +377,14 @@ describe('offline F1 hedge research', () => {
           decidedAt: original.decidedAt,
         }),
       ).selectedSymbols,
-    ).toEqual([])
+    ).toEqual(['AMZN'])
     const run = replayOpeningHedge(observation)
     expect(run.baseline.map((o) => o.symbol)).toEqual(['NFLX', 'NVDA', 'SMH', 'QQQ'])
     expect(run.baseline[0]).toMatchObject({ side: 'SHORT', tag: 'F1_MEGA_HEDGE' })
     expect(run.rejected).toEqual({ NFLX: 'spread', TSLA: 'spread' })
     expect(run.coverage).toEqual({ baseline: false, ranked: true })
     expect(run.requests.map((r) => r.symbol)).toEqual(['AMZN', 'NVDA', 'SMH', 'QQQ'])
-    for (const { symbol, requestHash } of run.requests.slice(1)) expect(originalHashes.get(symbol)).toBe(requestHash)
+    for (const { symbol, requestHash } of run.requests) expect(originalHashes.get(symbol)).toBe(requestHash)
     expect(run.selected).toBeNull()
     expect(run).toEqual(replayOpeningHedge(JSON.parse(JSON.stringify(observation))))
     expect(() => replayOpeningHedge({ ...observation, contentHash: '0'.repeat(64) })).toThrow(/hash/)
@@ -1023,27 +1027,37 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     )
     expect(dropped.selectedSymbols).toEqual([])
 
-    // 2. Hedge (AAPL) passes Jev but fails ShortLiquidityGatePolicyV2 (prior-1m volume=1000 -> 250sh cap < ~300sh)
-    //    AND when shortAllowed=false -> ZERO unhedged directional legs!
-    for (const opts of [
-      { minute: 1, shortAllowed: false, barVolume: 5_000 },
-      { minute: 1, shortAllowed: true, barVolume: 1_000 },
-    ]) {
-      const blockedFixture = makeV59Fixture(opts)
-      const blockedRun = await runV59BatchWithStubClient(blockedFixture, (_sym, req) =>
-        Effect.succeed(makeV59Response(req)),
-      )
-      const hedgeFundingBlocked = Result.getOrThrow(
-        decideJevEntry({
-          observation: blockedFixture.observation.payload,
-          batchPlan: blockedRun.plan,
-          batchResult: blockedRun.batchResult,
-          decidedAt: blockedRun.decidedAt,
-        }),
-      )
-      expect(hedgeFundingBlocked.selectedSymbols).toEqual([])
-      expect(hedgeFundingBlocked.entryPlanRejections['AAPL']).toBe('NO_FUNDED_CANDIDATES')
-    }
+    // 2. When shortAllowed=false -> ZERO orphan Jev requests are emitted before inference!
+    const unshortableFixture = makeV59Fixture({ minute: 1, shortAllowed: false, barVolume: 5_000 })
+    const unshortableRun = await runV59BatchWithStubClient(unshortableFixture, (_sym, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    expect(unshortableRun.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual([])
+    const unshortableDecision = Result.getOrThrow(
+      decideJevEntry({
+        observation: unshortableFixture.observation.payload,
+        batchPlan: unshortableRun.plan,
+        batchResult: unshortableRun.batchResult,
+        decidedAt: unshortableRun.decidedAt,
+      }),
+    )
+    expect(unshortableDecision.selectedSymbols).toEqual([])
+
+    // 3. Hedge (AAPL) passes Jev but fails ShortLiquidityGatePolicyV2 (prior-1m volume=1000 -> 250sh cap < ~300sh)
+    const blockedFixture = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 1_000 })
+    const blockedRun = await runV59BatchWithStubClient(blockedFixture, (_sym, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const hedgeFundingBlocked = Result.getOrThrow(
+      decideJevEntry({
+        observation: blockedFixture.observation.payload,
+        batchPlan: blockedRun.plan,
+        batchResult: blockedRun.batchResult,
+        decidedAt: blockedRun.decidedAt,
+      }),
+    )
+    expect(hedgeFundingBlocked.selectedSymbols).toEqual([])
+    expect(hedgeFundingBlocked.entryPlanRejections['AAPL']).toBe('NO_FUNDED_CANDIDATES')
 
     // 3. Grace continuation m=2 with hedge AAPL already filled -> remaining directional leg is NOT falsely dropped
     const grace = makeV59Fixture({ minute: 2, shortAllowed: true, filledSymbol: 'AAPL', filledSide: 'SHORT' })
@@ -2052,5 +2066,189 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(selection.entryPlanRejections[longs[0]!]).toBe('NO_FUNDED_CANDIDATES')
     expect(selection.selected).toHaveLength(1)
     expect(selection.selected[0]?.symbol).not.toBe(longs[0]!)
+  })
+
+  test('live F1 substitutes next eligible megacap hedge on single-symbol unshortability and pins it during grace', async () => {
+    const base = makeV59Fixture({ minute: 1, trending: true, shortAllowed: true, barVolume: 5_000 })
+    const eligibility = { ...base.observation.payload.equityShortEligibility! }
+    delete eligibility['AAPL']
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: base.draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio: base.portfolio,
+        protocol: base.protocol,
+        snapshot: base.snapshot,
+        xenonHistory: base.observation.payload.xenonHistory!,
+        equityShortEligibility: eligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(makeOwnedJevObservation({ ...obs.payload, snapshot: base.snapshot }))
+    const fixture = { ...base, observation: obs, owned }
+    const run = await runV59BatchWithStubClient(fixture, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const requested = run.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+      .sort()
+    expect(requested).toEqual(['AMZN', 'INTC', 'NVDA', 'QQQ'])
+    const replayed = Result.getOrThrow(
+      reproduceJevTradingSignalBatch(JSON.parse(JSON.stringify(obs.payload)), JSON.parse(JSON.stringify(run.plan))),
+    )
+    expect(replayed.batchId).toBe(run.plan.batchId)
+    const decided = Result.getOrThrow(
+      decideJevEntry({
+        observation: obs.payload,
+        batchPlan: run.plan,
+        batchResult: run.batchResult,
+        decidedAt: run.decidedAt,
+      }),
+    )
+    expect(decided.selectedSymbols).toEqual(['AMZN'])
+
+    // Grace m=2: AMZN is already filled while #1 AAPL is eligible again -> AMZN remains pinned.
+    const grace = makeV59Fixture({
+      minute: 2,
+      trending: true,
+      shortAllowed: true,
+      barVolume: 5_000,
+      filledSymbol: 'AMZN',
+      filledSide: 'SHORT',
+    })
+    const graceRun = await runV59BatchWithStubClient(grace, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const graceRequested = graceRun.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+      .sort()
+    expect(graceRequested).toEqual(['INTC', 'NVDA', 'QQQ'])
+    expect(graceRun.plan.candidates.find((c) => c.symbol === 'AMZN')).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.ConcurrentPositionOccupied,
+    })
+    const graceDecided = Result.getOrThrow(
+      decideJevEntry({
+        observation: grace.observation.payload,
+        batchPlan: graceRun.plan,
+        batchResult: graceRun.batchResult,
+        decidedAt: graceRun.decidedAt,
+      }),
+    )
+    expect(graceDecided.selectedSymbols).toHaveLength(1)
+    expect(graceDecided.selectedSymbols[0]).not.toBe('AMZN')
+  })
+
+  test('live P2 promotes eligible semi/ETF peers on wide quote, pins filled replacement, preloads SHORT peers, and preserves active protocol hash', async () => {
+    const base = makeV59Fixture({
+      minute: 180,
+      shortAllowed: true,
+      barVolume: 5_000,
+      quoteOverrides: {
+        INTC: { bidPrice: 95, askPrice: 105 },
+        QQQ: { bidPrice: 95, askPrice: 105 },
+      },
+    })
+    const run = await runV59BatchWithStubClient(base, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const requested = run.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+      .sort()
+    expect(requested).toEqual(['IWM', 'NVDA', 'SMH'])
+    const replayed = Result.getOrThrow(
+      reproduceJevTradingSignalBatch(
+        JSON.parse(JSON.stringify(base.observation.payload)),
+        JSON.parse(JSON.stringify(run.plan)),
+      ),
+    )
+    expect(replayed.batchId).toBe(run.plan.batchId)
+    const decided = Result.getOrThrow(
+      decideJevEntry({
+        observation: base.observation.payload,
+        batchPlan: run.plan,
+        batchResult: run.batchResult,
+        decidedAt: run.decidedAt,
+      }),
+    )
+    expect(decided.selectedSymbols).toHaveLength(1)
+
+    // Grace m=181: promoted SMH is filled while INTC recovers -> SMH remains pinned for reconciliation.
+    const grace = makeV59Fixture({
+      minute: 181,
+      shortAllowed: true,
+      barVolume: 5_000,
+      filledSymbol: 'SMH',
+      filledSide: 'LONG',
+    })
+    const graceRun = await runV59BatchWithStubClient(grace, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const graceRequested = graceRun.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+      .sort()
+    expect(graceRequested).toEqual(['NVDA', 'QQQ'])
+    expect(graceRun.plan.candidates.find((c) => c.symbol === 'SMH')).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.ConcurrentPositionOccupied,
+    })
+
+    // runtime.ts preloads liquid semi/ETF peers on SHORT P2 windows and skips broker calls on LONG P2 windows.
+    const loadP2Shorts = async (direction: 'LONG' | 'SHORT') => {
+      const f = makeV59Fixture({ minute: 180, shortAllowed: true })
+      const openMs = Date.parse(
+        regularEquitySessions(
+          f.snapshot.manifest.calendar as Exclude<typeof f.snapshot.manifest.calendar, { readonly kind: 'continuous' }>,
+        ).find((entry) => entry.date === f.snapshot.manifest.sessionDate)!.openAt,
+      )
+      const { query } = nativeJevMarketInputs(JevPurpose.Entry, f.observedAt, candidateJevProtocolV59Document)
+      const raw = makeIntradayMomentumTestSnapshot(
+        f.protocol,
+        query,
+        Object.fromEntries(query.candidateSymbols.map((sym) => [sym, 0.002])),
+        100,
+        Object.fromEntries(query.candidateSymbols.map((sym) => [sym, 1_000])),
+      )
+      const snapshot = streamingFixtureFromRaw(
+        {
+          ...raw,
+          bars: raw.bars.map((bar) => {
+            const isStart = Date.parse(bar.eventAt) === openMs + 150 * 60_000
+            return direction === 'SHORT'
+              ? { ...bar, close: isStart ? 100.4 : 100.0, volume: 5_000 }
+              : { ...bar, close: isStart ? 100.0 : 100.4, volume: 5_000 }
+          }),
+        },
+        query,
+      ).snapshot
+      const calls: string[][] = []
+      await Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: f.draft.identity.cycleId,
+            authorityGenerationHash: f.observation.payload.authorityGenerationHash,
+            protocol: f.protocol,
+            portfolio: f.portfolio,
+            xenonHistory: f.observation.payload.xenonHistory!,
+          },
+          snapshot.manifest.rangeEndAt,
+          Effect.succeed(snapshot),
+          (symbols) => {
+            calls.push([...symbols])
+            return Effect.succeed(f.observation.payload.equityShortEligibility!)
+          },
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+            readXenonWindow: () => Effect.succeed(null),
+          }),
+        ),
+      )
+      return calls.flat()
+    }
+    expect(await loadP2Shorts('SHORT')).toEqual(['AVGO', 'INTC', 'IWM', 'NVDA', 'QQQ', 'SMH'])
+    expect(await loadP2Shorts('LONG')).toEqual([])
+
+    // Active policy & protocol hashes remain 100% invariant.
+    expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
+    expect(candidateJevProtocolV59Identity.protocolHash).toBe(
+      'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
+    )
   })
 })

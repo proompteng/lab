@@ -16,7 +16,9 @@ import {
   usesXenonExecutionParityV2,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import { originatingXenonDecisionMinute } from './xenon-signals'
+import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonEntryWindow } from './xenon-window'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
 import { quantityFromNumber } from '../quantity'
@@ -140,7 +142,6 @@ import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
@@ -482,36 +483,63 @@ export const loadNativeEntryObservation = <E, R>(
         const cooldownWindow = checkPostStopCooldown
           ? postStopCooldownWindowForProtocol(input.protocol, initialSnapshot.manifest.observedAt)
           : undefined
-        const shortSymbols = concurrentCapacityReached
-          ? []
-          : [
-              ...new Set(
-                planned.success
-                  .filter((ctx) => {
-                    if (heldSymbols?.has(ctx.order.symbol) === true) return false
-                    const shortBlocked =
-                      checkPostStopCooldown &&
-                      isSideInPostStopCooldown(
-                        input.portfolio.sessionStoppedSides,
-                        ctx.order.symbol,
-                        'SHORT',
-                        cooldownWindow,
-                      )
-                    if (shortBlocked) return false
-                    if (ctx.order.side === 'SHORT') return true
-                    return (
-                      checkPostStopCooldown &&
-                      isSideInPostStopCooldown(
-                        input.portfolio.sessionStoppedSides,
-                        ctx.order.symbol,
-                        'LONG',
-                        cooldownWindow,
-                      )
-                    )
-                  })
-                  .map((ctx) => ctx.order.symbol),
-              ),
-            ].sort()
+        const shortSymbolSet = new Set<string>()
+        if (!concurrentCapacityReached) {
+          const isShortAllowedByCooldown = (symbol: string) =>
+            !(
+              checkPostStopCooldown &&
+              isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', cooldownWindow)
+            )
+          let needShortMegaHedgePeers = false
+          let needShortSemiPeers = false
+          let needShortEtfPeers = false
+          for (const ctx of planned.success) {
+            const { symbol, side, tag } = ctx.order
+            if (heldSymbols?.has(symbol) === true) continue
+            if (side === 'SHORT') {
+              if (tag === 'F1_MEGA_HEDGE') needShortMegaHedgePeers = true
+              else if (tag === 'F1_DIR_SEMI' || tag === 'P2_MID_SEMI') needShortSemiPeers = true
+              else if (tag === 'F1_DIR_ETF' || tag === 'F3_W1B_ETF' || tag === 'P2_MID_ETF') needShortEtfPeers = true
+            }
+            if (!isShortAllowedByCooldown(symbol)) continue
+            if (
+              side === 'SHORT' ||
+              (checkPostStopCooldown &&
+                isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'LONG', cooldownWindow))
+            ) {
+              shortSymbolSet.add(symbol)
+            }
+          }
+          if (needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers) {
+            const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
+            const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
+            for (const symbol of candidates) {
+              if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
+              const cluster = portfolioRiskClusterForSymbol(symbol)
+              const halfSpreadBps = frozenInputs[symbol]?.[0]
+              if (
+                needShortMegaHedgePeers &&
+                cluster === 'MEGACAP_TECH' &&
+                halfSpreadBps !== undefined &&
+                halfSpreadBps <= defaultXenonIntradayCorePolicy.maxMegaHalfSpreadBps
+              ) {
+                shortSymbolSet.add(symbol)
+              }
+              if (
+                needShortSemiPeers &&
+                cluster === 'SEMICONDUCTORS' &&
+                halfSpreadBps !== undefined &&
+                halfSpreadBps <= defaultXenonIntradayCorePolicy.maxSemiHalfSpreadBps
+              ) {
+                shortSymbolSet.add(symbol)
+              }
+              if (needShortEtfPeers && cluster === 'BROAD_INDEX') {
+                shortSymbolSet.add(symbol)
+              }
+            }
+          }
+        }
+        const shortSymbols = [...shortSymbolSet].sort()
         if (shortSymbols.length === 0) {
           equityShortEligibility = undefined
           snapshot = initialSnapshot

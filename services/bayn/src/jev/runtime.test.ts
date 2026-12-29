@@ -745,6 +745,8 @@ describe('loadNativeEntryObservation short eligibility scoping', () => {
     const baseShorts = [
       ...new Set(planned.filter((ctx) => ctx.order.side === 'SHORT').map((ctx) => ctx.order.symbol)),
     ].sort()
+    const expectedF1HedgePeers = ['AAPL', 'AMZN', 'GOOGL', 'MSFT', 'NFLX', 'TSLA']
+    expect(baseShorts).toEqual(['AAPL'])
     const observedAt = f.snapshot.manifest.observedAt
     const staleAt = new Date(Date.parse(observedAt) - 24 * 60 * 60 * 1_000).toISOString()
 
@@ -790,15 +792,16 @@ describe('loadNativeEntryObservation short eligibility scoping', () => {
       return requested.flat()
     }
 
-    // Stale prior-session LONG stop must NOT trigger an extra eligibility REST fetch.
-    expect(await runWithStopped([{ symbol: longLeg, side: 'LONG', stoppedAt: staleAt }])).toEqual(baseShorts)
+    // Stale prior-session LONG stop must NOT trigger an extra eligibility REST fetch for longLeg,
+    // while F1 SHORT hedge preloads all liquid MEGACAP_TECH hedge substitutes.
+    expect(await runWithStopped([{ symbol: longLeg, side: 'LONG', stoppedAt: staleAt }])).toEqual(expectedF1HedgePeers)
     // Active same-session LONG-only stop MUST still fetch short eligibility for replay parity.
     expect(await runWithStopped([{ symbol: longLeg, side: 'LONG', stoppedAt: observedAt }])).toEqual(
-      [...new Set([...baseShorts, longLeg])].sort(),
+      [...new Set([...expectedF1HedgePeers, longLeg])].sort(),
     )
     // Active same-session SHORT stop MUST skip eligibility fetch for that symbol.
     expect(await runWithStopped([{ symbol: shortLeg, side: 'SHORT', stoppedAt: observedAt }])).toEqual(
-      baseShorts.filter((s) => s !== shortLeg),
+      expectedF1HedgePeers.filter((s) => s !== shortLeg),
     )
     // Both LONG and SHORT actively stopped MUST skip eligibility fetch for that symbol.
     expect(
@@ -806,6 +809,6 @@ describe('loadNativeEntryObservation short eligibility scoping', () => {
         { symbol: longLeg, side: 'LONG', stoppedAt: observedAt },
         { symbol: longLeg, side: 'SHORT', stoppedAt: observedAt },
       ]),
-    ).toEqual(baseShorts)
+    ).toEqual(expectedF1HedgePeers)
   })
 })
