@@ -59,6 +59,7 @@ import {
   classifyBracketLegState,
   coordinateMultiSymbolProtection,
   liquidationDescriptor,
+  liquidationReasonUrgency,
   observeBracketLegEvidence,
   type BracketLegObservation,
   type ProtectionCoordinatorEnvelope,
@@ -699,6 +700,20 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
       expect(coordinated.winner.exitTarget).toBe(stopTarget)
       expect(coordinated.anyLiquidationRequired).toBe(true)
     }
+  })
+
+  test('liquidationReasonUrgency ranks Xenon exits strictly below stop/release/hold/target and above rebalance', () => {
+    expect(liquidationReasonUrgency(JevExitReason.ProtectiveStop)).toBe(0)
+    expect(liquidationReasonUrgency(JevExitReason.ProtectionReleased)).toBe(1)
+    expect(liquidationReasonUrgency(JevExitReason.MaximumHold)).toBe(2)
+    expect(liquidationReasonUrgency(JevExitReason.OppositeBandExit)).toBe(3)
+    expect(liquidationReasonUrgency(JevExitReason.RegimeFlipExit)).toBe(4)
+    expect(liquidationReasonUrgency(JevExitReason.ProfitTarget)).toBe(5)
+    expect(liquidationReasonUrgency(JevExitReason.XenonMatureGiveback)).toBe(6)
+    expect(liquidationReasonUrgency(JevExitReason.XenonPhaseClose)).toBe(6)
+    expect(liquidationReasonUrgency(JevExitReason.XenonUnmatchedOpening)).toBe(6)
+    expect(liquidationReasonUrgency(JevExitReason.XenonRebalance)).toBe(7)
+    expect(liquidationReasonUrgency(undefined)).toBe(8)
   })
 
   test('classifyApprovedProtectionIntent explicitly classifies skip, recovery-only, and submit dispositions', () => {
