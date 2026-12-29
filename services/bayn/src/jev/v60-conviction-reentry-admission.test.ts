@@ -749,7 +749,11 @@ describe('V60 upstream stopped and reentry suppression', () => {
     expect(target.targetWeights[targetSym]!).toBeLessThan(0)
   })
 
-  const requestedShortPeers = async (fixture: ReturnType<typeof makeFixture>, featureFlags: BaynFeatureFlags) => {
+  const requestedShortPeers = async (
+    fixture: ReturnType<typeof makeFixture>,
+    featureFlags: BaynFeatureFlags,
+    options?: JevTradingSignalOptions,
+  ) => {
     const requestedEligibility: string[][] = []
     await Effect.runPromise(
       loadNativeEntryObservation(
@@ -767,7 +771,7 @@ describe('V60 upstream stopped and reentry suppression', () => {
           return Effect.succeed(fixture.observation.payload.equityShortEligibility!)
         },
         undefined,
-        { featureFlags },
+        { ...options, featureFlags },
       ).pipe(
         Effect.provideService(CandidateObservationStore, {
           record: () => Effect.die('unexpected write'),
@@ -778,6 +782,27 @@ describe('V60 upstream stopped and reentry suppression', () => {
     )
     return requestedEligibility.flat()
   }
+
+  test('P2 borrow preflight skips a losing short even when the replacement search expands the sector', async () => {
+    const fixture = makeFixture({ minute: 180, shortAllowed: true, decliningP2: true })
+    const [loser] = Result.getOrThrow(xenonEntryOrdersWithFeatures(fixture.owned.verified, { graceMinutes: 2 }))
+    expect(loser!.order.side).toBe('SHORT')
+    const sessionFills = makeGrossWinNetLossFills({
+      symbol: loser!.order.symbol,
+      side: 'SHORT',
+      accountId: fixture.accountId,
+      openedAt: minuteIso(120),
+      closedAt: minuteIso(179),
+    })
+    for (const featureFlags of [
+      tripleRiskFlags,
+      resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true }),
+    ]) {
+      const peers = await requestedShortPeers(fixture, featureFlags, { sessionFills })
+      expect(peers.length).toBeGreaterThan(0)
+      expect(peers).not.toContain(loser!.order.symbol)
+    }
+  })
 
   test('observed P2 preflight can replace a blocked SHORT with any eligible peer, including megacaps', async () => {
     const fixture = makeFixture({

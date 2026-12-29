@@ -51,7 +51,6 @@ import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
-  usesObservedP2,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
@@ -493,8 +492,7 @@ export const loadNativeEntryObservation = <E, R>(
             },
           )
         : undefined
-      if (planned !== undefined && Result.isFailure(planned) && usesObservedP2(preflightObservation, signalOptions))
-        return yield* planned.failure
+      if (reentryGateActive && planned !== undefined && Result.isFailure(planned)) return yield* planned.failure
       if (planned !== undefined && Result.isSuccess(planned)) {
         const heldSymbols =
           input.portfolio.concurrentDisjointPositions === true
@@ -548,7 +546,12 @@ export const loadNativeEntryObservation = <E, R>(
             const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
-              if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
+              if (
+                heldSymbols?.has(symbol) === true ||
+                !isShortAllowedByCooldown(symbol) ||
+                v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === false
+              )
+                continue
               // Observed ranking can replace a blocked short across the whole eligible universe.
               if (needObservedShortPeers) {
                 if (v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === true) shortSymbolSet.add(symbol)

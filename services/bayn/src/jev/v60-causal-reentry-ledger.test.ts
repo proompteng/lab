@@ -419,6 +419,8 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     const runCompile = (opts: {
       readonly initialOrders?: readonly Order[]
       readonly initialFills?: readonly Fill[]
+      readonly stopped?: 'initial' | 'refreshed' | 'retained'
+      readonly postedFee?: boolean
       readonly refreshedOrders?: readonly Order[]
       readonly refreshedFills?: readonly Fill[]
     }) => {
@@ -441,7 +443,9 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
         opts.initialOrders ?? [],
         Authority.Execution,
       )
+      const sessionStoppedSides = [{ symbol: selectedSymbol, side: selectedSide, stoppedAt: minuteIso(85) }]
       const initialRec = {
+        ...(opts.stopped === 'initial' || opts.stopped === 'retained' ? { sessionStoppedSides } : {}),
         ...initialRecBase,
         riskContext: { ...initialRecBase.riskContext, tradingDate: sessionDate },
         ...(opts.initialFills === undefined ? {} : { sessionFills: opts.initialFills }),
@@ -455,6 +459,20 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
         Authority.Execution,
       )
       const refreshedRec = {
+        ...(opts.stopped === 'refreshed' ? { sessionStoppedSides } : {}),
+        ...(opts.postedFee === true
+          ? {
+              sessionEquityFees: [
+                {
+                  accountId: harnessAccountId,
+                  activityId: 'posted-fee',
+                  date: sessionDate,
+                  availableAt: evaluatedAt,
+                  netAmountMicros: '-1500000',
+                },
+              ],
+            }
+          : {}),
         ...refreshedRecBase,
         riskContext: { ...refreshedRecBase.riskContext, tradingDate: sessionDate },
         ...(opts.refreshedFills === undefined ? {} : { sessionFills: opts.refreshedFills }),
@@ -466,7 +484,11 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
         policy,
         strategy,
         reconcile: Effect.succeed(initialRec),
-        reconcileForPricing: () => Effect.succeed({ reconciliation: refreshedRec, freshUntil: evaluatedAtMs + 30_000 }),
+        reconcileForPricing: () =>
+          Effect.succeed({
+            reconciliation: opts.stopped === 'retained' ? initialRec : refreshedRec,
+            freshUntil: evaluatedAtMs + 30_000,
+          }),
         intradayMarketData: {
           check: Effect.void,
           loadSnapshot: () => Effect.succeed(fx.snapshot),
@@ -589,6 +611,29 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
         readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
       },
     })
+
+    const admitted = await runCompile({ initialFills: winGrossFills, refreshedFills: winGrossFills })
+    expect(admitted).toMatchObject({ _tag: 'Success' })
+    const blocked = {
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      },
+    }
+    expect(
+      await runCompile({ initialFills: winGrossFills, refreshedFills: winGrossFills, postedFee: true }),
+    ).toMatchObject(blocked)
+    expect(await runCompile({ initialFills: winGrossFills, refreshedFills: [] })).toMatchObject(blocked)
+    for (const stopped of ['refreshed', 'retained', 'initial'] as const) {
+      expect(await runCompile({ initialFills: winGrossFills, refreshedFills: winGrossFills, stopped })).toMatchObject({
+        _tag: 'Failure',
+        failure: {
+          _tag: 'OperationalError',
+          message: 'Selected symbol entered post-stop cooldown during Jev inference',
+        },
+      })
+    }
 
     // 3. Missing sessionFills with positive filled broker order fails closed (never silent empty).
     const filledOrder = makeFilledOrder('ord-prior-filled', selectedSymbol, minuteIso(50))
