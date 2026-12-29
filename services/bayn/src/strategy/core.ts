@@ -1,6 +1,8 @@
 import type { Result } from 'effect'
 
+import type { Fill } from '../execution/contracts'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import type { SessionClosedRoundTrip, SessionReentryError } from '../jev/session-reentry-policy'
 
 /** A concrete strategy closes this to its finite tagged decision-failure union. */
 export interface StrategyDecisionFailure {
@@ -16,6 +18,9 @@ export interface TargetPortfolio {
 export interface VerifiedStrategyContext<TMarket> {
   readonly market: TMarket
   readonly featureFlags?: BaynFeatureFlags
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly sessionFills?: readonly Fill[]
 }
 
 /** Pure strategy identity and decision boundary shared by development and runtimes. */

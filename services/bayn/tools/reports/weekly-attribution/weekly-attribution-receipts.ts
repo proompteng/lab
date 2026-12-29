@@ -260,6 +260,7 @@ export const ScorecardReceipt = Schema.Struct({
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
   protocolCohorts: Schema.optionalKey(Schema.Array(ProtocolCohortSummary)),
+  // Legacy read-only field retained so bayn-weekly-attribution-report.ts still decodes older scorecards.
   shadowComparison: Schema.optionalKey(Schema.NullOr(ShadowComparisonScorecardSummary)),
   sessions: Schema.Array(
     Schema.Struct({

@@ -111,6 +111,7 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
+  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
   p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
@@ -156,6 +157,7 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  // Legacy read-only fields retained for strictParseOptions decoding of older AuditInput files; ignored by analyzeProfitability.
   p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),

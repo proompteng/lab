@@ -4,18 +4,24 @@ import { resolve } from 'node:path'
 import { parse, parseAllDocuments } from 'yaml'
 
 type SecretRef = { name: string; key: string }
+type ConfigMapRef = { name: string; key: string }
+type EnvVar = {
+  name: string
+  value?: string
+  valueFrom?: { secretKeyRef?: SecretRef; configMapKeyRef?: ConfigMapRef; fieldRef?: { fieldPath: string } }
+}
 type Container = {
   name: string
   image: string
   command: string[]
   envFrom?: unknown[]
-  env: { name: string; value?: string; valueFrom?: { secretKeyRef?: SecretRef } }[]
+  env: EnvVar[]
   volumeMounts: { name: string; mountPath: string; readOnly?: boolean }[]
 }
 type RestateDeployment = {
   apiVersion: string
   kind: string
-  metadata: { name: string }
+  metadata: { name: string; annotations?: Record<string, string> }
   spec: {
     replicas: number
     restate: { register: { service: { name: string; namespace: string; port: number } } }
@@ -23,10 +29,11 @@ type RestateDeployment = {
       spec: {
         serviceAccountName: string
         automountServiceAccountToken: boolean
+        enableServiceLinks: boolean
         containers: Container[]
         volumes: {
           name: string
-          secret?: { secretName: string; items: { key: string; path: string }[] }
+          secret?: { secretName: string; defaultMode?: number; items: { key: string; path: string }[] }
           emptyDir?: { sizeLimit: string }
         }[]
       }
@@ -35,9 +42,10 @@ type RestateDeployment = {
 }
 
 const baynDir = resolve(import.meta.dir, '../../../../../argocd/applications/bayn')
+const clickhouseDir = resolve(baynDir, '../torghut/clickhouse')
 const readManifest = (filename: string) => readFileSync(resolve(baynDir, filename), 'utf8')
 const read = (filename: string) => parse(readManifest(filename))
-const worker = read('intraday-shadow-worker.yaml') as RestateDeployment
+const worker = read('daily-scorecard-worker.yaml') as RestateDeployment
 const research = read('research-worker.yaml') as RestateDeployment
 const kustomization = read('kustomization.yaml') as { resources: string[] }
 const secretRefs = (container: Container) =>
@@ -75,10 +83,12 @@ test('the research worker alone owns the weekday Jev rehearsal', () => {
   expect(kustomization.resources).not.toContain('jev-rehearsal.yaml')
 })
 
-test('intraday shadow worker and scorecard run on Restate without legacy CronJobs, manifests, or storage mounts', () => {
-  expect(kustomization.resources).toContain('intraday-shadow-worker.yaml')
-  expect(kustomization.resources).toContain('intraday-shadow-networkpolicy.yaml')
+test('daily scorecard runs as a least-privilege read-only RestateDeployment without broker or proxy access', () => {
+  expect(kustomization.resources).toContain('daily-scorecard-worker.yaml')
+  expect(kustomization.resources).toContain('daily-scorecard-networkpolicy.yaml')
   for (const removed of [
+    'intraday-shadow-worker.yaml',
+    'intraday-shadow-networkpolicy.yaml',
     'daily-sleeves-worker.yaml',
     'daily-sleeves-networkpolicy.yaml',
     'macro-daily-sleeves-cronjob.yaml',
@@ -92,10 +102,16 @@ test('intraday shadow worker and scorecard run on Restate without legacy CronJob
     expect(existsSync(resolve(baynDir, removed))).toBe(false)
   }
 
+  for (const resource of kustomization.resources) {
+    if (resource.endsWith('.yaml')) {
+      expect(readManifest(resource)).not.toContain('bayn-intraday-shadow')
+    }
+  }
+
   expect(worker).toMatchObject({
     apiVersion: 'restate.dev/v1beta1',
     kind: 'RestateDeployment',
-    metadata: { name: 'bayn-intraday-shadow' },
+    metadata: { name: 'bayn-daily-scorecard' },
     spec: {
       replicas: 1,
       restate: { register: { service: { name: 'restate', namespace: 'restate', port: 9070 } } },
@@ -103,23 +119,36 @@ test('intraday shadow worker and scorecard run on Restate without legacy CronJob
   })
 
   const podSpec = worker.spec.template.spec
-  expect(podSpec).toMatchObject({ serviceAccountName: 'bayn', automountServiceAccountToken: false })
-  expect(podSpec.containers).toHaveLength(1)
+  expect(podSpec).toMatchObject({
+    serviceAccountName: 'bayn',
+    automountServiceAccountToken: false,
+    enableServiceLinks: false,
+  })
   const container = podSpec.containers[0]
-  expect(container.image).toBe(research.spec.template.spec.containers[0].image)
+  expect(container.name).toBe('daily-scorecard')
   expect(container.image).toBe('bayn-research')
   expect(container.command).toEqual(['node', 'dist/restate-daily-sleeves-server.js'])
-  expect(container.envFrom ?? []).toEqual([])
+  expect(container.envFrom).toBeUndefined()
 
-  expect(JSON.stringify(worker)).not.toContain('BAYN_MACRO_')
-  expect(JSON.stringify(worker)).not.toContain('bayn-alpaca-macro')
-  expect(JSON.stringify(worker)).not.toContain('BAYN_ALPACA_ACCOUNT_ID')
-  expect(JSON.stringify(worker)).not.toContain('bayn-db-app')
-  expect(JSON.stringify(worker)).not.toMatch(/\blive\b/)
+  const rawWorker = JSON.stringify(worker)
+  for (const forbidden of [
+    'BAYN_MACRO_',
+    'bayn-alpaca-macro',
+    'bayn-alpaca-auth',
+    'BAYN_ALPACA_',
+    'bayn-db-app',
+    'bayn-research-writer-db',
+    'BAYN_FEATURE_FLAGS_',
+    'HTTPS_PROXY',
+    'NODE_USE_ENV_PROXY',
+    'NO_PROXY',
+    'bayn-egress-proxy',
+  ]) {
+    expect(rawWorker).not.toContain(forbidden)
+  }
+  expect(rawWorker).not.toMatch(/\blive\b/)
 
   expect(secretRefs(container)).toEqual({
-    BAYN_ALPACA_KEY_ID: { name: 'bayn-alpaca-auth', key: 'key-id' },
-    BAYN_ALPACA_SECRET_KEY: { name: 'bayn-alpaca-auth', key: 'secret-key' },
     BAYN_GAIN_CLICKHOUSE_USERNAME: { name: 'bayn-clickhouse-auth', key: 'username' },
     BAYN_GAIN_CLICKHOUSE_PASSWORD: { name: 'bayn-clickhouse-auth', key: 'password' },
     BAYN_SCORECARD_POSTGRES_USERNAME: { name: 'bayn-audit-ro-db', key: 'username' },
@@ -139,8 +168,16 @@ test('intraday shadow worker and scorecard run on Restate without legacy CronJob
     value: 'http://restate.restate.svc.cluster.local:8080',
   })
   expect(container.env).toContainEqual({
-    name: 'HTTPS_PROXY',
-    value: 'http://bayn-egress-proxy.bayn.svc.cluster.local:3128',
+    name: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+    value: 'http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces',
+  })
+  expect(container.env).toContainEqual({
+    name: 'BAYN_GLITCHTIP_DSN',
+    valueFrom: { configMapKeyRef: { name: 'bayn-glitchtip-dsns', key: 'bayn-research' } },
+  })
+  expect(container.env).toContainEqual({
+    name: 'BAYN_AUDIT_ACCOUNT_ID',
+    value: 'c0111180-21b2-4d7e-aef0-48e7abb9ad6d',
   })
   expect(podSpec.volumes).toEqual([
     {
@@ -151,11 +188,13 @@ test('intraday shadow worker and scorecard run on Restate without legacy CronJob
   ])
 })
 
-test('bayn-intraday-shadow network policy allows only Restate ingress and least-privilege egress', () => {
-  const docs = parseAllDocuments(readManifest('intraday-shadow-networkpolicy.yaml')).map((doc) => doc.toJSON())
-  expect(docs).toHaveLength(1)
-  const policy = docs[0]
-  expect(policy.metadata.name).toBe('bayn-intraday-shadow')
+test('bayn-daily-scorecard network policies enforce Restate ingress, replica-only DB, and no proxy egress', () => {
+  const docs = parseAllDocuments(readManifest('daily-scorecard-networkpolicy.yaml')).map((doc) => doc.toJSON())
+  expect(docs).toHaveLength(2)
+  const [policy, dbIngress] = docs
+
+  expect(policy.metadata.name).toBe('bayn-daily-scorecard')
+  expect(policy.spec.podSelector.matchLabels).toEqual({ 'app.kubernetes.io/name': 'bayn-daily-scorecard' })
   expect(policy.spec.policyTypes).toEqual(['Ingress', 'Egress'])
   expect(policy.spec.ingress).toEqual([
     {
@@ -168,10 +207,10 @@ test('bayn-intraday-shadow network policy allows only Restate ingress and least-
       ports: [{ port: 9080, protocol: 'TCP' }],
     },
   ])
-  expect(policy.spec.egress).toContainEqual({
-    to: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-egress-proxy' } } }],
-    ports: [{ port: 3128, protocol: 'TCP' }],
-  })
+  expect(JSON.stringify(policy.spec.egress)).not.toContain('bayn-egress-proxy')
+  expect(
+    policy.spec.egress.some((rule: { ports: { port: number }[] }) => rule.ports.some((p) => p.port === 3128)),
+  ).toBe(false)
   expect(policy.spec.egress).toContainEqual({
     to: [{ podSelector: { matchLabels: { 'cnpg.io/cluster': 'bayn-db', 'cnpg.io/instanceRole': 'replica' } } }],
     ports: [{ port: 5432, protocol: 'TCP' }],
@@ -203,13 +242,50 @@ test('bayn-intraday-shadow network policy allows only Restate ingress and least-
     ],
     ports: [{ port: 8080, protocol: 'TCP' }],
   })
+  expect(policy.spec.egress).toContainEqual({
+    to: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-telemetry' } } }],
+    ports: [{ port: 4318, protocol: 'TCP' }],
+  })
+  expect(policy.spec.egress).toContainEqual({
+    to: [
+      {
+        namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'glitchtip' } },
+        podSelector: {
+          matchLabels: { 'app.kubernetes.io/name': 'glitchtip', 'app.kubernetes.io/component': 'web' },
+        },
+      },
+    ],
+    ports: [{ port: 8000, protocol: 'TCP' }],
+  })
+
+  expect(dbIngress.metadata.name).toBe('bayn-db-daily-scorecard-ingress')
+  expect(dbIngress.spec).toEqual({
+    podSelector: { matchLabels: { 'cnpg.io/cluster': 'bayn-db', 'cnpg.io/instanceRole': 'replica' } },
+    policyTypes: ['Ingress'],
+    ingress: [
+      {
+        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-scorecard' } } }],
+        ports: [{ port: 5432, protocol: 'TCP' }],
+      },
+    ],
+  })
 })
 
-test('archive ingress admits only the Bayn daily worker on the ClickHouse HTTP port', () => {
-  const file = 'bayn-intraday-shadow-networkpolicy.yaml'
-  expect(read('../torghut/clickhouse/kustomization.yaml').resources).toContain(file)
-  const service = read('../torghut/clickhouse/clickhouse-service.yaml')
-  const ingress = read('../torghut/clickhouse/' + file)
+test('ClickHouse ingress admits only bayn-daily-scorecard on TCP 8123 and retired policy stays removed', () => {
+  const file = 'bayn-daily-scorecard-networkpolicy.yaml'
+  const clickhouseKustomization = parse(readFileSync(resolve(clickhouseDir, 'kustomization.yaml'), 'utf8')) as {
+    resources: string[]
+  }
+  expect(clickhouseKustomization.resources).toContain(file)
+  expect(clickhouseKustomization.resources).not.toContain('bayn-intraday-shadow-networkpolicy.yaml')
+  expect(existsSync(resolve(clickhouseDir, 'bayn-intraday-shadow-networkpolicy.yaml'))).toBe(false)
+  for (const resource of clickhouseKustomization.resources) {
+    if (resource.endsWith('.yaml')) {
+      expect(readFileSync(resolve(clickhouseDir, resource), 'utf8')).not.toContain('bayn-intraday-shadow')
+    }
+  }
+  const service = parse(readFileSync(resolve(clickhouseDir, 'clickhouse-service.yaml'), 'utf8'))
+  const ingress = parse(readFileSync(resolve(clickhouseDir, file), 'utf8'))
   expect(ingress.spec).toEqual({
     podSelector: { matchLabels: service.spec.selector },
     policyTypes: ['Ingress'],
@@ -218,7 +294,7 @@ test('archive ingress admits only the Bayn daily worker on the ClickHouse HTTP p
         from: [
           {
             namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'bayn' } },
-            podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } },
+            podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-scorecard' } },
           },
         ],
         ports: [{ port: 8123, protocol: 'TCP' }],

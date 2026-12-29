@@ -1,19 +1,41 @@
-import { Result } from 'effect'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import { Result } from 'effect'
+import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
+  type V59XenonAdmissionMode,
+  type XenonOrderTag,
   type V59P2ConcentrationPolicy,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
 } from './v59-xenon-jev-questions'
 import type { entryCapacity } from './entry-capacity'
 import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } from './xenon-signals'
-import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import {
+  fundXenonEntry,
+  resolveXenonTradeAnchoredEntryPolicy,
+  type FundedXenonEntry,
+  type XenonFundingObservation,
+} from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+
+export const resolveV59XenonAdmissionMode = (input: {
+  readonly protocol: Parameters<typeof usesXenonVetoes>[0]
+  readonly tag: XenonOrderTag
+  readonly featureFlags?: { readonly xenonRollingConvictionMode: boolean } | undefined
+}): V59XenonAdmissionMode => {
+  if (
+    input.featureFlags?.xenonRollingConvictionMode === true &&
+    input.tag.startsWith('P2_MID') &&
+    isPaperRollingXenonProtocol(input.protocol)
+  )
+    return 'CONVICTION'
+  return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
+}
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
@@ -33,7 +55,10 @@ export const fundV59Order = (
   )
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
-  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const baseTradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  const tradeAnchoredPolicy = isTradeAnchoredEntryPolicyV2(baseTradeAnchoredPolicy)
+    ? resolveXenonTradeAnchoredEntryPolicy(baseTradeAnchoredPolicy, observation.protocol, options?.featureFlags)
+    : baseTradeAnchoredPolicy
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -61,6 +86,7 @@ export const selectFundedXenonBasket = (
   },
 ) =>
   Result.gen(function* () {
+    const paperRollingFlags = isPaperRollingXenonProtocol(observation.protocol) ? options?.featureFlags : undefined
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
@@ -71,7 +97,6 @@ export const selectFundedXenonBasket = (
       if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
     }
     const reconciled = usesReconciledXenonBaskets(observation.protocol)
-    const admission = usesXenonVetoes(observation.protocol) ? 'VETO_ONLY' : 'CONVICTION'
     const decisionsBySymbol: Record<string, BasketLegDecision> = {}
     // A leg excluded by the planner before inference has no Jev verdict to reject.
     const orders = reconciled
@@ -103,7 +128,11 @@ export const selectFundedXenonBasket = (
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({
-        admission,
+        admission: resolveV59XenonAdmissionMode({
+          protocol: observation.protocol,
+          tag,
+          featureFlags: options?.featureFlags,
+        }),
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol,
@@ -114,7 +143,9 @@ export const selectFundedXenonBasket = (
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
-    const p2ConcentrationPolicy = options?.p2ConcentrationPolicy
+    const p2ConcentrationPolicy =
+      options?.p2ConcentrationPolicy ??
+      (paperRollingFlags?.xenonP2SingleLegPerWindow === true ? 'SINGLE_LEG_PER_WINDOW' : undefined)
     const hasP2Mid = orders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_'))
     const p2OccupiedFills =
       !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid

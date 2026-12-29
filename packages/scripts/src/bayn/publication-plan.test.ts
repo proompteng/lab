@@ -247,7 +247,7 @@ test('offline research and docs do not publish when there are no unreleased imag
   withRepository(({ initial, commit, history, publisher, plan }) => {
     commit({
       'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts': 'offline study',
-      'services/bayn/tools/multi-account-daily-sleeves/intraday-shadow/README.md': 'operating guide',
+      'services/bayn/tools/README.md': 'operating guide',
     })
     commit({ 'apps/froussard/package.json': '{"name":"froussard"}' })
     history([runHistory(1, initial)])
@@ -323,7 +323,7 @@ test('scopes broker-feed validation to Dorvud and broker-feed build inputs while
     publisher(1, initial, 'success')
     commit({
       'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts': 'renamed service\n',
-      'argocd/applications/bayn/intraday-shadow-worker.yaml': 'kind: RestateDeployment\n',
+      'argocd/applications/bayn/daily-scorecard-worker.yaml': 'kind: RestateDeployment\n',
     })
     expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
 
