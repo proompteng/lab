@@ -1,25 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { regularEquitySessions } from '../market-hours'
-import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
-import { renderXenonCandidateChart } from './annotated-chart-renderer'
-import type { VisualBar } from './chart-evidence'
-import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
-import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose } from './portfolio'
-import {
-  candidateJevProtocolV59Document,
-  candidateJevProtocolV60Document,
-  v59EquityPolicyHash,
-  v60EquityPolicyHash,
-} from './protocol'
+import { candidateJevProtocolV59Document, v59EquityPolicyHash, v60EquityPolicyHash } from './protocol'
 import { SINGLE_STAGE_MAX_STATE_BYTES } from './single-stage-kernel'
-import { xenonV59RequestFromObservation } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
-import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
   buildV59XenonJevRequest,
   evaluateV59XenonJevFilter,
@@ -30,19 +15,21 @@ import {
   type XenonFeatureInputs,
 } from './v59-xenon-jev-questions'
 import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
+import {
+  buildObservedCandidateRequest,
+  makeObservedEntryFixture,
+  makeXenonFeatureInputs,
+  sampleXenonChart,
+  xenonTestSession,
+} from './xenon-observed.test-support'
 import { UNAVAILABLE_PEER_CONTEXT, peerContextForCandidate, type XenonPeerContext } from './xenon-peer-context'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
-const { calendar, sessionDate } = streamingFixtureRequest()
-const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
-const sessionOpenAt = session.openAt
-const openMs = Date.parse(sessionOpenAt)
+const { openAt: sessionOpenAt, openMs, at } = xenonTestSession
 const START_MIN = 150
 const END_MIN = 180
 const WINDOW_END_MS = openMs + (END_MIN + 1) * 60_000
 const OBSERVED_AT_MS = WINDOW_END_MS + 1_000
-
-const at = (minute: number, extraMs = 0) => new Date(openMs + minute * 60_000 + extraMs).toISOString()
 
 const ELIGIBLE_UNIVERSE = ['NVDA', 'SMH', 'AMD', 'AVGO', 'QQQ', 'SPY', 'IWM', 'MSFT'] as const
 
@@ -117,52 +104,32 @@ const buildTrendSteps = (
   return steps
 }
 
-const makeSamplePng = () => {
-  const bars: VisualBar[] = Array.from({ length: 30 }, (_, i) => {
-    const open = 100 + i * 0.1
-    const close = open + (i % 3 === 0 ? -0.05 : 0.15)
-    return {
-      minuteBeforeWindowEnd: 30 - i,
-      open,
-      high: Math.max(open, close) + 0.12,
-      low: Math.min(open, close) - 0.12,
-      close,
-      volume: 15_000,
-    }
-  })
-  const latestClose = bars.at(-1)!.close
-  return Result.getOrThrow(
-    renderXenonCandidateChart(bars, {
-      referencePrice: latestClose,
-      direction: 'LONG',
-      stopPrice: latestClose * 0.985,
-      stopBps: 150,
-      lookbackStartIndex: 18,
-      lookbackEndIndex: 29,
+type BarSpec = readonly [
+  symbol: string,
+  totalBps: number,
+  oscAmpBps: number,
+  oscPeriod: 'pair' | 'alt',
+  tailStepBps: number,
+]
+
+const universeBars = (specs: readonly BarSpec[], invert = false): TestBar[] =>
+  specs.flatMap(([sym, total, amp, period, tail]) =>
+    seriesFromLogSteps(sym, buildTrendSteps(total, { oscAmpBps: amp, oscPeriod: period, tailStepBps: tail }), {
+      invert,
     }),
   )
-}
-
-const samplePng = makeSamplePng()
 
 const makeP2Features = (
   side: XenonDirection = 'LONG',
   peerContext?: XenonPeerContext,
   symbol = 'NVDA',
-): XenonFeatureInputs => ({
-  symbol,
-  tag: 'P2_MID_SEMI',
-  side,
-  rawSignalValue: side === 'LONG' ? 25 : -25,
-  atr10Bps: 240,
-  volScale: 1,
-  dvol10Usd: 2_000_000_000,
-  tobUsd: 45_000,
-  spreadBps: 1.1,
-  wideRecovered: false,
-  stopBps: 150,
-  ...(peerContext === undefined ? {} : { peerContext }),
-})
+): XenonFeatureInputs =>
+  makeXenonFeatureInputs({
+    symbol,
+    side,
+    rawSignalValue: side === 'LONG' ? 25 : -25,
+    ...(peerContext === undefined ? {} : { peerContext }),
+  })
 
 const derive = (
   bars: readonly TestBar[],
@@ -197,17 +164,16 @@ const derive = (
 
 describe('xenon-peer-context derivation', () => {
   test('distinguishes independent leader, correlated passenger, shared trend, and peer reversal', () => {
-    // Independent leader: orthogonal minute oscillation vs peers/SPY, higher total return, confirming tail
-    const independentBars = [
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(90, { oscAmpBps: 12, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('SMH', buildTrendSteps(15, { oscAmpBps: 8, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(18, { oscAmpBps: 8, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AVGO', buildTrendSteps(12, { oscAmpBps: 8, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(14, { oscAmpBps: 7, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(10, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('IWM', buildTrendSteps(8, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 1 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-    ]
+    const independentBars = universeBars([
+      ['NVDA', 90, 12, 'alt', 3],
+      ['SMH', 15, 8, 'pair', 2],
+      ['AMD', 18, 8, 'pair', 2],
+      ['AVGO', 12, 8, 'pair', 2],
+      ['QQQ', 14, 7, 'pair', 2],
+      ['SPY', 10, 6, 'pair', 2],
+      ['IWM', 8, 6, 'pair', 1],
+      ['MSFT', 12, 6, 'pair', 2],
+    ])
     expect(derive(independentBars)).toEqual({
       coverage: 'FULL',
       marketAlignment: 'ALIGNED',
@@ -216,34 +182,32 @@ describe('xenon-peer-context derivation', () => {
       crowdingRisk: 'INDEPENDENT',
     })
 
-    // Correlated passenger (Tuesday NVDA+SMH+QQQ shape): tightly co-moving with peers/SPY while lagging them
-    const passengerBars = [
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(22, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('SMH', buildTrendSteps(25, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(28, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AVGO', buildTrendSteps(26, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(23, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(24, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('IWM', buildTrendSteps(20, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(23, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 2 })),
-    ]
+    const passengerBars = universeBars([
+      ['NVDA', 22, 10, 'alt', 2],
+      ['SMH', 25, 10, 'alt', 2],
+      ['AMD', 28, 10, 'alt', 2],
+      ['AVGO', 26, 10, 'alt', 2],
+      ['QQQ', 23, 10, 'alt', 2],
+      ['SPY', 24, 10, 'alt', 2],
+      ['IWM', 20, 10, 'alt', 2],
+      ['MSFT', 23, 10, 'alt', 2],
+    ])
     const passenger = derive(passengerBars)
     expect(passenger.coverage).toBe('FULL')
     expect(passenger.marketAlignment).toBe('ALIGNED')
     expect(['INLINE', 'LAGGING']).toContain(passenger.groupLeadership)
     expect(passenger.crowdingRisk).toBe('PASSENGER')
 
-    // Shared trend: candidate leads group and SPY while moving together with high correlation
-    const sharedTrendBars = [
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(90, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 4 })),
-      ...seriesFromLogSteps('SMH', buildTrendSteps(25, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(28, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('AVGO', buildTrendSteps(26, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(23, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(20, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('IWM', buildTrendSteps(18, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(21, { oscAmpBps: 10, oscPeriod: 'alt', tailStepBps: 3 })),
-    ]
+    const sharedTrendBars = universeBars([
+      ['NVDA', 90, 10, 'alt', 4],
+      ['SMH', 25, 10, 'alt', 3],
+      ['AMD', 28, 10, 'alt', 3],
+      ['AVGO', 26, 10, 'alt', 3],
+      ['QQQ', 23, 10, 'alt', 3],
+      ['SPY', 20, 10, 'alt', 3],
+      ['IWM', 18, 10, 'alt', 3],
+      ['MSFT', 21, 10, 'alt', 3],
+    ])
     expect(derive(sharedTrendBars)).toEqual({
       coverage: 'FULL',
       marketAlignment: 'ALIGNED',
@@ -252,34 +216,32 @@ describe('xenon-peer-context derivation', () => {
       crowdingRisk: 'SHARED_TREND',
     })
 
-    // Peer/sector reversal: 30m window still positive, but last 5m own-group peers & SPY reverse sharply
-    const reversingBars = [
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(40, { oscAmpBps: 10, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('SMH', buildTrendSteps(20, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -8 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(20, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -8 })),
-      ...seriesFromLogSteps('AVGO', buildTrendSteps(20, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -8 })),
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(18, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -6 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(16, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -8 })),
-      ...seriesFromLogSteps('IWM', buildTrendSteps(14, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -5 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(16, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: -5 })),
-    ]
+    const reversingBars = universeBars([
+      ['NVDA', 40, 10, 'pair', 2],
+      ['SMH', 20, 4, 'alt', -8],
+      ['AMD', 20, 4, 'alt', -8],
+      ['AVGO', 20, 4, 'alt', -8],
+      ['QQQ', 18, 4, 'alt', -6],
+      ['SPY', 16, 4, 'alt', -8],
+      ['IWM', 14, 4, 'alt', -5],
+      ['MSFT', 16, 4, 'alt', -5],
+    ])
     const reversing = derive(reversingBars)
     expect(reversing.marketAlignment).toBe('ALIGNED')
     expect(reversing.peerReversal).toBe('REVERSING')
   })
 
   test('excludes self from peer pools including BROAD_INDEX QQQ using SPY and IWM', () => {
-    const baseBars = [
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(20, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('SMH', buildTrendSteps(22, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(24, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('AVGO', buildTrendSteps(26, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(20, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(18, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('IWM', buildTrendSteps(16, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(19, { oscAmpBps: 4, oscPeriod: 'alt', tailStepBps: 1 })),
-    ]
-    // Mutating NVDA sharply negative must not change marketAlignment or peerReversal derived from peers
+    const baseBars = universeBars([
+      ['NVDA', 20, 4, 'alt', 1],
+      ['SMH', 22, 4, 'alt', 1],
+      ['AMD', 24, 4, 'alt', 1],
+      ['AVGO', 26, 4, 'alt', 1],
+      ['QQQ', 20, 4, 'alt', 1],
+      ['SPY', 18, 4, 'alt', 1],
+      ['IWM', 16, 4, 'alt', 1],
+      ['MSFT', 19, 4, 'alt', 1],
+    ])
     const mutatedNvdaBars = [
       ...seriesFromLogSteps('NVDA', buildTrendSteps(-300, { oscAmpBps: 15, oscPeriod: 'pair', tailStepBps: -40 })),
       ...baseBars.filter((bar) => bar.symbol !== 'NVDA'),
@@ -289,15 +251,14 @@ describe('xenon-peer-context derivation', () => {
     expect(after.marketAlignment).toBe(before.marketAlignment)
     expect(after.peerReversal).toBe(before.peerReversal)
 
-    // QQQ (BROAD_INDEX) uses {SPY, IWM} as its own group peers (excluding QQQ itself)
-    const qqqBars = [
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(60, { oscAmpBps: 12, oscPeriod: 'alt', tailStepBps: 3 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(10, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('IWM', buildTrendSteps(8, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(15, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(14, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-    ]
+    const qqqBars = universeBars([
+      ['QQQ', 60, 12, 'alt', 3],
+      ['SPY', 10, 6, 'pair', 2],
+      ['IWM', 8, 6, 'pair', 2],
+      ['NVDA', 15, 6, 'pair', 2],
+      ['AMD', 14, 6, 'pair', 2],
+      ['MSFT', 12, 6, 'pair', 2],
+    ])
     const qqqCtx = derive(qqqBars, { candidateSymbol: 'QQQ' })
     expect(qqqCtx).toEqual({
       coverage: 'FULL',
@@ -309,7 +270,7 @@ describe('xenon-peer-context derivation', () => {
   })
 
   test('normalizes direction symmetrically between LONG and SHORT log-return mirrors', () => {
-    const specs: readonly [string, number, number, 'pair' | 'alt', number][] = [
+    const specs: readonly BarSpec[] = [
       ['NVDA', 90, 12, 'alt', 3],
       ['SMH', 15, 8, 'pair', 2],
       ['AMD', 18, 8, 'pair', 2],
@@ -319,14 +280,8 @@ describe('xenon-peer-context derivation', () => {
       ['IWM', 8, 6, 'pair', 1],
       ['MSFT', 12, 6, 'pair', 2],
     ]
-    const longBars = specs.flatMap(([sym, total, amp, period, tail]) =>
-      seriesFromLogSteps(sym, buildTrendSteps(total, { oscAmpBps: amp, oscPeriod: period, tailStepBps: tail })),
-    )
-    const mirroredShortBars = specs.flatMap(([sym, total, amp, period, tail]) =>
-      seriesFromLogSteps(sym, buildTrendSteps(total, { oscAmpBps: amp, oscPeriod: period, tailStepBps: tail }), {
-        invert: true,
-      }),
-    )
+    const longBars = universeBars(specs)
+    const mirroredShortBars = universeBars(specs, true)
     const longCtx = derive(longBars, { side: 'LONG' })
     const mirroredShortCtx = derive(mirroredShortBars, { side: 'SHORT' })
     expect(mirroredShortCtx).toEqual(longCtx)
@@ -340,15 +295,15 @@ describe('xenon-peer-context derivation', () => {
   })
 
   test('handles missing SPY, sparse peers, stale/excluded/duplicate/non-final/future/cold/cross-session bars explicitly', () => {
-    const fullBars = [
-      ...seriesFromLogSteps('NVDA', buildTrendSteps(50, { oscAmpBps: 8, oscPeriod: 'alt', tailStepBps: 2 })),
-      ...seriesFromLogSteps('SMH', buildTrendSteps(15, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AMD', buildTrendSteps(18, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('AVGO', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('QQQ', buildTrendSteps(14, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('SPY', buildTrendSteps(10, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-      ...seriesFromLogSteps('MSFT', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
-    ]
+    const fullBars = universeBars([
+      ['NVDA', 50, 8, 'alt', 2],
+      ['SMH', 15, 6, 'pair', 2],
+      ['AMD', 18, 6, 'pair', 2],
+      ['AVGO', 12, 6, 'pair', 2],
+      ['QQQ', 14, 6, 'pair', 2],
+      ['SPY', 10, 6, 'pair', 2],
+      ['MSFT', 12, 6, 'pair', 2],
+    ])
 
     const cutoff = new Date(OBSERVED_AT_MS).toISOString()
     const later = cutoff.replace('Z', '000001Z')
@@ -425,15 +380,15 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
     const baseReq = Result.getOrThrow(
       buildV59XenonJevRequestCompact({
         features: makeP2Features('LONG'),
-        pngBase64: samplePng.dataBase64,
-        pngHash: samplePng.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     )
     const peerReq = Result.getOrThrow(
       buildV59XenonJevRequestCompact({
         features: makeP2Features('LONG', peerContext),
-        pngBase64: samplePng.dataBase64,
-        pngHash: samplePng.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     )
     const baseStateBytes = Buffer.byteLength(JSON.stringify(baseReq.request.state), 'utf8')
@@ -450,8 +405,8 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
     const fullOmitted = Result.getOrThrow(
       buildV59XenonJevRequest({
         features: makeP2Features('LONG'),
-        pngBase64: samplePng.dataBase64,
-        pngHash: samplePng.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     )
     expect(fullOmitted.requestHash).toBe(baseReq.requestHash)
@@ -459,103 +414,23 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
   })
 
   test('wires peerContext end-to-end on V60 observed rolling entries, omits when flag off, and fails closed on V59', () => {
-    const minute = 180
-    const observedAt = at(minute + 1, 1_000)
-    const portfolio = xenonOpeningPortfolioAt(observedAt)
-    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV60Document)
-    const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
-    const perSymbol = <T>(get: (symbol: string) => T) =>
-      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
-    const raw = makeIntradayMomentumTestSnapshot(
-      protocol,
-      query,
-      perSymbol(() => 0.002),
-      100,
-      perSymbol(() => 10_000),
-    )
-    const startMs = Date.parse(query.rangeStartAt)
-    const retFor = (symbol: string) =>
-      symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? 2 : 15
-    const closeAtMinute = (symbol: string, t: number) => {
-      const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
-      return 100 * (1 + (retFor(symbol) * frac) / 10_000)
-    }
-    const bars = raw.bars.map((bar) => {
-      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
-      const close = closeAtMinute(bar.symbol, t)
-      return {
-        ...bar,
-        open: close * 0.9999,
-        high: close * 1.0005,
-        low: close * 0.9995,
-        close,
-        volume: 2_000,
-        vwap: close,
-      }
-    })
-    const quotes = raw.quotes.map((quote) => {
-      const close = closeAtMinute(quote.symbol, minute)
-      return { ...quote, bidPrice: close - 0.01, askPrice: close + 0.01, bidSize: 500, askSize: 700 }
-    })
-    const trades = raw.trades.map((trade) => ({ ...trade, price: closeAtMinute(trade.symbol, minute) }))
-    const { snapshot } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
-    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
-      query.candidateSymbols,
-      portfolio.brokerState.account.accountId,
-      observedAt,
-      openMs,
-      true,
-      true,
-    )
-    const owned = Result.getOrThrow(
-      ownJevObservation(
-        Result.getOrThrow(
-          makeJevObservation({
-            cycleId: draft.identity.cycleId,
-            authorityGenerationHash: 'b'.repeat(64),
-            portfolio,
-            protocol,
-            snapshot,
-            xenonHistory,
-            equityShortEligibility,
-          }),
-        ).payload,
-      ),
-    )
-
-    const onContexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(owned.verified, {
-        graceMinutes: 2,
-        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
-      }),
-    )
-    const onInput = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, onContexts[0]!))
-    const onBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(onInput.input))
+    const { owned } = makeObservedEntryFixture()
+    const { entryInput: onInput, built: onBuilt } = buildObservedCandidateRequest(owned.verified, OBSERVED_ON_FLAGS)
     expect(lintV59XenonJevRequest(onBuilt.jevRequest)).toEqual([])
     const onState = onBuilt.jevRequest.state as { readonly candidate?: { readonly peerContext?: XenonPeerContext } }
     expect(onState.candidate?.peerContext?.coverage).toBe('FULL')
     expect(onState.candidate?.peerContext?.marketAlignment).toBe('ALIGNED')
 
-    // Flag OFF omits peerContext completely
-    const offContexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(owned.verified, {
-        graceMinutes: 2,
-        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false }),
-      }),
-    )
-    const offInput = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, offContexts[0]!))
-    const offBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(offInput.input))
+    const { built: offBuilt } = buildObservedCandidateRequest(owned.verified, OBSERVED_OFF_FLAGS)
     const offState = offBuilt.jevRequest.state as { readonly candidate?: { readonly peerContext?: unknown } }
     expect(offState.candidate?.peerContext).toBeUndefined()
 
-    // Fail-closed guard: peerContext rejected on V59 protocol
     const v59Tampered = {
       ...onInput.input,
       protocol: candidateJevProtocolV59Document,
     }
     expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(v59Tampered))).toBe(true)
 
-    // Fail-closed guard: a rolling window cannot be relabeled as an opening entry
     const rawXenon = onInput.input.numericalState['xenonCandidate'] as Record<string, unknown>
     const rawFeat = rawXenon['featureInputs'] as Record<string, unknown>
     const openingTampered = {
@@ -582,8 +457,8 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
           peerReversal: 'CONFIRMING',
           crowdingRisk: 'INDEPENDENT',
         }),
-        pngBase64: samplePng.dataBase64,
-        pngHash: samplePng.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     ).request
 

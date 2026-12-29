@@ -1,72 +1,23 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
-import { regularEquitySessions } from '../market-hours'
-import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { renderXenonCandidateChart } from './annotated-chart-renderer'
-import type { VisualBar } from './chart-evidence'
-import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
-import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, v60EquityPolicyHash } from './protocol'
-import { xenonV59RequestFromObservation } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
-import { v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { buildV59XenonJevRequest, lintV59XenonJevRequest, v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
 import {
-  buildV59XenonJevRequest,
-  lintV59XenonJevRequest,
-  v59XenonJevPolicyHash,
-  type XenonFeatureInputs,
-  type XenonOrderTag,
-} from './v59-xenon-jev-questions'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+  buildObservedCandidateRequest,
+  makeObservedEntryFixture,
+  makeXenonFeatureInputs,
+  sampleXenonChart,
+} from './xenon-observed.test-support'
+import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 import {
   TAPE_CONTEXT_MAX_BYTES,
   TapeContextSchema,
   tapeContextForCandidate,
   type XenonTapeContext,
 } from './xenon-tape-context'
-
-const sampleBars: VisualBar[] = Array.from({ length: 30 }, (_, i) => {
-  const open = 100 + i * 0.12
-  const close = open + (i % 3 === 0 ? -0.1 : 0.2)
-  return {
-    minuteBeforeWindowEnd: 30 - i,
-    open,
-    high: Math.max(open, close) + 0.15,
-    low: Math.min(open, close) - 0.15,
-    close,
-    volume: 15_000 + i * 500,
-  }
-})
-
-const sampleLatestClose = sampleBars.at(-1)!.close
-const samplePngBase64 = Result.getOrThrow(
-  renderXenonCandidateChart(sampleBars, {
-    referencePrice: sampleLatestClose,
-    direction: 'LONG',
-    stopPrice: sampleLatestClose * 0.985,
-    stopBps: 150,
-    lookbackStartIndex: 18,
-    lookbackEndIndex: 29,
-  }),
-).dataBase64
-
-const makeFeatures = (tag: XenonOrderTag = 'P2_MID_SEMI'): XenonFeatureInputs => ({
-  symbol: 'NVDA',
-  tag,
-  side: 'LONG',
-  rawSignalValue: 18,
-  atr10Bps: 240,
-  volScale: 1,
-  dvol10Usd: 250_000_000,
-  tobUsd: 50_000,
-  spreadBps: 1,
-  wideRecovered: false,
-  stopBps: 150,
-})
 
 const BASE_OBSERVED_AT = '2026-09-04T16:31:01.000Z'
 const BASE_WINDOW_END_AT = '2026-09-04T16:31:00.000Z'
@@ -362,8 +313,28 @@ describe('xenon tapeContext', () => {
     expect(Buffer.byteLength(JSON.stringify(worstCase), 'utf8')).toBeLessThan(TAPE_CONTEXT_MAX_BYTES)
     expect(TAPE_CONTEXT_MAX_BYTES).toBe(500)
 
-    const features = makeFeatures('P2_MID_SEMI')
-    const baseline = Result.getOrThrow(buildV59XenonJevRequest({ features, pngBase64: samplePngBase64 }))
+    const features = makeXenonFeatureInputs({
+      symbol: 'NVDA',
+      rawSignalValue: 18,
+      dvol10Usd: 250_000_000,
+      tobUsd: 50_000,
+      spreadBps: 1,
+    })
+    const baseline = Result.getOrThrow(
+      buildV59XenonJevRequestCompact({
+        features,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
+      }),
+    )
+    const baselineFull = Result.getOrThrow(
+      buildV59XenonJevRequest({
+        features,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
+      }),
+    )
+    expect(baseline.requestHash).toBe(baselineFull.requestHash)
     expect(baseline.request.state.candidate).not.toHaveProperty('tapeContext')
 
     const baseTape: XenonTapeContext = {
@@ -375,7 +346,11 @@ describe('xenon tapeContext', () => {
       latestPrintVsQuote: 'AT_ASK',
     }
     const baseWithTape = Result.getOrThrow(
-      buildV59XenonJevRequest({ features: { ...features, tapeContext: baseTape }, pngBase64: samplePngBase64 }),
+      buildV59XenonJevRequestCompact({
+        features: { ...features, tapeContext: baseTape },
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
+      }),
     )
     expect(baseWithTape.requestHash).not.toBe(baseline.requestHash)
     expect(baseWithTape.request.questions).toEqual(baseline.request.questions)
@@ -393,9 +368,10 @@ describe('xenon tapeContext', () => {
     ]
     for (const [key, value] of mutations) {
       const mutated = Result.getOrThrow(
-        buildV59XenonJevRequest({
+        buildV59XenonJevRequestCompact({
           features: { ...features, tapeContext: { ...baseTape, [key]: value } as XenonTapeContext },
-          pngBase64: samplePngBase64,
+          pngBase64: sampleXenonChart.dataBase64,
+          pngHash: sampleXenonChart.pngHash,
         }),
       )
       expect(mutated.requestHash).not.toBe(baseWithTape.requestHash)
@@ -410,14 +386,24 @@ describe('xenon tapeContext', () => {
       for (const entry of literals) {
         const candidate = { ...baseTape, [key]: entry.literal } as XenonTapeContext
         const built = Result.getOrThrow(
-          buildV59XenonJevRequest({ features: { ...features, tapeContext: candidate }, pngBase64: samplePngBase64 }),
+          buildV59XenonJevRequestCompact({
+            features: { ...features, tapeContext: candidate },
+            pngBase64: sampleXenonChart.dataBase64,
+            pngHash: sampleXenonChart.pngHash,
+          }),
         )
         expect(lintV59XenonJevRequest(built.request)).toEqual([])
       }
     }
 
     // Removing tapeContext restores exact baseline requestHash.
-    const restored = Result.getOrThrow(buildV59XenonJevRequest({ features, pngBase64: samplePngBase64 }))
+    const restored = Result.getOrThrow(
+      buildV59XenonJevRequestCompact({
+        features,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
+      }),
+    )
     expect(restored.requestHash).toBe(baseline.requestHash)
 
     // Protocol & policy hashes stay pinned.
@@ -426,93 +412,8 @@ describe('xenon tapeContext', () => {
   })
 
   test('wires tapeContext into observed V60 PAPER requests, rejects V59/non-P2_MID, and preserves V59 requests', () => {
-    const { calendar, sessionDate } = streamingFixtureRequest()
-    const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
-    const openMs = Date.parse(session.openAt)
-    const minute = 180
-    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
-
-    const makeScenario = (
-      protocolDoc: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document,
-    ) => {
-      const portfolio = xenonOpeningPortfolioAt(observedAt)
-      const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, protocolDoc)
-      const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
-      const perSymbol = <T>(get: (symbol: string) => T) =>
-        Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
-      const raw = makeIntradayMomentumTestSnapshot(
-        protocol,
-        query,
-        perSymbol(() => 0.002),
-        100,
-        perSymbol(() => 10_000),
-      )
-      const startMs = Date.parse(query.rangeStartAt)
-      const retFor = (symbol: string) =>
-        symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? 2 : 15
-      const closeAtMinute = (symbol: string, t: number) => {
-        const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
-        return 100 * (1 + (retFor(symbol) * frac) / 10_000)
-      }
-      const bars = raw.bars.map((bar) => {
-        const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
-        const close = closeAtMinute(bar.symbol, t)
-        return {
-          ...bar,
-          open: close * 0.9999,
-          high: close * 1.0005,
-          low: close * 0.9995,
-          close,
-          volume: 2_000,
-          vwap: close,
-        }
-      })
-      const quotes = raw.quotes.map((quote) => {
-        const close = closeAtMinute(quote.symbol, minute)
-        return {
-          ...quote,
-          bidPrice: close - 0.01,
-          askPrice: close + 0.01,
-          bidSize: 500,
-          askSize: 700,
-        }
-      })
-      const trades = raw.trades.map((trade) => ({
-        ...trade,
-        price: closeAtMinute(trade.symbol, minute),
-      }))
-      const { snapshot } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
-      const { xenonHistory, equityShortEligibility } = v59SessionFixture(
-        query.candidateSymbols,
-        portfolio.brokerState.account.accountId,
-        observedAt,
-        openMs,
-        true,
-        true,
-      )
-      const observation = Result.getOrThrow(
-        makeJevObservation({
-          cycleId: draft.identity.cycleId,
-          authorityGenerationHash: 'b'.repeat(64),
-          portfolio,
-          protocol,
-          snapshot,
-          xenonHistory,
-          equityShortEligibility,
-        }),
-      )
-      return Result.getOrThrow(ownJevObservation(observation.payload))
-    }
-
-    const v60Owned = makeScenario(candidateJevProtocolV60Document)
-    const onContexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(v60Owned.verified, {
-        graceMinutes: 2,
-        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
-      }),
-    )
-    const amdOn = Result.getOrThrow(xenonV59RequestFromObservation(v60Owned.verified, onContexts[0]!))
-    const builtOn = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdOn.input))
+    const v60Owned = makeObservedEntryFixture({ protocolDocument: candidateJevProtocolV60Document }).owned
+    const { entryInput: amdOn, built: builtOn } = buildObservedCandidateRequest(v60Owned.verified, OBSERVED_ON_FLAGS)
     const onState = builtOn.jevRequest.state as { readonly candidate?: { readonly tapeContext?: XenonTapeContext } }
     expect(onState.candidate?.tapeContext).toEqual({
       thirtyToFifteenMinutePath: 'UP_FOLLOW_THROUGH',
@@ -528,19 +429,10 @@ describe('xenon tapeContext', () => {
     expect(Buffer.byteLength(JSON.stringify(builtOn.jevRequest.state), 'utf8')).toBeLessThan(4096)
     expect(lintV59XenonJevRequest(builtOn.jevRequest as never)).toEqual([])
 
-    // V60 with observed ranking disabled omits tapeContext.
-    const offContexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(v60Owned.verified, {
-        graceMinutes: 2,
-        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false }),
-      }),
-    )
-    const offInput = Result.getOrThrow(xenonV59RequestFromObservation(v60Owned.verified, offContexts[0]!))
-    const offBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(offInput.input))
+    const { built: offBuilt } = buildObservedCandidateRequest(v60Owned.verified, OBSERVED_OFF_FLAGS)
     const offState = offBuilt.jevRequest.state as { readonly candidate?: { readonly tapeContext?: unknown } }
     expect(offState.candidate?.tapeContext).toBeUndefined()
 
-    // Reject a rolling window relabeled as an opening entry and reject V59 tape injection.
     const tamperedTag = structuredClone(amdOn.input) as unknown as {
       numericalState: { xenonCandidate: { tag: string; featureInputs: { tag: string } } }
     }
@@ -548,15 +440,8 @@ describe('xenon tapeContext', () => {
     tamperedTag.numericalState.xenonCandidate.featureInputs.tag = 'F1_DIR_SEMI'
     expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedTag as never))).toBe(true)
 
-    const v59Owned = makeScenario(candidateJevProtocolV59Document)
-    const v59Contexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(v59Owned.verified, {
-        graceMinutes: 2,
-        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
-      }),
-    )
-    const v59Input = Result.getOrThrow(xenonV59RequestFromObservation(v59Owned.verified, v59Contexts[0]!))
-    const v59Built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(v59Input.input))
+    const v59Owned = makeObservedEntryFixture({ protocolDocument: candidateJevProtocolV59Document }).owned
+    const { built: v59Built } = buildObservedCandidateRequest(v59Owned.verified, OBSERVED_ON_FLAGS)
     const v59State = v59Built.jevRequest.state as { readonly candidate?: { readonly tapeContext?: unknown } }
     expect(v59State.candidate?.tapeContext).toBeUndefined()
 
@@ -568,88 +453,37 @@ describe('xenon tapeContext', () => {
 
 describe('observedMarket and tapeContext semantic reconciliation', () => {
   test('emits one canonical quote balance and one bar-coverage field while failing closed on corrupt window coverage', () => {
-    const { calendar, sessionDate } = streamingFixtureRequest()
-    const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
-    const openMs = Date.parse(session.openAt)
-    const minute = 180
-    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
-    const portfolio = xenonOpeningPortfolioAt(observedAt)
-    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV60Document)
-    const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
-    const perSymbol = <T>(get: (symbol: string) => T) =>
-      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
-    const raw = makeIntradayMomentumTestSnapshot(
-      protocol,
-      query,
-      perSymbol(() => 0.002),
-      100,
-      perSymbol(() => 10_000),
-    )
-    const startMs = Date.parse(query.rangeStartAt)
     const retFor = (symbol: string) =>
       symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? 2 : 15
     const closeAtMinute = (symbol: string, t: number) => {
       const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
       return 100 * (1 + (retFor(symbol) * frac) / 10_000)
     }
-    const bars = raw.bars.map((bar) => {
-      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
-      const close = closeAtMinute(bar.symbol, t)
-      const volume = t < 150 ? 3_000 : t < 165 ? 2_000 : t < 176 ? 2_500 : 1_200
-      return {
-        ...bar,
-        open: close * 0.9999,
-        high: close * 1.0005,
-        low: close * 0.9995,
-        close,
-        volume,
-        vwap: close,
-      }
-    })
-    const quotes = raw.quotes.map((quote) => {
-      const close = closeAtMinute(quote.symbol, minute)
-      return {
+    const { owned } = makeObservedEntryFixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      closeAtMinute,
+      transformBar: (bar, t) => {
+        const close = closeAtMinute(bar.symbol, t)
+        const volume = t < 150 ? 3_000 : t < 165 ? 2_000 : t < 176 ? 2_500 : 1_200
+        return {
+          ...bar,
+          open: close * 0.9999,
+          high: close * 1.0005,
+          low: close * 0.9995,
+          close,
+          volume,
+          vwap: close,
+        }
+      },
+      transformQuote: (quote, close) => ({
         ...quote,
         bidPrice: close - 0.01,
         askPrice: close + 0.01,
         bidSize: 300,
         askSize: 250,
-      }
+      }),
     })
-    const trades = raw.trades.map((trade) => ({
-      ...trade,
-      price: closeAtMinute(trade.symbol, minute),
-    }))
-    const { snapshot } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, query)
-    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
-      query.candidateSymbols,
-      portfolio.brokerState.account.accountId,
-      observedAt,
-      openMs,
-      true,
-      true,
-    )
-    const observation = Result.getOrThrow(
-      makeJevObservation({
-        cycleId: draft.identity.cycleId,
-        authorityGenerationHash: 'b'.repeat(64),
-        portfolio,
-        protocol,
-        snapshot,
-        xenonHistory,
-        equityShortEligibility,
-      }),
-    )
-    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
-    const contexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(owned.verified, {
-        graceMinutes: 2,
-        featureFlags: resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
-      }),
-    )
-    const amdCtx = contexts.find((c) => c.order.symbol === 'AMD')!
-    const amdReq = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, amdCtx))
-    const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdReq.input))
+    const { built } = buildObservedCandidateRequest(owned.verified, OBSERVED_ON_FLAGS, 'AMD')
     const candidate = (
       built.jevRequest.state as {
         readonly candidate: {

@@ -2,30 +2,13 @@ import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
-import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
-import { regularEquitySessions } from '../market-hours'
 import { incorporateMarketRecord } from '../market-data/streaming/projection'
-import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { WebullSession } from '../market-data/webull-contract'
-import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { renderXenonCandidateChart } from './annotated-chart-renderer'
-import type { VisualBar } from './chart-evidence'
-import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
-import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
-import { xenonV59RequestFromObservation } from './trading-signals'
 import { equityMacroContext, type MacroContext } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
-import { v59SessionFixture } from './v59-xenon-cutover.test-support'
-import {
-  buildV59XenonJevRequest,
-  lintV59XenonJevRequest,
-  v59XenonJevPolicyHash,
-  type XenonFeatureInputs,
-} from './v59-xenon-jev-questions'
+import { buildV59XenonJevRequest, lintV59XenonJevRequest, v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
 import { webullEntryContextPolicy, type WebullEntryContext } from './webull-entry-context'
 import {
@@ -34,12 +17,18 @@ import {
   verifyXenonMarketContextAgainstEvidence,
   type XenonMarketContext,
 } from './xenon-market-context'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+import {
+  DEFAULT_OBSERVED_RET_FOR,
+  attachStreamingTopicToCut,
+  buildObservedCandidateRequest,
+  makeObservedEntryFixture,
+  makeXenonFeatureInputs,
+  sampleXenonChart,
+  xenonTestSession,
+} from './xenon-observed.test-support'
+import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
-const { calendar, sessionDate } = streamingFixtureRequest()
-const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
-const openMs = Date.parse(session.openAt)
-const at = (minute: number, extraMs = 0) => new Date(openMs + minute * 60_000 + extraMs).toISOString()
+const { openMs } = xenonTestSession
 
 const WINDOW_END_MS = openMs + 181 * 60_000
 const WINDOW_START_AT = new Date(WINDOW_END_MS - 60_000).toISOString()
@@ -79,44 +68,6 @@ const makeSpyBars = (startCloseMicros: bigint, endCloseMicros: bigint) => [
     closePriceMicros: endCloseMicros.toString(),
   },
 ]
-
-const sampleBars: VisualBar[] = Array.from({ length: 30 }, (_, i) => {
-  const open = 100 + i * 0.1
-  const close = open + (i % 3 === 0 ? -0.05 : 0.15)
-  return {
-    minuteBeforeWindowEnd: 30 - i,
-    open,
-    high: Math.max(open, close) + 0.1,
-    low: Math.min(open, close) - 0.1,
-    close,
-    volume: 12_000 + i * 100,
-  }
-})
-const renderedChart = Result.getOrThrow(
-  renderXenonCandidateChart(sampleBars, {
-    referencePrice: sampleBars.at(-1)!.close,
-    direction: 'LONG',
-    stopPrice: sampleBars.at(-1)!.close * 0.985,
-    stopBps: 150,
-    lookbackStartIndex: 18,
-    lookbackEndIndex: 29,
-  }),
-)
-
-const makeFeatures = (overrides: Partial<XenonFeatureInputs> = {}): XenonFeatureInputs => ({
-  symbol: 'AMD',
-  tag: 'P2_MID_SEMI',
-  side: 'LONG',
-  rawSignalValue: 28,
-  atr10Bps: 240,
-  volScale: 1,
-  dvol10Usd: 2_000_000_000,
-  tobUsd: 45_000,
-  spreadBps: 1.1,
-  wideRecovered: false,
-  stopBps: 150,
-  ...overrides,
-})
 
 const webullTopic = 'dorvud.webull.raw.v1'
 
@@ -199,122 +150,36 @@ const buildExecutableObservation = (options: {
   }
   readonly spyReturnBps?: number
   readonly includeSpy?: boolean
-}) => {
-  const minute = 180
-  const endMs = openMs + (minute + 1) * 60_000
-  const observedAt = at(minute + 1, 1_000)
-  const portfolio = xenonOpeningPortfolioAt(observedAt)
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, options.protocol)
-  const effectiveQuery = query
-  const draft = nativeJevCycleDraft(protocol, calendar, portfolio.brokerState.account.accountId, 'a'.repeat(64))
-  const perSymbol = <T>(get: (symbol: string) => T) =>
-    Object.fromEntries(effectiveQuery.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
-  const raw = makeIntradayMomentumTestSnapshot(
-    protocol,
-    effectiveQuery,
-    perSymbol(() => 0.002),
-    100,
-    perSymbol(() => 10_000),
-  )
-  const startMs = Date.parse(effectiveQuery.rangeStartAt)
-  const retFor = (symbol: string) =>
-    symbol === 'SPY'
-      ? (options.spyReturnBps ?? 0)
-      : symbol === 'AMD'
-        ? 95
-        : symbol === 'MSFT'
-          ? 85
-          : symbol === 'QQQ'
-            ? 35
-            : symbol === 'NVDA'
-              ? 2
-              : 15
-  const closeAtMinute = (symbol: string, t: number) => {
-    if (symbol === 'SPY' && options.spyReturnBps !== undefined) {
-      // Move SPY cleanly across the last 5 minutes (175 -> 180) so equityMacroContext sees the causal return.
-      const frac = t <= 175 ? 0 : Math.min(1, (t - 175) / 5)
-      return 100 * (1 + (options.spyReturnBps * frac) / 10_000)
-    }
-    const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
-    return 100 * (1 + (retFor(symbol) * frac) / 10_000)
-  }
-  const bars = raw.bars
-    .filter((bar) => options.includeSpy !== false || bar.symbol !== 'SPY')
-    .map((bar) => {
-      const t = Math.round((Date.parse(bar.eventAt) - startMs) / 60_000)
-      const close = closeAtMinute(bar.symbol, t)
-      return {
-        ...bar,
-        open: close * 0.9999,
-        high: close * 1.0005,
-        low: close * 0.9995,
-        close,
-        volume: 2_000,
-        vwap: close,
+}) =>
+  makeObservedEntryFixture({
+    protocolDocument: options.protocol,
+    ...(options.includeSpy === false ? { filterBars: (bar) => bar.symbol !== 'SPY' } : {}),
+    closeAtMinute: (symbol, t) => {
+      if (symbol === 'SPY' && options.spyReturnBps !== undefined) {
+        const frac = t <= 175 ? 0 : Math.min(1, (t - 175) / 5)
+        return 100 * (1 + (options.spyReturnBps * frac) / 10_000)
       }
-    })
-  const quotes = raw.quotes.map((quote) => {
-    const close = closeAtMinute(quote.symbol, minute)
-    return {
-      ...quote,
-      bidPrice: close - 0.01,
-      askPrice: close + 0.01,
-      bidSize: 500,
-      askSize: 700,
-    }
-  })
-  const trades = raw.trades.map((trade) => ({
-    ...trade,
-    price: closeAtMinute(trade.symbol, minute),
-  }))
-  const { cut } = streamingFixtureFromRaw({ ...raw, bars, quotes, trades }, effectiveQuery)
-  let snapshotCut = cut
-  if (options.webullBar !== undefined) {
-    const source = cut.projection.sources.get(effectiveQuery.universeId)!
-    const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
-    const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
-    const projection = incorporateMarketRecord(
-      baseProjection,
-      makeWebullRecord(endMs, '0', { symbol: 'AMD', ...options.webullBar }),
-      universe,
-      endMs + 600,
-    )
-    const position = { topic: webullTopic, partition: 0, offset: '1' }
-    snapshotCut = {
-      ...cut,
-      projection,
-      positions: [...cut.positions, position].toSorted((a, b) => a.topic.localeCompare(b.topic)),
-      bootstrap: {
-        ...cut.bootstrap,
-        partitions: [
-          ...cut.bootstrap.partitions,
-          { topic: webullTopic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '1' },
-        ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
-      },
-    }
-  }
-  const snapshot = Result.getOrThrow(constructStreamingSnapshot(snapshotCut, effectiveQuery))
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
-    effectiveQuery.candidateSymbols,
-    portfolio.brokerState.account.accountId,
-    observedAt,
-    openMs,
-    true,
-    true,
-  )
-  const observation = Result.getOrThrow(
-    makeJevObservation({
-      cycleId: draft.identity.cycleId,
-      authorityGenerationHash: 'b'.repeat(64),
-      portfolio,
-      protocol,
-      snapshot,
-      xenonHistory,
-      equityShortEligibility,
-    }),
-  )
-  return Result.getOrThrow(ownJevObservation(observation.payload))
-}
+      const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+      const ret = symbol === 'SPY' ? (options.spyReturnBps ?? 0) : DEFAULT_OBSERVED_RET_FOR(symbol)
+      return 100 * (1 + (ret * frac) / 10_000)
+    },
+    ...(options.webullBar === undefined
+      ? {}
+      : {
+          patchCut: (cut, { query, endMs }) => {
+            const source = cut.projection.sources.get(query.universeId)!
+            const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
+            const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
+            const projection = incorporateMarketRecord(
+              baseProjection,
+              makeWebullRecord(endMs, '0', { symbol: 'AMD', ...options.webullBar! }),
+              universe,
+              endMs + 600,
+            )
+            return attachStreamingTopicToCut(cut, webullTopic, projection)
+          },
+        }),
+  }).owned
 
 describe('marketContextForCandidate', () => {
   const macroRising = Result.getOrThrow(equityMacroContext(makeSpyBars(100_000_000n, 100_200_000n), OBSERVED_AT))
@@ -529,19 +394,19 @@ describe('compact Jev request, lint, byte overhead, and hash preservation', () =
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
     expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
 
-    const baseFeatures = makeFeatures()
+    const baseFeatures = makeXenonFeatureInputs()
     const baselineCompact = Result.getOrThrow(
       buildV59XenonJevRequestCompact({
         features: baseFeatures,
-        pngBase64: renderedChart.dataBase64,
-        pngHash: renderedChart.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     )
     const baselineFull = Result.getOrThrow(
       buildV59XenonJevRequest({
         features: baseFeatures,
-        pngBase64: renderedChart.dataBase64,
-        pngHash: renderedChart.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     )
     expect(baselineCompact.request.state.candidate).not.toHaveProperty('marketContext')
@@ -556,8 +421,8 @@ describe('compact Jev request, lint, byte overhead, and hash preservation', () =
     const withCtxCompact = Result.getOrThrow(
       buildV59XenonJevRequestCompact({
         features: { ...baseFeatures, marketContext: worstCase },
-        pngBase64: renderedChart.dataBase64,
-        pngHash: renderedChart.pngHash,
+        pngBase64: sampleXenonChart.dataBase64,
+        pngHash: sampleXenonChart.pngHash,
       }),
     )
     const extraBytes =
@@ -591,8 +456,8 @@ describe('compact Jev request, lint, byte overhead, and hash preservation', () =
       const prepared = Result.getOrThrow(
         buildV59XenonJevRequest({
           features: { ...baseFeatures, marketContext },
-          pngBase64: renderedChart.dataBase64,
-          pngHash: renderedChart.pngHash,
+          pngBase64: sampleXenonChart.dataBase64,
+          pngHash: sampleXenonChart.pngHash,
         }),
       )
       expect(lintV59XenonJevRequest(prepared.request)).toEqual([])
@@ -601,9 +466,6 @@ describe('compact Jev request, lint, byte overhead, and hash preservation', () =
 })
 
 describe('executable V60 PAPER observed selection wiring', () => {
-  const onFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
-  const offFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: false })
-
   test('Webull and macro changes alter actual executable V60 observed Jev request bytes without changing chart or policy', () => {
     const withWebullAndMacro = buildExecutableObservation({
       protocol: candidateJevProtocolV60Document,
@@ -632,22 +494,10 @@ describe('executable V60 PAPER observed selection wiring', () => {
       },
     })
 
-    const buildAmd = (owned: ReturnType<typeof buildExecutableObservation>) => {
-      const contexts = Result.getOrThrow(
-        xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2, featureFlags: onFlags }),
-      )
-      const amdCtx = contexts.find((entry) => entry.order.symbol === 'AMD')!
-      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(owned.verified, amdCtx))
-      return {
-        entryInput,
-        built: Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input)),
-      }
-    }
-
-    const r1 = buildAmd(withWebullAndMacro)
-    const r2 = buildAmd(withOpposingWebull)
-    const rMissing = buildAmd(withMissingContext)
-    const rPre = buildAmd(withPreSession)
+    const r1 = buildObservedCandidateRequest(withWebullAndMacro.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const r2 = buildObservedCandidateRequest(withOpposingWebull.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const rMissing = buildObservedCandidateRequest(withMissingContext.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const rPre = buildObservedCandidateRequest(withPreSession.verified, OBSERVED_ON_FLAGS, 'AMD')
 
     const ctx1 = (r1.built.jevRequest.state as { candidate: { marketContext: XenonMarketContext } }).candidate
       .marketContext
@@ -691,30 +541,20 @@ describe('executable V60 PAPER observed selection wiring', () => {
     expect(r1.built.jevRequest.questions).toEqual(rMissing.built.jevRequest.questions)
     expect(r1.built.jevRequest.assets).toEqual(rMissing.built.jevRequest.assets)
 
-    // Flag OFF on V60 omits marketContext completely.
-    const offContexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(withWebullAndMacro.verified, { graceMinutes: 2, featureFlags: offFlags }),
-    )
-    expect(offContexts.length).toBeGreaterThan(0)
-    const offInput = Result.getOrThrow(xenonV59RequestFromObservation(withWebullAndMacro.verified, offContexts[0]!))
-    const offBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(offInput.input))
-    expect((offBuilt.jevRequest.state as { candidate: Record<string, unknown> }).candidate).not.toHaveProperty(
+    const offResult = buildObservedCandidateRequest(withWebullAndMacro.verified, OBSERVED_OFF_FLAGS)
+    expect(offResult.contexts.length).toBeGreaterThan(0)
+    expect((offResult.built.jevRequest.state as { candidate: Record<string, unknown> }).candidate).not.toHaveProperty(
       'marketContext',
     )
 
-    // V59 protocol with flag ON also omits marketContext completely.
     const v59Obs = buildExecutableObservation({
       protocol: candidateJevProtocolV59Document,
       spyReturnBps: 20,
       webullBar: { open: '100.00', high: '102.00', low: '99.50', close: '101.50', volume: '25000' },
     })
-    const v59Contexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(v59Obs.verified, { graceMinutes: 2, featureFlags: onFlags }),
-    )
-    expect(v59Contexts.length).toBeGreaterThan(0)
-    const v59Input = Result.getOrThrow(xenonV59RequestFromObservation(v59Obs.verified, v59Contexts[0]!))
-    const v59Built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(v59Input.input))
-    expect((v59Built.jevRequest.state as { candidate: Record<string, unknown> }).candidate).not.toHaveProperty(
+    const v59Result = buildObservedCandidateRequest(v59Obs.verified, OBSERVED_ON_FLAGS)
+    expect(v59Result.contexts.length).toBeGreaterThan(0)
+    expect((v59Result.built.jevRequest.state as { candidate: Record<string, unknown> }).candidate).not.toHaveProperty(
       'marketContext',
     )
   })
@@ -725,10 +565,7 @@ describe('executable V60 PAPER observed selection wiring', () => {
       spyReturnBps: 20,
       webullBar: { open: '100.00', high: '102.00', low: '99.50', close: '101.50', volume: '25000' },
     })
-    const amdCtx = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(valid.verified, { graceMinutes: 2, featureFlags: onFlags }),
-    ).find((entry) => entry.order.symbol === 'AMD')!
-    const baseInput = Result.getOrThrow(xenonV59RequestFromObservation(valid.verified, amdCtx)).input
+    const baseInput = buildObservedCandidateRequest(valid.verified, OBSERVED_ON_FLAGS, 'AMD').entryInput.input
     const clone = () => {
       const copy = structuredClone(baseInput) as unknown as {
         protocol: typeof baseInput.protocol
