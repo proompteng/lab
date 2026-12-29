@@ -163,9 +163,11 @@ export class ReviewExchange {
         continue
       }
       if (token === 'login')
-        throw new Error('Sign in with gh auth login in the workspace Terminal, then connect again.')
+        throw new Error('Open Terminal and run gh auth login to sign in to GitHub. Then try again.')
       if (token === 'account')
-        throw new Error('The GitHub CLI account must match your Tengri sign-in. Check gh auth status in Terminal.')
+        throw new Error(
+          'Your workspace is signed in to a different GitHub account. Switch to the account you use for Tengri, then try again.',
+        )
       if (token === 'stale')
         throw new Error('New commits arrived. Refresh and check your feedback against the new diff before submitting.')
       if (token === 'head') throw new Error('Couldn’t verify the latest commit. Nothing was sent.')

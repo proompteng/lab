@@ -1,11 +1,8 @@
 import { AdminPage } from '@/components/platform/admin-page'
-import { isAdminPortal } from '@/lib/platform/admin'
+import { landingSurface } from './landing-surface'
 import type { Metadata } from 'next'
 import DesktopHero from '@/components/desktop-hero'
 import DesktopOnboarding from '@/components/tengri/desktop-onboarding'
-import { isPlatformAuthConfigured } from '@/lib/platform/auth'
-import { shouldRenderTengriDesktop } from '@/lib/tengri/desktop-gate'
-import { isTengriControlPlaneConfigured } from '@/lib/tengri/grpc'
 import { TENGRI_PRODUCT_IDENTITY } from '@/lib/tengri/product-identity'
 import { sourceRevision } from '@/lib/tengri/workspace-versions'
 
@@ -46,16 +43,18 @@ const tengriMetadata: Metadata = {
 }
 
 export function generateMetadata(): Metadata {
-  if (isAdminPortal())
+  const surface = landingSurface()
+  if (surface === 'admin')
     return { title: 'Workspace administration | Proompteng', robots: { index: false, follow: false } }
-  if (!tengriAvailable()) return publicMetadata
+  if (surface === 'public') return publicMetadata
   const revision = sourceRevision(process.env.APP_SOURCE_REVISION)
   return revision ? { ...tengriMetadata, other: { 'tengri-desktop-revision': revision } } : tengriMetadata
 }
 
 export default function Home() {
-  if (isAdminPortal()) return <AdminPage />
-  if (tengriAvailable()) return <DesktopOnboarding />
+  const surface = landingSurface()
+  if (surface === 'admin') return <AdminPage />
+  if (surface === 'tengri') return <DesktopOnboarding />
   return (
     <>
       <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -68,8 +67,4 @@ export default function Home() {
       <DesktopHero />
     </>
   )
-}
-
-function tengriAvailable() {
-  return shouldRenderTengriDesktop(isPlatformAuthConfigured(), isTengriControlPlaneConfigured())
 }

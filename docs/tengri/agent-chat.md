@@ -187,13 +187,14 @@ location in the same tab. Use **… → Pin pull request** to keep a shortcut in
 - **Diff** shows the changes side by side when there is room. Switch to a unified view, wrap lines or
   open the file tree from the toolbar. Search filenames or patch text with Command+F or Ctrl+F while
   focused in the diff. Expand gaps to read unchanged lines from the reviewed file. The checkbox marks
-  a file viewed on this device for the current base and head commits. A new revision resets those marks.
+  a file as viewed and collapses its diff. Click its name to expand it while keeping the checkmark.
+  Unchecking the box also expands the file. The marks stay on this device and reset with each new revision.
 - **Review with Codex** appends a review request with the commit ID to your chat draft. Edit it before
   sending. Set reusable guidance under **Tengri settings → Code review** or with the gear in the inbox.
   The review stays in chat. You decide what feedback to send to GitHub.
 
-Signed-in Tengri users can read public PRs without connecting a workspace account. Choose **Connect
-workspace GitHub** to see pull requests assigned to you or your team, your own open PRs, and private
+You can open public pull requests without connecting. Choose **Connect to GitHub** to see requests
+assigned to you or your team, your own open PRs, and private
 repositories you can access. This uses the existing GitHub CLI in a temporary workspace terminal. If needed,
 run `gh auth login` in **Terminal** with the same GitHub account you use for Tengri. Each request verifies
 that the accounts match. GitHub credentials stay in the workspace. Disconnect in the inbox or close the pane
@@ -233,6 +234,10 @@ The special route and these conversations exist only in this development mode. T
 first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
 The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
 `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
+
+Open `localhost:4173/examples/review` and select **Keep the horizon level** to try the review panel. In **Diff**,
+mark a file as viewed to collapse it. You can reopen the file without clearing its checkmark. The sample uses
+local data and cannot post feedback to GitHub.
 
 Open `localhost:4173/examples/versions` to rehearse a guest image mismatch. The release identifiers in this
 example are synthetic. Try **Draft in chat** to inspect the report without sending anything. Use the outer
