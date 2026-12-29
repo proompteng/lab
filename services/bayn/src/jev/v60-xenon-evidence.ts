@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 
 import { equityFeatureSegmentStartMs } from '../equity-hours'
 import { MarketKind } from '../instruments'
+import { TechnicalMarketValuesSchema, TechnicalReadiness } from '../market-data/features/technical-contract'
 import { marketHistoryMinutes } from '../market-data/history'
 import { UtcInstantSchema } from '../schemas'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -11,11 +12,11 @@ import { usdToMicros } from '../strategy/xenon-intraday-core/signals'
 import type { VisualBar } from './chart-evidence'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { jevSignalWindowEndMs } from './observation-query'
-import { signalPriceMicros, signalWindowStatistics } from './signal-window'
+import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
-import { parseUtcNanos } from './xenon-observed-market'
+import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
 import { tapeContextForCandidate } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
@@ -27,10 +28,22 @@ const observedState = Schema.Struct({
     observedAt: UtcInstantSchema,
     completedBarWindowEndsAt: UtcInstantSchema,
     completedBarWindowAgeMs: age,
+    minutesSinceOpen: positive,
+    minutesUntilClose: positive,
   }),
   candidate: Schema.Struct({
     symbol: Schema.String,
     bars1m: Schema.Unknown,
+    technicalAvailability: Schema.Literals(['RECORDED', 'UNAVAILABLE']),
+    technicalIndicators: Schema.NullOr(
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          status: Schema.Enum(TechnicalReadiness),
+          value: Schema.NullOr(Schema.Finite),
+        }),
+      ),
+    ),
     priceWindow: Schema.Struct({
       contextStartAt: UtcInstantSchema,
       contextEndAt: UtcInstantSchema,
@@ -53,6 +66,32 @@ const observedState = Schema.Struct({
   webullContext: Schema.Unknown,
 })
 const isObservedState = Schema.is(observedState)
+
+const indicators = Object.keys(TechnicalMarketValuesSchema.fields).map(
+  (key) => [key, signalIndicatorName(key)] as const,
+)
+const isTechnicalValues = Schema.is(TechnicalMarketValuesSchema)
+
+// Invert the native USD/ratio encoding, not the rendered categorical labels.
+const technicalValuesFromSignal = (
+  record: NonNullable<(typeof observedState.Type)['candidate']['technicalIndicators']>,
+) => {
+  if (Object.keys(record).length !== indicators.length) return undefined
+  const values: Record<string, unknown> = {}
+  for (const [name, native] of indicators) {
+    const scalar = record[native]
+    if (scalar === undefined || (scalar.status === TechnicalReadiness.Ready) !== (scalar.value !== null))
+      return undefined
+    if (scalar.value === null) {
+      values[name] = scalar
+      continue
+    }
+    const micros = Math.round(scalar.value * 1_000_000)
+    if (!Number.isSafeInteger(micros) || micros / 1_000_000 !== scalar.value) return undefined
+    values[name] = { status: scalar.status, value: String(micros) }
+  }
+  return isTechnicalValues(values) ? values : undefined
+}
 
 const matchesPriceWindow = (
   candidate: (typeof observedState.Type)['candidate'],
@@ -119,13 +158,15 @@ export const matchesObservedXenonEvidence = (
   const endMs = Date.parse(windowEndAt)
   const observedMs = Date.parse(observedAt)
   const { side, originatingMinute, signalMinute, featureInputs } = context
+  const sessionStartMs = endMs - (signalMinute + 1) * 60_000
   const last = bars.at(-1)!
   if (
     candidate.symbol !== symbol ||
     session.completedBarWindowEndsAt !== windowEndAt ||
     session.completedBarWindowAgeMs !== observedMs - endMs ||
+    session.minutesSinceOpen !== (observedMs - sessionStartMs) / 60_000 ||
     jevSignalWindowEndMs(observedMs, input.protocol) !== endMs ||
-    equityFeatureSegmentStartMs(endMs - 1) !== endMs - (signalMinute + 1) * 60_000 ||
+    equityFeatureSegmentStartMs(endMs - 1) !== sessionStartMs ||
     originatingMinute > signalMinute ||
     signalMinute - originatingMinute > 2 ||
     context.lookbackEndMinute !== signalMinute ||
@@ -160,6 +201,48 @@ export const matchesObservedXenonEvidence = (
   const close = signalPriceMicros(last.close, 'observed close')
   if (Result.isFailure(open) || Result.isFailure(close) || open.success <= 0n || close.success <= 0n) return false
   const iexLastBarAtMs = endMs - last.minuteBeforeWindowEnd * 60_000
+  const technical =
+    candidate.technicalIndicators === null ? undefined : technicalValuesFromSignal(candidate.technicalIndicators)
+  if (
+    featureInputs.observedMarket === undefined ||
+    (candidate.technicalIndicators === null
+      ? candidate.technicalAvailability !== 'UNAVAILABLE'
+      : candidate.technicalAvailability !== 'RECORDED' || technical === undefined)
+  )
+    return false
+  const barsByMinute = new Map<number, VisualBar>()
+  for (const bar of bars) barsByMinute.set(signalMinute + 1 - bar.minuteBeforeWindowEnd, bar)
+  const barContext = computeObservedMarketBarContext({
+    barsByMinute,
+    signalMinute,
+    lookbackStartMinute: context.lookbackStartMinute,
+    totalSessionMinutes: Math.round(session.minutesSinceOpen + session.minutesUntilClose),
+    dvol10Usd: featureInputs.dvol10Usd,
+  })
+  if (
+    !matchesObservedMarket(
+      featureInputs.observedMarket,
+      {
+        symbol,
+        side,
+        windowEndMs: endMs,
+        observedAtMs: observedMs,
+        lastBarAtMs: iexLastBarAtMs,
+        lastCloseMicros: close.success,
+        hasMinuteGaps: bars.length !== Math.min(120, signalMinute + 1),
+        barContext,
+        quote: {
+          ...quote,
+          bidPrice: quote.bid,
+          askPrice: quote.ask,
+          maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
+        },
+      },
+      technical,
+      signalMinute < 120,
+    )
+  )
+    return false
   const market = marketContextForCandidate({
     side,
     symbol,

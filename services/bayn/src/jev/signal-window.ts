@@ -10,6 +10,12 @@ export const signalPriceMicros = (value: number, field: string) =>
     return yield* scaledNumber(Number(BigDecimal.scale(rounded, 6).value), field, 1)
   })
 
+export const signalIndicatorName = (name: string) =>
+  name
+    .replace(/PriceMicros$/, 'PriceUsd')
+    .replace('rsi14Micros', 'rsi14')
+    .replace('realizedVolatility60ReturnsPpm', 'realizedVolatility60ReturnsRatio')
+
 /** Returns use the open at the exact horizon. Never bridge a missing minute for volatility. */
 export const signalWindowStatistics = (bars: readonly VisualBar[]) => {
   const last = bars.at(-1)!

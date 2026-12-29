@@ -70,6 +70,29 @@ describe('observed V60 entry evidence', () => {
     }
   })
 
+  test('checks each observed field against the complete native window, including depth balance and minute coverage', () => {
+    const fixture = makeObservedEntryFixture({ minute: 75, attachTechnicalSymbol: 'AMD' })
+    const { entryInput, built } = buildObservedCandidateRequest(fixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const { input } = entryInput
+    const { featureInputs } = built.context
+    const market = featureInputs.observedMarket!
+    for (const field of Object.keys(market)) {
+      const value = field === 'minuteBars' ? 'GAPS' : field === 'technicalAvailability' ? 'MISSING' : 'UNAVAILABLE'
+      const observedMarket = { ...market, [field]: value }
+      const xenonCandidate = { ...built.context, featureInputs: { ...featureInputs, observedMarket } }
+      expectRejected({ ...input, numericalState: { ...input.numericalState, xenonCandidate } }, field)
+    }
+    const changed = structuredClone(input)
+    const indicators = record(record(changed.numericalState['candidate'])['technicalIndicators'])
+    record(indicators['rsi14'])['value'] = 2
+    expectRejected(changed, 'mismatched RSI')
+    delete indicators['rsi14']
+    expectRejected(changed, 'missing RSI')
+    const book = structuredClone(input)
+    record(record(book.numericalState['candidate'])['quote'])['bidSize'] = 7000
+    expectRejected(book, 'mismatched non-execution side of quote')
+  })
+
   test('rejects every incorrect tape literal at both direct build and native ingress', () => {
     const { entryInput, built } = buildObservedCandidateRequest(populated.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
     const { input } = entryInput

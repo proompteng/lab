@@ -66,7 +66,7 @@ import { createInternalSlot } from '../internal-brand'
 import { isFrozenEvidence } from '../immutable-evidence'
 import { Result, Schema } from 'effect'
 
-import { signalPriceMicros, signalWindowStatistics } from './signal-window'
+import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { type StrategyMarketSnapshot, type VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 
@@ -514,10 +514,7 @@ const jevBarSignalFor = (
         ? null
         : Object.fromEntries(
             Object.entries(recordedTechnicalValues).map(([name, scalar]) => [
-              name
-                .replace(/PriceMicros$/, 'PriceUsd')
-                .replace('rsi14Micros', 'rsi14')
-                .replace('realizedVolatility60ReturnsPpm', 'realizedVolatility60ReturnsRatio'),
+              signalIndicatorName(name),
               { status: scalar.status, value: scalar.value === null ? null : Number(scalar.value) / 1_000_000 },
             ]),
           )
