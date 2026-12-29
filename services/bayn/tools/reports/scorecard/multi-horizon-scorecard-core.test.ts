@@ -2065,11 +2065,11 @@ test('blocks scorecard qualification, Jev net, and execution quality fee totals 
     referenceBenchmarkNotionalMicros: 200_010_000,
     fillFeeBps: 0,
   }
-  const withExecutionQuality = (postedFeeDebitMicros: string) =>
+  const withExecutionQuality = (postedFeeDebitMicros: string, receipt: unknown = makeJev(postedFeeDebitMicros)) =>
     Result.getOrThrow(
       buildScorecard(
         {
-          intraday: [makeJev(postedFeeDebitMicros)],
+          intraday: [Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(receipt))],
           executionQuality: {
             windowSessions: 30,
             fillSlippage: [fillRow],
@@ -2134,6 +2134,19 @@ test('blocks scorecard qualification, Jev net, and execution quality fee totals 
   expect(legacyCard.QUALIFICATION_GATE).toBe(Gate.Incomplete)
   expect(legacyCard.sessions[0]?.netMicros).toBeNull()
   expect(legacyCard.blockingReasons.some((r) => r.includes('awaiting posting'))).toBe(true)
+
+  const incompleteSession = {
+    ...legacySession,
+    evidence: { ...legacySession.evidence, eodEvidence: false, feeSettlementStatus: 'UNSETTLED_EOD' as const },
+    xenonAttribution: { ...attribution, fees: { ...attribution.fees, feeSettlementStatus: 'UNSETTLED_EOD' as const } },
+  }
+  for (const evidence of [incompleteSession.evidence, { ...legacyEvidence, eodEvidence: false }]) {
+    const incomplete = withExecutionQuality('0', { ...legacyReceipt, sessions: [{ ...incompleteSession, evidence }] })
+    expect(incomplete.blockingReasons.some((r) => r.includes('awaiting posting'))).toBe(false)
+    expect(incomplete.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+    expect(incomplete.protocolCohorts?.[0]?.feesMicros).toBeNull()
+    expect(incomplete.executionQuality?.summary.totalFeeMicros).toBeNull()
+  }
 
   // Conflicting feeSettlementStatus between evidence and xenonAttribution triggers Gate.Fail.
   const conflictAudit = {

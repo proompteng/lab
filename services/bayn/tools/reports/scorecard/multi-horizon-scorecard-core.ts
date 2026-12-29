@@ -21,6 +21,7 @@ import {
 import {
   AuditAlert,
   auditAwaitingFeePosting,
+  auditFeesUnverified,
   AuditReceipt,
   type AuditSession,
   ExecutionQualityInput,
@@ -130,8 +131,7 @@ export const intradayLedger = (audit: AuditSession) => {
   const settled =
     exactPostClose &&
     evidence.brokerPositionCount === 0 &&
-    evidence.pendingFees === 0 &&
-    !auditAwaitingFeePosting(audit) &&
+    !auditFeesUnverified(audit) &&
     evidence.unresolvedOrders === 0 &&
     evidence.missingFillEvents === 0 &&
     evidence.unresolvedFills === 0 &&
@@ -514,7 +514,7 @@ const summarizeExecutionQuality = (
     if (audits !== undefined) {
       for (const date of executionDates) {
         const audit = audits.get(date)
-        if (audit === undefined || !auditAwaitingFeePosting(audit)) continue
+        if (audit === undefined || !auditFeesUnverified(audit)) continue
         const postedRow = postedFeeByDate.get(date)
         if (postedRow === undefined || (postedRow.postedFeeDebitMicros === '0' && postedRow.pendingFeeCount === 0)) {
           unverifiedFeeDates.add(date)

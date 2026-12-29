@@ -518,17 +518,26 @@ export type AuditSession = typeof AuditSession.Type
 
 export const auditAwaitingFeePosting = (audit: AuditSession): boolean => {
   if (audit.evidence.pendingFees > 0) return false
-  if (
-    audit.evidence.feeSettlementStatus === 'AWAITING_POSTING' ||
-    audit.xenonAttribution?.fees.feeSettlementStatus === 'AWAITING_POSTING'
+  if (audit.evidence.feeSettlementStatus !== undefined) return audit.evidence.feeSettlementStatus === 'AWAITING_POSTING'
+  const fees = audit.xenonAttribution?.fees
+  if (fees?.feeSettlementStatus !== 'SETTLED_NO_POSTED_FEES') return fees?.feeSettlementStatus === 'AWAITING_POSTING'
+  // Older Xenon receipts did not distinguish an unposted estimate from a verified zero.
+  return (
+    audit.metrics.fills > 0 &&
+    BigInt(audit.metrics.directFeesMicros) === 0n &&
+    BigInt(audit.metrics.unallocatedPostedFeesMicros) === 0n &&
+    BigInt(fees.modeledSessionDateFeesMicros ?? '0') > 0n
   )
-    return true
-  const hasPostedFees =
-    BigInt(audit.metrics.directFeesMicros) !== 0n || BigInt(audit.metrics.unallocatedPostedFeesMicros) !== 0n
-  if (hasPostedFees || audit.metrics.fills === 0) return false
-  const modeledRaw =
-    audit.evidence.modeledSessionDateFeesMicros ?? audit.xenonAttribution?.fees.modeledSessionDateFeesMicros ?? null
-  return modeledRaw !== null && BigInt(modeledRaw) > 0n
+}
+
+export const auditFeesUnverified = (audit: AuditSession): boolean => {
+  const status = audit.evidence.feeSettlementStatus ?? audit.xenonAttribution?.fees.feeSettlementStatus
+  return (
+    audit.evidence.pendingFees > 0 ||
+    status === 'PENDING' ||
+    status === 'UNSETTLED_EOD' ||
+    auditAwaitingFeePosting(audit)
+  )
 }
 
 const NullableId = Schema.NullOr(Id)

@@ -46,6 +46,7 @@ const audit = (
   net = 925_000,
   postedFeeDebit = 10_000,
   fillFee = 20_000,
+  cut: 'complete' | 'pre-close' | 'no-reconciliation' = 'complete',
 ) => {
   const { date, regularOpenAt: openAt, regularCloseAt: closeAt } = session
   const order = {
@@ -67,21 +68,24 @@ const audit = (
           date,
           expectedSession: null,
           dayStartAt: `${date}T05:00:00.000Z`,
-          asOf: closeAt,
+          asOf: cut === 'pre-close' ? new Date(Date.parse(closeAt) - 1).toISOString() : closeAt,
           calendar: { openAt, closeAt },
           openingEquityMicros,
           openingPositions: stranded ? [{ symbol: 'GOOGL', quantityAtoms: '-103000000000' }] : [],
           positionMarks: [],
-          reconciliation: {
-            at: closeAt,
-            positionsAt: closeAt,
-            exact: true,
-            coversActivity: true,
-            positionCount: stranded ? 1 : 0,
-            positions: stranded
-              ? [{ symbol: 'GOOGL', quantityAtoms: '-103000000000', unrealizedMicros: '-500000000' }]
-              : [],
-          },
+          reconciliation:
+            cut === 'complete'
+              ? {
+                  at: closeAt,
+                  positionsAt: closeAt,
+                  exact: true,
+                  coversActivity: true,
+                  positionCount: stranded ? 1 : 0,
+                  positions: stranded
+                    ? [{ symbol: 'GOOGL', quantityAtoms: '-103000000000', unrealizedMicros: '-500000000' }]
+                    : [],
+                }
+              : null,
           postedFeeDebitMicros: String(postedFeeDebit),
           pendingFees: 0,
           missingFillEvents: 0,
@@ -345,6 +349,16 @@ test('fails closed on a pre-close cut, missing settlement, and a calendar that n
   expect(stale.sleeves[0].gaps).toContainEqual(expect.objectContaining({ code: FindingCode.Stale, date: blackFriday }))
   expect(evaluate(original, '2026-11-30T23:00:00.000Z').verdict).toBe(Verdict.Insufficient)
   expect(evaluate({ ...original, settlement: [] }).verdict).toBe(Verdict.Insufficient)
+})
+
+test.each(['pre-close', 'no-reconciliation'] as const)('a %s audit has no confirmed fee exception', (cut) => {
+  const incomplete = audit(original.b0.at(-1)!, 1, false, 925_000, 0, 0, cut)
+  expect(incomplete.evidence.feeSettlementStatus).toBe('UNSETTLED_EOD')
+  expect(BigInt(incomplete.evidence.modeledSessionDateFeesMicros!)).toBeGreaterThan(0n)
+  const report = evaluate(replaceAudit(original, incomplete))
+  expect(report.verdict).toBe(Verdict.Insufficient)
+  expect(report.sleeves[0].blockers).toEqual([])
+  expect(report.sleeves[0].gaps.some(({ detail }) => detail?.includes('awaiting posting'))).toBe(false)
 })
 
 test('blocks graduation while a modeled fee has no posted debit or pending row', () => {
