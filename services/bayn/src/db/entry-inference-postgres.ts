@@ -16,6 +16,7 @@ import {
 import { verifyStagedCheckpointHandoff } from '../jev/staged-inference-cost-evidence'
 import * as chartStages from '../jev/staged-chart-questions'
 import { withObservedStage } from '../telemetry'
+import { compareCodePoint } from '../compare'
 
 const failed = (cause: unknown) =>
   operationalError({
@@ -53,6 +54,38 @@ export const recordEntryVisualClaim = (sql: PgClient.PgClient, input: StagedDisp
           AND NOT EXISTS (SELECT 1 FROM jev_inference_handoffs WHERE request_id=${input.requestId})
         RETURNING claim_hash`
     return { dispatchAllowed: rows.length === 1 }
+  })
+
+export const recordInitialEntryVisualClaims = (
+  sql: PgClient.PgClient,
+  entries: readonly { readonly request: JevEvaluationRequest; readonly claim: StagedDispatchClaim }[],
+) =>
+  Effect.gen(function* () {
+    if (entries.length === 0) return { dispatchAllowed: true }
+    if (new Set(entries.map(({ claim }) => claim.requestId)).size !== entries.length)
+      return yield* failed('Initial visual claims repeat a request identity')
+    for (const { request, claim } of entries) {
+      yield* Effect.fromResult(decodeStagedCheckpoint(request, { claims: [claim], terminals: [], skips: [] }))
+    }
+    const rows = yield* sql`INSERT INTO jev_staged_dispatch_claims (request_id, stage, claim_hash, payload)
+      SELECT expected.request_id, expected.stage, expected.claim_hash, expected.payload
+      FROM jsonb_to_recordset(${sql.json(
+        entries.map(({ claim }) => ({
+          request_id: claim.requestId,
+          stage: claim.stage,
+          claim_hash: claim.claimHash,
+          expires_at: claim.expiresAt,
+          payload: claim,
+        })),
+      )}::jsonb) AS expected(request_id text, stage text, claim_hash text, expires_at text, payload jsonb)
+      JOIN jev_evaluation_requests request ON request.request_id = expected.request_id
+      JOIN autonomous_cycles cycle USING (cycle_id)
+      WHERE execution_account_commit_now(cycle.account_id) < expected.expires_at::timestamptz
+        AND NOT EXISTS (SELECT 1 FROM jev_evaluation_resolutions WHERE request_id = expected.request_id)
+        AND NOT EXISTS (SELECT 1 FROM jev_inference_handoffs WHERE request_id = expected.request_id)
+      ORDER BY expected.request_id COLLATE "C", expected.stage COLLATE "C"
+      RETURNING request_id`
+    return { dispatchAllowed: rows.length === entries.length }
   })
 
 const transitionId = (input: EntryStageTransition) =>
@@ -116,7 +149,7 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
   const saveTerminals = (terminals: readonly StagedTerminalReceipt[]) =>
     Effect.gen(function* () {
       if (terminals.length === 0) return
-      const expected = sql`jsonb_to_recordset(${sql.json(
+      const payload = sql.json(
         terminals.map((terminal) => ({
           request_id: terminal.requestId,
           stage: terminal.stage,
@@ -124,17 +157,26 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
           terminal_hash: terminal.terminalHash,
           payload: terminal,
         })),
-      )}::jsonb) AS expected(request_id text, stage text, claim_hash text, terminal_hash text, payload jsonb)`
-      yield* sql`INSERT INTO jev_staged_terminal_receipts (request_id, stage, claim_hash, terminal_hash, payload)
-        SELECT request_id, stage, claim_hash, terminal_hash, payload FROM ${expected}
-        ORDER BY request_id COLLATE "C", stage COLLATE "C" ON CONFLICT (request_id, stage) DO NOTHING`
+      )
       yield* Schema.decodeUnknownEffect(
         Matches,
         strictParseOptions,
       )(
-        yield* sql`SELECT NOT EXISTS (
-          SELECT 1 FROM ${expected} LEFT JOIN jev_staged_terminal_receipts stored USING (request_id, stage)
-          WHERE stored.payload IS DISTINCT FROM expected.payload
+        yield* sql`WITH expected AS (
+          SELECT request_id, stage, claim_hash, terminal_hash, payload
+          FROM jsonb_to_recordset(${payload}::jsonb)
+            AS expected(request_id text, stage text, claim_hash text, terminal_hash text, payload jsonb)
+        ), inserted AS (
+          INSERT INTO jev_staged_terminal_receipts (request_id, stage, claim_hash, terminal_hash, payload)
+          SELECT request_id, stage, claim_hash, terminal_hash, payload FROM expected
+          ORDER BY request_id COLLATE "C", stage COLLATE "C" ON CONFLICT (request_id, stage) DO NOTHING
+          RETURNING request_id, stage
+        )
+        SELECT NOT EXISTS (
+          SELECT 1 FROM expected
+          LEFT JOIN inserted USING (request_id, stage)
+          LEFT JOIN jev_staged_terminal_receipts stored USING (request_id, stage)
+          WHERE inserted.request_id IS NULL AND stored.payload IS DISTINCT FROM expected.payload
         ) AS matches`,
       )
     })
@@ -143,36 +185,47 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
     Effect.gen(function* () {
       const allowed = new Set<string>()
       if (handoffs.length === 0) return allowed
-      const expected = sql`jsonb_to_recordset(${sql.json(
+      const payload = sql.json(
         handoffs.map((handoff) => ({
           request_id: handoff.requestId,
           handoff_hash: handoff.handoffHash,
           payload: handoff,
         })),
-      )}::jsonb) AS expected(request_id text, handoff_hash text, payload jsonb)`
-      const inserted = yield* Schema.decodeUnknownEffect(
-        Schema.Array(Schema.Struct({ request_id: Sha256Schema })),
-        strictParseOptions,
-      )(
-        yield* sql`INSERT INTO jev_inference_handoffs (request_id, handoff_hash, payload)
-          SELECT request_id, handoff_hash, payload FROM ${expected}
-          ORDER BY request_id COLLATE "C" ON CONFLICT (request_id) DO NOTHING RETURNING request_id`,
       )
       const states = yield* Schema.decodeUnknownEffect(
         Schema.Array(
-          Schema.Struct({ request_id: Sha256Schema, matches: Schema.Literal(true), resolved: Schema.Boolean }),
+          Schema.Struct({
+            request_id: Sha256Schema,
+            matches: Schema.Literal(true),
+            resolved: Schema.Boolean,
+            inserted: Schema.Boolean,
+          }),
         ),
         strictParseOptions,
       )(
-        yield* sql`SELECT expected.request_id,
-          stored.handoff_hash = expected.handoff_hash AND stored.payload = expected.payload AS matches,
-          resolution.request_id IS NOT NULL AS resolved
-          FROM ${expected} LEFT JOIN jev_inference_handoffs stored USING (request_id)
-          LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)`,
+        yield* sql`WITH expected AS (
+          SELECT request_id, handoff_hash, payload
+          FROM jsonb_to_recordset(${payload}::jsonb)
+            AS expected(request_id text, handoff_hash text, payload jsonb)
+        ), inserted AS (
+          INSERT INTO jev_inference_handoffs (request_id, handoff_hash, payload)
+          SELECT request_id, handoff_hash, payload FROM expected
+          ORDER BY request_id COLLATE "C" ON CONFLICT (request_id) DO NOTHING
+          RETURNING request_id
+        )
+        SELECT expected.request_id,
+          CASE WHEN inserted.request_id IS NOT NULL THEN true
+            ELSE (stored.handoff_hash = expected.handoff_hash AND stored.payload = expected.payload)
+          END AS matches,
+          resolution.request_id IS NOT NULL AS resolved,
+          inserted.request_id IS NOT NULL AS inserted
+        FROM expected
+        LEFT JOIN inserted USING (request_id)
+        LEFT JOIN jev_inference_handoffs stored USING (request_id)
+        LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)`,
       )
       if (states.length !== handoffs.length) return yield* failed('Stored handoff set differs from the transition')
-      const newIds = new Set(inserted.map((row) => row.request_id))
-      for (const state of states) if (!state.resolved && newIds.has(state.request_id)) allowed.add(state.request_id)
+      for (const state of states) if (!state.resolved && state.inserted) allowed.add(state.request_id)
       return allowed
     })
 
@@ -221,7 +274,7 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
     recordVisualClaims: (inputs: readonly StagedDispatchClaim[]) =>
       commit(
         Effect.forEach(
-          inputs.toSorted((left, right) => left.requestId.localeCompare(right.requestId)),
+          inputs.toSorted((left, right) => compareCodePoint(left.requestId, right.requestId)),
           (input) =>
             Effect.gen(function* () {
               const loaded = (yield* load([input.requestId])).get(input.requestId)

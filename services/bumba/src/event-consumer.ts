@@ -7,6 +7,7 @@ import { SQL } from 'bun'
 import { Effect } from 'effect'
 
 import { runCommandIsolated } from './command-runner'
+import { buildAuthenticatedGitArgs, runGitFetchWithPublicFallback } from './git-fetch'
 import { coverGithubEventFromPublishedSnapshot } from './atlas/event-coverage'
 import { shouldSkipAtlasPath } from './atlas/file-eligibility'
 import { LEGACY_RECONCILE_PENDING_ERROR } from './atlas/ingestion-status'
@@ -321,24 +322,7 @@ const mainMergeMemoryNamespace = (deliveryId: string) => `bumba-main-${deliveryI
 
 const buildMainMergeNoteWorkflowId = (deliveryId: string) => `bumba-main-note-${shortHash(deliveryId)}`
 
-const buildAuthenticatedGitArgs = (args: string[]) => {
-  const token = normalizeOptionalText(process.env.GITHUB_TOKEN) ?? normalizeOptionalText(process.env.GH_TOKEN)
-  if (!token) return args
-  const credentials = Buffer.from(`x-access-token:${token}`).toString('base64')
-  return ['-c', `http.extraheader=Authorization: Basic ${credentials}`, ...args]
-}
-
-export const runGitFetchWithPublicFallback = async <T extends { exitCode: number }>(
-  fetchArgs: string[],
-  runGit: (args: string[], allowFailure?: boolean) => Promise<T>,
-): Promise<T> => {
-  const authenticatedArgs = buildAuthenticatedGitArgs(fetchArgs)
-  if (authenticatedArgs.length > fetchArgs.length) {
-    const authenticatedResult = await runGit(authenticatedArgs, true)
-    if (authenticatedResult.exitCode === 0) return authenticatedResult
-  }
-  return runGit(fetchArgs)
-}
+export { runGitFetchWithPublicFallback }
 
 const requestAgentsJsonEffect = (path: string, init?: RequestInit) =>
   Effect.tryPromise({

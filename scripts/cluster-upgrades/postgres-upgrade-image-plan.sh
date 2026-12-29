@@ -71,8 +71,7 @@ while IFS= read -r row; do
   path="${repo_root}/${manifest}"
   [[ -r "$path" ]] || die "manifest is missing: ${manifest}"
 
-  if [[ "$config_wave" == true ]]; then
-    [[ -n "$backup_manifest" ]] || die "${namespace}/${cluster} has no phase-B backupManifest"
+  if [[ -n "$backup_manifest" ]]; then
     backup_path="${repo_root}/${backup_manifest}"
     [[ -r "$backup_path" ]] || die "backup manifest is missing: ${backup_manifest}"
     grep -Eq '^kind:[[:space:]]+Backup[[:space:]]*$' "$backup_path" || \

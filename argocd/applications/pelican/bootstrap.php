@@ -29,11 +29,11 @@ Illuminate\Support\Facades\DB::transaction(function (): void {
             'scheme' => 'https',
             'behind_proxy' => true,
             'public' => false,
-            'memory' => 4096,
+            'memory' => 8192,
             'memory_overallocate' => 0,
             'disk' => 24576,
             'disk_overallocate' => 0,
-            'cpu' => 400,
+            'cpu' => 800,
             'cpu_overallocate' => 0,
             'upload_size' => 256,
             'daemon_listen' => 8080,
@@ -55,7 +55,21 @@ Illuminate\Support\Facades\DB::transaction(function (): void {
         throw new RuntimeException('Wings credentials differ; reconcile the guest and Secret before restarting.');
     }
 
-    foreach ([10999, 11000] as $port) {
+    // Raise existing node capacity floor to match the expanded Wings guest while preserving higher manual values.
+    $updated = false;
+    if ($node->memory < 8192) {
+        $node->memory = 8192;
+        $updated = true;
+    }
+    if ($node->cpu < 800) {
+        $node->cpu = 800;
+        $updated = true;
+    }
+    if ($updated) {
+        $node->save();
+    }
+
+    foreach ([10999, 11000, 34197] as $port) {
         App\Models\Allocation::firstOrCreate([
             'node_id' => $node->id,
             'ip' => '0.0.0.0',

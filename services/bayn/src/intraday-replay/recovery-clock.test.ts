@@ -3,8 +3,8 @@ import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Option, Semaphore
 import { TestClock } from 'effect/testing'
 import type { WriterFenceService } from '../execution/writer-fence'
 import { makeRecoveryContainmentStore, makeRecoveryClockFixture } from './recovery-clock.test-support'
-import { containRuntimeFailure } from '../simulation-reconciliation/broker-containment'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { containRuntimeFailure } from '../reconciliation/broker-containment'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import { currentUtcInstant } from '../time'
 
 class FixtureTransaction extends Context.Service<FixtureTransaction, boolean>()('FixtureTransaction') {}

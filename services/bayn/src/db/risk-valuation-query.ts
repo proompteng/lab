@@ -1,8 +1,24 @@
 import type { PgClient } from '@effect/sql-pg'
 import type { Fragment } from 'effect/sql/Statement'
 
-export const firstSessionEquityQuery = (sql: PgClient.PgClient, accountId: string, observedAt: string) => sql`
-  SELECT valuation.equity_micros::text AS equity_micros
+export interface ReplayOpeningEquity {
+  readonly peakEquityMicros: string
+  readonly firstSession?: { readonly date: string; readonly dayStartEquityMicros: string }
+}
+
+// Only a replay with a real first valuation can inherit a prior debit. Never lower the observed risk anchor.
+export const firstSessionEquityQuery = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  observedAt: string,
+  first?: ReplayOpeningEquity['firstSession'],
+) => sql`
+  SELECT ${
+    first === undefined
+      ? sql`valuation.equity_micros`
+      : sql`CASE WHEN (valuation.as_of AT TIME ZONE 'America/New_York')::date = ${first.date}::date
+    THEN greatest(valuation.equity_micros, ${first.dayStartEquityMicros}::numeric) ELSE valuation.equity_micros END`
+  }::text AS equity_micros
   FROM valuations AS valuation
   WHERE valuation.account_id = ${accountId}
     AND valuation.as_of <= ${observedAt}::timestamptz

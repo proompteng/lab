@@ -1,7 +1,8 @@
 import { S3Client } from 'bun'
 import { Config, Data, Effect, Redacted, Schema } from 'effect'
 
-import { normalizeResearchCalendar, sha256, type Session } from './research-orb-zab-data'
+import { sha256 } from '@/src/hash'
+import { normalizeResearchCalendar, type Session } from './research-lib/calendar'
 import { splits, symbols, type Bar, type Day, type Symbol } from './noise-area-study-replay'
 
 const dataset = 'bayn-research-datasets/'

@@ -121,8 +121,19 @@ const isApprovalWaitStatus = (status: string | null): boolean =>
 
 const AGY_BACKGROUND_TASK_STARTED_RE = /Tool is running as a background task with task id:\s*([^\s"'<>]+)/
 const AGY_BACKGROUND_TASK_FINISHED_RE =
-  /Task id "([^"]+)" finished with result:(?:\r?\nCommand exited with code (\d+)\.)?/
+  /Task id "([^"]+)" finished with result:(?:\r?\nDuration:[^\r\n]*)?(?:\r?\nCommand exited with code (\d+)\.)?/
 const AGY_BACKGROUND_TASK_TERMINATED_RE = /Task id "([^"]+)" (?:was killed|was cancelled|was canceled|terminated)/i
+const AGY_BACKGROUND_TASK_STEP_RE = /(?:^|\/)task-(\d+)$/
+
+const resolveBackgroundTaskStepId = (
+  taskId: string,
+  backgroundTaskSteps: ReadonlyMap<string, string>,
+): string | null => {
+  const mapped = backgroundTaskSteps.get(taskId)
+  if (mapped) return mapped
+  const stepMatch = AGY_BACKGROUND_TASK_STEP_RE.exec(taskId)
+  return stepMatch?.[1] ? `step-${stepMatch[1]}` : null
+}
 
 export const inspectAgyNativeSession = async ({
   homeDir,
@@ -336,7 +347,7 @@ export const inspectAgyNativeSession = async ({
       if (content) {
         const finished = AGY_BACKGROUND_TASK_FINISHED_RE.exec(content)
         if (finished?.[1]) {
-          const bgStepId = backgroundTaskSteps.get(finished[1])
+          const bgStepId = resolveBackgroundTaskStepId(finished[1], backgroundTaskSteps)
           if (bgStepId) {
             const existing = stepStates.get(bgStepId)
             const exitCode = finished[2] !== undefined ? Number(finished[2]) : 0
@@ -354,7 +365,7 @@ export const inspectAgyNativeSession = async ({
         } else {
           const terminated = AGY_BACKGROUND_TASK_TERMINATED_RE.exec(content)
           if (terminated?.[1]) {
-            const bgStepId = backgroundTaskSteps.get(terminated[1])
+            const bgStepId = resolveBackgroundTaskStepId(terminated[1], backgroundTaskSteps)
             if (bgStepId) {
               const existing = stepStates.get(bgStepId)
               if (existing) {

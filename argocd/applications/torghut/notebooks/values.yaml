@@ -3,7 +3,7 @@ fullnameOverride: torghut-notebooks
 hub:
   image:
     name: quay.io/jupyterhub/k8s-hub
-    tag: '4.4.5'
+    tag: '4.5.0'
     pullPolicy: IfNotPresent
   resources:
     requests:

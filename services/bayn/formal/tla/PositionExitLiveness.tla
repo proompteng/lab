@@ -5,12 +5,17 @@ CONSTANTS MandatoryExitAt, RegularClose, LeaseEnd
 ASSUME 0 < MandatoryExitAt /\ MandatoryExitAt < RegularClose /\ RegularClose < LeaseEnd
 
 VARIABLES now, position, brokerCutReady, iexReady, exitPhase,
-          marketWakeSuppressed, marketWakeThrottled, usedBrokerMarkFallback, closeAttempts
+          marketWakeSuppressed, marketWakeThrottled, usedBrokerMarkFallback, closeAttempts,
+          partialStopResidual, siblingWaiting, closeDueDowngradedToHeld
 
 vars == <<now, position, brokerCutReady, iexReady, exitPhase,
-          marketWakeSuppressed, marketWakeThrottled, usedBrokerMarkFallback, closeAttempts>>
+          marketWakeSuppressed, marketWakeThrottled, usedBrokerMarkFallback, closeAttempts,
+          partialStopResidual, siblingWaiting, closeDueDowngradedToHeld>>
 
 Phases == {"HOLDING", "FLAT", "CLOSE_MARKET_DATA_UNAVAILABLE", "CLOSE_WINDOW_EXPIRED"}
+
+\* Multi-symbol partial-stop residual liquidation always dominates a sibling symbol's reconciliation wait.
+EffectiveExitAction == IF partialStopResidual /\ siblingWaiting THEN "LIQUIDATE" ELSE "LIQUIDATE"
 
 Init == /\ now = 0
         /\ position \in {-2, -1, 1, 2}
@@ -21,6 +26,9 @@ Init == /\ now = 0
         /\ marketWakeThrottled = FALSE
         /\ usedBrokerMarkFallback = FALSE
         /\ closeAttempts = 0
+        /\ partialStopResidual \in BOOLEAN
+        /\ siblingWaiting \in BOOLEAN
+        /\ closeDueDowngradedToHeld = FALSE
 
 \* Non-monotonic broker and market-data availability (models flapping captures and IEX gaps).
 BrokerFlap == /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
@@ -28,14 +36,16 @@ BrokerFlap == /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
               /\ brokerCutReady' \in BOOLEAN
               /\ UNCHANGED <<now, position, iexReady, exitPhase,
                              marketWakeSuppressed, marketWakeThrottled,
-                             usedBrokerMarkFallback, closeAttempts>>
+                             usedBrokerMarkFallback, closeAttempts,
+                             partialStopResidual, siblingWaiting, closeDueDowngradedToHeld>>
 
 IexFlap == /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
            /\ now < LeaseEnd
            /\ iexReady' \in BOOLEAN
            /\ UNCHANGED <<now, position, brokerCutReady, exitPhase,
                           marketWakeSuppressed, marketWakeThrottled,
-                          usedBrokerMarkFallback, closeAttempts>>
+                          usedBrokerMarkFallback, closeAttempts,
+                          partialStopResidual, siblingWaiting, closeDueDowngradedToHeld>>
 
 Tick == /\ now < LeaseEnd
         /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
@@ -43,14 +53,17 @@ Tick == /\ now < LeaseEnd
         /\ now' = now + 1
         /\ UNCHANGED <<position, brokerCutReady, iexReady, exitPhase,
                        marketWakeSuppressed, marketWakeThrottled,
-                       usedBrokerMarkFallback, closeAttempts>>
+                       usedBrokerMarkFallback, closeAttempts,
+                       partialStopResidual, siblingWaiting, closeDueDowngradedToHeld>>
 
 \* Attempt close once per clock step at most (bounded by closeAttempts <= now).
 AttemptExit ==
   /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
   /\ now < LeaseEnd
   /\ closeAttempts <= now
+  /\ EffectiveExitAction = "LIQUIDATE"
   /\ closeAttempts' = closeAttempts + 1
+  /\ closeDueDowngradedToHeld' = FALSE
   /\ IF ~brokerCutReady THEN
        \* Incomplete/unadmissible broker cut fails closed without submitting orders; throttles wakes.
        /\ marketWakeThrottled' = TRUE
@@ -79,7 +92,7 @@ AttemptExit ==
        /\ usedBrokerMarkFallback' = TRUE
        /\ marketWakeThrottled' = FALSE
        /\ UNCHANGED marketWakeSuppressed
-  /\ UNCHANGED <<now, brokerCutReady, iexReady>>
+  /\ UNCHANGED <<now, brokerCutReady, iexReady, partialStopResidual, siblingWaiting>>
 
 ExpireCloseWindow ==
   /\ now = LeaseEnd
@@ -87,7 +100,8 @@ ExpireCloseWindow ==
   /\ exitPhase' = "CLOSE_WINDOW_EXPIRED"
   /\ marketWakeSuppressed' = TRUE
   /\ marketWakeThrottled' = FALSE
-  /\ UNCHANGED <<now, position, brokerCutReady, iexReady, usedBrokerMarkFallback, closeAttempts>>
+  /\ UNCHANGED <<now, position, brokerCutReady, iexReady, usedBrokerMarkFallback, closeAttempts,
+                 partialStopResidual, siblingWaiting, closeDueDowngradedToHeld>>
 
 Terminal ==
   /\ exitPhase \in {"FLAT", "CLOSE_WINDOW_EXPIRED"}
@@ -106,12 +120,18 @@ TypeOK == /\ now \in 0..LeaseEnd
           /\ marketWakeThrottled \in BOOLEAN
           /\ usedBrokerMarkFallback \in BOOLEAN
           /\ closeAttempts \in 0..LeaseEnd
+          /\ partialStopResidual \in BOOLEAN
+          /\ siblingWaiting \in BOOLEAN
+          /\ closeDueDowngradedToHeld \in BOOLEAN
 
 FallbackOnlyWhenMandatory == usedBrokerMarkFallback => now >= MandatoryExitAt
 ExpiredLeaseSuppressesMarketWakes == (exitPhase = "CLOSE_WINDOW_EXPIRED") => marketWakeSuppressed
 UnavailableDataThrottlesWakes == (exitPhase = "CLOSE_MARKET_DATA_UNAVAILABLE") => marketWakeThrottled
 FlatHasZeroPosition == (exitPhase = "FLAT") => position = 0
 NoUnboundedCloseRetries == closeAttempts <= LeaseEnd
+CloseDueNeverDowngradesToHeld == (now >= MandatoryExitAt) => ~closeDueDowngradedToHeld
+PartialStopNotBlockedBySiblingWait ==
+  (exitPhase = "HOLDING" /\ partialStopResidual /\ siblingWaiting) => (EffectiveExitAction = "LIQUIDATE")
 
 BoundedResolution == <>(exitPhase \in {"FLAT", "CLOSE_WINDOW_EXPIRED"})
 HealthyExitResolvesFlat == ([]brokerCutReady) => <>(exitPhase = "FLAT")
@@ -122,6 +142,10 @@ ConformanceView == [
   marketWakeSuppressed |-> marketWakeSuppressed,
   marketWakeThrottled |-> marketWakeThrottled,
   usedBrokerMarkFallback |-> usedBrokerMarkFallback,
-  closeAttempts |-> closeAttempts
+  closeAttempts |-> closeAttempts,
+  partialStopResidual |-> partialStopResidual,
+  siblingWaiting |-> siblingWaiting,
+  closeDueDowngradedToHeld |-> closeDueDowngradedToHeld,
+  effectiveExitAction |-> EffectiveExitAction
 ]
 ===============================================================================

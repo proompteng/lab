@@ -61,6 +61,7 @@ export const runtimeDecisionMatchesStrategy = (
     case 'bayn.repeated-momentum-target.v1':
     case 'bayn.intraday-alpha-target.v2':
     case 'bayn.intraday-alpha-target.v3':
+    case 'bayn.intraday-alpha-target.v4':
     case 'bayn.jev-exit-target.v5':
       return strategyName === 'jev'
     case 'bayn.intraday-momentum.target.v3':
@@ -114,6 +115,7 @@ export const isProtectedEntryTarget = <Decision extends RecordedRuntimeStrategyD
       | 'bayn.repeated-momentum-target.v1'
       | 'bayn.intraday-alpha-target.v2'
       | 'bayn.intraday-alpha-target.v3'
+      | 'bayn.intraday-alpha-target.v4'
   }
 > =>
   isChartEntryTarget(decision) ||
@@ -124,12 +126,15 @@ export const isIntradayAlphaTarget = (
   decision: { readonly schemaVersion: string } | undefined,
 ): decision is IntradayAlphaTarget =>
   decision?.schemaVersion === 'bayn.intraday-alpha-target.v2' ||
-  decision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
+  decision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
+  decision?.schemaVersion === 'bayn.intraday-alpha-target.v4'
 
 export const isMiddayAlphaTarget = (
   decision: RecordedRuntimeStrategyDecision | undefined,
 ): decision is IntradayAlphaTarget & { readonly phase: IntradayAlphaPhase.MiddayReversion } =>
-  decision?.schemaVersion === 'bayn.intraday-alpha-target.v2' && decision.phase === IntradayAlphaPhase.MiddayReversion
+  (decision?.schemaVersion === 'bayn.intraday-alpha-target.v2' ||
+    decision?.schemaVersion === 'bayn.intraday-alpha-target.v4') &&
+  decision.phase === IntradayAlphaPhase.MiddayReversion
 
 export const isBrokerManagedAlphaTarget = (
   decision: RecordedRuntimeStrategyDecision | undefined,

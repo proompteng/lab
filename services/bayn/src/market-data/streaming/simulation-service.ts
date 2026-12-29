@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../../hash'
+import { createBoundedLruMap } from '../../lru'
 import { operationalError, type OperationalError } from '../../errors'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import type { IntradayMarketDataService } from '../intraday/model'
@@ -43,7 +44,7 @@ export const makeSimulatedMarketData = (
       strictParseOptions,
     )(input).pipe(Effect.catch((cause) => failure('Invalid simulation source configuration', cause)))
     const sql = yield* PgClient.PgClient
-    const observed = new Map<string, SimulatedSnapshotManifest>()
+    const observed = createBoundedLruMap<string, SimulatedSnapshotManifest>(128)
     return {
       check: Effect.void,
       hasEntryFeature: (query) =>
@@ -63,11 +64,6 @@ export const makeSimulatedMarketData = (
             Effect.catch((cause) => failure('Simulated snapshot is unavailable', cause)),
           )
           observed.set(snapshot.manifest.snapshotId, snapshot.manifest)
-          while (observed.size > 128) {
-            const first = observed.keys().next().value
-            if (first === undefined) break
-            observed.delete(first)
-          }
           return snapshot
         }),
       verifyReference: (snapshot) =>

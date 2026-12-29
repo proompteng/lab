@@ -44,7 +44,7 @@ import { BrokerMode, PolicySchema, StateSchema } from '../risk'
 import { strictParseOptions } from '../schemas'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import {
   activeReplayEntrySizingScalePpm,

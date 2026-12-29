@@ -5,6 +5,7 @@ import { ReconciliationStatus } from './contracts'
 import { reconciledOpenProtectionOrders } from './reconciled-protection-orders'
 import type { Order } from '../broker/alpaca/model'
 import type { ReconciliationPassResult } from '../reconciler'
+import { parseUtcMillis } from '../time'
 
 export interface BrokerStateVersion {
   readonly reconciliationId: string
@@ -61,7 +62,7 @@ const recordEvent = (
   if (reconciliation.accountId !== accountId || result.brokerState.account.accountId !== accountId)
     return { type: 'REJECTED', reason: 'account' }
   const { reconciliationId, reconciledAt } = reconciliation
-  if (!Number.isFinite(Date.parse(reconciledAt))) return { type: 'REJECTED', reason: 'inexact' }
+  if (parseUtcMillis(reconciledAt) === undefined) return { type: 'REJECTED', reason: 'inexact' }
   const cut = { reconciliationId, reconciledAt }
   if (
     result.brokerState.reconciliation.reconciliationId !== reconciliationId ||
@@ -88,9 +89,9 @@ const recordEvent = (
 }
 
 const fresh = (cached: CachedBrokerState, observedAt: string, maximumAgeMs: number): boolean => {
-  const now = Date.parse(observedAt)
+  const now = parseUtcMillis(observedAt)
   return (
-    Number.isFinite(now) &&
+    now !== undefined &&
     Number.isFinite(maximumAgeMs) &&
     maximumAgeMs > 0 &&
     [
@@ -100,7 +101,9 @@ const fresh = (cached: CachedBrokerState, observedAt: string, maximumAgeMs: numb
       cached.state.ordersObservedAt,
       ...cached.state.positions.map((position) => position.observedAt),
     ].every((at) => {
-      const age = now - Date.parse(at)
+      const atMs = parseUtcMillis(at)
+      if (atMs === undefined) return false
+      const age = now - atMs
       return age >= 0 && age < maximumAgeMs
     })
   )

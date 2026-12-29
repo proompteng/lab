@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: patch-oauth-offline-access
+          # Kustomize copies the exact rendered frontend image here.
+          image: nvcr.io/nvidia/auto-ontology-frontend
+          command: ["node", "/config/frontend-oauth-offline-access.mjs"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile: {type: RuntimeDefault}
+            capabilities: {drop: [ALL]}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: frontend-server-chunks
+              mountPath: /work
+            - name: frontend-oauth-patch
+              mountPath: /config
+              readOnly: true
+      containers:
+        - name: frontend
+          volumeMounts:
+            - name: frontend-server-chunks
+              mountPath: /app/app/.next/server/chunks
+              subPath: chunks
+              readOnly: true
+      volumes:
+        - name: frontend-server-chunks
+          emptyDir: {sizeLimit: 32Mi}
+        - name: frontend-oauth-patch
+          configMap:
+            name: auto-ontology-frontend-oauth

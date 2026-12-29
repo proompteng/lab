@@ -1,9 +1,9 @@
 import { createHmac, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http2'
-import { describe, expect, test } from 'bun:test'
+import { expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Effect, Exit, Fiber, Option, Redacted, Schedule, Schema, Scope, Result } from 'effect'
+import { Clock, Effect, Exit, Fiber, Redacted, Schedule, Schema, Scope, Result } from 'effect'
 
 import { makeBrokerIdentity, BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import {
@@ -15,14 +15,19 @@ import {
 import { sha256 } from '../hash'
 import { BrokerStreamReconciliationReason } from '../broker/trade-update-projection'
 import {
+  brokerActivityCompletionHash,
+  brokerActivityPrefixEvidence,
   brokerActivityProjectionContract,
+  brokerActivityRangeRequestHash,
   brokerActivitySessionEvidence,
   brokerActivityVersion,
   verifyBrokerActivity,
+  type BrokerActivityCatchupComplete,
   type BrokerActivityEvent,
   type BrokerActivityHeartbeat,
 } from '../broker/activities'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
+import { alwaysReplay, deployRestate, describeRestate, json, localTargets } from './local-restate.test-support'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import { makeBaynBrokerActivities, type BrokerActivityRuntime } from './restate-broker-activities'
 import {
@@ -32,11 +37,6 @@ import {
   type BrokerObservationRuntime,
 } from './restate-broker-observations'
 
-const admin = Effect.runSync(Config.option(Config.String('BAYN_TEST_RESTATE_ADMIN_URL'))).pipe(Option.getOrUndefined)
-const ingress = Effect.runSync(Config.option(Config.String('BAYN_TEST_RESTATE_INGRESS_URL'))).pipe(
-  Option.getOrUndefined,
-)
-const describeRestate = admin === undefined || ingress === undefined ? describe.skip : describe
 const reference = Result.getOrThrow(
   Schema.decodeUnknownResult(
     Schema.fromJsonString(
@@ -94,46 +94,11 @@ const config = {
   freshnessLeadMs: 5_000,
   operationTimeoutMs: 5_000,
 }
-const json = (url: string, body?: unknown, headers?: Record<string, string>) =>
-  Effect.tryPromise({
-    try: async (signal) => {
-      const response = await fetch(url, {
-        signal,
-        ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
-        headers: { 'content-type': 'application/json', ...headers },
-      })
-      if (!response.ok) throw new Error(`Local Restate returned ${response.status}: ${await response.text()}`)
-      return response.json() as Promise<unknown>
-    },
-    catch: (cause) => cause,
-  })
 const waitFor = (check: () => Effect.Effect<boolean, unknown>) =>
   Effect.suspend(check).pipe(
     Effect.flatMap((ready) => (ready ? Effect.void : Effect.fail('local observation owner has not advanced'))),
     Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 100 }),
   )
-// SDK definitions deliberately hide implementation options in their public client type.
-// Override only the test endpoint, rather than weakening production's operation deadline.
-const alwaysReplay = <A extends { name: string }>(service: A): A => {
-  const definition = service as A & { options?: restate.ObjectOptions }
-  definition.options = { ...definition.options, inactivityTimeout: 0 }
-  return service
-}
-const localTargets = () => {
-  if (admin === undefined || ingress === undefined) throw new Error('Missing local Restate URLs')
-  for (const target of [admin, ingress])
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(target).hostname))
-      throw new Error('Restate integration targets must be local')
-  return { admin, ingress }
-}
-const deployRestate = (adminUrl: string, services: Parameters<typeof restate.createEndpointHandler>[0]['services']) =>
-  Effect.gen(function* () {
-    const server = createServer(restate.createEndpointHandler({ services }))
-    yield* acquireRestateHttp2Server(server, 0)
-    const address = server.address()
-    if (address === null || typeof address === 'string') throw new Error('Missing endpoint address')
-    yield* json(`${adminUrl}/deployments`, { uri: `http://host.docker.internal:${address.port}`, force: true })
-  })
 const stubObservationRuntime = (
   ownerConnection: typeof connection,
   overrides: Partial<BrokerObservationRuntime>,
@@ -322,6 +287,8 @@ describeRestate('Real always-replay Restate broker ingress', () => {
     let activations = 0
     let captures = 0
     let wakes = 0
+    const boundaries = ['2026-11-10T17:32:01.323452101Z', '2026-11-09T19:22:11.000Z']
+    const received: (readonly string[] | undefined)[] = []
     const captureCountsAtProbe: number[] = []
     const proofReads = new Map<string, ProtectionReleaseReference>()
     const protectionWakes: unknown[] = []
@@ -355,7 +322,8 @@ describeRestate('Real always-replay Restate broker ingress', () => {
       activate: async () => {
         activations += 1
       },
-      poll: async () => {
+      poll: async (_, reservation) => {
+        received.push(reservation.orderPageHints)
         captures += 1
         const now = clock.currentTimeMillisUnsafe()
         return {
@@ -364,6 +332,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
             snapshotHash: captures.toString(16).padStart(64, '0'),
             observedAt: new Date(now).toISOString(),
             nextPollNotBeforeMs: captures === 2 ? now : now + 3_000,
+            orderPageHints: captures === 1 ? boundaries : [],
           },
           startedAtMs: now,
           completedAtMs: now,
@@ -503,6 +472,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           yield* json(`${ingress}/BaynBrokerObservations/${config.controllerKey}/notify`, fixture.notification)
           yield* Effect.sleep('300 millis')
           expect(captures).toBe(2)
+          expect(received).toEqual([undefined, boundaries])
           expect(yield* invoke('status')).toMatchObject({ captureScheduled: false, sequence: 3 })
           yield* waitFor(() => Effect.sync(() => wakes === 2))
           const counts = yield* json(
@@ -547,6 +517,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
             ),
           )
           expect(captures).toBe(3)
+          expect(received[2]).toBeUndefined()
           yield* waitFor(() => Effect.sync(() => wakes === 3))
           const rejectedHash = '3'.padStart(64, '0')
           yield* invoke('reject', rejectedHash)
@@ -883,12 +854,16 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           ])
           const expectSnapshot = (expectedCaptures: number, expectedInvalidations: number) =>
             Effect.gen(function* () {
-              yield* waitFor(() => Effect.sync(() => captures === expectedCaptures))
+              // The runtime increments captures before Restate commits the poll result.
+              const committed = Schema.is(
+                Schema.Struct({
+                  lastSnapshotHash: Schema.Literal(expectedCaptures.toString(16).padStart(64, '0')),
+                  captureScheduled: Schema.Literal(false),
+                }),
+              )
+              yield* waitFor(() => json(`${ingress}/${bridgeName}/status`, {}).pipe(Effect.map(committed)))
+              expect(captures).toBe(expectedCaptures)
               expect(invalidations).toBe(expectedInvalidations)
-              expect(yield* json(`${ingress}/${bridgeName}/status`, {})).toMatchObject({
-                lastSnapshotHash: expectedCaptures.toString(16).padStart(64, '0'),
-                captureScheduled: false,
-              })
             })
 
           const activationFiber = yield* json(`${ingress}/${bridgeName}/activate`, {}).pipe(
@@ -951,4 +926,187 @@ describeRestate('Real always-replay Restate broker ingress', () => {
     () => runHandoverOverlap('source-and-heartbeat'),
     30_000,
   )
+
+  test('mismatched activity heartbeat fails terminally with 409 and leaves catchup and reconnect unblocked', async () => {
+    const { admin, ingress } = localTargets()
+    const hbIdentity = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId: randomUUID(),
+      }),
+    )
+    const hbConfig = { ...config, controllerKey: hbIdentity.identityHash }
+    const hbConnection = { ...connection, identity: hbIdentity }
+    const replayFromId = '00000000000000000000000000'
+    const replayUntilId = '00000000000000000000000002'
+    const at = '2026-11-21T16:00:00.000Z'
+    const session = {
+      identityHash: hbConfig.controllerKey,
+      accountId: hbIdentity.accountId,
+      environment: BrokerEnvironment.Sandbox as const,
+      credentialHash: sha256(reference.keyId),
+      sessionId: 'hb-conflict-session',
+      sourceRevision,
+      verifiedAt: at,
+      connectedAt: at,
+      requestId: 'hb-conflict-request',
+    }
+    const signActivity = (payload: BrokerActivityCatchupComplete | BrokerActivityHeartbeat) => {
+      const serialized = JSON.stringify(payload)
+      return {
+        schemaVersion: 'bayn.signed-broker-activity.v1',
+        message: serialized,
+        signature: createHmac('sha256', reference.secret)
+          .update(`${brokerActivityVersion}\n${serialized}`)
+          .digest('hex'),
+      }
+    }
+    const evidence = brokerActivityPrefixEvidence([])
+    const rangeRequestHash = brokerActivityRangeRequestHash({
+      identityHash: session.identityHash,
+      sessionId: session.sessionId,
+      requestId: session.requestId,
+      replayFromId,
+      replayUntilId,
+    })
+    const completionHash = brokerActivityCompletionHash({ rangeRequestHash, cursor: null, ...evidence })
+    const catchup: BrokerActivityCatchupComplete = {
+      _tag: 'CatchupComplete',
+      schemaVersion: brokerActivityVersion,
+      eventId: sha256(
+        `${session.identityHash}\nactivity-catchup\n${session.sessionId}\nempty\n${replayFromId}\n${replayUntilId}\n${evidence.eventCount}\n${evidence.prefixHash}\n${rangeRequestHash}\n${completionHash}\n${at}`,
+      ),
+      session,
+      receivedAt: at,
+      cursor: null,
+      replayFromId,
+      replayUntilId,
+      ...evidence,
+      rangeRequestHash,
+      completionHash,
+    }
+    const heartbeat = (cursor: string | null): BrokerActivityHeartbeat => ({
+      _tag: 'Heartbeat',
+      schemaVersion: brokerActivityVersion,
+      eventId: sha256(`${session.identityHash}\nactivity-heartbeat\n${session.sessionId}\n${cursor ?? 'empty'}\n${at}`),
+      session,
+      receivedAt: at,
+      cursor,
+    })
+    let caughtUp = false
+    let heartbeatAttempts = 0
+    const reconciliations: unknown[] = []
+    const runtime: BrokerActivityRuntime = {
+      verify: (candidate, nowMs) => verifyBrokerActivity(candidate, hbConnection, nowMs),
+      cursor: async () => ({
+        _tag: 'Accepted',
+        receipt: {
+          cursor: null,
+          caughtUp,
+          replayFromId: caughtUp ? replayFromId : null,
+          replayUntilId: caughtUp ? replayUntilId : null,
+          completionHash: caughtUp ? completionHash : null,
+          fillFeeComplete: true,
+          sourceRevision,
+        },
+      }),
+      record: () => Promise.reject(new Error('Unexpected activity ingest')),
+      completeCatchup: async () => {
+        caughtUp = true
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            cursor: null,
+            caughtUp: true,
+            replayFromId,
+            replayUntilId,
+            completionHash,
+            fillFeeComplete: true,
+            sourceRevision,
+          },
+        }
+      },
+      heartbeat: async (_signal, hb) => {
+        heartbeatAttempts += 1
+        if (!caughtUp || hb.cursor !== null) return { _tag: 'HeartbeatConflict', eventId: hb.eventId }
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            cursor: null,
+            caughtUp: true,
+            replayFromId,
+            replayUntilId,
+            completionHash,
+            fillFeeComplete: true,
+            sourceRevision,
+            activated: true,
+          },
+        }
+      },
+    }
+    const observations = alwaysReplay(
+      restate.object({
+        name: 'BaynBrokerObservations',
+        handlers: {
+          reconcile: restate.handlers.object.exclusive(
+            { ingressPrivate: true, idempotencyRetention: { days: 7 } },
+            (ctx: restate.ObjectContext, input: unknown) =>
+              ctx.run('record activity reconciliation', async () => {
+                reconciliations.push(input)
+              }),
+          ),
+        },
+      }),
+    )
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = createServer(
+            restate.createEndpointHandler({
+              services: [alwaysReplay(makeBaynBrokerActivities(hbConfig, runtime)), observations],
+            }),
+          )
+          yield* acquireRestateHttp2Server(server, 0)
+          const address = server.address()
+          if (address === null || typeof address === 'string') throw new Error('Missing endpoint address')
+          yield* json(`${admin}/deployments`, { uri: `http://host.docker.internal:${address.port}`, force: true })
+          const base = `${ingress}/BaynBrokerActivities/${hbConfig.controllerKey}`
+          const staleHb = heartbeat('00000000000000000000000001')
+          const conflict = yield* Effect.promise(() =>
+            fetch(`${base}/heartbeat`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', 'idempotency-key': staleHb.eventId },
+              body: JSON.stringify(signActivity(staleHb)),
+            }),
+          )
+          expect(conflict.status).toBe(409)
+          expect(yield* Effect.promise(() => conflict.text())).toContain(
+            'broker activity heartbeat does not cover a caught-up durable cursor',
+          )
+          expect(heartbeatAttempts).toBe(1)
+          expect(reconciliations).toEqual([])
+
+          yield* json(`${base}/catchup`, signActivity(catchup), { 'idempotency-key': catchup.eventId })
+          const validHb = heartbeat(null)
+          yield* json(`${base}/heartbeat`, signActivity(validHb), { 'idempotency-key': validHb.eventId })
+          yield* waitFor(() => Effect.sync(() => reconciliations.length === 1))
+          expect(heartbeatAttempts).toBe(2)
+          expect(reconciliations).toEqual([
+            {
+              eventId: validHb.eventId,
+              activityEvidence: brokerActivitySessionEvidence({
+                sourceRevision,
+                cursor: null,
+                completionHash,
+                sessionId: session.sessionId,
+                requestId: session.requestId,
+              }),
+            },
+          ])
+        }).pipe(Effect.timeout('20 seconds')),
+      ),
+    )
+  }, 25_000)
 })

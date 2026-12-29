@@ -3,12 +3,12 @@ import { Result, Schema } from 'effect'
 import { BrokerEnvironment, BrokerIdentitySchema } from '../broker/identity'
 import { AccountStatus, Authority, KillState } from '../execution/contracts'
 import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
-import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
 import { AccountProtectionInputsSchema } from '../jev/account-protection'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
 import { PolicySchema } from '../risk'
-import { Sha256Schema, UnsignedMicrosSchema, strictParseOptions } from '../schemas'
+import { Sha256Schema, PositiveMicrosSchema, UnsignedMicrosSchema, strictParseOptions } from '../schemas'
 import { accountTradingDate } from '../time'
 import {
   BacktestInputV11Schema as BacktestInputSchema,
@@ -26,7 +26,12 @@ import {
 import { NativeArrivalExportManifestSchema } from './native-arrival-export'
 import { validateBacktestSourceManifest, type BacktestSourceManifest, type BacktestSourceReceipt } from './source'
 
-const { source: _source, openingCashMicros: _cash, ...backtestTemplateFields } = BacktestInputSchema.fields
+const {
+  source: _source,
+  openingCashMicros: _cash,
+  retainedOpeningRisk: _openingRisk,
+  ...backtestTemplateFields
+} = BacktestInputSchema.fields
 const {
   backtest: _backtest,
   openingPeakEquityMicros: _peak,
@@ -59,6 +64,7 @@ export const ControlStudyOpeningSchema = Schema.Struct({
   build: BacktestInputSchema.fields.build,
   inputs: AccountProtectionInputsSchema,
   dailyTradedNotionalMicros: UnsignedMicrosSchema,
+  postedCashFeesMicros: Schema.optionalKey(PositiveMicrosSchema),
 })
 
 export const controlStudyBindingClaims =
@@ -136,7 +142,8 @@ export const verifyControlStudyOpening = (
       BigInt(opening.dailyTradedNotionalMicros) !== 0n ||
       (inputs.schemaVersion === 'bayn.account-protection-inputs.v2' &&
         BigInt(inputs.dailyTradedNotionalMicros) !== BigInt(opening.dailyTradedNotionalMicros)) ||
-      inputs.dayStartEquityMicros !== brokerState.account.equityMicros ||
+      BigInt(inputs.dayStartEquityMicros) !==
+        BigInt(brokerState.account.equityMicros) + BigInt(opening.postedCashFeesMicros ?? '0') ||
       brokerState.account.cashMicros !== brokerState.account.equityMicros
     )
       return yield* fail('Opening cannot reset used daily turnover, used daily loss or noncash equity')
@@ -172,6 +179,7 @@ export const bindControlStudyOpeningRisk = (
       evidenceSha256: pinnedEvidenceSha256,
       observedAt: inputs.observedAt,
       dayStartEquityMicros: inputs.dayStartEquityMicros,
+      ...(opening.postedCashFeesMicros === undefined ? {} : { postedCashFeesMicros: opening.postedCashFeesMicros }),
       peakEquityMicros: inputs.peakEquityMicros,
       dailyTradedNotionalMicros: '0',
     })
@@ -190,6 +198,7 @@ export const prepareBoundControlStudy = (
   opening: typeof ControlStudyOpeningSchema.Type,
   source: BacktestSourceManifest,
   receipt: BacktestSourceReceipt,
+  openingSha256: string,
 ) =>
   Result.gen(function* () {
     const { candidate, controlTemplate } = plan
@@ -200,9 +209,11 @@ export const prepareBoundControlStudy = (
       source.deliveryModel.schemaVersion !== 'bayn.original-capture-arrivals.v1'
     )
       return yield* fail('Source must bind the unchanged original native export')
-    const { nativePolicy, policyHash } = yield* verifyControlStudyOpening(
+    const { nativePolicy, policyHash, retainedOpeningRisk } = yield* bindControlStudyOpeningRisk(
       opening,
       candidate,
+      controlTemplate.backtest.build,
+      openingSha256,
       controlTemplate.backtest.interval.startAt,
     )
     if (
@@ -215,7 +226,12 @@ export const prepareBoundControlStudy = (
       ...controlTemplate,
       riskPolicy: nativePolicy,
       openingPeakEquityMicros: inputs.peakEquityMicros,
-      backtest: { ...controlTemplate.backtest, source, openingCashMicros: brokerState.account.cashMicros },
+      backtest: {
+        ...controlTemplate.backtest,
+        source,
+        openingCashMicros: brokerState.account.cashMicros,
+        retainedOpeningRisk,
+      },
     }
     const study = yield* prepareControlStudy(input, receipt)
     const first = study.prepared.brokerSessions[0]
@@ -227,20 +243,23 @@ export const prepareBoundControlStudy = (
       last.closeAt !== controlTemplate.backtest.interval.endAt
     )
       return yield* fail('Comparison interval must span exact regular-session boundaries')
-    return { study, nativePolicy, policyHash }
+    return { study, nativePolicy, policyHash, retainedOpeningRisk }
   })
 
 /** Derive capital from retained native preflight inputs, never a researcher-supplied starting balance. */
 export const bindControlStudyInput = (
   rawPlan: unknown,
-  rawOpening: unknown,
+  openingText: string,
   rawExport: unknown,
   rawSource: unknown,
   receipt: BacktestSourceReceipt,
 ) =>
   Result.gen(function* () {
     const plan = yield* Schema.decodeUnknownResult(ControlStudyPlanSchema, strictParseOptions)(rawPlan)
-    const opening = yield* Schema.decodeUnknownResult(ControlStudyOpeningSchema, strictParseOptions)(rawOpening)
+    const opening = yield* Schema.decodeUnknownResult(
+      Schema.fromJsonString(ControlStudyOpeningSchema),
+      strictParseOptions,
+    )(openingText)
     const exported = yield* Schema.decodeUnknownResult(NativeArrivalExportManifestSchema, strictParseOptions)(rawExport)
     const source = yield* validateBacktestSourceManifest(rawSource)
     const build = plan.controlTemplate.backtest.build
@@ -262,7 +281,7 @@ export const bindControlStudyInput = (
         exported.epoch.captureId
     )
       return yield* fail('Source must bind the unchanged original native export')
-    const { study } = yield* prepareBoundControlStudy(plan, opening, source, receipt)
+    const { study } = yield* prepareBoundControlStudy(plan, opening, source, receipt, sha256(openingText))
     return study.input
   }).pipe(
     Result.mapError((cause) => new ControlStudyFailure({ message: 'Cannot bind prospective control inputs', cause })),

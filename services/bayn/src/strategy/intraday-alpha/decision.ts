@@ -27,13 +27,20 @@ import { IntradayAlphaObservationSchema, reproduceIntradayAlphaObservation } fro
 import {
   IntradayAlphaPhase,
   alphaObservationVersion,
+  isIntradayAlphaV4Policy,
   isPureEtfPolicy,
   IntradayAlphaPolicySchema,
   IntradayAlphaSetup,
   type IntradayAlphaPolicy,
   type IntradayAlphaPolicyMaterial,
 } from './policy'
-import { extractIntradayAlphaCandidates, resolveAlphaRegularSession, selectIntradayAlphaLegs } from './signals'
+import {
+  allocateInverseAtrSideWeights,
+  extractIntradayAlphaCandidates,
+  resolveAlphaRegularSession,
+  selectIntradayAlphaLegs,
+} from './signals'
+import { compareCodePoint } from '../../compare'
 
 /** Compare executable quantities using the same adverse quote prices that size the legs. */
 export const isBalancedMiddayBasket = (
@@ -142,7 +149,7 @@ export const deriveIntradayAlphaTargetMaterial = <Policy extends IntradayAlphaPo
     const regularSession = resolveAlphaRegularSession(hours, observation.snapshot.manifest.sessionDate)
     if (
       observation.schemaVersion !== alphaObservationVersion(policy) ||
-      (isPureEtfPolicy(policy) && evidence.catalystVetos.length > 0) ||
+      ((isPureEtfPolicy(policy) || isIntradayAlphaV4Policy(policy)) && evidence.catalystVetos.length > 0) ||
       observation.portfolio.purpose !== JevPurpose.Entry ||
       (yield* canonicalHashV1Result(protocol)) !== (yield* canonicalHashV1Result(observation.protocol)) ||
       decided < Date.parse(observation.observedAt) ||
@@ -202,17 +209,82 @@ export const deriveIntradayAlphaTargetMaterial = <Policy extends IntradayAlphaPo
       if (leg.maximumHoldingMinutes > maximumHoldingMinutes) maximumHoldingMinutes = leg.maximumHoldingMinutes
     }
 
-    // For paired midday reversion, preserve dollar-neutrality when one leg fails funding:
-    // if at least 1 long and 1 short funded, pair equal counts; otherwise retain single funded extreme.
-    if (extracted.context.phase === IntradayAlphaPhase.MiddayReversion && selectedSymbols.length > 1) {
-      const balanced = balancedFundedMiddaySymbols(selectedSymbols, weights)
-      for (const symbol of selectedSymbols) {
-        if (!balanced.includes(symbol)) {
-          delete plans[symbol]
-          weights[symbol] = 0
+    // For paired midday/afternoon reversion, preserve dollar-neutrality when one leg fails funding:
+    // v4 strictly enforces matched pairs with balanced inverse-ATR weights (zero naked single-leg fallback);
+    // v2 retains its legacy single-leg fallback when only one side funded.
+    if (extracted.context.phase === IntradayAlphaPhase.MiddayReversion && selectedSymbols.length > 0) {
+      if (isIntradayAlphaV4Policy(policy)) {
+        const rev = policy.afternoonReversion
+        const fundedLongLegs = chosenLegs.filter(
+          (leg) => leg.direction === 'LONG' && selectedSymbols.includes(leg.symbol),
+        )
+        const fundedShortLegs = chosenLegs.filter(
+          (leg) => leg.direction === 'SHORT' && selectedSymbols.includes(leg.symbol),
+        )
+        const pairs = Math.min(fundedLongLegs.length, fundedShortLegs.length)
+        if (pairs === 0) {
+          for (const symbol of selectedSymbols) {
+            delete plans[symbol]
+            weights[symbol] = 0
+          }
+          selectedSymbols.length = 0
+        } else if (pairs * 2 !== chosenLegs.length) {
+          const keptLongs = fundedLongLegs.slice(0, pairs)
+          const keptShorts = fundedShortLegs.slice(0, pairs)
+          const effectiveSideGross = Math.min(rev.sideGrossWeight, pairs * rev.maximumWeightPerLeg)
+          const longWeights = allocateInverseAtrSideWeights(
+            keptLongs.map((leg) => ({ symbol: leg.symbol, atr14Ratio: leg.atr14Ratio ?? 0 })),
+            effectiveSideGross,
+            rev.maximumWeightPerLeg,
+          )
+          const shortWeights = allocateInverseAtrSideWeights(
+            keptShorts.map((leg) => ({ symbol: leg.symbol, atr14Ratio: leg.atr14Ratio ?? 0 })),
+            effectiveSideGross,
+            rev.maximumWeightPerLeg,
+          )
+          for (const symbol of selectedSymbols) {
+            delete plans[symbol]
+            weights[symbol] = 0
+          }
+          selectedSymbols.length = 0
+          let allRebalancedFunded = true
+          for (const leg of [...keptLongs, ...keptShorts]) {
+            const weight = (leg.direction === 'LONG' ? longWeights : shortWeights).get(leg.symbol)
+            if (weight === undefined || weight <= 0) {
+              allRebalancedFunded = false
+              break
+            }
+            const refunded = yield* makeIntradayAlphaFundedExitPlan({
+              policy,
+              observation,
+              leg: { ...leg, targetWeight: weight },
+            })
+            if (refunded === null) {
+              allRebalancedFunded = false
+              break
+            }
+            plans[leg.symbol] = refunded.plan
+            weights[leg.symbol] = refunded.signedWeight
+            selectedSymbols.push(leg.symbol)
+          }
+          if (!allRebalancedFunded) {
+            for (const symbol of selectedSymbols) {
+              delete plans[symbol]
+              weights[symbol] = 0
+            }
+            selectedSymbols.length = 0
+          }
         }
+      } else if (selectedSymbols.length > 1) {
+        const balanced = balancedFundedMiddaySymbols(selectedSymbols, weights)
+        for (const symbol of selectedSymbols) {
+          if (!balanced.includes(symbol)) {
+            delete plans[symbol]
+            weights[symbol] = 0
+          }
+        }
+        selectedSymbols.splice(0, selectedSymbols.length, ...balanced)
       }
-      selectedSymbols.splice(0, selectedSymbols.length, ...balanced)
     }
 
     selectedSymbols.sort()
@@ -242,7 +314,7 @@ export const deriveIntradayAlphaTargetMaterial = <Policy extends IntradayAlphaPo
         relVwapDevBps: Number(candidate.relVwapDevBps.toFixed(4)),
         vetoed: vetoedSymbols.has(candidate.symbol),
       }))
-      .toSorted((a, b) => a.symbol.localeCompare(b.symbol) || a.direction.localeCompare(b.direction))
+      .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol) || compareCodePoint(a.direction, b.direction))
 
     const material = {
       strategy: 'jev' as const,
@@ -265,9 +337,11 @@ export const deriveIntradayAlphaTargetMaterial = <Policy extends IntradayAlphaPo
         plans,
       },
     }
-    return isPureEtfPolicy(policy)
-      ? { ...material, schemaVersion: 'bayn.intraday-alpha-target.v3' as const }
-      : { ...material, schemaVersion: 'bayn.intraday-alpha-target.v2' as const }
+    return isIntradayAlphaV4Policy(policy)
+      ? { ...material, schemaVersion: 'bayn.intraday-alpha-target.v4' as const }
+      : isPureEtfPolicy(policy)
+        ? { ...material, schemaVersion: 'bayn.intraday-alpha-target.v3' as const }
+        : { ...material, schemaVersion: 'bayn.intraday-alpha-target.v2' as const }
   })
 
 const deriveIntradayAlphaTarget = (policy: IntradayAlphaPolicy, evidence: IntradayAlphaDecisionEvidence) =>
@@ -308,7 +382,35 @@ const PureEtfTargetSchema = Schema.Struct({
   ...alphaTargetFields,
   schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v3'),
 })
-export const IntradayAlphaTargetSchema = Schema.Union([AlphaV2TargetSchema, PureEtfTargetSchema]).check(
+const AlphaV4TargetSchema = Schema.Struct({
+  ...alphaTargetFields,
+  selectedSymbols: Schema.Array(SymbolSchema).check(Schema.isMaxLength(6), Schema.isUnique()),
+  schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v4'),
+})
+const AlphaTargetStructureSchema = Schema.Union([AlphaV2TargetSchema, PureEtfTargetSchema, AlphaV4TargetSchema])
+const decodeAlphaTargetStructure = Schema.decodeUnknownResult(AlphaTargetStructureSchema, strictParseOptions)
+const lightAlphaEvidenceFields = {
+  ...IntradayAlphaDecisionEvidenceSchema.fields,
+  observation: Schema.Unknown,
+}
+const lightAlphaTargetFields = {
+  ...alphaTargetFields,
+  evidence: Schema.Struct(lightAlphaEvidenceFields),
+}
+const decodeLightAlphaTargetStructure = Schema.decodeUnknownResult(
+  Schema.Union([
+    Schema.Struct({ ...lightAlphaTargetFields, schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v2') }),
+    Schema.Struct({ ...lightAlphaTargetFields, schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v3') }),
+    Schema.Struct({
+      ...lightAlphaTargetFields,
+      selectedSymbols: Schema.Array(SymbolSchema).check(Schema.isMaxLength(6), Schema.isUnique()),
+      schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v4'),
+    }),
+  ]),
+  strictParseOptions,
+)
+
+export const IntradayAlphaTargetSchema = AlphaTargetStructureSchema.check(
   Schema.makeFilter((target) => {
     const reproduced = deriveIntradayAlphaTarget(target.policy, target.evidence).pipe(
       Result.flatMap(canonicalHashV1Result),
@@ -320,6 +422,55 @@ export const IntradayAlphaTargetSchema = Schema.Union([AlphaV2TargetSchema, Pure
   }),
 )
 export type IntradayAlphaTarget = typeof IntradayAlphaTargetSchema.Type
+
+/**
+ * Validate an alpha target whose `evidence.observation` already matched the canonical hash of `observation`.
+ * Avoids re-decoding and re-reproducing the same multi-megabyte observation payload while keeping every check.
+ */
+export const verifyIntradayAlphaTargetWithAuthenticatedObservation = (
+  input: unknown,
+  observationHash: string,
+  observation: Result.Result.Success<ReturnType<typeof reproduceIntradayAlphaObservation>>,
+): Result.Result<IntradayAlphaTarget, JevContractError> =>
+  Result.gen(function* () {
+    const light = yield* decodeLightAlphaTargetStructure(input).pipe(
+      Result.mapError(() => new JevContractError({ message: 'Intraday alpha target is malformed' })),
+    )
+    if ((yield* canonicalHashV1Result(light.evidence.observation)) !== observationHash) {
+      const full = yield* decodeAlphaTargetStructure(input).pipe(
+        Result.mapError(() => new JevContractError({ message: 'Intraday alpha target is malformed' })),
+      )
+      const reproduced = yield* deriveIntradayAlphaTarget(full.policy, full.evidence).pipe(
+        Result.flatMap(canonicalHashV1Result),
+      )
+      const observed = yield* canonicalHashV1Result(full)
+      if (reproduced !== observed)
+        return yield* Result.fail(
+          new JevContractError({
+            message: 'intraday alpha target must reproduce its complete policy and causal source',
+          }),
+        )
+      return full
+    }
+    const target = light as IntradayAlphaTarget
+    const reproduced = yield* deriveIntradayAlphaTargetMaterial(target.policy, target.evidence, observation).pipe(
+      Result.flatMap(canonicalHashV1Result),
+    )
+    const observed = yield* canonicalHashV1Result(target)
+    if (reproduced !== observed)
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'intraday alpha target must reproduce its complete policy and causal source',
+        }),
+      )
+    return target
+  }).pipe(
+    Result.mapError((cause) =>
+      cause instanceof JevContractError
+        ? cause
+        : new JevContractError({ message: 'Intraday alpha target could not be verified', cause }),
+    ),
+  )
 
 export const makeIntradayAlphaDefinition = (
   policy: IntradayAlphaPolicy,

@@ -126,6 +126,7 @@ class ForwarderCryptoTest {
     val stalledWriter = AtomicReference<Job?>(null)
     val stallNext = AtomicBoolean(stall != null)
     val cryptoConnections = AtomicInteger()
+    val publishedAtConnect = ConcurrentLinkedQueue<Int>()
     val now = Instant.parse("2026-10-10T02:04:01Z")
     val clock = AtomicLong(now.toEpochMilli())
     val expectedPublications = payloads.size * if (reconnectAfterSilence || stallFirstClose) 2 else 1
@@ -144,7 +145,10 @@ class ForwarderCryptoTest {
           for (path in listOf("/v2/iex", "/v1beta3/crypto/us")) {
             val handler: suspend WebSocketServerSession.() -> Unit = session@{
               val crypto = path.endsWith("/crypto/us")
-              if (crypto) cryptoConnections.incrementAndGet()
+              if (crypto) {
+                cryptoConnections.incrementAndGet()
+                publishedAtConnect += records.count { it.topic() == "crypto-events" }
+              }
               val stallThisSocket = crypto && stallNext.compareAndSet(true, false)
               try {
                 send(Frame.Text("""[{"T":"success","msg":"connected"}]"""))
@@ -182,7 +186,6 @@ class ForwarderCryptoTest {
                     close(CloseReason(CloseReason.Codes.GOING_AWAY, "test disconnect"))
                     return@session
                   }
-                  if (reconnectAfterSilence && cryptoConnections.get() == 1) clock.addAndGet(1001)
                   if (surviveDeadline) {
                     publishAfterDeadline.await()
                     send(Frame.Binary(true, JsonArray(listOf(payloads[1])).toString().toByteArray()))
@@ -207,6 +210,8 @@ class ForwarderCryptoTest {
       if (records.count { it.topic() == "crypto-events" } == expectedPublications) published.complete(Unit)
       CompletableFuture.completedFuture(metadata)
     }
+    // Advancing the provider clock on send can expire the subscription before the client reads the batch.
+    // Use the real socket read deadline to exercise silence after publication.
     val config =
       ForwarderConfig
         .fromEnv(
@@ -302,6 +307,7 @@ class ForwarderCryptoTest {
       }
       val reestablished =
         stall == EstablishmentStage.Authentication || stall == EstablishmentStage.Subscription || reconnectAfterSilence || stallFirstClose
+      if (reconnectAfterSilence) assertEquals(listOf(0, payloads.size), publishedAtConnect.toList())
       assertEquals(if (reestablished) 3 else 2, authentications.size)
       assertEquals(if (reestablished) 2 else 1, cryptoConnections.get())
       assertTrue(

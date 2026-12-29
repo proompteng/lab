@@ -23,7 +23,7 @@ import {
   Schema,
   Stream,
 } from 'effect'
-import { HttpClient } from 'effect/http'
+import { HttpClient, HttpClientResponse } from 'effect/http'
 import {
   BacktestCommandFailure,
   BacktestFailureSchema,
@@ -39,7 +39,7 @@ import { nativeReplayPolicyIdentity } from './intraday-replay/native-policy'
 import { strictParseOptions } from './schemas'
 import { JevResearchPolicy } from './jev/acceptance'
 import { JevClient } from './jev/client'
-import { jevModel } from './jev/contract'
+import { jevModel, retainedJevModelV49 } from './jev/contract'
 import { jevInstructions } from './jev/instructions'
 import { currentEquityMarketProfile as equityMarketProfile } from './jev/markets'
 import { activeStrategyBehaviorHash, loadActiveStrategyProtocol, loadSharedJevProtocol } from './strategy'
@@ -83,6 +83,64 @@ test('candidate and ablation acquire only the existing Jev credential', async ()
     ),
   )
   expect(missing._tag).toBe('Failure')
+})
+test('measured replay binds explicit v49 and default v50 Jev models', async () => {
+  const environment = ConfigProvider.fromUnknown({ BAYN_JEV_API_KEY: 'synthetic-never-dispatched-key' })
+  const requestFor = (model: typeof jevModel | typeof retainedJevModelV49) => ({
+    model,
+    state: { check: 'ok' },
+    questions: { flag: { type: 'noul', instructions: 'Is the check ok?' } },
+  })
+  const responseFor = (model: typeof jevModel | typeof retainedJevModelV49) => ({
+    model,
+    answers: { flag: { type: 'noul', noul: 0.8 } },
+    usage: { input_tokens: 10, output_tokens: 0 },
+  })
+  const transportFor = (expected: typeof jevModel | typeof retainedJevModelV49) =>
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(responseFor(expected))))),
+      ),
+    )
+
+  const v49 = await Effect.runPromise(
+    JevClient.pipe(
+      Effect.flatMap((client) => client.evaluate(requestFor(retainedJevModelV49), 1000)),
+      Effect.provide(
+        measuredReplayProviderLayer(JevResearchPolicy.Candidate, 1000, retainedJevModelV49).pipe(
+          Layer.provide(transportFor(retainedJevModelV49)),
+        ),
+      ),
+      Effect.provideService(ConfigProvider.ConfigProvider, environment),
+    ),
+  )
+  expect(v49.response.model).toBe(retainedJevModelV49)
+
+  const v49RejectsV50 = await Effect.runPromise(
+    JevClient.pipe(
+      Effect.flatMap((client) => client.evaluate(requestFor(jevModel), 1000)),
+      Effect.result,
+      Effect.provide(
+        measuredReplayProviderLayer(JevResearchPolicy.Candidate, 1000, retainedJevModelV49).pipe(
+          Layer.provide(transportFor(retainedJevModelV49)),
+        ),
+      ),
+      Effect.provideService(ConfigProvider.ConfigProvider, environment),
+    ),
+  )
+  expect(Result.isFailure(v49RejectsV50)).toBe(true)
+
+  const defaultV50 = await Effect.runPromise(
+    JevClient.pipe(
+      Effect.flatMap((client) => client.evaluate(requestFor(jevModel), 1000)),
+      Effect.provide(
+        measuredReplayProviderLayer(JevResearchPolicy.Candidate, 1000).pipe(Layer.provide(transportFor(jevModel))),
+      ),
+      Effect.provideService(ConfigProvider.ConfigProvider, environment),
+    ),
+  )
+  expect(defaultV50.response.model).toBe(jevModel)
 })
 test('momentum acquires no provider credential and rejects all inference', async () => {
   const result = await Effect.runPromise(
@@ -309,11 +367,10 @@ test('compiled native backtest-command accepts valid v13 entrySizingControl and 
       }
     }
 
-    const help = await runNode(['--help'])
+    const [help, instructions] = await Promise.all([runNode(['--help']), runNode(['--instructions'])])
     expect(help.exitCode).toBe(0)
     expect(help.stdout).toContain('Usage: bayn-backtest')
 
-    const instructions = await runNode(['--instructions'])
     expect(instructions.exitCode).toBe(0)
     expect(JSON.parse(instructions.stdout)).toMatchObject({
       contentHash: Result.getOrThrow(canonicalHashV1Result(jevInstructions)),
@@ -428,52 +485,7 @@ test('compiled native backtest-command accepts valid v13 entrySizingControl and 
       ])
     }
 
-    // Valid v13 INCUMBENT_JEV JEV_V44 control passes prepareBacktest and proceeds to DB config.
-    const validRun = await runWithInput('valid-v13-control', validInput)
-    expect(validRun.exitCode).toBe(1)
-    expect(validRun.output).toContain('BAYN_BACKTEST_POSTGRES_URL')
-
-    // Out-of-session rule date is rejected by prepareBacktest before reading DB config.
-    const outsideSession = await runWithInput('outside-session', {
-      ...validInput,
-      entrySizingControl: {
-        ...validControl,
-        sessions: [{ sessionDate: '2026-12-07', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
-      },
-    })
-    expect(outsideSession.exitCode).toBe(1)
-    expect(outsideSession.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
-    expect(outsideSession.output).toContain('Replay entry sizing control requires an unregistered Jev replay')
-
-    // Non-conservative scalePpm (1_000_000) is rejected during schema validation before DB config.
-    const nonConservative = await runWithInput('non-conservative', {
-      ...validInput,
-      entrySizingControl: {
-        ...validControl,
-        sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 1_000_000 }],
-      },
-    })
-    expect(nonConservative.exitCode).toBe(1)
-    expect(nonConservative.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
-
-    // Non-Jev Momentum policy with entrySizingControl is rejected before DB config.
     const momentum = Result.getOrThrow(nativeReplayPolicyIdentity(JevResearchPolicy.Momentum, sharedProtocol))
-    const momentumRun = await runWithInput('momentum-control', {
-      ...validInput,
-      schemaVersion: 'bayn.backtest.v11',
-      policy: JevResearchPolicy.Momentum,
-      strategyBinding: undefined,
-      alphaBaselinePreparations: undefined,
-      build: {
-        ...baseBuild,
-        strategyBehaviorHash: momentum.strategy.behaviorHash,
-        strategyParameterHash: momentum.strategy.parameterHash,
-      },
-    })
-    expect(momentumRun.exitCode).toBe(1)
-    expect(momentumRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
-
-    // Valid v13 Candidate JEV_V44 frozen freshAnchorControl passes prepareBacktest and proceeds to DB config.
     const validFreshControl = {
       schemaVersion: replayFreshAnchorControlSchemaVersion,
       definitionSha256: frozenFreshAnchorDefinitionSha256,
@@ -482,39 +494,88 @@ test('compiled native backtest-command accepts valid v13 entrySizingControl and 
       sessions: ['2026-09-04'],
     }
     const { entrySizingControl: _removedSizing, ...baseWithoutSizing } = validInput
-    const validFreshRun = await runWithInput('valid-v13-fresh-anchor', {
-      ...baseWithoutSizing,
-      policy: JevResearchPolicy.Candidate,
-      freshAnchorControl: validFreshControl,
-    })
+    const [
+      validRun,
+      outsideSession,
+      nonConservative,
+      momentumRun,
+      validFreshRun,
+      incumbentFreshRun,
+      mixedControlsRun,
+      tamperedHashRun,
+    ] = await Promise.all([
+      // Valid v13 INCUMBENT_JEV JEV_V44 control passes prepareBacktest and proceeds to DB config.
+      runWithInput('valid-v13-control', validInput),
+      // Out-of-session rule date is rejected by prepareBacktest before reading DB config.
+      runWithInput('outside-session', {
+        ...validInput,
+        entrySizingControl: {
+          ...validControl,
+          sessions: [{ sessionDate: '2026-12-07', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+        },
+      }),
+      // Non-conservative scalePpm (1_000_000) is rejected during schema validation before DB config.
+      runWithInput('non-conservative', {
+        ...validInput,
+        entrySizingControl: {
+          ...validControl,
+          sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 1_000_000 }],
+        },
+      }),
+      // Non-Jev Momentum policy with entrySizingControl is rejected before DB config.
+      runWithInput('momentum-control', {
+        ...validInput,
+        schemaVersion: 'bayn.backtest.v11',
+        policy: JevResearchPolicy.Momentum,
+        strategyBinding: undefined,
+        alphaBaselinePreparations: undefined,
+        build: {
+          ...baseBuild,
+          strategyBehaviorHash: momentum.strategy.behaviorHash,
+          strategyParameterHash: momentum.strategy.parameterHash,
+        },
+      }),
+      // Valid v13 Candidate JEV_V44 frozen freshAnchorControl passes prepareBacktest and proceeds to DB config.
+      runWithInput('valid-v13-fresh-anchor', {
+        ...baseWithoutSizing,
+        policy: JevResearchPolicy.Candidate,
+        freshAnchorControl: validFreshControl,
+      }),
+      // Incumbent with freshAnchorControl, mixed sizing+fresh controls, and tampered definitionSha256 fail before DB config.
+      runWithInput('incumbent-fresh-anchor', {
+        ...baseWithoutSizing,
+        policy: JevResearchPolicy.Incumbent,
+        freshAnchorControl: validFreshControl,
+      }),
+      runWithInput('mixed-controls', {
+        ...validInput,
+        policy: JevResearchPolicy.Candidate,
+        freshAnchorControl: validFreshControl,
+      }),
+      runWithInput('tampered-fresh-hash', {
+        ...baseWithoutSizing,
+        policy: JevResearchPolicy.Candidate,
+        freshAnchorControl: { ...validFreshControl, definitionSha256: '0'.repeat(64) },
+      }),
+    ])
+    expect(validRun.exitCode).toBe(1)
+    expect(validRun.output).toContain('BAYN_BACKTEST_POSTGRES_URL')
+    expect(outsideSession.exitCode).toBe(1)
+    expect(outsideSession.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
+    expect(outsideSession.output).toContain('Replay entry sizing control requires an unregistered Jev replay')
+    expect(nonConservative.exitCode).toBe(1)
+    expect(nonConservative.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
+    expect(momentumRun.exitCode).toBe(1)
+    expect(momentumRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
     expect(validFreshRun.exitCode).toBe(1)
     expect(validFreshRun.output).toContain('BAYN_BACKTEST_POSTGRES_URL')
-
-    // Incumbent with freshAnchorControl, mixed sizing+fresh controls, and tampered definitionSha256 fail before DB config.
-    const incumbentFreshRun = await runWithInput('incumbent-fresh-anchor', {
-      ...baseWithoutSizing,
-      policy: JevResearchPolicy.Incumbent,
-      freshAnchorControl: validFreshControl,
-    })
     expect(incumbentFreshRun.exitCode).toBe(1)
     expect(incumbentFreshRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
     expect(incumbentFreshRun.output).toContain(
       'Replay fresh-anchor control requires an unregistered Candidate Jev replay',
     )
-
-    const mixedControlsRun = await runWithInput('mixed-controls', {
-      ...validInput,
-      policy: JevResearchPolicy.Candidate,
-      freshAnchorControl: validFreshControl,
-    })
     expect(mixedControlsRun.exitCode).toBe(1)
     expect(mixedControlsRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
-
-    const tamperedHashRun = await runWithInput('tampered-fresh-hash', {
-      ...baseWithoutSizing,
-      policy: JevResearchPolicy.Candidate,
-      freshAnchorControl: { ...validFreshControl, definitionSha256: '0'.repeat(64) },
-    })
     expect(tamperedHashRun.exitCode).toBe(1)
     expect(tamperedHashRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
   } finally {

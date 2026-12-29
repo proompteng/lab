@@ -50,6 +50,7 @@ import {
   type RiskDecision,
 } from './contracts'
 import type { StoredIntent } from './intents/domain'
+import { protectionCancelCommandScopeMatches } from './intents/postgres'
 import {
   authorizeFinalBrokerSubmit as authorizeCachedFinalBrokerSubmit,
   makeExecutionProgram,
@@ -144,7 +145,11 @@ const dependencies = (label: string): ExecutionProgramDependencies => ({
   writerFence: {} as ExecutionProgramDependencies['writerFence'],
   riskPolicy,
   readFinalExecutionRiskContext: () =>
-    Effect.succeed({ dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' }),
+    Effect.succeed({
+      dailyTradedNotionalMicros: '0',
+      dayStartEquityMicros: '1000000000',
+      peakEquityMicros: '1000000000',
+    }),
   persistedCapitalGrants: {
     lockForSubmit: () =>
       Effect.die(new Error(`${label} persisted capital grant lock must not run during composition proof`)),
@@ -465,6 +470,241 @@ describe('same-code execution program composition', () => {
     expect(cancelCalls).toBe(1)
   })
 
+  test('cancelProtectionOrder invalidates brokerStateCache in ensuring even when broker cancel fails', async () => {
+    const fixture = finalLiveFixture()
+    const brokerOrderId = 'native-protection-child-fail'
+    const command = {
+      intentId: fixture.intent.intentId,
+      accountId,
+      brokerOrderId,
+      requestedAt: observedAt,
+    } as const
+    let invalidations = 0
+    const cancelFailure = invalidRequest({
+      operation: MutationOperation.Cancel,
+      message: 'broker cancel failed',
+    })
+    const program = Result.getOrThrow(
+      makeExecutionProgram(fixture.authority, {
+        ...dependencies('native-cancel-ensuring'),
+        brokerStateCache: {
+          ...dependencies('native-cancel-ensuring').brokerStateCache,
+          invalidate: Effect.sync(() => {
+            invalidations += 1
+          }),
+        },
+        brokerMutation: {
+          ...dependencies('native-cancel-ensuring').brokerMutation,
+          cancel: () => Effect.fail(cancelFailure),
+        },
+        intentStore: {
+          beginProtectionCancel: () => Effect.succeed({ _tag: 'New', command } as const),
+          recordProtectionCancelAccepted: () => Effect.die('must not record receipt on cancel failure'),
+        } as unknown as ExecutionProgramDependencies['intentStore'],
+      }),
+    )
+
+    const exit = await Effect.runPromiseExit(
+      program.cancelProtectionOrder(fixture.intent.intentId, brokerOrderId, undefined),
+    )
+
+    expect(Exit.isFailure(exit)).toBe(true)
+    expect(invalidations).toBe(2)
+  })
+
+  test('cancelProtectionOrder re-samples observedAt after fresh.orderById and skips duplicate DELETE when pass 2 stays PendingUnknown', async () => {
+    const fixture = finalLiveFixture()
+    const brokerOrderId = 'native-protection-partial'
+    const firstAt = observedAt
+    const secondAt = new Date(Date.parse(observedAt) + 250).toISOString()
+    const command = {
+      intentId: fixture.intent.intentId,
+      accountId,
+      brokerOrderId,
+      requestedAt: new Date(Date.parse(observedAt) - 5_000).toISOString(),
+    } as const
+    let clockCalls = 0
+    let cancelCalls = 0
+    const seenObservedAt: string[] = []
+    const seenStartedAt: (string | undefined)[] = []
+    const baseDeps = dependencies('native-cancel-resample')
+    const partialOrderById: BrokerReadShape['orderById'] = () =>
+      Effect.succeed({
+        value: {
+          schemaVersion: 'bayn.alpaca-order.v1',
+          brokerOrderId,
+          clientOrderId: 'client-order-1',
+          accountId,
+          assetId: 'asset-1',
+          assetClass: AssetClass.UsEquity,
+          symbol: 'AAPL',
+          side: OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          extendedHours: false,
+          quantityAtoms: '1000000000',
+          filledQuantityAtoms: '500000000',
+          status: 'partially_filled',
+          createdAt: firstAt,
+          updatedAt: secondAt,
+          submittedAt: firstAt,
+          observedAt: secondAt,
+        } as never,
+        evidence: {
+          requestId: 'readback-1',
+          status: 200,
+          contentHash: Result.getOrThrow(canonicalHashV1Result({ brokerOrderId, at: secondAt })),
+          observedAt: secondAt,
+        },
+      })
+    const customBrokerRead: BrokerReadShape = {
+      ...baseDeps.brokerRead,
+      orderById: partialOrderById,
+      ...(baseDeps.brokerRead.projection === undefined
+        ? {}
+        : {
+            projection: {
+              ...baseDeps.brokerRead.projection,
+              fresh: {
+                ...baseDeps.brokerRead.projection.fresh,
+                orderById: partialOrderById,
+              },
+            },
+          }),
+    }
+    const program = Result.getOrThrow(
+      makeExecutionProgram(fixture.authority, {
+        ...baseDeps,
+        currentUtcInstant: Effect.sync(() => (clockCalls++ === 0 ? firstAt : secondAt)),
+        brokerRead: customBrokerRead,
+        brokerMutation: {
+          ...baseDeps.brokerMutation,
+          cancel: () =>
+            Effect.sync(() => {
+              cancelCalls += 1
+              return {
+                requestHash: Result.getOrThrow(
+                  canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId }),
+                ),
+                brokerOrderId,
+                evidence: {
+                  requestId: 'unexpected-cancel',
+                  status: 204,
+                  contentHash: Result.getOrThrow(canonicalHashV1Result(null)),
+                  observedAt: secondAt,
+                },
+              }
+            }),
+        },
+        intentStore: {
+          beginProtectionCancel: (
+            _intentId: string,
+            _orderId: string,
+            at: string,
+            _exitTarget: unknown,
+            _reanchor: boolean | undefined,
+            retry?: { readonly requestedAt: string; readonly startedAt?: string },
+          ) =>
+            Effect.sync(() => {
+              seenObservedAt.push(at)
+              seenStartedAt.push(retry?.startedAt)
+              return retry === undefined
+                ? ({ _tag: 'PendingUnknown', command, verifyWorkingOrder: { parentBrokerOrderId: null } } as const)
+                : ({ _tag: 'PendingUnknown', command } as const)
+            }),
+          recordProtectionCancelAccepted: () => Effect.die('unexpected receipt write'),
+        } as unknown as ExecutionProgramDependencies['intentStore'],
+      }),
+    )
+
+    const result = await Effect.runPromise(
+      program.cancelProtectionOrder(fixture.intent.intentId, brokerOrderId, undefined),
+    )
+
+    expect(result).toEqual({ _tag: 'PendingUnknown', command })
+    expect(seenObservedAt).toEqual([firstAt, secondAt])
+    expect(seenStartedAt).toEqual([undefined, firstAt])
+    expect(cancelCalls).toBe(0)
+  })
+
+  test('protectionCancelCommandScopeMatches matches immutable exit bindings and isolates reanchor scope', () => {
+    const exitA = {
+      schemaVersion: 'bayn.jev-exit-target.v5',
+      cycleId: 'a'.repeat(64),
+      entryDecisionHash: '1'.repeat(64),
+      sessionDate: '2026-12-21',
+      symbols: ['AAPL'],
+      observedAt: '2026-12-21T15:00:00.000Z',
+      commitDeadlineAt: '2026-12-21T15:01:00.000Z',
+    } as never
+    const exitARefreshed = {
+      schemaVersion: 'bayn.jev-exit-target.v5',
+      cycleId: 'a'.repeat(64),
+      entryDecisionHash: '1'.repeat(64),
+      sessionDate: '2026-12-21',
+      symbols: ['AAPL'],
+      observedAt: '2026-12-21T15:00:06.000Z',
+      commitDeadlineAt: '2026-12-21T15:01:06.000Z',
+    } as never
+    const exitB = {
+      schemaVersion: 'bayn.jev-exit-target.v5',
+      cycleId: 'b'.repeat(64),
+      entryDecisionHash: '1'.repeat(64),
+      sessionDate: '2026-12-21',
+      symbols: ['AAPL'],
+      observedAt: '2026-12-21T15:00:00.000Z',
+      commitDeadlineAt: '2026-12-21T15:01:00.000Z',
+    } as never
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: null, reanchor: false },
+        { exitTarget: undefined, reanchor: false },
+      ),
+    ).toBe(true)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: null, reanchor: true },
+        { exitTarget: undefined, reanchor: true },
+      ),
+    ).toBe(true)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: null, reanchor: true },
+        { exitTarget: undefined, reanchor: false },
+      ),
+    ).toBe(false)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: exitA, reanchor: false },
+        { exitTarget: exitARefreshed, reanchor: false },
+      ),
+    ).toBe(true)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: exitA, reanchor: false },
+        { exitTarget: exitB, reanchor: false },
+      ),
+    ).toBe(false)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: exitA, reanchor: false },
+        { exitTarget: undefined, reanchor: false },
+      ),
+    ).toBe(true)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: exitA, reanchor: false },
+        { exitTarget: undefined, reanchor: true },
+      ),
+    ).toBe(false)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: null, reanchor: false },
+        { exitTarget: exitA, reanchor: false },
+      ),
+    ).toBe(false)
+  })
+
   test('produces the same final core safeguard decision for equal sandbox and live broker facts', async () => {
     const live = finalLiveFixture()
     const sandboxAuthority = mutationAuthorityFixture(
@@ -532,13 +772,17 @@ describe('same-code execution program composition', () => {
       reason: 'DailyTradedNotionalLimitExceeded',
       limits: { maxDailyTradedNotionalMicros: '249999999' },
       broker: () => stableBrokerRead(),
-      risk: { dailyTradedNotionalMicros: '150000000', peakEquityMicros: '1000000000' },
+      risk: {
+        dailyTradedNotionalMicros: '150000000',
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+      },
     },
     {
       reason: 'DrawdownLimitExceeded',
       limits: { maxDrawdownMicros: '100000000' },
       broker: () => stableBrokerRead([], brokerAccount({ equityMicros: '899999999', lastEquityMicros: '899999999' })),
-      risk: { dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' },
+      risk: { dailyTradedNotionalMicros: '0', dayStartEquityMicros: '1000000000', peakEquityMicros: '1000000000' },
     },
   ] as const)(
     'rechecks $reason at the final writer fence before any broker post',
@@ -979,17 +1223,45 @@ describe('same-code execution program composition', () => {
     expect(posts).toBe(2)
   })
 
-  test('keeps a distinct live-grant order cap on an exposure-reducing close', async () => {
+  test.each([
+    {
+      side: OrderSide.Sell,
+      mark: '100000000',
+      orderLimit: '99999999',
+      lossLimit: '100000000',
+      failure: 'OrderNotionalLimitExceeded',
+    },
+    ...[OrderSide.Sell, OrderSide.Buy].flatMap((side) => [
+      { side, mark: '40000000', orderLimit: '100000000', lossLimit: '100000000', failure: undefined },
+      { side, mark: '40000000', orderLimit: '99999999', lossLimit: '100000000', failure: 'OrderNotionalLimitExceeded' },
+      { side, mark: '40000000', orderLimit: '100000000', lossLimit: '99999999', failure: 'DailyLossLimitExceeded' },
+    ]),
+  ])('locked grant $side at $mark, caps $orderLimit/$lossLimit', async (scenario) => {
+    const { side, mark, orderLimit, lossLimit, failure } = scenario
     const liveIdentity = identity(BrokerEnvironment.Live)
-    const grant = liveGrantFixture(liveIdentity, { maxOrderNotionalMicros: '99999999' })
+    const grant = liveGrantFixture(liveIdentity, {
+      maxOrderNotionalMicros: orderLimit,
+      maxDailyLossMicros: lossLimit,
+    })
     const authority = mutationAuthorityFixture(liveIdentity, grantedCapitalAuthority(grant))
     const source = finalLiveFixture()
-    const intent: Intent = { ...source.intent, side: OrderSide.Sell }
+    const intent: Intent = { ...source.intent, side }
     const stored: StoredIntent = { ...source.stored, intent }
     let posts = 0
     const testDependencies: ExecutionProgramDependencies = {
       ...dependencies('close-grant-cap'),
-      brokerRead: stableBrokerRead([brokerPosition()]),
+      brokerRead: stableBrokerRead(
+        [
+          brokerPosition({
+            marketPriceMicros: mark,
+            marketValueMicros: side === OrderSide.Buy ? '-' + mark : mark,
+            ...(side === OrderSide.Buy
+              ? { side: PositionSide.Short, quantityAtoms: '-1000000000', costBasisMicros: '-100000000' }
+              : {}),
+          }),
+        ],
+        brokerAccount({ lastEquityMicros: '1100000000', buyingPowerMicros: '0' }),
+      ),
       intentStore: {
         read: () => Effect.succeed(Option.some(stored)),
       } as unknown as ExecutionProgramDependencies['intentStore'],
@@ -1015,8 +1287,9 @@ describe('same-code execution program composition', () => {
       ).pipe(Effect.exit, Effect.provide(TestClock.layer())),
     )
 
-    expect(finalAuthorizationFailureTag(exit)).toBe('OrderNotionalLimitExceeded')
-    expect(posts).toBe(0)
+    expect(finalAuthorizationFailureTag(exit)).toBe(failure)
+    expect(exit._tag).toBe(failure === undefined ? 'Success' : 'Failure')
+    expect(posts).toBe(failure === undefined ? 1 : 0)
   })
 
   test('rechecks risk expiry after a blocking live-grant lock and performs zero broker posts', async () => {

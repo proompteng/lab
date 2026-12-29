@@ -1513,6 +1513,17 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-1
   }
 
   describe('agy-cli subscription quota reset recovery', () => {
+    const writeNativeState = async (homeDir: string, conversationId: string, transcriptEntries: unknown[]) => {
+      const cliHome = join(homeDir, '.gemini', 'antigravity-cli')
+      await mkdir(join(cliHome, 'conversations'), { recursive: true })
+      await mkdir(join(cliHome, 'brain', conversationId, '.system_generated', 'logs'), { recursive: true })
+      await writeFile(join(cliHome, 'conversations', `${conversationId}.db`), 'SQLite format 3\0mock-db-state')
+      await writeFile(
+        join(cliHome, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+        `${transcriptEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      )
+    }
+
     it('parses only explicit finite resets <= 60m and validates conversation IDs strictly', () => {
       expect(parseAgySubscriptionQuotaReset(quotaError('53m57s'))).toEqual({
         resetMs: (53 * 60 + 57) * 1000,
@@ -1719,17 +1730,16 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
           waitMs: expectedWaitMs,
         }),
       )
-      expect(events).toContainEqual(
-        expect.objectContaining({
-          type: 'quota_reset_continuation_started',
+      expect(events.filter((event) => event?.type === 'quota_reset_continuation_started')).toMatchObject([
+        {
           threadId: 'conv-ultra-53m57s',
           previousTurnId: 'turn-1',
           turnId: 'turn-2',
           attempt: 1,
           waitedMs: expectedWaitMs,
           steeringDirectives: 0,
-        }),
-      )
+        },
+      ])
       expect(JSON.parse(await readFile(f.resultPath, 'utf8'))).toMatchObject({
         threadId: 'conv-ultra-53m57s',
         responseText: 'Completed after reset',
@@ -1747,6 +1757,68 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
           }),
         }),
       })
+    })
+
+    it.each([
+      {
+        error: quotaError('5m'),
+        queued: 'quota_reset_wait_queued',
+        started: 'quota_reset_continuation_started',
+      },
+      {
+        error: 'NOT_FOUND (code 404): Requested entity was not found.',
+        queued: 'transient_error_recovery_queued',
+        started: 'transient_error_recovery_started',
+      },
+    ])('withholds $started when native reconciliation refuses the next turn', async ({ error, queued, started }) => {
+      const id = 'conv-quota-native'
+      const step = { conversation_id: id, step_index: 11, tool_name: 'schedule' }
+      const f = await createQuotaFixture(
+        'agents-agy-quota-native-',
+        `import { appendFileSync } from 'node:fs'
+appendFileSync(process.env.INVOCATIONS_PATH, '1\\n')
+console.log(${JSON.stringify(agyInit(id))})
+console.log(${JSON.stringify(agyToolStep({ ...step, state: 'ACTIVE' }))})
+console.log(${JSON.stringify(agyToolStep({ ...step, state: 'DONE' }))})
+console.log(${JSON.stringify(agyResult({ conversation_id: id, status: 'ERROR', error }))})
+process.exit(1)`,
+      )
+      // Transient retries also inspect native state before waiting.
+      await writeNativeState(f.homeDir, id, [{ step_index: 0, type: 'GENERIC', status: 'DONE' }])
+      const leaveTaskRunning = () =>
+        writeNativeState(f.homeDir, id, [
+          {
+            step_index: step.step_index,
+            type: 'GENERIC',
+            status: 'RUNNING',
+            content: `Tool is running as a background task with task id: ${id}/task-11`,
+          },
+        ])
+      const checkpointStore = createInMemorySessionCheckpointStore()
+      const fence = { agentRunUid: 'uid-quota', workspaceUid: 'ws-quota', attemptGeneration: 1 }
+      await expect(
+        runAgyCliAdapter(
+          f.spec,
+          { binaryPath: f.fakeAgyPath, model: 'gemini-4-neon', adcAuth: false },
+          {
+            waitForQuotaReset: leaveTaskRunning,
+            transientRetryBackoffMs: 10,
+            waitForTransientRetry: leaveTaskRunning,
+            recovery: { checkpointStore, fence },
+            uploadArtifacts: async (artifacts) => artifacts,
+            env: { PATH: process.env.PATH, HOME: f.homeDir, INVOCATIONS_PATH: f.invocationsPath },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'unresolved_tool_calls' })
+      expect((await checkpointStore.load(fence))?.checkpoint).toMatchObject({
+        status: 'needs_reconciliation',
+        refusalReason: 'unresolved_tool_calls',
+      })
+      expect(await f.readInvocations()).toHaveLength(1)
+      const events = await f.readEvents()
+      expect(events).toContainEqual(expect.objectContaining({ type: queued }))
+      expect(events).not.toContainEqual(expect.objectContaining({ type: started }))
+      expect(events).not.toContainEqual(expect.objectContaining({ type: 'turn_started', turnId: 'turn-2' }))
     })
 
     it('allows recovery when an existing valid owned adapter.threadId is confirmed by matching terminal result', async () => {
@@ -1860,13 +1932,13 @@ while (true) await Bun.sleep(20)`
       expect(await f.readStatus()).toMatchObject({ status: 'cancelled', exitCode: 130, threadId: 'conv-abort' })
     })
 
-    it('never retries a second subscription-quota failure after one bounded recovery', async () => {
+    it.each([true, false])('caps quota recovery at one retry with resume init=%s', async (resumeInit) => {
       const f = await createQuotaFixture(
         'agents-agy-quota-second-',
         `import { appendFileSync } from 'node:fs'
 const isResume = process.argv.includes('--resume')
 appendFileSync(process.env.INVOCATIONS_PATH, JSON.stringify({ isResume }) + '\\n')
-console.log(${JSON.stringify(agyInit('conv-twice'))})
+if (!isResume || ${resumeInit}) console.log(${JSON.stringify(agyInit('conv-twice'))})
 console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-twice', status: 'ERROR', error: isResume ? ${JSON.stringify(quotaError('53m28s'))} : ${JSON.stringify(quotaError('53m57s'))} } }))
 process.exit(1)`,
       )
@@ -1885,7 +1957,10 @@ process.exit(1)`,
 
       expect(waitSpy).toHaveBeenCalledTimes(1)
       expect(await f.readInvocations()).toEqual([{ isResume: false }, { isResume: true }])
-      expect(await f.readEvents()).toContainEqual(
+      const events = await f.readEvents()
+      const starts = events.filter((event) => event?.type === 'quota_reset_continuation_started')
+      expect(starts).toHaveLength(resumeInit ? 1 : 0)
+      expect(events).toContainEqual(
         expect.objectContaining({
           type: 'quota_reset_wait_skipped',
           threadId: 'conv-twice',
@@ -2279,17 +2354,6 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-exit3-quota', st
     })
 
     describe('mid-session NOT_FOUND (404) & checkout failure recovery', () => {
-      const writeNativeState = async (homeDir: string, conversationId: string, transcriptEntries: unknown[]) => {
-        const cliHome = join(homeDir, '.gemini', 'antigravity-cli')
-        await mkdir(join(cliHome, 'conversations'), { recursive: true })
-        await mkdir(join(cliHome, 'brain', conversationId, '.system_generated', 'logs'), { recursive: true })
-        await writeFile(join(cliHome, 'conversations', `${conversationId}.db`), 'SQLite format 3\0mock-db-state')
-        await writeFile(
-          join(cliHome, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
-          `${transcriptEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
-        )
-      }
-
       it('parses structured AGY_ERROR lines and detects mid-session NOT_FOUND 404 accurately', () => {
         const parsed = parseAgyCliStructuredError(
           'AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404,"code_kind":"http","retryable":false,"error_id":"8652ab07-78"}',
@@ -2397,14 +2461,15 @@ console.log(${JSON.stringify(agyResult({ conversation_id: convId, status: 'SUCCE
               errorId: 'err-78',
             }),
           )
-          expect(events).toContainEqual(
-            expect.objectContaining({
-              type: 'transient_error_recovery_started',
+          expect(events.filter((event) => event?.type === 'transient_error_recovery_started')).toMatchObject([
+            {
               errorKind: 'not_found_404',
               threadId: convId,
               attempt: 1,
-            }),
-          )
+              previousTurnId: 'turn-1',
+              turnId: 'turn-2',
+            },
+          ])
           const loaded = await checkpointStore.load(fence)
           expect(loaded?.checkpoint.status).toBe('completed')
           expect(loaded?.checkpoint.conversationId).toBe(convId)
@@ -3137,6 +3202,286 @@ process.exit(3)
         status: 'needs_reconciliation',
         refusalReason: 'unresolved_tool_calls',
       })
+    })
+
+    it('fails closed to needs_reconciliation on mid-tool steering interrupt (576mx regression) and saves idle on clean model-boundary interrupt', async () => {
+      // 1. Mid-tool steering interrupt (ACTIVE tool never finishes) -> needs_reconciliation without turn 2 crash.
+      const dir1 = await mkdtemp(join(tmpdir(), 'agents-agy-576mx-'))
+      onTestFinished(() => rm(dir1, { recursive: true, force: true }))
+      const home1 = join(dir1, 'home')
+      const runPath1 = join(dir1, 'run.json')
+      const statusPath1 = join(dir1, 'status.json')
+      const logPath1 = join(dir1, 'runner.log')
+      const invocationsPath1 = join(dir1, 'invocations.jsonl')
+      const fakeAgyPath1 = join(dir1, 'fake-agy-576mx')
+      await writeFile(runPath1, JSON.stringify({ implementation: { text: 'Schedule cron' } }))
+      await writeFile(
+        fakeAgyPath1,
+        `#!/usr/bin/env bun
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(invocationsPath1)}, '1\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-576mx' }))
+console.log(JSON.stringify({
+  event: 'step_update',
+  step_update: {
+    conversation_id: 'conv-576mx',
+    step_index: 1,
+    step_type: 'tool',
+    state: 'ACTIVE',
+    tool_name: 'schedule',
+    tool_info: { name: 'schedule', parameters: { CronExpression: '*/5 * * * *' } },
+  },
+}))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-576mx', status: 'INTERRUPTED' } }))
+process.exit(130)
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath1, 0o755)
+      const store1 = createInMemorySessionCheckpointStore()
+      const fence1 = { agentRunUid: 'uid-576mx', workspaceUid: 'ws-576mx', attemptGeneration: 1 }
+      const err = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath1 },
+          artifacts: { statusPath: statusPath1, logPath: logPath1 },
+        },
+        { binaryPath: fakeAgyPath1, model: 'gemini-4-neon', adcAuth: false },
+        {
+          recovery: { checkpointStore: store1, fence: fence1 },
+          steeringPollIntervalMs: 5000,
+          steeringTransport: {
+            list: async () => [
+              {
+                id: '00000000-0000-4000-8000-000000000576',
+                seq: 1,
+                mode: 'interrupt',
+                message: 'Stop and pivot',
+                sender: 'ops',
+                createdAt: new Date().toISOString(),
+                status: 'queued',
+              },
+            ],
+            ack: vi.fn(),
+          },
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: home1 },
+        },
+      ).catch((error: unknown) => error)
+
+      expect(err).toBeInstanceOf(DurableSessionRecoveryError)
+      expect((err as DurableSessionRecoveryError).code).toBe('unresolved_tool_calls')
+      expect((await readFile(invocationsPath1, 'utf8')).trim().split('\n')).toHaveLength(1)
+      expect((await store1.load(fence1))?.checkpoint).toMatchObject({
+        status: 'needs_reconciliation',
+        refusalReason: 'unresolved_tool_calls',
+      })
+      expect(JSON.parse(await readFile(statusPath1, 'utf8'))).toMatchObject({
+        reconciliationReason: 'unresolved_tool_calls',
+      })
+
+      // 2. Clean model-boundary interrupt (zero unfinished tools) -> saves 'idle' before boundary and completes Turn 2.
+      const dir2 = await mkdtemp(join(tmpdir(), 'agents-agy-clean-int-'))
+      onTestFinished(() => rm(dir2, { recursive: true, force: true }))
+      const home2 = join(dir2, 'home')
+      const runPath2 = join(dir2, 'run.json')
+      const statusPath2 = join(dir2, 'status.json')
+      const logPath2 = join(dir2, 'runner.log')
+      const invocationsPath2 = join(dir2, 'invocations.jsonl')
+      const fakeAgyPath2 = join(dir2, 'fake-agy-clean-int')
+      await writeFile(runPath2, JSON.stringify({ implementation: { text: 'Start model work' } }))
+      await writeFile(
+        fakeAgyPath2,
+        `#!/usr/bin/env bun
+import { appendFileSync, readFileSync } from 'node:fs'
+const countPath = ${JSON.stringify(invocationsPath2)}
+appendFileSync(countPath, '1\\n')
+const n = readFileSync(countPath, 'utf8').trim().split('\\n').length
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-clean-int' }))
+if (n === 1) {
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-clean-int', status: 'INTERRUPTED' } }))
+  process.exit(130)
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-clean-int', status: 'SUCCESS', response: 'Pivoted cleanly' } }))
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath2, 0o755)
+      const store2 = createInMemorySessionCheckpointStore()
+      const fence2 = { agentRunUid: 'uid-clean-int', workspaceUid: 'ws-clean-int', attemptGeneration: 1 }
+      const savedStatuses: string[] = []
+      const trackedStore2 = {
+        ...store2,
+        save: async (cp: Parameters<typeof store2.save>[0], opts?: Parameters<typeof store2.save>[1]) => {
+          savedStatuses.push(cp.status)
+          return store2.save(cp, opts)
+        },
+      }
+      const directiveId2 = '00000000-0000-4000-8000-000000000577'
+      const queue2 = [
+        {
+          id: directiveId2,
+          seq: 1,
+          mode: 'interrupt' as const,
+          message: 'Pivot now',
+          sender: 'ops',
+          createdAt: new Date().toISOString(),
+          status: 'queued' as const,
+        },
+      ]
+      let prePollDone = false
+      const exitCode2 = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath2 },
+          artifacts: { statusPath: statusPath2, logPath: logPath2 },
+        },
+        { binaryPath: fakeAgyPath2, model: 'gemini-4-neon', adcAuth: false },
+        {
+          recovery: { checkpointStore: trackedStore2, fence: fence2 },
+          inspectNativeSession: async ({ conversationId }) => ({
+            provider: 'agy-cli',
+            available: true,
+            conversationId,
+            sessionExists: true,
+            threadStatus: 'idle',
+            waitingOnApproval: false,
+            waitingOnUserInput: false,
+            unresolvedToolCallIds: [],
+            observedOperationCorrelationIds: [],
+          }),
+          steeringPollIntervalMs: 5000,
+          steeringTransport: {
+            list: async (after) => {
+              if (!prePollDone) {
+                prePollDone = true
+                return []
+              }
+              return queue2.filter((d) => d.seq > after)
+            },
+            ack: async (id, ack) => Object.assign(queue2.find((d) => d.id === id)!, ack),
+          },
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: home2 },
+        },
+      )
+      expect(exitCode2).toBe(0)
+      expect(savedStatuses).not.toContain('cancelled')
+      expect(savedStatuses).toContain('idle')
+      expect((await readFile(invocationsPath2, 'utf8')).trim().split('\n')).toHaveLength(2)
+      expect((await store2.load(fence2))?.checkpoint.status).toBe('completed')
+    })
+
+    it('continues steering turn 2 cleanly after turn 1 exits 0/SUCCESS even if transcript retains a stale RUNNING background tool', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-continuity-steer-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const home = join(dir, 'home')
+      const runPath = join(dir, 'run.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const invocationsPath = join(dir, 'invocations.jsonl')
+      const fakeAgyPath = join(dir, 'fake-agy-continuity-steer')
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Open PR and wait' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { appendFileSync, readFileSync } from 'node:fs'
+const countPath = ${JSON.stringify(invocationsPath)}
+appendFileSync(countPath, '1\\n')
+const n = readFileSync(countPath, 'utf8').trim().split('\\n').length
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-continuity' }))
+if (n === 1) {
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-continuity',
+      step_index: 458,
+      step_type: 'tool',
+      state: 'ACTIVE',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', parameters: { CommandLine: 'gh pr checks' } },
+    },
+  }))
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-continuity',
+      step_index: 458,
+      step_type: 'tool',
+      state: 'DONE',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', exit_code: 0, output: 'ok' },
+    },
+  }))
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-continuity', status: 'SUCCESS', response: 'Opened PR' } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-continuity', status: 'SUCCESS', response: 'Applied steer' } }))
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+      const store = createInMemorySessionCheckpointStore()
+      const fence = { agentRunUid: 'uid-continuity', workspaceUid: 'ws-continuity', attemptGeneration: 1 }
+      const directiveId = '00000000-0000-4000-8000-000000000578'
+      const queue = [
+        {
+          id: directiveId,
+          seq: 1,
+          mode: 'steer' as const,
+          message: 'Follow up on bootstrap retries',
+          sender: 'oidc:greg',
+          createdAt: new Date().toISOString(),
+          status: 'queued' as const,
+        },
+      ]
+      let prePollDone = false
+      const exitCode = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+        },
+        { binaryPath: fakeAgyPath, model: 'gemini-4-neon', adcAuth: false },
+        {
+          recovery: { checkpointStore: store, fence },
+          inspectNativeSession: async ({ conversationId }) => ({
+            provider: 'agy-cli',
+            available: true,
+            conversationId,
+            sessionExists: true,
+            threadStatus: 'active',
+            waitingOnApproval: false,
+            waitingOnUserInput: false,
+            lastTurn: {
+              status: 'in_progress',
+              hasAssistantResponse: false,
+              toolCalls: [
+                { toolCallId: 'step-458', toolName: 'run_command', kind: 'commandExecution', status: 'in_progress' },
+              ],
+            },
+            unresolvedToolCallIds: ['step-458'],
+            observedOperationCorrelationIds: [],
+          }),
+          steeringPollIntervalMs: 5000,
+          steeringTransport: {
+            list: async (after) => {
+              if (!prePollDone) {
+                prePollDone = true
+                return []
+              }
+              return queue.filter((d) => d.seq > after)
+            },
+            ack: async (id, ack) => Object.assign(queue.find((d) => d.id === id)!, ack),
+          },
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: home },
+        },
+      )
+      expect(exitCode).toBe(0)
+      expect((await readFile(invocationsPath, 'utf8')).trim().split('\n')).toHaveLength(2)
+      expect(queue[0]).toMatchObject({ status: 'applied' })
+      expect((await store.load(fence))?.checkpoint.status).toBe('completed')
     })
   })
 })

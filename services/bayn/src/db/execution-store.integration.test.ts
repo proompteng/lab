@@ -35,6 +35,8 @@ import {
 import { WriterFence, WriterFenceError, WriterFenceLive } from '../execution/writer-fence'
 import { executionMandateFailureRestrictionPrefix } from '../execution/mandate'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
+import { buildScorecard } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { Journal, type JournalService } from '../ledger'
 import { makeBrokerEventInterpreter } from './execution-store/broker-events'
 import { makeExecutionPersistence } from './execution-store/postgres'
@@ -74,8 +76,8 @@ import {
   type FeeActivity,
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import type { Observed, StableBrokerSnapshot } from '../simulation-reconciliation/broker-reconciler-model'
-import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
+import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-reconciler-model'
+import { persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
   readAccountingHistory,
@@ -101,6 +103,7 @@ import {
   readFeeAccruals,
   postFeeAccruals,
 } from './fee-accruals'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -2326,12 +2329,9 @@ describePostgres('PostgreSQL execution persistence', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         if (historical || overreleased) {
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < (overreleased ? 106 : 105)))),
-            table: 'schema_migrations',
-          }).pipe(Effect.provide(NodeServices.layer))
+          yield* resetAndMigratePostgresSchemaWhere((id) => id < (overreleased ? 106 : 105)).pipe(
+            Effect.provide(NodeServices.layer),
+          )
           // Retain the historical fee migration while using the current cash and account writers.
           yield* sql.withTransaction(cashSettlementMigration)
           yield* sql`ALTER TABLE account_snapshots
@@ -2499,6 +2499,10 @@ describePostgres('PostgreSQL execution persistence', () => {
           accountEventId: openingReceipt.eventId,
           cashReportingQuantumMicros: '1',
         })
+        const scorecardFees = Effect.gen(function* () {
+          const executionQuality = yield* readExecutionQuality(sql, '2026-08-31', accountId)
+          return Result.getOrThrow(buildScorecard({ intraday: [], executionQuality })).executionQuality?.summary
+        })
         yield* fence.transaction(prepareObservedCoinFees(sql, snapshot, config.tigerBeetle))
         if (historical || overreleased) yield* fence.transaction(postRetainedAccrual('COIN'))
         else {
@@ -2512,12 +2516,26 @@ describePostgres('PostgreSQL execution persistence', () => {
           expect(prepared.map((row) => [row.coinQuantityAtoms, row.expenseMicros, row.posted])).toEqual([
             ['82625', '200392', false],
           ])
+          expect(yield* scorecardFees).toMatchObject({
+            postedCoinCostMicros: '0',
+            pendingPostedFeeCount: 1,
+            observedFeeMicros: '0',
+            totalFeeMicros: null,
+            avgTotalFeeBps: null,
+          })
           journalControl.failPosts = false
           const posted = yield* fence.transaction(
             postBrokerFeePlans(sql, journal(journalControl), accountId, config.tigerBeetle),
           )
           expect(posted.accruals).toEqual(yield* readFeeAccruals(sql, accountId, config.tigerBeetle))
           expect(posted.accruals.every((record) => record.posted)).toBe(true)
+          expect(yield* scorecardFees).toMatchObject({
+            postedCoinCostMicros: '200392',
+            pendingPostedFeeCount: 0,
+            observedFeeMicros: '200392',
+            totalFeeMicros: null,
+            avgTotalFeeBps: null,
+          })
         }
         yield* fence.transaction(prepareObservedCoinFees(sql, snapshot, config.tigerBeetle))
         yield* retainAccountCashReporting(sql, snapshot)
@@ -2610,6 +2628,20 @@ describePostgres('PostgreSQL execution persistence', () => {
         } else yield* fence.transaction(prepareObservedCashFees(sql, cashSnapshot, config.tigerBeetle))
         if (historical || overreleased) yield* fence.transaction(postRetainedAccrual('CASH'))
         else yield* fence.transaction(postBrokerFeePlans(sql, journal(journalControl), accountId, config.tigerBeetle))
+        if (scenario === 'crypto') {
+          // The audit reader cannot see this posted cash accrual until a statement arrives.
+          expect(
+            yield* sql`SELECT (-sum(cash_delta_micros))::text AS debit
+            FROM broker_cash_fee_deltas WHERE account_id=${accountId} AND posted_at IS NOT NULL`,
+          ).toEqual([{ debit: '200000' }])
+          expect(yield* scorecardFees).toMatchObject({
+            postedFeeDebitMicros: '0',
+            observedFeeMicros: '200392',
+            cryptoCashAccrualsUnverified: true,
+            totalFeeMicros: null,
+            avgTotalFeeBps: null,
+          })
+        }
         const regulatory = {
           accountId,
           activityId: 'historical-regulatory-fee',
@@ -2802,6 +2834,19 @@ describePostgres('PostgreSQL execution persistence', () => {
           const posts = journalControl.postCount
           expect(yield* settle([partial])).toEqual(partialResult)
           expect(journalControl.postCount).toBe(posts)
+          if (!overreleased) {
+            expect(
+              yield* sql`SELECT (-sum(cash_delta_micros))::text AS debit
+              FROM broker_cash_fee_deltas WHERE account_id=${accountId} AND posted_at IS NOT NULL`,
+            ).toEqual([{ debit: '200000' }])
+            expect(yield* scorecardFees).toMatchObject({
+              postedFeeDebitMicros: '190000',
+              observedFeeMicros: '390392',
+              cryptoCashAccrualsUnverified: true,
+              totalFeeMicros: null,
+              avgTotalFeeBps: null,
+            })
+          }
           const partialAccruals = yield* readFeeAccruals(sql, accountId, config.tigerBeetle)
           expect(partialAccruals.find((row) => row.data.kind === 'CASH')?.matched_cash_micros).toBe('190000')
           expect(cashAccrualReportingOffsetMicros(partialAccruals)).toBe('-1942')
@@ -2958,6 +3003,18 @@ describePostgres('PostgreSQL execution persistence', () => {
         const posts = journalControl.postCount
         expect(yield* post).toEqual(result)
         expect(journalControl.postCount).toBe(posts)
+        if (!historical) {
+          // This account already booked its ETH inventory loss before the matching fee activity arrived.
+          expect(yield* scorecardFees).toMatchObject({
+            totalFillFeeMicros: '0',
+            postedFeeDebitMicros: hasRegulatory ? '1346046' : '206046',
+            postedCoinCostMicros: '200392',
+            observedFeeMicros: hasRegulatory ? '1546438' : '406438',
+            cryptoCashAccrualsUnverified: true,
+            totalFeeMicros: null,
+            avgTotalFeeBps: null,
+          })
+        }
         if (scenario === 'cross-date') {
           const first = fees[0]
           if (first === undefined) throw new Error('Missing source fee')

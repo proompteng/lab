@@ -22,6 +22,8 @@ global:
   deleteHooks:
     enabled: false
 spire-server:
+  image:
+    tag: "1.16.1@sha256:8b10b89e4bde50ffb6ea9c0881e0a9de43d44cbfab597ef438c864801a2bafff"
   jwtIssuer: https://oidc.proompteng.ai
   defaultJwtSvidTTL: 5m
   replicaCount: 3

@@ -15,10 +15,13 @@ import {
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
   defaultTradeAnchoredEntryPolicy,
+  defaultTradeAnchoredEntryPolicyV2,
   evaluateTradeAnchoredEntryPrice,
+  prepareTradeAnchoredBracketEvaluator,
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
 } from './trade-anchored-entry'
+import { v52TradeAnchoredEntryPolicy, v59MarketableTightTradeAnchoredEntryPolicy } from './v47-equity-policy'
 
 const OBSERVED_AT = '2026-12-11T15:29:00.000000000Z'
 const QUOTE_EVENT_AT = '2026-12-11T15:28:59.500000000Z'
@@ -583,6 +586,92 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
     })
   })
 
+  it('v52 trade-anchored policy recovers >50bp IEX stub spreads, 20bp fast morning breakouts, and penny-outside-stale-quote prints while failing closed on >250bp books or >25bp drift', () => {
+    const wideStubLong: TradeAnchoredEntryObservation = {
+      symbol: 'TSLA',
+      side: TradeAnchoredEntrySide.Long,
+      feed: EquityCutFeed.Iex,
+      observedAt: OBSERVED_AT,
+      quote: { bidPriceMicros: '385300000', askPriceMicros: '390740000', eventAt: QUOTE_EVENT_AT },
+      freshTrade: { priceMicros: '388000000', eventAt: TRADE_EVENT_AT },
+      completedBarClosePriceMicros: '388030000',
+      stopPriceMicros: '386000000',
+      takeProfitPriceMicros: '392000000',
+    }
+    expect(evaluateTradeAnchoredEntryPrice({ observation: wideStubLong })).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
+    })
+    expect(
+      evaluateTradeAnchoredEntryPrice({ observation: wideStubLong, policy: v52TradeAnchoredEntryPolicy }),
+    ).toMatchObject({
+      admitted: true,
+      anchorPriceMicros: '388000000',
+      entryLimitPriceMicros: '388200000',
+      recoveredFromWideIexSpread: true,
+      clampedToDisplayedQuote: false,
+    })
+
+    const outsideQuoteLong: TradeAnchoredEntryObservation = {
+      symbol: 'AMZN',
+      side: TradeAnchoredEntrySide.Long,
+      feed: EquityCutFeed.Iex,
+      observedAt: OBSERVED_AT,
+      quote: { bidPriceMicros: '248500000', askPriceMicros: '248800000', eventAt: QUOTE_EVENT_AT },
+      freshTrade: { priceMicros: '248850000', eventAt: TRADE_EVENT_AT },
+      completedBarClosePriceMicros: '248840000',
+      stopPriceMicros: '247500000',
+      takeProfitPriceMicros: '251000000',
+    }
+    expect(evaluateTradeAnchoredEntryPrice({ observation: outsideQuoteLong })).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope,
+    })
+    const recoveredOutside = evaluateTradeAnchoredEntryPrice({
+      observation: outsideQuoteLong,
+      policy: v52TradeAnchoredEntryPolicy,
+    })
+    expect(recoveredOutside).toMatchObject({
+      admitted: true,
+      anchorPriceMicros: '248850000',
+      clampedToDisplayedQuote: false,
+    })
+    expect(BigInt(recoveredOutside.entryLimitPriceMicros!)).toBeGreaterThanOrEqual(248_850_000n)
+
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: {
+          ...wideStubLong,
+          quote: { bidPriceMicros: '380000000', askPriceMicros: '396000000', eventAt: QUOTE_EVENT_AT },
+        },
+        policy: v52TradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
+    })
+    // 20bp fast breakout drift (388.00 trade vs 387.23 bar close = 19.88bp): rejected in default (10bp), admitted in v52 (25bp).
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: { ...wideStubLong, completedBarClosePriceMicros: '387230000' },
+        policy: v52TradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: true,
+      anchorPriceMicros: '388000000',
+    })
+    // >25bp drift (388.00 trade vs 387.00 bar close = 25.84bp): fails closed in v52.
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: { ...wideStubLong, completedBarClosePriceMicros: '387000000' },
+        policy: v52TradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.TradeToBarCloseDriftExceedsCap,
+    })
+  })
+
   describe('property-based invariants (fast-check)', () => {
     const tickAlignedEquityObservationArb = fc
       .record({
@@ -739,6 +828,117 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
         ),
         { numRuns: 150 },
       )
+    })
+  })
+
+  describe('tight-quote marketable limit opt-in (clampTightQuoteToDisplayedTouch: false)', () => {
+    it('keeps defaultTradeAnchoredEntryPolicyV2 unchanged and preserves touch clamping when omitted', () => {
+      expect(defaultTradeAnchoredEntryPolicyV2.clampTightQuoteToDisplayedTouch).toBeUndefined()
+      const tightLong = makeNvdaWideLongObservation({
+        quote: {
+          bidPriceMicros: '139950000',
+          askPriceMicros: '139970000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+        freshTrade: {
+          priceMicros: '139960000',
+          eventAt: TRADE_EVENT_AT,
+          ingestedAt: TRADE_INGESTED_AT,
+        },
+        completedBarClosePriceMicros: '139960000',
+        stopPriceMicros: '137860000',
+        takeProfitPriceMicros: '160950000',
+      })
+      const clamped = evaluateTradeAnchoredEntryPrice({
+        observation: tightLong,
+        policy: defaultTradeAnchoredEntryPolicyV2,
+      })
+      expect(clamped.admitted).toBe(true)
+      expect(clamped.recoveredFromWideIexSpread).toBe(false)
+      expect(clamped.clampedToDisplayedQuote).toBe(true)
+      expect(clamped.entryLimitPriceMicros).toBe('139970000')
+    })
+
+    it('preserves full 10bp marketable offset on tight spreads in both evaluate and prepare paths (LONG & SHORT)', () => {
+      const tightLong = makeNvdaWideLongObservation({
+        quote: {
+          bidPriceMicros: '139950000',
+          askPriceMicros: '139970000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+        freshTrade: {
+          priceMicros: '139960000',
+          eventAt: TRADE_EVENT_AT,
+          ingestedAt: TRADE_INGESTED_AT,
+        },
+        completedBarClosePriceMicros: '139960000',
+        stopPriceMicros: '137860000',
+        takeProfitPriceMicros: '160950000',
+      })
+      const longDecision = decodeDecision(
+        evaluateTradeAnchoredEntryPrice({ observation: tightLong, policy: v59MarketableTightTradeAnchoredEntryPolicy }),
+      )
+      expect(longDecision.admitted).toBe(true)
+      expect(longDecision.recoveredFromWideIexSpread).toBe(false)
+      expect(longDecision.clampedToDisplayedQuote).toBe(false)
+      // 139.97 * 1.0010 = 140.10997 -> penny DOWN => 140.10
+      expect(longDecision.entryLimitPriceMicros).toBe('140100000')
+      const longPrep = prepareTradeAnchoredBracketEvaluator({
+        observation: {
+          symbol: tightLong.symbol,
+          feed: tightLong.feed,
+          observedAt: tightLong.observedAt,
+          quote: tightLong.quote,
+          freshTrade: tightLong.freshTrade,
+          completedBarClosePriceMicros: tightLong.completedBarClosePriceMicros,
+        },
+        side: TradeAnchoredEntrySide.Long,
+        policy: v59MarketableTightTradeAnchoredEntryPolicy,
+      })(137_860_000n, 160_950_000n)
+      expect(longPrep.admitted).toBe(true)
+      expect(longPrep.entryLimitPriceMicros).toBe('140100000')
+
+      const tightShort = makeNvdaWideLongObservation({
+        side: TradeAnchoredEntrySide.Short,
+        quote: {
+          bidPriceMicros: '139950000',
+          askPriceMicros: '139970000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+        freshTrade: {
+          priceMicros: '139960000',
+          eventAt: TRADE_EVENT_AT,
+          ingestedAt: TRADE_INGESTED_AT,
+        },
+        completedBarClosePriceMicros: '139960000',
+        stopPriceMicros: '142060000',
+        takeProfitPriceMicros: '118960000',
+      })
+      const shortDecision = decodeDecision(
+        evaluateTradeAnchoredEntryPrice({
+          observation: tightShort,
+          policy: v59MarketableTightTradeAnchoredEntryPolicy,
+        }),
+      )
+      expect(shortDecision.admitted).toBe(true)
+      expect(shortDecision.clampedToDisplayedQuote).toBe(false)
+      // 139.95 * 0.9990 = 139.81005 -> penny UP => 139.82
+      expect(shortDecision.entryLimitPriceMicros).toBe('139820000')
+    })
+
+    it('never crosses wide single-venue IEX stub quotes even when clampTightQuoteToDisplayedTouch is false', () => {
+      const wideLong = makeNvdaWideLongObservation()
+      const decision = decodeDecision(
+        evaluateTradeAnchoredEntryPrice({ observation: wideLong, policy: v59MarketableTightTradeAnchoredEntryPolicy }),
+      )
+      expect(decision.admitted).toBe(true)
+      expect(decision.recoveredFromWideIexSpread).toBe(true)
+      // Must remain trade-anchored ($185.02 + 10bp = $185.21), never crossing stub ask $185.30.
+      expect(BigInt(decision.entryLimitPriceMicros!)).toBeLessThan(185_300_000n)
+      expect(decision.entryLimitPriceMicros).toBe('185210000')
     })
   })
 })

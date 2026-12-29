@@ -16,6 +16,13 @@ def run(arguments, **kwargs):
     return subprocess.run(arguments, check=True, **kwargs)
 
 
+def personal_entry(entry):
+    # Keep the image-owned bundle intact when importing personal skills.
+    if entry.name in {".codex/skills/pstack", ".agents/skills/pstack"}:
+        return None
+    return entry
+
+
 def seed(args):
     source = pathlib.Path(args.source_home).expanduser().resolve()
     destination = "/home/codex"
@@ -28,23 +35,14 @@ def seed(args):
                 path = source / relative
                 if not path.is_dir():
                     raise FileNotFoundError(path)
-                output.add(path, arcname=relative)
+                output.add(path, arcname=relative, filter=personal_entry)
         with archive.open("rb") as payload:
             run([*ssh, f"umask 077; tar -xzf - -C {destination}"], stdin=payload)
 
-    guidance = (source / ".codex/AGENTS.md").read_text()
-    guidance += """
-
-## Persistent memory
-
-Read ~/.codex/memories/memory_summary.md for relevant background. Search
-~/.codex/memories/MEMORY.md before substantial work that depends on previous
-decisions. Verify changing facts against the current repository and runtime.
-When a memory references /Users/gregkonush/.codex/memories, resolve the suffix
-under /home/codex/.codex/memories. The lab checkout here is /home/codex/src/lab.
-Historical source paths are provenance, not proof that those paths exist here.
-Only update memories when the user explicitly asks.
-"""
+    agreement = (pathlib.Path(__file__).parent / "workstation/agreement.md").read_text()
+    guidance = (source / ".codex/AGENTS.md").read_text().strip()
+    if agreement.strip() not in guidance:
+        guidance = guidance + "\n\n" + agreement
     run([*ssh, "umask 077; cat > ~/.codex/AGENTS.md"], input=guidance.encode())
     config_path = source / ".codex/config.toml"
     if config_path.exists():
@@ -62,6 +60,7 @@ Only update memories when the user explicitly asks.
         config = "".join(
             f"{key} = {json.dumps(value)}\n" for key, value in selected.items()
         )
+        config += "\n[agents]\nenabled = false\n"
         run(
             [
                 *ssh,

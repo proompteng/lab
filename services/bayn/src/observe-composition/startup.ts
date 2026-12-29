@@ -1,11 +1,14 @@
 import { Effect, Result } from 'effect'
+import type { BrokerEnvironment } from '../broker/identity'
 import { entryAblationBehaviorHash, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { jevBehaviorHash } from '../jev/protocol'
 import { makeRepeatedMomentumPolicy, repeatedMomentumBehaviorHash } from '../strategy/repeated-momentum/policy'
 import {
   intradayAlphaBehaviorHash,
   intradayAlphaV2BehaviorHash,
+  intradayAlphaV4BehaviorHash,
   makeIntradayAlphaPolicy,
+  makeIntradayAlphaV4Policy,
   makePureEtfPolicy,
 } from '../strategy/intraday-alpha/policy'
 import type { AutonomousCycleDriverStartup } from '../app'
@@ -15,7 +18,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { OperationalError, operationalError } from '../errors'
 import { Authority, type AuthorityState } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import { loadSharedJevProtocol, strategyTradingProtocol } from '../strategy'
+import { loadActiveStrategyProtocol, loadSharedJevProtocol, strategyTradingProtocol } from '../strategy'
 import type {
   MutationAutonomousCycleInput,
   MutationCycleExecutionMode,
@@ -58,18 +61,21 @@ export const prepareObserveStartup = (
   const momentum = parameterSchemaVersion === 'bayn.repeated-momentum-policy.v1'
   const alpha = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v2'
   const pureEtf = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v3'
+  const alphaV4 = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v4'
   if (
     definition.name !== input.strategy.provenance.strategy.name ||
     input.strategy.provenance.strategy.behaviorHash !==
-      (pureEtf
-        ? intradayAlphaBehaviorHash
-        : alpha
-          ? intradayAlphaV2BehaviorHash
-          : momentum
-            ? repeatedMomentumBehaviorHash
-            : ablation
-              ? entryAblationBehaviorHash
-              : jevBehaviorHash) ||
+      (alphaV4
+        ? intradayAlphaV4BehaviorHash
+        : pureEtf
+          ? intradayAlphaBehaviorHash
+          : alpha
+            ? intradayAlphaV2BehaviorHash
+            : momentum
+              ? repeatedMomentumBehaviorHash
+              : ablation
+                ? entryAblationBehaviorHash
+                : jevBehaviorHash) ||
     parameterSchemaVersion !== input.strategy.provenance.strategy.parameterSchemaVersion ||
     parameterHash.success !== input.strategy.provenance.strategy.parameterHash
   ) {
@@ -81,28 +87,35 @@ export const prepareObserveStartup = (
       }),
     )
   }
-  const sourceProtocolHash = loadSharedJevProtocol().pipe(
-    Result.flatMap((protocol) =>
-      canonicalHashV1Result(
-        pureEtf
-          ? makePureEtfPolicy(protocol)
-          : alpha
-            ? makeIntradayAlphaPolicy(protocol)
-            : momentum
-              ? makeRepeatedMomentumPolicy(protocol)
-              : ablation
-                ? makeEntryAblationPolicy(protocol)
-                : protocol,
-      ),
-    ),
-  )
-  if (Result.isFailure(sourceProtocolHash) || sourceProtocolHash.success !== parameterHash.success) {
+  const sourceProtocolHashes =
+    alphaV4 || pureEtf || alpha || momentum || ablation
+      ? loadSharedJevProtocol().pipe(
+          Result.flatMap((protocol) =>
+            canonicalHashV1Result(
+              alphaV4
+                ? makeIntradayAlphaV4Policy(protocol)
+                : pureEtf
+                  ? makePureEtfPolicy(protocol)
+                  : alpha
+                    ? makeIntradayAlphaPolicy(protocol)
+                    : momentum
+                      ? makeRepeatedMomentumPolicy(protocol)
+                      : makeEntryAblationPolicy(protocol),
+            ),
+          ),
+          Result.map((hash): readonly string[] => [hash]),
+        )
+      : Result.all([
+          loadActiveStrategyProtocol().pipe(Result.flatMap(canonicalHashV1Result)),
+          loadSharedJevProtocol().pipe(Result.flatMap(canonicalHashV1Result)),
+        ]).pipe(Result.map((hashes): readonly string[] => hashes))
+  if (Result.isFailure(sourceProtocolHashes) || !sourceProtocolHashes.success.includes(parameterHash.success)) {
     return Result.fail(
       operationalError({
         component: 'strategy',
         operation: 'cycle-policy',
         message: 'Jev autonomous execution requires the source-controlled protocol',
-        ...(Result.isFailure(sourceProtocolHash) ? { cause: sourceProtocolHash.failure } : {}),
+        ...(Result.isFailure(sourceProtocolHashes) ? { cause: sourceProtocolHashes.failure } : {}),
       }),
     )
   }
@@ -181,7 +194,7 @@ const initializeObserveAuthority = (
 
 export const makeObserveAutonomousCycleStartup =
   (
-    input: ObserveAutonomousCycleInput,
+    input: ObserveAutonomousCycleInput & { readonly brokerEnvironment: BrokerEnvironment },
   ): AutonomousCycleDriverStartup<RecoveryFirstCycleDriver, AuthorityGenerationStore, RecoveryFirstRuntime> =>
   (startup) =>
     Effect.gen(function* () {

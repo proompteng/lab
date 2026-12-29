@@ -15,6 +15,7 @@ import { JevResearchPolicy } from '../jev/acceptance'
 import { NonNegativeIntegerSchema, UnsignedMicrosSchema } from '../schemas'
 import type { ReplayInferenceCall } from './inference-timing'
 import { researchStrategyInferenceModels, type ResearchStrategyBinding } from '../system-assessment/strategy-binding'
+import { compareCodePoint } from '../compare'
 
 /** Retain the registered provider schedule, including adjacent periods and no-call intervals. */
 export const registeredReplayInferenceTariff = (
@@ -63,7 +64,7 @@ const replayInferenceTariff = (
         .filter(({ rate }) =>
           requiredModels.some(({ provider, model }) => rate.provider === provider && rate.model === model),
         )
-        .toSorted((a, b) => a.rateHash.localeCompare(b.rateHash))
+        .toSorted((a, b) => compareCodePoint(a.rateHash, b.rateHash))
         .map(({ rate }) => rate),
     }
   })

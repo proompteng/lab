@@ -576,12 +576,16 @@ export const verifyAttemptStopProof = async (
     const hasUnknownContainer = statuses.some(
       (entry) => asString(readNested(entry, ['state', 'terminated', 'reason'])) === 'ContainerStatusUnknown',
     )
+    const podConditions = readNested(pod, ['status', 'conditions'])
+    const sandboxStillReady =
+      Array.isArray(podConditions) &&
+      podConditions.some((raw) => {
+        const condition = asRecord(raw)
+        return asString(condition?.type) === 'PodReadyToStartContainers' && asString(condition?.status) === 'True'
+      })
+    const isTerminalPhase = phase === 'Failed' || phase === 'Succeeded'
 
-    if (
-      phase === 'Unknown' ||
-      hasUnknownContainer ||
-      (podReason === 'NodeLost' && phase !== 'Failed' && phase !== 'Succeeded')
-    ) {
+    if (phase === 'Unknown' || hasUnknownContainer || (podReason === 'NodeLost' && !isTerminalPhase)) {
       return {
         status: 'unproven',
         reason: 'StopProofUnavailable',
@@ -589,7 +593,7 @@ export const verifyAttemptStopProof = async (
       }
     }
 
-    if (deleting || hasRunningContainer || (phase !== 'Failed' && phase !== 'Succeeded')) {
+    if (hasRunningContainer || !isTerminalPhase || (deleting && sandboxStillReady)) {
       activePods.push(name)
     }
   }

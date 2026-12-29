@@ -11,8 +11,15 @@ import { strictParseOptions } from '../../schemas'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
-import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../../hash'
-import { freezeEvidence } from '../../immutable-evidence'
+import {
+  canonicalCollectionHashesV1Result,
+  canonicalHashV1Result,
+  canonicalJsonEqualV1,
+  canonicalJsonV1Result,
+  sha256,
+} from '../../hash'
+import { freezeEvidence, isFrozenEvidence } from '../../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../../internal-brand'
 import type {
   IntradayMarketSnapshot,
   IntradayRecordIdentity,
@@ -27,11 +34,23 @@ import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
 import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
 import { selectStreamingInputs } from './inputs'
+import {
+  buildHftOfiGateCandidate,
+  evaluateHftOfiGateFromBuckets,
+  readHftOfiSymbolBuckets,
+  selectTrailingCompleted5sTradeRange,
+  type HftOfiGateEvaluationInput,
+  type HftOfiSymbolBuckets,
+  type ReadHftOfiBucketsOptions,
+} from './hft-ofi-buckets'
+import type { HftOfiGateCandidate, HftOfiGateDecision, HftOfiGatePolicy } from '../../jev/hft-ofi-gate'
+import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
 import { InputReadinessReason } from '../intraday/input-readiness'
 import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
 import { isContinuousMarket } from '../../market-hours'
 import { StrategySnapshotManifestSchema } from './manifest-schema'
+import { compareCodePoint } from '../../compare'
 
 export interface StreamingRecordReceipt {
   readonly sourceTopic: string
@@ -90,15 +109,75 @@ export type SimulatedVerifiedMarketSnapshot = SimulatedMarketSnapshot & {
 export type StrategyMarketSnapshot = StreamingMarketSnapshot | SimulatedMarketSnapshot
 export type VerifiedStrategyMarketSnapshot = StreamingVerifiedMarketSnapshot | SimulatedVerifiedMarketSnapshot
 
-const ownedSnapshots = new WeakSet<StrategyMarketSnapshot>()
+const ownedSnapshotFlag = createInternalFlag('bayn.marketData.ownedSnapshot')
+const streamingSnapshotHftOfiBucketsSlot = createInternalSlot<Readonly<Record<string, HftOfiSymbolBuckets>>>(
+  'bayn.marketData.streamingSnapshotHftOfiBuckets',
+)
+const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<Record<string, Trailing5sTradeBucket>>>(
+  'bayn.marketData.streamingSnapshotTrailing5sTradeBuckets',
+)
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
-  ownedSnapshots.has(snapshot)
+  ownedSnapshotFlag.has(snapshot)
+
+/** Read side-channel completed 5s CKS OFI & trade buckets captured with a live streaming snapshot. */
+export const hftOfiBucketsForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, HftOfiSymbolBuckets>> | undefined => streamingSnapshotHftOfiBucketsSlot.get(snapshot)
+
+/**
+ * Read side-channel completed 5s trade OHLC range buckets captured before streaming latest-trade
+ * compaction. Never alters the snapshot manifest or content hashes.
+ */
+export const trailing5sTradeBucketsForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, Trailing5sTradeBucket>> | undefined =>
+  streamingSnapshotTrailing5sTradeBucketsSlot.get(snapshot)
+
+// Replay must not mutate a shared snapshot or grant live snapshot ownership.
+export const replayWithTrailing5sTradeBuckets = (
+  snapshot: StrategyMarketSnapshot,
+  buckets: Readonly<Record<string, Trailing5sTradeBucket>>,
+): StrategyMarketSnapshot => {
+  const replay = { ...snapshot }
+  streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, buckets)
+  return Object.freeze(replay)
+}
+
+const computeTrailing5sTradeBuckets = (
+  state: Pick<StreamingProjection, 'hftOfi'>,
+  request: IntradaySnapshotQuery,
+): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => {
+  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return undefined
+  const targetSymbols = [...new Set(request.candidateSymbols ?? request.universe)].sort()
+  if (targetSymbols.length === 0) return undefined
+  const observedAtMs = Date.parse(request.observedAt)
+  const rangeBySymbol: Record<string, Trailing5sTradeBucket> = {}
+  let hasAny = false
+  for (const symbol of targetSymbols) {
+    const range = selectTrailingCompleted5sTradeRange(state.hftOfi, symbol, request.observedAt, {
+      observedAtMs,
+      bucketDurationMs: 5_000,
+      maximumAgeMs: 30_000,
+    })
+    if (range !== undefined) {
+      rangeBySymbol[symbol] = Object.freeze(range)
+      hasAny = true
+    }
+  }
+  return hasAny ? Object.freeze(rangeBySymbol) : undefined
+}
 
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
 const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
 
-const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(snapshot: A) =>
+const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
+  snapshot: A,
+  attachments?: {
+    readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
+    readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+  },
+) =>
   Result.gen(function* () {
     // The manifest has already passed canonical hashing and been cloned. An unchanged
     // decode proves no fields were stripped; use the strict decoder for mismatch diagnostics.
@@ -110,9 +189,14 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(snapshot: A) =>
       if (!canonicalJsonEqualV1(strict, snapshot.manifest))
         return yield* Result.fail(failure('watermark', 'Market snapshot manifest differs from its retained encoding'))
     }
-    const owned = freezeEvidence(snapshot)
-    ownedSnapshots.add(owned)
-    return owned
+    ownedSnapshotFlag.mark(snapshot)
+    if (attachments?.hftOfiBuckets !== undefined) {
+      streamingSnapshotHftOfiBucketsSlot.attach(snapshot, attachments.hftOfiBuckets)
+    }
+    if (attachments?.trailing5sTradeBuckets !== undefined) {
+      streamingSnapshotTrailing5sTradeBucketsSlot.attach(snapshot, attachments.trailing5sTradeBuckets)
+    }
+    return freezeEvidence(snapshot)
   })
 
 const failure = (reason: IntradaySnapshotFailure['reason'], message: string, cause?: unknown) =>
@@ -135,28 +219,22 @@ const hashEncoded = (body: string) =>
       }),
   })
 
-const hashRecords = (records: readonly IntradayRecordIdentity[], encoded: Map<IntradayRecordIdentity, string>) =>
-  Result.gen(function* () {
-    const bodies: string[] = []
-    for (const [index, record] of records.entries()) {
-      const body = yield* canonicalJsonV1Result(record).pipe(
-        Result.mapError((cause) =>
-          failure('hash', 'Streaming input is not canonical', { ...cause, path: `$[${index}]${cause.path.slice(1)}` }),
-        ),
-      )
-      encoded.set(record, body)
-      bodies.push(body)
-    }
-    return yield* hashEncoded(`[${bodies.join(',')}]`)
-  })
+const hashRecords = (records: readonly IntradayRecordIdentity[], hashes: Map<IntradayRecordIdentity, string>) =>
+  canonicalCollectionHashesV1Result(records).pipe(
+    Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
+    Result.map(({ collectionHash, itemHashes }) => {
+      for (const [record, digest] of itemHashes) hashes.set(record, digest)
+      return collectionHash
+    }),
+  )
 
 const recordReceipt = (
   entry: ObservedMarketValue<IntradayRecordIdentity>,
-  encoded: ReadonlyMap<IntradayRecordIdentity, string>,
+  hashes: ReadonlyMap<IntradayRecordIdentity, string>,
 ) => {
-  const body = encoded.get(entry.value)
+  const known = hashes.get(entry.value)
   return Result.map(
-    body === undefined ? hash(entry.value) : hashEncoded(body),
+    known === undefined ? hash(entry.value) : Result.succeed(known),
     (contentHash): StreamingRecordReceipt => ({
       sourceTopic: entry.value.sourceTopic,
       sourcePartition: entry.value.sourcePartition,
@@ -167,6 +245,9 @@ const recordReceipt = (
     }),
   )
 }
+
+const isolateRecord = <A extends IntradayRecordIdentity>(record: A): A =>
+  isFrozenEvidence(record) ? record : freezeEvidence({ ...record })
 
 const snapshotHashes = (material: object) =>
   Result.gen(function* () {
@@ -231,11 +312,41 @@ export const constructStreamingSnapshot = (
   Result.gen(function* () {
     const { request, sourceBootstrap, sourcePositions } = yield* prepareStreamingSnapshotCut(cut, query)
     const state = cut.projection
-    const snapshot = yield* constructSnapshotMaterial(state, request, sourcePositions, {
+    const snapshot = yield* constructSnapshotMaterial(state, request, structuredClone(sourcePositions), {
       schemaVersion: 'bayn.streaming-market-snapshot.v1',
-      streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: sourceBootstrap },
+      streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: structuredClone(sourceBootstrap) },
     })
-    return yield* ownSnapshot({ ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const })
+    let hftOfiBuckets: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
+    if (
+      request.purpose === undefined &&
+      request.candidateSymbols !== undefined &&
+      request.candidateSymbols.length > 0
+    ) {
+      const observedAtMs = Date.parse(request.observedAt)
+      const bucketsBySymbol: Record<string, HftOfiSymbolBuckets> = {}
+      let hasAnyBucket = false
+      for (const symbol of [...new Set(request.candidateSymbols)].sort()) {
+        const buckets = readStreamingHftOfiBuckets(state, symbol, request.observedAt, {
+          observedAtMs,
+          bucketDurationMs: 5_000,
+        })
+        if (buckets.quoteBuckets.length > 0 || buckets.tradeBuckets.length > 0) {
+          bucketsBySymbol[symbol] = Object.freeze({
+            quoteBuckets: Object.freeze(buckets.quoteBuckets),
+            tradeBuckets: Object.freeze(buckets.tradeBuckets),
+          })
+          hasAnyBucket = true
+        }
+      }
+      if (hasAnyBucket) {
+        hftOfiBuckets = Object.freeze(bucketsBySymbol)
+      }
+    }
+    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    return yield* ownSnapshot(
+      { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
+      { hftOfiBuckets, trailing5sTradeBuckets },
+    )
   })
 
 type SnapshotProvenance =
@@ -345,24 +456,31 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
     }
     const schemaVersion: P['schemaVersion'] = provenance.schemaVersion
     const streaming: P['streaming'] = provenance.streaming
-    // Reuse the collection's canonical row bytes for the per-delivery commitments in this cut.
-    const encodedRecords = new Map<IntradayRecordIdentity, string>()
+    // Reuse the collection's per-record digests for the delivery commitments in this cut.
+    const recordHashes = new Map<IntradayRecordIdentity, string>()
+    const isolatedBars = bars.map(isolateRecord)
+    const isolatedQuotes = quotes.map(isolateRecord)
+    const isolatedTrades = trades.map(isolateRecord)
+    const barHashSource = new Map<IntradayRecordIdentity, IntradayRecordIdentity>()
+    for (let i = 0; i < bars.length; i++) barHashSource.set(bars[i]!, isolatedBars[i]!)
+    for (let i = 0; i < quotes.length; i++) barHashSource.set(quotes[i]!, isolatedQuotes[i]!)
+    for (let i = 0; i < trades.length; i++) barHashSource.set(trades[i]!, isolatedTrades[i]!)
     const material = {
       schemaVersion,
       sessionDate: request.sessionDate,
-      calendar: request.calendar,
+      calendar: structuredClone(request.calendar),
       rangeStartAt: request.rangeStartAt,
       rangeEndAt: request.rangeEndAt,
       observedAt: request.observedAt,
       universeId: request.universeId,
       universeSymbolHash: request.universeSymbolHash,
-      universe: request.universe,
-      symbols,
+      universe: [...request.universe],
+      symbols: [...symbols],
       ...(request.candidateSymbols === undefined
         ? {}
         : {
-            candidateSymbols: request.candidateSymbols,
-            candidateExclusions: [...exclusions.values()].toSorted((a, b) => a.symbol.localeCompare(b.symbol)),
+            candidateSymbols: [...request.candidateSymbols],
+            candidateExclusions: [...exclusions.values()].toSorted((a, b) => compareCodePoint(a.symbol, b.symbol)),
           }),
       ...(request.purpose === undefined ? {} : { purpose: request.purpose }),
       feed: request.feed,
@@ -380,19 +498,19 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       ...(request.benchmarkEvidencePolicy === undefined
         ? {}
         : { benchmarkEvidencePolicy: request.benchmarkEvidencePolicy }),
-      ...(request.benchmarkSymbols === undefined ? {} : { benchmarkSymbols: request.benchmarkSymbols }),
-      barCount: bars.length,
-      quoteCount: quotes.length,
-      tradeCount: trades.length,
-      barsContentHash: yield* hashRecords(bars, encodedRecords),
-      quotesContentHash: yield* hashRecords(quotes, encodedRecords),
-      tradesContentHash: yield* hashRecords(trades, encodedRecords),
-      lineage: yield* lineageOf([...bars, ...quotes, ...trades].toSorted(compareRecords)),
+      ...(request.benchmarkSymbols === undefined ? {} : { benchmarkSymbols: [...request.benchmarkSymbols] }),
+      barCount: isolatedBars.length,
+      quoteCount: isolatedQuotes.length,
+      tradeCount: isolatedTrades.length,
+      barsContentHash: yield* hashRecords(isolatedBars, recordHashes),
+      quotesContentHash: yield* hashRecords(isolatedQuotes, recordHashes),
+      tradesContentHash: yield* hashRecords(isolatedTrades, recordHashes),
+      lineage: yield* lineageOf([...isolatedBars, ...isolatedQuotes, ...isolatedTrades].toSorted(compareRecords)),
       streaming: {
         ...streaming,
         barPublicationPolicy: BarPublicationPolicy.ObservedHistory,
-        ...(technical === undefined ? {} : { technical }),
-        ...(webull === undefined ? {} : { webull }),
+        ...(technical === undefined ? {} : { technical: structuredClone(technical) }),
+        ...(webull === undefined ? {} : { webull: structuredClone(webull) }),
         ...(barPublications.length === 0
           ? {}
           : {
@@ -400,27 +518,36 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
                 barPublications
                   .toSorted((a, b) => a.sequence - b.sequence)
                   .map((entry) =>
-                    Result.all({ row: replayedBarRow(entry.value), receipt: recordReceipt(entry, encodedRecords) }),
+                    Result.all({
+                      row: replayedBarRow(entry.value),
+                      receipt: recordReceipt(
+                        { ...entry, value: barHashSource.get(entry.value) ?? entry.value },
+                        recordHashes,
+                      ),
+                    }),
                   ),
               ),
             }),
         positions,
         sequence: state.sequence,
-        records: (yield* Result.all(entries.map((entry) => recordReceipt(entry, encodedRecords)))).toSorted(
-          (a, b) => a.sequence - b.sequence,
-        ),
-        features:
+        records: (yield* Result.all(
+          entries.map((entry) =>
+            recordReceipt({ ...entry, value: barHashSource.get(entry.value) ?? entry.value }, recordHashes),
+          ),
+        )).toSorted((a, b) => a.sequence - b.sequence),
+        features: structuredClone(
           request.candidateEvidencePolicy !== undefined
             ? featureReceipts
             : featureReceipts.filter((feature) => !excluded.has(feature.value.material.symbol)),
+        ),
       },
     } as const
     const { contentHash, snapshotId } = yield* snapshotHashes(material)
     return Object.freeze({
-      bars: Object.freeze(bars),
-      quotes: Object.freeze(quotes),
-      trades: Object.freeze(trades),
-      latestQuotes: availability.latest,
+      bars: Object.freeze(isolatedBars),
+      quotes: Object.freeze(isolatedQuotes),
+      trades: Object.freeze(isolatedTrades),
+      latestQuotes: structuredClone(availability.latest),
       manifest: Object.freeze({ ...material, contentHash, snapshotId }),
     })
   })
@@ -463,10 +590,41 @@ export const constructSimulatedSnapshot = (
         partition: Number(key.slice(key.lastIndexOf(':') + 1)),
         offset: String(BigInt(offset) + 1n),
       }))
-      .toSorted((a, b) => a.topic.localeCompare(b.topic) || a.partition - b.partition)
+      .toSorted((a, b) => compareCodePoint(a.topic, b.topic) || a.partition - b.partition)
     const snapshot = yield* constructSnapshotMaterial(state, request, positions, {
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
-      streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...provenance },
+      streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
     })
-    return yield* ownSnapshot({ ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const })
+    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    return yield* ownSnapshot(
+      { ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const },
+      { trailing5sTradeBuckets },
+    )
   })
+
+/** Read strictly completed streaming 5s CKS OFI & signed trade buckets without altering snapshot hashes. */
+export const readStreamingHftOfiBuckets = (
+  state: Pick<StreamingProjection, 'hftOfi'>,
+  symbol: string,
+  evaluatedAt: string,
+  options?: ReadHftOfiBucketsOptions,
+): HftOfiSymbolBuckets => readHftOfiSymbolBuckets(state.hftOfi, symbol, evaluatedAt, options)
+
+/** Build a `#17488` `HftOfiGateCandidate` from a live `StreamingProjection`. */
+export const buildHftOfiGateCandidateFromProjection = (
+  state: Pick<StreamingProjection, 'hftOfi'>,
+  input: HftOfiGateEvaluationInput,
+): HftOfiGateCandidate => buildHftOfiGateCandidate(state.hftOfi, input)
+
+/** Build a `#17488` `HftOfiGateCandidate` from a `KafkaProjectionCut`. */
+export const buildHftOfiGateCandidateFromCut = (
+  cut: Pick<KafkaProjectionCut, 'projection'>,
+  input: HftOfiGateEvaluationInput,
+): HftOfiGateCandidate => buildHftOfiGateCandidate(cut.projection.hftOfi, input)
+
+/** Evaluate `#17488` `evaluateHftOfiGate()` directly against a live `KafkaProjectionCut`. */
+export const evaluateStreamingHftOfiGate = (
+  cut: Pick<KafkaProjectionCut, 'projection'>,
+  input: Omit<HftOfiGateEvaluationInput, 'bucketDurationMs'>,
+  policy?: HftOfiGatePolicy,
+): HftOfiGateDecision => evaluateHftOfiGateFromBuckets(cut.projection.hftOfi, input, policy)

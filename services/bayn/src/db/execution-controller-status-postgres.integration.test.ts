@@ -14,13 +14,13 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { config as fixtureConfig } from '../testing/runtime-fixtures'
 import { ExecutionControllerStatusStoreLive } from './execution-controller-status-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { makeCycleStore } from '../cycle/store/postgres'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { candidateObservationFixture } from '../testing/candidate-observation-fixture'
 import { CandidateObservationStoreLive } from './candidate-observation-postgres'
 import { defaultJevProtocolDocument } from '../jev/protocol'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -38,12 +38,7 @@ const makeRuntime = () =>
     ),
   )
 
-const resetDatabase = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
-  yield* postgresMigrations
-})
+const resetDatabase = resetAndMigratePostgresSchema
 
 describePostgres('PostgreSQL execution controller diagnostics', () => {
   let runtime: ReturnType<typeof makeRuntime>

@@ -137,8 +137,7 @@ describe('torghut build-push workflow', () => {
     expect(ciPathPatternIndex('.github/workflows/torghut-build-push.yaml')).toBe(-1)
   })
 
-  it('validates changes to the Torghut CI workflow on pull requests', () => {
-    expect(ciPathPatternIndex('.github/workflows/torghut-ci.yml')).toBeGreaterThan(-1)
+  it('does not run Torghut CI again on workflow-only pushes', () => {
     expect(pushPathPatterns(ciWorkflow)).not.toContain('.github/workflows/torghut-ci.yml')
   })
 
@@ -269,58 +268,6 @@ describe('torghut build-push workflow', () => {
     expect(releaseManifestJobBody).not.toContain('oven-sh/setup-bun')
     expect(releaseManifestJobBody).not.toContain('actions/cache@v4')
     expect(releaseManifestJobBody).not.toContain('bun install')
-  })
-
-  it('authenticates changed-file planner GitHub API calls', () => {
-    const changesJob = ciWorkflow.indexOf('changes:')
-    const tokenEnv = ciWorkflow.indexOf('GH_TOKEN: ${{ github.token }}', changesJob)
-    const authHeader = ciWorkflow.indexOf('-H "Authorization: Bearer ${GH_TOKEN}"', tokenEnv)
-    const prFilesCall = ciWorkflow.indexOf('/pulls/${PR_NUMBER}/files?per_page=100&page=${page}', authHeader)
-    const compareCall = ciWorkflow.indexOf('/compare/${BEFORE_SHA}...${HEAD_SHA}', authHeader)
-
-    expect(changesJob).toBeGreaterThan(-1)
-    expect(tokenEnv).toBeGreaterThan(changesJob)
-    expect(authHeader).toBeGreaterThan(tokenEnv)
-    expect(prFilesCall).toBeGreaterThan(authHeader)
-    expect(compareCall).toBeGreaterThan(authHeader)
-  })
-
-  it('derives pull-request changed files from the merge base to the PR head', () => {
-    const checkoutStep = pullRequestWorkflow.indexOf('name: Check out repository')
-    const fullHistory = pullRequestWorkflow.indexOf('fetch-depth: 0', checkoutStep)
-    const deriveFilesStep = pullRequestWorkflow.indexOf('Derive changed files from Git')
-    const firstParent = pullRequestWorkflow.indexOf("git rev-parse --verify 'HEAD^1'", deriveFilesStep)
-    const secondParent = pullRequestWorkflow.indexOf("git rev-parse --verify 'HEAD^2'", firstParent)
-    const diffCall = pullRequestWorkflow.indexOf(
-      "git diff --merge-base --find-renames --name-only --diff-filter=ACDMRTUXB 'HEAD^1' 'HEAD^2'",
-      secondParent,
-    )
-
-    expect(checkoutStep).toBeGreaterThan(-1)
-    expect(fullHistory).toBeGreaterThan(checkoutStep)
-    expect(deriveFilesStep).toBeGreaterThan(fullHistory)
-    expect(firstParent).toBeGreaterThan(deriveFilesStep)
-    expect(secondParent).toBeGreaterThan(firstParent)
-    expect(diffCall).toBeGreaterThan(secondParent)
-    expect(pullRequestWorkflow).not.toContain('/pulls/${PR_NUMBER}/files')
-    expect(pullRequestWorkflow).not.toContain('check_changed_files:')
-  })
-
-  it('keeps deleted manifests out of kubeconform inputs', () => {
-    const deriveFilesStep = pullRequestWorkflow.indexOf('Derive changed files from Git')
-    const activeManifestFilter = pullRequestWorkflow.indexOf(
-      "git diff --merge-base --find-renames --name-only --diff-filter=ACMRTUXB 'HEAD^1' 'HEAD^2'",
-      deriveFilesStep,
-    )
-    const activeManifestOutput = pullRequestWorkflow.indexOf('changed_manifests=', activeManifestFilter)
-    const manifestValidation = pullRequestWorkflow.indexOf('CHANGED_MANIFESTS_JSON:', activeManifestOutput)
-    const kubeconformInput = pullRequestWorkflow.indexOf('<<< "${CHANGED_MANIFESTS_JSON}"', manifestValidation)
-
-    expect(deriveFilesStep).toBeGreaterThan(-1)
-    expect(activeManifestFilter).toBeGreaterThan(deriveFilesStep)
-    expect(activeManifestOutput).toBeGreaterThan(activeManifestFilter)
-    expect(manifestValidation).toBeGreaterThan(activeManifestOutput)
-    expect(kubeconformInput).toBeGreaterThan(manifestValidation)
   })
 
   it('keeps Convex admin credentials out of pull-request validation', () => {

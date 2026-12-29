@@ -265,7 +265,7 @@ spec:
                   topologyKey: kubernetes.io/hostname
           containers:
             - name: clickhouse
-              image: altinity/clickhouse-server:26.3.60.10002.altinitystable@sha256:53e81c410a22ab052a4d967adc2886b547c91e67370e2d02f5c2ea1177d4d3aa
+              image: altinity/clickhouse-server:26.3.77.10001.altinitystable@sha256:ad9f53d819c739154861f8c5567eceac374e5ebfe1272c7bc7c255928a2f8155
               resources:
                 requests:
                   cpu: 1

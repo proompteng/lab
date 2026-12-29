@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Effect, Result } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import {
   decodeChartSource,
   makeNativeChartEvidence,
   makeRetainedChartEvidenceV1,
+  prewarmNativeChartEvidenceBatch,
   renderNativeCandlesPng,
 } from './chart-evidence'
 
@@ -109,4 +110,46 @@ test('every call validates and hashes the actual source before using rendered by
   bar.low = 200
   expect(Result.isFailure(makeNativeChartEvidence(changed))).toBe(true)
   expect(Result.getOrThrow(makeNativeChartEvidence(source))).toEqual(original)
+})
+
+test('prewarmNativeChartEvidenceBatch matches sync PNG rendering byte-for-byte and skips malformed entries', async () => {
+  const uniqueSources = Array.from({ length: 4 }, (_, index) => ({
+    symbol: `SYM${index}`,
+    windowEndAt: '2026-09-04T14:35:00.000Z',
+    bars: [
+      {
+        minuteBeforeWindowEnd: 3,
+        open: 100 + index,
+        high: 102 + index,
+        low: 99 + index,
+        close: 101 + index,
+        volume: 900 + index * 111,
+      },
+      {
+        minuteBeforeWindowEnd: 2,
+        open: 101 + index,
+        high: 103 + index,
+        low: 100 + index,
+        close: 102 + index,
+        volume: 1200 + index * 97,
+      },
+      {
+        minuteBeforeWindowEnd: 1,
+        open: 102 + index,
+        high: 104 + index,
+        low: 101 + index,
+        close: 103 + index,
+        volume: 1500 + index * 53,
+      },
+    ],
+  }))
+  const malformed = { symbol: 'BAD', windowEndAt: '2026-09-04T14:35:01.000Z', bars: [] }
+  await Effect.runPromise(prewarmNativeChartEvidenceBatch([...uniqueSources, malformed, null]))
+  for (const item of uniqueSources) {
+    const png = renderNativeCandlesPng(item.bars)
+    const evidence = Result.getOrThrow(makeNativeChartEvidence(item))
+    expect(evidence.pngHash).toBe(sha256(png))
+    expect(evidence.image).toBe(`data:image/png;base64,${png.toString('base64')}`)
+  }
+  expect(Result.isFailure(makeNativeChartEvidence(malformed))).toBe(true)
 })

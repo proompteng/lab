@@ -1,4 +1,4 @@
-_config_version: 46
+_config_version: 59
 
 dashboard:
   public_url: https://hermes.ide-newton.ts.net
@@ -242,6 +242,9 @@ delegation:
 
 stt:
   enabled: false
+
+voice:
+  voice_chat_mode: chained
 
 cron:
   allow_agent_scheduling: false

@@ -193,13 +193,17 @@ const calendarMaterial = (
   providerSessions: calendar.providerSessions,
 })
 
-const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, IntradaySnapshotFailure> => {
-  const { calendar } = request
+const verifiedCalendarHashes = new WeakMap<IntradaySnapshotQuery['calendar'], string>()
+
+const validateCalendar = (
+  request: IntradaySnapshotQuery,
+): Result.Result<IntradaySnapshotQuery['calendar'], IntradaySnapshotFailure> => {
+  let { calendar } = request
   if (isContinuousMarket(calendar)) {
     return request.feed === 'us' &&
       calendar.source === continuousMarketHours.source &&
       calendar.schedule === continuousMarketHours.schedule
-      ? Result.succeed(undefined)
+      ? Result.succeed(Object.freeze({ ...calendar }))
       : Result.fail(
           failure('request', 'continuous market hours require the crypto feed and observation accounting date'),
         )
@@ -222,8 +226,26 @@ const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, I
       failure('request', 'intraday calendar observation is not canonically hashable', undefined, expectedHash.failure),
     )
   }
-  if (expectedHash.success !== calendar.normalizedResponseHash || !marketHoursAreCanonical(calendar)) {
+  if (
+    expectedHash.success !== calendar.normalizedResponseHash ||
+    !Array.isArray(calendar.sessions) ||
+    !Array.isArray(calendar.providerSessions)
+  ) {
     return Result.fail(failure('request', 'intraday calendar observation hash does not match its normalized content'))
+  }
+  if (verifiedCalendarHashes.get(calendar) !== expectedHash.success) {
+    calendar = Object.freeze({
+      ...calendar,
+      requestedRange: Object.freeze({ ...calendar.requestedRange }),
+      sessions: Object.freeze(Array.from(calendar.sessions, (session) => Object.freeze({ ...session }))),
+      providerSessions: Object.freeze(
+        Array.from(calendar.providerSessions, (session) => Object.freeze({ ...session })),
+      ),
+    })
+    if (calendar.normalizedResponseHash !== expectedHash.success || !marketHoursAreCanonical(calendar)) {
+      return Result.fail(failure('request', 'intraday calendar observation hash does not match its normalized content'))
+    }
+    verifiedCalendarHashes.set(calendar, expectedHash.success)
   }
   let previousDate: string | undefined
   for (const session of calendar.sessions) {
@@ -250,19 +272,12 @@ const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, I
   if (request.rangeStartAt < session.openAt || request.rangeEndAt > session.closeAt) {
     return Result.fail(failure('request', 'intraday range must remain within the bound regular exchange session'))
   }
-  return Result.succeed(undefined)
+  return Result.succeed(calendar)
 }
 
-const freezeCalendar = (calendar: IntradaySnapshotQuery['calendar']): IntradaySnapshotQuery['calendar'] =>
-  isContinuousMarket(calendar)
-    ? Object.freeze({ ...calendar })
-    : Object.freeze({
-        ...calendar,
-        requestedRange: Object.freeze({ ...calendar.requestedRange }),
-        sessions: Object.freeze(calendar.sessions.map((session) => Object.freeze({ ...session }))),
-      })
-
-const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Result<T, IntradaySnapshotFailure> => {
+const validateQuery = (
+  request: IntradaySnapshotQuery,
+): Result.Result<IntradaySnapshotQuery['calendar'], IntradaySnapshotFailure> => {
   const start = epoch(request.rangeStartAt)
   const end = epoch(request.rangeEndAt)
   const observed = epoch(request.observedAt)
@@ -283,7 +298,9 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
       ? marketHistoryMinutes[MarketKind.Crypto]
       : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion
         ? 45
-        : request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
+        : request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars ||
+            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
           ? equitySessionHistoryMinutes
           : marketHistoryMinutes[MarketKind.Equity]
   const duration = end - start
@@ -358,12 +375,26 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   )
     return Result.fail(failure('request', 'protection excursion requires one current IEX symbol'))
   if (
+    request.allowSparseExcursionBars !== undefined &&
+    (request.allowSparseExcursionBars !== true || request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion)
+  )
+    return Result.fail(failure('request', 'sparse excursion bars require a protection excursion query'))
+  if (
     request.purpose === IntradaySnapshotPurpose.PositionCheckpoint &&
     (request.feed !== 'iex' ||
       requestedSymbols.length !== 1 ||
       epoch(request.rangeEndAt) - epoch(request.rangeStartAt) !== minuteMs)
   )
     return Result.fail(failure('request', 'position checkpoint requires one completed IEX minute and symbol'))
+  if (
+    request.purpose === IntradaySnapshotPurpose.BreadthRegime &&
+    (request.feed !== 'iex' ||
+      requestedSymbols.length === 0 ||
+      observed < end ||
+      request.candidateEvidencePolicy !== undefined ||
+      request.benchmarkEvidencePolicy !== undefined)
+  )
+    return Result.fail(failure('request', 'breadth regime requires completed IEX bars without candidate policies'))
   if (
     request.candidateEvidencePolicy !== undefined &&
     (!Object.values(IntradayCandidateEvidencePolicy).includes(request.candidateEvidencePolicy) ||
@@ -431,27 +462,21 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   if (request.delayClass !== expectedDelayClass) {
     return Result.fail(failure('request', 'intraday feed and delay class do not match'))
   }
-  const calendar = validateCalendar(request)
-  if (Result.isFailure(calendar)) return Result.fail(calendar.failure)
-  return Result.succeed(request)
+  return validateCalendar(request)
 }
 
 export const verifyIntradaySnapshotQuery = (
   query: IntradaySnapshotQuery,
 ): Result.Result<IntradaySnapshotQuery, IntradaySnapshotFailure> =>
-  Result.map(validateQuery(query), (verified) =>
+  Result.map(validateQuery(query), (calendar) =>
     Object.freeze({
-      ...verified,
-      calendar: freezeCalendar(verified.calendar),
-      universe: Object.freeze([...verified.universe]),
-      ...(verified.symbols === undefined ? {} : { symbols: Object.freeze([...verified.symbols]) }),
-      ...(verified.candidateSymbols === undefined
-        ? {}
-        : { candidateSymbols: Object.freeze([...verified.candidateSymbols]) }),
-      ...(verified.benchmarkSymbols === undefined
-        ? {}
-        : { benchmarkSymbols: Object.freeze([...verified.benchmarkSymbols]) }),
-      sourceTopics: Object.freeze({ ...verified.sourceTopics }),
+      ...query,
+      calendar,
+      universe: Object.freeze([...query.universe]),
+      ...(query.symbols === undefined ? {} : { symbols: Object.freeze([...query.symbols]) }),
+      ...(query.candidateSymbols === undefined ? {} : { candidateSymbols: Object.freeze([...query.candidateSymbols]) }),
+      ...(query.benchmarkSymbols === undefined ? {} : { benchmarkSymbols: Object.freeze([...query.benchmarkSymbols]) }),
+      sourceTopics: Object.freeze({ ...query.sourceTopics }),
     }),
   )
 
@@ -535,11 +560,11 @@ export const verifyIntradaySnapshotRequest = (
   request: IntradaySnapshotRequest,
 ): Result.Result<IntradaySnapshotRequest, IntradaySnapshotFailure> =>
   Result.gen(function* () {
-    yield* validateQuery(request)
+    const calendar = yield* validateQuery(request)
     yield* validateWatermarks(request, request.archiveWatermarks)
     return Object.freeze({
       ...request,
-      calendar: freezeCalendar(request.calendar),
+      calendar,
       universe: Object.freeze([...request.universe]),
       ...(request.symbols === undefined ? {} : { symbols: Object.freeze([...request.symbols]) }),
       ...(request.candidateSymbols === undefined
@@ -977,7 +1002,12 @@ export const latestQuotes = (
   const minimumDelay = millisecondsAsNanos(expectedDelayMs) - BigInt(clockSkewMs) * 1_000_000n
   const maximumDelay = millisecondsAsNanos(expectedDelayMs + request.maximumQuoteAgeMs + clockSkewMs)
   for (const symbol of intradaySnapshotSymbols(request)) {
-    if (usesCompletedBarBenchmark(request, symbol) || usesOptionalSpyBars(request, symbol)) continue
+    if (
+      request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+      usesCompletedBarBenchmark(request, symbol) ||
+      usesOptionalSpyBars(request, symbol)
+    )
+      continue
     const quote = latest[symbol]
     const trade = latestTrades[symbol]
     const quoteAge = quote === undefined ? undefined : intradayAgeNanos(request.observedAt, quote.eventAt)

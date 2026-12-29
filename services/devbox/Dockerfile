@@ -44,13 +44,19 @@ RUN --mount=type=secret,id=nix-config,required=true \
     NIX_REMOTE=local nix develop /opt/lab-toolchain --command toolchain-doctor && \
     NIX_REMOTE=local nix-store --dump-db > /opt/devbox/nix-registration && \
     rm -rf /root/.bun/install/cache /root/.npm /var/lib/apt/lists/*
-ARG CODEX_VERSION=0.177.3
+ARG CODEX_VERSION=0.179.0
 ARG CODEX_INSTALLER_SHA256=a1b306ce2341477eb7d1394055936020e2e1e2889ef02381b2265b57b37b991d
 RUN curl --fail --location --retry 3 "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/install.sh" -o /tmp/codex-install.sh && \
     printf '%s  %s\n' "${CODEX_INSTALLER_SHA256}" /tmp/codex-install.sh | sha256sum -c - && \
     runuser -u codex -- env CODEX_NON_INTERACTIVE=1 sh /tmp/codex-install.sh --release "${CODEX_VERSION}" && \
     rm /tmp/codex-install.sh
 COPY services/devbox /opt/lab-seed/services/devbox
+RUN runuser -u codex -- env HOME=/home/codex python3 services/devbox/workstation/install.py && \
+    check_home="$(mktemp -d)" && \
+    cp -a /home/codex/.codex/{config.toml,skills} "$check_home/" && \
+    chown codex:codex "$check_home" && \
+    runuser -u codex -- env HOME="$check_home" CODEX_HOME="$check_home" PATH="$PATH" /home/codex/.local/bin/pstack-doctor && \
+    rm -r "$check_home"
 COPY --chmod=0755 services/devbox/boot.sh /usr/local/bin/devbox-boot
 COPY --chmod=0755 services/devbox/seed-home.sh /usr/local/bin/devbox-seed-home
 COPY --chmod=0755 services/devbox/seed-nix.sh /usr/local/bin/devbox-seed-nix

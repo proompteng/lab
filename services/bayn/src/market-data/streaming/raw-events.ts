@@ -12,6 +12,7 @@ import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/mode
 import { nativePayloadCanonicalJson } from '../native-json'
 import { instrumentMarket, MarketKind } from '../../instruments'
 import { Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema } from '../../schemas'
+import { parseUtcMillis } from '../../time'
 
 export enum RawMarketEventKind {
   Bar = 'bar',
@@ -189,10 +190,12 @@ export const decodeRawMarketRecord = (
     const eventAt = yield* canonicalRawTimestamp(envelope.eventTs)
     const ingestedAt =
       envelope.ingestTs === envelope.eventTs ? eventAt : yield* canonicalRawTimestamp(envelope.ingestTs)
+    const ingestedAtMs = parseUtcMillis(ingestedAt)
     if (
       record.timestampMs !== undefined &&
       (!Number.isSafeInteger(record.timestampMs) ||
-        Math.abs(record.timestampMs - Date.parse(ingestedAt)) > kafkaProducerClockSkewAllowanceMs)
+        ingestedAtMs === undefined ||
+        Math.abs(record.timestampMs - ingestedAtMs) > kafkaProducerClockSkewAllowanceMs)
     )
       return yield* Result.fail(fail('Kafka timestamp violates the producer clock contract'))
     if (crypto) {

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RESOURCE_MAP } from '../server/kube-types'
 import { __private, renderAgentsPrometheusMetrics } from '../server/metrics'
 import { createColabRuntimeReaper, expireBaynColabLeases } from './expiry'
-import { ownerPrefix } from './policy'
+import { colabCaller, ownerPrefix } from './policy'
 
 const expired = 'runtimes/run-1234567890ab-bayn-exp-1795910400-9876543210aabbcc'
 const now = 1795910500_000
@@ -62,6 +62,23 @@ describe('Colab lease expiry', () => {
     const deletions = () => callTool.mock.calls.filter(([name]) => name === 'delete_runtime').map(([, args]) => args)
     return { ...reaper, get, callTool, deletions }
   }
+
+  it('keeps a running research pod and reaps its own runtimes after replacement', async () => {
+    const dashboard = {
+      namespace: 'openresearch',
+      serviceAccount: 'openresearch-colab',
+      podName: 'dashboard',
+      podUid: 'original',
+    } as const
+    const name = 'runtimes/' + ownerPrefix(colabCaller(dashboard)) + 'trial'
+    const { rememberOwner, sweep, get, deletions } = fixture([{ name }])
+    rememberOwner(dashboard, now)
+    expect(await sweep(signal, now)).toBe(0)
+    expect(get).toHaveBeenCalledWith('pod', 'dashboard', 'openresearch')
+    get.mockResolvedValueOnce({ metadata: { uid: 'new' }, status: { phase: 'Running' } })
+    expect(await sweep(signal, now)).toBe(1)
+    expect(deletions()).toEqual([{ name, allowMissing: true }])
+  })
 
   it.each(['Succeeded', 'Failed', 'Cancelled'])('reclaims only runtimes of the verified %s owner', async (phase) => {
     const { sweep, get, deletions } = fixture(

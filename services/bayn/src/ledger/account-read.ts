@@ -73,6 +73,6 @@ export const readAccountLedger = (client: TigerBeetleRequestClient, plan: Ledger
         client.request('verify-account-transfers', (active) => active.queryTransfers(filter)),
       ),
     },
-    { concurrency: 'unbounded' },
+    { concurrency: 2 },
   )
 }

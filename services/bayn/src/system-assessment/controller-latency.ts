@@ -8,6 +8,7 @@ import type { ScheduledEvaluation } from './policy'
 import { ObligationClass } from './reliability'
 import { registeredSchedule } from './schedule'
 import type { SystemSourceCut } from './source-cut'
+import { compareCodePoint } from '../compare'
 
 /** Nearest-rank empirical p95, kept distinct from the frozen bootstrap's percentile estimator. */
 export const nearestRank95 = (values: readonly number[]): number | null => {
@@ -175,7 +176,7 @@ export const measureControllerLatency = (
       observedWindowCount: covered.size,
       unobservedWindows,
       samples: samples.toSorted(
-        (a, b) => a.issuedAt.localeCompare(b.issuedAt) || a.receiptHash.localeCompare(b.receiptHash),
+        (a, b) => compareCodePoint(a.issuedAt, b.issuedAt) || compareCodePoint(a.receiptHash, b.receiptHash),
       ),
       missing,
       violations,

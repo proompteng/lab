@@ -186,6 +186,7 @@ def validate(pack_path, inputs, cuda):
     verify_bootstrap(gpu["bootstrap"], len(dates))
     verify_target_audit(gpu)
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = paths["daily_turnover"]
         family, pooled = paths["family"], paths["phase_pooled_family"]
         expected = (len(ARMS), len(COSTS), len(dates))
         phase_shape = (len(PHASE_BOOKS), len(SEEDS) + 1, len(COSTS))
@@ -228,11 +229,11 @@ def validate(pack_path, inputs, cuda):
                 actual is None or value is None or not math.isclose(actual, value, rel_tol=1e-9, abs_tol=1e-11)
             ):
                 raise ValueError(f"CUDA and canonical next-open returns disagree at {bp} bp: {key}")
-    return gpu, canonical, panel, family, pooled
+    return gpu, canonical, panel, family, pooled, daily_turnover
 
 
 def evaluate(pack, inputs, cuda, registered, output):
-    gpu, canonical, panel, family, pooled = validate(pack, inputs, cuda)
+    gpu, canonical, panel, family, pooled, daily_turnover = validate(pack, inputs, cuda)
     study = formal_replays(
         panel,
         family[:, 0],
@@ -241,6 +242,7 @@ def evaluate(pack, inputs, cuda, registered, output):
         output,
         gpu["binding"],
         study=ALPHA46,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=[

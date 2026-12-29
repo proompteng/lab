@@ -14,6 +14,7 @@ import numpy as np
 
 from bayn_research.experiments import alpha33_supply_chain_leadlag_gpu as model
 from bayn_research.experiments import alpha33_workload as work
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha33 import REGISTRATION, ROOT, read_registration, write_json
 from bayn_research.playground.dev_pack import sha256_file
 from bayn_research.validation.portfolio import OpeningReplay
@@ -39,9 +40,7 @@ def checked_output(result: subprocess.CompletedProcess, filename: Path) -> dict:
     return json.loads(result.stdout)
 
 
-def recursive(
-    registration: dict, canonical: dict, returns_at_zero_bps: np.ndarray, base: np.ndarray, output: Path
-) -> dict:
+def recursive(registration: dict, canonical: dict, family: work.Replay, base: np.ndarray, output: Path) -> dict:
     formal = registration["formal"]
     cohort = formal["cohort"]
     registry_path = output / "registry.json"
@@ -90,8 +89,7 @@ def recursive(
         "manifest": birth,
         "registeredCohort": cohort,
         # The recursive model imposes its own costs. Zero-bp replay still includes actual short borrow.
-        "candidateReturns": returns_at_zero_bps[work.PRIMARY_INDEX].tolist(),
-        "familyReturnMatrix": returns_at_zero_bps.tolist(),
+        **discovery_paths(family.returns[0], family.turnover[0], work.PRIMARY_INDEX),
         "incumbentSleeveReturns": base.T.tolist(),
         "incumbentPortfolioReturns": base.mean(axis=1).tolist(),
         "totalTrialsEvaluated": len(work.TRIAL_IDS),
@@ -284,7 +282,7 @@ def execute(equities: Path, canonical_path: Path, output: Path) -> dict:
     path_sha = hashlib.sha256(weights.tobytes() + mask.tobytes()).hexdigest()
     if path_sha != prereg["trial_path_sha256"][model.PRIMARY]:
         raise ValueError("formal input failed to reproduce the canonical target path")
-    formal = recursive(registration, canonical, family.returns[0], base, output)
+    formal = recursive(registration, canonical, family, base, output)
     selected = family.returns[1, work.PRIMARY_INDEX]
     if abs((work.annualized_sharpe(selected) or 0) - canonical["cost_surface"]["5"]["sharpe"]) > 1e-12:
         raise ValueError("formal shadow inputs disagree with canonical net 5 bp path")

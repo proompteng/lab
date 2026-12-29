@@ -1,6 +1,6 @@
-import { expect, test } from 'bun:test'
+import { afterAll, expect, test } from 'bun:test'
 import { once } from 'node:events'
-import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -58,7 +58,7 @@ import {
 } from '../intraday-replay/broker-checkpoint'
 import { replayArrivalQuote } from '../intraday-replay/broker-execution-evidence'
 import { replayFeeActivity } from '../intraday-replay/broker-fees'
-import { controlBindingFixture } from '../intraday-replay/control-binding.test-support'
+import { controlBindingFixture as rawControlBindingFixture } from '../intraday-replay/control-binding.test-support'
 import { type EquityExecutionTape, readEquityExecutionTape } from '../intraday-replay/equity-execution-tape'
 import { equityExecutionTapeFixture } from '../intraday-replay/equity-execution-tape.test-support'
 import { ReplayInferenceCallSchema, type ReplayInferenceCall } from '../intraday-replay/inference-timing'
@@ -93,7 +93,7 @@ import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs
 import { BrokerMode, StateSchema } from '../risk'
 import { strictParseOptions } from '../schemas'
 import { constructExecutionDecision } from '../shadow-decision'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import {
   intradaySnapshotReferencePricesSchemaVersion,
@@ -133,6 +133,37 @@ const policies = [Candidate, Incumbent, SizeOnly] as const
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const assessSizingResearch = (...args: Parameters<typeof assess<never>>) =>
   Effect.runSync(Effect.result(assess(...args)))
+
+let cachedControlBindingFixture: ReturnType<typeof rawControlBindingFixture> | undefined
+const controlBindingFixture = () => (cachedControlBindingFixture ??= rawControlBindingFixture())
+
+let sharedAssessmentBuildDir: string | undefined
+let sharedAssessmentCliPath: Promise<string> | undefined
+const getSharedAssessmentCliPath = (): Promise<string> => {
+  sharedAssessmentCliPath ??= (async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bayn-sizing-cli-build-'))
+    sharedAssessmentBuildDir = dir
+    const built = await Bun.build({
+      entrypoints: [join(import.meta.dir, '../system-assessment-command.ts')],
+      target: 'node',
+      format: 'esm',
+      outdir: dir,
+      naming: 'assessment.mjs',
+      external: ['tigerbeetle-node', '@platformatic/kafka'],
+    })
+    if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
+    return join(dir, 'assessment.mjs')
+  })()
+  return sharedAssessmentCliPath
+}
+
+afterAll(async () => {
+  if (sharedAssessmentBuildDir !== undefined) {
+    await rm(sharedAssessmentBuildDir, { recursive: true, force: true })
+    sharedAssessmentBuildDir = undefined
+    sharedAssessmentCliPath = undefined
+  }
+})
 
 const fixture = (
   executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape },
@@ -517,14 +548,7 @@ test('the compiled native CLI assesses three registered Jev identities with full
   const directory = await mkdtemp(join(tmpdir(), 'bayn-sizing-assessment-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
-    const built = await Bun.build({
-      entrypoints: [join(import.meta.dir, '../system-assessment-command.ts')],
-      target: 'node',
-      outdir: directory,
-      naming: 'assessment.mjs',
-      external: ['tigerbeetle-node', '@platformatic/kafka'],
-    })
-    if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
+    await copyFile(await getSharedAssessmentCliPath(), join(directory, 'assessment.mjs'))
     const packetPath = join(directory, 'packet.json')
     const packet = JSON.stringify({
       payload,
@@ -992,7 +1016,15 @@ const buildNativeJevBracketExecution = async (
           simulatedStartedAt: decidedAt,
           providerStartedAt: decidedAt,
           providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+          outcome: {
+            status: 'RECEIVED',
+            inference:
+              'visual' in handoff.disposition
+                ? handoff.disposition.visual
+                : (() => {
+                    throw new Error('Expected visual stage')
+                  })(),
+          },
         }),
       )
     }
@@ -1405,14 +1437,7 @@ test('standalone broker fills without native Jev decision authority fail closed,
   const directory = await mkdtemp(join(tmpdir(), 'bayn-sizing-exploit-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
-    const built = await Bun.build({
-      entrypoints: [join(import.meta.dir, '../system-assessment-command.ts')],
-      target: 'node',
-      outdir: directory,
-      naming: 'assessment.mjs',
-      external: ['tigerbeetle-node', '@platformatic/kafka'],
-    })
-    if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
+    await copyFile(await getSharedAssessmentCliPath(), join(directory, 'assessment.mjs'))
     for (const [digest, bytes] of artifacts)
       await writeFile(join(directory, digest), bytes, { flag: 'wx', mode: 0o600 })
     const packetPath = join(directory, 'exploit.json')
@@ -2118,14 +2143,7 @@ test('size-only qualification enforces native Jev order authority, equity tape p
   const directory = await mkdtemp(join(tmpdir(), 'bayn-sizing-provenance-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
-    const built = await Bun.build({
-      entrypoints: [join(import.meta.dir, '../system-assessment-command.ts')],
-      target: 'node',
-      outdir: directory,
-      naming: 'assessment.mjs',
-      external: ['tigerbeetle-node', '@platformatic/kafka'],
-    })
-    if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
+    await copyFile(await getSharedAssessmentCliPath(), join(directory, 'assessment.mjs'))
     for (const [digest, bytes] of artifacts)
       await writeFile(join(directory, digest), bytes, { flag: 'wx', mode: 0o600 })
     const runCli = async (name: string, candidatePayload: typeof payload, runtime: 'bun' | 'node' = 'bun') => {
@@ -2533,7 +2551,15 @@ const buildFreshAnchorEpisodeDecision = async (input: {
           simulatedStartedAt: decidedAt,
           providerStartedAt: decidedAt,
           providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+          outcome: {
+            status: 'RECEIVED',
+            inference:
+              'visual' in handoff.disposition
+                ? handoff.disposition.visual
+                : (() => {
+                    throw new Error('Expected visual stage')
+                  })(),
+          },
         }),
       )
     }
@@ -3680,15 +3706,7 @@ test('same-engine three-arm fresh-anchor candidate verifies real tape-backed sto
   const directory = await mkdtemp(join(tmpdir(), 'bayn-fresh-anchor-cli-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
-    const built = await Bun.build({
-      entrypoints: [join(import.meta.dir, '../system-assessment-command.ts')],
-      outdir: directory,
-      target: 'node',
-      format: 'esm',
-      naming: 'assessment.mjs',
-      external: ['tigerbeetle-node', '@platformatic/kafka'],
-    })
-    if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
+    await copyFile(await getSharedAssessmentCliPath(), join(directory, 'assessment.mjs'))
     for (const [digest, bytes] of setup.artifacts) {
       await writeFile(join(directory, digest), bytes, { flag: 'wx', mode: 0o600 })
     }

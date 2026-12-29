@@ -732,3 +732,81 @@ test('queued advances share one replacement and keep preparation inside pass tim
     }),
   )
 })
+
+test('makeRebindingCycleDriver reflects current.driver.nextDelayMs dynamically across rebinds', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      let rebind = false
+      const driver = yield* makeRebindingCycleDriver(
+        {
+          driver: {
+            ...deadline,
+            nextDelayMs: 30_000,
+            advance: Effect.sync(() => {
+              rebind = true
+              return advanced
+            }),
+          },
+          needsRebind: Effect.sync(() => rebind),
+        },
+        Effect.succeed({
+          driver: {
+            ...deadline,
+            nextDelayMs: 5_000,
+            advance: Effect.succeed(advanced),
+          },
+          needsRebind: Effect.succeed(false),
+        }),
+      )
+      expect(driver.nextDelayMs).toBe(30_000)
+      yield* driver.advance
+      expect(driver.nextDelayMs).toBe(30_000)
+      yield* driver.advance
+      expect(driver.nextDelayMs).toBe(5_000)
+    }),
+  )
+})
+
+test('authority cycle drivers preserve typed OperationalError instead of escalating to Effect.die', async () => {
+  const failure = new OperationalError({
+    component: 'database',
+    operation: 'read-authority',
+    message: 'transient authority read failure',
+    retryable: true,
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const held = yield* makeHeldObserveCycleDriver({
+        authority: heldObserve,
+        riskPolicyStatus: 'Approved',
+        readAuthority: Effect.fail(failure),
+        reconcile: Effect.void,
+        timeoutMs: 30_000,
+        reconciliationIntervalMs: 30_000,
+      })
+      const heldExit = yield* Effect.exit(held.driver.advance)
+      expect(Exit.isFailure(heldExit)).toBe(true)
+      if (Exit.isFailure(heldExit)) {
+        expect(Cause.hasFails(heldExit.cause)).toBe(true)
+        expect(Cause.hasDies(heldExit.cause)).toBe(false)
+      }
+
+      const generation = yield* makeGenerationCycleDriver(
+        {
+          generationHash,
+          mode: 'Mutation',
+          readAuthority: Effect.fail(failure),
+          reconcileWhenHeld: Effect.void,
+          settle: Effect.die('unexpected settle'),
+        },
+        { ...deadline, nextDelayMs: 30_000, advance: Effect.succeed(advanced) },
+      )
+      const genExit = yield* Effect.exit(generation.driver.advance)
+      expect(Exit.isFailure(genExit)).toBe(true)
+      if (Exit.isFailure(genExit)) {
+        expect(Cause.hasFails(genExit.cause)).toBe(true)
+        expect(Cause.hasDies(genExit.cause)).toBe(false)
+      }
+    }),
+  )
+})

@@ -7,6 +7,12 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      base_sha:
+        description: Verified last published Bayn cohort SHA for push-range change detection (empty forces exact-revision validation)
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: bayn-validation-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -14,49 +20,61 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: arc-amd64
     outputs:
       fast: ${{ github.event_name == 'pull_request' && steps.filter.outputs.only_paths == 'true' }}
       full: >-
-        ${{ github.event_name != 'pull_request' ||
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') ||
             (steps.filter.outputs.only_paths != 'true' &&
              (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image)) }}
       ledger: >-
-        ${{ github.event_name != 'pull_request' ||
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') ||
             (steps.filter.outputs.only_paths != 'true' && fromJSON(steps.filter.outputs.affected).full) }}
+      shadow_worker: >-
+        ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')) &&
+            steps.filter.outputs.only_paths != 'true' &&
+            !fromJSON(steps.filter.outputs.affected).full &&
+            !fromJSON(steps.filter.outputs.affected).image &&
+            fromJSON(steps.filter.outputs.affected).shadow_worker }}
       pr_checks: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
-             fromJSON(steps.filter.outputs.affected).contracts)) }}
+             fromJSON(steps.filter.outputs.affected).contracts || fromJSON(steps.filter.outputs.affected).shadow_worker)) }}
       postgres: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
              fromJSON(steps.filter.outputs.affected).postgres)) }}
       archive: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
              fromJSON(steps.filter.outputs.affected).archive)) }}
       formal: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).formal) }}
       gepa: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).gepa) }}
       research: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).research) }}
     steps:
       - uses: actions/checkout@v5
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')
         with:
+          # Diff the full Git history. Only the local action and planner run from disk.
           fetch-depth: 0
-          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/affected-inputs/
+            /packages/scripts/src/ci/
 
       - name: Detect Bayn release inputs
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')
         uses: ./.github/actions/affected-inputs
         with:
+          base-sha: ${{ inputs.base_sha }}
+          dependency-aware-push: 'true'
           only-paths: |
             - 'services/bayn/tools/**'
             - 'docs/bayn/**'
@@ -69,13 +87,13 @@ jobs:
             - '!services/bayn/tools/control/frozen-control-*.ts'
             - '!services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
             - '!services/bayn/tools/jev/*jev-instruction*.ts'
-            - '!services/bayn/tools/macro-*-runner/**'
             - '!services/bayn/tools/multi-account-daily-sleeves/**'
             # Bayn imports this retained acceptance protocol as source.
             - '!docs/bayn/jev-migration-acceptance-v2.json'
           workspaces: |
             full: ['', 'services/bayn']
             image: ['']
+            shadow_worker: ['']
             contracts: ['', 'packages/scripts']
             postgres: ['']
             archive: ['']
@@ -94,6 +112,7 @@ jobs:
               - 'services/bayn/src/**'
               - 'services/bayn/migrations/**'
               - 'services/bayn/tools/**'
+              - '!services/bayn/tools/multi-account-daily-sleeves/**'
               - 'docs/bayn/**'
               - '.github/workflows/bayn-*.yml'
               - '.github/workflows/common-monorepo.yml'
@@ -123,6 +142,10 @@ jobs:
             image:
               # The shared packaging helper is not used by the source/DB ledger shards.
               - 'nix/images/bun-workspace-service.nix'
+            shadow_worker:
+              - 'services/bayn/tools/multi-account-daily-sleeves/**'
+              - '!services/bayn/tools/multi-account-daily-sleeves/**/*.md'
+              - '!services/bayn/tools/multi-account-daily-sleeves/**/*.mdx'
             contracts:
               - 'services/bayn/**/*.md'
               - 'services/bayn/**/*.mdx'
@@ -203,91 +226,29 @@ jobs:
         --parallel=2 --timeout=15000 &&
         python3 -B -m unittest discover -s tools/research/equities
 
-  formal-verification:
+  shadow-worker-tests:
     needs: changes
-    if: needs.changes.outputs.formal == 'true'
-    uses: ./.github/workflows/bayn-formal.yml
-
-  pr-checks:
-    needs: changes
-    if: needs.changes.outputs.pr_checks == 'true'
-    uses: ./.github/workflows/common-monorepo.yml
-    with:
-      bun-version: 1.4.2
-      node-version: 24.11.1
-      install-command: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn --filter @proompteng/scripts
-      lint-command: bunx oxfmt --check services/bayn argocd/applications/bayn argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml
-      oxlint-command: bun run --cwd services/bayn lint:oxlint
-      oxlint-type-command: bun run --cwd services/bayn lint:oxlint:type
-      test-command: bun run --cwd services/bayn tsc && bun test packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
-      build-command: >-
-        bun run --cwd services/bayn build &&
-        bun services/bayn/tools/ci/verify-image-metadata.ts &&
-        bun run --cwd services/bayn build:research &&
-        bash packages/scripts/src/bayn/verify-research-commands.sh
-
-  gepa:
-    needs: changes
-    if: needs.changes.outputs.gepa == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    if: needs.changes.outputs.shadow_worker == 'true'
+    runs-on: arc-amd64
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python -m pip install -r services/bayn/gepa/requirements.txt
-      - run: python -m unittest discover -s services/bayn/gepa -p 'test_*.py' -v
-
-  research:
-    needs: changes
-    if: needs.changes.outputs.research == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v5
+      # Git's low-speed timer cannot bound the whole checkout. Share one retry across shallow validation jobs.
+      - &checkout
+        uses: actions/checkout@v5
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        env: &git-http
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - &retry-checkout
+        name: Retry checkout
+        if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@v5
+        timeout-minutes: 2
+        env: *git-http
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.3
-      - name: Install Bayn formal-discovery dependencies
-        run: >-
-          bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/bayn
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-      - name: Verify historical research fixture bytes
-        run: |
-          archive_revision=$(jq -r '.sourceCommit' services/bayn/research/experiment-archive.json)
-          git fetch --no-tags --depth=1 origin "$archive_revision"
-          bayn_test_root=$(mktemp -d "$RUNNER_TEMP/bayn-research.XXXXXX")
-          git archive "$archive_revision" services/bayn/research/experiments | tar -x -C "$bayn_test_root"
-          bayn_test_experiments="$bayn_test_root/services/bayn/research/experiments"
-          uv run --directory services/bayn/research python -m bayn_research.experiments.archive \
-            --verify-tree --destination "$bayn_test_experiments"
-          echo "BAYN_RESEARCH_EXPERIMENTS_DIR=$bayn_test_experiments" >> "$GITHUB_ENV"
-      - name: Lint and test Bayn ML research package and Colab CPCV engine
-        run: |
-          uv run --directory services/bayn/research --extra dev ruff check .
-          uv run --directory services/bayn/research --extra dev ruff format --check .
-          uv run --directory services/bayn/research --extra dev pytest tests -v
-          uv run --directory services/bayn/research --extra dev pytest ../colab/test_sweep_cpcv_gpu.py -v
-
-  unit-tests:
-    needs: changes
-    if: needs.changes.outputs.full == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          # 1.4.3 fixes callbacks outliving isolated file globals under --parallel.
           bun-version: 1.4.3
       - uses: actions/setup-node@v5
         with:
@@ -296,31 +257,40 @@ jobs:
         run: >-
           bun install --frozen-lockfile --ignore-scripts
           --filter @proompteng/bayn
-      - name: Verify isolated unit shard without broker credentials
+      - name: Verify intraday shadow worker and scorecard tests without broker credentials
         working-directory: services/bayn
         run: >-
           env -u BAYN_ALPACA_ACCOUNT_ID
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
-          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/4 --timeout=15000
-          --timings=tools/ci/ci-unit-timings.json --update-timings
-          --reporter=junit --reporter-outfile=unit-results.xml
-      - name: Retain test durations and results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bayn-unit-${{ matrix.shard }}
-          path: |
-            services/bayn/unit-results.xml
-            services/bayn/tools/ci/ci-unit-timings.json
+          bun test
+          tools/multi-account-daily-sleeves
+          tools/reports/scorecard/opening-observe.test.ts
+          tools/reports/live-profitability/live-profitability-audit-core.test.ts
+          src/forward-performance/v53-ct50-shadow.test.ts
+          src/architecture-dag.test.ts
+          --parallel=2 --timeout=15000
+
+  formal-verification:
+    needs: changes
+    if: needs.changes.outputs.formal == 'true'
+    uses: ./.github/workflows/bayn-formal.yml
 
   market-data-replay:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - session-short
+          - session-late
+          - controller
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -332,169 +302,24 @@ jobs:
           bun install --frozen-lockfile --ignore-scripts
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
+        if: matrix.group == 'controller'
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
-
-  streaming-integration:
-    needs: changes
-    if: needs.changes.outputs.full == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24.11.1
-      - name: Install focused dependencies
-        run: >-
-          bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/bayn
-      - name: Verify required integration result checks
-        run: python3 -m unittest discover -s services/bayn/scripts -p test_verify_integration_results.py -v
-      - name: Verify streaming failure boundaries against disposable services
-        run: timeout 12m bash services/bayn/scripts/test-streaming-integrations.sh
-      - name: Retain required integration results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bayn-streaming-integration
-          path: .artifacts/bayn-streaming-integration/
-
-  postgres-integration:
-    needs: changes
-    if: needs.changes.outputs.postgres == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: bayn
-          POSTGRES_PASSWORD: bayn
-          POSTGRES_DB: bayn_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U bayn -d bayn_test"
-          --health-interval 1s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_test
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - name: Install focused dependencies
-        run: >-
-          bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/bayn
-      - name: Verify isolated PostgreSQL persistence shard
-        env:
-          BAYN_CI_POSTGRES_TIMINGS_PATH: ${{ format('{0}/bayn-postgres-timings.json', runner.temp) }}
-          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
-          bun run --cwd services/bayn test:postgres "$SHARD/4"
-      - name: Record PostgreSQL test file durations
-        uses: actions/upload-artifact@v4
-        with:
-          name: bayn-postgres-timings-${{ matrix.shard }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bayn-postgres-timings.json*
-          if-no-files-found: error
-          retention-days: 7
-
-  archive-integration:
-    needs: changes
-    if: needs.changes.outputs.archive == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    services:
-      clickhouse:
-        image: altinity/clickhouse-server:25.3.6.10034.altinitystable
-        env:
-          CLICKHOUSE_SKIP_USER_SETUP: 1
-        ports:
-          - 8123:8123
-        options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
-          --health-interval 1s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      BAYN_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - name: Install focused dependencies
-        run: >-
-          bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/bayn
-      - name: Bind ClickHouse endpoint to the disposable job service
-        env:
-          CLICKHOUSE_SERVICE_CONTAINER: ${{ job.services.clickhouse.id }}
-        run: |
-          set -euo pipefail
-          guard_token="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
-          docker exec "${CLICKHOUSE_SERVICE_CONTAINER}" clickhouse-client --multiquery --query "
-            CREATE DATABASE bayn_ci_guard;
-            CREATE TABLE bayn_ci_guard.endpoint_identity
-            (
-              token FixedString(32)
-            )
-            ENGINE = Memory;
-            INSERT INTO bayn_ci_guard.endpoint_identity VALUES ('${guard_token}');
-          "
-          echo "BAYN_TEST_CLICKHOUSE_GUARD_TOKEN=${guard_token}" >> "${GITHUB_ENV}"
-      - name: Verify Bayn ClickHouse Date query semantics
-        run: bun test services/bayn/src/market-data.clickhouse.integration.test.ts services/bayn/src/market-data/crypto-archive.integration.test.ts
-      - name: Set up Java 25 for shared Dorvud features
-        uses: actions/setup-java@v5
+      - uses: actions/setup-java@v5
+        if: matrix.group != 'controller'
         with:
           distribution: temurin
-          java-version: 25
+          java-version: 21
           cache: gradle
           cache-dependency-path: |
-            services/dorvud/settings.gradle.kts
-            services/dorvud/build.gradle.kts
-            services/dorvud/gradle/wrapper/gradle-wrapper.properties
-            services/dorvud/platform/build.gradle.kts
-            services/dorvud/technical-analysis/build.gradle.kts
-            services/dorvud/technical-analysis-flink/build.gradle.kts
-      - name: Build the production Dorvud feature jar
-        working-directory: services/dorvud
-        run: ./gradlew :technical-analysis-flink:uberJar
-      - name: Verify production archive JDBC timestamp and crypto payload precision
-        working-directory: services/dorvud
-        env:
-          BAYN_TEST_JDBC_RETAIN_ARCHIVE: 'true'
-        run: |
-          ./gradlew :technical-analysis-flink:test --tests '*ArchiveTimestampPrecisionIntegrationTest' --tests '*CryptoMarketDataClickhouseIntegrationTest' --tests '*CryptoMarketFeatureClickhouseIntegrationTest' || {
-            cat technical-analysis-flink/build/test-results/test/TEST-*ArchiveTimestampPrecisionIntegrationTest.xml
-            cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketDataClickhouseIntegrationTest.xml
-            cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketFeatureClickhouseIntegrationTest.xml
-            exit 1
-          }
-          cat technical-analysis-flink/build/test-results/test/TEST-*ArchiveTimestampPrecisionIntegrationTest.xml
-          cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketDataClickhouseIntegrationTest.xml
-          cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketFeatureClickhouseIntegrationTest.xml
-      - name: Verify Bayn reads the actual JDBC archive fixture
-        run: bun test services/bayn/src/market-data/archive-jdbc-readback.integration.test.ts
-      - name: Verify historical storage and shared feature export
-        env:
-          BAYN_TEST_DORVUD_JAR: ${{ github.workspace }}/services/dorvud/technical-analysis-flink/build/libs/technical-analysis-flink-all.jar
-        run: bun test services/bayn/src/market-data/alpaca-history/history.integration.test.ts
+            services/dorvud/**/*.gradle.kts
+            services/dorvud/gradle/**
+            services/bayn/scripts/replay-market-feed.sh
+      - name: Replay late equities session through Dorvud, Flink and BAYN to a simulated fill
+        if: matrix.group == 'session-late'
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session late
+      - name: Replay open, veto and guard equities sessions through Dorvud, Flink and BAYN
+        if: matrix.group == 'session-short'
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session short
 
   ledger-integration:
     needs: changes
@@ -505,16 +330,16 @@ jobs:
       fail-fast: false
       matrix:
         group:
-          - runtime
-          - backtest
-          - latency-non-trading
-          - latency-momentum-trading
           - frozen-control
-          - inference
+          - latency-momentum-trading
+          - latency-non-trading-and-inference
+          - backtest
+          - runtime
     env:
       BAYN_LEDGER_CONTAINER_PREFIX: bayn-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -640,7 +465,7 @@ jobs:
           pids+=("$!")
           start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb" "$tb_port" "${endpoints_dir}/tb" &
           pids+=("$!")
-          if [[ "$LEDGER_GROUP" == runtime ]]; then
+          if [[ "$LEDGER_GROUP" == runtime || "$LEDGER_GROUP" == latency-non-trading-and-inference ]]; then
             start_postgres "${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second" "$pg_second_port" "${endpoints_dir}/pg-second" &
             pids+=("$!")
             start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second" "$tb_second_port" "${endpoints_dir}/tb-second" &
@@ -655,7 +480,7 @@ jobs:
             echo "BAYN_TEST_TIGERBEETLE_ADDRESS=$(cat "${endpoints_dir}/tb")"
             echo "BAYN_LEDGER_TMPDIR=${ledger_tmpdir}"
           } >> "$GITHUB_ENV"
-          if [[ "$LEDGER_GROUP" == runtime ]]; then
+          if [[ "$LEDGER_GROUP" == runtime || "$LEDGER_GROUP" == latency-non-trading-and-inference ]]; then
             {
               echo "BAYN_TEST_SECOND_POSTGRES_URL=$(cat "${endpoints_dir}/pg-second")"
               echo "BAYN_TEST_SECOND_TIGERBEETLE_ADDRESS=$(cat "${endpoints_dir}/tb-second")"
@@ -678,13 +503,211 @@ jobs:
             "${BAYN_LEDGER_CONTAINER_PREFIX}-tb" "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second" || true
           rm -rf "/dev/shm/${BAYN_LEDGER_CONTAINER_PREFIX}-"* "${RUNNER_TEMP}/${BAYN_LEDGER_CONTAINER_PREFIX}-"* || true
 
+  postgres-integration:
+    needs: changes
+    if: needs.changes.outputs.postgres == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: bayn
+          POSTGRES_PASSWORD: bayn
+          POSTGRES_DB: bayn_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bayn -d bayn_test"
+          --health-interval 1s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_test
+    steps:
+      - *checkout
+      - *retry-checkout
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install focused dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/bayn
+      - name: Verify isolated PostgreSQL persistence shard
+        env:
+          BAYN_CI_POSTGRES_TIMINGS_PATH: ${{ format('{0}/bayn-postgres-timings.json', runner.temp) }}
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
+          bun run --cwd services/bayn test:postgres "$SHARD/3"
+      - name: Record PostgreSQL test file durations
+        uses: actions/upload-artifact@v4
+        with:
+          name: bayn-postgres-timings-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bayn-postgres-timings.json*
+          if-no-files-found: error
+          retention-days: 7
+
+  archive-integration:
+    needs: changes
+    if: needs.changes.outputs.archive == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      clickhouse:
+        image: altinity/clickhouse-server:25.3.6.10034.altinitystable
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: 1
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "clickhouse-client --query 'SELECT 1'"
+          --health-interval 1s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      BAYN_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
+    steps:
+      - *checkout
+      - *retry-checkout
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install focused dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/bayn
+      - name: Bind ClickHouse endpoint to the disposable job service
+        env:
+          CLICKHOUSE_SERVICE_CONTAINER: ${{ job.services.clickhouse.id }}
+        run: |
+          set -euo pipefail
+          guard_token="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+          docker exec "${CLICKHOUSE_SERVICE_CONTAINER}" clickhouse-client --multiquery --query "
+            CREATE DATABASE bayn_ci_guard;
+            CREATE TABLE bayn_ci_guard.endpoint_identity
+            (
+              token FixedString(32)
+            )
+            ENGINE = Memory;
+            INSERT INTO bayn_ci_guard.endpoint_identity VALUES ('${guard_token}');
+          "
+          echo "BAYN_TEST_CLICKHOUSE_GUARD_TOKEN=${guard_token}" >> "${GITHUB_ENV}"
+      - name: Verify Bayn ClickHouse Date query semantics
+        run: bun test services/bayn/src/market-data.clickhouse.integration.test.ts services/bayn/src/market-data/crypto-archive.integration.test.ts
+      - name: Set up Java 25 for shared Dorvud features
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+          cache-dependency-path: |
+            services/dorvud/settings.gradle.kts
+            services/dorvud/build.gradle.kts
+            services/dorvud/gradle/wrapper/gradle-wrapper.properties
+            services/dorvud/platform/build.gradle.kts
+            services/dorvud/technical-analysis/build.gradle.kts
+            services/dorvud/technical-analysis-flink/build.gradle.kts
+      - name: Build the production Dorvud feature jar
+        working-directory: services/dorvud
+        run: ./gradlew :technical-analysis-flink:uberJar
+      - name: Verify production archive JDBC timestamp and crypto payload precision
+        working-directory: services/dorvud
+        env:
+          BAYN_TEST_JDBC_RETAIN_ARCHIVE: 'true'
+        run: |
+          ./gradlew :technical-analysis-flink:test --tests '*ArchiveTimestampPrecisionIntegrationTest' --tests '*CryptoMarketDataClickhouseIntegrationTest' --tests '*CryptoMarketFeatureClickhouseIntegrationTest' || {
+            cat technical-analysis-flink/build/test-results/test/TEST-*ArchiveTimestampPrecisionIntegrationTest.xml
+            cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketDataClickhouseIntegrationTest.xml
+            cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketFeatureClickhouseIntegrationTest.xml
+            exit 1
+          }
+          cat technical-analysis-flink/build/test-results/test/TEST-*ArchiveTimestampPrecisionIntegrationTest.xml
+          cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketDataClickhouseIntegrationTest.xml
+          cat technical-analysis-flink/build/test-results/test/TEST-*CryptoMarketFeatureClickhouseIntegrationTest.xml
+      - name: Verify Bayn reads the actual JDBC archive fixture
+        run: bun test services/bayn/src/market-data/archive-jdbc-readback.integration.test.ts
+      - name: Verify historical storage and shared feature export
+        env:
+          BAYN_TEST_DORVUD_JAR: ${{ github.workspace }}/services/dorvud/technical-analysis-flink/build/libs/technical-analysis-flink-all.jar
+        run: bun test services/bayn/src/market-data/alpaca-history/history.integration.test.ts
+
+  unit-tests:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - *checkout
+      - *retry-checkout
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # 1.4.3 fixes callbacks outliving isolated file globals under --parallel.
+          bun-version: 1.4.3
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.11.1
+      - name: Install focused dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/bayn
+      - name: Verify isolated unit shard without broker credentials
+        working-directory: services/bayn
+        run: >-
+          env -u BAYN_ALPACA_ACCOUNT_ID
+          -u BAYN_ALPACA_KEY_ID
+          -u BAYN_ALPACA_SECRET_KEY
+          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/3 --timeout=15000
+          --path-ignore-patterns='**/*.integration.test.ts'
+          --path-ignore-patterns='src/cycle/store/integration.test.ts'
+          --timings=tools/ci/ci-unit-timings.json --update-timings
+          --reporter=junit --reporter-outfile=unit-results.xml
+      - name: Retain test durations and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bayn-unit-${{ matrix.shard }}
+          path: |
+            services/bayn/unit-results.xml
+            services/bayn/tools/ci/ci-unit-timings.json
+
+  pr-checks:
+    needs: changes
+    if: needs.changes.outputs.pr_checks == 'true'
+    uses: ./.github/workflows/common-monorepo.yml
+    with:
+      bun-version: 1.4.2
+      node-version: 24.11.1
+      install-command: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn --filter @proompteng/scripts
+      lint-command: bunx oxfmt --check services/bayn argocd/applications/bayn argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml
+      oxlint-command: bun run --cwd services/bayn lint:oxlint
+      oxlint-type-command: bun run --cwd services/bayn lint:oxlint:type
+      test-command: bun run --cwd services/bayn tsc && bun test services/bayn/scripts/bayn-readiness.test.mjs packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
+      build-command: >-
+        bun run --cwd services/bayn build &&
+        bun services/bayn/tools/ci/verify-image-metadata.ts &&
+        bun run --cwd services/bayn build:research &&
+        bash packages/scripts/src/bayn/verify-research-commands.sh
+
   replay-execution-observer:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - name: Set up Docker with platform manifest evidence
         uses: docker/setup-docker-action@v5
         with:
@@ -714,12 +737,92 @@ jobs:
           bun test --isolate --no-orphans services/bayn/src/system-assessment/replay-image.integration.test.ts services/bayn/src/system-assessment/replay-execution.integration.test.ts
           SCRIPT
 
+  streaming-integration:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *retry-checkout
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.11.1
+      - name: Install focused dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/bayn
+      - name: Verify required integration result checks
+        run: python3 -m unittest discover -s services/bayn/scripts -p test_verify_integration_results.py -v
+      - name: Verify streaming failure boundaries against disposable services
+        run: timeout 12m bash services/bayn/scripts/test-streaming-integrations.sh
+      - name: Retain required integration results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bayn-streaming-integration
+          path: ${{ runner.temp }}/bayn-streaming-integration/
+
+  gepa:
+    needs: changes
+    if: needs.changes.outputs.gepa == 'true'
+    runs-on: arc-amd64
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *retry-checkout
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r services/bayn/gepa/requirements.txt
+      - run: python -m unittest discover -s services/bayn/gepa -p 'test_*.py' -v
+
+  research:
+    needs: changes
+    if: needs.changes.outputs.research == 'true'
+    runs-on: arc-amd64
+    timeout-minutes: 8
+    steps:
+      - *checkout
+      - *retry-checkout
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - name: Install Bayn formal-discovery dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/bayn
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Verify historical research fixture bytes
+        run: |
+          archive_revision=$(jq -r '.sourceCommit' services/bayn/research/experiment-archive.json)
+          git fetch --no-tags --depth=1 origin "$archive_revision"
+          bayn_test_root=$(mktemp -d "$RUNNER_TEMP/bayn-research.XXXXXX")
+          git archive "$archive_revision" services/bayn/research/experiments | tar -x -C "$bayn_test_root"
+          bayn_test_experiments="$bayn_test_root/services/bayn/research/experiments"
+          uv run --directory services/bayn/research python -m bayn_research.experiments.archive \
+            --verify-tree --destination "$bayn_test_experiments"
+          echo "BAYN_RESEARCH_EXPERIMENTS_DIR=$bayn_test_experiments" >> "$GITHUB_ENV"
+      - name: Lint and test Bayn ML research package and Colab CPCV engine
+        run: |
+          uv run --directory services/bayn/research --extra dev ruff check .
+          uv run --directory services/bayn/research --extra dev ruff format --check .
+          uv run --directory services/bayn/research --extra dev pytest tests -v
+          uv run --directory services/bayn/research --extra dev pytest ../colab/test_sweep_cpcv_gpu.py -v
+
   required:
     name: Bayn release gate
     if: always()
     needs:
       - changes
       - fast-checks
+      - shadow-worker-tests
       - pr-checks
       - formal-verification
       - gepa
@@ -731,16 +834,18 @@ jobs:
       - market-data-replay
       - streaming-integration
       - replay-execution-observer
-    runs-on: ubuntu-latest
+    runs-on: arc-amd64
     steps:
       - name: Require every applicable Bayn release check
         env:
-          EXACT_REVISION: ${{ github.event_name != 'pull_request' }}
+          EXACT_REVISION: ${{ github.event_name != 'pull_request' && inputs.base_sha == '' }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FULL_RELEVANT: ${{ needs.changes.outputs.full }}
           LEDGER_RELEVANT: ${{ needs.changes.outputs.ledger }}
           FAST_RELEVANT: ${{ needs.changes.outputs.fast }}
           FAST_RESULT: ${{ needs.fast-checks.result }}
+          SHADOW_WORKER_RELEVANT: ${{ needs.changes.outputs.shadow_worker }}
+          SHADOW_WORKER_RESULT: ${{ needs.shadow-worker-tests.result }}
           PR_CHECKS_RELEVANT: ${{ needs.changes.outputs.pr_checks }}
           PR_CHECKS_RESULT: ${{ needs.pr-checks.result }}
           POSTGRES_RELEVANT: ${{ needs.changes.outputs.postgres }}
@@ -768,12 +873,16 @@ jobs:
             echo 'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.' >&2
             exit 1
           fi
-          if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/true/true/true' ]]; then
-            echo 'The full Bayn tier must select every full-tier check and no fast checks.' >&2
+          if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${SHADOW_WORKER_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/false/true/true/true' ]]; then
+            echo 'The full Bayn tier must select every full-tier check and no fast or shadow-worker-only checks.' >&2
             exit 1
           fi
-          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false' ]]; then
+          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${SHADOW_WORKER_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false/false' ]]; then
             echo 'The fast Bayn tier must not select full-tier checks.' >&2
+            exit 1
+          fi
+          if [[ "${SHADOW_WORKER_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}" != 'false/false/true' ]]; then
+            echo 'Shadow-worker validation requires pr-checks without full or fast tiers.' >&2
             exit 1
           fi
           require_check() {
@@ -794,6 +903,7 @@ jobs:
           fi
           require_check "${LEDGER_RELEVANT}" LEDGER_RESULT
           require_check "${FAST_RELEVANT}" FAST_RESULT
+          require_check "${SHADOW_WORKER_RELEVANT}" SHADOW_WORKER_RESULT
           require_check "${PR_CHECKS_RELEVANT}" PR_CHECKS_RESULT
           require_check "${POSTGRES_RELEVANT}" POSTGRES_RESULT
           require_check "${ARCHIVE_RELEVANT}" ARCHIVE_RESULT

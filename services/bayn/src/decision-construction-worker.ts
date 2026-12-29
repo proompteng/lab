@@ -39,12 +39,40 @@ export const constructDecision = (request: DecisionConstructionRequest) =>
     }),
   )
 
-const withOwnedWorkerEntryTarget = (request: DecisionConstructionRequest): DecisionConstructionRequest => {
+const withOwnedWorkerEntryTarget = (
+  request: DecisionConstructionRequest,
+): {
+  readonly request: DecisionConstructionRequest
+  readonly ownedTarget?: ReturnType<typeof retainOwnedWorkerEntryTarget>
+} => {
   const target = retainOwnedWorkerEntryTarget(request.input.compiledDecision)
-  if (target === undefined) return request
+  if (target === undefined) return { request }
+  return {
+    request:
+      request._tag === 'Observe'
+        ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
+        : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } },
+    ownedTarget: target,
+  }
+}
+
+const restoreSharedOrderArrays = (
+  request: DecisionConstructionRequest,
+  sharedOrderRiskIndices: readonly number[] | undefined,
+): DecisionConstructionRequest => {
+  if (sharedOrderRiskIndices === undefined || sharedOrderRiskIndices.length === 0) return request
+  const plannerOrders = request.input.plannerInput?.brokerState?.orders
+  const riskInputs = request.input.riskInputs
+  if (!Array.isArray(plannerOrders) || !Array.isArray(riskInputs)) return request
+  const restored = [...riskInputs]
+  for (const index of sharedOrderRiskIndices) {
+    const riskInput = restored[index]
+    if (riskInput === undefined || riskInput.state === undefined) continue
+    restored[index] = { ...riskInput, state: { ...riskInput.state, orders: plannerOrders } }
+  }
   return request._tag === 'Observe'
-    ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
-    : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } }
+    ? { _tag: 'Observe', input: { ...request.input, riskInputs: restored } }
+    : { _tag: 'Execution', input: { ...request.input, riskInputs: restored } }
 }
 
 if (parentPort !== null) {
@@ -66,17 +94,37 @@ if (parentPort !== null) {
     )
     return yield* Effect.forever(
       Queue.take(queue).pipe(
-        Effect.flatMap(({ id, request, ownedEntryTarget }) =>
-          constructDecision(ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : request).pipe(
+        Effect.flatMap(({ id, request, ownedEntryTarget, sharedOrderRiskIndices }) => {
+          const withOrders = restoreSharedOrderArrays(request, sharedOrderRiskIndices)
+          const prepared =
+            ownedEntryTarget === true
+              ? withOwnedWorkerEntryTarget(withOrders)
+              : { request: withOrders, ownedTarget: undefined }
+          return constructDecision(prepared.request).pipe(
             Effect.flatMap((response) =>
               sampleRuntimeMemory.pipe(
                 Effect.flatMap((memory) =>
-                  Effect.sync(() => port.postMessage({ id, response, memory } satisfies DecisionConstructionReply)),
+                  Effect.sync(() => {
+                    const wireResponse: DecisionConstructionResponse =
+                      response._tag === 'Executed' &&
+                      prepared.ownedTarget !== undefined &&
+                      response.document.strategyDecision === prepared.ownedTarget
+                        ? (() => {
+                            const { strategyDecision: _omitted, ...compactDocument } = response.document
+                            return {
+                              _tag: 'Executed',
+                              document: compactDocument,
+                              omittedOwnedStrategyDecision: true,
+                            }
+                          })()
+                        : response
+                    port.postMessage({ id, response: wireResponse, memory } satisfies DecisionConstructionReply)
+                  }),
                 ),
               ),
             ),
-          ),
-        ),
+          )
+        }),
       ),
     )
   })

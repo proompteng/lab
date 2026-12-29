@@ -22,6 +22,13 @@ import {
   type WriterFence,
 } from '../server/agents-controller/workflow-checkpoint'
 import { DISPATCHED_BY, durableJobReference, DURABLE_CHECKOUT_VOLUME } from '../server/durable-agent-run/launch'
+import {
+  DURABLE_NEEDS_RECONCILIATION_PHASE,
+  extractNeedsReconciliationReason,
+  isDurableJobComplete,
+  isDurableJobFailed,
+} from '../server/durable-agent-run/reconcile-recovery'
+import type { DurableNeedsReconciliationReason } from '../server/durable-agent-run/workflow'
 import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { asRecord, asString, readNested } from '../server/primitives'
 import {
@@ -142,7 +149,7 @@ export type SwarmDurableExecutionHooks = {
     | {
         status: 'terminal'
         agentRunUid: string
-        phase: 'Succeeded' | 'Failed' | 'Cancelled'
+        phase: 'Succeeded' | 'Failed' | 'Cancelled' | 'NeedsReconciliation'
         resultRef?: SwarmOpaqueResultRef
       }
     | { status: 'not_found' }
@@ -669,7 +676,14 @@ export const reconcileSwarmDurableActivation = async (input: {
       }
     }
   } | null>
-}): Promise<'Succeeded' | 'Failed' | 'Cancelled' | 'Superseded' | number> => {
+}): Promise<
+  | 'Succeeded'
+  | 'Failed'
+  | 'Cancelled'
+  | 'Superseded'
+  | { kind: 'NeedsReconciliation'; reason: DurableNeedsReconciliationReason }
+  | number
+> => {
   const { kube, namespaces, identity, invocationId, loadActiveAssignment } = input
   const { namespace, name, uid } = identity
   if (!invocationId || !namespaces.includes(namespace)) return 'Superseded'
@@ -688,6 +702,9 @@ export const reconcileSwarmDurableActivation = async (input: {
   const status = asRecord(run.status)
   const phase = status?.phase
   if (phase === 'Failed' || phase === 'Succeeded' || phase === 'Cancelled') return phase
+  if (phase === DURABLE_NEEDS_RECONCILIATION_PHASE) {
+    return { kind: 'NeedsReconciliation', reason: extractNeedsReconciliationReason(run) }
+  }
 
   const assignment = await loadActiveAssignment(run)
   if (!assignment) return 'Superseded'
@@ -781,7 +798,12 @@ export const reconcileSwarmDurableActivation = async (input: {
   }
 
   const dispatched = readNested(jobMeta, ['annotations', DISPATCHED_BY])
-  if (dispatched === invocationId) return 30000
+  if (dispatched === invocationId) {
+    if (jobMeta.deletionTimestamp || isDurableJobFailed(job) || isDurableJobComplete(job)) {
+      return 5000
+    }
+    return 30000
+  }
   if (dispatched || readNested(job, ['spec', 'suspend']) !== true || !asString(jobMeta.resourceVersion)) {
     return 'Superseded'
   }

@@ -3,8 +3,9 @@ import { ValkeyCache } from '../valkey-cache'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { mock } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Layer, Logger, References } from 'effect'
+import { Clock, Effect, Layer, Logger, Metric, References } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
+import { PrometheusMetrics } from 'effect/observability'
 
 import type { ApplicationPlan } from '../app'
 import * as actualHttp from '../broker/alpaca/http'
@@ -123,6 +124,7 @@ const result = await Effect.runPromise(
         catch: () => 'not completed',
       }).pipe(Effect.result)
       const regressionRetry = yield* Effect.promise(() => runtime.poll(signal, { captureId: 'clock-regression' }))
+      const metrics = yield* PrometheusMetrics.format()
       return {
         consistencyWait: consistencyWait.poll,
         consistencyDeadline,
@@ -137,10 +139,12 @@ const result = await Effect.runPromise(
         attempts,
         invalidations,
         claims: claims.size,
+        metrics,
       }
     }),
   ).pipe(
     Effect.provideService(ValkeyCache, valkeyFixture().cache),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
     Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
     Effect.provideService(Clock.Clock, clock),
   ),

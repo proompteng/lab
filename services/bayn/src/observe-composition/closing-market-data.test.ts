@@ -74,7 +74,7 @@ import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 
 import { IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { OperationalError, retryableOperationalError } from '../errors'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { type ReconciliationPassResult } from '../reconciler'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeJevMarketTestSnapshot as makeIntradayMomentumTestSnapshot } from '../testing/jev-market-fixture'
@@ -565,7 +565,7 @@ describe('closing market-data fallback boundaries', () => {
                 },
               })
             expect(yield* advance(orders)).toMatchObject({ _tag: 'PostMutationReconciliation' })
-            expect(cancels).toEqual(['googl-stop'])
+            expect(cancels).toEqual(['googl-profit'])
             expect(yield* advance([])).toEqual({ _tag: 'Ready' })
             expect(quoteReads).toBe(0)
           }).pipe(
@@ -884,6 +884,7 @@ describe('closing market-data fallback boundaries', () => {
     'pending-stop-nonprofit',
     'pending-at-holding',
     'partial-at-holding',
+    'pending-holding-crossed-during-quote',
   ] as const)('profit close preserves its price and mandatory exits: %s', async (scenario) => {
     const request = await fixture()
     const entry = request.entryDocument.strategyDecision
@@ -1116,7 +1117,8 @@ describe('closing market-data fallback boundaries', () => {
       const stopMarket: IntradayMarketDataService = marketWith((pricing) =>
         Effect.suspend(() => {
           marketReads += 1
-          if (scenario === 'pending-stop-unavailable') return Effect.fail(marketFailure)
+          if (scenario === 'pending-stop-unavailable' || scenario === 'pending-holding-crossed-during-quote')
+            return Effect.fail(marketFailure)
           if (scenario === 'pending-stop-error')
             return Effect.fail(
               new OperationalError({
@@ -1158,7 +1160,9 @@ describe('closing market-data fallback boundaries', () => {
             now: Effect.sync(() =>
               scenario === 'pending-stop-stale' && marketReads > 0
                 ? new Date(Date.parse(checkAt) + native.protocol.maximumQuoteAgeMs + 1).toISOString()
-                : checkAt,
+                : scenario === 'pending-holding-crossed-during-quote' && marketReads > 0
+                  ? new Date(Date.parse(buildAt) + 1_500).toISOString()
+                  : checkAt,
             ),
             restrictAuthority: unused,
             readFacts: () =>
@@ -1201,6 +1205,10 @@ describe('closing market-data fallback boundaries', () => {
         continue
       }
       const step = Result.getOrThrow(outcome)
+      const expectedCancelAt =
+        scenario === 'pending-holding-crossed-during-quote'
+          ? new Date(Date.parse(buildAt) + 1_500).toISOString()
+          : checkAt
       expect(step).toEqual(
         [
           'pending-before-holding',
@@ -1210,7 +1218,7 @@ describe('closing market-data fallback boundaries', () => {
           'pending-stop-nonprofit',
         ].includes(scenario)
           ? { _tag: 'Wait', observedAt: checkAt, waitReason: 'intent-nonterminal' }
-          : { _tag: 'Execute', action: 'CANCEL', intentId: intent.intentId, observedAt: checkAt },
+          : { _tag: 'Execute', action: 'CANCEL', intentId: intent.intentId, observedAt: expectedCancelAt },
       )
       expect(marketReads).toBe(
         [
@@ -2374,6 +2382,8 @@ describe('closing market-data fallback boundaries', () => {
     'short-profit',
     'maximum-hold',
     'short-maximum-hold',
+    'window-maximum-hold',
+    'window-short-maximum-hold',
     'profit-hold-deadline',
     'short-profit-hold-deadline',
     'before-hold-profit',
@@ -2414,11 +2424,8 @@ describe('closing market-data fallback boundaries', () => {
   ] as const)('mandatory exit fallback before the session close window: %s', async (testScenario) => {
     const deadlineGuard = testScenario.startsWith('deadline-')
     const beforeHoldingDeadline = testScenario.startsWith('before-hold-')
-    const scenario = deadlineGuard
-      ? testScenario.slice('deadline-'.length)
-      : beforeHoldingDeadline
-        ? testScenario.slice('before-hold-'.length)
-        : testScenario
+    const exitWindow = testScenario.startsWith('window-')
+    const scenario = testScenario.replace(/^(deadline-|before-hold-|window-)/u, '')
     const fallbackReconciliationGuard =
       deadlineGuard &&
       [
@@ -2463,8 +2470,9 @@ describe('closing market-data fallback boundaries', () => {
     const signedQuantity = short ? -BigInt(quantityAtoms) : BigInt(quantityAtoms)
     const costBasisMicros = String((signedQuantity * BigInt(priceAtoms)) / 1_000_000_000_000n)
     const holdMs = native.protocol.maximumHoldingMinutes * 60_000
+    const leadMs = exitWindow ? 30_000 : beforeHoldingDeadline ? 1 : 0
     const observedAt = new Date(
-      Date.parse(at) + (beforeHoldingDeadline ? holdMs - 1 : timedExit ? holdMs : 60_000),
+      Date.parse(at) + (beforeHoldingDeadline || timedExit ? holdMs - leadMs : 60_000),
     ).toISOString()
     const facts = factsAt(observedAt, true)
     const state = {
@@ -2509,6 +2517,7 @@ describe('closing market-data fallback boundaries', () => {
           brokerState: heldFacts.brokerState,
         },
         observedAt: beforeHoldingDeadline && maximumHold ? new Date(Date.parse(at) + holdMs).toISOString() : observedAt,
+        ...(exitWindow ? { maximumHoldExitAt: observedAt } : {}),
         trigger: {
           reason: maximumHold ? JevExitReason.MaximumHold : JevExitReason.ProtectionReleased,
         },
@@ -2692,6 +2701,7 @@ describe('closing market-data fallback boundaries', () => {
     if (
       (scenario !== 'protective' && scenario !== 'short-protective' && !timedExit) ||
       deadlineGuard ||
+      exitWindow ||
       beforeHoldingDeadline
     ) {
       expect(Exit.isFailure(result) || result.value.document.targetPlan.status !== TargetPlanStatus.Planned).toBe(true)

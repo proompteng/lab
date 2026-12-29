@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import type { ObjectContext, ObjectSharedContext, RunOptions } from '@restatedev/restate-sdk'
+import { TerminalError, type ObjectContext, type ObjectSharedContext, type RunOptions } from '@restatedev/restate-sdk'
 import { Effect, Redacted, Result, Schema } from 'effect'
 
 import { makeBrokerIdentity, BrokerEnvironment, BrokerProvider } from '../broker/identity'
@@ -9,6 +9,8 @@ import { type BrokerSourceProjectionReceipt, BrokerStreamReconciliationReason } 
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { settleCompletedBrokerObservationPoll } from '../composition/broker-observation-runtime'
 import {
+  brokerObservationMaximumQuotaWaitRetries,
+  brokerProtectionWaitMaximumAttempts,
   brokerSourceProjectionContract,
   makeBaynBrokerObservations,
   makeBaynBrokerSourceProjector,
@@ -343,6 +345,102 @@ describe('event-driven Restate broker observation owner', () => {
       },
       { service: 'BaynBrokerObservations', method: 'capture', delay: { milliseconds: 2_400 } },
     ])
+  })
+
+  test('re-probes protection release on up to two late source reconciliations only when no broker quota was spent', async () => {
+    const cycleId = '2'.repeat(64)
+    const proof = { proofId: '1'.repeat(64), cycleId, checkedAt: new Date(initialNow).toISOString() }
+    const claims: string[] = []
+    let probeCalls = 0
+    const h = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async (_signal, id, claimId) => {
+          expect(id).toBe(cycleId)
+          claims.push(claimId)
+          probeCalls += 1
+          return probeCalls === 3 ? { proof } : undefined
+        },
+      },
+    })
+    await h.handlers.refresh(h.context, { sourceRevision, cycleId })
+    expect(probeCalls).toBe(1)
+    expect(h.deliveries.filter((d) => d.method === 'wake')).toEqual([])
+    // Activity heartbeats and activity events do not consume retry attempts.
+    await h.handlers.reconcile(h.context, { eventId: 'a'.repeat(64), activityEvidence: 'b'.repeat(64) })
+    await h.handlers.reconcile(h.context, { eventId: 'c'.repeat(64), activityEvent: true })
+    expect(probeCalls).toBe(1)
+    // First late trade-update notification returns undefined (still waiting).
+    await h.handlers.reconcile(h.context, { eventId: 'd'.repeat(64) })
+    expect(probeCalls).toBe(2)
+    // Second late trade-update notification arrives while pendingNotificationId is set and succeeds.
+    await h.handlers.reconcile(h.context, { eventId: 'e'.repeat(64) })
+    expect(probeCalls).toBe(3)
+    expect(claims[1]).toMatch(/:reconcile$/)
+    expect(claims[2]).toMatch(/:reconcile$/)
+    expect(h.deliveries).toContainEqual(
+      expect.objectContaining({
+        service: 'BaynExecutionController',
+        method: 'wake',
+        parameter: {
+          schemaVersion: 'bayn.execution-wakeup.v1',
+          _tag: 'ProtectionRelease',
+          sourceRevision,
+          eventId: proof.proofId,
+          ...proof,
+        },
+      }),
+    )
+    // Proof cleared pending protection state, so later notifications do not re-probe.
+    await h.handlers.reconcile(h.context, { eventId: 'f'.repeat(64) })
+    expect(probeCalls).toBe(3)
+
+    // A refresh that reserved broker quota (nextPollNotBeforeMs set) never arms reconcile re-probes.
+    let quotaCalls = 0
+    const quotaSpent = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          quotaCalls += 1
+          return { nextPollNotBeforeMs: initialNow + 2_400 }
+        },
+      },
+    })
+    await quotaSpent.handlers.refresh(quotaSpent.context, { sourceRevision, cycleId })
+    await quotaSpent.handlers.reconcile(quotaSpent.context, { eventId: '1'.repeat(64) })
+    expect(quotaCalls).toBe(1)
+
+    // A thrown probe error never arms reconcile re-probes (quota state is unknown).
+    let thrownCalls = 0
+    const thrownProbe = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          thrownCalls += 1
+          throw new Error('injected failure')
+        },
+      },
+    })
+    await thrownProbe.handlers.refresh(thrownProbe.context, { sourceRevision, cycleId })
+    await thrownProbe.handlers.reconcile(thrownProbe.context, { eventId: '2'.repeat(64) })
+    expect(thrownCalls).toBe(1)
+
+    // Reconcile retries are capped at two attempts when no proof becomes available.
+    let capCalls = 0
+    const capped = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          capCalls += 1
+          return undefined
+        },
+      },
+    })
+    await capped.handlers.refresh(capped.context, { sourceRevision, cycleId })
+    await capped.handlers.reconcile(capped.context, { eventId: '3'.repeat(64) })
+    await capped.handlers.reconcile(capped.context, { eventId: '4'.repeat(64) })
+    await capped.handlers.reconcile(capped.context, { eventId: '5'.repeat(64) })
+    expect(capCalls).toBe(3)
   })
 
   test('activation publishes one canonical cut, wakes the account and arms only its completeness deadline', async () => {
@@ -706,13 +804,14 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
     expect(h.timers()).toEqual([])
   })
-  test('coalesces a hundred unique queued wakeups into one quota-paced capture', async () => {
+  test('coalesces a hundred unique queued wakeups into a single quota-paced capture', async () => {
     const h = harness({ state: active({ nextCaptureNotBeforeMs: initialNow + 16_800 }) })
     for (let i = 0; i < 100; i++) await h.handlers.reconcile(h.context, { eventId: i.toString(16).padStart(64, '0') })
     expect(h.calls().polls).toBe(0)
     expect(h.timers()).toHaveLength(1)
     expect(h.invalidations()).toBe(1)
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
+    expect(h.state()?.pendingNotificationId).toBe('0'.repeat(64))
     expect(h.timers()[0]?.delay?.milliseconds).toBe(16_800)
     const capture = h.timers()[0]
     if (capture === undefined) throw new Error('missing coalesced capture')
@@ -720,8 +819,240 @@ describe('event-driven Restate broker observation owner', () => {
     await h.handlers.capture(h.context, capture.parameter)
     expect(h.calls().polls).toBe(1)
     expect(h.state()?.captureScheduled).toBe(false)
-    await h.handlers.capture(h.context, capture.parameter)
+    expect(h.state()?.pendingNotificationId).toBeUndefined()
+    expect(h.timers().at(-1)?.method).toBe('freshness')
+  })
+
+  test('queued notifications share the first invalidation and a post-publication notification schedules its own capture', async () => {
+    const notif1 = '1'.repeat(64)
+    const notif2 = '2'.repeat(64)
+    const notif3 = '3'.repeat(64)
+    const h = harness({ state: active() })
+    await h.handlers.reconcile(h.context, { eventId: notif1 })
+    await h.handlers.reconcile(h.context, { eventId: notif2 })
+    await h.handlers.reconcile(h.context, { eventId: notif3 })
+    expect(h.invalidations()).toBe(1)
+    expect(h.timers()).toHaveLength(1)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif1 })
+
+    const firstCapture = h.timers()[0]!
+    h.advance(100)
+    await h.handlers.capture(h.context, firstCapture.parameter)
     expect(h.calls().polls).toBe(1)
+    expect(h.state()?.captureScheduled).toBe(false)
+    expect(h.state()?.pendingNotificationId).toBeUndefined()
+    expect(h.timers().at(-1)?.method).toBe('freshness')
+
+    // An uncovered notification arriving after publish still invalidates and schedules a follow-up capture.
+    const notif4 = '4'.repeat(64)
+    await h.handlers.reconcile(h.context, { eventId: notif4 })
+    expect(h.invalidations()).toBe(2)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif4 })
+    const followUpCapture = h.timers().at(-1)
+    expect(followUpCapture).toMatchObject({ method: 'capture', delay: { milliseconds: 100 } })
+    h.advance(100)
+    await h.handlers.capture(h.context, followUpCapture!.parameter)
+    expect(h.calls().polls).toBe(2)
+    expect(h.state()?.captureScheduled).toBe(false)
+  })
+
+  test('mutation refresh replaces a pending notification with a new capture timer', async () => {
+    const h = harness({
+      state: active({ captureScheduled: true, pendingNotificationId: '1'.repeat(64) }),
+    })
+    await h.handlers.refresh(h.context, { sourceRevision })
+    expect(h.state()?.pendingNotificationId).toBeUndefined()
+    expect(h.state()?.captureScheduled).toBe(true)
+    expect(h.timers()).toHaveLength(1)
+    await h.handlers.capture(h.context, tick(active()))
+    expect(h.calls().polls).toBe(0)
+    h.advance(100)
+    await h.handlers.capture(h.context, h.timers()[0]!.parameter)
+    expect(h.calls().polls).toBe(1)
+    expect(h.state()?.captureScheduled).toBe(false)
+  })
+
+  test('QuotaWait schedules at the exact future durable deadline and falls back to recoveryDelayMs when elapsed', async () => {
+    const future = harness({
+      state: active({ captureScheduled: true }),
+      quotaDeadline: initialNow + 544,
+    })
+    await future.handlers.capture(future.context, tick(active()))
+    expect(future.calls().polls).toBe(0)
+    expect(future.timers()).toHaveLength(1)
+    expect(future.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 544 } })
+
+    const elapsed = harness({
+      state: active({ captureScheduled: true }),
+      runtime: { poll: async () => pollResult({ _tag: 'QuotaWait', nextPollNotBeforeMs: initialNow }) },
+    })
+    await elapsed.handlers.capture(elapsed.context, tick(active()))
+    expect(elapsed.timers()).toHaveLength(1)
+    expect(elapsed.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 1_000 } })
+  })
+
+  test('activation bounds QuotaWait retries, releases exclusive lock, and schedules delayed capture', async () => {
+    let pollCalls = 0
+    const h = harness({
+      runtime: {
+        poll: async () => {
+          pollCalls += 1
+          return {
+            poll: { _tag: 'QuotaWait', nextPollNotBeforeMs: initialNow + pollCalls * 1_000 },
+            startedAtMs: initialNow + (pollCalls - 1) * 1_000,
+            completedAtMs: initialNow + (pollCalls - 1) * 1_000,
+          }
+        },
+      },
+    })
+    const state = await h.handlers.activate(h.context, { sourceRevision })
+    expect(pollCalls).toBe(brokerObservationMaximumQuotaWaitRetries + 1)
+    expect(h.sleeps).toHaveLength(brokerObservationMaximumQuotaWaitRetries)
+    expect(state.captureScheduled).toBe(true)
+    expect(state.lastSnapshotHash).toBeUndefined()
+    expect(h.timers()).toHaveLength(1)
+    expect(h.timers()[0]).toMatchObject({ method: 'capture' })
+  })
+
+  test('projector bounds AwaitingProtection retries even when deadlineAt is far in the future', async () => {
+    let calls = 0
+    const shortTimeoutMs = 3_000
+    const h = harness({
+      ownerConfig: { operationTimeoutMs: shortTimeoutMs },
+      runtime: {
+        project: async (_signal, eventId) => {
+          calls += 1
+          return {
+            _tag: 'AwaitingProtection',
+            eventId,
+            observedAt: new Date(initialNow).toISOString(),
+            deadlineAt: new Date(initialNow + 24 * 60 * 60_000).toISOString(),
+          }
+        },
+      },
+    })
+    const failure = await h.projectorHandlers.project(h.context, receipt).catch((cause: unknown) => cause)
+    expect(failure).toBeInstanceOf(TerminalError)
+    expect(calls).toBeLessThanOrEqual(brokerProtectionWaitMaximumAttempts(shortTimeoutMs) + 1)
+  })
+
+  test('rethrows 4xx TerminalError while recovering from exhausted-retry 500 TerminalError and transient errors', async () => {
+    const warnings: unknown[][] = []
+    const fatalPoll = new TerminalError('fatal broker credentials', { errorCode: 403 })
+    const hPoll = harness({
+      runtime: {
+        poll: async () => {
+          throw fatalPoll
+        },
+      },
+    })
+    expect(await hPoll.handlers.activate(hPoll.context, { sourceRevision }).catch((cause: unknown) => cause)).toBe(
+      fatalPoll,
+    )
+
+    const fatalProbe = new TerminalError('fatal protection contract error', { errorCode: 400 })
+    const hProbe = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          throw fatalProbe
+        },
+      },
+    })
+    expect(
+      await hProbe.handlers
+        .refresh(hProbe.context, { sourceRevision, cycleId: '2'.repeat(64) })
+        .catch((e: unknown) => e),
+    ).toBe(fatalProbe)
+
+    // Restate converts exhausted finite-retry ctx.run errors into a 500 TerminalError; recovery must still schedule.
+    const exhaustedPoll = harness({
+      runtime: {
+        poll: async () => {
+          throw new TerminalError('Broker observation dependency is temporarily unavailable', { errorCode: 500 })
+        },
+      },
+    })
+    exhaustedPoll.context.console = {
+      warn: (...args: unknown[]) => {
+        warnings.push(args)
+      },
+    } as typeof exhaustedPoll.context.console
+    const exhaustedState = await exhaustedPoll.handlers.activate(exhaustedPoll.context, { sourceRevision })
+    expect(exhaustedState.lastSnapshotHash).toBeUndefined()
+    expect(exhaustedState.captureScheduled).toBe(true)
+
+    const recoverable = harness({
+      runtime: {
+        poll: async () => {
+          throw new Error('transient socket reset')
+        },
+      },
+    })
+    recoverable.context.console = {
+      warn: (...args: unknown[]) => {
+        warnings.push(args)
+      },
+    } as typeof recoverable.context.console
+    const state = await recoverable.handlers.activate(recoverable.context, { sourceRevision })
+    expect(state.lastSnapshotHash).toBeUndefined()
+    expect(warnings).toEqual([
+      [
+        'Broker observation capture failed before publication; the durable claim retains quota',
+        {
+          captureId: 'test-capture-0',
+          reason: 'handoff',
+          errorMessage: 'Broker observation dependency is temporarily unavailable',
+        },
+      ],
+      [
+        'Broker observation capture failed before publication; the durable claim retains quota',
+        { captureId: 'test-capture-0', reason: 'handoff', errorMessage: 'transient socket reset' },
+      ],
+    ])
+  })
+
+  test('schedule computes delayed send interval from journaled ctx.date.now instead of drifted transportClock', async () => {
+    const deliveries: Delivery[] = []
+    const durable = new Map<string, unknown>([['observation', active({ nextCaptureNotBeforeMs: initialNow + 5_000 })]])
+    const object = (
+      makeBaynBrokerObservations(
+        config,
+        {
+          verifyNotification: (candidate, nowMs) => verifyBrokerNotification(candidate, connection, nowMs),
+          probeProtection: async () => undefined,
+          recordNotification: async () => ({ covered: false }),
+          isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
+          project: async () => {
+            throw new Error('unused')
+          },
+          invalidate: async () => undefined,
+          activate: async () => undefined,
+          poll: async () => pollResult({ _tag: 'Unavailable', nextPollNotBeforeMs: 0 }),
+        },
+        [],
+        // Deliberately drifted transportClock (+500s) must not affect schedule() delay calculation.
+        { currentTimeMillisUnsafe: () => initialNow + 500_000 },
+      ) as unknown as { object: { reconcile: (ctx: ObjectContext, input: unknown) => Promise<void> } }
+    ).object
+    const ctx = {
+      key: controllerKey,
+      date: { now: async () => initialNow },
+      console: { warn: () => undefined },
+      request: () => ({ id: 'clock-check', attemptCompletedSignal: new AbortController().signal }),
+      get: async (k: string) => durable.get(k) ?? null,
+      clear: (k: string) => durable.delete(k),
+      set: (k: string, v: unknown) => durable.set(k, v),
+      run: async (_name: string, action: () => Promise<unknown>) => action(),
+      sleep: async () => undefined,
+      genericSend: (d: Delivery) => deliveries.push(d),
+    } as unknown as ObjectContext
+
+    await object.reconcile(ctx, receipt)
+    expect(deliveries).toHaveLength(1)
+    expect(deliveries[0]?.delay).toEqual({ milliseconds: 5_000 })
   })
   test('a burst preempts the retained freshness timer and fences its stale delivery', async () => {
     const h = harness()
@@ -869,6 +1200,73 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.sleeps).toEqual([180_000])
     expect(h.durable.has('polling')).toBe(false)
     expect(h.durable.has('next-poll-not-before-ms')).toBe(false)
+  })
+  test('a failed poll keeps only page boundaries through a revision handoff and quota wait', async () => {
+    const cursors = ['2026-11-09T12:12:17.809192700Z', '2026-11-08T12:12:17.001Z']
+    const previous = harness({
+      runtime: {
+        poll: async (_, reservation) =>
+          pollResult(
+            reservation.handoff
+              ? {
+                  _tag: 'Published',
+                  snapshotHash: 'a'.repeat(64),
+                  observedAt: new Date(initialNow).toISOString(),
+                  nextPollNotBeforeMs: 0,
+                  orderPageHints: cursors,
+                }
+              : { _tag: 'Unavailable', nextPollNotBeforeMs: initialNow + 1_000 },
+          ),
+      },
+    })
+    await previous.handlers.activate(previous.context, { sourceRevision })
+    previous.nextRequest()
+    const failed = await previous.handlers.activate(previous.context, { sourceRevision })
+    expect(failed.lastSnapshotHash).toBeUndefined()
+    const replacement = 'b'.repeat(40)
+    const inputs: (readonly string[] | undefined)[] = []
+    const next = harness({
+      ownerConfig: { sourceRevision: replacement },
+      runtime: {
+        poll: async (_, reservation) => {
+          inputs.push(reservation.orderPageHints)
+          return pollResult({
+            _tag: inputs.length === 1 ? 'QuotaWait' : 'Unavailable',
+            nextPollNotBeforeMs: initialNow + 1_000,
+          })
+        },
+      },
+    })
+    for (const [name, value] of previous.durable) next.durable.set(name, value)
+    const state = await next.handlers.activate(next.context, { sourceRevision: replacement })
+    expect(inputs).toEqual([cursors, cursors])
+    expect(next.sleeps).toEqual([1_000])
+    expect(state).toEqual({
+      sourceRevision: replacement,
+      epoch: 2,
+      sequence: 3,
+      captureScheduled: true,
+      nextCaptureNotBeforeMs: initialNow + 1_000,
+    })
+    expect(next.deliveries.map((d) => d.method)).toEqual(['capture'])
+  })
+  test('invalid page hints cannot become broker requests or block a full reread', async () => {
+    for (const invalid of [['not-a-timestamp'], Array(9).fill('2026-11-09T12:12:17.809Z')]) {
+      const inputs: unknown[] = []
+      const h = harness({
+        runtime: {
+          poll: async (_, reservation) => {
+            inputs.push(reservation.orderPageHints)
+            return pollResult({ _tag: 'Unavailable', nextPollNotBeforeMs: 0 })
+          },
+        },
+      })
+      h.durable.set('order-page-hints', invalid)
+      await h.handlers.activate(h.context, { sourceRevision })
+      expect(inputs).toEqual([undefined])
+      expect(h.durable.has('order-page-hints')).toBe(false)
+      expect(h.state()?.lastSnapshotHash).toBeUndefined()
+    }
   })
   test('restart and revision handover preserve quota and fence retained work', async () => {
     const current = active({
@@ -1286,7 +1684,7 @@ describe('event-driven Restate broker observation owner', () => {
             : { _tag: 'CanonicallyCovered', eventId, observedAt: new Date(initialNow).toISOString() },
       },
     })
-    const origSleep = h.context.sleep
+    const origSleep = h.context.sleep.bind(h.context)
     let activatedDuringSleep = false
     h.context.sleep = (async (duration: { milliseconds: number }) => {
       if (!activatedDuringSleep) {

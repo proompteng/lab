@@ -113,11 +113,18 @@ export const referencePriceMicros = (price: number, model: ExecutionModel): Exec
 export const notionalMicros = (quantityAtoms: bigint, priceMicros: bigint): ExecutionResult<bigint> =>
   roundDiv(quantityAtoms * priceMicros, quantityScale)
 
+export const MAX_LEVERAGED_TARGET_WEIGHT = 4
+
+export interface DesiredQuantityOptions {
+  readonly maximumWeight?: number
+}
+
 export const desiredQuantityAtoms = (
   equityMicros: bigint,
   weight: number,
   priceMicros: bigint,
   model: Pick<ExecutionModel, 'precision'>,
+  options?: DesiredQuantityOptions,
 ): ExecutionResult<bigint> => {
   if (equityMicros < 0n || priceMicros <= 0n) {
     return fail({
@@ -128,10 +135,41 @@ export const desiredQuantityAtoms = (
       reason: 'invalid-equity-or-price',
     })
   }
+  const maximumWeight = options?.maximumWeight ?? 1
+  if (!Number.isFinite(maximumWeight)) {
+    return fail({
+      _tag: 'InvalidFixedPointNumber',
+      field: 'maximum target weight',
+      value: maximumWeight,
+      scale: Number(WEIGHT_SCALE),
+      reason: 'not-finite',
+    })
+  }
+  if (maximumWeight <= 0) {
+    return fail({
+      _tag: 'InvalidFixedPointNumber',
+      field: 'maximum target weight',
+      value: maximumWeight,
+      scale: Number(WEIGHT_SCALE),
+      reason: 'negative',
+    })
+  }
+  if (maximumWeight > MAX_LEVERAGED_TARGET_WEIGHT) {
+    return fail({
+      _tag: 'InvalidFixedPointNumber',
+      field: 'maximum target weight',
+      value: maximumWeight,
+      scale: Number(WEIGHT_SCALE),
+      reason: 'precision-exceeded',
+    })
+  }
   return pipe(
-    scaledNumber(weight, 'target weight', Number(WEIGHT_SCALE)),
-    Result.flatMap((weightUnits) => {
-      if (weightUnits > WEIGHT_SCALE) {
+    Result.all({
+      weightUnits: scaledNumber(weight, 'target weight', Number(WEIGHT_SCALE)),
+      maxWeightUnits: scaledNumber(maximumWeight, 'maximum target weight', Number(WEIGHT_SCALE)),
+    }),
+    Result.flatMap(({ weightUnits, maxWeightUnits }) => {
+      if (weightUnits > maxWeightUnits) {
         return fail({
           _tag: 'InvalidDesiredQuantity',
           equityMicros,

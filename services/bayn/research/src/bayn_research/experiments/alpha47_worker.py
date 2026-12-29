@@ -290,6 +290,7 @@ def score(panel, builders, device):
             arrays.update(
                 phase_zero=net[0].cpu().numpy(),
                 phase_pooled=pooled.cpu().numpy(),
+                daily_turnover=turnover[:, :, COSTS.index(0)].mean(dim=0).cpu().numpy(),
                 phase_sharpe=sharpe(net).cpu().numpy(),
                 phase_fills=(turnover > 0).sum(dim=-1).cpu().numpy(),
                 phase_pooled_full_sharpe=sharpe(pooled).cpu().numpy(),

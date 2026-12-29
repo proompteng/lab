@@ -1,10 +1,10 @@
 apiVersion: v2
-appVersion: 2.39.5
+appVersion: 2.40.2
 description: Coder open source developer platform
 name: coder
-version: 2.39.5
+version: 2.40.2
 type: application
 dependencies:
   - name: coder
-    version: 2.39.5
+    version: 2.40.2
     repository: https://helm.coder.com/v2

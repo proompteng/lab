@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { auditStdout } from './audit'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { formatCommand } from './process-runner'
 import { AgentsShellRunner } from './runner'
 
 it('shutdown terminates an active native process group', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agents-shell-native-shutdown-'))
   const pidFile = join(root, 'pid')
-  const runner = new AgentsShellRunner(defaultAgentsShellConfigFromEnv({ AGENTS_SHELL_WORKSPACE_ROOT: root }))
+  const runner = new AgentsShellRunner(testShellConfig({ AGENTS_SHELL_WORKSPACE_ROOT: root }))
   const audit = vi.spyOn(auditStdout, 'write').mockImplementation(() => true)
   let pid = 0
   let finished = false
@@ -46,7 +46,7 @@ describe('command display argument boundaries', () => {
   it('rejects a native process after shutdown without executing it', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agents-shell-native-admission-'))
     const marker = join(root, 'started-after-shutdown')
-    const runner = new AgentsShellRunner(defaultAgentsShellConfigFromEnv({ AGENTS_SHELL_WORKSPACE_ROOT: root }))
+    const runner = new AgentsShellRunner(testShellConfig({ AGENTS_SHELL_WORKSPACE_ROOT: root }))
     const audit = vi.spyOn(auditStdout, 'write').mockImplementation(() => true)
     try {
       runner.shutdown()

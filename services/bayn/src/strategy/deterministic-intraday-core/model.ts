@@ -1,6 +1,7 @@
 import { Result } from 'effect'
 import { equityDataSession, type EquityProviderSession } from '../../equity-hours'
 import { isIsoDate, isUtcInstant } from '../../schemas'
+import { compareCodePoint } from '../../compare'
 
 export const sleeves = ['W81-01', 'W92-06', 'W8-2', 'W9-1'] as const
 export const intradayLimits = {
@@ -142,7 +143,7 @@ export const priorSessions = <T extends { readonly session: string }>(
   if (!isIsoDate(session)) throw new RangeError('Invalid equity session date')
   const window = rows
     .filter((row) => row.session < session)
-    .sort((a, b) => a.session.localeCompare(b.session))
+    .sort((a, b) => compareCodePoint(a.session, b.session))
     .slice(-count)
   if (
     !window.every((row) => isIsoDate(row.session)) ||

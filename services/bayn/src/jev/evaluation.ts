@@ -1,7 +1,7 @@
 import { Clock, Context, Effect, Result } from 'effect'
 
 import type { OperationalError } from '../errors'
-import { utcInstantFromEpochMillis } from '../time'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { prepareClaimedEntry } from './entry-inference'
 import {
   decodeJevEvaluationRequest,
@@ -67,7 +67,8 @@ export const recoverExpiredJevEvaluation = (input: unknown) =>
   Effect.gen(function* () {
     const request = yield* Effect.fromResult(decodeJevEvaluationRequest(input))
     const now = yield* Clock.currentTimeMillis
-    if (now < Date.parse(request.expiresAt))
+    const expiresAtMs = parseUtcMillis(request.expiresAt)
+    if (expiresAtMs === undefined || now < expiresAtMs)
       return yield* new JevEvidenceError({ message: 'An unexpired Jev evaluation cannot be abandoned' })
     const store = yield* JevEvaluationStore
     const resolution = yield* store.abandon(request, utcInstantFromEpochMillis(now))

@@ -19,6 +19,7 @@ import {
   ReplayFreshAnchorControlSchema,
   ReplayFreshAnchorEvaluationSchema,
 } from './fresh-anchor-control'
+import { MAX_LEVERAGED_TARGET_WEIGHT } from '../strategy/execution-model/fixed-point'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -152,7 +153,12 @@ const TargetPlannerInputFields = {
   policyHash: Sha256Schema,
   accountId: StrictNonEmptyStringSchema,
   signalDate: IsoDateSchema,
-  targetWeights: Schema.Record(SymbolSchema, Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 }))),
+  targetWeights: Schema.Record(
+    SymbolSchema,
+    Schema.Finite.check(
+      Schema.isBetween({ minimum: -MAX_LEVERAGED_TARGET_WEIGHT, maximum: MAX_LEVERAGED_TARGET_WEIGHT }),
+    ),
+  ),
   referencePrices: ExecutionReferencePricesSchema,
   brokerState: TargetPlannerBrokerStateSchema,
   precision: Schema.Struct({
@@ -199,6 +205,12 @@ export type TargetPlanExecutionTerms = typeof TargetPlanExecutionTermsSchema.Typ
 const QuoteBoundTargetPlannerInputBase = Schema.Struct({
   schemaVersion: Schema.Literal(quoteBoundTargetPlannerInputSchemaVersion),
   ...TargetPlannerInputFields,
+  maximumSymbolWeight: Schema.optionalKey(
+    Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(MAX_LEVERAGED_TARGET_WEIGHT)),
+  ),
+  maximumGrossWeight: Schema.optionalKey(
+    Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(MAX_LEVERAGED_TARGET_WEIGHT)),
+  ),
   allocationCapitalMicros: UnsignedMicrosSchema,
   executionTerms: QuoteBoundExecutionTermsSchema,
   protectionClose: Schema.optionalKey(ProtectionCloseBasisSchema),
@@ -209,6 +221,22 @@ const QuoteBoundTargetPlannerInputBase = Schema.Struct({
 
 const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Type): readonly Schema.FilterIssue[] => {
   const issues: Schema.FilterIssue[] = []
+  const maxSymbolWeight = input.maximumSymbolWeight ?? 1
+  const maxGrossWeight = input.maximumGrossWeight ?? 1
+  if (maxSymbolWeight > maxGrossWeight) {
+    issues.push({
+      path: ['maximumSymbolWeight'],
+      issue: 'maximum symbol weight must not exceed maximum gross weight',
+    })
+  }
+  for (const [symbol, weight] of Object.entries(input.targetWeights)) {
+    if (Math.abs(weight) > maxSymbolWeight) {
+      issues.push({
+        path: ['targetWeights', symbol],
+        issue: 'target weight exceeds the declared maximum symbol weight',
+      })
+    }
+  }
   if (
     input.executionTerms.snapshotId !== input.referencePrices.snapshotId ||
     input.executionTerms.snapshotContentHash !== input.referencePrices.snapshotContentHash
@@ -523,7 +551,9 @@ export const deriveTargetsFailure = (input: TargetPlannerFailureInput<'derive-ta
 
 export const PlannedTargetQuantitySchema = Schema.Struct({
   symbol: SymbolSchema,
-  targetWeight: Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 })),
+  targetWeight: Schema.Finite.check(
+    Schema.isBetween({ minimum: -MAX_LEVERAGED_TARGET_WEIGHT, maximum: MAX_LEVERAGED_TARGET_WEIGHT }),
+  ),
   referencePriceMicros: PositiveMicrosSchema,
   currentQuantityAtoms: SignedMicrosSchema,
   targetQuantityAtoms: SignedMicrosSchema,

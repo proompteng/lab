@@ -78,6 +78,7 @@ const BUILTIN_RESOURCE_TARGETS: Record<string, BuiltinResourceTarget> = {
   cronjob: { apiVersion: 'batch/v1', kind: 'CronJob', plural: 'cronjobs', namespaceScoped: true },
   cronjobs: { apiVersion: 'batch/v1', kind: 'CronJob', plural: 'cronjobs', namespaceScoped: true },
   deployment: { apiVersion: 'apps/v1', kind: 'Deployment', plural: 'deployments', namespaceScoped: true },
+  replicasets: { apiVersion: 'apps/v1', kind: 'ReplicaSet', plural: 'replicasets', namespaceScoped: true },
   deployments: { apiVersion: 'apps/v1', kind: 'Deployment', plural: 'deployments', namespaceScoped: true },
   event: { apiVersion: 'v1', kind: 'Event', plural: 'events', namespaceScoped: true },
   events: { apiVersion: 'v1', kind: 'Event', plural: 'events', namespaceScoped: true },

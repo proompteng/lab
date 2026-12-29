@@ -20,6 +20,8 @@ global:
 spire-server:
   enabled: false
 spire-agent:
+  image:
+    tag: "1.16.1@sha256:9b3cc5ecf69dfb4ae942a5910614600d5ec6aff4a86e1eb71662949bf9a80c7a"
   podAnnotations:
     spire.proompteng.ai/kubelet-cert-roll: "2026-11-29"
   tolerations:
@@ -75,6 +77,8 @@ spiffe-csi-driver:
       memory: 128Mi
 spiffe-oidc-discovery-provider:
   enabled: true
+  image:
+    tag: "1.16.1@sha256:f6b24f35f90f64cb2062e3f3f232f7a6cae0b49161c71740f3171a9636c830ff"
   namespaceOverride: spire-system
   replicaCount: 2
   jwtIssuer: https://oidc.proompteng.ai

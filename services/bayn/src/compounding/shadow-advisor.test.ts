@@ -19,7 +19,7 @@ const b0 = {
   initialScoreMicros: '1000000',
   maxWeightMicros: '1000000',
 }
-const macro = { ...b0, sleeveId: 'Macro V3', ownedSymbols: ['TLT'] }
+const b1 = { ...b0, sleeveId: 'Intraday B1', ownedSymbols: ['SMH'] }
 const config: ShadowAdvisorConfig = {
   initialWealthMicros: '100000000',
   initialPeakMicros: '100000000',
@@ -165,10 +165,14 @@ test('rejects stale evidence and return observations after a manifest revision',
 
 test('global kill zeros every weight including SHY and clearing cannot replay an old epoch or restore a sleeve', () => {
   const candidate = { ...b0, sleeveId: 'Sleeve #3', ownedSymbols: ['XLF'] }
-  const initial = start({ sleeves: [b0, macro, candidate] })
-  const pending = [observation('B0', { hasPendingExposure: true }), observation('Macro V3'), observation('Sleeve #3')]
+  const initial = start({ sleeves: [b0, b1, candidate] })
+  const pending = [
+    observation('B0', { hasPendingExposure: true }),
+    observation('Intraday B1'),
+    observation('Sleeve #3'),
+  ]
   const active = settle(initial, 1, {
-    actions: [...qualify('B0'), promote('B0'), micro('Macro V3')],
+    actions: [...qualify('B0'), promote('B0'), micro('Intraday B1')],
     observations: pending,
   })
   const killed = settle(active.state, 2, { actions: [{ _tag: 'TriggerGlobalKill' }], observations: pending })
@@ -205,10 +209,10 @@ test('global kill zeros every weight including SHY and clearing cannot replay an
 })
 
 test('rejects overlapping eligible owners even when CPPI leaves zero to allocate', () => {
-  const initial = start({ sleeves: [b0, { ...macro, ownedSymbols: ['SPY'] }], initialWealthMicros: '90000000' })
-  const actions = [...qualify('B0'), promote('B0'), micro('Macro V3')]
+  const initial = start({ sleeves: [b0, { ...b1, ownedSymbols: ['SPY'] }], initialWealthMicros: '90000000' })
+  const actions = [...qualify('B0'), promote('B0'), micro('Intraday B1')]
   expect(Result.getFailure(step(initial, 1, { actions }))).toMatchObject({
-    value: { message: 'Symbol SPY already owned by B0; cannot also assign Macro V3' },
+    value: { message: 'Symbol SPY already owned by B0; cannot also assign Intraday B1' },
   })
 })
 
@@ -233,15 +237,15 @@ test.each([1, 2, 5, 11, 64])('shared experiment budget holds for %i micro sleeve
 
 test('water-fills past a saturated sleeve and updates scores only after the opening allocation', () => {
   const capped = start({
-    sleeves: [{ ...b0, initialScoreMicros: '9000000', maxWeightMicros: '100000' }, macro],
+    sleeves: [{ ...b0, initialScoreMicros: '9000000', maxWeightMicros: '100000' }, b1],
   })
-  const actions = [...qualify('B0'), promote('B0'), ...qualify('Macro V3'), promote('Macro V3')]
+  const actions = [...qualify('B0'), promote('B0'), ...qualify('Intraday B1'), promote('Intraday B1')]
   const { openingPlan } = settle(capped, 1, { actions }).receipt
   expect(openingPlan.sleeveWeights.map(({ weightMicros }) => weightMicros)).toEqual(['100000', '900000'])
   expect(openingPlan.residualCarryWeightMicros).toBe('0')
 
-  const initial = start({ sleeves: [b0, macro] })
-  const observations = [observation('B0', { returnMicros: '20000' }), observation('Macro V3')]
+  const initial = start({ sleeves: [b0, b1] })
+  const observations = [observation('B0', { returnMicros: '20000' }), observation('Intraday B1')]
   const { receipt } = settle(initial, 1, { actions, observations })
   expect(receipt.openingPlan.sleeveWeights.map(({ weightMicros }) => weightMicros)).toEqual(['500000', '500000'])
   expect(receipt.portfolioReturnMicros).toBe('10000')
@@ -283,10 +287,12 @@ test('rejects unsafe bets, support breaches, and duplicate, missing or out-of-or
   expect(
     Result.isFailure(initializeShadowCompounding({ ...config, decay: { ...config.decay, betMicros: '20000000' } })),
   ).toBe(true)
-  const initial = start({ sleeves: [b0, macro] })
+  const initial = start({ sleeves: [b0, b1] })
   expect(
     Result.getFailure(
-      step(initial, 1, { observations: [observation('B0', { decayDiffMicros: '-50001' }), observation('Macro V3')] }),
+      step(initial, 1, {
+        observations: [observation('B0', { decayDiffMicros: '-50001' }), observation('Intraday B1')],
+      }),
     ),
   ).toMatchObject({ value: { message: expect.stringContaining('exceeds registered support bound 50000') } })
   expect(Result.isFailure(step(initial, 1, { observations: [observation('B0'), observation('B0')] }))).toBe(true)

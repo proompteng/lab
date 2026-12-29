@@ -12,12 +12,14 @@ import {
 import type { BrokerProvider } from '../connection'
 import type { EquityProviderSession } from '../../equity-hours'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
+import { parseUtcMillis } from '../../time'
 import { BrokerReadError } from './failures'
 import type { BrokerObservationCut, ObservedBrokerState } from './observed-snapshot'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 
 import type { CashReportingQuantum } from './cash-reporting'
 import { CryptoFeeTierSchema, type CryptoFeeTier } from '../crypto-fees'
+import { compareCodePoint } from '../../compare'
 
 export const defaultFillActivitiesPageSize = 100
 const maxMarketCalendarRangeDays = 31
@@ -778,11 +780,18 @@ export const nonTradeActivityInScope = (
   accountId: string,
   window: typeof NonTradeActivityWindow.Type,
 ) => {
-  const createdAt = row.created_at === undefined ? null : Date.parse(row.created_at)
+  const createdAt = row.created_at === undefined ? null : parseUtcMillis(row.created_at)
+  const afterMs = parseUtcMillis(window.after)
+  const untilMs = parseUtcMillis(window.until)
   return (
     row.activity_type !== 'FILL' &&
     (row.account_id === undefined || row.account_id === accountId) &&
-    (createdAt === null || (createdAt >= Date.parse(window.after) && createdAt < Date.parse(window.until)))
+    (createdAt === null ||
+      (createdAt !== undefined &&
+        afterMs !== undefined &&
+        untilMs !== undefined &&
+        createdAt >= afterMs &&
+        createdAt < untilMs))
   )
 }
 
@@ -835,7 +844,7 @@ export const verifyNonTradeActivityStatement = (
           })
         }
       }
-      return Result.succeed(activities.sort((left, right) => left.activityId.localeCompare(right.activityId)))
+      return Result.succeed(activities.sort((left, right) => compareCodePoint(left.activityId, right.activityId)))
     }
     const activities = yield* scan(statement.firstPass)
     const descending = yield* scan(statement.secondPass)

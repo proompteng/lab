@@ -594,3 +594,93 @@ test('owned Jev entry target preserves exact output across worker boundary and r
   )
   expect(Result.isFailure(staleRejected)).toBe(true)
 }, 30_000)
+
+test('worker omits owned strategyDecision on return wire and parent reattaches exact instance while failing closed on invalid omission', async () => {
+  if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7')
+    throw new Error('Expected Jev entry target fixture')
+  const ownedTarget = Result.getOrThrow(decideJevEntry(input.compiledDecision.evidence))
+  const ownedInput: ExecutionDecisionInput = { ...input, compiledDecision: ownedTarget }
+
+  // Wrap the real worker script with a transparent parentPort tap to verify wire omission.
+  const tapScript = join(directory, 'tap-worker.mjs')
+  await Bun.write(
+    tapScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const originalPostMessage = parentPort.postMessage.bind(parentPort);
+    parentPort.postMessage = (message) => {
+      if (message?.response?._tag === 'Executed') {
+        const hasFlag = message.response.omittedOwnedStrategyDecision === true;
+        const hasStrategy = message.response.document?.strategyDecision !== undefined;
+        if (!hasFlag || hasStrategy) {
+          originalPostMessage({
+            id: message.id,
+            response: { _tag: 'Failure', failure: 'contract', message: 'wire-check-failed:' + hasFlag + ':' + hasStrategy, cause: '' },
+            memory: message.memory,
+          });
+          return;
+        }
+      }
+      originalPostMessage(message);
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const actual = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(ownedInput),
+      () => new Worker(tapScript),
+    ),
+  )
+  expect(actual).toEqual(expected)
+  expect(actual.strategyDecision).toBe(ownedTarget)
+  expect(Object.isFrozen(actual)).toBe(true)
+  expect(Object.isFrozen(actual.strategyDecision)).toBe(true)
+  expect(Result.getOrThrow(decodeCycleDecisionDocument(actual))).toBe(actual)
+
+  // Rogue worker returning omittedOwnedStrategyDecision: true for a non-owned input must fail closed and terminate.
+  let rogueWorker: Worker | undefined
+  const unownedOmissionRejected = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(input),
+      () => {
+        rogueWorker = new Worker(
+          `const { parentPort } = require('node:worker_threads');
+           parentPort.once('message', ({ id }) => parentPort.postMessage({
+             id,
+             response: { _tag: 'Executed', document: {}, omittedOwnedStrategyDecision: true },
+             memory: undefined,
+           }));`,
+          { eval: true },
+        )
+        return rogueWorker
+      },
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(unownedOmissionRejected)).toBe(true)
+  if (Result.isFailure(unownedOmissionRejected)) expect(unownedOmissionRejected.failure.failure).toBe('contract')
+  expect(rogueWorker?.threadId).toBe(-1)
+
+  // Rogue worker returning omittedOwnedStrategyDecision: true while still including strategyDecision must fail closed.
+  let doubleWorker: Worker | undefined
+  const duplicateOmissionRejected = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(ownedInput),
+      () => {
+        doubleWorker = new Worker(
+          `const { parentPort } = require('node:worker_threads');
+           parentPort.once('message', ({ id }) => parentPort.postMessage({
+             id,
+             response: { _tag: 'Executed', document: { strategyDecision: {} }, omittedOwnedStrategyDecision: true },
+             memory: undefined,
+           }));`,
+          { eval: true },
+        )
+        return doubleWorker
+      },
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(duplicateOmissionRejected)).toBe(true)
+  if (Result.isFailure(duplicateOmissionRejected)) expect(duplicateOmissionRejected.failure.failure).toBe('contract')
+  expect(doubleWorker?.threadId).toBe(-1)
+}, 20_000)

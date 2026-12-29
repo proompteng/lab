@@ -168,7 +168,7 @@ def _family_paths(study: Study, tape, dates, base):
     folds = generate_cpcv_splits(len(dates), k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO)
     train_masks = [np.isin(np.arange(len(dates)), fold.train_indices) for fold in folds]
     trials = []
-    phased, original = [], []
+    phased, original, traded = [], [], []
     fold_stats = []
     for arm in TRIALS:
         started = time.monotonic()
@@ -196,6 +196,7 @@ def _family_paths(study: Study, tape, dates, base):
             raise ValueError(f"missing executable phase for {arm.name}")
         phased.append(phase)
         original.append(net[0])
+        traded.append(turnover[0, COSTS.index(0)])
 
         def retain(fit, weight, mask, arm=arm):
             review = mask.cpu().numpy()
@@ -237,6 +238,7 @@ def _family_paths(study: Study, tape, dates, base):
     return (
         cache,
         original,
+        torch.stack(traded),
         {
             "trials": trials,
             "cpcv": {
@@ -355,7 +357,7 @@ def run(args):
     tape = OpeningReplay(dates, bars)
     tensors = tuple(_torch(a, device) for a in (tape.overnight, tape.intraday, tape.quoted, tape.days))
     base = _torch(panel.baseline[EVAL_START:].mean(-1), device)
-    cache, original, gpu = _family_paths(study, tensors, dates, base)
+    cache, original, traded, gpu = _family_paths(study, tensors, dates, base)
 
     altered = accounting.clone()
     altered[pivot:] *= -2
@@ -382,7 +384,8 @@ def run(args):
         review=review,
         targets=review_targets,
         primary_costs=chosen,
-        family_0bp=returns[:, 0],
+        family_0bp=returns[:, COSTS.index(0)],
+        daily_turnover=traded.cpu().numpy(),
     )
     with np.load("checkpoint.npz", allow_pickle=False) as data:
         if data["targets"].tobytes() != review_targets.tobytes() or data["review"].tobytes() != review.tobytes():

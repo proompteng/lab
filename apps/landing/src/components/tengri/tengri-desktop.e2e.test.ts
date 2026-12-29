@@ -1029,14 +1029,24 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     .toMatchObject({
       model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
+      fastMode: false,
       text: 'Read the workspace',
     })
   expect(mock.calls('create-thread')[0]).toMatchObject({
     model: 'gpt-6.3-astra',
     reasoningEffort: 'high',
+    fastMode: false,
   })
+  await expect(exactButton(tengri, 'Stop response')).toBeEnabled()
   await expect(model).toBeDisabled()
-  await expect(reasoning).toBeDisabled()
+  await expect(reasoning).toBeEnabled()
+  await reasoning.click()
+  await expect(page.getByText('Applies to your next turn')).toBeVisible()
+  await expect(exactButton(page, 'GPT-6.3 Astra')).toBeDisabled()
+  await exactButton(page, 'Fast mode').click()
+  await page.keyboard.press('Escape')
+  expect(mock.calls('send-turn')).toHaveLength(1)
+  expect(mock.calls('send-turn')[0]).toMatchObject({ fastMode: false, reasoningEffort: 'high' })
   const approvals = tengri.getByRole('combobox', { name: 'Approvals', exact: true })
   await expect(approvals).toBeEnabled()
   const approvalColor = await approvals.evaluate((element) => getComputedStyle(element).color)
@@ -1055,6 +1065,7 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   await chooseEffort(page, reasoning, 'Persistent')
   await page.reload()
   await expect(reasoning).toHaveText('Persistent')
+  await expect(reasoning).toHaveAccessibleDescription('Fast mode on')
   await expect(reasoning).toBeEnabled()
   await expect
     .poll(() => mock.calls('resume-thread').at(-1))
@@ -1066,6 +1077,8 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   await expect(slider).toBeVisible()
   await expect(slider).toHaveAttribute('max', '1')
   await expect(exactButton(page, 'Persistent')).toHaveCount(0)
+  await expect(exactButton(page, 'Fast mode')).toBeDisabled()
+  await expect(exactButton(page, 'Fast mode')).toHaveAttribute('aria-pressed', 'false')
   await slider.press('End')
   await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
   await slider.press('Home')
@@ -1166,7 +1179,10 @@ for (const failure of [
 }
 
 test('cancels a pending model catalog retry when the chat window closes', async ({ page }) => {
-  await page.clock.install()
+  // Keep the one-second retry pending even if dispatching the close click
+  // takes longer on a busy browser. Advance beyond its deadline after close.
+  await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
   const options: MockOptions = {
     codexModelsError: { status: 503, error: 'Tengri control plane is unavailable' },
   }
@@ -1174,6 +1190,7 @@ test('cancels a pending model catalog retry when the chat window closes', async 
   await page.goto('/')
   const tengri = desktopWindow(page, 'Tengri')
   await expect(tengri.getByRole('alert')).toContainText('Tengri control plane is unavailable')
+  expect(mock.calls('codex-models')).toHaveLength(1)
   await exactButton(tengri, 'Close Tengri').click()
   await expect(tengri).toHaveCount(0)
   options.codexModelsError = undefined
@@ -1475,29 +1492,45 @@ test('keeps an unavailable default visible until the user selects an available m
   await expect(tengri.getByRole('alert')).toHaveCount(0)
 })
 
-test('persists Finder changes', async ({ page }) => {
-  await visitDesktop(page)
+test('validates and persists Finder changes', async ({ page }) => {
+  const mock = await visitDesktop(page)
 
   const dock = desktopDock(page)
   await dock.getByRole('button', { name: 'Open Finder' }).click()
   const finder = desktopWindow(page, 'Finder')
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'New Folder', exact: true }).click()
-  await expect(finder.getByLabel('New folder name')).toBeFocused()
-  await finder.getByLabel('New folder name').fill('sandbox')
-  await finder.getByLabel('New folder name').press('Enter')
+  const name = finder.getByLabel('New folder name')
+  await expect(name).toBeFocused()
+  await name.fill('🐉'.repeat(64))
+  await name.press('Enter')
+  await expect(name).toHaveAccessibleDescription('Use a name no longer than 255 UTF-8 bytes')
+  expect(mock.calls('create-directory')).toHaveLength(0)
+
+  await name.fill('sandbox')
+  await name.press('Enter')
   const sandbox = finder.getByRole('button', { name: /sandbox/ })
   await sandbox.click()
+  expect(mock.calls('create-directory')).toMatchObject([{ path: '/workspace/sandbox' }])
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
   await finder.getByLabel('Rename item').fill('workspace-notes')
   await finder.getByLabel('Rename item').press('Enter')
+  await expectTengriCall(mock, 'move-file', {
+    sourcePath: '/workspace/sandbox',
+    destinationPath: '/workspace/workspace-notes',
+  })
   const renamed = finder.getByRole('button', { name: /workspace-notes/ })
   await expect(renamed).toBeVisible()
   await finder.getByRole('button', { name: 'Search files' }).click()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('workspace-notes')
+  const search = finder.getByRole('textbox', { name: 'Search files' })
+  await search.fill('workspace-notes')
+  await expectTengriCall(mock, 'search-files', { path: '/workspace', query: 'workspace-notes' })
+  await expect(finder.locator('[data-file-entry]')).toHaveCount(1)
   await expect(renamed).toBeVisible()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('')
+  await search.fill('')
+  const readme = exactButton(finder, 'README.md')
+  await expect(readme).toBeVisible()
 
   await renamed.click()
   await finder.getByRole('button', { name: 'Finder actions' }).click()
@@ -1505,7 +1538,9 @@ test('persists Finder changes', async ({ page }) => {
   const deleteDialog = page.getByRole('alertdialog', { name: 'Delete this item?' })
   await expect(deleteDialog).toContainText('workspace-notes')
   await exactButton(deleteDialog, 'Delete').click()
-  await expect(finder.getByRole('button', { name: /workspace-notes/ })).toHaveCount(0)
+  await expectTengriCall(mock, 'delete-file', { path: '/workspace/workspace-notes' })
+  await expect(readme).toBeVisible()
+  await expect(renamed).toHaveCount(0)
 })
 
 test('keeps the application menu and status controls separate on narrow viewports', async ({ page }) => {
@@ -3513,9 +3548,7 @@ test('resizes across all visible corners while keeping window controls clickable
   await expect(frame).toHaveCount(0)
 })
 
-test('magnifies the Dock without relayout and minimizes with native transform animation', async ({
-  page,
-}, testInfo) => {
+const openAnimatedDock = async (page: Page) => {
   await mockTengri(page)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.goto('/')
@@ -3531,6 +3564,11 @@ test('magnifies the Dock without relayout and minimizes with native transform an
         ),
     )
     .toBe(true)
+  return dock
+}
+
+test('magnifies the Dock without relayout under 4x CPU throttling', async ({ page }, testInfo) => {
+  const dock = await openAnimatedDock(page)
   const client = await page.context().newCDPSession(page)
   await client.send('Performance.enable')
   await client.send('Emulation.setCPUThrottlingRate', { rate: 4 })
@@ -3546,8 +3584,8 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   }
   await page.mouse.move(40, 60)
   const after = await metrics()
-  // Throttle only the measured sweeps, then check the normal window animation.
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+  await client.detach()
   const delta = Object.fromEntries(
     ['LayoutCount', 'LayoutDuration', 'RecalcStyleDuration', 'ScriptDuration', 'TaskDuration'].map((key) => {
       const start = before.get(key)
@@ -3561,8 +3599,12 @@ test('magnifies the Dock without relayout and minimizes with native transform an
     contentType: 'application/json',
   })
   expect(delta.LayoutCount).toBeLessThan(10)
+})
 
+test('minimizes with native transform animation and restores the original window bounds', async ({ page }) => {
+  const dock = await openAnimatedDock(page)
   const tengri = page.getByRole('region', { name: 'Tengri window', includeHidden: true })
+  await expect(tengri).toBeVisible()
   const wrapper = tengri.locator('..')
   const normalBounds = await tengri.boundingBox()
   const nativeTransforms = await wrapper.evaluateHandle((element) => {
@@ -3589,7 +3631,6 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   await expect.poll(() => tengri.boundingBox()).toEqual(normalBounds)
   await expect(tengri.getByRole('textbox', { name: 'Message your agent' })).toBeEnabled()
   await nativeTransforms.dispose()
-  await client.detach()
 })
 
 test('tracks the pointer during dragging without repeated desktop layout reads or release snapback', async ({
@@ -4294,10 +4335,12 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
     for (const [index, color] of colors.entries()) {
       const button = buttons.nth(index)
       const light = button.locator(':scope > span')
+      await expect(button).toHaveCSS('cursor', 'default')
       await expect(light).toHaveCSS('background-color', color)
+      await expect(light).toHaveCSS('background-image', /linear-gradient/)
       await expect(light).toHaveCSS('width', '14px')
       await expect(light).toHaveCSS('height', '14px')
-      await expect(light.locator(':scope > span')).toHaveCSS('opacity', '0')
+      await expect(light.locator('svg')).toHaveCSS('opacity', '0')
       const target = await button.boundingBox()
       if (!target) throw new Error(`${app} window control is missing`)
       expect(target.width).toBeGreaterThanOrEqual(24)
@@ -4313,7 +4356,7 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
     await controls.screenshot({ path: testInfo.outputPath(`${app.toLowerCase()}-controls-idle.png`) })
     await controls.getByRole('button', { name: `Minimize ${app}` }).hover()
     for (const button of await buttons.all()) {
-      await expect(button.locator(':scope > span > span')).toHaveCSS('opacity', '1')
+      await expect(button.locator('svg')).toHaveCSS('opacity', '1')
     }
     await controls.screenshot({ path: testInfo.outputPath(`${app.toLowerCase()}-controls-hover.png`) })
     await controls.getByRole('button', { name: `Maximize ${app}` }).click()
@@ -4337,6 +4380,7 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
       .evaluateAll((elements) => elements.map((light) => getComputedStyle(light).backgroundColor))
     expect(new Set(inactiveColors).size).toBe(1)
     expect(colors).not.toContain(inactiveColors[0])
+    await expect(buttons.first().locator(':scope > span')).toHaveCSS('background-image', 'none')
     await exactButton(dock, `Open ${app}`).click()
     await controls.getByRole('button', { name: `Close ${app}` }).press('Enter')
     await expect(frame).toHaveCount(0)
@@ -4525,6 +4569,8 @@ test('keeps Dock tooltips above magnified artwork, centers idle icons, and stays
   const expectWithinViewport = async (button: Locator) => {
     const tooltip = button.locator('[role="tooltip"]')
     await expect(tooltip).toHaveCSS('opacity', '1')
+    await expect(tooltip).toBeInViewport({ ratio: 0.99 })
+    await expect(button.locator('img')).toBeInViewport({ ratio: 0.99 })
     const bounds = await tooltip.boundingBox()
     if (!bounds) throw new Error('Dock tooltip is missing')
     expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -4581,6 +4627,7 @@ test('keeps a wide focused Dock tooltip within the viewport while neighbouring i
   await expect.poll(async () => (await code.locator('img').boundingBox())?.width ?? 0).toBeGreaterThan(70)
   await expect(finder).toBeFocused()
   await expect(tooltip).toHaveCSS('opacity', '1')
+  await expect(tooltip).toBeInViewport({ ratio: 0.99 })
   const bounds = await tooltip.boundingBox()
   if (!bounds) throw new Error('Focused Dock tooltip is missing')
   expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -7062,6 +7109,9 @@ test('retains pasted images and text after a failed send and supports retry', as
   await expect(prompt).toHaveValue('Inspect this screenshot')
   await expect(page.getByRole('list', { name: 'Image attachments' }).getByRole('img')).toHaveCount(1)
   const original = mock.calls('send-turn')[0]
+  await page.getByRole('button', { name: /^Reasoning effort,/ }).click()
+  await exactButton(page, 'Fast mode').click()
+  await page.keyboard.press('Escape')
   await chooseEffort(page, page.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await exactButton(page, 'Send message').click()
   await expect.poll(() => mock.calls('send-turn').length).toBe(2)
@@ -7069,7 +7119,9 @@ test('retains pasted images and text after a failed send and supports retry', as
   expect(retry.operationId).toBe(original?.operationId)
   expect(retry.model).toBe(original?.model)
   expect(retry.reasoningEffort).toBe(original?.reasoningEffort)
-  await expect(page.getByText('This retry uses the original message model and reasoning settings.')).toBeVisible()
+  expect(original?.fastMode).toBe(false)
+  expect(retry.fastMode).toBe(original?.fastMode)
+  await expect(page.getByText('This retry uses the original model, reasoning effort and speed.')).toBeVisible()
   await expect(page.getByRole('list', { name: 'Image attachments' })).toHaveCount(0)
 })
 
@@ -9672,6 +9724,7 @@ for (const width of [320, 390, 430]) {
           page.locator('[data-tengri-dock-container]').evaluate((element) => element.getBoundingClientRect().height),
         )
         .toBe(0)
+      await expect(page.locator('[data-tengri-dock]')).toBeHidden()
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
         .toBeLessThanOrEqual(1)
@@ -9687,6 +9740,7 @@ for (const width of [320, 390, 430]) {
         .poll(() => page.locator('main.tengri-theme').evaluate((element) => element.getBoundingClientRect().height))
         .toBe(844)
       await expect(composer).toHaveValue('Keep this unsent phone draft')
+      await expect(desktopDock(page)).toBeVisible()
       await composer.blur()
       await exactButton(chat, 'Show conversations').tap()
       const sidebar = chat.getByTestId('agent-conversation-sidebar')

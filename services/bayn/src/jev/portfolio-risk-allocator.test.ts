@@ -1,19 +1,10 @@
 import { describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { Result } from 'effect'
 import fc from 'fast-check'
 
-import {
-  runPortfolioAllocatorStudy,
-  type PortfolioAllocatorStudyTapeSchema,
-} from '../../tools/research/portfolio-allocator-study'
-import { sha256 } from '../hash'
 import { currentEquityUniverse } from '../strategy/intraday-market'
-import { IntradayAlphaSetup, IntradayAlphaSide } from './intraday-alpha-filter'
 import {
+  allocateConcurrentPortfolioRisk,
   allocatePortfolioRisk,
   defaultPortfolioRiskPolicy,
   evaluateIntradayDrawdownThrottle,
@@ -24,6 +15,7 @@ import {
   type PortfolioRiskPolicy,
 } from './portfolio-risk-allocator'
 import { RiskParitySide } from './risk-parity-sizing'
+import { v53PortfolioRiskPolicy } from './v47-equity-policy'
 
 const EQUITY = 100_000_000_000n
 const PRICE = 100_000_000n
@@ -220,6 +212,7 @@ describe('portfolio admissions', () => {
       { ...flat(), positions: [position, position] },
       { ...flat(), positions: [{ ...position, cluster: 'BROAD_INDEX' }] },
       { ...flat(), positions: [{ ...position, stopRiskMicros: '0' }] },
+      { ...flat(), positions: [{ ...position, stopRiskMicros: '-1' }] },
       { ...flat(1n), positions: [{ ...position, side: Short }] },
     ])
       expect(Result.isFailure(allocatePortfolioRisk(book, entry, water()))).toBe(true)
@@ -244,6 +237,253 @@ describe('portfolio admissions', () => {
       expect(Result.isFailure(portfolioRiskPolicyHash(policy))).toBe(true)
       expect(Result.isFailure(allocatePortfolioRisk(flat(), entry, water(), policy))).toBe(true)
     }
+  })
+
+  it('enforces existing per-position breach guard and rejects zero-risk sentinel positions', () => {
+    const driftedPolicy: PortfolioRiskPolicy = {
+      ...defaultPortfolioRiskPolicy,
+      maxConcurrentPositions: 4,
+      maxPortfolioGrossWeightBps: 15_000,
+      maxPortfolioNetDirectionalWeightBps: 10_000,
+      maxAggregateOpenRiskBps: 180,
+      maxPerPositionWeightBps: 5_000,
+      maxSameDirectionPerCluster: 2,
+      riskBudgetBps: 45,
+      hardHaltDrawdownBps: 180,
+    }
+    const driftedBook: PortfolioRiskBook = {
+      cashMicros: '50000000000',
+      buyingPowerMicros: '50000000000',
+      positions: [
+        {
+          symbol: 'NVDA',
+          side: Long,
+          cluster: 'SEMICONDUCTORS',
+          // 50.09% of equity ($100,180,000,000) exceeds maxPerPositionWeightBps (50%)
+          notionalMicros: '50180000000',
+          stopRiskMicros: '120000000',
+        },
+      ],
+    }
+    expect(decide(driftedBook, candidate('INTC', Long, PRICE, 500_000n, 1_000n), driftedPolicy)).toMatchObject({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+    const zeroRiskBook: PortfolioRiskBook = {
+      ...driftedBook,
+      positions: [{ ...driftedBook.positions[0]!, notionalMicros: '40000000000', stopRiskMicros: '0' }],
+    }
+    expect(Result.isFailure(allocatePortfolioRisk(zeroRiskBook, candidate('INTC'), water(), driftedPolicy))).toBe(true)
+  })
+
+  it('rejects both same-direction and opposite-direction entries when existing net exceeds cap', () => {
+    const netCapBook: PortfolioRiskBook = {
+      cashMicros: '65000000000',
+      buyingPowerMicros: '65000000000',
+      positions: [
+        {
+          symbol: 'NVDA',
+          side: Long,
+          cluster: 'SEMICONDUCTORS',
+          notionalMicros: '18000000000',
+          stopRiskMicros: '120000000',
+        },
+        {
+          symbol: 'MSFT',
+          side: Long,
+          cluster: 'MEGACAP_TECH',
+          notionalMicros: '18000000000',
+          stopRiskMicros: '120000000',
+        },
+      ],
+    }
+    // Equity = $101B micros, net = +$36B (> 30% = $30.3B).
+    expect(decide(netCapBook, candidate('SPY', Long))).toMatchObject({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+    expect(decide(netCapBook, candidate('SPY', Short))).toMatchObject({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+  })
+})
+
+describe('concurrent pre-fill reservations', () => {
+  const batch = (candidates: readonly PortfolioRiskCandidate[]) => ({
+    book: flat(),
+    reservations: [],
+    candidates,
+    drawdown: water(),
+    policy: defaultPortfolioRiskPolicy,
+  })
+  const reserve = (input: Parameters<typeof allocateConcurrentPortfolioRisk>[0]) =>
+    Result.getOrThrow(allocateConcurrentPortfolioRisk(input))
+
+  it('bounds either one-sided fill subset, even if the opposite order never executes', () => {
+    for (const side of [Long, Short]) {
+      const inverse = side === Long ? Short : Long
+      const input = batch([
+        candidate('NVDA', side, PRICE, 150_000n),
+        candidate('AAPL', inverse, PRICE, 150_000n),
+        candidate('SPY', side, PRICE, 150_000n),
+      ])
+      const result = reserve(input)
+      expect(result.decisions.map((d) => d.admitted && d.shares)).toEqual(['200', '200', '100'])
+      expect(result.reservations.map((p) => p.stopRiskMicros)).toEqual(['30000000', '30000000', '15000000'])
+      expect(input.book).toEqual(flat())
+      expect(input.reservations).toEqual([])
+      const first = reserve({ ...input, candidates: input.candidates.slice(0, 2) })
+      const next = reserve({ ...input, candidates: input.candidates.slice(2), reservations: first.reservations })
+      expect(next.reservations).toEqual(result.reservations)
+      expect(first.reservations).toHaveLength(2)
+      expect(Object.isFrozen(next.reservations)).toBe(true)
+      expect(Object.isFrozen(next.reservations[0])).toBe(true)
+    }
+  })
+
+  it('respects free cash even when leveraged v53 buying power could fund more shorts', () => {
+    const input = batch([candidate('NVDA', Short), candidate('AAPL'), candidate('SPY')])
+    const snapshot = { ...input, policy: v53PortfolioRiskPolicy, book: flat(EQUITY, 2n * EQUITY) }
+    const outcomes = (result: ReturnType<typeof reserve>) =>
+      result.decisions.map((d) => (d.admitted ? d.shares : d.reason))
+    expect(outcomes(reserve(snapshot))).toEqual(['666', '1', 'NO_WHOLE_SHARE_CAPACITY'])
+
+    // A settled $10k short adds $10k to cash but locks $15k, leaving $95k before the next order.
+    const held = admit(snapshot.book, candidate('MSFT', Short, PRICE, 1_000_000n, 100n), v53PortfolioRiskPolicy)
+    expect(outcomes(reserve({ ...snapshot, book: held.nextBook }))).toEqual([
+      '633',
+      'NO_WHOLE_SHARE_CAPACITY',
+      'NO_WHOLE_SHARE_CAPACITY',
+    ])
+  })
+
+  it('reserves 150% up front per short, including the odd micro, with no sale proceeds to spend', () => {
+    const odd = PRICE + 1n
+    const input = batch([candidate('NVDA', Short, odd, 1_000_000n, 1n), candidate('SPY', Short, odd)])
+    const shares = (power: bigint) =>
+      reserve({ ...input, book: flat(EQUITY, power) }).decisions.map((d) => (d.admitted ? d.shares : d.reason))
+    expect(shares(150_000_001n)).toEqual(['NO_WHOLE_SHARE_CAPACITY', 'NO_WHOLE_SHARE_CAPACITY'])
+    expect(shares(150_000_002n)).toEqual(['1', 'NO_WHOLE_SHARE_CAPACITY'])
+    expect(shares(300_000_003n)).toEqual(['1', 'NO_WHOLE_SHARE_CAPACITY'])
+    expect(shares(300_000_004n)).toEqual(['1', '1'])
+    const short = { ...candidate('NVDA', Short), effectiveEntryPriceMicros: '99000000' }
+    const plan = reserve({ ...batch([short, candidate('SPY')]), book: flat(EQUITY, 150_000_000n) })
+    expect(plan.reservations).toMatchObject([{ notionalMicros: '100000000', stopRiskMicros: '2000000' }])
+    expect(plan.decisions[1]).toEqual({ admitted: false, reason: 'NO_WHOLE_SHARE_CAPACITY' })
+  })
+
+  it('counts settled and pending risk, slots, symbols and cluster direction without charging rejected rows', () => {
+    const held = admit(flat(), candidate('NVDA'))
+    const input = {
+      ...batch([
+        candidate('NVDA', Short),
+        candidate('MSFT', Short),
+        candidate('MSFT'),
+        candidate('AAPL', Short),
+        candidate('SPY'),
+        candidate('AMD', Short),
+      ]),
+      book: held.nextBook,
+      policy: { ...defaultPortfolioRiskPolicy, maxAggregateOpenRiskBps: 25 },
+    }
+    const result = reserve(input)
+    expect(result.decisions.map((d) => (d.admitted ? d.shares : d.reason))).toEqual([
+      'SYMBOL_ALREADY_OPEN',
+      '120',
+      'SYMBOL_ALREADY_OPEN',
+      'CLUSTER_LIMIT',
+      '10',
+      'SLOT_LIMIT',
+    ])
+    expect(result.reservations.map((p) => p.symbol)).toEqual(['MSFT', 'SPY'])
+    const short = result.reservations[0]!
+    const next = { ...input, candidates: [candidate('SPY')] }
+    const residual = (stopRiskMicros: string) =>
+      reserve({ ...next, reservations: [{ ...short, stopRiskMicros }] }).decisions[0]
+    expect(residual('129000000')).toMatchObject({ admitted: true, shares: '1' })
+    expect(residual('129000001')).toEqual({ admitted: false, reason: 'NO_WHOLE_SHARE_CAPACITY' })
+    expect(residual('130000001')).toEqual({ admitted: false, reason: 'EXISTING_LIMIT_BREACH' })
+    for (const reservations of [
+      [held.position],
+      [short, short],
+      [{ ...short, stopRiskMicros: '0' }],
+      [{ ...short, stopRiskMicros: '-1' }],
+    ])
+      expect(Result.isFailure(allocateConcurrentPortfolioRisk({ ...next, reservations }))).toBe(true)
+  })
+
+  it('never nets away an existing breach and never allocates while halted, under-collateralized or unprotected', () => {
+    const { position } = admit(flat(), candidate('NVDA', Short))
+    const input = batch([candidate('SPY')])
+    const short = { ...position, notionalMicros: '31000000000' }
+    const policy = { ...defaultPortfolioRiskPolicy, maxPerPositionWeightBps: 4_000 }
+    expect(reserve({ ...input, reservations: [short], policy }).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+    const zero = { ...position, stopRiskMicros: '0' }
+    expect(
+      Result.isFailure(allocateConcurrentPortfolioRisk({ ...input, book: { ...flat(), positions: [zero] } })),
+    ).toBe(true)
+    expect(reserve({ ...input, drawdown: { ...water(), halted: true } }).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'SESSION_HALTED',
+    })
+    expect(reserve({ ...input, book: flat(EQUITY, 1n), reservations: [position] }).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'COLLATERAL_DEFICIT',
+    })
+    expect(reserve(batch([candidate('NVDA', Long, PRICE, 149_999n)])).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'INVALID_STOP',
+    })
+  })
+
+  it('property: every fill subset respects gross, signed net, stop risk and initial collateral', () => {
+    const order = fc.record({
+      symbol: fc.constantFrom<Symbol>('NVDA', 'AMD', 'MSFT', 'NFLX', 'AAPL', 'QQQ', 'SPY'),
+      side: fc.constantFrom(Long, Short),
+      price: fc.bigInt({ min: PRICE, max: 5n * PRICE }),
+      stop: fc.bigInt({ min: 750_000n, max: 5_000_000n }),
+    })
+    fc.assert(
+      fc.property(
+        fc.array(order, { minLength: 1, maxLength: 10 }),
+        fc.bigInt({ min: PRICE, max: EQUITY }),
+        fc.constantFrom(Long, Short),
+        (orders, buyingPower, side) => {
+          const held = admit(flat(), candidate('INTC', side, PRICE, 1_000_000n, 10n))
+          const book = { ...held.nextBook, buyingPowerMicros: buyingPower.toString() }
+          const input = batch(orders.map((o) => candidate(o.symbol, o.side, o.price, o.stop)))
+          const policy = { ...input.policy, maxConcurrentPositions: 4, maxSameDirectionPerCluster: 2 } as const
+          const { reservations } = reserve({ ...input, book, policy })
+          expect(reservations.length).toBeLessThanOrEqual(3)
+          expect(new Set(reservations.map(({ symbol }) => symbol)).size).toBe(reservations.length)
+          for (let mask = 0; mask < 1 << reservations.length; mask++) {
+            let gross = 10n * PRICE
+            let net = side === Short ? -gross : gross
+            let risk = 10_000_000n
+            let funding = 0n
+            for (const [index, p] of reservations.entries()) {
+              if (!(mask & (1 << index))) continue
+              const amount = BigInt(p.notionalMicros)
+              gross += amount
+              net += p.side === Short ? -amount : amount
+              expect(BigInt(p.stopRiskMicros)).toBeGreaterThan(0n)
+              risk += BigInt(p.stopRiskMicros)
+              funding += p.side === Short ? (3n * amount + 1n) / 2n : amount
+            }
+            expect(gross).toBeLessThanOrEqual(60_000_000_000n)
+            expect(net < 0n ? -net : net).toBeLessThanOrEqual(30_000_000_000n)
+            expect(risk).toBeLessThanOrEqual(360_000_000n)
+            expect(funding).toBeLessThanOrEqual(buyingPower)
+            expect(funding).toBeLessThanOrEqual(EQUITY - (side === Long ? 10n : 5n) * PRICE)
+          }
+        },
+      ),
+      { seed: 53_150, numRuns: 300 },
+    )
   })
 })
 
@@ -469,258 +709,5 @@ describe('portfolio risk invariants', () => {
       ),
       { seed: 252, numRuns: 150 },
     )
-  })
-})
-
-type Tape = typeof PortfolioAllocatorStudyTapeSchema.Type
-type TapeFrame = Tape['sessions'][number]['frames'][number]
-const studyEntry = (symbol: Symbol, side: RiskParitySide): TapeFrame['candidates'][number] => ({
-  symbol,
-  side: side === Long ? IntradayAlphaSide.Long : IntradayAlphaSide.Short,
-  setup: side === Long ? IntradayAlphaSetup.SupportRecovery : IntradayAlphaSetup.ResistanceRejection,
-  plannedEntryPriceMicros: PRICE.toString(),
-  stopPriceMicros: (PRICE + (side === Short ? 1_000_000n : -1_000_000n)).toString(),
-  targetPriceMicros: (PRICE + (side === Short ? -10_000_000n : 10_000_000n)).toString(),
-  plannedTargetQuantityAtoms: '1000000000000',
-  displayedBidQuantityAtoms: '1000000000000',
-  modeledGainMicros: '1000',
-  modeledLossMicros: '900',
-})
-const quote = (symbol: Symbol, price = PRICE) => ({ symbol, bidMicros: price.toString(), askMicros: price.toString() })
-const tapeFor = (sessions: number, frame: (day: number, minute: number) => Omit<TapeFrame, 'observedAt'>): Tape => ({
-  schemaVersion: 'bayn.jev-portfolio-allocator-tape.v1',
-  tapeKind: 'synthetic',
-  initialEquityMicros: EQUITY.toString(),
-  additionalCostBpsPerSide: 0,
-  sessions: Array.from({ length: sessions }, (_, day) => {
-    const date: Tape['sessions'][number]['date'] = `2026-12-${day + 11}`
-    const regularOpenAt = `${date}T14:30:00.000Z`
-    const regularCloseAt = `${date}T15:20:00.000Z`
-    const start = Date.parse(regularOpenAt)
-    return {
-      date,
-      regularOpenAt,
-      regularCloseAt,
-      frames: Array.from({ length: 51 }, (_, minute) => ({
-        observedAt: new Date(start + minute * 60_000).toISOString(),
-        ...frame(day, minute),
-      })),
-    }
-  }),
-})
-type Study = ReturnType<typeof runPortfolioAllocatorStudy>
-const scenario = (study: Study, slots: number, halt = 80, cap = 1, risk = 12) => {
-  const match = study.scenarios.find(
-    ({ policy }) =>
-      policy.maxConcurrentPositions === slots &&
-      policy.hardHaltDrawdownBps === halt &&
-      policy.maxSameDirectionPerCluster === cap &&
-      policy.riskBudgetBps === risk,
-  )
-  if (match === undefined) throw new Error('Missing requested scenario')
-  return match
-}
-
-describe('offline portfolio allocator study', () => {
-  const overlappingTape = (days: number) => {
-    const entries = [
-      studyEntry('NVDA', Short),
-      studyEntry('AMD', Short),
-      studyEntry('SMH', Short),
-      studyEntry('NFLX', Short),
-      studyEntry('MSFT', Long),
-    ]
-    const excluded = { ...studyEntry('QQQ', Short), setup: IntradayAlphaSetup.BaseBreakdown }
-    return tapeFor(days, (day, minute) => {
-      const move = minute >= 45 ? BigInt((day % 2 === 0 ? 1 : -1) * (300_000 + day * 20_000)) : 0n
-      return {
-        quotes: [
-          ...entries.map(({ symbol, side }) =>
-            quote(symbol, PRICE + (side === IntradayAlphaSide.Short ? -move : move)),
-          ),
-          quote('QQQ'),
-        ],
-        candidates: minute === 0 ? [excluded, ...entries] : [],
-      }
-    })
-  }
-
-  it('runs the paired grid, replays 45-minute holds and computes session-level CSCV and bootstrap', () => {
-    const report = runPortfolioAllocatorStudy(overlappingTape(10))
-    expect(report.scenarios).toHaveLength(30)
-    expect(new Set(report.scenarios.map(({ policyHash }) => policyHash)).size).toBe(30)
-    expect(report.alphaFilterRejections).toBe(10)
-    const baseline = scenario(report, 1)
-    const two = scenario(report, 2)
-    const three = scenario(report, 3)
-    expect(report.baselinePolicyHash).toBe(baseline.policyHash)
-    expect([baseline, two, three].map(({ peakConcurrentPositions }) => peakConcurrentPositions)).toEqual([1, 2, 3])
-    expect([baseline, two, three].map(({ daily }) => daily[0]?.netPnlMicros)).toEqual([
-      '36000000',
-      '72000000',
-      '108000000',
-    ])
-    expect([baseline, two, three].map(({ exits }) => exits)).toEqual(
-      [10, 20, 30].map((time) => ({ time, stop: 0, target: 0, close: 0 })),
-    )
-    expect(three.rejectionCounts['CLUSTER_LIMIT']).toBe(20)
-    expect(scenario(report, 3, 80, 2).rejectionCounts['CLUSTER_LIMIT']).toBe(10)
-    expect(BigInt(three.peakShortCollateralMicros)).toBeGreaterThan(2n * 18_000_000_000n)
-    expect(scenario(report, 3, 80, 1, 24).daily[0]?.netPnlMicros).toBe('108000000')
-    expect(scenario(report, 1, 80, 1, 24).daily[0]?.netPnlMicros).toBe('60000000')
-
-    expect(report.cscv).toMatchObject({ blocks: 10, splits: 252, coveredSessions: 10, excludedTailSessions: 0 })
-    expect(report.cscv.selection.find(({ metric }) => metric === 'sharpe')?.validSplits).toBe(252)
-    expect(report.cscv.selection.find(({ metric }) => metric === 'calmar')?.validSplits).toBe(250)
-    expect(baseline.bootstrap?.returnOnEquityDeltaVsBaseline).toEqual({ defined: 2_000, p025: 0, p975: 0 })
-    expect(three.bootstrap?.maxDrawdown.defined).toBe(2_000)
-    expect(three.bootstrap?.sharpe.p025).not.toBeNull()
-    expect(three.bootstrap?.calmar.p025).not.toBeNull()
-    expect(report).toEqual(runPortfolioAllocatorStudy(overlappingTape(10)))
-  })
-
-  it('marks and throttles before new admissions, exits on a gapped stop, and resets only on the next session', () => {
-    const report = runPortfolioAllocatorStudy(
-      tapeFor(2, (day, minute) => ({
-        quotes: [quote('NVDA', minute >= 10 ? 104_000_000n : PRICE), quote('SPY')],
-        candidates:
-          day === 0 && minute === 0 ? [studyEntry('NVDA', Short)] : minute === 10 ? [studyEntry('SPY', Long)] : [],
-      })),
-    )
-    const standard = scenario(report, 1)
-    const strict = scenario(report, 1, 40)
-    expect(standard.daily[0]).toMatchObject({
-      entries: 2,
-      halted: false,
-      netPnlMicros: '-480000000',
-      maxDrawdown: 0.0048,
-      minimumRiskMultiplierBps: 4000,
-    })
-    expect(strict.daily[0]).toMatchObject({ entries: 1, halted: true, netPnlMicros: '-480000000' })
-    expect(strict.daily[1]).toMatchObject({
-      entries: 1,
-      halted: false,
-      netPnlMicros: '0',
-      minimumRiskMultiplierBps: 10000,
-    })
-    expect(strict.rejectionCounts['SESSION_HALTED']).toBe(1)
-    expect(strict.exits).toEqual({ stop: 1, close: 1, target: 0, time: 0 })
-    expect(strict.metrics.returnOnEquity).toBe(-0.0048)
-    expect(strict.metrics.sharpe).toBeCloseTo(-Math.sqrt(126), 12)
-    expect(strict.metrics.calmar).toBeCloseTo((0.9952 ** 126 - 1) / 0.0048, 10)
-    expect(strict.bootstrap.returnOnEquity.p025).toBeCloseTo(0.9952 ** 2 - 1, 12)
-    expect(strict.bootstrap.returnOnEquity.p975).toBe(0)
-    expect(strict.bootstrap.maxDrawdown.p975).toBeCloseTo(1 - 0.9952 ** 2, 12)
-  })
-
-  it('latches on unrealized drawdown even if marks recover before the next candidate', () => {
-    const report = runPortfolioAllocatorStudy(
-      tapeFor(1, (_, minute) => ({
-        quotes: [quote('INTC', minute === 5 || minute === 7 ? 108_000_000n : PRICE), quote('SPY')],
-        candidates: minute === 0 ? [studyEntry('INTC', Long)] : minute === 7 ? [studyEntry('SPY', Long)] : [],
-      })),
-    )
-    const result = scenario(report, 2)
-    expect(result.daily[0]).toMatchObject({ entries: 1, netPnlMicros: '0', halted: true })
-    expect(result.maxDrawdownMicros).toBe('960000000')
-    expect(result.rejectionCounts['SESSION_HALTED']).toBe(1)
-  })
-
-  it('uses adverse costs at both fills and does not mark beyond a due limit exit', () => {
-    const costs = {
-      ...tapeFor(1, (_, minute) => ({
-        quotes: [{ ...quote('SPY', 99_990_000n), askMicros: '100010000' }],
-        candidates: minute === 0 ? [studyEntry('SPY', Long)] : [],
-      })),
-      additionalCostBpsPerSide: 1,
-    }
-    const timed = scenario(runPortfolioAllocatorStudy(costs), 1)
-    // 117 shares at 100,020,001 micros, sold at 99,980,001 micros.
-    expect(timed.netPnlMicros).toBe('-4680000')
-    expect(timed.exits.time).toBe(1)
-
-    const target = scenario(
-      runPortfolioAllocatorStudy(
-        tapeFor(1, (_, minute) => ({
-          quotes: [quote('NVDA', minute > 0 ? 89_800_000n : PRICE)],
-          candidates: minute === 0 ? [studyEntry('NVDA', Short)] : [],
-        })),
-      ),
-      1,
-    )
-    expect(target.netPnlMicros).toBe('1200000000')
-    expect(target.maxDrawdownMicros).toBe('0')
-    expect(target.exits.target).toBe(1)
-  })
-
-  it('does not count the 150 bp drawdown boundary as a pass when a stop gaps through the halt', () => {
-    const report = runPortfolioAllocatorStudy(
-      tapeFor(1, (_, minute) => ({
-        quotes: [quote('NVDA', minute === 0 ? PRICE : 112_500_000n)],
-        candidates: minute === 0 ? [studyEntry('NVDA', Short)] : [],
-      })),
-    )
-    const baseline = scenario(report, 1)
-    expect(baseline.metrics.maxDrawdown).toBe(0.015)
-    expect(baseline.netPnlMicros).toBe('-1500000000')
-    expect(baseline.strictlyBelow150BpsMaxDrawdown).toBe(false)
-    expect(baseline.daily[0]?.halted).toBe(true)
-  })
-
-  it('rejects a short collateral deficit at the observed mark instead of pricing a fictitious recovery', () => {
-    const tape = tapeFor(1, (_, minute) => ({
-      quotes: [quote('NVDA', minute === 0 ? PRICE : 700_000_000n)],
-      candidates: minute === 0 ? [studyEntry('NVDA', Short)] : [],
-    }))
-    expect(() => runPortfolioAllocatorStudy(tape)).toThrow('150% collateral shortfall at mark')
-  })
-
-  it('rejects incomplete coverage, unordered frames, and duplicate/crossed quotes rather than filling them', () => {
-    const tape = overlappingTape(1)
-    const day = tape.sessions[0]
-    if (day === undefined) throw new Error('Missing fixture session')
-    const replaceFrame = (minute: number, patch: Partial<TapeFrame>) => ({
-      ...tape,
-      sessions: [{ ...day, frames: day.frames.map((frame, i) => (i === minute ? { ...frame, ...patch } : frame)) }],
-    })
-    expect(() => runPortfolioAllocatorStudy(replaceFrame(1, { quotes: [] }))).toThrow(
-      'missing executable quote for NVDA',
-    )
-    expect(() => runPortfolioAllocatorStudy(replaceFrame(1, { observedAt: day.regularOpenAt }))).toThrow(
-      'missing or unordered minute',
-    )
-    expect(() => runPortfolioAllocatorStudy(replaceFrame(1, { quotes: [quote('NVDA'), quote('NVDA')] }))).toThrow(
-      'duplicate, crossed or non-executable',
-    )
-    expect(() =>
-      runPortfolioAllocatorStudy(replaceFrame(1, { quotes: [{ ...quote('NVDA'), askMicros: '1' }] })),
-    ).toThrow('duplicate, crossed or non-executable')
-  })
-
-  it('runs the CLI on byte-pinned local input and refuses a mismatched digest', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'bayn-portfolio-allocator-'))
-    try {
-      const path = join(dir, 'tape.json')
-      const bytes = JSON.stringify(overlappingTape(1))
-      writeFileSync(path, bytes)
-      const cli = fileURLToPath(new URL('../../tools/research/portfolio-allocator-study.ts', import.meta.url))
-      const run = (digest: string) => Bun.spawnSync([process.execPath, cli, '--input', path, '--input-sha256', digest])
-      const good = run(sha256(bytes))
-      expect(good.stderr.toString()).toBe('')
-      expect(good.exitCode).toBe(0)
-      expect(JSON.parse(good.stdout.toString())).toMatchObject({
-        inputSha256: sha256(bytes),
-        tapeKind: 'synthetic',
-        sessions: 1,
-        cscv: { splits: 0 },
-        assumptions: { bootstrapDraws: 0 },
-      })
-      const bad = run(sha256(bytes + '\n'))
-      expect(bad.exitCode).toBe(1)
-      expect(bad.stdout.toString()).toBe('')
-      expect(bad.stderr.toString()).toContain('SHA-256 mismatch')
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
   })
 })

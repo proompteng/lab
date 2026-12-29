@@ -37,4 +37,17 @@ export const intradayAlphaEquitySymbols = Object.freeze(
   ),
 )
 
+/**
+ * 17 single-name equities for v4 afternoon multi-horizon cross-sectional reversal (excludes SPY, CRDO,
+ * QQQ, SMH, and index ETF IWM so the reversal book holds only single-name equities disjoint from ETFs).
+ */
+export const intradayAlphaV4EquitySymbols = Object.freeze(
+  intradayAlphaEquitySymbols.filter((symbol) => symbol !== 'IWM'),
+)
+
+/** 19 liquid candidates for v4 (17 single-name equities + QQQ/SMH noise-area ETFs). */
+export const intradayAlphaV4CandidateSymbols = Object.freeze(
+  [...intradayAlphaV4EquitySymbols, ...intradayAlphaNoiseAreaSymbols].sort(),
+)
+
 export const intradayAlphaBenchmarkSymbol = 'SPY' as const

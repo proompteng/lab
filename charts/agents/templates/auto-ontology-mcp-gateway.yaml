@@ -91,7 +91,7 @@ spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: true
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 75
+      terminationGracePeriodSeconds: 120
       {{- with $config.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}

@@ -176,11 +176,21 @@ def exercise(cached):
             )
             assert not store.blob(reused_digest).exists()
             head = request("HEAD", "/v2/lab/reuse/blobs/" + reused_digest)[0]
-            if head == 404:
+            mount = request(
+                "POST",
+                f"/v2/lab/other/blobs/uploads/?mount={reused_digest}&from=lab/reuse",
+                b"",
+            )[0]
+            status_without_reupload, expected = manifest(
+                "lab/reuse", reused, reused_diff, "repushed"
+            )
+            if status_without_reupload == 400:
                 upload("lab/reuse", reused)
+                status, expected = manifest(
+                    "lab/reuse", reused, reused_diff, "repushed"
+                )
             else:
-                assert head == 200
-            status, expected = manifest("lab/reuse", reused, reused_diff, "repushed")
+                status = status_without_reupload
             pull_ok = False
             truncated = False
             if status == 201:
@@ -206,6 +216,8 @@ def exercise(cached):
             return {
                 "cacheEnabled": cached,
                 "headAfterCollection": head,
+                "mountAfterCollection": mount,
+                "manifestWithoutReuploadStatus": status_without_reupload,
                 "repushManifestStatus": status,
                 "fullPullMatches": pull_ok,
                 "truncatedPull": truncated,
@@ -220,13 +232,20 @@ def exercise(cached):
 
 baseline = exercise(True)
 assert (
-    baseline["headAfterCollection"] == 200
+    baseline["mountAfterCollection"] == 201
+    and baseline["manifestWithoutReuploadStatus"] == 201
     and baseline["repushManifestStatus"] == 201
     and not baseline["fullPullMatches"]
 ), baseline
 shutil.rmtree(ROOT.parent.parent)
 fixed = exercise(False)
-assert fixed["headAfterCollection"] == 404 and fixed["fullPullMatches"], fixed
+assert (
+    fixed["headAfterCollection"] == 404
+    and fixed["mountAfterCollection"] == 202
+    and fixed["manifestWithoutReuploadStatus"] == 400
+    and fixed["repushManifestStatus"] == 201
+    and fixed["fullPullMatches"]
+), fixed
 print(
     json.dumps(
         {

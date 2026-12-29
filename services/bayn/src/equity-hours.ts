@@ -77,7 +77,7 @@ export const equityFeatureSegmentStartMs = (instantMs: number): number => {
   )
 }
 
-export const equityClockSession = (instant: string): 'pre' | 'regular' | 'post' | null => {
+export const equityClockSession = (instant: string, regularCloseAt?: string): 'pre' | 'regular' | 'post' | null => {
   // Keep Effect's parsing and zoned range checks, without decomposing an entire local date for every quote.
   const zoned = DateTime.makeZonedUnsafe(instant, { timeZone })
   const parts = clockFormatter.formatToParts(DateTime.toEpochMillis(zoned))
@@ -96,11 +96,21 @@ export const equityClockSession = (instant: string): 'pre' | 'regular' | 'post' 
         const original = DateTime.toParts(zoned)
         return original.hour * 60 + original.minute
       })()
-  return minute < equityDataHours.openMinute || minute >= equityDataHours.closeMinute
-    ? null
-    : minute < 9 * 60 + 30
-      ? 'pre'
-      : minute < 16 * 60
-        ? 'regular'
-        : 'post'
+  const session =
+    minute < equityDataHours.openMinute || minute >= equityDataHours.closeMinute
+      ? null
+      : minute < 9 * 60 + 30
+        ? 'pre'
+        : minute < 16 * 60
+          ? 'regular'
+          : 'post'
+  if (session !== 'regular' || regularCloseAt === undefined) return session
+  const closeZoned = DateTime.makeZonedUnsafe(regularCloseAt, { timeZone })
+  if (
+    DateTime.formatIsoDate(zoned) === DateTime.formatIsoDate(closeZoned) &&
+    DateTime.toEpochMillis(zoned) >= DateTime.toEpochMillis(closeZoned)
+  ) {
+    return 'post'
+  }
+  return session
 }

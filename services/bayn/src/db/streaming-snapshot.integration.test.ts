@@ -1,12 +1,11 @@
 import { TestClock } from 'effect/testing'
 import { OperationDeadlineClock } from '../operation-timeout'
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, onTestFinished, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted } from 'effect'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
 import { streamingFixture, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { recoverStreamingSnapshotReference, streamingSnapshotReference } from '../market-data/streaming/reference'
 import { StreamingIntradayMarketDataLive } from '../market-data/streaming/service'
@@ -19,14 +18,22 @@ import { loadIntradaySnapshot } from '../observe-composition/intraday-market-dat
 import originalSimulationTable from '../../migrations/0068_simulated_snapshot_references'
 import mixedMarketReplayMigration from '../../migrations/0120_mixed_market_replay'
 import { canonicalHashV1Result } from '../hash'
+import { resetAndMigratePostgresSchemaWhere, resetPublicSchema } from '../testing/postgres-schema.test-support'
+import {
+  prepareClonedPostgres,
+  type PostgresTestTemplate,
+  runPostgresTest,
+  withPostgresClone,
+} from '../testing/postgres-template.test-support'
+import { postgresMigrations } from './postgres-migrations'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55439/bayn_streaming_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
-const postgres = PostgresClientLive({
-  operationTimeoutMs: 5000,
-  postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
-})
-const makeRuntime = () => ManagedRuntime.make(postgres.pipe(Layer.provideMerge(NodeServices.layer)))
+const postgres = (url: string) =>
+  PostgresClientLive({
+    operationTimeoutMs: 5000,
+    postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+  }).pipe(Layer.provideMerge(NodeServices.layer))
 const fixture = streamingFixture()
 const insert = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
@@ -37,27 +44,44 @@ const insert = Effect.gen(function* () {
 })
 
 describePostgres('PostgreSQL streaming decision source evidence', () => {
-  let runtime: ReturnType<typeof makeRuntime>
-  beforeAll(() => {
-    const parsed = new URL(testUrl)
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
-      throw new Error('Streaming integration tests require a local _test database')
-    runtime = makeRuntime()
-  })
-  const migrateSchema = Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* postgresMigrations
+  const runtime = ManagedRuntime.make(postgres(testUrl))
+  let template: Promise<PostgresTestTemplate>
+  let setupClosed = false
+  beforeAll(async () => {
+    // Recreate public as the test owner. Migration 238 grants CONNECT on the current database, so run it on each clone.
+    template = prepareClonedPostgres(testUrl, (url) =>
+      Effect.runPromise(resetAndMigratePostgresSchemaWhere((id) => id < 238).pipe(Effect.provide(postgres(url)))),
+    )
+    try {
+      await template
+    } catch (error) {
+      if (setupClosed) return
+      setupClosed = true
+      throw error
+    }
   })
   afterAll(async () => {
-    await runtime?.dispose()
-  })
+    // After a setup timeout, the teardown hook owns any late result or rejection.
+    const pending = setupClosed ? undefined : template
+    setupClosed = true
+    try {
+      await runtime.dispose()
+    } finally {
+      await (await pending)?.dispose()
+    }
+  }, 30_000)
+
+  const runMigrated = <E>(effect: Effect.Effect<void, E, Layer.Success<ReturnType<typeof postgres>>>) =>
+    runPostgresTest(
+      onTestFinished,
+      withPostgresClone(template, (url) =>
+        postgresMigrations.pipe(Effect.andThen(effect), Effect.provide(postgres(url))),
+      ),
+    )
 
   test('mixed-source cutover preserves immutable old evidence and rejects new retired writes', async () => {
-    await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const fixture = simulationFixture()
         const market = yield* makeSimulatedMarketData(fixture.source, Effect.succeed(fixture.cursor))
@@ -104,8 +128,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE TABLE authority_state (legacy_value text NOT NULL)`
         yield* sql`INSERT INTO authority_state VALUES ('preserve-existing-run')`
         const outcome = yield* Effect.exit(prepareFreshReplayDatabase())
@@ -125,8 +148,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE TABLE schema_migrations (migration_id integer, name text)`
         yield* sql`INSERT INTO schema_migrations VALUES (1, 'initial_schema')`
         yield* sql`CREATE TABLE evaluation_runs (run_id text)`
@@ -148,8 +170,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`CREATE SCHEMA replay_schema_guard_test`
@@ -177,8 +198,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE FUNCTION public.replay_guard_existing_function() RETURNS integer LANGUAGE sql AS 'SELECT 73'`
         yield* sql`CREATE DOMAIN public.replay_guard_existing_domain AS integer CHECK (VALUE > 0)`
         const outcome = yield* Effect.exit(prepareFreshReplayDatabase())
@@ -198,8 +218,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const live = yield* Clock.clockWith(Effect.succeed)
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         const locked = yield* Deferred.make<void>()
         const lockContext = yield* Layer.build(
           PgClient.layerFrom(PgClient.make({ url: Redacted.make(testUrl), maxConnections: 1 })),
@@ -233,8 +252,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* prepareFreshReplayDatabase()
         expect(yield* sql`SELECT count(*)::int AS count FROM authority_state`).toEqual([{ count: 0 }])
         const second = yield* Effect.exit(prepareFreshReplayDatabase())
@@ -247,9 +265,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     'simulation recovers only its committed source (technical configured: %s)',
     async (technical) => {
       const fixture = simulationFixture(undefined, technical ? 'torghut.technical-features.v1' : undefined)
-      const result = await runtime.runPromise(
+      await runMigrated(
         Effect.gen(function* () {
-          yield* migrateSchema
           const sql = yield* PgClient.PgClient
           const market = yield* makeSimulatedMarketData(fixture.source, Effect.succeed(fixture.cursor))
           const snapshot = yield* market.loadSnapshot(fixture.query)
@@ -278,41 +295,18 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
           )
           const remove = yield* Effect.exit(sql`DELETE FROM simulated_snapshot_references`)
           const truncate = yield* Effect.exit(sql`TRUNCATE simulated_snapshot_references`)
-          return {
-            snapshot,
-            loaded,
-            recovered,
-            missing,
-            rolledBack,
-            crossRun,
-            changed,
-            liveTable,
-            update,
-            remove,
-            truncate,
-          }
+          expect(loaded.manifest).toEqual(snapshot.manifest)
+          expect(recovered.manifest).toEqual(snapshot.manifest)
+          for (const rejected of [missing, rolledBack, crossRun, changed, liveTable, update, remove, truncate])
+            expect(rejected._tag).toBe('Failure')
         }),
       )
-      expect(result.loaded.manifest).toEqual(result.snapshot.manifest)
-      expect(result.recovered.manifest).toEqual(result.snapshot.manifest)
-      for (const rejected of [
-        result.missing,
-        result.rolledBack,
-        result.crossRun,
-        result.changed,
-        result.liveTable,
-        result.update,
-        result.remove,
-        result.truncate,
-      ])
-        expect(rejected._tag).toBe('Failure')
     },
   )
 
   test('only recovers an exact committed cut and rolls evidence back with a failed decision transaction', async () => {
-    const result = await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const missing = yield* Effect.exit(recoverStreamingSnapshotReference(fixture.snapshot.manifest))
         yield* Effect.exit(sql.withTransaction(insert.pipe(Effect.andThen(Effect.fail('decision rejected')))))
@@ -322,19 +316,17 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
         const different = yield* Effect.exit(
           recoverStreamingSnapshotReference({ ...fixture.snapshot.manifest, observedAt: '2026-09-04T14:30:03.000Z' }),
         )
-        return { missing, rolledBack, exact, different }
+        expect(Exit.isFailure(missing)).toBe(true)
+        expect(Exit.isFailure(rolledBack)).toBe(true)
+        expect(exact.manifest).toEqual(fixture.snapshot.manifest)
+        expect(Exit.isFailure(different)).toBe(true)
       }),
     )
-    expect(Exit.isFailure(result.missing)).toBe(true)
-    expect(Exit.isFailure(result.rolledBack)).toBe(true)
-    expect(result.exact.manifest).toEqual(fixture.snapshot.manifest)
-    expect(Exit.isFailure(result.different)).toBe(true)
   })
 
   test('rejects incomplete manifests and every mutation of saved source evidence', async () => {
-    const result = await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const incomplete =
           yield* Effect.exit(sql`INSERT INTO streaming_snapshot_references (snapshot_id,schema_version,content_hash,observed_at,manifest)
@@ -346,12 +338,10 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
         const remove = yield* Effect.exit(sql`DELETE FROM streaming_snapshot_references`)
         const truncate = yield* Effect.exit(sql`TRUNCATE streaming_snapshot_references`)
         const exact = yield* recoverStreamingSnapshotReference(fixture.snapshot.manifest)
-        return { incomplete, update, remove, truncate, exact }
+        for (const rejected of [incomplete, update, remove, truncate]) expect(rejected._tag).toBe('Failure')
+        expect(exact.manifest.snapshotId).toBe(fixture.snapshot.manifest.snapshotId)
       }),
     )
-    for (const rejected of [result.incomplete, result.update, result.remove, result.truncate])
-      expect(rejected._tag).toBe('Failure')
-    expect(result.exact.manifest.snapshotId).toBe(fixture.snapshot.manifest.snapshotId)
   })
 
   test('persists and recovers a consumed snapshot with an unavailable candidate quote', async () => {
@@ -365,9 +355,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
       },
       query,
     )
-    await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const live = StreamingIntradayMarketDataLive.pipe(
           Layer.provide(Layer.succeed(PgClient.PgClient, sql)),
@@ -407,9 +396,8 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
   })
 
   test('verifies a consumed Kafka cut and rejects forged rows through the canonical adapter', async () => {
-    const result = await runtime.runPromise(
+    await runMigrated(
       Effect.gen(function* () {
-        yield* migrateSchema
         const sql = yield* PgClient.PgClient
         const live = StreamingIntradayMarketDataLive.pipe(
           Layer.provide(Layer.succeed(PgClient.PgClient, sql)),
@@ -428,16 +416,15 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
             }),
           ),
         )
-        return yield* Effect.gen(function* () {
+        yield* Effect.gen(function* () {
           const service = yield* IntradayMarketData
           const snapshot = yield* service.loadSnapshot(fixture.query)
           const reference = yield* service.verifyReference(snapshot)
           const forged = yield* Effect.exit(service.verifyReference({ ...snapshot, bars: snapshot.bars.slice(1) }))
-          return { reference, forged }
+          expect(reference.manifest.snapshotId).toBe(fixture.snapshot.manifest.snapshotId)
+          expect(Exit.isFailure(forged)).toBe(true)
         }).pipe(Effect.provide(live))
       }),
     )
-    expect(result.reference.manifest.snapshotId).toBe(fixture.snapshot.manifest.snapshotId)
-    expect(Exit.isFailure(result.forged)).toBe(true)
   })
 })

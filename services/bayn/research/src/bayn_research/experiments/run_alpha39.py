@@ -18,6 +18,7 @@ import numpy as np
 from bayn_research.data.alpha28 import file_sha
 from bayn_research.data.alpha39 import CANONICAL_DEV_CUTOFF, Panel, json_bytes, read_pack
 from bayn_research.experiments.alpha39_protocol import COSTS, EXPERIMENT, PHASES, PRIMARY, TRIALS, trial_id
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.playground.dev_pack import ROOT
 from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
@@ -257,6 +258,9 @@ def formal(work: Path) -> dict:
         record_order_units=True,
     )
     np.testing.assert_allclose(verified.returns, arrays["primary_costs"], rtol=1e-9, atol=2e-12)
+    np.testing.assert_allclose(
+        verified.turnover[COSTS.index(0)], arrays["daily_turnover"][selected], rtol=1e-9, atol=2e-12
+    )
     for bp, returns in zip(COSTS, verified.returns, strict=True):
         stats = performance(returns, 252)
         for metric in ("sharpe", "cagr", "maxDrawdown"):
@@ -298,8 +302,7 @@ def formal(work: Path) -> dict:
             "bornAt": born.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         },
         "registeredCohort": record["cohort"],
-        "candidateReturns": arrays["family_0bp"][selected].tolist(),
-        "familyReturnMatrix": arrays["family_0bp"].tolist(),
+        **discovery_paths(arrays["family_0bp"], arrays["daily_turnover"], selected),
         "incumbentSleeveReturns": panel.baseline.T.tolist(),
         "incumbentPortfolioReturns": panel.baseline.mean(1).tolist(),
         "totalTrialsEvaluated": len(TRIALS),

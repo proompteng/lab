@@ -12,7 +12,14 @@ from bayn_research.data.alpha34_equities import DEV_END, STOCKS
 from bayn_research.data.alpha44 import filing_pivot, load_panel
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator, register
-from bayn_research.experiments.alpha44_formal import formal_replays, publish, read_json, verify_bootstrap, verify_source
+from bayn_research.experiments.alpha44_formal import (
+    formal_replays,
+    pooled_daily_turnover,
+    publish,
+    read_json,
+    verify_bootstrap,
+    verify_source,
+)
 from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUPS
 from bayn_research.experiments.alpha49_protocol import EXPERTS, MAX_CORRELATION, MAX_PBO, MIN_DSR, MIN_SHARPE, PHASES
 from bayn_research.experiments.alpha50_protocol import MIN_POSITIVE_FRACTION
@@ -269,6 +276,7 @@ def native_prefix_passes(rows):
 def evaluate(pack, inputs, cuda, registry, output):
     gpu, canonical, panel = verify_admission(pack, inputs, cuda)
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         pooled, turnover, cpcv, active = verify_phase_evidence(paths, panel.dates[WARMUP:], gpu, canonical)
     formal = formal_replays(
         panel,
@@ -278,6 +286,7 @@ def evaluate(pack, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA53,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=[

@@ -48,7 +48,7 @@ spec:
     spec:
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+          image: quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
           args:
             - start
           env:
@@ -72,6 +72,8 @@ spec:
               value: "true"
             - name: KC_HEALTH_ENABLED
               value: "true"
+            - name: KC_FEATURES
+              value: cimd,resource-indicators
             - name: KC_CACHE
               value: ispn
             - name: POD_IP
@@ -200,20 +202,22 @@ spec:
                 path: webauthn-authenticate.ftl
               - key: template.ftl
                 path: template.ftl
-              - key: tengri.css
-                path: resources/css/tengri.css
+              - key: desktop.css
+                path: resources/css/desktop.css
               - key: messages_en.properties
                 path: messages/messages_en.properties
-              - key: fruit-pear.svg
-                path: resources/img/fruit-pear.svg
-              - key: wallpaper.webp
-                path: resources/img/wallpaper.webp
+              - key: cherries.svg
+                path: resources/img/cherries.svg
+              - key: circle-user-round.svg
+                path: resources/img/circle-user-round.svg
+              - key: desktop.webp
+                path: resources/img/desktop.webp
               - key: GeistSans.woff2
                 path: resources/fonts/GeistSans.woff2
               - key: OFL.txt
                 path: resources/fonts/OFL.txt
-              - key: pictogrammers-LICENSE.txt
-                path: resources/img/pictogrammers-LICENSE.txt
+              - key: lucide-LICENSE.txt
+                path: resources/img/lucide-LICENSE.txt
         - name: proompteng-login-theme
           configMap:
             name: keycloak-proompteng-login-theme

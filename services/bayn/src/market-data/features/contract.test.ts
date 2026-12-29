@@ -94,6 +94,58 @@ describe('Dorvud rolling feature wire contract', () => {
     expect(Result.getOrThrow(featureMatchesBars(value, bars()))).toBe(true)
   })
 
+  test('bar commitments preserve canonical escapes, nanoseconds, binary64 bits and null markers', () => {
+    const bar = {
+      ...bars()[0]!,
+      symbol: 'A"\\\n\u0000é💹',
+      ingestedAt: '2026-09-11T13:31:01.123456789Z',
+      open: 100.00000000000001,
+      volume: -0,
+      vwap: null,
+      tradeCount: null,
+    }
+    const expected = Result.getOrThrow(
+      canonicalHashV1Result([
+        'alpaca',
+        'test-equity-v1',
+        bar.universeSymbolHash,
+        'iex',
+        'regular',
+        'real_time_exchange_only',
+        bar.symbol,
+        '1789133400000000000',
+        '1789133461123456789',
+        'bars',
+        'true',
+        '1',
+        '4059000000000001',
+        '4059800000000000',
+        '4058c00000000000',
+        '4059400000000000',
+        '8000000000000000',
+        'null',
+        'null',
+      ]),
+    )
+    expect(Result.getOrThrow(featureBarContentHash(bar))).toBe(expected)
+    bar.open = 100
+    expect(Result.getOrThrow(featureBarContentHash(bar))).not.toBe(expected)
+  })
+
+  test('bar commitments retain canonical error paths for malformed inputs', () => {
+    const bar = { ...bars()[0]! }
+    for (const [symbol, reason] of [
+      ['\ud800', 'invalid-unicode-surrogate'],
+      [undefined, 'non-json-type'],
+    ] as const) {
+      Object.assign(bar, { symbol })
+      const result = featureBarContentHash(bar)
+      expect(Result.isFailure(result)).toBe(true)
+      if (Result.isFailure(result))
+        expect(result.failure).toMatchObject({ reason: 'hash', cause: { path: '$[6]', reason } })
+    }
+  })
+
   test('matches exact sub-millisecond source identity and rejects its millisecond archive truncation', () => {
     for (const nanos of [1, 999_999, 1_000_001, 321_780_322, 999_999_999]) {
       const exactBars = bars().map((bar) => ({

@@ -1,7 +1,8 @@
 import { InferenceRateCardSchema } from '../inference-costs'
 import { Result, Schema } from 'effect'
 
-import { OrderStatus } from '../broker/alpaca/model'
+import { alpacaOrderStatusToContract, type AlpacaOrderStatusWire } from '../broker/alpaca/wire-adapters'
+import { OrderStatus } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerEvidenceConfig } from '../intraday-replay/broker-checkpoint'
 import {
@@ -64,7 +65,11 @@ export interface ReplayFinancialCheckpoint {
     readonly createdAt: string
     readonly ledger: ReplayLedger<EconomicReplayFill>
     readonly orders: readonly {
-      readonly order: { readonly status: OrderStatus; readonly submittedAt: string; readonly updatedAt: string }
+      readonly order: {
+        readonly status: AlpacaOrderStatusWire
+        readonly submittedAt: string
+        readonly updatedAt: string
+      }
     }[]
     readonly sessionCloses: readonly {
       readonly sessionDate: string
@@ -242,7 +247,7 @@ export const reproduceScopedReplayEconomics = (
         retained.state.orders.some(
           ({ order }) =>
             order.submittedAt <= window.closeAt &&
-            (!terminalStatuses.has(order.status) || order.updatedAt > window.closeAt),
+            (!terminalStatuses.has(alpacaOrderStatusToContract(order.status)) || order.updatedAt > window.closeAt),
         )
       )
         return yield* fail('Replay session close is not flat, settled and reproduced by its fills')

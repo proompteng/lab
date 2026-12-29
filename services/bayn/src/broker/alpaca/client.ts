@@ -163,7 +163,8 @@ const readOrderForLineage = (
   prepared: AtomicStopReplaceRequest,
   targetOrderId: string,
   nested: boolean,
-  timeoutMs: number,
+  budgetMs: number,
+  totalTimeoutMs: number,
   label: 'prior-stop' | 'parent-group',
 ): Effect.Effect<{ readonly order: Order; readonly evidence: ReadEvidence }, ReplaceOrderError> =>
   Effect.gen(function* () {
@@ -371,7 +372,7 @@ const readOrderForLineage = (
     )
     return { order: normalized, evidence }
   }).pipe(
-    Effect.timeout(timeoutMs),
+    Effect.timeout(budgetMs),
     Effect.mapError((cause) =>
       cause instanceof ReplaceOrderError
         ? cause
@@ -379,7 +380,7 @@ const readOrderForLineage = (
             kind: ReplaceOrderErrorKind.ReadbackFailed,
             recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
             message: Cause.isTimeoutError(cause)
-              ? `Alpaca replace-order ${label} readback exceeded its ${timeoutMs}ms deadline`
+              ? `Alpaca replace-order ${label} readback exceeded its ${totalTimeoutMs}ms deadline`
               : `Alpaca replace-order ${label} readback failed unexpectedly`,
             retryable: true,
             sentToBroker: true,
@@ -488,6 +489,9 @@ export const replaceOrder = (
           }),
       ),
     )
+
+    const startedAtMs = yield* Clock.currentTimeMillis
+    const deadlineAtMs = startedAtMs + timeoutMs
 
     const patchResult = yield* Effect.gen(function* () {
       const response = yield* client.execute(httpRequest).pipe(
@@ -709,7 +713,22 @@ export const replaceOrder = (
       ),
     )
 
-    const priorReadback = yield* readOrderForLineage(
+    const readbackBudgetMs = deadlineAtMs - (yield* Clock.currentTimeMillis)
+    if (readbackBudgetMs <= 0) {
+      return yield* new ReplaceOrderError({
+        kind: ReplaceOrderErrorKind.ReadbackFailed,
+        recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
+        message: `Alpaca replace-order prior-stop readback exceeded its ${timeoutMs}ms deadline`,
+        retryable: true,
+        sentToBroker: true,
+        brokerOrderId: prepared.brokerOrderId,
+        clientOrderId: prepared.clientOrderId,
+        requestHash: prepared.requestHash,
+        ...evidenceFields(patchResult.patchEvidence),
+      })
+    }
+
+    const readPriorStop = readOrderForLineage(
       connection,
       client,
       { key, secret },
@@ -717,27 +736,45 @@ export const replaceOrder = (
       prepared,
       prepared.brokerOrderId,
       false,
+      readbackBudgetMs,
       timeoutMs,
       'prior-stop',
     )
+    const readbacks: Effect.Effect<
+      {
+        readonly priorReadback: { readonly order: Order; readonly evidence: ReadEvidence }
+        readonly parentReadback: { readonly order: Order; readonly evidence: ReadEvidence } | undefined
+      },
+      ReplaceOrderError
+    > =
+      parentBrokerOrderId === undefined
+        ? readPriorStop.pipe(Effect.map((priorReadback) => ({ priorReadback, parentReadback: undefined })))
+        : Effect.all(
+            {
+              priorReadback: readPriorStop,
+              parentReadback: readOrderForLineage(
+                connection,
+                client,
+                { key, secret },
+                sensitiveValues,
+                prepared,
+                parentBrokerOrderId,
+                true,
+                readbackBudgetMs,
+                timeoutMs,
+                'parent-group',
+              ),
+            },
+            { concurrency: 2 },
+          )
+    const { priorReadback, parentReadback } = yield* readbacks
 
     let priorStop = priorReadback.order
     let replacementStop = patchResult.replacementOrder
     let takeProfitLeg: Order | undefined
     let parentReadbackEvidence: ReadEvidence | undefined
 
-    if (parentBrokerOrderId !== undefined) {
-      const parentReadback = yield* readOrderForLineage(
-        connection,
-        client,
-        { key, secret },
-        sensitiveValues,
-        prepared,
-        parentBrokerOrderId,
-        true,
-        timeoutMs,
-        'parent-group',
-      )
+    if (parentReadback !== undefined) {
       parentReadbackEvidence = parentReadback.evidence
       const parentOrder = parentReadback.order
       const childLegs = parentOrder.legs ?? []

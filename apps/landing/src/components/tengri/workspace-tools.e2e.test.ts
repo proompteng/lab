@@ -160,6 +160,12 @@ test('writes a Markdown page with a revision guard and recovers an unsaved edit'
   await exactButton(pane, 'Page').click()
   const name = pane.getByRole('textbox', { name: 'Page name' })
   const body = pane.getByRole('textbox', { name: 'Page content' })
+  await body.click()
+  await expect(body).toBeFocused()
+  await expect(body).toHaveCSS('outline-style', 'none')
+  await body.press('Shift+Tab')
+  await expect(exactButton(pane, 'Save')).toBeFocused()
+  await expect(exactButton(pane, 'Save')).toHaveCSS('outline-style', 'solid')
   await name.fill('README')
   await body.fill('# Light study')
   await exactButton(pane, 'Save').click()
@@ -291,10 +297,12 @@ test('sends an explicit URL once through the connected Chrome viewer', async ({ 
   const rail = (await tools.boundingBox())!
   expect(rail.x + rail.width).toBeLessThanOrEqual((await viewer.boundingBox())!.x)
   await page.setViewportSize({ width: 365, height: 780 })
-  await expect.poll(() => viewer.evaluate((el) => el.clientWidth)).toBe(1000)
-  const phone = (await viewer.boundingBox())!
-  expect(phone.width).toBeCloseTo((await pane.boundingBox())!.width, -1)
-  expect(phone.y + phone.height).toBeLessThanOrEqual((await tools.boundingBox())!.y)
+  await expect(async () => {
+    expect(await viewer.evaluate((el) => el.clientWidth)).toBe(1000)
+    const phone = (await viewer.boundingBox())!
+    expect(phone.width).toBeCloseTo((await pane.boundingBox())!.width, -1)
+    expect(phone.y + phone.height).toBeLessThanOrEqual((await tools.boundingBox())!.y)
+  }).toPass({ timeout: 10_000 })
   await expect(files).toBeInViewport({ ratio: 1 })
   await expect(exactButton(tools, 'Close Browser tab')).toBeInViewport({ ratio: 1 })
   expect(sessions).toBe(1)

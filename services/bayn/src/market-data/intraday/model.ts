@@ -20,6 +20,7 @@ export enum IntradaySnapshotPurpose {
   Liquidation = 'LIQUIDATION',
   PositionCheckpoint = 'POSITION_CHECKPOINT',
   ProtectionExcursion = 'PROTECTION_EXCURSION',
+  BreadthRegime = 'BREADTH_REGIME',
 }
 
 export enum IntradayBenchmarkEvidencePolicy {
@@ -52,6 +53,8 @@ export interface IntradaySnapshotQuery {
   readonly benchmarkSymbols?: readonly string[]
   /** Quote-only execution evidence; omission keeps the full decision-time bar and trade contract. */
   readonly purpose?: IntradaySnapshotPurpose
+  /** Allow non-contiguous post-fill completed 1m bars for v52 ProtectionExcursion queries (causal lower-bound MFE). */
+  readonly allowSparseExcursionBars?: true
   readonly feed: IntradayFeed
   readonly delayClass: IntradayDelayClass
   readonly sourceTopics: {

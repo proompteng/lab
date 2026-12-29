@@ -14,7 +14,7 @@ export const verifyRegisteredCheckout = (sourceRevision: string) =>
         const child = yield* spawner.spawn(ChildProcess.make('git', args, { cwd, stdin: 'ignore', stderr: 'ignore' }))
         const [output, exitCode] = yield* Effect.all(
           [Stream.mkString(Stream.decodeText(child.stdout)), child.exitCode],
-          { concurrency: 'unbounded' },
+          { concurrency: 2 },
         )
         if (Number(exitCode) !== 0)
           return yield* new SignalStudyFailure({ message: 'Cannot verify the executing Git checkout' })

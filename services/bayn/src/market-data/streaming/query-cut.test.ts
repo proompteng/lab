@@ -1,15 +1,16 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { sha256 } from '../../hash'
+import { canonicalCollectionHashesV1Result, canonicalHashV1Result, sha256 } from '../../hash'
 import { streamingFixture, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import { IntradayCandidateEvidencePolicy, IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
+import { selectStreamingInputs } from './inputs'
 import type { KafkaProjectionCut } from './kafka'
 import { incorporateMarketRecord } from './projection'
 import { compactStreamingProjection } from './query-cut'
 import { reproduceStreamingSnapshot } from './replay'
-import { constructStreamingSnapshot } from './snapshot'
+import { constructStreamingSnapshot, isOwnedMarketSnapshot } from './snapshot'
 import { emptyWebullProjection } from './webull-projection'
 
 const equivalent = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) => {
@@ -60,35 +61,142 @@ test('query compaction preserves snapshot bytes with histories at their existing
   expect(compact.minimumObservationMs).toBe(source.minimumObservationMs)
 })
 
-test.each([IntradaySnapshotPurpose.EntryPricing, IntradaySnapshotPurpose.Liquidation])(
-  '%s retains only the original executable quotes despite full signal history and later quotes',
-  (purpose) => {
-    const { cut, query } = streamingFixture()
-    const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
-    const symbols = ['QQQ', 'SMH']
-    const request = { ...base, purpose, symbols, rangeStartAt: '2026-09-04T14:29:00.000Z' }
-    const expected = Result.getOrThrow(constructStreamingSnapshot(cut, request))
-    const quoteHistory = new Map(cut.projection.quoteHistory)
-    for (const symbol of symbols) {
-      const history = quoteHistory.get(symbol)
-      const last = history?.at(-1)
-      if (history === undefined || last === undefined) throw new Error(`Missing ${symbol} quote fixture`)
-      quoteHistory.set(symbol, [...history, { ...last, availableAtMs: Date.parse(query.observedAt) + 1 }])
-    }
-    const compact = Result.getOrThrow(equivalent({ ...cut, projection: { ...cut.projection, quoteHistory } }, request))
-    expect(compact.bars.size).toBe(0)
-    expect(compact.trades.size).toBe(0)
-    expect(compact.features.size).toBe(0)
-    const actual = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, request))
-    expect(actual).toEqual(expected)
-    expect(actual.manifest.streaming.records).toHaveLength(2)
-    expect(
-      Result.getOrThrow(
-        reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
-      ),
-    ).toEqual(actual)
-  },
-)
+test('Liquidation retains only the original executable quotes despite full signal history and later quotes', () => {
+  const { cut, query } = streamingFixture()
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
+  const symbols = ['QQQ', 'SMH']
+  const request = {
+    ...base,
+    purpose: IntradaySnapshotPurpose.Liquidation,
+    symbols,
+    rangeStartAt: '2026-09-04T14:29:00.000Z',
+  }
+  const expected = Result.getOrThrow(constructStreamingSnapshot(cut, request))
+  const quoteHistory = new Map(cut.projection.quoteHistory)
+  for (const symbol of symbols) {
+    const history = quoteHistory.get(symbol)
+    const last = history?.at(-1)
+    if (history === undefined || last === undefined) throw new Error(`Missing ${symbol} quote fixture`)
+    quoteHistory.set(symbol, [...history, { ...last, availableAtMs: Date.parse(query.observedAt) + 1 }])
+  }
+  const compact = Result.getOrThrow(equivalent({ ...cut, projection: { ...cut.projection, quoteHistory } }, request))
+  expect(compact.bars.size).toBe(0)
+  expect(compact.trades.size).toBe(0)
+  expect(compact.features.size).toBe(0)
+  const actual = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, request))
+  expect(actual).toEqual(expected)
+  expect(actual.manifest.streaming.records).toHaveLength(2)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
+    ),
+  ).toEqual(actual)
+})
+
+test('EntryPricing retains latest quote and latest trade per symbol while ignoring later records', () => {
+  const { cut, query } = streamingFixture()
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
+  const symbols = ['QQQ', 'SMH']
+  const request = {
+    ...base,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+    symbols,
+    rangeStartAt: '2026-09-04T14:29:00.000Z',
+  }
+  const expected = Result.getOrThrow(constructStreamingSnapshot(cut, request))
+  const quoteHistory = new Map(cut.projection.quoteHistory)
+  const tradeHistory = new Map(cut.projection.tradeHistory)
+  for (const symbol of symbols) {
+    const quotes = quoteHistory.get(symbol)
+    const lastQuote = quotes?.at(-1)
+    if (quotes === undefined || lastQuote === undefined) throw new Error(`Missing ${symbol} quote fixture`)
+    quoteHistory.set(symbol, [...quotes, { ...lastQuote, availableAtMs: Date.parse(query.observedAt) + 1 }])
+    const trades = tradeHistory.get(symbol)
+    const lastTrade = trades?.at(-1)
+    if (trades === undefined || lastTrade === undefined) throw new Error(`Missing ${symbol} trade fixture`)
+    tradeHistory.set(symbol, [...trades, { ...lastTrade, availableAtMs: Date.parse(query.observedAt) + 1 }])
+  }
+  const compact = Result.getOrThrow(
+    equivalent({ ...cut, projection: { ...cut.projection, quoteHistory, tradeHistory } }, request),
+  )
+  expect(compact.bars.size).toBe(0)
+  expect(compact.trades.size).toBe(2)
+  expect(compact.features.size).toBe(0)
+  const actual = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, request))
+  expect(actual).toEqual(expected)
+  expect(actual.manifest.streaming.records).toHaveLength(4)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
+    ),
+  ).toEqual(actual)
+})
+
+test('legacy quote-only EntryPricing snapshot reproduces identically with empty trades', () => {
+  const { cut, query } = streamingFixture()
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
+  const request = {
+    ...base,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+    symbols: ['QQQ', 'SMH'],
+    rangeStartAt: '2026-09-04T14:29:00.000Z',
+  }
+  const legacyCut = {
+    ...cut,
+    projection: {
+      ...cut.projection,
+      trades: new Map(),
+      tradeHistory: new Map(),
+    },
+  }
+  const legacy = Result.getOrThrow(constructStreamingSnapshot(legacyCut, request))
+  expect(legacy.trades).toHaveLength(0)
+  expect(legacy.manifest.streaming.records).toHaveLength(2)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(legacy.manifest, Result.getOrThrow(persistIntradayRecordRows(legacy))),
+    ),
+  ).toEqual(legacy)
+})
+
+test('each boundary rechecks the calendar before source bounds and input selection', () => {
+  const { cut, query } = streamingFixture()
+  const request = structuredClone(query)
+  const selected = Result.getOrThrow(selectStreamingInputs(cut.projection, request))
+  const projection = Result.getOrThrow(compactStreamingProjection(cut, request))
+  const invalidCut = {
+    ...cut,
+    projection: { ...projection, features: new Map() },
+    positions: [...cut.positions].reverse(),
+  }
+  expect(constructStreamingSnapshot(invalidCut, request)).toMatchObject({ failure: { reason: 'watermark' } })
+  expect(compactStreamingProjection(invalidCut, request)).toMatchObject({ failure: { reason: 'watermark' } })
+
+  Object.assign(request.calendar.providerSessions[0]!, { regularCloseAt: request.rangeEndAt })
+  expect(selected.request.calendar).toEqual(query.calendar)
+  const invalidCalendar = {
+    failure: { reason: 'request', message: 'intraday calendar observation hash does not match its normalized content' },
+  }
+  expect(constructStreamingSnapshot({ ...cut, projection }, request)).toMatchObject(invalidCalendar)
+  expect(compactStreamingProjection(invalidCut, request)).toMatchObject(invalidCalendar)
+  expect(selectStreamingInputs(projection, request)).toMatchObject(invalidCalendar)
+})
+
+test('both the original and copied query must satisfy policy before selecting inputs', () => {
+  const { cut, query } = streamingFixture()
+  const invalidPolicy = Object.defineProperty({ ...query }, 'allowSparseExcursionBars', { value: true })
+  const forbidden = {
+    failure: { reason: 'request', message: 'sparse excursion bars require a protection excursion query' },
+  }
+  expect(compactStreamingProjection(cut, invalidPolicy)).toMatchObject(forbidden)
+  expect(constructStreamingSnapshot(cut, invalidPolicy)).toMatchObject(forbidden)
+  const request = Object.defineProperty({ ...query }, 'maximumQuoteAgeMs', { enumerable: false })
+  const missingLimit = {
+    failure: { reason: 'request', message: 'maximum quote age must be between one second and five minutes' },
+  }
+  expect(compactStreamingProjection(cut, request)).toMatchObject(missingLimit)
+  expect(constructStreamingSnapshot(cut, request)).toMatchObject(missingLimit)
+})
 
 test('compaction retains candidate exclusions and rejected, incomplete or unobserved cut failures', () => {
   const fixture = streamingFixture()
@@ -212,4 +320,62 @@ test('compaction retains native Webull capture bytes and first availability alon
   const bar = compact.webull.bars.get('AAPL')?.[0]
   expect(bar?.delivery.record.value).toBe(value)
   expect(bar?.delivery.availableAtMs).toBe(end + 1)
+})
+
+test('canonical encoding cache preserves exact hashes for frozen bars and never caches mutable unfrozen bars', () => {
+  const fixture = streamingFixture()
+  const baseBars = fixture.cut.projection.bars
+  const frozenBars = new Map(
+    [...baseBars].map(([symbol, history]) => [
+      symbol,
+      history.map((entry) => ({ ...entry, value: Object.freeze({ ...entry.value }) })),
+    ]),
+  )
+  const frozenCut = { ...fixture.cut, projection: { ...fixture.cut.projection, bars: frozenBars } }
+  const firstFrozen = Result.getOrThrow(constructStreamingSnapshot(frozenCut, fixture.query))
+  const secondFrozen = Result.getOrThrow(constructStreamingSnapshot(frozenCut, fixture.query))
+  expect(secondFrozen.manifest).toEqual(firstFrozen.manifest)
+  expect(secondFrozen.manifest.barsContentHash).toBe(fixture.snapshot.manifest.barsContentHash)
+  expect(secondFrozen.manifest.contentHash).toBe(fixture.snapshot.manifest.contentHash)
+  expect(secondFrozen.manifest.snapshotId).toBe(fixture.snapshot.manifest.snapshotId)
+  expect(Result.getOrThrow(persistIntradayRecordRows(secondFrozen))).toEqual(
+    Result.getOrThrow(persistIntradayRecordRows(fixture.snapshot)),
+  )
+
+  const mutableBars = new Map(
+    [...baseBars].map(([symbol, history]) => [
+      symbol,
+      history.map((entry) => ({ ...entry, value: { ...entry.value } })),
+    ]),
+  )
+  const firstMutableEntry = mutableBars.get('AAPL')?.[0]
+  if (firstMutableEntry === undefined) throw new Error('Expected mutable AAPL bar')
+  const mutableCut = { ...fixture.cut, projection: { ...fixture.cut.projection, bars: mutableBars } }
+  const beforeMutation = Result.getOrThrow(constructStreamingSnapshot(mutableCut, fixture.query))
+  const originalVolume = beforeMutation.bars.find((bar) => bar.symbol === 'AAPL')?.volume
+  ;(firstMutableEntry.value as { volume: number }).volume = firstMutableEntry.value.volume + 1
+  // Post-call mutation of caller-owned unfrozen input cannot mutate the owned snapshot.
+  expect(beforeMutation.bars.find((bar) => bar.symbol === 'AAPL')?.volume).toBe(originalVolume)
+  const afterMutation = Result.getOrThrow(constructStreamingSnapshot(mutableCut, fixture.query))
+  expect(afterMutation.manifest.barsContentHash).not.toBe(beforeMutation.manifest.barsContentHash)
+  expect(afterMutation.manifest.contentHash).not.toBe(beforeMutation.manifest.contentHash)
+
+  // Tampered price on a snapshot copy loses owned identity and fails replay verification.
+  const firstBar = beforeMutation.bars[0]!
+  const tampered = {
+    ...beforeMutation,
+    bars: [{ ...firstBar, close: firstBar.close + 1 }, ...beforeMutation.bars.slice(1)],
+  }
+  expect(isOwnedMarketSnapshot(beforeMutation)).toBe(true)
+  expect(isOwnedMarketSnapshot(tampered)).toBe(false)
+  const rows = Result.getOrThrow(persistIntradayRecordRows(tampered))
+  expect(Result.isFailure(reproduceStreamingSnapshot(tampered.manifest, rows))).toBe(true)
+
+  // Shared-context collection hashing matches whole-array and per-item canonical hashes bit-for-bit.
+  const collection = Result.getOrThrow(canonicalCollectionHashesV1Result(beforeMutation.bars))
+  expect(collection.collectionHash).toBe(Result.getOrThrow(canonicalHashV1Result(beforeMutation.bars)))
+  expect(collection.itemHashes.get(firstBar)).toBe(Result.getOrThrow(canonicalHashV1Result(firstBar)))
+  const invalid = canonicalCollectionHashesV1Result([{ ok: 1 }, { bad: Number.NaN }])
+  expect(Result.isFailure(invalid)).toBe(true)
+  if (Result.isFailure(invalid)) expect(invalid.failure.path).toBe('$[1].bad')
 })

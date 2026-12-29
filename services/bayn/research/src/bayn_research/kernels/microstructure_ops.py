@@ -204,7 +204,7 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
         lr_f = tl.log(tl.where(ok_f, c_f, 1.0) / tl.where(ok_f, c, 1.0))
         rv_fast_acc = tl.sum(tl.where(ok_f, lr_f * lr_f, 0.0), axis=0)
         n_fast = tl.sum(tl.where(ok_f, 1, 0), axis=0)
-        rv_fast = rv_fast_acc / tl.maximum(fast_step.to(tl.float64), 1.0)
+        rv_fast = rv_fast_acc / fast_step
 
         offs_m = offs + mid_step
         in_m = in_sess & (offs_m < n_slots) & (offs_m < sess_slots)
@@ -213,7 +213,7 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
         lr_m = tl.log(tl.where(ok_m, c_m, 1.0) / tl.where(ok_m, c, 1.0))
         rv_mid_acc = tl.sum(tl.where(ok_m, lr_m * lr_m, 0.0), axis=0)
         n_mid = tl.sum(tl.where(ok_m, 1, 0), axis=0)
-        rv_mid = rv_mid_acc / tl.maximum(mid_step.to(tl.float64), 1.0)
+        rv_mid = rv_mid_acc / mid_step
 
         first_idx = tl.min(tl.where(valid, offs, BLOCK_S), axis=0)
         last_idx = tl.max(tl.where(valid, offs, -1), axis=0)

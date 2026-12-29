@@ -6,6 +6,7 @@ import { runReadOnlyAutonomousStatusService } from './composition/read-only-stat
 import { PostgresClientLive } from './db/postgres-client'
 import { ExecutionControllerStatusStoreLive } from './db/execution-controller-status-postgres'
 import { CycleObservabilityLive } from './cycle/store/observability'
+import { maximumConcurrentCycles } from './strategy'
 import { JournalLive } from './ledger'
 import { projectedReadLayer } from './broker/alpaca/session'
 import { alpacaHttpLayer } from './broker/alpaca/http'
@@ -24,7 +25,10 @@ export const runApplicationPlan = (plan: ApplicationPlan) => {
   const resources = Layer.mergeAll(
     postgres,
     ExecutionControllerStatusStoreLive.pipe(Layer.provide(postgres)),
-    CycleObservabilityLive.pipe(Layer.provide(postgres)),
+    CycleObservabilityLive({
+      strategyProtocolHash: plan.strategyProtocolHash,
+      maximumCycles: maximumConcurrentCycles(plan.strategy),
+    }).pipe(Layer.provide(postgres)),
     JournalLive(plan.config),
     projectedReadLayer(plan.config.alpaca).pipe(
       Layer.provide(alpacaHttpLayer(plan.config.alpaca)),

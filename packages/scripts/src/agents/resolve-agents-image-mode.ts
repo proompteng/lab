@@ -68,6 +68,8 @@ const DEPENDENCY_EXACT_PATHS = new Set([
 ])
 
 const ALL_IMAGE_EXACT_PATHS = new Set([
+  'nix/images/openresearch-cli.nix',
+  'nix/images/openresearch.json',
   'patches/effect@4.1.4.patch',
   'services/agents/package.json',
   'services/agents/scripts/apply_patch.py',
@@ -113,6 +115,7 @@ const RUNNER_SHARED_SOURCE_PATHS = new Set([
   'services/agents/src/linear-mcp/bridge-auth.ts',
   'services/agents/src/linear-mcp/config.ts',
   'services/agents/src/linear-mcp/contract.ts',
+  'services/agents/src/server/projected-mcp-bridge.ts',
 ])
 
 const normalizePath = (value: string) => value.trim().replace(/\\/g, '/')

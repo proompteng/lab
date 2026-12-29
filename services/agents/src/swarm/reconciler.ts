@@ -56,7 +56,7 @@ import {
 import { memberSnapshot, nowIso, type Member } from './state'
 import type { BoardTransaction, SwarmStore } from './store'
 
-const terminalPhases = new Set(['Succeeded', 'Failed', 'Cancelled', 'Canceled', 'Skipped'])
+const terminalPhases = new Set(['Succeeded', 'Failed', 'Cancelled', 'Canceled', 'Skipped', 'NeedsReconciliation'])
 const metadata = (resource: unknown, field: string) => asString(readNested(resource, ['metadata', field]))
 const status = (resource: unknown, field: string) => asString(readNested(resource, ['status', field]))
 

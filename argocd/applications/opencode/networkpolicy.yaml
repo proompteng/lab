@@ -73,6 +73,18 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-shell
+              app.kubernetes.io/instance: agents
+              app.kubernetes.io/component: agents-shell
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
               kubernetes.io/metadata.name: relay
           podSelector:
             matchLabels:

@@ -5,7 +5,7 @@ import { instrumentMarket, MarketKind } from '@/src/instruments'
 import { JevCandidatePlanStatus, JevCandidateResultStatus } from '@/src/jev/batch'
 import { ChartSourceSchema, makeNativeChartEvidence, type NativeChartEvidence } from '@/src/jev/chart-evidence'
 import { buildChartJevRequest } from '@/src/jev/chart-questions'
-import { jevModel, type JevResponse } from '@/src/jev/contract'
+import type { JevResponse } from '@/src/jev/contract'
 import type { JevEntryTarget } from '@/src/jev/decision'
 import { JevOutcome } from '@/src/jev/evidence'
 import { entryJudgmentThresholds } from '@/src/jev/judgment-policy'
@@ -19,9 +19,10 @@ import {
 import { retainedJevProtocolV44Document } from '@/src/jev/protocol'
 import { quantityScale } from '@/src/quantity'
 import { NonNegativeIntegerSchema, strictParseOptions, UnitIntervalSchema, UtcInstantSchema } from '@/src/schemas'
-import { calibrationInventoryDevelopmentCutoffDate } from '../calibration-inventory'
 import { labelTargetObstruction } from '../target-obstruction-reference'
 import { lintRequest } from './jaggedness'
+
+export const calibrationInventoryDevelopmentCutoffDate = '2026-12-07' as const
 
 const { affirmativeAtLeast, negativeAtMost } = entryJudgmentThresholds
 
@@ -142,20 +143,26 @@ export function auditTarget(target: JevEntryTarget, decisionHash: string) {
       continue
     }
     const { handoff, jev } = result.receipt.outcome.completion
-    const disposition = handoff.disposition
-    if (disposition.status !== 'READY' && disposition.status !== 'NO_FUNDED_PROPOSALS') {
+    if (
+      handoff.schemaVersion === 'bayn.entry-handoff.v6' ||
+      (handoff.disposition.status !== 'READY' && handoff.disposition.status !== 'NO_FUNDED_PROPOSALS')
+    ) {
       unavailable++
       continue
     }
+    const disposition = handoff.disposition
     const chart = Result.getOrThrow(makeNativeChartEvidence(source.chartSource))
     const prepared = Result.getOrThrow(
       buildChartJevRequest({ chart, protocol: source.protocol, funding: source.funding }),
     )
-    if (prepared.requestHash !== disposition.visual.requestHash || disposition.visual.response.model !== jevModel)
+    if (
+      prepared.requestHash !== disposition.visual.requestHash ||
+      disposition.visual.response.model !== source.protocol.model
+    )
       throw new Error('Chart request does not reproduce. Use Node.')
     stages.push({
       kind: 'chart',
-      issues: lintRequest(prepared.request),
+      issues: lintRequest(prepared.request, source.protocol.model),
       tokens: disposition.visual.response.usage.input_tokens,
     })
     if (disposition.status !== 'READY') continue
@@ -164,9 +171,14 @@ export function auditTarget(target: JevEntryTarget, decisionHash: string) {
       continue
     }
     const { response, requestHash, responseHash } = jev.inference
-    if (response.model !== jevModel) throw new Error('Unexpected entry model')
-    stages.push({ kind: 'entry', issues: lintRequest(disposition.jevRequest), tokens: response.usage.input_tokens })
+    if (response.model !== source.protocol.model) throw new Error('Unexpected entry model')
+    stages.push({
+      kind: 'entry',
+      issues: lintRequest(disposition.jevRequest, source.protocol.model),
+      tokens: response.usage.input_tokens,
+    })
     const { quote } = Result.getOrThrow(Schema.decodeUnknownResult(quoteSchema)(source.numericalState['candidate']))
+    if (disposition.status !== 'READY' || !('evaluation' in disposition)) continue
     for (const proposal of disposition.evaluation.proposals) {
       rows.push({
         ...label(chart, proposal, response.answers, expected),

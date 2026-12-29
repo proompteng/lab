@@ -10,8 +10,8 @@ agents. It is a normal Kubernetes Deployment, not a KubeVirt VM.
 - Node: `turin`
 - GPU: one physical `NVIDIA RTX PRO 6000 Blackwell Max-Q`; the device plugin may expose time-sliced `nvidia.com/gpu` replicas.
 - RuntimeClass: `nvidia`
-- Server: `vllm/vllm-openai:v0.34.0` with CUDA 13.0
-- Image digest: `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`
+- Server: `vllm/vllm-openai:v0.35.0` with CUDA 13.2.1 (`VLLM_ENABLE_CUDA_COMPATIBILITY=1` on Turin R580 LTS)
+- Image digest: `sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56`
 - Model: `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`
 - Served model name: `qwen38-flash-next-flamingo`
 - Internal URL: `http://flamingo.flamingo.svc.cluster.local/v1`

@@ -37,15 +37,12 @@ import { BrokerSession, BrokerSessionAcquisitionError, BrokerSessionAcquisitionS
 import { make, alpacaHttpLayer } from './alpaca/http'
 import { fillActivityIdentity } from './activities'
 import { decodeOrder } from './alpaca/model'
+import { assetId, clientOrderId, orderId, orderResponse } from './alpaca/order-response.fixture'
 import { decimalToMicrosResult, normalizeOrderResult } from './alpaca/normalizers'
 import { responseEvidenceResult } from './alpaca/requests'
-import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
+import { readStableBrokerSnapshot } from '../reconciliation/broker-history'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
-const assetId = 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415'
-const orderId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
-const clientOrderId = 'bayn-test-order-1'
-
 const options = Result.getOrThrow(
   decodeBrokerConnection({
     provider: BrokerProvider.Alpaca,
@@ -105,42 +102,6 @@ const assetResponse = {
   fractionable: true,
   attributes: ['has_options'],
   name: 'Apple Inc.',
-}
-
-const orderResponse = {
-  id: orderId,
-  client_order_id: clientOrderId,
-  created_at: '2021-03-16T18:38:01.942282Z',
-  updated_at: '2021-03-16T18:38:01.942282Z',
-  submitted_at: '2021-03-16T18:38:01.937734Z',
-  filled_at: null,
-  expired_at: null,
-  canceled_at: null,
-  failed_at: null,
-  replaced_at: null,
-  replaced_by: null,
-  replaces: null,
-  asset_id: assetId,
-  symbol: 'AAPL',
-  asset_class: 'us_equity',
-  notional: null,
-  qty: '5',
-  filled_qty: '0',
-  filled_avg_price: null,
-  order_class: '',
-  order_type: 'market',
-  type: 'market',
-  side: 'buy',
-  time_in_force: 'day',
-  limit_price: null,
-  stop_price: null,
-  status: 'accepted',
-  extended_hours: false,
-  legs: null,
-  trail_percent: null,
-  trail_price: null,
-  hwm: null,
-  source: 'api',
 }
 
 const fillResponse = {

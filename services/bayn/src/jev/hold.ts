@@ -2,15 +2,17 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { JevContractError } from './contract'
 import {
   JevPositionEvidenceSchema,
+  JevExitReason,
   type JevExitEvidenceMaterial,
   jevBrokerEvidenceFreshUntilMs,
-  jevMaximumHoldDueAt,
   jevProtectiveStopCrossed,
   validateJevPositionEvidence,
   verifiedPositionQuote,
+  xenonExitCheckpoint,
 } from './exit'
 import { JevObservationSchema } from './observation-contract'
 import { jevProfitTargetCrossed } from './profit-target'
@@ -31,36 +33,45 @@ type JevPositionHoldEvidenceMaterial = Omit<typeof JevPositionHoldEvidenceSchema
 /** Pure reproduction preserves the decoded policy and evidence without supplying current defaults. */
 export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
-    const { portfolio, position, firstFill, entryPlan, now } = yield* validateJevPositionEvidence(evidence)
+    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
     if (
       portfolio.be30Command !== undefined &&
       portfolio.be30Command.authorityGenerationHash !== evidence.authorityGenerationHash
     )
       return yield* Result.fail(new JevContractError({ message: 'BE30 protection belongs to a different generation' }))
-    const holdDue = jevMaximumHoldDueAt(firstFill.occurredAt, entryPlan.levels.maximumHoldingMinutes)
-    if (portfolio.exitRequestedAt !== null || now >= Date.parse(holdDue))
-      return yield* Result.fail(
-        new JevContractError({ message: 'An exit request or elapsed holding limit forbids a hold' }),
-      )
+    const exitAtMs = parseUtcMillis(exitAt)
+    if (portfolio.exitRequestedAt !== null || exitAtMs === undefined || now >= exitAtMs)
+      return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
     const short = isShortExitPlan(entryPlan)
-    const { bid, ask, quote } = yield* verifiedPositionQuote(
+    const { bid, ask, quote, snapshot } = yield* verifiedPositionQuote(
       { ...evidence, symbol: position.symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) },
       evidence.source,
     )
     const exitPrice = short ? ask : bid
     if (
       jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio) ||
+      xenonExitCheckpoint(
+        evidence.protocol,
+        entryPlan,
+        snapshot.manifest.calendar,
+        evidence.sessionDate,
+        evidence.observedAt,
+        portfolio,
+      ) === JevExitReason.XenonUnmatchedOpening ||
       (yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol))
     )
       return yield* Result.fail(new JevContractError({ message: 'An executable exit threshold forbids a hold' }))
+    const quoteEventMs = parseUtcMillis(quote.eventAt)
+    if (quoteEventMs === undefined)
+      return yield* Result.fail(new JevContractError({ message: 'Position quote has an invalid timestamp' }))
     return {
       schemaVersion: 'bayn.jev-position-hold.v1' as const,
       entryDecisionHash: portfolio.entryDecisionHash,
       validUntil: new Date(
         Math.min(
-          Date.parse(holdDue),
+          exitAtMs,
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
-          Date.parse(quote.eventAt) + evidence.protocol.maximumQuoteAgeMs,
+          quoteEventMs + evidence.protocol.maximumQuoteAgeMs,
         ),
       ).toISOString(),
       evidence,

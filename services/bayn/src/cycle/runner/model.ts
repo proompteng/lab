@@ -20,7 +20,10 @@ export class CycleDecisionBuildError extends Data.TaggedError('CycleDecisionBuil
 }> {}
 
 export type EntryWindowReadiness = DecisionReadiness & {
-  readonly reason: DecisionReadinessReason.SignalWindowObserved | DecisionReadinessReason.NoEligibleCandidate
+  readonly reason:
+    | DecisionReadinessReason.SignalWindowObserved
+    | DecisionReadinessReason.NoEligibleCandidate
+    | DecisionReadinessReason.EntryWindowClosed
   readonly availableAt: string
 }
 

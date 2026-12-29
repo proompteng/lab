@@ -658,4 +658,62 @@ describe('unbound pre-submission cycle recovery', () => {
     expect(failure).toMatchObject({ operation: 'read-authority-slot', failure: 'store' })
     expect(f.acquisitions()).toBe(0)
   })
+
+  test('overlaps authority slot read and market calendar read concurrently', async () => {
+    const f = fixture(null)
+    let inFlight = 0
+    let maxInFlight = 0
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(rearmAt))
+        const fiber = yield* discoverAutonomousCyclePass(context).pipe(
+          Effect.provideService(BrokerRead, {
+            ...f.broker,
+            marketCalendar: () =>
+              Effect.suspend(() => {
+                inFlight += 1
+                maxInFlight = Math.max(maxInFlight, inFlight)
+                return Effect.sleep(120).pipe(
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      inFlight -= 1
+                      return {
+                        value: calendar,
+                        evidence: {
+                          requestId: 'calendar-parallel',
+                          status: 200,
+                          contentHash: '6'.repeat(64),
+                          observedAt: rearmAt,
+                        },
+                      }
+                    }),
+                  ),
+                )
+              }),
+          }),
+          Effect.provideService(CycleStore, {
+            ...f.store,
+            readAuthoritySlot: () =>
+              Effect.suspend(() => {
+                inFlight += 1
+                maxInFlight = Math.max(maxInFlight, inFlight)
+                return Effect.sleep(40).pipe(
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      inFlight -= 1
+                      return Option.none()
+                    }),
+                  ),
+                )
+              }),
+          }),
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust(120)
+        return yield* Fiber.join(fiber)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(maxInFlight).toBe(2)
+    expect(result.outcome).toBe('ACQUIRED')
+  })
 })

@@ -1276,50 +1276,23 @@ describe('agents controller job-runtime module', () => {
     const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    const authorize = vi.fn(async () => ({
-      allowed: true,
-      auditReceiptId: 'audit-launch-1',
-      revision: '1',
-      recoveryGeneration: 1,
-      grantId: 'grant-1',
-      leaseId: 'receipt-launch-1',
-      issuerHumanId: 'human-greg',
-      expiresAtUnixMs: Date.now() + 120_000,
-      reason: '',
-    }))
-    setProviderAuthorizerForTest({ authorize, revoke: vi.fn() })
-    try {
-      await submitJobRun(
-        kube as never,
-        { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
-        { metadata: { name: 'agy-ultra' }, spec: {} },
-        provider,
-        { text: 'Reply OK' },
-        null,
-        namespace,
-        'registry.example/agents-codex-runner:standard',
-        'job',
-      )
-    } finally {
-      setProviderAuthorizerForTest(null)
-    }
-    expect(authorize).toHaveBeenCalledWith(
-      expect.objectContaining({
-        stage: AgentProviderStage.LAUNCH_RECHECK,
-        action: 'launch',
-        namespace,
-        runName: 'personal-agy',
-        runUid: 'run-uid',
-        agentRef: 'agy-ultra',
-        providerResourceId: 'agents/agy-ultra',
-        providerAccount: 'personal-google-ai',
-        model: 'gemini-pro-orchestrator-neon',
-      }),
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      provider,
+      { text: 'Reply OK' },
+      null,
+      namespace,
+      'registry.example/agents-codex-runner:standard',
+      'job',
     )
     const job = applied.find(({ kind }) => kind === 'Job')
-    expect((job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations).toMatchObject({
-      [PROVIDER_AUTH_RECEIPT_ANNOTATION]: 'receipt-launch-1',
-    })
+    expect(
+      (job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations?.[
+        PROVIDER_AUTH_RECEIPT_ANNOTATION
+      ],
+    ).toBeUndefined()
     const pod = readJobPodSpec(job)
     const [runner] = pod.containers as {
       volumeMounts: { name: string; mountPath: string }[]
@@ -1393,9 +1366,23 @@ describe('agents controller job-runtime module', () => {
       new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
-    const provider = parseAllDocuments(manifests)
+    const baseProvider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
+    const provider = {
+      ...baseProvider,
+      spec: {
+        ...baseProvider.spec,
+        authorization: {
+          mode: 'ofz',
+          resourceId: 'agents/agy-ultra',
+          account: 'personal-google-ai',
+          allowSwarmDelegation: true,
+          requireJobRuntime: true,
+          protectedVolumes: ['agy-ultra-shared-session'],
+        },
+      },
+    }
 
     const denied = captureJobManifests()
     setProviderAuthorizerForTest({
@@ -2613,4 +2600,188 @@ describe('agents controller job-runtime module', () => {
       expect(volumes.find((volume) => volume.name === workspaceMount?.name)?.emptyDir).toEqual({ sizeLimit: '16Gi' })
     },
   )
+
+  it('passes durableAttempt.attemptGeneration to Ofz LAUNCH_RECHECK on standalone durable Attempt 2 recovery', async () => {
+    vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc:8080')
+    const runUid = '11111111-1111-4111-8111-111111111111'
+    const expectedClaim = `agentrun-ws-${runUid.slice(0, 16)}`
+    let existingPvc: Record<string, unknown> | null = null
+    let existingJob: Record<string, unknown> | null = null
+    const kube = {
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === 'persistentvolumeclaims' && name === expectedClaim)
+          return existingPvc ? structuredClone(existingPvc) : null
+        if (kind === 'job' && name === 'agy-a2-run-job-a2') return existingJob ? structuredClone(existingJob) : null
+        return null
+      }),
+      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+      createManifest: vi.fn(async (manifestText: string) => {
+        const parsed = JSON.parse(manifestText) as Record<string, unknown>
+        if (parsed.kind === 'PersistentVolumeClaim') {
+          existingPvc = {
+            ...parsed,
+            metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'pvc-a2-uid' },
+            spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
+            status: { phase: 'Bound' },
+          }
+          return structuredClone(existingPvc)
+        }
+        existingJob = {
+          ...parsed,
+          metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'job-a2-uid' },
+        }
+        return structuredClone(existingJob)
+      }),
+    }
+    const authorize = vi.fn(async () => ({
+      allowed: true,
+      auditReceiptId: 'audit-rec-a2',
+      revision: '1',
+      recoveryGeneration: 0,
+      grantId: 'grant-a2',
+      leaseId: 'lease-a2',
+      issuerHumanId: 'oidc:greg',
+      expiresAtUnixMs: Date.now() + 600_000,
+      reason: 'ok',
+    }))
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'agy-a2-run', namespace: 'agents', uid: '11111111-1111-4111-8111-111111111111' },
+        spec: {
+          agentRef: { name: 'agy-ultra' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+          parameters: { prompt: 'Recover step 2' },
+        },
+      },
+      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+      {
+        metadata: { name: 'agy-ultra', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+          authorization: { mode: 'ofz', resourceId: 'agents/agy-ultra', account: 'personal-google-ai' },
+        },
+      },
+      { summary: 'Recover step 2' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+      {
+        specHash: 'a'.repeat(64),
+        providerAuthorizer: { authorize, revoke: vi.fn() },
+        durableAttempt: {
+          attemptGeneration: 2,
+          operationId: 'op-step-2',
+          inputDigest: 'a'.repeat(64),
+          restateInvocationId: 'inv_a2_test',
+          resumeCheckpoint: {
+            checkpointId: 'cp-1',
+            resultRef: 'agentruns/agents/agy-a2-run/11111111-1111-4111-8111-111111111111/cp-1.json',
+            resultDigest: 'b'.repeat(64),
+          },
+        },
+      },
+    )
+
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'launch',
+        attempt: 2,
+        runName: 'agy-a2-run',
+      }),
+    )
+  })
+
+  const cpuFixture = () => {
+    const { kube, applied } = captureJobManifests()
+    const submit = (resources: Record<string, unknown>, envTemplate: Record<string, string> = {}) =>
+      submitJobRun(
+        kube as never,
+        {
+          metadata: { name: 'cpu-capped', namespace: 'agents', uid: 'uid-cpu' },
+          spec: {
+            workload: { resources },
+          },
+        },
+        { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+        {
+          metadata: { name: 'agy-ultra', namespace: 'agents' },
+          spec: {
+            binary: '/usr/local/bin/agent-runner',
+            envTemplate,
+            adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+          },
+        },
+        { summary: 'Run lint' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+      )
+    const runner = () => {
+      const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+      const [container] = pod.containers as Array<{ env: Array<{ name: string; value?: string }> }>
+      return container
+    }
+    return { submit, runner, applied }
+  }
+
+  it('applies the shared CPU and thread limits to Ultra and respects explicit lower budgets', async () => {
+    const values = parse(
+      readFileSync(new URL('../../../../../argocd/applications/agents/values.yaml', import.meta.url), 'utf8'),
+    )
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', JSON.stringify(values.controller.defaultWorkload.resources))
+    const shared = cpuFixture()
+    await shared.submit({})
+    expect(shared.runner()).toMatchObject({
+      resources: { requests: { cpu: '500m' }, limits: { cpu: '8', memory: '32Gi', 'ephemeral-storage': '48Gi' } },
+    })
+    for (const name of [
+      'OMP_NUM_THREADS',
+      'OPENBLAS_NUM_THREADS',
+      'RAYON_NUM_THREADS',
+      'GOMAXPROCS',
+      'UV_THREADPOOL_SIZE',
+    ]) {
+      expect(shared.runner().env).toContainEqual({ name, value: '8' })
+    }
+
+    const smaller = cpuFixture()
+    await smaller.submit({ limits: { cpu: '4000m', memory: '8Gi' } }, { GOMAXPROCS: '2', OMP_NUM_THREADS: '1' })
+    const { env } = smaller.runner()
+    const envMap = Object.fromEntries(env.map((entry) => [entry.name, entry.value]))
+    expect(Object.keys(envMap)).toHaveLength(env.length)
+    expect(envMap).toMatchObject({
+      RAYON_NUM_THREADS: '4',
+      GOMAXPROCS: '2',
+      UV_THREADPOOL_SIZE: '4',
+      OMP_NUM_THREADS: '1',
+      OPENBLAS_NUM_THREADS: '4',
+    })
+  })
+
+  it('rejects CPU requests above the effective limit before creating launch resources', async () => {
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', JSON.stringify({ limits: { cpu: '8' } }))
+    const invalid = cpuFixture()
+    await expect(invalid.submit({ requests: { cpu: '8001m' } })).rejects.toThrow('CPU request 8001m exceeds limit 8')
+    expect(invalid.applied).toHaveLength(0)
+
+    const larger = cpuFixture()
+    const resources = { requests: { cpu: '12000m' }, limits: { cpu: '12' } }
+    await larger.submit(resources)
+    expect(larger.runner()).toMatchObject({ resources })
+    expect(larger.runner().env).toContainEqual({ name: 'OMP_NUM_THREADS', value: '12' })
+  })
+
+  it.each([undefined, '0'])('omits numerical thread budgets without a positive CPU limit (%s)', async (cpu) => {
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', undefined)
+    const fixture = cpuFixture()
+    await fixture.submit({ limits: { cpu } })
+    const names = fixture.runner().env.map((entry) => entry.name)
+    expect(names).not.toContain('OMP_NUM_THREADS')
+    expect(names).not.toContain('OPENBLAS_NUM_THREADS')
+  })
 })

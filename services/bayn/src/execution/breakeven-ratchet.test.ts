@@ -1,12 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Effect, Redacted, Result } from 'effect'
+import { Effect, Redacted, Result, Schema } from 'effect'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { replaceOrder, ReplaceOrderError, ReplaceOrderErrorKind } from '../broker/alpaca/client'
 import {
   AssetClass,
   OrderClass,
+  OrderResponseSchema,
   OrderSide,
   OrderStatus,
   OrderType,
@@ -14,6 +15,7 @@ import {
   TimeInForce,
   type Order,
 } from '../broker/alpaca/model'
+import { normalizeOrderResult } from '../broker/alpaca/normalizers'
 import { buildAtomicStopReplaceRequest } from '../broker/alpaca/replace-order'
 import { BrokerProvider, alpacaSandboxBaseUrl, decodeBrokerConnection } from '../broker/connection'
 import {
@@ -24,9 +26,11 @@ import {
 import { BrokerEnvironment } from './authority'
 import {
   executeCausalBreakevenStopRatchet,
+  executeProtectionGroupBreakevenRatchet,
   planCausalBreakevenStopRatchet,
   type BreakevenRatchetPlanInput,
 } from './breakeven-ratchet'
+import { defaultAdaptiveStopCollarPolicy } from './exit-pricing'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
 const assetId = 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415'
@@ -612,6 +616,277 @@ describe('executeCausalBreakevenStopRatchet end-to-end with Alpaca HTTP transpor
     if (lineageFailure instanceof ReplaceOrderError) {
       expect(lineageFailure.kind).toBe(ReplaceOrderErrorKind.LineageVerificationFailed)
       expect(lineageFailure.lineageReason).toBe('BROKEN_REPLACED_BY_LINEAGE')
+    }
+  })
+
+  test('adaptive stop-limit collar is opt-in and scales LONG/SHORT collars without loosening stops', () => {
+    const staticLong = Result.getOrThrow(planCausalBreakevenStopRatchet(longPlanInput))
+    expect(staticLong._tag).toBe('Replace')
+    if (staticLong._tag !== 'Replace') return
+    expect(staticLong.replaceInput.limitSlippageBps).toBe(longPlanInput.limitSlippageBps)
+
+    const adaptiveLong = Result.getOrThrow(
+      planCausalBreakevenStopRatchet({
+        ...longPlanInput,
+        adaptiveStopCollar: {
+          policy: defaultAdaptiveStopCollarPolicy,
+          priorBarRangeBps: 40, // 0.75 * 40 = 30 bps
+          displayedSpreadBps: 2,
+        },
+      }),
+    )
+    expect(adaptiveLong._tag).toBe('Replace')
+    if (adaptiveLong._tag !== 'Replace') return
+    expect(adaptiveLong.targetStopPriceMicros).toBe(staticLong.targetStopPriceMicros)
+    expect(adaptiveLong.replaceInput.limitSlippageBps).toBe(30)
+    expect(adaptiveLong.request.stopPriceMicros).toBe(staticLong.request.stopPriceMicros)
+    expect(adaptiveLong.request.stopLimitPriceMicros).toBeLessThanOrEqual(adaptiveLong.request.stopPriceMicros)
+
+    const shortAdaptive = Result.getOrThrow(
+      planCausalBreakevenStopRatchet({
+        ...longPlanInput,
+        side: PositionSide.Short,
+        entryPriceMicros: 200_000_000n,
+        initialStopPriceMicros: 201_000_000n,
+        currentStopPriceMicros: 201_000_000n,
+        peakFavorablePriceMicros: 199_400_000n,
+        currentMarketPriceMicros: 199_450_000n,
+        takeProfitLimitPriceMicros: 196_000_000n,
+        adaptiveStopCollar: {
+          priorBarRangeBps: 12,
+          displayedSpreadBps: 50, // 1.5 * 50 = 75 -> capped at 35 bps
+        },
+      }),
+    )
+    expect(shortAdaptive._tag).toBe('Replace')
+    if (shortAdaptive._tag !== 'Replace') return
+    expect(shortAdaptive.replaceInput.limitSlippageBps).toBe(35)
+    expect(shortAdaptive.request.stopLimitPriceMicros).toBeGreaterThanOrEqual(shortAdaptive.request.stopPriceMicros)
+    expect(shortAdaptive.targetStopPriceMicros).toBeLessThan(201_000_000n)
+
+    // Adverse quantization preservation: a $10.00 stop with default 8bp collar MUST produce
+    // $9.99 (LONG) and $10.01 (SHORT), never collapse to $10.00 via static inward rounding.
+    const tenDollarLong = Result.getOrThrow(
+      planCausalBreakevenStopRatchet({
+        ...longPlanInput,
+        entryPriceMicros: 10_000_000n,
+        initialStopPriceMicros: 9_900_000n,
+        currentStopPriceMicros: 9_900_000n,
+        peakFavorablePriceMicros: 10_040_000n,
+        currentMarketPriceMicros: 10_030_000n,
+        takeProfitLimitPriceMicros: 10_300_000n,
+        adaptiveStopCollar: { priorBarRangeBps: 4, displayedSpreadBps: 1 },
+      }),
+    )
+    expect(tenDollarLong._tag).toBe('Replace')
+    if (tenDollarLong._tag === 'Replace') {
+      expect(tenDollarLong.request.stopPriceMicros).toBe(10_000_000n)
+      expect(tenDollarLong.request.stopLimitPriceMicros).toBe(9_990_000n)
+      expect(tenDollarLong.request.body.limit_price).toBe('9.99')
+    }
+
+    const tenDollarShort = Result.getOrThrow(
+      planCausalBreakevenStopRatchet({
+        ...longPlanInput,
+        side: PositionSide.Short,
+        entryPriceMicros: 10_000_000n,
+        initialStopPriceMicros: 10_100_000n,
+        currentStopPriceMicros: 10_100_000n,
+        peakFavorablePriceMicros: 9_960_000n,
+        currentMarketPriceMicros: 9_970_000n,
+        takeProfitLimitPriceMicros: 9_700_000n,
+        adaptiveStopCollar: { priorBarRangeBps: 4, displayedSpreadBps: 1 },
+      }),
+    )
+    expect(tenDollarShort._tag).toBe('Replace')
+    if (tenDollarShort._tag === 'Replace') {
+      expect(tenDollarShort.request.stopPriceMicros).toBe(10_000_000n)
+      expect(tenDollarShort.request.stopLimitPriceMicros).toBe(10_010_000n)
+      expect(tenDollarShort.request.body.limit_price).toBe('10.01')
+    }
+
+    const invalidAdaptive = planCausalBreakevenStopRatchet({
+      ...longPlanInput,
+      adaptiveStopCollar: {
+        policy: { ...defaultAdaptiveStopCollarPolicy, minCollarBps: 20, baseCollarBps: 8 },
+        priorBarRangeBps: 20,
+        displayedSpreadBps: 2,
+      },
+    })
+    expect(Result.isFailure(invalidAdaptive)).toBe(true)
+    if (Result.isFailure(invalidAdaptive)) {
+      expect(invalidAdaptive.failure.reason).toBe('REPLACE_REQUEST_BUILD_FAILED')
+      expect(invalidAdaptive.failure.field).toBe('adaptiveStopCollar')
+    }
+  })
+
+  test('executeProtectionGroupBreakevenRatchet computes displayed spread when adaptive policy and priorBarRangeBps are provided', async () => {
+    const parentRaw = makeRawOrder({
+      id: bracketParentId,
+      client_order_id: 'b1_entry_parent',
+      order_type: OrderType.Limit,
+      type: OrderType.Limit,
+      side: OrderSide.Buy,
+      stop_price: null,
+      limit_price: '200',
+      filled_qty: '10',
+      filled_avg_price: '200',
+      status: OrderStatus.Filled,
+      legs: [
+        makeRawOrder({
+          id: takeProfitId,
+          client_order_id: 'b1_tp_leg',
+          order_type: OrderType.Limit,
+          type: OrderType.Limit,
+          stop_price: null,
+          limit_price: '204',
+        }),
+        makeRawOrder({
+          id: priorStopId,
+          client_order_id: 'b1_prior_stop_leg',
+          order_type: OrderType.StopLimit,
+          type: OrderType.StopLimit,
+          stop_price: '199',
+          limit_price: '198.5',
+        }),
+      ],
+    })
+    const decodedParentRaw = Schema.decodeUnknownSync(OrderResponseSchema)(parentRaw)
+    const parentOrder = Result.getOrThrow(normalizeOrderResult(decodedParentRaw, accountId, '2026-07-01T14:44:59.000Z'))
+
+    // Wide displayed spread: bid = 200.40, ask = 201.40 -> spread ~50 bps -> 1.5 * 50 = 75 -> capped at 35 bps.
+    let capturedBody: { stop_price: string; limit_price: string; client_order_id: string } | undefined
+    const replaceClient = HttpClient.make((request) => {
+      if (request.method === 'PATCH') {
+        const body = request.body
+        const rawText =
+          body._tag === 'Uint8Array'
+            ? new TextDecoder().decode(body.body)
+            : body._tag === 'Raw' && typeof body.body === 'string'
+              ? body.body
+              : ''
+        capturedBody = JSON.parse(rawText) as { stop_price: string; limit_price: string; client_order_id: string }
+        return Effect.succeed(
+          jsonHttpResponse(
+            request,
+            200,
+            makeRawOrder({
+              id: replacementStopId,
+              client_order_id: capturedBody.client_order_id,
+              replaces: priorStopId,
+              order_class: OrderClass.Bracket,
+              stop_price: capturedBody.stop_price,
+              limit_price: capturedBody.limit_price,
+              status: OrderStatus.New,
+            }),
+          ),
+        )
+      }
+      if (request.url.includes(bracketParentId)) {
+        return Effect.succeed(
+          jsonHttpResponse(request, 200, {
+            ...parentRaw,
+            legs: [
+              makeRawOrder({
+                id: takeProfitId,
+                client_order_id: 'b1_tp_leg',
+                order_type: OrderType.Limit,
+                type: OrderType.Limit,
+                stop_price: null,
+                limit_price: '204',
+              }),
+              makeRawOrder({
+                id: replacementStopId,
+                client_order_id: capturedBody?.client_order_id ?? 'missing',
+                replaces: priorStopId,
+                order_class: OrderClass.Bracket,
+                stop_price: capturedBody?.stop_price ?? '200',
+                limit_price: capturedBody?.limit_price ?? '199.3',
+                status: OrderStatus.New,
+              }),
+            ],
+          }),
+        )
+      }
+      if (request.url.includes(priorStopId)) {
+        return Effect.succeed(
+          jsonHttpResponse(
+            request,
+            200,
+            makeRawOrder({
+              id: priorStopId,
+              status: OrderStatus.Replaced,
+              replaced_at: '2026-07-01T14:45:00.000Z',
+              replaced_by: replacementStopId,
+            }),
+          ),
+        )
+      }
+      return Effect.succeed(
+        jsonHttpResponse(
+          request,
+          200,
+          makeRawOrder({
+            id: replacementStopId,
+            client_order_id: capturedBody?.client_order_id ?? 'missing',
+            replaces: priorStopId,
+            order_class: OrderClass.Bracket,
+            stop_price: capturedBody?.stop_price ?? '200',
+            limit_price: capturedBody?.limit_price ?? '199.3',
+            status: OrderStatus.New,
+          }),
+        ),
+      )
+    })
+
+    const outcome = await Effect.runPromise(
+      executeProtectionGroupBreakevenRatchet(
+        {
+          config: {
+            enabled: true,
+            policy: {
+              breakevenRatchet: { mode: 'entry_breakeven', activateFavorableBps: 30, offsetBps: 0 },
+              trailingStop: { mode: 'disabled' },
+            },
+            limitSlippageBps: 5,
+            maxQuoteAgeMs: 10_000,
+            adaptiveStopCollarPolicy: defaultAdaptiveStopCollarPolicy,
+          },
+          parent: parentOrder,
+          expectedGroup: {
+            symbol: 'AAPL',
+            quantityAtoms: '10000000000',
+            protection: {
+              _tag: 'Bracket',
+              stopPriceMicros: '199000000',
+              stopLimitPriceMicros: '198500000',
+              profitLimitPriceMicros: '204000000',
+            },
+          },
+          positionQuantityAtoms: 10_000_000_000n,
+          entryPriceMicros: 200_000_000n,
+          peakFavorablePriceMicros: 200_600_000n,
+          priorBarRangeBps: 10,
+          marketQuote: {
+            bidPriceMicros: 200_400_000n,
+            askPriceMicros: 201_400_000n,
+            eventAt: '2026-07-01T14:44:59.000Z',
+            ingestedAt: '2026-07-01T14:44:59.000Z',
+          },
+          observedAt: '2026-07-01T14:45:00.000Z',
+          openSymbolStopOrderCount: 1,
+        },
+        (input) => replaceOrder(connection, replaceClient, input),
+      ),
+    )
+
+    expect(outcome._tag).toBe('Replaced')
+    if (outcome._tag === 'Replaced') {
+      // Target stop = $200.00, adaptive collar capped at 35 bps -> $200 * (1 - 0.0035) = $199.30 (vs 5 bps = $199.90)
+      expect(outcome.newStopPriceMicros).toBe(200_000_000n)
+      expect(outcome.newStopLimitPriceMicros).toBe(199_300_000n)
+      expect(capturedBody?.stop_price).toBe('200')
+      expect(capturedBody?.limit_price).toBe('199.3')
     }
   })
 })

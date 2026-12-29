@@ -200,7 +200,7 @@ hold boundaries, recovery, missing telemetry, excluded clusters and stable alert
 `BaynExecutionControllerErrorBurst` fires when any tracked stage estimates at least four errors or interruptions
 in three minutes for one minute. Broker-snapshot and liquidation reads are tracked separately because the enclosing
 cycle pass can report success after handling a failed read. The dashboard shows the same counts as errors per minute.
-Daily macro sleeves and scorecard execution now run on Restate (`bayn-daily-sleeves` `RestateDeployment`), so the
+Intraday shadows and scorecard execution now run on Restate (`bayn-intraday-shadow` `RestateDeployment`), so the
 legacy CronJob failure and staleness alerts have been removed. `AutoOntologyDeploymentUnavailable` warns after five
 minutes below the desired replica count. It is advisory (no email route) and is not a trading-readiness check.
 

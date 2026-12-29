@@ -89,6 +89,7 @@ export const jevEntryEconomics = (input: {
       targetWeights: { [symbol]: maximumTargetWeight },
       capitalMicros: input.capitalMicros,
       precision: protocol.executionModel.precision,
+      ...(maximumTargetWeight > 1 ? { maximumWeight: maximumTargetWeight } : {}),
     })
     const quantity = BigInt(quantities[symbol] ?? '0')
     if (quantity <= 0n) return null

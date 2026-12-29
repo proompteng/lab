@@ -196,6 +196,7 @@ const handoff = (
   const coordinator = {
     key: controllerKey,
     date: { now: async () => clock.currentTimeMillisUnsafe() },
+    run: async <A>(_name: string, action: () => Promise<A>) => action(),
     request: () => ({
       id: 'handoff-deployment',
       headers: new Map([['authorization', `Bearer ${token}`]]),

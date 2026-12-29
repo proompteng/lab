@@ -7,6 +7,7 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import type { MarketCalendarObservation, MarketCalendarSession } from '../broker/alpaca/model'
 import { canonicalHashV1Result } from '../hash'
 import type { JevProtocol } from '../jev/protocol'
+import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
 import { IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { constructSimulatedSnapshot } from '../market-data/streaming/snapshot'
 import { IsoDateSchema } from '../schemas'
@@ -55,7 +56,7 @@ export const scanControlInputs = (input: {
     )
       return yield* new ControlStudyFailure({ message: 'Preflight requires a valid session and bounded poll cadence' })
     const warmupMs = openMs + intradayMinimumCompletedHistoryMs + protocol.decisionDelaySeconds * 1000
-    const cutoffMs = closeMs - protocol.entryCutoffMinutesBeforeClose * 60_000
+    const cutoffMs = jevEquityEntryCutoffMs(protocol, session)
     const scheduledPollCount = Math.ceil((closeMs - openMs) / pollIntervalMs)
     let warmupPollCount = 0
     let entryCutoffPollCount = 0

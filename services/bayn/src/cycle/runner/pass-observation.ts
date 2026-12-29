@@ -1,9 +1,14 @@
 import { Schema } from 'effect'
 
+import { compareIntradayInstants } from '../../market-data/intraday/time'
 import { ExecutionBuildSchema } from '../../build'
 
 import {
   IsoDateSchema,
+  PositiveIntegerSchema,
+  PositiveMicrosSchema,
+  SymbolSchema,
+  UtcSourceTimestampSchema,
   Sha256Schema,
   StrictNonEmptyStringSchema,
   UtcDatabaseInstantSchema,
@@ -12,6 +17,7 @@ import {
 import { MarketCalendarObservationSchema } from '../../broker/alpaca/model'
 import { CycleExecutionPolicySchema } from '../model'
 import { CycleWaitReasonSchema, DecisionReadinessReason, DecisionReadinessSchema } from './readiness'
+import { JevExitReason } from '../../jev/exit'
 import { JevPositionHoldSchema } from '../../jev/hold'
 import { JevEntryTargetSchema } from '../../jev/decision'
 import { EntryAblationTargetSchema } from '../../jev/entry-ablation'
@@ -69,6 +75,62 @@ export const JevObservationReferencesSchema = Schema.Struct({
   complete: Schema.Boolean,
 })
 
+// Post-decision diagnostics only. These marks confer no trading or replay authority.
+export const JevPositionMarkSchema = Schema.Struct({
+  entryId: Sha256Schema,
+  symbol: SymbolSchema,
+  side: Schema.Literals(['BUY', 'SELL']),
+  observedAt: UtcInstantSchema,
+  eventAt: UtcSourceTimestampSchema,
+  ingestedAt: UtcSourceTimestampSchema,
+  priceMicros: PositiveMicrosSchema,
+  oppositePriceMicros: Schema.optionalKey(PositiveMicrosSchema),
+  displayedShares: PositiveIntegerSchema,
+}).check(
+  Schema.makeFilter(
+    (mark) =>
+      compareIntradayInstants(mark.eventAt, mark.ingestedAt) <= 0 &&
+      compareIntradayInstants(mark.ingestedAt, mark.observedAt) <= 0 &&
+      (mark.oppositePriceMicros === undefined ||
+        (mark.side === 'BUY'
+          ? BigInt(mark.priceMicros) <= BigInt(mark.oppositePriceMicros)
+          : BigInt(mark.oppositePriceMicros) <= BigInt(mark.priceMicros))),
+    { expected: 'a non-crossed price already received at evaluation time' },
+  ),
+)
+export type JevPositionMark = typeof JevPositionMarkSchema.Type
+export const JevPositionMarksSchema = Schema.Array(JevPositionMarkSchema).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(4),
+  Schema.makeFilter((marks) => new Set(marks.map((m) => m.entryId)).size === marks.length, {
+    expected: 'one mark per held entry',
+  }),
+)
+
+// The broker accepted a cancellation. This is neither proof of a terminal order nor a fill.
+export const JevProtectionExitOriginSchema = Schema.Struct({
+  strategyProtocolHash: Sha256Schema,
+  entryDecisionHash: Sha256Schema,
+  entryId: Sha256Schema,
+  parentId: StrictNonEmptyStringSchema,
+  brokerOrderId: StrictNonEmptyStringSchema,
+  symbol: SymbolSchema,
+  reason: Schema.Enum(JevExitReason),
+  observedAt: UtcInstantSchema,
+  requestedAt: UtcInstantSchema,
+  acceptedAt: UtcInstantSchema,
+}).check(
+  Schema.makeFilter(
+    (origin) =>
+      origin.reason !== JevExitReason.ProtectionReleased &&
+      origin.parentId !== origin.brokerOrderId &&
+      origin.observedAt <= origin.requestedAt &&
+      origin.requestedAt <= origin.acceptedAt,
+    { expected: 'an original exit trigger followed by the accepted protective cancellation' },
+  ),
+)
+export type JevProtectionExitOrigin = typeof JevProtectionExitOriginSchema.Type
+
 export const cyclePassObservationSchemaForHold = <Hold extends { readonly evidence: { readonly observedAt: string } }>(
   positionHold: Schema.Codec<Hold>,
 ) =>
@@ -96,7 +158,9 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
       ),
       waitReason: Schema.optionalKey(CycleWaitReasonSchema),
       positionHold: Schema.optionalKey(positionHold),
+      positionMarks: Schema.optionalKey(JevPositionMarksSchema),
       protectionReleaseCycleId: Schema.optionalKey(Sha256Schema),
+      protectionExitOrigin: Schema.optionalKey(JevProtectionExitOriginSchema),
       entryAbstention: Schema.optionalKey(
         Schema.Union([
           JevEntryTargetSchema,
@@ -115,6 +179,7 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
     }).check(
       Schema.makeFilter(
         (observation) => {
+          if (observation.positionMarks?.some((mark) => mark.observedAt > observation.observedAt) === true) return false
           if (observation.closedEntryWindow !== undefined && observation.outcome !== 'WINDOW_CLOSED') return false
           if (
             observation.entryAbstention !== undefined &&
@@ -138,6 +203,12 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
             (observation.recoveryAction !== 'WAITING' || observation.waitReason !== 'POST_MUTATION_RECONCILIATION')
           )
             return false
+          if (
+            observation.protectionExitOrigin !== undefined &&
+            (observation.protectionReleaseCycleId === undefined ||
+              observation.protectionExitOrigin.acceptedAt > observation.observedAt)
+          )
+            return false
           if (observation.outcome === 'ADMISSION_WAITING')
             return (
               observation.waitReason === undefined &&
@@ -152,6 +223,7 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
             return (
               observation.waitReason === undefined &&
               (observation.readiness.reason === DecisionReadinessReason.SignalWindowObserved ||
+                observation.readiness.reason === DecisionReadinessReason.EntryWindowClosed ||
                 observation.readiness.reason === DecisionReadinessReason.NoEligibleCandidate) &&
               observation.readiness.availableAt !== undefined &&
               observation.readiness.availableAt > observation.observedAt

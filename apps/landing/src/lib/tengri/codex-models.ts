@@ -27,7 +27,7 @@ export const codexReasoningEffortSchema = z.enum([
 ])
 
 export type TengriCodexReasoningEffort = z.infer<typeof codexReasoningEffortSchema>
-export type TengriCodexOptions = { model?: string; reasoningEffort?: TengriCodexReasoningEffort }
+export type TengriCodexOptions = { model?: string; reasoningEffort?: TengriCodexReasoningEffort; fastMode?: boolean }
 
 export const codexReasoningLabels = {
   none: 'None',
@@ -47,6 +47,10 @@ const codexModelSchema = z
     displayName: z.string().min(1).max(256),
     description: z.string().max(4096),
     defaultReasoningEffort: codexReasoningEffortSchema,
+    serviceTiers: z
+      .array(z.object({ id: z.string().min(1).max(160) }))
+      .max(32)
+      .optional(),
     supportedReasoningEfforts: z
       .array(z.object({ reasoningEffort: codexReasoningEffortSchema, description: z.string().max(4096) }))
       .min(1)
@@ -69,16 +73,21 @@ export type TengriCodexModelPage = { models: TengriCodexModel[]; nextCursor: str
 export const codexSelectionSchema = z.strictObject({
   model: codexModelIdSchema,
   reasoningEffort: codexReasoningEffortSchema,
+  fastMode: z.boolean().default(false),
 })
 export type TengriCodexSelection = z.infer<typeof codexSelectionSchema>
 
 export function defaultCodexSelection(): TengriCodexSelection {
-  return { model: DEFAULT_CODEX_MODEL, reasoningEffort: 'high' }
+  return { model: DEFAULT_CODEX_MODEL, reasoningEffort: 'high', fastMode: false }
 }
 
 export function parseCodexModelPage(rawJson: string): TengriCodexModelPage {
   const page = codexModelPageSchema.parse(JSON.parse(rawJson))
   return { models: page.data.filter((entry) => isSelectableModel(entry.model)), nextCursor: page.nextCursor }
+}
+
+export function supportsFastMode(model: TengriCodexModel) {
+  return model.serviceTiers?.some((tier) => tier.id === 'priority') ?? false
 }
 
 export function codexOptionsForSelection(
@@ -87,8 +96,8 @@ export function codexOptionsForSelection(
 ): TengriCodexOptions | null {
   if (!isSelectableModel(selection.model)) return null
   const model = models.find((model) => model.model === selection.model)
-  if (!model) return null
+  if (!model || (selection.fastMode && !supportsFastMode(model))) return null
   const effort = selection.reasoningEffort
   if (!model.supportedReasoningEfforts.some((option) => option.reasoningEffort === effort)) return null
-  return { model: model.model, reasoningEffort: effort }
+  return { model: model.model, reasoningEffort: effort, fastMode: selection.fastMode }
 }

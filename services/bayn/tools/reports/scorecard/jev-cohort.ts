@@ -1,0 +1,173 @@
+import { Result } from 'effect'
+
+import { makeStrategyProtocolHashResult } from '@/src/contracts'
+import { canonicalHashV1Result } from '@/src/hash'
+import {
+  jevBehaviorHash,
+  jevDocumentsByVersion,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
+} from '@/src/jev/protocol'
+import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
+import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+
+const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
+const xenonF3W1bHoldMinutes = Math.min(90, xenonPreNoonHoldMinutes - 28)
+const rollingXenonHoldMinutes = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
+
+export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: string): boolean => {
+  if (holdMinutes === null) return false
+  if (xenonTag !== undefined) {
+    switch (xenonTag) {
+      case 'P2_MID_SEMI':
+      case 'P2_MID_ETF':
+        return holdMinutes === rollingXenonHoldMinutes
+      case 'F3_W1B_ETF':
+        return holdMinutes === xenonF3W1bHoldMinutes
+      case 'F1_MEGA_HEDGE':
+      case 'F1_DIR_ETF':
+      case 'F1_DIR_SEMI':
+      case 'F3_W1A_L':
+      case 'F3_W1A_S':
+        return holdMinutes === xenonPreNoonHoldMinutes
+      default:
+        return false
+    }
+  }
+  return (
+    holdMinutes === xenonPreNoonHoldMinutes ||
+    holdMinutes === xenonF3W1bHoldMinutes ||
+    holdMinutes === rollingXenonHoldMinutes
+  )
+}
+
+const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59>(
+  version: V,
+  protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const],
+) => {
+  return {
+    cohort: `JEV_V${version}` as const,
+    label: `Jev v${version}` as const,
+    protocol,
+    strategyProtocol: Result.getOrThrow(
+      makeStrategyProtocolHashResult({
+        name: 'jev',
+        behaviorHash: jevBehaviorHash,
+        parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+        parameterSchemaVersion: protocol.schemaVersion,
+      }),
+    ),
+  }
+}
+export const jevPrograms = {
+  JEV_V49: jevProgram(49),
+  JEV_V50: jevProgram(50),
+  JEV_V51: jevProgram(51),
+  JEV_V52: jevProgram(52),
+  JEV_V53: jevProgram(53),
+  JEV_V54: jevProgram(54),
+  JEV_V55: jevProgram(55),
+  JEV_V56: jevProgram(56),
+  JEV_V57: jevProgram(57),
+  JEV_V58: jevProgram(58),
+  JEV_V59: jevProgram(59),
+}
+export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
+
+// A schedule or basket change creates a separate cohort even when the strategy keeps its name.
+export const morningV59 = jevProgram(59, retainedMorningV59Document)
+const rollingPrograms = [
+  jevProgram(59, retainedRollingV59Document),
+  jevProgram(59, retainedVetoV59Document),
+  jevPrograms.JEV_V59,
+]
+export const rollingXenonProgram = (hash: string | null) =>
+  rollingPrograms.find((program) => program.strategyProtocol === hash)
+export const xenonV59Protocols = [morningV59, ...rollingPrograms].map((program) => program.strategyProtocol)
+export const xenonStrategyProtocols = [jevPrograms.JEV_V58.strategyProtocol, ...xenonV59Protocols]
+
+const programs = Object.values(jevPrograms)
+const programsByHash = new Map(
+  [...programs, morningV59, ...rollingPrograms].map((program) => [program.strategyProtocol, program]),
+)
+export const jevProgramForHash = (hash: string) => programsByHash.get(hash)
+
+export const selectJevProgram = (audits: readonly AuditSession[], strategyProtocol?: string | null) => {
+  const observedPrograms = programs.filter(({ cohort }) =>
+    audits.some(
+      (audit) =>
+        audit.entries.some((entry) => entry.sleeve === cohort) || audit.bySleeve.some((row) => row.sleeve === cohort),
+    ),
+  )
+  if (observedPrograms.length > 1) return 'MIXED' as const
+  if (audits.length > 1) {
+    const observedJevSleeves = new Set<string>()
+    for (const audit of audits) {
+      for (const entry of audit.entries) if (isJevAuditSleeve(entry.sleeve)) observedJevSleeves.add(entry.sleeve)
+      for (const row of audit.bySleeve) if (isJevAuditSleeve(row.sleeve)) observedJevSleeves.add(row.sleeve)
+    }
+    if (observedJevSleeves.size > 1) return 'MIXED' as const
+  }
+  const observed = observedPrograms.at(0)
+  const bound = strategyProtocol == null ? undefined : jevProgramForHash(strategyProtocol)
+  return observed === undefined || observed.cohort === bound?.cohort ? bound : observed
+}
+
+export const inJevScope = (
+  { entries, bySleeve, bySymbol, metrics, slippageGate: b0 }: AuditSession,
+  { protocol, cohort }: JevProgram,
+) => {
+  const candidate = (symbol: string) => protocol.candidateSymbols.some((s) => symbol === s)
+  return (
+    b0.samples === 0 &&
+    b0.unmatchedFilledEntries === 0 &&
+    b0.unmeasuredRoundTrips === 0 &&
+    (b0.roundTripBps?.length ?? 0) === 0 &&
+    entries.length === metrics.entries &&
+    new Set(entries.map((entry) => entry.id)).size === entries.length &&
+    entries.every(
+      (entry) =>
+        entry.sleeve === cohort &&
+        candidate(entry.symbol) &&
+        (cohort === 'JEV_V58' || cohort === 'JEV_V59'
+          ? validXenonV58HoldMinutes(entry.holdMinutes, entry.xenonTag)
+          : entry.holdMinutes === protocol.maximumHoldingMinutes) &&
+        BigInt(entry.filledQuantityAtoms) <= BigInt(entry.quantityAtoms),
+    ) &&
+    bySleeve.every(({ sleeve, fills, entries }) => sleeve === cohort || (fills === 0 && entries === 0)) &&
+    bySleeve.reduce((n, row) => n + row.fills, 0) === metrics.fills &&
+    bySleeve.reduce((n, row) => n + row.entries, 0) === metrics.entries &&
+    bySymbol.every(({ symbol, fills, entries }) => (fills === 0 && entries === 0) || candidate(symbol)) &&
+    bySymbol.reduce((n, row) => n + row.entries, 0) === metrics.entries &&
+    bySymbol.reduce((n, row) => n + row.fills, 0) === metrics.fills
+  )
+}
+
+export const measuredJevTrips = ({ entries, metrics }: AuditSession) => {
+  const { samples, meanBps, medianBps } = metrics.roundTrip
+  const filled = entries.filter((entry) => BigInt(entry.filledQuantityAtoms) > 0n).length
+  return (
+    metrics.unmeasuredRoundTrips === 0 &&
+    samples === filled &&
+    (samples === 0 ? metrics.fills === 0 : metrics.fills > 0 && meanBps !== null && medianBps !== null)
+  )
+}
+
+export const jevSlippage = (audits: readonly AuditSession[], program: JevProgram) => {
+  const measured = audits
+    .filter((audit) => inJevScope(audit, program))
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((row) => row.metrics.roundTrip)
+    .filter((row) => row.samples > 0)
+  const samples = measured.reduce((n, row) => n + row.samples, 0)
+  return {
+    samples,
+    meanBps:
+      measured.length === 0 || measured.some((row) => row.meanBps === null)
+        ? null
+        : measured.reduce((sum, row) => sum + (row.samples / samples) * row.meanBps!, 0),
+    medianBps: measured.length === 1 ? measured[0]!.medianBps : null,
+  }
+}

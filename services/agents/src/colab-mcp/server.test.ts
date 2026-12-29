@@ -11,6 +11,7 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { McpRunIdentityError } from '../server/mcp-run-identity'
 import { __private } from '../server/metrics'
 import { connectColabBridge } from './bridge'
+import type { ColabIdentity } from './identity'
 import { resolveColabGatewayConfig } from './config'
 import { createColabTokenProvider } from './oauth'
 import { type ColabRateLimitOptions, ownerPrefix } from './policy'
@@ -44,7 +45,7 @@ const fixture = (
     credentials?: boolean
     callTool?: (rpc: GoogleRequest) => Promise<CallToolResult | Response>
     rateLimits?: ColabRateLimitOptions
-    rememberOwner?: (owner: typeof identity) => void
+    rememberOwner?: (owner: ColabIdentity) => void
   } = {},
 ) => {
   let projectedToken = 'projected-runner-token'

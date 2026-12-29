@@ -5,6 +5,7 @@ import { Effect, Result, Schema } from 'effect'
 
 import { brokerFeeLedgerPlan, coinFeeLedgerPlan } from '../accounting/domain'
 import type { FeeActivity } from '../broker/alpaca/model'
+import { compareCodePoint } from '../compare'
 import { canonicalHashV1Result } from '../hash'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import type { JournalService } from '../ledger'
@@ -18,9 +19,10 @@ import {
   prepareFeeMatchCorrection,
   type StoredBrokerFee,
 } from '../accounting/broker-fees'
-import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
-import { ReconciliationStoreError } from './reconciliation'
+import type { Observed } from '../reconciliation/broker-reconciler-model'
+import { ReconciliationStoreError } from './reconciliation/types'
 import { readOpeningCash } from './account-baseline'
+import { FeeDataJsonbPaths, jsonbNumeric, jsonbText } from './jsonb-paths'
 import { readFeeAccruals, postFeeAccrualsTracked, type FeeAccrualRecords } from './fee-accruals'
 import {
   createBoundedLruMap,
@@ -30,7 +32,7 @@ import {
   valuesDeepEqual,
   type BoundedLruMap,
   type ReconciliationTableFingerprints,
-} from './reconciliation-cache'
+} from '../reconciliation/cache'
 
 type Identity = { readonly clusterId: bigint; readonly ledger: number }
 type ResultValue<R> = R extends Result.Result<infer A, infer _E> ? A : never
@@ -322,7 +324,7 @@ export const prepareFeeActivitiesTracked = (
     const seen = new Set<string>()
     const coinAdjustments = new Map<string, { quantity: bigint; cost: bigint }>()
     const prepared = yield* Effect.forEach(
-      [...observed].sort((a, b) => a.value.activityId.localeCompare(b.value.activityId)),
+      [...observed].sort((a, b) => compareCodePoint(a.value.activityId, b.value.activityId)),
       (observation) =>
         Effect.gen(function* () {
           const { sourceCreatedAt, ...fee } = yield* fromResult(
@@ -419,11 +421,11 @@ export const prepareFeeActivitiesTracked = (
                   GROUP BY activity_id
                 ), debits AS (
                   SELECT
-                    ((f.data->'coinDebit'->>'quantityAtoms')::numeric - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
+                    (${jsonbNumeric('f.data', FeeDataJsonbPaths.coinDebitQuantityAtoms)} - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
                     f.coin_cost_basis_micros AS cost_basis_micros
                   FROM broker_fee_accounting f
                   LEFT JOIN fee_matches m ON m.activity_id = f.activity_id
-                  WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND (f.data->'coinDebit'->>'symbol') = ${coin.symbol}
+                  WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND ${jsonbText('f.data', FeeDataJsonbPaths.coinDebitSymbol)} = ${coin.symbol}
                   UNION ALL
                   SELECT coin_quantity_atoms AS quantity_atoms, expense_micros AS cost_basis_micros
                   FROM broker_fee_accruals

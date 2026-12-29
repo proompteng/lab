@@ -73,13 +73,13 @@ describe('PostgreSQL CI shard planner and worker scheduler', () => {
     const sampleFiles = [
       'src/db/audit-reader-grants.integration.test.ts',
       'src/db/research-writer-role.integration.test.ts',
-      'tools/jev/calibration-inventory.integration.test.ts',
+      'src/system-assessment/postgres.integration.test.ts',
       'src/db/broker-observations.integration.test.ts',
     ]
     const shardOne = buildShardTasks(sampleFiles, 0, {
       'src/db/audit-reader-grants.integration.test.ts': 2500,
       'src/db/research-writer-role.integration.test.ts': 4200,
-      'tools/jev/calibration-inventory.integration.test.ts': 95000,
+      'src/system-assessment/postgres.integration.test.ts': 95000,
       'src/db/broker-observations.integration.test.ts': 33000,
       [shadowDecisionsFile]: 10000,
     })
@@ -92,7 +92,7 @@ describe('PostgreSQL CI shard planner and worker scheduler', () => {
       expect(clusterExclusiveFiles.has(task.file)).toBe(false)
     }
     expect(shardOne.concurrent.map((task) => task.file)).toEqual([
-      'tools/jev/calibration-inventory.integration.test.ts',
+      'src/system-assessment/postgres.integration.test.ts',
       'src/db/broker-observations.integration.test.ts',
       shadowDecisionsFile,
     ])

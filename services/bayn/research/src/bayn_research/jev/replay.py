@@ -95,7 +95,7 @@ def _distribution(answer: dict, levels: dict) -> dict[str, float]:
     return probs
 
 
-def decode(request: dict, response: dict) -> dict[str, float]:
+def decode(request: dict, response: dict) -> dict[str, float | None]:
     questions = request["questions"]
     answers = response["answers"]
     if response["model"] != MODEL or request["model"] != MODEL or answers.keys() != questions.keys():
@@ -113,13 +113,14 @@ def decode(request: dict, response: dict) -> dict[str, float]:
         if q["type"] == "noul":
             result[key] = _unit(a["noul"])
             continue
-        confidence = _unit(a["confidence"])
         if q["type"] == "box":
             box = a["box"]
             if _unit(box["left"]) > _unit(box["right"]) or _unit(box["top"]) > _unit(box["bottom"]):
                 raise ValueError("Inverted box")
-            result[key + ".confidence"] = confidence
-        elif q["type"] == "choice":
+            result[key + ".confidence"] = None if a["confidence"] is None else _unit(a["confidence"])
+            continue
+        _unit(a["confidence"])
+        if q["type"] == "choice":
             for label, p in _distribution(a, q["criteria"]).items():
                 result[key + "." + label] = p
         elif q["type"] == "score":
@@ -146,7 +147,7 @@ class Context:
             requests.append(build_request(self.state, bank, image=self.image, reverse=True))
         return requests
 
-    def features(self, bank: Bank, answer: Answer) -> dict[str, float]:
+    def features(self, bank: Bank, answer: Answer) -> dict[str, float | None]:
         if not bank:
             return {}
         requests = self.requests(bank)

@@ -5,7 +5,7 @@ source, workload configuration, and Kargo resources are reviewed in Git. Kargo o
 has been published; it directly manages a deployment branch and does not open a second pull request to rewrite a SHA or
 digest in the source repository.
 
-The cluster installation is pinned to Kargo v1.12.8. Keep Warehouse, Freight, Stage, and
+The cluster installation is pinned to Kargo v1.12.9. Keep Warehouse, Freight, Stage, and
 promotion-step fields aligned with that pinned version when enrolling an application. The Warehouse webhook rejects
 unknown subscription fields. Use `constraint` for image subscriptions and `semverConstraint` for chart and Git subscriptions.
 
@@ -151,10 +151,11 @@ Bayn tests, operating guides, standalone `tools/research-*.ts` studies, and the
 research archive pointer use pull-request validation. Publication uses shipped code and configuration
 paths, including packaged research commands, to avoid unnecessary execution-controller reactivation.
 
-Bayn keeps one pending release run while the active run finishes. A surviving push compares its exact source revision
-with the last successful `publish-cohort` job on `main`, not with the preceding push. A successful dependency-only
-no-op does not advance that baseline. If the available history contains no verified cohort, the run builds the full
-cohort rather than risking a skipped release. A failure to read history fails the planner.
+Bayn uses phase-scoped concurrency on `main`: newer main pushes cancel superseded planning, validation, and platform
+image-build work, while an active `publish-cohort` job finishes without cancellation. A surviving push compares its exact
+source revision with the last successful `publish-cohort` job on `main`, not with the preceding push. A successful
+dependency-only no-op does not advance that baseline. If the available history contains no verified cohort, the run builds
+the full cohort rather than risking a skipped release. A failure to read history fails the planner.
 
 If a test-only correction fixes a failed Bayn publication, `bayn-build-push.yml` supports explicit recovery on `main`:
 `gh workflow run bayn-build-push.yml --ref main -f expected_main_sha=<full-reviewed-main-commit>`.

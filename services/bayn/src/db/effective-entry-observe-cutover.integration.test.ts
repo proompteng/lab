@@ -15,13 +15,39 @@ import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_set
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
+import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
+import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
+import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
+import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
+import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
+import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
+import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
+import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
+import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import {
+  candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
+  candidateJevProtocolV54Document,
+  candidateJevProtocolV55Document,
+  candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
 } from '../jev/protocol'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import {
@@ -36,9 +62,59 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { migrationLoader } from './migrations'
+import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
+import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
+
+const makePostgres = (databaseUrl: string) =>
+  PgClient.layer({ url: Redacted.make(databaseUrl), maxConnections: 1 }).pipe(Layer.provideMerge(NodeServices.layer))
+
+// Migration 183 starts the OBSERVE cases. Clone protocol cases before 238 so its
+// database-specific CONNECT grant is applied to every actual test database.
+const firstCutover = 183
+const databaseGrant = 238
+const preparePrefix = (before: number) =>
+  prepareClonedPostgres(url, (databaseUrl) =>
+    Effect.runPromise(
+      resetAndMigratePostgresSchemaWhere((id) => id < before).pipe(Effect.provide(makePostgres(databaseUrl))),
+    ),
+  )
+let observeTemplate: PostgresTestTemplate
+let protocolTemplate: PostgresTestTemplate
+if (baynTestPostgresUrl !== undefined) {
+  beforeAll(async () => {
+    observeTemplate = await preparePrefix(firstCutover)
+    protocolTemplate = await preparePrefix(databaseGrant)
+  }, 30_000)
+  afterAll(async () => {
+    try {
+      await protocolTemplate?.dispose()
+    } finally {
+      await observeTemplate?.dispose()
+    }
+  })
+}
+
+const withPriorSchema = async <A, E>(
+  cutover: number,
+  body: Effect.Effect<A, E, Layer.Success<ReturnType<typeof makePostgres>>>,
+): Promise<A> => {
+  if (cutover < firstCutover) throw new Error('Cutover precedes the shared migration prefix')
+  const database = await (cutover >= databaseGrant ? protocolTemplate : observeTemplate).clone()
+  try {
+    return await Effect.runPromise(
+      migratePostgresSchemaWhere((id) => id < cutover).pipe(
+        Effect.andThen(body),
+        Effect.provide(makePostgres(database.url)),
+      ),
+    )
+  } finally {
+    await database.dispose()
+  }
+}
+
 const retainedV44Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 const retainedV2 = Result.getOrThrow(intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(retainedV44Protocol)))
 const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(makePureEtfPolicy(retainedV44Protocol)))
@@ -143,37 +219,35 @@ for (const {
 ]) {
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
 
-  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
-    Layer.provideMerge(NodeServices.layer),
-  )
-
   const guardFixture = Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    // Transaction-local tables isolate the guard predicates while executing every real migration statement.
+    // Reuse only the temporary table definitions on this connection. Each transaction starts with empty rows.
     yield* sql.unsafe(`DO $fixture$ BEGIN
-    CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DROP;
-    CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DROP;
-    CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DROP;
-    CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE fills(event_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DROP;
-    CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DROP;
-    CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DROP;
+    IF to_regclass('pg_temp.intents') IS NULL THEN
+      CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE fills(event_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DELETE ROWS;
+    END IF;
     INSERT INTO authority_state VALUES ('current','PAPER','PAPER','CLEAR',NULL,17,clock_timestamp()-interval '1 second');
     INSERT INTO reconciliations VALUES ('account','EXACT',clock_timestamp(),'fresh');
   END $fixture$`)
@@ -345,7 +419,7 @@ for (const {
   DELETE FROM reconciliations`
 
   integration(`${schemaVersion} native OBSERVE cutover`, () => {
-    const runtime = ManagedRuntime.make(postgres)
+    const runtime = ManagedRuntime.make(makePostgres(url))
     beforeAll(() => {
       const parsed = new URL(url)
       if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
@@ -495,15 +569,10 @@ for (const {
 
     test('migrated authority recovers through native OBSERVE only after fresh reconciliation', async () => {
       // Guard queries are prepared against temporary tables. Recovery uses a fresh connection to the real tables.
-      await Effect.runPromise(
+      await withPriorSchema(
+        migrationId,
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-            table: 'schema_migrations',
-          })
           yield* sql.withTransaction(effectiveEntryObserveCutover)
           const broker = Result.getOrThrow(
             makeBrokerIdentity({
@@ -582,7 +651,7 @@ for (const {
               broker_identity_hash: broker.identityHash,
             },
           ])
-        }).pipe(Effect.provide(postgres)),
+        }),
       )
     }, 30_000)
   })
@@ -598,8 +667,86 @@ const protocolCutovers = [
   {
     migrationId: 244,
     predecessor: retainedJevProtocolV46Document,
-    successor: defaultJevProtocolDocument,
+    successor: retainedJevProtocolV47Document,
     cutover: v47ProtocolCutover,
+  },
+  {
+    migrationId: 248,
+    predecessor: retainedJevProtocolV47Document,
+    successor: retainedJevProtocolV49Document,
+    cutover: v49ProtocolCutover,
+  },
+  {
+    migrationId: 250,
+    predecessor: retainedJevProtocolV49Document,
+    successor: defaultJevProtocolDocument,
+    cutover: v50ProtocolCutover,
+  },
+  {
+    migrationId: 253,
+    predecessor: defaultJevProtocolDocument,
+    successor: candidateJevProtocolV52Document,
+    cutover: v52ProtocolCutover,
+  },
+  {
+    migrationId: 254,
+    predecessor: candidateJevProtocolV52Document,
+    successor: candidateJevProtocolV53Document,
+    cutover: v53ProtocolCutover,
+  },
+  {
+    migrationId: 255,
+    predecessor: candidateJevProtocolV53Document,
+    successor: candidateJevProtocolV54Document,
+    cutover: v54ProtocolCutover,
+  },
+  {
+    migrationId: 256,
+    predecessor: candidateJevProtocolV54Document,
+    successor: candidateJevProtocolV55Document,
+    cutover: v55ProtocolCutover,
+  },
+  {
+    migrationId: 257,
+    predecessor: candidateJevProtocolV55Document,
+    successor: candidateJevProtocolV56Document,
+    cutover: v56ProtocolCutover,
+  },
+  {
+    migrationId: 258,
+    predecessor: candidateJevProtocolV56Document,
+    successor: candidateJevProtocolV57Document,
+    cutover: v57ProtocolCutover,
+  },
+  {
+    migrationId: 259,
+    predecessor: candidateJevProtocolV57Document,
+    successor: candidateJevProtocolV58Document,
+    cutover: v58ProtocolCutover,
+  },
+  {
+    migrationId: 260,
+    predecessor: candidateJevProtocolV58Document,
+    successor: retainedMorningV59Document,
+    cutover: v59ProtocolCutover,
+  },
+  {
+    migrationId: 261,
+    predecessor: retainedMorningV59Document,
+    successor: retainedRollingV59Document,
+    cutover: v59SessionSchedule,
+  },
+  {
+    migrationId: 264,
+    predecessor: retainedRollingV59Document,
+    successor: retainedVetoV59Document,
+    cutover: xenonPaperVetoes,
+  },
+  {
+    migrationId: 265,
+    predecessor: retainedVetoV59Document,
+    successor: candidateJevProtocolV59Document,
+    cutover: xenonReconciledBaskets,
   },
 ] as const
 
@@ -634,20 +781,6 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
       parameterSchemaVersion: successor.schemaVersion,
     }),
   )
-
-  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
-    Layer.provideMerge(NodeServices.layer),
-  )
-
-  const migrateToPrevious = Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* PgMigrator.run({
-      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-      table: 'schema_migrations',
-    })
-  })
 
   const makeBroker = (accountId: string) =>
     Result.getOrThrow(
@@ -734,6 +867,35 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         protocolHash: nextProtocolHash,
         version: 9,
       })
+      if (successor.schemaVersion === 'bayn.jev.protocol.v58' || successor.schemaVersion === 'bayn.jev.protocol.v59') {
+        const [guard] = yield* sql<{
+          readonly request: string
+          readonly ratchet: string
+          readonly stagedClaim: string
+          readonly handoffFn: string
+          readonly checkpointFn: string
+          readonly expenseCountFn: string
+        }>`
+          SELECT pg_get_constraintdef(oid) AS request,
+            pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet,
+            pg_get_functiondef('enforce_staged_dispatch_claim()'::regprocedure) AS "stagedClaim",
+            pg_get_functiondef('enforce_entry_inference_handoff()'::regprocedure) AS "handoffFn",
+            pg_get_functiondef('enforce_staged_checkpoint_handoff()'::regprocedure) AS "checkpointFn",
+            pg_get_functiondef('inference_expense_source_needs_quotes(text)'::regprocedure) AS "expenseCountFn"
+          FROM pg_constraint WHERE conrelid='jev_evaluation_requests'::regclass
+            AND conname='jev_evaluation_requests_check'`
+        expect(guard?.request).toContain(
+          `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
+        )
+        expect(guard?.ratchet).not.toContain(successor.schemaVersion)
+        if (successor.schemaVersion === 'bayn.jev.protocol.v59') {
+          expect(guard?.request).toContain(`'10'::jsonb`)
+          expect(guard?.stagedClaim).not.toContain(successor.schemaVersion)
+          expect(guard?.handoffFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.checkpointFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.expenseCountFn).toContain(successor.schemaVersion)
+        }
+      }
       const canonicalParameters = Result.getOrThrow(canonicalJsonV1Result(successor))
       const registrationJson = JSON.stringify({
         obligations: {
@@ -788,15 +950,10 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
   })
 
   test('preserves a cutover-blocked OBSERVE state and admits the successor', async () => {
-    await Effect.runPromise(
+    await withPriorSchema(
+      240,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 240))),
-          table: 'schema_migrations',
-        })
         const root = hash('cutover-live-root')
         const v44Paper = hash('cutover-live-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-blocked-live', root)
@@ -880,15 +1037,15 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           version: '3',
         })
         yield* verifySchemaGuardsAdmitted(broker, v44Paper, reconId)
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 
   test('transitions cleanly from clear OBSERVE and rejects non-cutover kills or wrong PAPER generations', async () => {
-    await Effect.runPromise(
+    await withPriorSchema(
+      migrationId,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* migrateToPrevious
         const root = hash('cutover-observe-root')
         const v44Paper = hash('cutover-wrong-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-clear-observe', root)
@@ -941,15 +1098,15 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           version: '1',
         })
         yield* verifySchemaGuardsAdmitted(broker, root, reconId)
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 
   test('settles the exact clear predecessor PAPER generation to cutover-blocked OBSERVE and recovers after fresh reconciliation', async () => {
-    await Effect.runPromise(
+    await withPriorSchema(
+      migrationId,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* migrateToPrevious
         const root = hash('cutover-prior-paper-root')
         const priorPaper = hash('cutover-prior-paper-active')
         const recovery = hash('cutover-prior-paper-successor')
@@ -1002,7 +1159,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           kill: 'CLEAR',
           version: 4,
         })
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 }

@@ -12,7 +12,13 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.experiments.alpha42_formal import register, shadow_input
-from bayn_research.experiments.alpha44_formal import formal_replays, read_json, run_shadow, write_json
+from bayn_research.experiments.alpha44_formal import (
+    formal_replays,
+    pooled_daily_turnover,
+    read_json,
+    run_shadow,
+    write_json,
+)
 from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha49_formal import verify_audit
 from bayn_research.experiments.alpha49_protocol import MAX_PBO
@@ -253,6 +259,7 @@ def evaluate(market, inputs, cuda, registry, output):
     ):
         raise ValueError("missing H40 policy shape or detached workload evidence")
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         phases = verify_phases(paths, panel.dates[WARMUP:], gpu, canonical)
     formal = formal_replays(
         panel,
@@ -262,6 +269,7 @@ def evaluate(market, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA57,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=policy_parameters(),

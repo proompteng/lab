@@ -3,7 +3,7 @@ import type { AutonomousCycle } from '../cycle/model'
 import type { JevProtocol } from '../jev/protocol'
 import { continuousExecutionPolicy, isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
-import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
+import { isIntradayAlphaV4Policy, isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { IntradayAlphaPhase } from '../strategy/intraday-alpha/constants'
 
 import { utcInstantFromEpochMillis, utcInstantFromEpochMillisResult } from '../time'
@@ -68,9 +68,17 @@ export const executionCycleCloseSchedule = (
   let sessionCloseStartLeadMs = protocol.flattenBeforeCloseMinutes * 60_000
   if (target?.schemaVersion === 'bayn.intraday-alpha-target.v3' && isPureEtfPolicy(target.policy)) {
     sessionCloseStartLeadMs = target.policy.noiseArea.flattenBeforeCloseMinutes * 60_000
+  } else if (target?.schemaVersion === 'bayn.intraday-alpha-target.v4' && isIntradayAlphaV4Policy(target.policy)) {
+    if (target.phase === IntradayAlphaPhase.NoiseAreaTrend) {
+      sessionCloseStartLeadMs = target.policy.noiseArea.flattenBeforeCloseMinutes * 60_000
+    } else if (regular !== undefined) {
+      const flattenAt = Date.parse(regular.openAt) + target.policy.afternoonReversion.flattenMinuteFromOpen * 60_000
+      sessionCloseStartLeadMs = Math.max(sessionCloseStartLeadMs, Date.parse(executionCloseAt) - flattenAt)
+    }
   } else if (
     target?.schemaVersion === 'bayn.intraday-alpha-target.v2' &&
     !isPureEtfPolicy(target.policy) &&
+    !isIntradayAlphaV4Policy(target.policy) &&
     regular !== undefined
   ) {
     const flattenMinute =

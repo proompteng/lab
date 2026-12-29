@@ -33,7 +33,8 @@ import { PersistedCapitalGrantStoreLive } from './db/persisted-capital-grant'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from './hash'
 import { operationalError, type OperationalError } from './errors'
 import { prepareBacktest, runBacktest, type ReplayDatabaseConfig } from './intraday-replay/backtest'
-import { JevClient, JevClientLive } from './jev/client'
+import { JevClient, JevClientForModelLive } from './jev/client'
+import { jevModel, retainedJevModelV49 } from './jev/contract'
 import { JevResearchPolicy } from './jev/acceptance'
 import type { NativeReplayPolicy } from './intraday-replay/native-policy'
 import { momentumReplayProviders, type ReplayInferenceProviders } from './intraday-replay/inference-timing'
@@ -46,11 +47,15 @@ import { Sha256Schema, strictParseOptions } from './schemas'
 const usage =
   'Usage: bayn-backtest --input <backtest.json> --arrivals <source.ndjson.gz> --source-receipt <receipt.json> --source-receipt-sha256 <trusted-hash> --output <new-directory> [--equity-execution-tape <tape.ndjson.gz>] | --instructions | --help'
 
-export const measuredReplayProviderLayer = (policy: NativeReplayPolicy, timeoutMs: number) =>
+export const measuredReplayProviderLayer = (
+  policy: NativeReplayPolicy,
+  timeoutMs: number,
+  model: typeof jevModel | typeof retainedJevModelV49 = jevModel,
+) =>
   Layer.unwrap(
     Effect.gen(function* () {
       if (policy === JevResearchPolicy.Momentum) return Layer.succeed(JevClient, momentumReplayProviders.jev)
-      return JevClientLive(yield* Config.Redacted('BAYN_JEV_API_KEY'), timeoutMs)
+      return JevClientForModelLive(yield* Config.Redacted('BAYN_JEV_API_KEY'), timeoutMs, model)
     }),
   )
 export class BacktestCommandFailure extends Data.TaggedError('BacktestCommandFailure')<{
@@ -472,14 +477,21 @@ const main = Effect.scoped(
               ? execute(null)
               : Effect.gen(function* () {
                   const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
+                  const model = prepared.protocol.model
+                  if (model !== jevModel && model !== retainedJevModelV49)
+                    return yield* new BacktestCommandFailure({
+                      message: 'Measured replay does not support this Jev model',
+                    })
                   return yield* Effect.gen(function* () {
                     return yield* execute({ jev: yield* JevClient })
                   }).pipe(
                     // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI scope acquires providers only for explicitly measured runs
                     Effect.provide(
-                      measuredReplayProviderLayer(prepared.input.policy, prepared.protocol.inferenceValidityMs).pipe(
-                        Layer.provide(JevHttpClientLive(proxy)),
-                      ),
+                      measuredReplayProviderLayer(
+                        prepared.input.policy,
+                        prepared.protocol.inferenceValidityMs,
+                        model,
+                      ).pipe(Layer.provide(JevHttpClientLive(proxy))),
                     ),
                   )
                 })

@@ -78,7 +78,7 @@ const impulse = (series: Series, b: number) => {
   }
 }
 
-const leader = (panel: Panel, group: Group, b: number) => {
+const leader = (panel: Panel, group: Pick<Group, 'leaders' | 'coefficients'>, b: number) => {
   let weighted = 0,
     mass = 0,
     volume = 0,
@@ -106,23 +106,43 @@ interface PastDay {
   readonly leads: readonly (Lead | null)[]
 }
 
-const leaderZ = (now: Lead, recent: readonly PastDay[], b: number) => {
+// Undefined is insufficient evidence. Null is a measured rejection.
+const leaderZ = (now: Lead, leads: readonly (Lead | null | undefined)[]) => {
   let n = 0,
     sum = 0,
     squares = 0,
     volume = 0
-  for (const day of recent) {
-    const prior = day.leads[b]
+  for (const prior of leads) {
     if (prior == null) continue
     n++
     sum += prior.x
     squares += prior.x ** 2
     volume += prior.logVolume
   }
-  if (n < 16 || now.logVolume < volume / n + Math.log(1.2)) return null
+  if (n < 16) return undefined
+  if (now.logVolume < volume / n + Math.log(1.2)) return null
   const mean = sum / n
   const z = (now.x - mean) / Math.sqrt((squares - n * mean ** 2) / (n - 1))
-  return Number.isFinite(z) && Math.abs(z) >= 1.5 && z * now.x > 0 ? z : null
+  if (!Number.isFinite(z)) return undefined
+  return Math.abs(z) >= 1.5 && z * now.x > 0 ? z : null
+}
+
+// A missing leader can never prove that its followers were irrelevant.
+export const catchupFollowersIdle = (
+  group: (typeof catchupGroups)[number],
+  today: IntradayTape,
+  history: readonly IntradayTape[],
+  b: number,
+) => {
+  const now = leader(today[group.panel], group, b)
+  if (now === null) return false
+  return (
+    !now.aligned ||
+    leaderZ(
+      now,
+      history.slice(-20).map((day) => (b < day.minutes / 5 ? leader(day[group.panel], group, b) : null)),
+    ) === null
+  )
 }
 
 // The regression pools all 76 overlapping impulses per full prior day, not just this clock.
@@ -213,8 +233,11 @@ const prepareGroup = (group: Group, prior: readonly IntradayTape[]) => {
     const panel = today[group.panel]
     const lead = leader(panel, group, b)
     if (lead?.aligned !== true) return null
-    const z = leaderZ(lead, recent, b)
-    if (z === null) return null
+    const z = leaderZ(
+      lead,
+      recent.map((day) => day.leads[b]),
+    )
+    if (z == null) return null
     let best: { score: number; candidate: DeterministicIntradayCandidate } | null = null
     for (const symbol of group.followers) {
       if (previous?.candidate.symbol === symbol) continue

@@ -2,6 +2,7 @@ import { continuousExecutionPolicy } from '../market-hours'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { parseUtcMillis } from '../time'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -222,16 +223,25 @@ const cycleDraftIssues = (draft: typeof CycleDraftBase.Type): readonly Schema.Fi
       issues.push({ path: ['window', field], issue: 'must match the cycle identity' })
   const policy = draft.identity.executionPolicy
   const continuous = draft.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
-  const expectedOpen = Date.parse(draft.window.executionOpenAt) + (continuous ? 0 : policy.warmupAfterOpenMs)
+  const executionOpenMs = parseUtcMillis(draft.window.executionOpenAt)
+  const executionCloseMs = parseUtcMillis(draft.window.executionCloseAt)
+  const submissionOpenMs = parseUtcMillis(draft.window.submissionOpenAt)
+  const submissionCutoffMs = parseUtcMillis(draft.window.submissionCutoffAt)
+  const expectedOpen =
+    executionOpenMs === undefined ? undefined : executionOpenMs + (continuous ? 0 : policy.warmupAfterOpenMs)
   const expectedCutoff = continuous
-    ? Date.parse(draft.window.executionOpenAt) + continuousExecutionPolicy.entryValidityMs
-    : Date.parse(draft.window.executionCloseAt) - policy.submissionCutoffBeforeCloseMs
-  if (Date.parse(draft.window.submissionOpenAt) !== expectedOpen)
+    ? executionOpenMs === undefined
+      ? undefined
+      : executionOpenMs + continuousExecutionPolicy.entryValidityMs
+    : executionCloseMs === undefined
+      ? undefined
+      : executionCloseMs - policy.submissionCutoffBeforeCloseMs
+  if (submissionOpenMs === undefined || expectedOpen === undefined || submissionOpenMs !== expectedOpen)
     issues.push({
       path: ['window', 'submissionOpenAt'],
       issue: 'must equal execution open plus the bound intraday warmup',
     })
-  if (Date.parse(draft.window.submissionCutoffAt) !== expectedCutoff)
+  if (submissionCutoffMs === undefined || expectedCutoff === undefined || submissionCutoffMs !== expectedCutoff)
     issues.push({
       path: ['window', 'submissionCutoffAt'],
       issue: 'must equal execution close minus the bound intraday cutoff lead',

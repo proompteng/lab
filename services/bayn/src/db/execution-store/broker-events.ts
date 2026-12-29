@@ -17,7 +17,7 @@ import {
   selectLatestOrderVersions,
   validateStoredPositionSnapshot,
   type OrderVersionDecision,
-} from './decisions'
+} from '../../execution/store-decisions'
 import { failExecutionStore, liftStoreDecision, runExecutionOperation } from './errors'
 import {
   decodeBrokerEvent,
@@ -34,7 +34,7 @@ import {
   decodeSnapshotIdRows,
   type CompleteHistoryFingerprintRow,
   type HistoryEventRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 const COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS = 32
 const MAX_COMPLETE_HISTORY_CACHE_ACCOUNTS = 32

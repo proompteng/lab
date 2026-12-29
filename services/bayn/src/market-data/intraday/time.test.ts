@@ -67,3 +67,22 @@ test('timestamp reuse preserves normalization rejection and both sides of the eq
     expect(intradayEquityClockSession(stamp)).toBe(session)
   }
 })
+
+test('fractional quote times share the UTC second without crossing session or offset boundaries', () => {
+  for (const [second, session] of [
+    ['2026-03-06T14:29:59', 'pre'],
+    ['2026-03-06T14:30:00', 'regular'],
+    ['2026-03-09T13:29:59', 'pre'],
+    ['2026-03-09T13:30:00', 'regular'],
+    ['2026-03-09T19:59:59', 'regular'],
+    ['2026-03-09T20:00:00', 'post'],
+    ['2026-03-09T21:00:00', null],
+  ] as const) {
+    for (const fraction of ['.000000001', '.123', '.999999999', '']) {
+      expect(intradayEquityClockSession(`${second}${fraction}Z`)).toBe(session)
+    }
+  }
+  expect(intradayEquityClockSession('2026-03-09T13:29:59.123-04:00')).toBe('regular')
+  expect(() => intradayEquityClockSession('2026-03-09T13:29:59.invalidZ')).toThrow()
+  expect(intradayEquityClockSession('2026-03-09T13:29:59.123Z')).toBe('pre')
+})

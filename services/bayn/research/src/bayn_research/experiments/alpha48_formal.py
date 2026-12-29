@@ -25,6 +25,7 @@ from bayn_research.experiments.alpha48_protocol import (
     PHASES,
     PRIMARY,
 )
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha39 import _bun, _comparison, _shadow_request
 from bayn_research.experiments.run_alpha48 import FILES, REGISTRATION
 from bayn_research.models.alpha42_features import (
@@ -151,7 +152,7 @@ def evaluate(work: Path):
     carry = carry_closes[1:] / carry_closes[:-1] - 1
     adv, count = reference_adv(panel.stocks[WARMUP - ADV_SESSIONS : WARMUP])
     with np.load(work / "cuda" / "returns.npz", allow_pickle=False) as data:
-        family = data["family"]
+        family, turnover = data["family"], data["daily_turnover"]
         if (
             not np.array_equal(data["dates"], dates)
             or data["arms"].tolist() != list(LABELS)
@@ -163,7 +164,7 @@ def evaluate(work: Path):
             raise ValueError("CUDA return paths do not cover the registered family and dates")
     output = work / "formal"
     output.mkdir(mode=0o700)
-    gross = family[:, 0].tolist()
+    gross = family[:, 0]
     incumbents = baseline.T.tolist()
     base = baseline.mean(axis=1).tolist()
     results = {}
@@ -201,8 +202,7 @@ def evaluate(work: Path):
             {
                 "manifest": manifest,
                 "registeredCohort": cohort,
-                "candidateReturns": gross[i],
-                "familyReturnMatrix": gross,
+                **discovery_paths(gross, turnover, i),
                 "incumbentSleeveReturns": incumbents,
                 "incumbentPortfolioReturns": base,
                 "totalTrialsEvaluated": len(MEMBERS),

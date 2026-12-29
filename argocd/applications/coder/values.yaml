@@ -2,7 +2,7 @@ coder:
   coder:
     replicaCount: 1
     image:
-      tag: v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d
+      tag: v2.40.2@sha256:16a783a01a206a836e1fce306786b49f54c75b772aeb0fe98cc95853d033fdb5
     env:
       - name: CODER_ACCESS_URL
         value: "https://coder.proompteng.ai"

@@ -308,13 +308,17 @@ test('raw chart and Jev provider calls bind their parent through the committed s
     Effect.gen(function* () {
       const { journal } = yield* setup
       const completion = entryCompletionFixture(request, observation.observedAt)
-      const disposition = completion.handoff.disposition
       if (
-        disposition.status !== 'READY' ||
+        completion.handoff.schemaVersion === 'bayn.entry-handoff.v6' ||
+        completion.handoff.disposition.status !== 'READY' ||
         completion.jev.status !== 'RECEIVED' ||
-        disposition.visual.response.model !== 'jev-1.14.0'
+        completion.handoff.disposition.visual.response.model !== fixture.protocol.model
       )
         throw Error('Fixture requires both provider stages')
+      const disposition = completion.handoff.disposition
+      const visualInference = disposition.visual
+      const visualResponse = visualInference.response
+      if (visualResponse.model === 'gpt-6-luna') throw Error('Expected Jev visual response')
       const visual = Result.getOrThrow(
         makeInitialChartStageRequest({
           chart: Result.getOrThrow(makeNativeChartEvidence(request.request.chartSource)),
@@ -334,7 +338,7 @@ test('raw chart and Jev provider calls bind their parent through the committed s
         stage: 'CHART',
         request: visual.request,
         requestHash: visual.requestHash,
-        outcome: { status: 'RECEIVED', inference: { ...disposition.visual, response: disposition.visual.response } },
+        outcome: { status: 'RECEIVED', inference: { ...visualInference, response: visualResponse } },
       }
       const jevCall: ReplayInferenceCall = {
         ...common,

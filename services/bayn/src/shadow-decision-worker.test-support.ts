@@ -4,7 +4,7 @@ import { CycleState } from './cycle/model'
 import { makeInitialCycle } from './cycle/store/decisions'
 import { nativeJevFixture } from './jev/native.test-support'
 import { persistenceDocumentFixture } from './system-assessment/decision-persistence.test-support'
-import { executionDecisionPlannerInput } from './shadow-decision-contract'
+import { executionDecisionPlannerInput, executionRiskState } from './shadow-decision-contract'
 import type { ExecutionDecisionInput } from './shadow-decision'
 
 export const decisionConstructionFixture = Effect.gen(function* () {
@@ -46,11 +46,13 @@ export const decisionConstructionFixture = Effect.gen(function* () {
     policy: riskPolicy,
     riskInputs: expected.deltaRisk.map((risk) => {
       if (risk.facts === undefined) throw new Error('Expected durable risk facts')
+      const state = executionRiskState(risk.facts.state, plannerInput)
+      if (state === undefined) throw new Error('Missing risk orders')
       return {
-        symbol: risk.facts.state.marketDataSymbol,
+        symbol: state.marketDataSymbol,
         limitPriceMicros: risk.limitPriceMicros,
         notionalLimitMicros: risk.notionalLimitMicros,
-        state: risk.facts.state,
+        state,
       }
     }),
     authorityGenerationHash: expected.bindings.authorityGenerationHash,

@@ -245,6 +245,18 @@ test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact age
   const baynReplica = { 'cnpg.io/cluster': 'bayn-db', 'cnpg.io/instanceRole': 'replica' }
   const gatewayLabels = { 'app.kubernetes.io/name': memoryGateway, 'app.kubernetes.io/instance': 'agents' }
 
+  // Traefik may reach only the external gateway listener on 8081.
+  const traefikProxy = { 'app.kubernetes.io/name': 'traefik' }
+  expect(allowed('traefik', traefikProxy, 'agents', gatewayLabels, 8081)).toBe(true)
+  expect(allowed('traefik', traefikProxy, 'agents', gatewayLabels, 8080)).toBe(false)
+  for (const [srcNs, srcLabels] of [
+    ['tengri', {}],
+    ['default', traefikProxy],
+    ['agents', { [runUidLabel]: 'run-123' }],
+  ] as const) {
+    expect(allowed(srcNs, srcLabels, 'agents', gatewayLabels, 8081)).toBe(false)
+  }
+
   // Verify kube-router rollout allow-all selectors cannot bypass gateway, AgentRun, or bayn-db restrictions.
   const safetyByNs = Object.fromEntries(
     kubeRouter
@@ -321,8 +333,12 @@ test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact age
     expect(allowed('auto-ontology', { 'app.kubernetes.io/name': 'auto-ontology' }, 'bayn', activePrimary, 5432)).toBe(
       false,
     )
-    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-sleeves' }, 'bayn', activeReplica, 5432)).toBe(true)
-    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-sleeves' }, 'bayn', activePrimary, 5432)).toBe(false)
+    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-intraday-shadow' }, 'bayn', activeReplica, 5432)).toBe(
+      true,
+    )
+    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-intraday-shadow' }, 'bayn', activePrimary, 5432)).toBe(
+      false,
+    )
     expect(
       allowed('agents', { [runUidLabel]: 'run-4', [providerLabel]: 'agy-ultra' }, 'bayn', activePrimary, 5432),
     ).toBe(false)
@@ -335,4 +351,48 @@ test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact age
   expect(
     allowed('agents', { [runUidLabel]: 'run-4', [providerLabel]: 'agy-ultra' }, 'agents', gatewayLabels, 8080),
   ).toBe(true)
+
+  const obsProxy = { 'app.kubernetes.io/name': 'agents-observability-query' }
+  const agyRun = {
+    [runUidLabel]: 'uid-4',
+    'agents.proompteng.ai/agent-run': 'agy-ultra-run-1',
+    [providerLabel]: 'agy-ultra',
+  }
+  const codexRun = {
+    [runUidLabel]: 'uid-1',
+    'agents.proompteng.ai/agent-run': 'codex-run-1',
+    [providerLabel]: 'codex',
+  }
+  const anypiRun = {
+    [runUidLabel]: 'uid-3',
+    'agents.proompteng.ai/agent-run': 'anypi-run-1',
+    [providerLabel]: 'anypi',
+  }
+  const retiredGoogleRun = {
+    [runUidLabel]: 'uid-2',
+    'agents.proompteng.ai/agent-run': 'google-run-1',
+    [providerLabel]: 'google',
+  }
+  expect(allowed('agents', agyRun, 'agents', obsProxy, 8080)).toBe(true)
+  expect(allowed('agents', codexRun, 'agents', obsProxy, 8080)).toBe(true)
+  expect(allowed('agents', anypiRun, 'agents', obsProxy, 8080)).toBe(false)
+  expect(allowed('agents', retiredGoogleRun, 'agents', obsProxy, 8080)).toBe(false)
+  expect(
+    allowed(
+      'agents',
+      agyRun,
+      'observability',
+      { 'app.kubernetes.io/instance': 'observability-mimir', 'app.kubernetes.io/component': 'gateway' },
+      8080,
+    ),
+  ).toBe(false)
+  expect(
+    allowed(
+      'agents',
+      agyRun,
+      'agents',
+      { 'app.kubernetes.io/name': 'agents', 'app.kubernetes.io/instance': 'agents' },
+      80,
+    ),
+  ).toBe(false)
 })

@@ -759,9 +759,11 @@ const reconcileWorkflowDurableActivation = async (
   const jobRef = durableJobReference(job)
   const stepOpId = asString(readNested(jobMeta, ['annotations', WORKFLOW_LOGICAL_OP_ID_ANNOTATION]))
   const stepInputDigest = asString(readNested(jobMeta, ['annotations', WORKFLOW_INPUT_DIGEST_ANNOTATION]))
+  const refAttemptGeneration = parseAttemptGeneration(ref.attemptGeneration)
   if (
     jobRef.restateInvocationId !== invocationId ||
     jobRef.workspaceUid !== workspaceUid ||
+    (refAttemptGeneration !== null && jobRef.attemptGeneration !== refAttemptGeneration) ||
     !stepOpId ||
     !isValidOpaqueIdentifier(stepOpId) ||
     !stepInputDigest ||

@@ -1,13 +1,17 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { projectBrokerTradeUpdate, BrokerStreamReconciliationReason } from './trade-update-projection'
+import {
+  decodeFillFreeCancelTradeUpdate,
+  projectBrokerTradeUpdate,
+  BrokerStreamReconciliationReason,
+} from './trade-update-projection'
 import type { BrokerNotification } from './notifications'
 import { BrokerEnvironment } from './identity'
 import { decodeOrder } from './alpaca/model'
 import { normalizeOrderResult } from './alpaca/normalizers'
 import { orderObservation, type BrokerEventInput } from './observations'
-import { decideOrderVersion } from '../db/execution-store/decisions'
+import { decideOrderVersion } from '../execution/store-decisions'
 import type { IntentBinding } from '../db/intent-bindings'
 import { OrderStatus, type Order } from '../execution/contracts'
 import { sha256 } from '../hash'
@@ -394,5 +398,164 @@ describe('broker trade-update projection', () => {
       bindings,
     )
     expect(result).toMatchObject({ _tag: 'ReconcileRequired', reason })
+  })
+
+  test('recognizes the PAPER take-profit cancel report without treating its execution ID as a fill', () => {
+    const canceledAt = '2026-11-11T17:37:18.784802123Z'
+    const cancel = (leg: Record<string, unknown> = {}, fields: Record<string, unknown> = {}) =>
+      childNotification(
+        'canceled',
+        {
+          group_role: 'take_profit',
+          type: 'limit',
+          order_type: 'limit',
+          limit_price: '130',
+          stop_price: null,
+          canceled_at: canceledAt,
+          updated_at: '2026-11-11T17:37:18.786935789Z',
+          ...leg,
+        },
+        {
+          execution_id: executionId,
+          event_id: '01JEEBQG3S45A1F64HHFTYWVNG',
+          at: '2026-11-11T17:37:18.787009Z',
+          ...fields,
+        },
+      )
+    const decode = (source: unknown) => decodeFillFreeCancelTradeUpdate(JSON.stringify(source), accountId)
+    const source = cancel()
+    expect(Result.getOrThrow(decode(source))).toMatchObject({
+      brokerEvent: 'canceled',
+      order: { brokerOrderId: orderId, filledQuantityAtoms: '0', canceledAt },
+    })
+    expect(
+      Result.isFailure(decode({ ...source, session: { ...source.session, environment: BrokerEnvironment.Live } })),
+    ).toBe(true)
+    for (const field of ['price', 'qty', 'position_qty', 'position_qtys', 'settle_date', 'legs']) {
+      for (const value of ['0', null]) expect(Result.isFailure(decode(cancel({}, { [field]: value })))).toBe(true)
+    }
+    for (const leg of [
+      { filled_qty: '0.000000001' },
+      { filled_at: canceledAt },
+      { filled_avg_price: '130' },
+      { status: 'pending_cancel' },
+      { canceled_at: null },
+      { canceled_at: '2026-11-11T17:37:18.784802122Z' },
+      { updated_at: '2026-11-11T17:37:18.784802122Z' },
+      { updated_at: '2026-11-11T17:37:18.790000001Z' },
+      { cancel_requested_at: '2026-11-11T17:37:18.784802124Z' },
+      { position_intent: 'sell_to_open' },
+      { trail_price: '1' },
+      { trail_percent: '1' },
+      { hwm: '129' },
+      { failed_at: canceledAt },
+      { expired_at: canceledAt },
+      { replaced_at: canceledAt },
+      { replaces: parentOrderId },
+      { group_role: 'stop_loss' },
+      { group_id: null },
+      { order_class: 'oco' },
+      { extended_hours: true },
+      { time_in_force: 'gtc' },
+      { stop_price: '120' },
+      { order_type: 'stop_limit' },
+      { asset_class: 'crypto' },
+    ])
+      expect(Result.isFailure(decode(cancel(leg)))).toBe(true)
+    for (const data of [
+      { event: 'pending_cancel' },
+      { event: 'fill' },
+      { event: 'partial_fill' },
+      { execution_id: 'bad' },
+      { at: 'malformed' },
+      { event_id: 'malformed' },
+    ])
+      expect(Result.isFailure(decode(cancel({}, data)))).toBe(true)
+  })
+
+  test('decodeFillFreeCancelTradeUpdate accepts only fill-free canceled/pending_cancel updates for the bound account', () => {
+    const canceled = childNotification('canceled', {
+      canceled_at: '2026-11-11T17:37:18.784802Z',
+      updated_at: '2026-11-11T17:37:18.784802Z',
+    })
+    const decodedCanceled = Result.getOrThrow(decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), accountId))
+    expect(decodedCanceled).toMatchObject({
+      brokerEvent: 'canceled',
+      order: {
+        accountId,
+        brokerOrderId: orderId,
+        clientOrderId: childOrder.client_order_id,
+        symbol: 'AAPL',
+        side: 'SELL',
+        orderType: 'STOP_LIMIT',
+        timeInForce: 'DAY',
+        quantityAtoms: '2000000000',
+        filledQuantityAtoms: '0',
+        limitPriceMicros: '119000000',
+        stopPriceMicros: '120000000',
+      },
+    })
+    expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), 'other-account')).toEqual(
+      Result.fail('cancel-session'),
+    )
+
+    const pendingCancel = childNotification('pending_cancel', {
+      status: 'pending_cancel',
+      updated_at: '2026-11-11T17:37:18.784802Z',
+    })
+    expect(
+      Result.getOrThrow(decodeFillFreeCancelTradeUpdate(JSON.stringify(pendingCancel), accountId)).brokerEvent,
+    ).toBe('pending_cancel')
+    for (const pending of [
+      childNotification('pending_cancel', { filled_at: '2026-11-11T17:37:18.784802Z', filled_avg_price: '120' }),
+      childNotification('pending_cancel', {}, { position_qty: '0' }),
+    ])
+      expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(pending), accountId)).toEqual(
+        Result.fail('cancel-fill-fields'),
+      )
+
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('canceled', {}, { execution_id: executionId })),
+        accountId,
+      ),
+    ).toEqual(Result.fail('cancel-execution-id'))
+
+    // Reject fills, partial fills, order_cancel_rejected, SessionReady, mismatched status, execution fields, malformed JSON.
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(
+          childNotification(
+            'fill',
+            { status: 'filled', filled_qty: '2' },
+            { execution_id: executionId, qty: '2', price: '120' },
+          ),
+        ),
+        accountId,
+      ),
+    ).toEqual(Result.fail('cancel-event'))
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('order_cancel_rejected', { status: 'new' })),
+        accountId,
+      ),
+    ).toEqual(Result.fail('cancel-event'))
+    expect(
+      decodeFillFreeCancelTradeUpdate(JSON.stringify(childNotification('canceled', { status: 'new' })), accountId),
+    ).toEqual(Result.fail('cancel-terms'))
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('canceled', {}, { qty: '1', price: '120' })),
+        accountId,
+      ),
+    ).toEqual(Result.fail('cancel-fill-fields'))
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('canceled', { replaced_by: parentOrderId })),
+        accountId,
+      ),
+    ).toEqual(Result.fail('cancel-terms'))
+    expect(decodeFillFreeCancelTradeUpdate('{}', accountId)).toEqual(Result.fail('cancel-notification'))
+    expect(decodeFillFreeCancelTradeUpdate('not-json', accountId)).toEqual(Result.fail('cancel-notification'))
   })
 })

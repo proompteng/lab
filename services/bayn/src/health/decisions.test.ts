@@ -96,9 +96,12 @@ test('confirmed overnight cash fee waits block execution without reporting stale
     },
   }
   const pending = {
-    _tag: 'Unavailable',
-    error: 'Broker observation is awaiting authoritative cash fee records',
-    observationFailure: 'CASH_FEES_PENDING',
+    _tag: 'Available',
+    value: {
+      accountId,
+      permissionError: null,
+      cashFeesPendingError: 'Broker observation is awaiting authoritative cash fee records',
+    },
   } as const
   const observe = (at: string, overrides?: Partial<HealthProbeResults>) =>
     deriveHealthTransition(
@@ -128,13 +131,37 @@ test('confirmed overnight cash fee waits block execution without reporting stale
         alerts: { reconciliationBlocked: true, cycleFailed: false },
       },
       executionSession: { condition: 'BLOCKED', ready: false },
-      broker: { readAvailable: false, reasonCode: 'BROKER_CASH_FEES_PENDING' },
+      broker: {
+        accountBound: true,
+        readAvailable: false,
+        executionEligible: true,
+        reasonCode: 'BROKER_CASH_FEES_PENDING',
+      },
     })
     expect(readinessResponseDecision(waiting).status).toBe(503)
     const metrics = renderPrometheusMetrics(waiting, config, provenance, config.build.verification)
+    expect(metrics).toContain('bayn_broker_account_bound 1\n')
+    expect(metrics).toContain('bayn_broker_read_available 0\n')
     expect(metrics).toContain('bayn_cycle_reason{reason="cash_fees_pending"} 1\n')
     expect(metrics).toContain('bayn_cycle_condition{condition="failed"} 0\n')
   }
+
+  const unboundPending = observe(overnight, {
+    broker: {
+      _tag: 'Unavailable',
+      error: 'Broker read unavailable',
+      observationFailure: 'CASH_FEES_PENDING',
+    },
+  })
+  expect(unboundPending.cycle).toMatchObject({
+    condition: CycleOperationsCondition.Failed,
+    reason: CycleOperationsReason.ReconciliationStale,
+  })
+  expect(statusFacts(unboundPending, config.execution, provenance, config.build.verification).broker).toMatchObject({
+    accountBound: false,
+    readAvailable: false,
+    reasonCode: 'BROKER_READ_UNAVAILABLE',
+  })
 
   const unavailable = observe(overnight, { broker: { _tag: 'Unavailable', error: 'Broker read unavailable' } })
   expect(unavailable.cycle).toMatchObject({

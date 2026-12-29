@@ -41,7 +41,7 @@ import { canonicalHashV1Result } from '../hash'
 import { strategyTradingProtocol } from '../strategy'
 import { makeBuildContractRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { type ReconciliationPassError, type ReconciliationPassResult } from '../reconciler'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 import { projectCapitalReadback, type RuntimeState } from '../runtime-state'
 
 export type ReadOnlyExecutionPolicy = Extract<ExecutionPolicy, { readonly brokerAccess: BrokerAccess.ReadOnly }>
@@ -529,8 +529,8 @@ export const prepareOrRecoverResearchCapitalActivation = (
       )
     }
     // A bound PAPER generation already owns its accepted orders. Reconciliation failure must not prevent
-    // constructing its restricted recovery driver; that driver retains the kill and exact settlement gates.
-    if (currentReconciliationRecovery) {
+    // constructing its restricted recovery driver; build continuations also defer directly to current recovery.
+    if (currentReconciliationRecovery || (buildContinuation !== null && currentPreflightStoreRecovery)) {
       if (currentGeneration === undefined) {
         return yield* capitalActivationOperationalError('research capital reconciliation recovery lost durable history')
       }
@@ -577,7 +577,7 @@ export const prepareOrRecoverResearchCapitalActivation = (
         .pipe(
           Effect.map((rearmed) => ({ _tag: 'Rearmed' as const, rearmed })),
           Effect.catch((cause) => {
-            if (!currentReconciliationRecovery || currentGeneration === undefined) {
+            if (!currentRestrictedSourceRecovery || currentGeneration === undefined) {
               return Effect.fail(
                 capitalActivationOperationalError('research capital source authority rearm failed', cause),
               )
@@ -589,29 +589,35 @@ export const prepareOrRecoverResearchCapitalActivation = (
                   readCause,
                 ),
               ),
-              Effect.flatMap((current) =>
-                current.generationHash === authority.generationHash &&
-                current.maximum === authority.maximum &&
-                current.effective === authority.effective &&
-                current.kill === authority.kill &&
-                current.reason === authority.reason &&
-                current.version === authority.version &&
-                current.updatedAt === authority.updatedAt
-                  ? Effect.logWarning('Bayn deferred reconciliation rearm to the current cycle recovery owner').pipe(
-                      Effect.annotateLogs({
-                        service: 'bayn',
-                        generationHash: authority.generationHash,
-                        authorityReason: authority.reason,
-                      }),
-                      Effect.as({ _tag: 'RecoverCurrent' as const, generation: currentGeneration }),
-                    )
-                  : Effect.fail(
-                      capitalActivationOperationalError(
-                        'research capital authority changed while reconciliation rearm was deferred',
-                        cause,
-                      ),
-                    ),
-              ),
+              Effect.flatMap((current) => {
+                if (
+                  current.generationHash === authority.generationHash &&
+                  current.maximum === authority.maximum &&
+                  current.effective === authority.effective &&
+                  current.kill === authority.kill &&
+                  current.reason === authority.reason &&
+                  current.version === authority.version &&
+                  current.updatedAt === authority.updatedAt
+                ) {
+                  return Effect.logWarning(
+                    'Bayn deferred reconciliation rearm to the current cycle recovery owner',
+                  ).pipe(
+                    Effect.annotateLogs({
+                      service: 'bayn',
+                      generationHash: authority.generationHash,
+                      authorityReason: authority.reason,
+                      driverState: 'ExecutionCloseOnly',
+                    }),
+                    Effect.as({ _tag: 'RecoverCurrent' as const, generation: currentGeneration }),
+                  )
+                }
+                return Effect.fail(
+                  capitalActivationOperationalError(
+                    'research capital authority changed while reconciliation rearm was deferred',
+                    cause,
+                  ),
+                )
+              }),
             )
           }),
         )

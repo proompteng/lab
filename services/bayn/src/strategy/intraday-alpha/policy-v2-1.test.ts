@@ -5,7 +5,6 @@ import { canonicalHashV1Result } from '../../hash'
 import { decodeJevProtocol, retainedJevProtocolV44Document } from '../../jev/protocol'
 import { strictParseOptions } from '../../schemas'
 import { makeIntradayAlphaFundedExitPlan } from './exit-plan'
-import { evaluateMiddayResidualProtection } from './midday-residual-protection'
 import {
   IntradayAlphaPhase,
   IntradayAlphaSetup,
@@ -154,75 +153,4 @@ test('funds long and short entries at 30 bp with a separate causal ATR stop limi
       }),
     ),
   ).toBeNull()
-})
-
-const basket = (mask: number) =>
-  ['AAPL', 'AMZN', 'GOOGL', 'NVDA'].map((symbol, i) => {
-    const filledShares = (mask & (1 << i)) === 0 ? 0n : 10n
-    return {
-      symbol,
-      direction: i < 2 ? ('LONG' as const) : ('SHORT' as const),
-      intendedShares: 10n,
-      filledShares,
-      openShares: filledShares,
-      workingEntry: false,
-      markPriceMicros: 100_000_000n,
-    }
-  })
-
-test('resolves every 0/4 through 4/4 terminal fill permutation with exact, reduce-only residual math', () => {
-  for (let mask = 0; mask < 16; mask++) {
-    const legs = basket(mask)
-    const long = legs.slice(0, 2).reduce((sum, leg) => sum + leg.openShares, 0n)
-    const short = legs.slice(2).reduce((sum, leg) => sum + leg.openShares, 0n)
-    const guard = Result.getOrThrow(evaluateMiddayResidualProtection(legs))
-    expect(guard).toHaveProperty('exposure', {
-      longNotionalMicros: long * 100_000_000n,
-      shortNotionalMicros: short * 100_000_000n,
-      signedNotionalMicros: (long - short) * 100_000_000n,
-    })
-    expect(Result.getOrThrow(evaluateMiddayResidualProtection(legs.toReversed()))).toEqual(guard)
-    if (mask === 15) expect(guard.action).toBe('KEEP_COMPLETE')
-    else if ('trims' in guard) {
-      expect(guard.action).toBe(long === short ? 'NO_TRIM' : 'TRIM_REDUCE_ONLY')
-      expect(guard.modeledSignedNotionalAfterTrimMicros).toBe(0n)
-      const trimmed = guard.trims.reduce((sum, trim) => sum + trim.shares * (trim.side === 'SELL' ? 1n : -1n), 0n)
-      expect(long - short - trimmed).toBe(0n)
-      for (const trim of guard.trims)
-        expect(trim.shares <= (legs.find((leg) => leg.symbol === trim.symbol)?.openShares ?? 0n)).toBe(true)
-    } else throw new Error('Terminal incomplete basket did not resolve')
-  }
-})
-
-test('cancels working remainders before trim and recomputes against open, not historical fill, shares', () => {
-  const legs = basket(15).map((leg) =>
-    leg.symbol === 'NVDA' ? { ...leg, filledShares: 4n, openShares: 3n, workingEntry: true } : leg,
-  )
-  const cancel = Result.getOrThrow(evaluateMiddayResidualProtection(legs))
-  expect(cancel).toMatchObject({
-    action: 'CANCEL_AND_RECONCILE',
-    exposure: { signedNotionalMicros: 700_000_000n },
-    cancelSymbols: ['NVDA'],
-  })
-  expect(cancel).not.toHaveProperty('trims')
-  expect(
-    Result.getOrThrow(evaluateMiddayResidualProtection(legs.map((leg) => ({ ...leg, markPriceMicros: null })))),
-  ).toEqual({ action: 'CANCEL_AND_RECONCILE', cancelSymbols: ['NVDA'], exposure: null })
-
-  const settled = legs.map((leg) =>
-    leg.symbol === 'NVDA'
-      ? { ...leg, filledShares: 6n, openShares: 5n, workingEntry: false, markPriceMicros: 101_000_000n }
-      : leg,
-  )
-  expect(Result.getOrThrow(evaluateMiddayResidualProtection(settled))).toMatchObject({
-    action: 'TRIM_REDUCE_ONLY',
-    exposure: { signedNotionalMicros: 495_000_000n },
-    trims: [{ symbol: 'AAPL', side: 'SELL', shares: 4n }],
-    modeledSignedNotionalAfterTrimMicros: 95_000_000n,
-  })
-
-  expect(Result.isFailure(evaluateMiddayResidualProtection(settled.slice(0, 3)))).toBe(true)
-  expect(
-    Result.isFailure(evaluateMiddayResidualProtection(settled.map((leg) => ({ ...leg, markPriceMicros: null })))),
-  ).toBe(true)
 })

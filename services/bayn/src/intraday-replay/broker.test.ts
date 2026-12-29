@@ -300,7 +300,13 @@ test('an equity DAY order remains open when its first arrival cannot fill', asyn
           notionalLimitMicros: '500000000',
         }),
       )
-      return { submitted, open: (yield* broker.read.orders({ status: OrderCollection.Open })).value }
+      const open = (yield* broker.read.orders({ status: OrderCollection.Open })).value
+      const account = (yield* broker.read.account).value
+      expect(account.cashMicros).toBe(config.openingCashMicros)
+      expect(account.buyingPowerMicros).toBe('9500000000')
+      yield* broker.mutation.cancel(submitted.order.brokerOrderId)
+      expect((yield* broker.read.account).value.buyingPowerMicros).toBe(config.openingCashMicros)
+      return { submitted, open }
     }),
   )
   expect(result.submitted.order.status).toBe(OrderStatus.New)
@@ -2708,6 +2714,27 @@ test('checkpoint restore verifies equity execution tape fill provenance, point-i
   )
 })
 
+const borrowableAssets = [
+  Result.getOrThrow(
+    normalizeAssetResult(
+      {
+        id: '12345678-1234-4234-8234-123456789abc',
+        symbol: 'AAPL',
+        class: AssetClass.UsEquity,
+        exchange: AssetExchange.Nasdaq,
+        status: AssetStatus.Active,
+        tradable: true,
+        fractionable: true,
+        marginable: true,
+        shortable: true,
+        borrow_status: 'easy_to_borrow',
+      },
+      'AAPL',
+      observedAt,
+    ),
+  ),
+]
+
 test.each(['target', 'stop'] as const)(
   'native short replay covers at the ask through its %s and restores the exact liability checkpoint',
   async (kind) => {
@@ -2724,26 +2751,7 @@ test.each(['target', 'stop'] as const)(
           ...config,
           shortingEnabled: true,
           quoteAt: (_symbol: string, at: number) => Effect.succeed(at >= quoteAt ? cover : observedQuote(quote)),
-          assets: [
-            Result.getOrThrow(
-              normalizeAssetResult(
-                {
-                  id: '12345678-1234-4234-8234-123456789abc',
-                  symbol: 'AAPL',
-                  class: AssetClass.UsEquity,
-                  exchange: AssetExchange.Nasdaq,
-                  status: AssetStatus.Active,
-                  tradable: true,
-                  fractionable: true,
-                  marginable: true,
-                  shortable: true,
-                  borrow_status: 'easy_to_borrow',
-                },
-                'AAPL',
-                observedAt,
-              ),
-            ),
-          ],
+          assets: borrowableAssets,
         }
         const broker = yield* setup(shortConfig)
         const opening = intent({
@@ -2766,7 +2774,9 @@ test.each(['target', 'stop'] as const)(
           costBasisMicros: '-500000000',
           marketValueMicros: '-500000000',
         })
-        expect(BigInt((yield* broker.read.account).value.buyingPowerMicros)).toBeLessThanOrEqual(9_250_000_000n)
+        const full = (yield* broker.read.account).value
+        expect(BigInt(full.buyingPowerMicros)).toBe(BigInt(full.cashMicros) - 500_000_000n - 750_000_000n)
+        expect(BigInt(full.buyingPowerMicros)).toBeLessThanOrEqual(9_250_000_000n)
         const retained = yield* broker.checkpoint
         const restored = yield* makeReplayBroker({
           ...shortConfig,
@@ -2839,6 +2849,42 @@ test('regular-close expiration includes partially filled DAY entries and held DA
   )
 })
 
+test('a partially filled short reserves its remaining collateral once and releases only the canceled remainder', async () => {
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup({
+        shortingEnabled: true,
+        assets: [...borrowableAssets, cryptoAsset('BTC/USD', observedAt)],
+        quoteAt: () => Effect.succeed(observedQuote({ ...quote, bidSize: 2 })),
+      })
+      const accepted = yield* submit(
+        broker,
+        intent({
+          side: OrderSide.Sell,
+          limitPriceMicros: '100000000',
+          notionalLimitMicros: '500000000',
+          protection: {
+            _tag: 'EquityShortBracket',
+            stopPriceMicros: '102000000',
+            stopLimitPriceMicros: '103000000',
+            profitLimitPriceMicros: '97000000',
+          },
+        }),
+      )
+      expect(accepted.order.status).toBe(OrderStatus.PartiallyFilled)
+      expect(accepted.order.legs?.map((leg) => leg.status)).toEqual([OrderStatus.Held, OrderStatus.Held])
+      const partial = (yield* broker.read.account).value
+      expect(partial.nonMarginableBuyingPowerMicros).toBe(partial.buyingPowerMicros)
+      // $200 of proceeds plus $300 held collateral and $450 for the three remaining shares.
+      expect(BigInt(partial.buyingPowerMicros)).toBe(BigInt(partial.cashMicros) - 200_000_000n - 750_000_000n)
+      yield* broker.mutation.cancel(accepted.order.brokerOrderId)
+      const canceled = (yield* broker.read.account).value
+      expect(canceled.cashMicros).toBe(partial.cashMicros)
+      expect(BigInt(canceled.buyingPowerMicros)).toBe(BigInt(partial.buyingPowerMicros) + 450_000_000n)
+    }),
+  )
+})
+
 test('native bracket children remain held after a partial entry and cancel with the entry', async () => {
   await run(
     Effect.gen(function* () {
@@ -2846,8 +2892,12 @@ test('native bracket children remain held after a partial entry and cancel with 
       const accepted = yield* submit(broker, intent({ protection: bracketTerms }))
       expect(accepted.order.status).toBe(OrderStatus.PartiallyFilled)
       expect(accepted.order.legs?.map((leg) => leg.status)).toEqual([OrderStatus.Held, OrderStatus.Held])
-      yield* broker.checkpoint
+      const pending = (yield* broker.read.account).value
+      expect(BigInt(pending.buyingPowerMicros)).toBe(BigInt(pending.cashMicros) - 3n * 101_000_000n)
+      const restored = yield* restore(yield* broker.checkpoint, { quoteAt: thinQuoteAtOpen })
+      expect((yield* restored.read.account).value.buyingPowerMicros).toBe(pending.buyingPowerMicros)
       yield* broker.mutation.cancel(accepted.order.brokerOrderId)
+      expect((yield* broker.read.account).value.buyingPowerMicros).toBe(pending.cashMicros)
       const checkpoint = yield* broker.checkpoint
       expect(checkpoint.state.orders.every(({ order }) => order.status === OrderStatus.Canceled)).toBe(true)
       expect(checkpoint.state.ledger.positions[0]?.quantityAtoms).toBe('2000000000')
@@ -2930,6 +2980,8 @@ test('native OCO cancellation cancels both exits before the residual can be sold
         }),
       )
       expect(accepted.order.legs).toHaveLength(1)
+      const protectedAccount = (yield* broker.read.account).value
+      expect(protectedAccount.buyingPowerMicros).toBe(protectedAccount.cashMicros)
       const stop = accepted.order.legs?.[0]
       if (stop === undefined) throw new Error('Missing OCO stop')
       yield* broker.mutation.cancel(stop.brokerOrderId)

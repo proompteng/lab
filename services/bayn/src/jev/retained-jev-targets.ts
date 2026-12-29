@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
-import { isContinuousMarket } from '../market-hours'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { strictParseOptions, UtcInstantSchema } from '../schemas'
 import { JevBatchPlanVersion, JevBatchResultSchema, JevCandidatePlanStatus } from './batch'
 import { JevContractError } from './contract'
@@ -9,6 +9,7 @@ import { ChartEntryTargetFields, makeChartEntryTargetMaterial, selectJevEntryCan
 import { deriveJevExitTargetMaterial, JevExitEvidenceSchema, JevExitTargetSchema } from './exit'
 import { RetainedJevObservationSchema } from './observation-contract'
 import { JevPurpose } from './portfolio'
+import { jevEquityEntryCutoffMs } from './v47-equity-policy'
 import { RetainedVisualJevProtocolSchema } from './protocol'
 import {
   reproduceRetainedJevTradingSignalBatchEvidence,
@@ -44,11 +45,18 @@ export const reproduceRetainedJevDecisionSource = (input: unknown, version: JevB
     const session = isContinuousMarket(hours)
       ? undefined
       : hours.sessions.find((value) => value.date === observation.snapshot.manifest.sessionDate)
+    const regularSession = isContinuousMarket(hours)
+      ? undefined
+      : regularEquitySessions(hours).find((value) => value.date === observation.snapshot.manifest.sessionDate)
     if (
       !isContinuousMarket(hours) &&
       (session === undefined ||
+        regularSession === undefined ||
         Date.parse(evidence.decidedAt) >=
-          Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000)
+          Math.min(
+            Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000,
+            jevEquityEntryCutoffMs(observation.protocol, regularSession),
+          ))
     )
       return yield* invalid('Retained v38 entry decision is beyond its original market cutoff')
     return {

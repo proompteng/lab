@@ -5,7 +5,15 @@ import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
 
 import observationWindowIndex from '../../migrations/0163_jev_observation_window_index'
 import entryWindowIndex from '../../migrations/0180_jev_entry_window_index'
-import { retainedJevProtocolV46Document } from '../jev/protocol'
+import {
+  candidateJevProtocolV56Document,
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV58Identity,
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV59Identity,
+  decodeJevProtocol,
+  retainedJevProtocolV46Document,
+} from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { loadNativeEntryObservation } from '../jev/runtime'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -15,11 +23,16 @@ import { continuousMarketHours, continuousExecutionPolicy, tradingWindow } from 
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { jevObservationQuery } from '../jev/runtime'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeCandidateObservationStore, latestJevObservationWindowQuery } from './candidate-observation-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
+
+const session = { date: '2026-09-04', openAt: '2026-09-04T13:30:00.000Z', closeAt: '2026-09-04T20:00:00.000Z' }
+const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
+const v59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const runtime = ManagedRuntime.make(
@@ -33,21 +46,470 @@ const runtime = ManagedRuntime.make(
   }).pipe(Layer.provideMerge(NodeServices.layer)),
 )
 
+const cycleId = '1'.repeat(64)
+const sibling = '2'.repeat(64)
+const second = '3'.repeat(64)
+const authority = 'a'.repeat(64)
+const intent = 'b'.repeat(64)
+const otherIntent = 'c'.repeat(64)
+const minuteEnd = (minute: number) => new Date(Date.parse(session.openAt) + (minute + 1) * 60_000).toISOString()
+const xenonWindowFixture = Effect.gen(function* () {
+  const sql = yield* PgClient.PgClient
+  const store = yield* makeCandidateObservationStore
+  for (const table of [
+    'autonomous_cycles',
+    'intraday_candidate_observations',
+    'autonomous_cycle_shadow_decisions',
+    'intents',
+    'fills',
+    'orders',
+    'broker_events',
+    'mutation_events',
+  ]) {
+    yield* sql`CREATE TEMP TABLE ${sql(table)} ON COMMIT DROP AS SELECT * FROM public.${sql(table)} WITH NO DATA`
+  }
+  const insertCycle = (id: string, protocolHash: string) =>
+    sql`INSERT INTO autonomous_cycles (
+      cycle_id, schema_version, identity_schema_version, strategy_name, strategy_protocol_hash, qualification_run_id,
+      account_id, execution_policy_hash, execution_calendar_schema_version, execution_calendar_source,
+      execution_calendar_hash, execution_session_date, execution_open_at, execution_close_at, state, decision_hash
+    ) VALUES (${id}, 'schema', 'identity', 'jev', ${protocolHash},
+       'qualification', 'account', 'policy', 'calendar', 'source', 'hash', ${session.date}, ${session.openAt}, ${session.closeAt}, 'ACTIVE', 'decision')`
+  const insertObservation = (
+    id: string,
+    contentHash: string,
+    intentId: string,
+    symbol: string,
+    rangeEndAt: string,
+    filled = true,
+  ) =>
+    Effect.gen(function* () {
+      const payload = {
+        schemaVersion: 'bayn.jev-observation.v1',
+        portfolio: { purpose: 'ENTRY' },
+        authorityGenerationHash: authority,
+        manifest: { rangeStartAt: session.openAt, rangeEndAt },
+      }
+      yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+        VALUES (${id}, ${contentHash}, ${sql.json(payload)})`
+      const document = {
+        mode: 'PAPER',
+        orderedIntentIds: [intentId],
+        strategyDecision: {
+          selectedSymbols: [symbol],
+          evidence: { batchPlan: { observationHash: contentHash } },
+        },
+      }
+      yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+        VALUES (${id}, 'decision', ${sql.json(document)})`
+      yield* sql`INSERT INTO intents(intent_id,cycle_id,account_id,symbol,side,authority_generation_hash,protection,state,terminal_outcome)
+        VALUES (${intentId}, ${id}, 'account', ${symbol}, 'BUY', ${authority}, '{"_tag":"Bracket"}'::jsonb,
+          ${filled ? 'TERMINAL' : 'UNKNOWN'}, ${filled ? 'FILLED' : null})`
+      if (filled)
+        yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+          VALUES (${intentId}, 'account', ${symbol}, 'BUY', 1000000000)`
+    })
+
+  const initialize = (protocol = v59) =>
+    Effect.forEach([cycleId, sibling, second], (id) =>
+      insertCycle(
+        id,
+        protocol.schemaVersion === v59.schemaVersion
+          ? candidateJevProtocolV59Identity.protocolHash
+          : candidateJevProtocolV58Identity.protocolHash,
+      ),
+    )
+  const read = (minute: number, protocol = v59, marketSession = session) =>
+    store.readXenonWindow!({ cycleId, session: marketSession, protocol, rangeEndAt: minuteEnd(minute) })
+  return { sql, initialize, insertObservation, read, store }
+})
+
+const withXenonWindow = <E>(check: (fixture: Effect.Success<typeof xenonWindowFixture>) => Effect.Effect<void, E>) =>
+  runtime.runPromise(
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      yield* sql.withTransaction(Effect.flatMap(xenonWindowFixture, check))
+    }),
+  )
+
 describePostgres('PostgreSQL consumed Jev window lookup', () => {
   beforeAll(async () => {
     const url = new URL(baynTestPostgresUrl ?? '')
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !url.pathname.endsWith('_test'))
       throw new Error('Consumed-window tests require an isolated local _test database')
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
-      }),
-    )
+    await runtime.runPromise(resetAndMigratePostgresSchema)
   }, 30_000)
   afterAll(() => runtime.dispose())
+
+  test('Xenon requires a bound active fill and rejects an unknown observation', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v58)
+        yield* insertObservation(sibling, 'first', intent, 'AAPL', minuteEnd(1), false)
+        expect(yield* read(1, v58)).toBeNull()
+        yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+          VALUES (${intent},'account','AAPL','BUY',1000000000)`
+        expect(yield* read(1, v58)).toBeNull()
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='FILLED' WHERE intent_id=${intent}`
+        expect(yield* read(1, v58)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'AAPL', protectionIntentIds: [intent] },
+        ])
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id=${sibling}`
+        expect(yield* read(1, v58)).toBeNull()
+        yield* sql`UPDATE autonomous_cycles SET state='ACTIVE' WHERE cycle_id=${sibling}`
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+        SELECT ${cycleId}, 'second', payload FROM intraday_candidate_observations WHERE cycle_id=${sibling}`
+        expect(yield* read(1, v58)).toBeNull()
+      }),
+    ))
+
+  test('v58 reads exact decision windows only and isolates protocol identities', () =>
+    withXenonWindow(({ initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v58)
+        yield* insertObservation(sibling, 'obs-m29', intent, 'QQQ', minuteEnd(29))
+        yield* insertObservation(second, 'obs-5m', otherIntent, 'NVDA', minuteEnd(4))
+        expect(yield* read(29, v58)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'QQQ', protectionIntentIds: [intent] },
+        ])
+        expect(yield* read(29)).toBeNull()
+        expect(yield* read(31, v58)).toBeNull()
+        expect(yield* read(4, v58)).toBeNull()
+      }),
+    ))
+
+  for (const origin of [1, 29]) {
+    test(`v59 opening minute ${origin} binds both fills through the two-minute grace period`, () =>
+      withXenonWindow(({ initialize, insertObservation, read, store }) =>
+        Effect.gen(function* () {
+          yield* initialize()
+          yield* insertObservation(sibling, 'obs-first', intent, 'NVDA', minuteEnd(origin))
+          yield* insertObservation(second, 'obs-second', otherIntent, 'INTC', minuteEnd(origin + 2))
+          const nvda = {
+            cycleId: sibling,
+            authorityGenerationHash: authority,
+            symbol: 'NVDA',
+            protectionIntentIds: [intent],
+          }
+          expect(yield* read(origin, v58)).toBeNull()
+          expect(yield* read(origin)).toEqual([nvda])
+          expect(yield* read(origin + 1)).toEqual([nvda])
+          expect(yield* read(origin + 2)).toEqual([
+            nvda,
+            { cycleId: second, authorityGenerationHash: authority, symbol: 'INTC', protectionIntentIds: [otherIntent] },
+          ])
+          expect(yield* read(origin + 3)).toBeNull()
+          expect(
+            yield* store.readXenonWindow!({
+              cycleId,
+              session,
+              protocol: v59,
+              rangeEndAt: minuteEnd(origin).replace('.000Z', '.001Z'),
+            }),
+          ).toBeNull()
+        }),
+      ))
+  }
+
+  test('Rolling Xenon covers each scheduled origin and grace minute, respecting early closes', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        yield* insertObservation(sibling, 'obs-first', intent, 'NVDA', minuteEnd(45))
+        const halfDay = { ...session, closeAt: '2026-09-04T17:00:00.000Z' }
+        expect(yield* read(45, v59, halfDay)).toBeNull()
+        for (const marketSession of [session, halfDay]) {
+          yield* sql`UPDATE autonomous_cycles SET execution_close_at=${marketSession.closeAt}`
+          for (let minute = 45; minute <= 330; minute += 15) {
+            yield* sql`UPDATE intraday_candidate_observations SET payload=jsonb_set(payload, '{manifest,rangeEndAt}', ${sql.json(minuteEnd(minute))})
+            WHERE cycle_id=${sibling}`
+            const eligible = minute <= (marketSession === session ? 315 : 165)
+            for (const offset of [0, 1, 2, 3]) {
+              const fills = yield* read(minute + offset, v59, marketSession)
+              expect(fills).toEqual(
+                eligible && offset <= 2
+                  ? [
+                      {
+                        cycleId: sibling,
+                        authorityGenerationHash: authority,
+                        symbol: 'NVDA',
+                        protectionIntentIds: [intent],
+                      },
+                    ]
+                  : null,
+              )
+            }
+          }
+        }
+      }),
+    ))
+
+  test('v59 skips a confirmed zero-fill NFLX cancellation before the NVDA fill and rejects ambiguous predecessors', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read, store }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const canceledCycle = second
+        const nflx = otherIntent
+        yield* insertObservation(canceledCycle, 'obs-nflx', nflx, 'NFLX', minuteEnd(1), false)
+        const readGrace = () => read(3)
+        expect(yield* readGrace()).toBeNull()
+        const native = nativeJevFixture(
+          JevPurpose.Entry,
+          '2026-09-04T13:33:01.000Z',
+          'account',
+          candidateJevProtocolV56Document,
+        )
+        const eligibility = new Error('Next entry reached the eligibility check')
+        const nextMinute = (authorityGenerationHash = authority) =>
+          loadNativeEntryObservation(
+            {
+              cycleId,
+              authorityGenerationHash,
+              protocol: v59,
+              portfolio: { ...native.portfolio, concurrentDisjointPositions: true },
+            },
+            minuteEnd(2),
+            Effect.succeed(native.snapshot),
+            Effect.fail(eligibility),
+          ).pipe(Effect.provideService(CandidateObservationStore, store), Effect.result)
+        expect(yield* nextMinute()).toMatchObject({
+          _tag: 'Failure',
+          failure: {
+            _tag: 'JevAwaitingEvidence',
+            readiness: DecisionReadinessReason.DecisionPending,
+            availableAt: '2026-09-04T13:34:01.000Z',
+          },
+        })
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${canceledCycle}`
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='CANCELED',
+          client_order_id='client', quantity_atoms=1000000000 WHERE intent_id=${nflx}`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id) VALUES
+          (${nflx}, 'SUBMIT', 2, 'SUBMIT_ACCEPTED', 'root'),
+          (${nflx}, 'CANCEL', 2, 'CANCEL_ACCEPTED', 'root')`
+        yield* sql`INSERT INTO broker_events (event_id, account_id, source_sequence)
+          VALUES ('new', 'account', 1), ('cancel', 'account', 2), ('child', 'account', 3)`
+        yield* sql`INSERT INTO orders (event_id, account_id, intent_id, broker_order_id, client_order_id,
+          parent_broker_order_id, symbol, side, quantity_atoms, filled_quantity_atoms, status) VALUES
+          ('new', 'account', ${nflx}, 'root', 'client', NULL, 'NFLX', 'BUY', 1000000000, 0, 'NEW'),
+          ('cancel', 'account', ${nflx}, 'root', 'client', NULL, 'NFLX', 'BUY', 1000000000, 0, 'CANCELED'),
+          ('child', 'account', ${nflx}, 'stop', 'child', 'root', 'NFLX', 'SELL', 1000000000, 0, 'CANCELED')`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+          VALUES (${nflx}, 'CANCEL', 3, 'RECOVERY_FOUND', 'root')`
+        expect(yield* readGrace()).toEqual([])
+        expect(yield* nextMinute()).toEqual(Result.fail(eligibility))
+        expect(yield* nextMinute('d'.repeat(64))).toMatchObject({
+          _tag: 'Failure',
+          failure: {
+            _tag: 'JevAwaitingEvidence',
+            readiness: DecisionReadinessReason.DecisionPending,
+            availableAt: '2026-09-04T13:34:01.000Z',
+          },
+        })
+        yield* insertObservation(sibling, 'obs-nvda', intent, 'NVDA', minuteEnd(2))
+        const held = [
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ]
+        expect(yield* readGrace()).toEqual(held)
+        yield* sql`UPDATE orders SET status='PENDING' WHERE event_id='child'`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`UPDATE orders SET status='CANCELED' WHERE event_id='child'`
+        yield* sql`UPDATE orders SET filled_quantity_atoms=1 WHERE event_id='cancel'`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`UPDATE orders SET filled_quantity_atoms=0 WHERE event_id='cancel'`
+        yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+          VALUES (${nflx},'account','NFLX','BUY',1)`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`DELETE FROM fills WHERE intent_id=${nflx}`
+        yield* sql`UPDATE mutation_events SET broker_order_id='unbound' WHERE event_type='RECOVERY_FOUND'`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`UPDATE mutation_events SET broker_order_id='root' WHERE event_type='RECOVERY_FOUND'`
+        expect(yield* readGrace()).toEqual(held)
+
+        yield* sql`UPDATE autonomous_cycles SET execution_close_at=execution_close_at - interval '1 minute' WHERE cycle_id=${canceledCycle}`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`UPDATE autonomous_cycles SET execution_close_at=${session.closeAt} WHERE cycle_id=${canceledCycle}`
+        yield* sql`UPDATE autonomous_cycles SET qualification_run_id='other-run' WHERE cycle_id=${sibling}`
+        expect(yield* readGrace()).toEqual([])
+        yield* sql`UPDATE autonomous_cycles SET qualification_run_id='qualification' WHERE cycle_id=${sibling}`
+        expect(yield* readGrace()).toEqual(held)
+        const differentAuthority = 'd'.repeat(64)
+        yield* sql`UPDATE intents SET authority_generation_hash=${differentAuthority} WHERE intent_id=${nflx}`
+        yield* sql`UPDATE intraday_candidate_observations SET payload=jsonb_set(payload,'{authorityGenerationHash}',${sql.json(differentAuthority)})
+        WHERE cycle_id=${canceledCycle}`
+        expect(yield* readGrace()).toBeNull()
+      }),
+    ))
+
+  test('v59 skips same-cycle NO_ELIGIBLE_CANDIDATE observations on the next bar without looping on the same bar', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        yield* sql`UPDATE autonomous_cycles SET decision_hash = NULL WHERE cycle_id = ${cycleId}`
+        const payload = {
+          schemaVersion: 'bayn.jev-observation.v1',
+          portfolio: { purpose: 'ENTRY' },
+          authorityGenerationHash: authority,
+          manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) },
+        }
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${cycleId}, 'obs-empty-m1', ${sql.json(payload)})`
+        // Same bar must remain blocked; next bar retries cleanly.
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // After NVDA fills on sibling at m1, cycleId getting NO_ELIGIBLE_CANDIDATE at m2 must still hedge NVDA at m3.
+        yield* insertObservation(sibling, 'obs-nvda-m1', intent, 'NVDA', minuteEnd(1))
+        yield* sql`DELETE FROM intraday_candidate_observations WHERE content_hash = 'obs-empty-m1'`
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${cycleId}, 'obs-empty-m2', ${sql.json({ ...payload, manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(2) } })})`
+        expect(yield* read(2)).toBeNull()
+        expect(yield* read(3)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
+        // Another ACTIVE cycle with decision_hash IS NULL must stay fail-closed.
+        yield* sql`UPDATE autonomous_cycles SET decision_hash = NULL WHERE cycle_id = ${second}`
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${second}, 'obs-other-active', ${sql.json({ ...payload, manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(2) } })})`
+        expect(yield* read(3)).toBeNull()
+      }),
+    ))
+
+  test('v59 skips superseded empty observations once the same cycle binds a later observation in the window', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const emptyPayload = {
+          schemaVersion: 'bayn.jev-observation.v1',
+          portfolio: { purpose: 'ENTRY' },
+          authorityGenerationHash: authority,
+          manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) },
+        }
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${sibling}, 'obs-superseded-m1', ${sql.json(emptyPayload)})`
+        yield* insertObservation(sibling, 'obs-bound-m2', intent, 'NVDA', minuteEnd(2))
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(3)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
+      }),
+    ))
+
+  test('v59 skips NO_TRADE and zero-intent BLOCKED predecessors but keeps decided/intent BLOCKED fail-closed', () =>
+    withXenonWindow(({ sql, initialize, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const obs = {
+          schemaVersion: 'bayn.jev-observation.v1',
+          portfolio: { purpose: 'ENTRY' },
+          authorityGenerationHash: authority,
+          manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) },
+        }
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${sibling}, 'obs-notrade', ${sql.json(obs)})`
+        yield* sql`UPDATE autonomous_cycles SET state='NO_TRADE' WHERE cycle_id = ${sibling}`
+        yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+          VALUES (${sibling}, 'decision', ${sql.json({
+            mode: 'PAPER',
+            orderedIntentIds: [],
+            strategyDecision: { selectedSymbols: [], evidence: { batchPlan: { observationHash: 'obs-notrade' } } },
+          })})`
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // Zero-intent BLOCKED with no decision is safely skipped on the next bar.
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${second}, 'obs-blocked', ${sql.json({ ...obs, manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) } })})`
+        yield* sql`UPDATE autonomous_cycles SET state='BLOCKED', decision_hash=NULL WHERE cycle_id = ${second}`
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // BLOCKED with a shadow decision or intent stays fail-closed.
+        yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+          VALUES (${second}, 'decision', ${sql.json({ mode: 'PAPER', orderedIntentIds: [] })})`
+        expect(yield* read(2)).toBeNull()
+        yield* sql`DELETE FROM autonomous_cycle_shadow_decisions WHERE cycle_id = ${second}`
+        yield* sql`INSERT INTO intents(intent_id,cycle_id,account_id,symbol,side,authority_generation_hash,protection,state,terminal_outcome)
+          VALUES (${otherIntent}, ${second}, 'account', 'NFLX', 'BUY', ${authority}, '{"_tag":"Bracket"}'::jsonb, 'UNKNOWN', NULL)`
+        expect(yield* read(2)).toBeNull()
+      }),
+    ))
+
+  test('v59 skips pre-broker rejections/denials and terminal zero-fill EXPIRED/REJECTED trees, keeping uncertain/filled fail-closed', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const failedCycle = second
+        const failedIntent = otherIntent
+        yield* insertObservation(failedCycle, 'obs-failed', failedIntent, 'NFLX', minuteEnd(1), false)
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${failedCycle}`
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='REJECTED',
+          client_order_id='client-r', quantity_atoms=1000000000 WHERE intent_id=${failedIntent}`
+
+        for (const eventType of ['SUBMIT_REJECTED', 'SUBMIT_DENIED'] as const) {
+          yield* sql`DELETE FROM mutation_events WHERE intent_id=${failedIntent}`
+          yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+            VALUES (${failedIntent}, 'SUBMIT', 2, ${eventType}, NULL)`
+          expect(yield* read(1)).toBeNull()
+          expect(yield* read(2)).toEqual([])
+        }
+
+        // Uncertain pre-broker states must fail closed.
+        for (const eventType of ['SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND'] as const) {
+          yield* sql`DELETE FROM mutation_events WHERE intent_id=${failedIntent}`
+          yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+            VALUES (${failedIntent}, 'SUBMIT', 2, ${eventType}, NULL)`
+          expect(yield* read(2)).toBeNull()
+        }
+
+        // Terminal broker EXPIRED order tree with 0 fills skips on next bar.
+        yield* sql`UPDATE intents SET terminal_outcome='EXPIRED' WHERE intent_id=${failedIntent}`
+        yield* sql`DELETE FROM mutation_events WHERE intent_id=${failedIntent}`
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+          VALUES (${failedIntent}, 'SUBMIT', 2, 'SUBMIT_ACCEPTED', 'root-exp')`
+        yield* sql`INSERT INTO broker_events (event_id, account_id, source_sequence)
+          VALUES ('exp-root', 'account', 1), ('exp-child', 'account', 2)`
+        yield* sql`INSERT INTO orders (event_id, account_id, intent_id, broker_order_id, client_order_id,
+          parent_broker_order_id, symbol, side, quantity_atoms, filled_quantity_atoms, status) VALUES
+          ('exp-root', 'account', ${failedIntent}, 'root-exp', 'client-r', NULL, 'NFLX', 'BUY', 1000000000, 0, 'EXPIRED'),
+          ('exp-child', 'account', ${failedIntent}, 'stop-exp', 'child-r', 'root-exp', 'NFLX', 'SELL', 1000000000, 0, 'EXPIRED')`
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // Stopped-out COMPLETED partner with a fill must remain fail-closed.
+        yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+          VALUES (${failedIntent}, 'account', 'NFLX', 'BUY', 1000000000)`
+        expect(yield* read(2)).toBeNull()
+      }),
+    ))
+
+  test('v59 blocks same-bar retry after a second-leg zero-fill cancellation and retries cleanly on the next bar', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        yield* insertObservation(sibling, 'obs-nvda', intent, 'NVDA', minuteEnd(1))
+        yield* insertObservation(second, 'obs-msft-cancel', otherIntent, 'MSFT', minuteEnd(1), false)
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${second}`
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='CANCELED',
+          client_order_id='client-m', quantity_atoms=1000000000 WHERE intent_id=${otherIntent}`
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id) VALUES
+          (${otherIntent}, 'SUBMIT', 2, 'SUBMIT_ACCEPTED', 'root-m'),
+          (${otherIntent}, 'CANCEL', 2, 'CANCEL_ACCEPTED', 'root-m'),
+          (${otherIntent}, 'CANCEL', 3, 'RECOVERY_FOUND', 'root-m')`
+        yield* sql`INSERT INTO broker_events (event_id, account_id, source_sequence)
+          VALUES ('m-root', 'account', 10), ('m-child', 'account', 11)`
+        yield* sql`INSERT INTO orders (event_id, account_id, intent_id, broker_order_id, client_order_id,
+          parent_broker_order_id, symbol, side, quantity_atoms, filled_quantity_atoms, status) VALUES
+          ('m-root', 'account', ${otherIntent}, 'root-m', 'client-m', NULL, 'MSFT', 'BUY', 1000000000, 0, 'CANCELED'),
+          ('m-child', 'account', ${otherIntent}, 'stop-m', 'child-m', 'root-m', 'MSFT', 'SELL', 1000000000, 0, 'CANCELED')`
+        // Same bar returns null to prevent an infinite retry loop; next bar keeps NVDA and retries.
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
+      }),
+    ))
 
   test('indexes the exact maximum window without rewriting retained payloads or mixing scopes', async () => {
     await runtime.runPromise(
@@ -323,6 +785,75 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
                 schemaVersion: 'bayn.intraday-alpha-observation.v1',
               }),
             ).toEqual(Option.some(alphaEnd))
+            const alphaV4End = '2026-09-04T19:05:00.000Z'
+            yield* sql`INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
+              VALUES ('alpha-v4-window', ${cycleId}, ${alphaV4End}, ${sql.json({
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+                manifest: { rangeEndAt: alphaV4End },
+                portfolio: { purpose: JevPurpose.Entry },
+              })})`
+            expect([...(yield* readWindows)]).toEqual(expected)
+            expect(
+              yield* store.latestJevWindowEnd({
+                cycleId,
+                purpose: JevPurpose.Entry,
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+              }),
+            ).toEqual(Option.some(alphaV4End))
+            expect(
+              yield* store.latestJevWindowEnd({
+                cycleId: peerCycleId,
+                purpose: JevPurpose.Entry,
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+              }),
+            ).toEqual(Option.some(alphaV4End))
+            yield* sql`CREATE INDEX intraday_candidate_observations_alpha_v4_entry_window
+              ON intraday_candidate_observations (
+                (payload #>> '{portfolio,purpose}'), (payload #>> '{manifest,rangeEndAt}') DESC, cycle_id
+              ) WHERE payload ->> 'schemaVersion' = 'bayn.intraday-alpha-observation.v4'`
+            yield* sql`ANALYZE intraday_candidate_observations`
+            const v4Plan = yield* sql`EXPLAIN (ANALYZE,FORMAT JSON)
+              ${latestJevObservationWindowQuery(sql, {
+                cycleId,
+                purpose: JevPurpose.Entry,
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+              })}`
+            expect(JSON.stringify(v4Plan)).toContain('intraday_candidate_observations_alpha_v4_entry_window')
+            expect(JSON.stringify(v4Plan)).toContain('"Node Type":"Limit"')
+            expect(JSON.stringify(v4Plan)).not.toContain('"Node Type":"Sort"')
+
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text, decision_hash text, document jsonb
+            ) ON COMMIT DROP`
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES
+              (${cycleId}, 'v4-noise', ${sql.json({
+                orderedIntentIds: ['intent-qqq'],
+                strategyDecision: {
+                  schemaVersion: 'bayn.intraday-alpha-target.v4',
+                  phase: 'NOISE_AREA_TREND',
+                  selectedSymbols: ['QQQ'],
+                },
+              })}),
+              (${peerCycleId}, 'v4-afternoon', ${sql.json({
+                orderedIntentIds: ['intent-wdc', 'intent-amd'],
+                strategyDecision: {
+                  schemaVersion: 'bayn.intraday-alpha-target.v4',
+                  phase: 'MIDDAY_REVERSION',
+                  selectedSymbols: ['AMD', 'WDC'],
+                },
+              })})`
+            expect(
+              yield* store.readIntradayAlphaSessionState({
+                cycleId,
+                accountId: scope.account_id,
+                sessionDate: scope.execution_session_date,
+                strategyProtocolHash: scope.strategy_protocol_hash,
+              }),
+            ).toEqual({
+              morningOrbTakenSymbols: [],
+              middayReversionCompleted: true,
+              noiseAreaTakenSymbols: ['QQQ'],
+            })
           }),
         )
       }),

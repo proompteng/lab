@@ -94,14 +94,14 @@ spec:
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
-              value: "d5b2f4be0b8fe985395b3921412d8550fc0ded9f799dae58a58e03909a69ce3c"
+              value: "e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72"
             # Runtime verifies the reviewed activation identity against its compiled strategy contract.
             - name: BAYN_STRATEGY_NAME
               value: jev
             - name: BAYN_STRATEGY_PROTOCOL_HASH
-              value: "97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6"
+              value: "f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452"
             - name: BAYN_EXECUTION_RISK_POLICY_HASH
-              value: "177da276d053f1c772977ba2e7dedf583a7f64ec3c28c5b8d4b51cfb1a973bcb"
+              value: "c073e713f357c757a4cbaf86e85a04d9a3473dabf7cb46b6e1465f41c03d198a"
             - name: BAYN_BROKER_ACCESS
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY

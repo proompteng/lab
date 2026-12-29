@@ -14,6 +14,7 @@ import numpy as np
 from bayn_research.data.alpha34_equities import STOCKS
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, OUTPUTS, REGISTRATION
 from bayn_research.models.alpha42_features import (
     BLOCK_LENGTH,
@@ -140,7 +141,7 @@ def validate_results(pack_path: Path, cuda: Path):
         dates, baseline = daily["equity_dates"][WARMUP:], daily["baseline"][WARMUP:]
         symbols, bars, stock_mask = daily["equity_symbols"].tolist(), daily["equity_bars"], daily["stock_mask"]
     with np.load(cuda / "returns.npz", allow_pickle=False) as result:
-        family = result["family"]
+        family, turnover = result["family"], result["daily_turnover"]
         if (
             not np.array_equal(result["dates"], dates)
             or result["arms"].tolist() != list(LABELS)
@@ -174,7 +175,7 @@ def validate_results(pack_path: Path, cuda: Path):
     if not np.isfinite(carry).all():
         raise ValueError("missing admitted SHY carry")
     adv, adv_stock_count = reference_adv(bars[WARMUP - ADV_SESSIONS : WARMUP, stock_mask])
-    return canonical, gpu, dates, baseline, carry, family, adv, adv_stock_count
+    return canonical, gpu, dates, baseline, carry, family, turnover, adv, adv_stock_count
 
 
 def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT, additional=()):
@@ -250,7 +251,7 @@ def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT, addi
 
 
 def formal(pack: Path, cuda: Path, registry: Path, output: Path):
-    canonical, gpu, dates, baseline, carry, family, adv, adv_stock_count = validate_results(pack, cuda)
+    canonical, gpu, dates, baseline, carry, family, turnover, adv, adv_stock_count = validate_results(pack, cuda)
     lookup = registry / "registry.json"
     (record,) = json.loads(lookup.read_bytes())["records"]
     born = (registry / "born-at.txt").read_text().strip()
@@ -259,7 +260,7 @@ def formal(pack: Path, cuda: Path, registry: Path, output: Path):
         raise ValueError("formal proof requires the registered ordered cohort and birth")
     output.mkdir(mode=0o700)
     results = {}
-    gross = family[:, 0].tolist()
+    gross = family[:, 0]
     for i, (label, candidate) in enumerate(zip(LABELS, MEMBER_IDS, strict=True)):
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
@@ -294,8 +295,7 @@ def formal(pack: Path, cuda: Path, registry: Path, output: Path):
             {
                 "manifest": manifest,
                 "registeredCohort": cohort,
-                "candidateReturns": gross[i],  # Already carries borrow; formal tool models its own execution costs.
-                "familyReturnMatrix": gross,
+                **discovery_paths(gross, turnover, i),
                 "incumbentSleeveReturns": baseline.T.tolist(),
                 "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(LABELS),

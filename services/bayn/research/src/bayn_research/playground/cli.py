@@ -105,8 +105,15 @@ def main() -> None:
     eval_parser.add_argument("--experiment-id")
     eval_parser.add_argument("--hypothesis")
     eval_parser.add_argument("--output", type=Path)
+    eval_parser.add_argument(
+        "--formal-input",
+        type=Path,
+        nargs=2,
+        metavar=("BIRTH", "OUTPUT"),
+        help="combine a manifest and trial count with measured daily returns and turnover for formal-eval",
+    )
 
-    formal = commands.add_parser("formal-eval", help="run the unchanged TypeScript gates on dated return arrays")
+    formal = commands.add_parser("formal-eval", help="score dated returns and turnover in TypeScript")
     formal.add_argument("input", type=Path, help="private JSON with the birth manifest, calendar, and aligned returns")
     formal.add_argument("--output", type=Path, help="write the exact TypeScript evaluation JSON to a new file")
 
@@ -174,23 +181,31 @@ def _run(args: argparse.Namespace) -> None:
                 if set(weights.files) != {"weights", "rebalance_mask"}:
                     raise ValueError("weights NPZ must contain weights and rebalance_mask")
                 expected = weights["weights"], weights["rebalance_mask"]
-        _write_json(
-            evaluate(
-                pack,
-                trials,
-                selected=args.selected,
-                experiment_id=args.experiment_id or "SMOKE",
-                hypothesis=args.hypothesis or "Synthetic smoke; not an alpha study.",
-                git_commit=revision,
-                strategy_sha256=strategy_hash,
-                expected=expected,
-                symbols=tuple(args.symbols) if args.symbols else None,
-                phase_period=args.phase_period,
-                cpcv_test_groups=args.cpcv_test_groups,
-                defer_unquoted=args.defer_unquoted,
-            ),
-            args.output,
+        formal = None
+        if args.formal_input:
+            birth, destination = args.formal_input
+            formal = json.loads(birth.read_bytes())
+            if not isinstance(formal, dict) or destination == args.output:
+                raise ValueError("provide a birth object and a separate formal input file")
+        report = evaluate(
+            pack,
+            trials,
+            selected=args.selected,
+            experiment_id=args.experiment_id or "SMOKE",
+            hypothesis=args.hypothesis or "Synthetic smoke; not an alpha study.",
+            git_commit=revision,
+            strategy_sha256=strategy_hash,
+            expected=expected,
+            symbols=tuple(args.symbols) if args.symbols else None,
+            phase_period=args.phase_period,
+            cpcv_test_groups=args.cpcv_test_groups,
+            defer_unquoted=args.defer_unquoted,
+            formal=formal,
         )
+        if args.formal_input:
+            _write_json(report.pop("formal_input"), destination)
+            report["formal_input_sha256"] = hashlib.sha256(destination.read_bytes()).hexdigest()
+        _write_json(report, args.output)
     elif args.command == "formal-eval":
         from bayn_research.playground.formal_gate import formal_evaluate
 

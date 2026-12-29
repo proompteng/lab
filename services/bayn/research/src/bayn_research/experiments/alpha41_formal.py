@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.experiments.alpha41_spec import COSTS, EMBARGO, LABELS, PRIMARY, PURGE, TRIALS, WARMUP
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.models.alpha41_panel import read_panel
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
@@ -158,7 +159,7 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
         raise ValueError("Formal calls require readback-verified zero-holdout CUDA paths")
     dates = panel["dates"][WARMUP:]
     with np.load(paths_file, allow_pickle=False) as paths:
-        returns, carry = paths["returns"], paths["carry"]
+        returns, carry, turnover = paths["returns"], paths["carry"], paths["daily_turnover"]
         if (
             not np.array_equal(paths["dates"], dates)
             or not np.array_equal(paths["symbols"], panel["symbols"])
@@ -178,7 +179,7 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
 
     reference_adv, observed_adv_symbols = warmup_reference_adv(panel["bars"][:WARMUP])
     scenario = {"oneWaySlippageBps": 5, "impactCoeffBps": 10, "targetAumUsd": 250_000, "referenceAdvUsd": reference_adv}
-    family = returns[..., 0].T.tolist()
+    family = returns[..., COSTS.index(0)].T
     baseline = panel["baseline"][WARMUP:]
     symbols = panel["symbols"].tolist()
     dispositions = {}
@@ -215,8 +216,7 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
             {
                 "manifest": birth,
                 "registeredCohort": cohort,
-                "candidateReturns": family[i],
-                "familyReturnMatrix": family,
+                **discovery_paths(family, turnover, i),
                 "incumbentSleeveReturns": baseline.T.tolist(),
                 "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(LABELS),

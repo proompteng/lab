@@ -13,8 +13,8 @@ import {
   type ControlStudyManagement,
 } from './intraday-replay/control-study'
 import { prepareBacktest } from './intraday-replay/backtest'
-import { JevClient, JevClientLive } from './jev/client'
-import { runV48ShadowCommand } from './jev/v48-shadow-command'
+import { JevClient, JevClientForModelLive } from './jev/client'
+import { jevModel, retainedJevModelV49 } from './jev/contract'
 import { JevHttpClientLive } from './jev/http'
 import { makeReplayInferenceBudget } from './intraday-replay/inference-timing'
 import { validateBacktestSourceReceipt } from './intraday-replay/source'
@@ -86,7 +86,6 @@ export const parseControlStudyArgs = (args: readonly string[]) => {
 
 export const runControlStudyCommand = (rawArgs: readonly string[]) =>
   Effect.gen(function* () {
-    if (rawArgs[0] === '--v48-shadow') return yield* runV48ShadowCommand(rawArgs.slice(1))
     const args = parseControlStudyArgs(rawArgs)
     if (args._tag === 'Help') {
       const stdio = yield* Stdio.Stdio
@@ -123,9 +122,18 @@ export const runControlStudyCommand = (rawArgs: readonly string[]) =>
         return yield* new ControlStudyFailure({ message: 'JEV controls require a new evidence directory' })
       const prepared = yield* Effect.fromResult(prepareBacktest(input.backtest, receipt))
       const providerClock = yield* Clock.clockWith(Effect.succeed)
+      const model = prepared.protocol.model
+      if (model !== jevModel && model !== retainedJevModelV49)
+        return yield* new ControlStudyFailure({
+          message: 'Control study does not support this Jev model',
+        })
       const providerContext = yield* Layer.build(
         Layer.mergeAll(
-          JevClientLive(yield* Config.Redacted('BAYN_JEV_API_KEY'), prepared.protocol.inferenceValidityMs),
+          JevClientForModelLive(
+            yield* Config.Redacted('BAYN_JEV_API_KEY'),
+            prepared.protocol.inferenceValidityMs,
+            model,
+          ),
         ).pipe(Layer.provide(JevHttpClientLive(yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')))),
       )
       management = {

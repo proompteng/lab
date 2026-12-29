@@ -92,7 +92,14 @@ const FinishInputSchema = Schema.Struct({
 })
 const MutationRowsSchema = Schema.Array(Schema.Struct({ cycle_id: Sha256Schema })).check(Schema.isMaxLength(1))
 const DecisionEvidenceMatchSchema = Schema.Tuple([Schema.Struct({ matches: Schema.Boolean })])
-const DecisionInputDigestRowsSchema = Schema.Tuple([Schema.Struct({ document_digest: Sha256Schema })])
+const DecisionInputDigestRowsSchema = Schema.Tuple([
+  Schema.Struct({
+    decision_hash: Sha256Schema,
+    tuple_version: StrictNonEmptyStringSchema,
+    document_digest: Sha256Schema,
+    document_bytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  }),
+])
 const DecisionEvidenceMismatchSchema = Schema.Tuple([
   Schema.Struct({ mismatch: Schema.NullOr(Schema.Enum(DecisionEvidenceMismatch)) }),
 ])

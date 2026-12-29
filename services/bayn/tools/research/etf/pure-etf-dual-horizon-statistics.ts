@@ -56,10 +56,9 @@ export const summarize = (
 }
 
 export const attribution = (rows: readonly LedgerRow[]) => {
-  const total = (key: 'pnl' | 'o1Pnl' | 'o2Pnl' | 'shyPnl' | 'noisePnl' | 'slippage' | 'fee' | 'borrow' | 'debit') =>
+  const total = (key: 'pnl' | 'o2Pnl' | 'shyPnl' | 'noisePnl' | 'slippage' | 'fee' | 'borrow' | 'debit') =>
     rows.reduce((sum, row) => sum + row[key], 0)
   return {
-    O1: total('o1Pnl'),
     O2: total('o2Pnl'),
     intraday: total('noisePnl'),
     SHYSweep: total('shyPnl'),

@@ -1212,4 +1212,66 @@ describe('durable AgentRun recovery orchestration', () => {
       reason: 'InterruptedTurnNeedsReconciliation',
     })
   })
+
+  it('treats an orphaned terminal Pod stuck on deletionTimestamp/job-tracking as stopped once sandbox teardown finishes', async () => {
+    const fx = makeRecoveryFixture()
+    fx.jobs.delete('example-job')
+    const store = {
+      inspectRecovery: vi.fn<DurableCheckpointStore['inspectRecovery']>(async () => ({ kind: 'none' })),
+      fenceAttempt: vi.fn<DurableCheckpointStore['fenceAttempt']>(),
+    }
+
+    // 1. Failed Pod with deletionTimestamp still waiting on sandbox teardown (PodReadyToStartContainers=True) -> stays pending.
+    fx.setPods([
+      {
+        metadata: {
+          name: 'example-job-pod-1',
+          uid: 'pod-uid-1',
+          deletionTimestamp: '2026-12-28T10:22:49Z',
+          finalizers: ['batch.kubernetes.io/job-tracking'],
+          labels: {
+            'job-name': 'example-job',
+            'agents.proompteng.ai/run-uid': id.uid,
+            [ATTEMPT_GENERATION_LABEL]: '1',
+          },
+          ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: 'example-job', uid: 'job-uid-1' }],
+        },
+        status: {
+          phase: 'Failed',
+          conditions: [{ type: 'PodReadyToStartContainers', status: 'True' }],
+          containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143, reason: 'Error' } } }],
+        },
+      },
+    ])
+    expect(await reconcileExecution(fx.kube, ['agents'], id, invocationId, { checkpointStore: store })).toBe(2000)
+    expect(store.inspectRecovery).not.toHaveBeenCalled()
+
+    // 2. Same orphaned Failed Pod after sandbox teardown (PodReadyToStartContainers=False) -> stop proof passes and recovery resolves.
+    fx.setPods([
+      {
+        metadata: {
+          name: 'example-job-pod-1',
+          uid: 'pod-uid-1',
+          deletionTimestamp: '2026-12-28T10:22:49Z',
+          finalizers: ['batch.kubernetes.io/job-tracking'],
+          labels: {
+            'job-name': 'example-job',
+            'agents.proompteng.ai/run-uid': id.uid,
+            [ATTEMPT_GENERATION_LABEL]: '1',
+          },
+          ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: 'example-job', uid: 'job-uid-1' }],
+        },
+        status: {
+          phase: 'Failed',
+          conditions: [{ type: 'PodReadyToStartContainers', status: 'False', reason: 'PodSandboxNotReady' }],
+          containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143, reason: 'Error' } } }],
+        },
+      },
+    ])
+    expect(await reconcileExecution(fx.kube, ['agents'], id, invocationId, { checkpointStore: store })).toEqual({
+      kind: 'NeedsReconciliation',
+      reason: 'NoCommittedCheckpoint',
+    })
+    expect(store.inspectRecovery).toHaveBeenCalledTimes(1)
+  })
 })

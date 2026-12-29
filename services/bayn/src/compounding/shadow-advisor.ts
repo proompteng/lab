@@ -18,7 +18,7 @@ import {
   floorDiv,
   initialEProcessState,
   type EProcessState,
-} from '../system-assessment/sequential-confidence'
+} from '../stats/sequential-confidence'
 import {
   COMPOUNDING_SCALE as SCALE,
   cppiCostReservedLeverageMicros,

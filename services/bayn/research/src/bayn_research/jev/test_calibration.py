@@ -95,7 +95,13 @@ def test_native_support_and_rank_are_distinct():
 @pytest.mark.parametrize("model", ["linear", "logistic", "catboost"])
 def test_weights_imputation_and_scores_do_not_see_check_outcomes(model):
     rows = evidence()
-    rows = [replace(row, jev=row.jev | {"indicator": float(i % 2)}) for i, row in enumerate(rows)]
+    rows = [
+        replace(
+            row,
+            jev=row.jev | {"indicator": float(i % 2), "ar.region.confidence": None if i % 3 == 0 else 0.75},
+        )
+        for i, row in enumerate(rows)
+    ]
     fold = split_sessions(rows, folds=2)[0]
     p, fit = predict(fold, model)
     assert "tlt" not in str(fit)
@@ -105,6 +111,7 @@ def test_weights_imputation_and_scores_do_not_see_check_outcomes(model):
     if model != "catboost":
         assert ("depth" in fit["weights"]) == (model == "logistic")
         assert fit["medians"]["indicator"] == 0.5
+        assert fit["medians"]["ar.region.confidence"] == 0.75
 
 
 def test_symmetric_diagnostic_needs_matching_paths_and_enough_blocks():

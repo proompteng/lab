@@ -1,6 +1,6 @@
 # Hermes configuration profile
 
-The Tuslagch instance runs Hermes `0.21.5`, release `v2026.9.24`, with configuration schema `46`.
+The Tuslagch instance runs Hermes `1.0.6`, release `v1.0.6`, with configuration schema `59`.
 [config.yaml](config.yaml) owns persistent settings. [statefulset.yaml](statefulset.yaml) owns process environment,
 read-only mounts, and immutable images. Credentials follow the existing External Secrets and SealedSecret paths.
 The dashboard is a chat and inspection surface. Persistent changes use a reviewed repository change and the existing
@@ -58,7 +58,7 @@ Only operational choices and contracts belong in the production override. A rele
 defaults and consumers, updating schema/version pins, and running production validation. The obsolete `session_reset`
 and `memory.flush_min_turns` keys were removed. Disabled code-execution and delegation budget settings were removed too.
 
-The upstream mirror workflow verifies the pinned source, digest, and SLSA attachment. Toolchain publication waits for the
+The upstream mirror workflow verifies the pinned source, index/platform digests, and embedded image provenance layer. Toolchain publication waits for the
 immutable private agent manifest. Kargo then promotes the reviewed source and generated toolchain digest together.
 See [README.md](README.md) for delivery and recovery and the
 [production rollout runbook](../../../docs/runbooks/hermes-production-rollout.md) for exact operational checks.
@@ -66,29 +66,29 @@ See [README.md](README.md) for delivery and recovery and the
 ## Setting inventory
 
 The table covers every root category in this release's `DEFAULT_CONFIG`. Child settings are defined by the pinned
-[source defaults](https://github.com/NousResearch/hermes-agent/blob/f97608f178d1ffeca59860195ab7da295f7c8e5f/hermes_cli/config_defaults.py)
-and [example configuration](https://github.com/NousResearch/hermes-agent/blob/f97608f178d1ffeca59860195ab7da295f7c8e5f/cli-config.yaml.example).
+[source defaults](https://github.com/NousResearch/hermes-agent/blob/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0/hermes_cli/config_defaults.py)
+and [example configuration](https://github.com/NousResearch/hermes-agent/blob/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0/cli-config.yaml.example).
 Native consumer keys outside that defaults object, including `platforms`, `platform_toolsets`, and `mcp_servers`, remain
 in the production override. An inherited category does not mean that its optional feature is enabled.
 
-This release defines 98 root categories.
+This release defines 102 root categories.
 
 | Categories | Production decision |
 | --- | --- |
 | Model and routing: `model`, `providers`, `fallback_providers`, `fallback`, `credential_pool_strategies`, `model_catalog`, `model_overrides`, `models_dev` | Named local Flamingo provider. No cloud fallback or credential pool is configured. |
 | Agent and concurrency: `agent`, `max_concurrent_sessions`, `max_live_sessions`, `session`, `goals`, `loops`, `moa`, `bot_mode`, `delegation` | Explicit coding policy and bounded sessions. Delegation and autonomous orchestration are not exposed. |
-| Tools and execution: `toolsets`, `terminal`, `tool_output`, `tool_loop_guardrails`, `file_read_max_chars`, `code_execution`, `tools`, `lsp` | Seven approved toolsets, local terminal, loop guards, and manual language-server installation. |
+| Tools and execution: `toolsets`, `terminal`, `tool_output`, `tool_loop_guardrails`, `file_read_max_chars`, `code_execution`, `tools`, `lsp`, `worktrees`, `worktree_min_free_gb` | Seven approved toolsets, local terminal, loop guards, and manual language-server installation. |
 | Web and browser: `web`, `browser`, `x_search` | Native Exa search and extract. Browser and X tools are not in the enabled toolsets. |
 | Context and recall: `compression`, `context`, `context_file_max_chars`, `context_file_read_timeout`, `prompt_caching`, `prefill_messages_file`, `memory`, `sessions`, `database` | Bounded compaction, SQLite WAL, memory, session search, and retained history. |
 | Auxiliary tasks: `auxiliary` | Active helpers route to Flamingo. Background review is disabled. Unused task defaults remain inherited. |
 | Skills and plugins: `skills`, `curator`, `plugins`, `hooks`, `hooks_auto_accept`, `mcp`, `mcp_discovery_timeout`, `mcp_single_query_discovery_timeout` | Trusted project discovery, security-guidance, no automatic curation, no custom hooks, and no MCP servers. |
-| Gateway and channels: `gateway`, `streaming`, `discord`, `slack`, `whatsapp`, `telegram`, `mattermost`, `matrix`, `platform_hints`, `quick_commands`, `human_delay` | One gateway profile. Discord and API are configured; other channels have no credentials or adapter configuration. |
-| Dashboard and presentation: `dashboard`, `display`, `personalities`, `paste_collapse_threshold`, `paste_collapse_threshold_fallback`, `paste_collapse_char_threshold` | Private authenticated dashboard, streaming, concise reasoning display, and inherited UI preferences. |
-| Voice and images: `tts`, `stt`, `voice`, `vision`, `wake_word` | Speech transcription is disabled. Voice, wake-word, and speech tools are not exposed. Vision helper uses Flamingo. |
+| Gateway and channels: `gateway`, `streaming`, `discord`, `slack`, `whatsapp`, `telegram`, `mattermost`, `matrix`, `platform_hints`, `quick_commands`, `human_delay`, `attachments`, `hosted_rooms` | One gateway profile. Discord and API are configured; other channels have no credentials or adapter configuration. |
+| Dashboard and presentation: `dashboard`, `webapp`, `display`, `personalities`, `paste_collapse_threshold`, `paste_collapse_threshold_fallback`, `paste_collapse_char_threshold` | Private authenticated dashboard, streaming, concise reasoning display, and inherited UI preferences. |
+| Voice and images: `tts`, `stt`, `voice`, `vision`, `wake_word` | Speech transcription is disabled and `voice.voice_chat_mode` stays `chained`. Voice, wake-word, and speech tools are not exposed. Vision helper uses Flamingo. |
 | Authority and secrets: `approvals`, `command_allowlist`, `auth`, `security`, `privacy`, `vault`, `secrets` | Manual approvals, fixed deny rules, read-only Kubernetes authority, secret-backed identity, and redaction. |
 | Scheduled work: `cron`, `kanban` | Agent scheduling, Kanban dispatch, and decomposition are disabled. Kubernetes owns backups. |
 | State and maintenance: `checkpoints`, `runtime`, `logging`, `monitoring`, `telemetry`, `doctor`, `updates`, `timezone`, `_config_version`, `onboarding` | Retained checkpoints and backups, rotating logs, no shared metrics, managed upgrades, and Los Angeles time. |
-| Optional integrations: `openrouter`, `bedrock`, `honcho`, `nous`, `vertex`, `local_runtime` | No credentials or local secondary inference service are configured. Release defaults remain inherited. |
+| Optional integrations: `openrouter`, `bedrock`, `nous`, `vertex`, `local_runtime` | No credentials or local secondary inference service are configured. Release defaults remain inherited. |
 | Desktop and networking: `network`, `proxy`, `desktop`, `bot_desktop`, `computer_use` | Kubernetes and Squid own network boundaries. Desktop/computer tools are not exposed. |
 
 ## Research sources
@@ -98,4 +98,4 @@ This release defines 98 root categories.
 - [Memory](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory/), [skills](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), and [plugins](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins/) describe the runtime learning and extension boundaries.
 - [Web dashboard](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard/) documents configuration and authentication behavior.
 - [Qwen3.8-27B model card](https://huggingface.co/Qwen/Qwen3.8-27B) supplies the thinking-mode sampling settings.
-- [v2026.9.24 release](https://github.com/NousResearch/hermes-agent/releases/tag/v2026.9.24) identifies the selected stable upgrade. Development branches are not release candidates for this deployment.
+- [v1.0.6 release](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6) identifies the selected stable upgrade. Development branches are not release candidates for this deployment.

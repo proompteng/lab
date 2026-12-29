@@ -14,7 +14,7 @@ configMapGenerator:
 helmCharts:
   - name: flipt-v2
     repo: https://helm.flipt.io
-    version: 2.14.2
+    version: 2.14.3
     releaseName: feature-flags
     namespace: feature-flags
     valuesFile: flipt-values.yaml
@@ -22,8 +22,8 @@ helmCharts:
 images:
   - name: docker.flipt.io/flipt/flipt
     newName: docker.io/flipt/flipt
-    newTag: v2.14.2
-    digest: sha256:121830e237c3a0d2b875f73905944d6ff301fdd7881c5abdec5f24f5549537e8
+    newTag: v2.14.3
+    digest: sha256:bb5979c890d57695423d794cf62947173c087408827baf839f3c9ad7804ede56
 
 patches:
   - target:

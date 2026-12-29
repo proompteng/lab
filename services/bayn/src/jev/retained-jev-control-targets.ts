@@ -23,6 +23,7 @@ import { RetainedVisualJevProtocolSchema } from './protocol'
 import { reproduceRetainedJevDecisionSource, RetainedJevDecisionEvidenceSchema } from './retained-jev-targets'
 import { entryProposalExitPlan, type JevFundedExitPlan } from './strategy-exit-plan'
 import { jevEntryQuoteExclusion } from './trading-signals'
+import { compareCodePoint } from '../compare'
 
 export const RetainedJevAblationPolicySchema = Schema.Struct({
   ...EntryAblationPolicySchema.fields,
@@ -71,7 +72,7 @@ export const reproduceRetainedJevAblationTarget = (input: unknown) =>
         ? -1
         : left.modeledLossMicros > right.modeledLossMicros
           ? 1
-          : left.symbol.localeCompare(right.symbol),
+          : compareCodePoint(left.symbol, right.symbol),
     )
     return {
       schemaVersion: 'bayn.entry-ablation-target.v1' as const,

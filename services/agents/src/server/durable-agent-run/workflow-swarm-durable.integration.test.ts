@@ -489,6 +489,9 @@ describe.skipIf(!url)('Durable Workflow & Swarm end-to-end integration on Postgr
     const step1JobName = asString(readNested(runAfterStep1Submit, ['status', 'runtimeRef', 'name']))!
     expect(readNested(runAfterStep1Submit, ['status', 'phase'])).toBe('Running')
     expect(readNested(runAfterStep1Submit, ['status', 'runtimeRef', 'restateInvocationId'])).toBe(restateInvocationId)
+    expect(readNested(runAfterStep1Submit, ['status', 'runtimeRef', 'attemptGeneration'])).toBe(1)
+    expect(readNested(runAfterStep1Submit, ['status', 'runtimeRef', 'operationId'])).toBeTruthy()
+    expect(readNested(runAfterStep1Submit, ['status', 'runtimeRef', 'inputDigest'])).toMatch(/^[a-f0-9]{64}$/)
     const step1JobBefore = (await cluster.kube.get('job', step1JobName, 'agents'))!
     expect(readNested(step1JobBefore, ['spec', 'suspend'])).toBe(true)
     expect(readNested(step1JobBefore, ['spec', 'backoffLimit'])).toBe(0)
@@ -577,6 +580,9 @@ describe.skipIf(!url)('Durable Workflow & Swarm end-to-end integration on Postgr
     const runAfterStep2Submit = (await cluster.kube.get(RESOURCE_MAP.AgentRun, 'durable-wf-run', 'agents'))!
     const step2JobName = asString(readNested(runAfterStep2Submit, ['status', 'runtimeRef', 'name']))!
     expect(step2JobName).not.toBe(step1JobName)
+    expect(readNested(runAfterStep2Submit, ['status', 'runtimeRef', 'attemptGeneration'])).toBe(1)
+    expect(readNested(runAfterStep2Submit, ['status', 'runtimeRef', 'operationId'])).toBeTruthy()
+    expect(readNested(runAfterStep2Submit, ['status', 'runtimeRef', 'inputDigest'])).toMatch(/^[a-f0-9]{64}$/)
     const step2JobBefore = (await cluster.kube.get('job', step2JobName, 'agents'))!
     expect(readNested(step2JobBefore, ['spec', 'suspend'])).toBe(true)
     expect(readNested(step2JobBefore, ['metadata', 'annotations', RESTATE_INVOCATION])).toBe(restateInvocationId)
@@ -911,6 +917,64 @@ describe.skipIf(!url)('Durable Workflow & Swarm end-to-end integration on Postgr
     // Second Restate call observes DISPATCHED_BY idempotently (does not re-patch).
     const steady = await invokeRestateSwarm()
     expect(steady).toEqual({ outcome: 'wait', delayMs: 30000 })
+
+    // Failed Swarm Job returns 5000ms prompt wake instead of stalling 30000ms.
+    cluster.put('Job', {
+      ...swarmJobAfter,
+      status: { failed: 1, conditions: [{ type: 'Failed', status: 'True' }] },
+    })
+    expect(await invokeRestateSwarm()).toEqual({ outcome: 'wait', delayMs: 5000 })
+
+    // AgentRun entering NeedsReconciliation propagates terminal needs_reconciliation to both Restate & Swarm hooks.
+    const runningSwarmRun = (await cluster.kube.get(RESOURCE_MAP.AgentRun, coordinator.run!.name, 'agents'))!
+    await cluster.kube.applyStatus({
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: coordinator.run!.name, namespace: 'agents' },
+      status: {
+        phase: 'NeedsReconciliation',
+        reason: 'UnknownWriteOutcome',
+        specHash,
+        runtimeRef,
+      },
+    })
+    expect(await invokeRestateSwarm()).toEqual({ outcome: 'needs_reconciliation', reason: 'UnknownWriteOutcome' })
+    const hookReconciled = await swarmHooks.reconcileMemberExecution({
+      identity: {
+        kind: 'swarm-member',
+        namespace: 'agents',
+        swarmName: 'durable-swarm',
+        swarmUid,
+        member: 'coordinator',
+        agentRunName: coordinator.run!.name,
+        agentRunUid: memberRunUid,
+        runNonce: coordinator.run!.nonce,
+        logicalOperationId: coordinator.run!.operationId!,
+      },
+      inputDigest: coordinator.run!.inputDigest!,
+      fence: { workspaceUid: coordinator.workspaceUid!, attemptGeneration: coordinator.attempt },
+      workspace: {
+        source: 'swarm-retained-pvc',
+        claimName: coordinator.workspaceClaim,
+        workspaceUid: coordinator.workspaceUid!,
+        workspaceBinding: coordinator.workspaceBinding,
+        workspaceMode: coordinator.workspaceMode,
+        mountPath: '/workspace/lab',
+        checkoutSubPath: 'checkout',
+        allocateSecondCheckout: false,
+      },
+    })
+    expect(hookReconciled).toMatchObject({
+      status: 'terminal',
+      phase: 'NeedsReconciliation',
+      agentRunUid: memberRunUid,
+    })
+    await cluster.kube.applyStatus({
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: coordinator.run!.name, namespace: 'agents' },
+      status: runningSwarmRun.status as Record<string, unknown>,
+    })
 
     // Verified S3 readback succeeds for in-scope body, returns missing on 404, and denies out-of-scope key!
     const resultBody = new TextEncoder().encode('swarm-checkpoint-bytes')

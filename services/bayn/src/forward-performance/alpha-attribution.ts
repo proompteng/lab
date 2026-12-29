@@ -11,6 +11,7 @@ import type {
 } from './model'
 import type { PositionEpisodeEvidence } from './position-episodes'
 import type { PositionOutcome } from './position-outcomes'
+import { compareCodePoint } from '../compare'
 
 const schemaVersion = 'bayn.native-alpha-attribution.v1' as const
 
@@ -578,7 +579,8 @@ export const measureNativeAlphaAttribution = (
 ): Result.Result<NativeAlphaAttribution, CanonicalHashFailure> =>
   Result.gen(function* () {
     const decisions = [...(input.alphaDecisions ?? [])].sort(
-      (a, b) => a.decisionDocumentHash.localeCompare(b.decisionDocumentHash) || a.cycleId.localeCompare(b.cycleId),
+      (a, b) =>
+        compareCodePoint(a.decisionDocumentHash, b.decisionDocumentHash) || compareCodePoint(a.cycleId, b.cycleId),
     )
     const unverified = [...new Set(input.unverifiedAlphaDecisionHashes ?? [])].sort()
     const reasons = new Set<NativeAlphaAttributionReason>()
@@ -644,9 +646,9 @@ export const measureNativeAlphaAttribution = (
       return { ...material, evidenceHash }
     }
 
-    const execution = [...(input.executionEvidence ?? [])].sort((a, b) => a.intentId.localeCompare(b.intentId))
+    const execution = [...(input.executionEvidence ?? [])].sort((a, b) => compareCodePoint(a.intentId, b.intentId))
     const history = [...(input.accountTransactions ?? [])].sort(
-      (a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.transactionId.localeCompare(b.transactionId),
+      (a, b) => compareCodePoint(a.occurredAt, b.occurredAt) || compareCodePoint(a.transactionId, b.transactionId),
     )
     const allFills = execution.flatMap((item) => [...item.fills, ...(item.nativeProtection?.fills ?? [])])
     const indexes: AttributionIndexes = {
@@ -773,7 +775,7 @@ export const measureNativeAlphaAttribution = (
     const baskets = works.map((work) => summarizeBasket(work, measuredEpisodes))
     for (const basket of baskets) for (const reason of basket.reasonCodes) reasons.add(reason)
     const engines = [...indexBy(baskets, (basket) => engineKey(basket.decision)).entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => compareCodePoint(a, b))
       .flatMap(([, values]) => {
         const engine = summarizeEngine(values, unverified.length === 0)
         return engine === null ? [] : [engine]
@@ -876,7 +878,7 @@ export const measureNativeAlphaAttribution = (
       decisions,
       execution,
       history,
-      selectedTransactions: [...input.transactions].sort((a, b) => a.transactionId.localeCompare(b.transactionId)),
+      selectedTransactions: [...input.transactions].sort((a, b) => compareCodePoint(a.transactionId, b.transactionId)),
     })
     return { ...material, evidenceHash }
   })

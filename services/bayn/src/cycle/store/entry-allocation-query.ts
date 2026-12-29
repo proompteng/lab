@@ -40,6 +40,7 @@ export const lastEntryAllocationQuery = (sql: PgClient.PgClient) => sql`
   ) AS planning
   WHERE cycle.account_id = (SELECT account_id FROM selected_account)
     AND cycle.state = 'NO_TRADE'
+    AND decision.document #>> '{plannerInput,entryRestriction}' IS DISTINCT FROM 'P2_SHADOW_ONLY'
     AND jsonb_typeof(decision.document -> 'plannerInput') = 'object'
     AND decision.document #>> '{bindings,accountId}' = cycle.account_id
     AND jsonb_typeof(planning.broker_state -> 'positions') = 'array'

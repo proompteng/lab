@@ -16,7 +16,15 @@ import {
   TimeInForce as DomainTimeInForce,
   type Intent,
 } from '../../execution/contracts'
-import { AssetClass, OrderSide, OrderType, TimeInForce, type Order } from '../alpaca/model'
+import { AssetClass, type Order } from '../alpaca/model'
+import {
+  contractOrderSideToAlpaca,
+  contractOrderTypeToAlpaca,
+  contractTimeInForceToAlpaca,
+  type AlpacaExecutionOrderTypeWire,
+  type AlpacaExecutionTimeInForceWire,
+  type AlpacaOrderSideWire,
+} from '../alpaca/wire-adapters'
 import { type BrokerSessionShape } from '../alpaca/session'
 import { quantizeInstrumentPriceMicros } from '../alpaca-price'
 import { decodeErrorResponse, decodeOrder } from '../alpaca/model'
@@ -60,9 +68,9 @@ export interface ResolvedMutationCapability {
 export interface OrderRequestBody {
   readonly symbol: string
   readonly qty: string
-  readonly side: OrderSide
-  readonly type: OrderType.Limit | OrderType.StopLimit
-  readonly time_in_force: TimeInForce.Day | TimeInForce.ImmediateOrCancel | TimeInForce.GoodUntilCanceled
+  readonly side: AlpacaOrderSideWire
+  readonly type: AlpacaExecutionOrderTypeWire
+  readonly time_in_force: AlpacaExecutionTimeInForceWire
   readonly limit_price: string
   readonly stop_price?: string
   readonly order_class?: 'bracket' | 'oco'
@@ -113,14 +121,7 @@ export interface CancelResponseFacts extends PreparedCancel {
   readonly observedAt: string
 }
 
-const side = (value: DomainSide): OrderSide => {
-  switch (value) {
-    case DomainSide.Buy:
-      return OrderSide.Buy
-    case DomainSide.Sell:
-      return OrderSide.Sell
-  }
-}
+const side = contractOrderSideToAlpaca
 
 const quantityAtoms = (value: string): Result.Result<bigint, OrderRequestError> =>
   /^[1-9][0-9]*$/.test(value)
@@ -312,9 +313,14 @@ export const orderRequestBody = (intent: OrderRequestIntent): Result.Result<Orde
     symbol: intent.symbol,
     qty: quantityToDecimal(quantity.success),
     side: side(intent.side),
-    type: stop ? OrderType.StopLimit : OrderType.Limit,
-    time_in_force:
-      stop && crypto ? TimeInForce.GoodUntilCanceled : crypto ? TimeInForce.ImmediateOrCancel : TimeInForce.Day,
+    type: contractOrderTypeToAlpaca(stop ? DomainOrderType.StopLimit : DomainOrderType.Limit),
+    time_in_force: contractTimeInForceToAlpaca(
+      stop && crypto
+        ? DomainTimeInForce.GoodUntilCanceled
+        : crypto
+          ? DomainTimeInForce.ImmediateOrCancel
+          : DomainTimeInForce.Day,
+    ),
     limit_price: microsToDecimal(price.success),
     ...(stop ? { stop_price: microsToDecimal(BigInt(protective.stopPriceMicros)) } : {}),
     ...(grouped

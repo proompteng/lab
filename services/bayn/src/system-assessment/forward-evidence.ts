@@ -19,6 +19,8 @@ import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { accountTradingDate } from '../time'
+import { compareCodePoint } from '../compare'
+import { compareIntradayInstants, intradayInstantNanos } from '../market-data/intraday/time'
 
 export const retainedFinancialMarks = (
   marks: SystemSourceCut['accountMarks'],
@@ -28,16 +30,18 @@ export const retainedFinancialMarks = (
     readonly closeAt: string
     readonly asOf: string
   },
-) =>
-  marks
-    .filter(
-      (mark) =>
-        mark.accountBindingHash === scope.accountBindingHash &&
-        mark.at >= scope.openAt &&
-        mark.at <= scope.closeAt &&
-        mark.availableAt <= scope.asOf,
-    )
-    .toSorted((a, b) => a.at.localeCompare(b.at) || a.sourceHash.localeCompare(b.sourceHash))
+) => {
+  const openAtNanos = intradayInstantNanos(scope.openAt)
+  const closeAtNanos = intradayInstantNanos(scope.closeAt)
+  const asOfNanos = intradayInstantNanos(scope.asOf)
+  return marks
+    .filter((mark) => {
+      if (mark.accountBindingHash !== scope.accountBindingHash) return false
+      const atNanos = intradayInstantNanos(mark.at)
+      return atNanos >= openAtNanos && atNanos <= closeAtNanos && intradayInstantNanos(mark.availableAt) <= asOfNanos
+    })
+    .toSorted((a, b) => compareIntradayInstants(a.at, b.at) || compareCodePoint(a.sourceHash, b.sourceHash))
+}
 
 export const CapturedFinancialEvidenceSchema = Schema.Struct({
   policy: Schema.Enum(JevResearchPolicy),
@@ -121,6 +125,7 @@ const hasExpectedEquityFeeReceipts = (
     .sort()
   const actual = recorded.map(({ data }) => data.netAmountMicros).sort()
   const byId = new Map(scoped.map((fee) => [fee.activityId, fee]))
+  const reconciledAtNanos = intradayInstantNanos(reconciledAt)
   return (
     expected.length === actual.length &&
     expected.every((amount, index) => amount === actual[index]) &&
@@ -130,9 +135,10 @@ const hasExpectedEquityFeeReceipts = (
       const fee = byId.get(record.data.activityId)
       return (
         record.posted &&
-        record.read_evidence.observedAt <= reconciledAt &&
+        intradayInstantNanos(record.read_evidence.observedAt) <= reconciledAtNanos &&
         record.cash_match_corrections.every(
-          (correction) => correction.posted && correction.data.readEvidence.observedAt <= reconciledAt,
+          (correction) =>
+            correction.posted && intradayInstantNanos(correction.data.readEvidence.observedAt) <= reconciledAtNanos,
         ) &&
         record.data.accountId === forward.account.accountId &&
         fee?.accountId === forward.account.accountId &&
@@ -248,25 +254,40 @@ export const captureForwardFinancialEvidence = (
         else entries.push(fill)
       }
     const financialEnd = recoveryClose ?? last.closeAt
+    const firstOpenNanos = intradayInstantNanos(first.openAt)
+    const financialEndNanos = intradayInstantNanos(financialEnd)
+    const sessionBounds = registration.calendar.sessions.map((s) => ({
+      open: intradayInstantNanos(s.openAt),
+      close: intradayInstantNanos(s.closeAt),
+    }))
+    const inAnySession = (atNanos: bigint) => sessionBounds.some((s) => atNanos >= s.open && atNanos <= s.close)
     const recoveryCovered =
       recoveryClose === undefined ||
       (forward.reconciliation !== null &&
         forward.reconciliation !== undefined &&
-        Date.parse(forward.reconciliation.reconciledAt) >= Date.parse(recoveryClose))
+        intradayInstantNanos(forward.reconciliation.reconciledAt) >= intradayInstantNanos(recoveryClose))
     const windowTransactionIds = new Set(
       forward.transactions
-        .filter((t) => t.occurredAt >= first.openAt && t.occurredAt <= financialEnd)
+        .filter((t) => {
+          const atNanos = intradayInstantNanos(t.occurredAt)
+          return atNanos >= firstOpenNanos && atNanos <= financialEndNanos
+        })
         .map((t) => t.transactionId),
     )
     const outsideSession =
-      forward.transactions.some(
-        (transaction) =>
-          transaction.occurredAt >= first.openAt &&
-          transaction.occurredAt <= financialEnd &&
-          !registration.calendar.sessions.some(
-            (s) => transaction.occurredAt >= s.openAt && transaction.occurredAt <= s.closeAt,
-          ),
-      ) ||
+      forward.transactions.some((transaction) => {
+        const atNanos = intradayInstantNanos(transaction.occurredAt)
+        return atNanos >= firstOpenNanos && atNanos <= financialEndNanos && !inAnySession(atNanos)
+      }) ||
+      (history?.some((transaction) => {
+        const atNanos = intradayInstantNanos(transaction.occurredAt)
+        return (
+          atNanos >= firstOpenNanos &&
+          atNanos <= financialEndNanos &&
+          (!selectedTransactionIds.has(transaction.transactionId) || !inAnySession(atNanos))
+        )
+      }) ??
+        false) ||
       (forward.brokerFees?.some(
         (fee) => fee.date >= first.sessionDate && fee.date <= last.sessionDate && !dates.has(fee.date),
       ) ??
@@ -279,8 +300,12 @@ export const captureForwardFinancialEvidence = (
     const sessions = []
     for (const calendar of registration.calendar.sessions) {
       const session = calendar
-      const inSession = (at: string) =>
-        Date.parse(at) >= Date.parse(calendar.openAt) && Date.parse(at) <= Date.parse(calendar.closeAt)
+      const openNanos = intradayInstantNanos(calendar.openAt)
+      const closeNanos = intradayInstantNanos(calendar.closeAt)
+      const inSession = (at: string) => {
+        const atNanos = intradayInstantNanos(at)
+        return atNanos >= openNanos && atNanos <= closeNanos
+      }
       const transactions = forward.transactions.filter((t) => inSession(t.occurredAt))
       const ids = new Set(transactions.map((t) => t.transactionId))
       const native = history?.filter((t) => ids.has(t.transactionId)) ?? []
@@ -333,7 +358,10 @@ export const captureForwardFinancialEvidence = (
         ) &&
         openingPositionCount !== undefined &&
         closingPositionCount !== undefined &&
-        native.every((t) => t.occurredAt > calendar.openAt && rawFills.some((fill) => fill.fillId === t.brokerEventId))
+        native.every(
+          (t) =>
+            intradayInstantNanos(t.occurredAt) > openNanos && rawFills.some((fill) => fill.fillId === t.brokerEventId),
+        )
       const financial = complete
         ? {
             grossRealizedPnlMicros: gross.toString(),

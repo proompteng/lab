@@ -35,9 +35,10 @@ let
       printf '{"type":"module"}\n' > "$out/app/opencode/package.json"
     '';
   };
+  openresearch = import ./openresearch-cli.nix { inherit pkgs; };
   tools = pkgs.buildEnv {
     name = "opencode-development-tools";
-    paths = [ relay ciToolchain developmentCli antigravityCli nodejs bun pkgs.bashInteractive pkgs.openssh pkgs.gnutar pkgs.gzip pkgs.unzip pkgs.sqlite pkgs.tini pkgs.stdenv.cc pkgs.cmake pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.ruff pkgs.lua5_4 pkgs.protobuf validation.promtool validation.alloy ];
+    paths = [ relay ciToolchain developmentCli antigravityCli openresearch nodejs bun pkgs.bashInteractive pkgs.openssh pkgs.gnutar pkgs.gzip pkgs.unzip pkgs.sqlite pkgs.tini pkgs.stdenv.cc pkgs.cmake pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.ruff pkgs.lua5_4 pkgs.protobuf validation.promtool validation.alloy ];
     pathsToLink = [ "/bin" ];
     ignoreCollisions = true;
   };

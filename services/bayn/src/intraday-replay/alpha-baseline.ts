@@ -7,6 +7,7 @@ import { strictParseOptions } from '../schemas'
 import { reproduceIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
 import {
   alphaObservationVersion,
+  isIntradayAlphaV4Policy,
   isPureEtfPolicy,
   intradayAlphaEquityMarketProfile,
 } from '../strategy/intraday-alpha/policy'
@@ -17,6 +18,7 @@ import {
 } from '../system-assessment/strategy-binding'
 import { AlphaBaselineSourceSchema, type AlphaBaselineSource } from '../system-assessment/alpha-observation-witness'
 import { ReplayBrokerFailure } from './broker'
+import { compareCodePoint } from '../compare'
 
 export const prepareReplayAlphaBaselineSources = (
   binding: ResearchStrategyBinding,
@@ -59,13 +61,19 @@ const queryMatches = (
   query: TrailingBaselineQuery,
   binding: Extract<
     ResearchStrategyBinding,
-    { engine: ResearchStrategyEngine.IntradayAlpha | ResearchStrategyEngine.PureEtf }
+    {
+      engine:
+        | ResearchStrategyEngine.IntradayAlpha
+        | ResearchStrategyEngine.PureEtf
+        | ResearchStrategyEngine.IntradayAlphaV4
+    }
   >,
 ) =>
   query.checkpointMinutesFromOpen?.join('|') ===
-    (isPureEtfPolicy(binding.parameters)
+    (isPureEtfPolicy(binding.parameters) || isIntradayAlphaV4Policy(binding.parameters)
       ? binding.parameters.noiseArea.checkpointMinutesFromOpen.join('|')
       : undefined) &&
+  (query.includePrev2Close === true) === isIntradayAlphaV4Policy(binding.parameters) &&
   query.lookbackSessions === binding.parameters.trailingBaseline.lookbackSessions &&
   query.minimumSessions === binding.parameters.trailingBaseline.minimumSessions &&
   [...query.symbols].sort().join('|') === [...binding.parameters.candidateSymbols].sort().join('|') &&
@@ -95,7 +103,7 @@ export const selectReplayAlphaBaselineSource = (
     )
     .toSorted(
       (a, b) =>
-        Date.parse(b.availableAt) - Date.parse(a.availableAt) || a.observationHash.localeCompare(b.observationHash),
+        Date.parse(b.availableAt) - Date.parse(a.availableAt) || compareCodePoint(a.observationHash, b.observationHash),
     )[0]
   return source === undefined
     ? Result.fail(

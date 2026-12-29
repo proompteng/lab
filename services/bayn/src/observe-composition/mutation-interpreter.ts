@@ -233,12 +233,13 @@ export const executeMutationIntent = (
   submitExpiresAt?: string,
   cancellationAdmission?: ExpiredEntryCancellationAdmission,
   protectionClose?: PreparedProtectionClose,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<MutationIntentExecutionResult, CycleRunnerError, MutationStore> =>
   executeMutationIntentWithExecutor({
     executor: {
       submit:
         protectionClose === undefined
-          ? executionProgram.submit
+          ? (id, delayMs, expiresAt) => executionProgram.submit(id, delayMs, expiresAt, regularEquityCloseAt)
           : (_intentId, delayMs) => executionProgram.submitProtectionClose(protectionClose, delayMs),
       cancel:
         cancellationAdmission === undefined

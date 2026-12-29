@@ -438,6 +438,7 @@ def cuda_study(panel, device):
             )
             phase_evidence["phase_full_sharpe"] = sharpe(net).cpu().numpy()
             phase_evidence["phase_full_executions"] = (turnover > 0).sum(dim=-1).cpu().numpy()
+            phase_evidence["daily_turnover"] = turnover[anchor_rows, COSTS.index(0)].cpu().numpy()
             phase_evidence["family"] = net[anchor_rows].cpu().numpy()
             phase_evidence["phase_pooled_family"] = pool.cpu().numpy()
             base_evidence = causal

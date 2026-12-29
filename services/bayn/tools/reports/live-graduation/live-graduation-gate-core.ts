@@ -16,11 +16,11 @@ import {
   strictParseOptions,
 } from '@/src/schemas'
 import { accountTradingDate } from '@/src/time'
+import { ShadowSessionSchema } from '@/tools/market-data/sip-vs-iex-shadow-core'
 import { summarizeBps } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { AccountId } from '@/tools/macro-canary-runner/alpaca'
-import { SleeveMode } from '@/tools/multi-account-daily-sleeves/contract'
 import { Gate, inspectIntradayAudit, summarizeSip } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
+  AccountId,
   AuditAlert,
   AuditReceipt,
   type AuditSession,
@@ -28,17 +28,9 @@ import {
   SipReceipt,
   UnsignedMicros,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
-import { ShadowSessionSchema } from '@/tools/market-data/sip-vs-iex-shadow-core'
-import {
-  Disposition,
-  PortfolioReceipt,
-  verifyPortfolio,
-} from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
 
 export enum Sleeve {
   B0 = 'B0',
-  F4 = 'F4',
-  O1 = 'O1',
 }
 
 export enum Verdict {
@@ -58,19 +50,14 @@ export enum SipVerdict {
   NotVerified = 'SIP_NOT_VERIFIED',
 }
 
-const sleeves = [Sleeve.B0, Sleeve.F4, Sleeve.O1] as const
-const strictMinimum = { B0: 20, F4: 10, O1: 10 } as const
+const sleeves = [Sleeve.B0] as const
+const strictMinimum = { B0: 20 } as const
 const sipMinimum = 5
 const maxCalendarAgeMs = 5 * 86_400_000
 const slippageLimitBps = AuditReceipt.fields.sessions.value.fields.slippageGate.fields.promotionBps.literal
-const perSleeve = <S extends Schema.Constraint>(schema: S) => ({
-  B0: schema,
-  F4: schema,
-  O1: schema,
-})
 const DrawdownLimit = Schema.Struct({ fraction: UnitIntervalSchema, researchSha256: Sha256Schema })
 const Policy = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-graduation-policy.v1'),
+  schemaVersion: Schema.Literal('bayn.live-graduation-policy.v2'),
   registeredAt: UtcInstantSchema,
   calendar: Schema.Struct({
     query: MarketCalendarQueryBase,
@@ -78,19 +65,21 @@ const Policy = Schema.Struct({
     normalizedResponseHash: Sha256Schema,
   }),
   firstB0Session: IsoDateSchema,
-  firstMacroSession: IsoDateSchema,
-  paperAccounts: Schema.Struct(perSleeve(AccountId)),
+  paperAccounts: Schema.Struct({ B0: AccountId }),
   minimumMode: Schema.optionalKey(Schema.Enum(MinimumMode)),
-  minimumSessions: Schema.optionalKey(Schema.Struct(perSleeve(Schema.optionalKey(PositiveIntegerSchema)))),
-  drawdown95: Schema.Struct({ ...perSleeve(DrawdownLimit), portfolio: DrawdownLimit }),
+  minimumSessions: Schema.optionalKey(Schema.Struct({ B0: Schema.optionalKey(PositiveIntegerSchema) })),
+  drawdown95: Schema.Struct({ B0: DrawdownLimit, portfolio: DrawdownLimit }),
 })
 
-const settlementFields = {
+const IntradaySettlement = Schema.Struct({
+  sleeve: Schema.Literal(Sleeve.B0),
   date: IsoDateSchema,
   observedAt: UtcInstantSchema,
   broker: Schema.Literal('alpaca-paper'),
   accountId: AccountId,
   sourceSha256: Sha256Schema,
+  auditSessionSha256: Sha256Schema,
+  feed: Schema.Enum(EquityCutFeed),
   settled: Schema.Boolean,
   reconciliationMismatches: Count,
   unmatchedFeeExceptions: Count,
@@ -99,29 +88,13 @@ const settlementFields = {
   incidents: Schema.Array(Schema.Literals([AuditAlert.Stranded, AuditAlert.RegularClose])),
   openingEquityMicros: UnsignedMicros.check(Schema.isPattern(/^[1-9]/)),
   netRealizedMicros: Micros,
-}
-const IntradaySettlement = Schema.Struct({
-  ...settlementFields,
-  sleeve: Schema.Literal(Sleeve.B0),
-  auditSessionSha256: Sha256Schema,
-  feed: Schema.Enum(EquityCutFeed),
 })
-const MacroSettlement = Schema.Struct({
-  ...settlementFields,
-  sleeve: Schema.Literals([Sleeve.F4, Sleeve.O1]),
-  portfolioSha256: Sha256Schema,
+const SettlementReceipt = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.live-graduation-settlement.v1'),
+  sessions: Schema.NonEmptyArray(IntradaySettlement),
 })
-const DailyReceipt = Schema.Union([
-  PortfolioReceipt,
-  Schema.Struct({
-    schemaVersion: Schema.Literal('bayn.live-graduation-settlement.v1'),
-    sessions: Schema.NonEmptyArray(Schema.Union([IntradaySettlement, MacroSettlement])),
-  }),
-])
-type Settlement = typeof IntradaySettlement.Type | typeof MacroSettlement.Type
+type Settlement = typeof IntradaySettlement.Type
 type Session = typeof ShadowSessionSchema.Type
-type VerifiedPortfolio = Result.Result.Success<ReturnType<typeof verifyPortfolio>>
-type DatedPortfolio = VerifiedPortfolio & { readonly date: string }
 
 export class GraduationInputError extends Data.TaggedError('GraduationInputError')<{
   readonly message: string
@@ -154,7 +127,7 @@ const decodeFiles = <S extends Schema.ConstraintDecoder<unknown>>(
 
 export interface EvidenceFiles {
   readonly audits: readonly Uint8Array[]
-  readonly sleeveReceipts: readonly Uint8Array[]
+  readonly settlementReceipts: readonly Uint8Array[]
   readonly sipEvidence: readonly Uint8Array[]
   readonly policy?: Uint8Array
 }
@@ -177,8 +150,6 @@ export enum FindingCode {
   AuditBreach = 'AUDIT_BREACH',
   AuditGap = 'AUDIT_EVIDENCE_GAP',
   Binding = 'EVIDENCE_BINDING_MISMATCH',
-  MissingPlan = 'MISSING_DAILY_SLEEVE_RECEIPT',
-  Plan = 'PAPER_PLAN_NOT_VERIFIED',
   Stale = 'STALE_OR_FUTURE_CUT',
   MissingSettlement = 'MISSING_SETTLEMENT',
   Settlement = 'INCOMPLETE_SETTLEMENT',
@@ -294,7 +265,7 @@ const inspectB0 = (
     if (audit.bySleeve.reduce((total, row) => total + row.fills, 0) !== audit.metrics.fills)
       findings.blockers.push({ code: FindingCode.AuditBreach, date, detail: 'Audit fills are not fully attributed' })
     if (
-      settlement?.sleeve === Sleeve.B0 &&
+      settlement !== undefined &&
       (settlement.auditSessionSha256 !== (yield* hash(audit)) ||
         (net !== null && BigInt(settlement.netRealizedMicros) !== net) ||
         settlement.openingEquityMicros !== audit.evidence.openingEquityMicros ||
@@ -307,57 +278,6 @@ const inspectB0 = (
       })
     return samples
   })
-
-const inspectMacro = (
-  sleeve: Sleeve.F4 | Sleeve.O1,
-  portfolio: DatedPortfolio,
-  session: Session | undefined,
-  previous: Session | undefined,
-  settlement: Settlement | undefined,
-  policy: typeof Policy.Type | undefined,
-  findings: Findings,
-) => {
-  const date = portfolio.date
-  const { binding, outcome, plan } = sleeve === Sleeve.F4 ? portfolio.core : portfolio.canary
-  if (
-    binding.mode !== SleeveMode.PaperSubmit ||
-    (outcome.disposition !== Disposition.Submitted && outcome.disposition !== Disposition.NoOrders) ||
-    plan === undefined ||
-    ('timestamp' in plan && plan.plan.blocked !== null)
-  )
-    findings.blockers.push({ code: FindingCode.Plan, date })
-  if (
-    (policy !== undefined &&
-      (binding.accountId !== policy.paperAccounts[sleeve] ||
-        portfolio.intradayAccountId !== policy.paperAccounts.B0)) ||
-    (settlement !== undefined &&
-      (settlement.sleeve === Sleeve.B0 ||
-        settlement.portfolioSha256 !== portfolio.portfolioSha256 ||
-        settlement.accountId !== binding.accountId))
-  )
-    findings.blockers.push({
-      code: FindingCode.Binding,
-      date,
-      detail: 'Settlement or registration differs from the portfolio receipt',
-    })
-  if (plan !== undefined && session !== undefined) {
-    const observedAt = 'timestamp' in plan ? plan.timestamp : plan.observedAt
-    if (
-      previous === undefined ||
-      plan.signalSession !== previous.date ||
-      compareAt(observedAt, previous.closeAt) <= 0 ||
-      compareAt(observedAt, session.openAt) >= 0 ||
-      ('timestamp' in plan &&
-        (compareAt(plan.signalCloseAt, previous.closeAt) !== 0 ||
-          compareAt(plan.executionOpenAt, session.openAt) !== 0))
-    )
-      findings.blockers.push({
-        code: FindingCode.Binding,
-        date,
-        detail: 'Plan does not bind the previous close and next open',
-      })
-  }
-}
 
 const inspectSip = (
   receipts: ReadonlyMap<string, SipReceipt>,
@@ -428,7 +348,7 @@ export const evaluateLiveGraduation = (files: EvidenceFiles, now: string) =>
       Result.mapError((cause) => graduationInputError('Invalid evaluation instant', cause)),
     )
     const audits = yield* decodeFiles(AuditReceipt, files.audits, '--audit')
-    const daily = yield* decodeFiles(DailyReceipt, files.sleeveReceipts, '--sleeve-receipts')
+    const settlementFiles = yield* decodeFiles(SettlementReceipt, files.settlementReceipts, '--settlement-receipts')
     const sipReports = yield* decodeFiles(SipReceipt, files.sipEvidence, '--sip-evidence')
     const [policy] = yield* decodeFiles(Policy, files.policy === undefined ? [] : [files.policy], '--policy')
     const minimumMode = policy?.minimumMode ?? MinimumMode.Strict
@@ -441,7 +361,7 @@ export const evaluateLiveGraduation = (files: EvidenceFiles, now: string) =>
     if (policy === undefined) {
       portfolio.gaps.push({
         code: FindingCode.Calendar,
-        detail: 'Missing registered calendar, Paper accounts and research p95 policy',
+        detail: 'Missing registered calendar, Paper account and research p95 policy',
       })
     } else {
       const { query, response } = policy.calendar
@@ -458,17 +378,13 @@ export const evaluateLiveGraduation = (files: EvidenceFiles, now: string) =>
         })),
       ).pipe(Result.mapError((cause) => graduationInputError('Invalid regular session bounds in --policy', cause)))
       const first = calendar.find(({ date }) => date === policy.firstB0Session)
-      const firstMacroIndex = calendar.findIndex(({ date }) => date === policy.firstMacroSession)
       if (
         first === undefined ||
-        firstMacroIndex < 1 ||
-        policy.firstMacroSession < policy.firstB0Session ||
         compareAt(policy.registeredAt, first.openAt) >= 0 ||
         query.start > query.end ||
-        new Set(Object.values(policy.paperAccounts)).size !== sleeves.length ||
         calendar.some(({ date }) => [0, 6].includes(new Date(date).getUTCDay()))
       )
-        return yield* fail('Invalid prospective window or isolated Paper accounts in --policy', {
+        return yield* fail('Invalid prospective window or Paper account in --policy', {
           kind: 'InvalidRegistration',
         })
       if (query.end < accountTradingDate(now))
@@ -483,137 +399,83 @@ export const evaluateLiveGraduation = (files: EvidenceFiles, now: string) =>
     const latest = closed.at(-1)
     if (latest !== undefined && Date.parse(now) - Date.parse(latest.closeAt) > maxCalendarAgeMs)
       portfolio.gaps.push({ code: FindingCode.Calendar, detail: 'Latest registered close is over five days old' })
-    const previous = new Map<string, Session | undefined>(
-      calendar.map(({ date }, index) => [date, calendar[index - 1]]),
-    )
     const auditByDate = yield* indexByDate(
       audits.flatMap(({ sessions }) => sessions),
       ({ date }) => date,
       'audit',
     )
     const sipByDate = yield* indexByDate(sipReports, ({ session }) => session.date, 'SIP')
-    const settlements: Settlement[] = []
-    const plans: DatedPortfolio[] = []
-    for (const [i, receipt] of daily.entries()) {
-      if (receipt.schemaVersion === 'bayn.live-graduation-settlement.v1') {
-        settlements.push(...receipt.sessions)
-      } else {
-        const plan = yield* verifyPortfolio(receipt, i).pipe(
-          Result.mapError((cause) => graduationInputError(cause.message, cause)),
-        )
-        if (plan.date === undefined)
-          portfolio.blockers.push({ code: FindingCode.Plan, detail: 'Portfolio receipt has no prepared session' })
-        else plans.push({ ...plan, date: plan.date })
-      }
-    }
-    const planByDate = yield* indexByDate(plans, ({ date }) => date, 'daily portfolio receipt')
+    const settlements = settlementFiles.flatMap(({ sessions }) => sessions)
     const iexDates: string[] = []
     const samples: number[] = []
-    const realizedBySleeve = new Map<Sleeve, ReadonlyMap<string, Realized>>()
-    const checks = []
-    for (const sleeve of sleeves) {
-      const findings = new Findings()
-      const start = sleeve === Sleeve.B0 ? policy?.firstB0Session : policy?.firstMacroSession
-      const sessions = new Map<string, Session>(
-        closed.filter(({ date }) => start !== undefined && date >= start).map((row) => [row.date, row]),
-      )
-      const proofByDate = yield* indexByDate(
-        settlements.filter((row) => row.sleeve === sleeve),
-        ({ date }) => date,
-        `${sleeve} settlement`,
-      )
-      const evidenceDates = sleeve === Sleeve.B0 ? auditByDate.keys() : planByDate.keys()
-      const dates = [...new Set([...sessions.keys(), ...evidenceDates, ...proofByDate.keys()])].sort()
-      const realized = new Map<string, Realized>()
-      for (const date of dates) {
-        const session = sessions.get(date)
-        const proof = proofByDate.get(date)
-        const issuesBefore = findings.blockers.length + findings.gaps.length
-        if (session === undefined) findings.gaps.push({ code: FindingCode.UnexpectedSession, date })
-        if (proof === undefined) findings.gaps.push({ code: FindingCode.MissingSettlement, date })
-        else inspectSettlement(proof, session, policy?.paperAccounts[sleeve], now, findings)
-        if (sleeve === Sleeve.B0) {
-          const audit = auditByDate.get(date)
-          if (audit === undefined) findings.gaps.push({ code: FindingCode.MissingAudit, date })
-          else {
-            const slippage = yield* inspectB0(audit, session, proof, now, findings)
-            if (session !== undefined) samples.push(...slippage)
-          }
-          if (proof?.sleeve === Sleeve.B0 && proof.feed === EquityCutFeed.Iex) iexDates.push(date)
-        } else {
-          const plan = planByDate.get(date)
-          if (plan === undefined) findings.gaps.push({ code: FindingCode.MissingPlan, date })
-          else inspectMacro(sleeve, plan, session, previous.get(date), proof, policy, findings)
-        }
-        if (proof !== undefined && findings.blockers.length + findings.gaps.length === issuesBefore)
-          realized.set(date, { opening: BigInt(proof.openingEquityMicros), net: BigInt(proof.netRealizedMicros) })
+    const findings = new Findings()
+    const sessions = new Map<string, Session>(closed.map((row) => [row.date, row]))
+    const proofByDate = yield* indexByDate(settlements, ({ date }) => date, 'B0 settlement')
+    const dates = [...new Set([...sessions.keys(), ...auditByDate.keys(), ...proofByDate.keys()])].sort()
+    const realized = new Map<string, Realized>()
+    for (const date of dates) {
+      const session = sessions.get(date)
+      const proof = proofByDate.get(date)
+      const issuesBefore = findings.blockers.length + findings.gaps.length
+      if (session === undefined) findings.gaps.push({ code: FindingCode.UnexpectedSession, date })
+      if (proof === undefined) findings.gaps.push({ code: FindingCode.MissingSettlement, date })
+      else inspectSettlement(proof, session, policy?.paperAccounts.B0, now, findings)
+      const audit = auditByDate.get(date)
+      if (audit === undefined) findings.gaps.push({ code: FindingCode.MissingAudit, date })
+      else {
+        const slippage = yield* inspectB0(audit, session, proof, now, findings)
+        if (session !== undefined) samples.push(...slippage)
       }
-      realizedBySleeve.set(sleeve, realized)
-      if (realized.size < minimum[sleeve]) findings.gaps.push({ code: FindingCode.Minimum })
-      const metrics = economics(
-        realized.size === sessions.size ? [...realized.values()] : [],
-        policy?.drawdown95[sleeve],
-        findings,
-      )
-      const slippage = sleeve === Sleeve.B0 ? { ...summarizeBps(samples), limitBps: slippageLimitBps } : null
-      if (slippage !== null) {
-        if (slippage.meanBps === null || slippage.medianBps === null)
-          findings.gaps.push({ code: FindingCode.SlippageGap })
-        else if (slippage.meanBps >= slippageLimitBps || slippage.medianBps >= slippageLimitBps)
-          findings.blockers.push({ code: FindingCode.Slippage })
-        if (metrics.netRealizedMicros !== null && BigInt(metrics.netRealizedMicros) <= 0n)
-          findings.blockers.push({ code: FindingCode.Profit })
-      }
-      checks.push({
-        sleeve,
-        ...findings.report(),
-        firstSession: start ?? null,
-        registeredCompletedSessions: sessions.size,
-        cleanCompletedSessions: realized.size,
-        minimumCompletedSessions: minimum[sleeve],
-        ...metrics,
-        slippage,
-      })
+      if (proof?.feed === EquityCutFeed.Iex) iexDates.push(date)
+      if (proof !== undefined && findings.blockers.length + findings.gaps.length === issuesBefore)
+        realized.set(date, { opening: BigInt(proof.openingEquityMicros), net: BigInt(proof.netRealizedMicros) })
     }
+    if (realized.size < minimum.B0) findings.gaps.push({ code: FindingCode.Minimum })
+    const metrics = economics(
+      realized.size === sessions.size ? [...realized.values()] : [],
+      policy?.drawdown95.B0,
+      findings,
+    )
+    const slippage = { ...summarizeBps(samples), limitBps: slippageLimitBps }
+    if (slippage.meanBps === null || slippage.medianBps === null) findings.gaps.push({ code: FindingCode.SlippageGap })
+    else if (slippage.meanBps >= slippageLimitBps || slippage.medianBps >= slippageLimitBps)
+      findings.blockers.push({ code: FindingCode.Slippage })
+    if (metrics.netRealizedMicros !== null && BigInt(metrics.netRealizedMicros) <= 0n)
+      findings.blockers.push({ code: FindingCode.Profit })
 
-    const macroDates = closed.filter(({ date }) => policy !== undefined && date >= policy.firstMacroSession)
-    const combined: Realized[] = []
-    for (const { date } of macroDates) {
-      const a = realizedBySleeve.get(Sleeve.B0)?.get(date)
-      const b = realizedBySleeve.get(Sleeve.F4)?.get(date)
-      const c = realizedBySleeve.get(Sleeve.O1)?.get(date)
-      if (a !== undefined && b !== undefined && c !== undefined)
-        combined.push({ opening: a.opening + b.opening + c.opening, net: a.net + b.net + c.net })
+    const b0Check = {
+      sleeve: Sleeve.B0,
+      ...findings.report(),
+      firstSession: policy?.firstB0Session ?? null,
+      registeredCompletedSessions: sessions.size,
+      cleanCompletedSessions: realized.size,
+      minimumCompletedSessions: minimum.B0,
+      ...metrics,
+      slippage,
     }
     const combinedMetrics = economics(
-      combined.length === macroDates.length ? combined : [],
+      realized.size === closed.length ? [...realized.values()] : [],
       policy?.drawdown95.portfolio,
       portfolio,
     )
-    const sip = inspectSip(
-      sipByDate,
-      closed,
-      iexDates,
-      realizedBySleeve.get(Sleeve.B0)?.size === closed.length,
-      portfolio,
-    )
-    const verdict = combine([portfolio.verdict, ...checks.map(({ verdict }) => verdict)])
+    const sip = inspectSip(sipByDate, closed, iexDates, realized.size === closed.length, portfolio)
+    const verdict = combine([portfolio.verdict, b0Check.verdict])
     const fileHashes = {
       audit: files.audits.map(sha256).sort(),
-      sleeveReceipts: files.sleeveReceipts.map(sha256).sort(),
+      settlementReceipts: files.settlementReceipts.map(sha256).sort(),
       sipEvidence: files.sipEvidence.map(sha256).sort(),
       policy: files.policy === undefined ? null : sha256(files.policy),
     }
-    const digest = yield* hash({ schemaVersion: 'bayn.live-graduation-evidence-digest.v1', files: fileHashes })
+    const digest = yield* hash({ schemaVersion: 'bayn.live-graduation-evidence-digest.v2', files: fileHashes })
     return {
-      schemaVersion: 'bayn.live-graduation-verdict.v1' as const,
+      schemaVersion: 'bayn.live-graduation-verdict.v2' as const,
       verdict,
       evidenceDigestSha256: digest,
       fileHashes,
       minimumMode,
       latestCompletedSession: latest?.date ?? null,
       sip,
-      sleeves: checks.map((check) => ({ ...check, verdict: combine([portfolio.verdict, check.verdict]) })),
+      sleeves: [{ ...b0Check, verdict }],
       portfolio: { ...portfolio.report(), ...combinedMetrics, verdict },
     }
   })
@@ -647,11 +509,7 @@ export const renderGraduationMarkdown = (report: Report) => {
       `## ${sleeve.sleeve} — ${sleeve.verdict}`,
       `- Clean completed sessions: ${sleeve.cleanCompletedSessions}/${sleeve.registeredCompletedSessions}; minimum: ${sleeve.minimumCompletedSessions}`,
       ...economicsText(sleeve),
-      ...(sleeve.slippage === null
-        ? []
-        : [
-            `- Realized slippage (bp): mean ${sleeve.slippage.meanBps ?? 'unavailable'}, median ${sleeve.slippage.medianBps ?? 'unavailable'} over ${sleeve.slippage.samples} round trips (both must be < ${sleeve.slippage.limitBps})`,
-          ]),
+      `- Realized slippage (bp): mean ${sleeve.slippage.meanBps ?? 'unavailable'}, median ${sleeve.slippage.medianBps ?? 'unavailable'} over ${sleeve.slippage.samples} round trips (both must be < ${sleeve.slippage.limitBps})`,
       ...describe([...sleeve.blockers, ...sleeve.gaps]),
     ]),
   ].join('\n')

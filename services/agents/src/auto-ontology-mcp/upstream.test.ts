@@ -81,7 +81,7 @@ describe('Auto Ontology upstream limits', () => {
     const fetch = vi.fn<FetchLike>(async (url) => {
       if (String(url).endsWith('/api/terms')) return Response.json({ data: [] })
       peak = Math.max(peak, ++active)
-      if (active === 2) started.resolve()
+      if (active === 1) started.resolve()
       await gate.promise
       active--
       return sse('data: {"type":"result","answer":{"response":"ok"}}\n\n')
@@ -99,7 +99,7 @@ describe('Auto Ontology upstream limits', () => {
       gate.resolve()
     }
     expect(await Promise.all(questions)).toHaveLength(10)
-    expect(peak).toBe(2)
+    expect(peak).toBe(1)
     expect(fetch).toHaveBeenCalledTimes(11)
   })
 

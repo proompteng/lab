@@ -29,6 +29,7 @@ from bayn_research.experiments.alpha30_eval import (
     build,
 )
 from bayn_research.experiments.alpha30_panel import CUTOFF, START, load_panel
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha30 import EXPERIMENT, daily_stocks, json_bytes, universe
 from bayn_research.kernels.pead_ops import BORROW, FEES, PRIMARY, TRIALS, VARIANCE_CAP, target_changes
 from bayn_research.playground.dev_pack import ROOT, sha256_file
@@ -115,10 +116,14 @@ def _integer(value: float) -> int:
     return math.floor(float(value) + 0.5)
 
 
-def _lean_arguments(gross: np.ndarray, baseline: np.ndarray, adv: float) -> tuple[list[int], list[int], float]:
+def _lean_arguments(
+    gross: np.ndarray, turnover: np.ndarray, baseline: np.ndarray, adv: float
+) -> tuple[list[int], list[int], float]:
     linear, impact = CAPACITY["oneWaySlippageBps"] / 10_000, CAPACITY["impactCoeffBps"] / 10_000
     participation = math.sqrt(CAPACITY["targetAumUsd"] / adv)
-    net = gross - linear - impact * participation
+    after_linear = gross - turnover * linear
+    impact_drag = impact * turnover * np.sqrt(turnover)
+    net = after_linear - impact_drag * participation
     correlation = np.corrcoef(net, baseline)[0, 1]
     orthogonality = [
         SCALE,
@@ -130,8 +135,8 @@ def _lean_arguments(gross: np.ndarray, baseline: np.ndarray, adv: float) -> tupl
     ]
     capacity = [
         SCALE,
-        _integer(SCALE * (gross.mean() - linear)),
-        _integer(SCALE * impact),
+        _integer(SCALE * after_linear.mean()),
+        _integer(SCALE * impact_drag.mean()),
         _integer(SCALE * participation),
     ]
     return orthogonality, capacity, float(net.mean())
@@ -188,7 +193,7 @@ def _lean(directory: Path, binary: Path, arguments: dict) -> dict:
     return {"version": version, "equity_entry_allowed": True, "crypto_entry_allowed": False, "trials": results}
 
 
-def recursive(directory: Path, panel, gross: np.ndarray, adv: float, binary: Path) -> dict:
+def recursive(directory: Path, panel, gross: np.ndarray, turnover: np.ndarray, adv: float, binary: Path) -> dict:
     protocol = json.loads((directory / "protocol.json").read_bytes())
     registry = directory / "registry.json"
     if sha256_file(registry) != protocol["cohort_registry_sha256"]:
@@ -227,8 +232,7 @@ def recursive(directory: Path, panel, gross: np.ndarray, adv: float, binary: Pat
                 "bornAt": protocol["born_at"],
             },
             "registeredCohort": cohort,
-            "candidateReturns": gross[i].tolist(),
-            "familyReturnMatrix": gross.tolist(),
+            **discovery_paths(gross, turnover, i),
             "incumbentSleeveReturns": panel.incumbents.T.tolist(),
             "incumbentPortfolioReturns": baseline.tolist(),
             "totalTrialsEvaluated": len(TRIALS),
@@ -244,7 +248,7 @@ def recursive(directory: Path, panel, gross: np.ndarray, adv: float, binary: Pat
         ):
             raise ValueError("Recursive replay must preserve retrospective-only scope without prospective authority")
         trials[trial.name] = evaluation
-        orthogonality, capacity, net = _lean_arguments(gross[i], baseline, adv)
+        orthogonality, capacity, net = _lean_arguments(gross[i], turnover[i], baseline, adv)
         arguments[trial.name] = {"orthogonality": orthogonality, "capacity": capacity, "float_net": net}
     lean = _lean(directory, binary, arguments)
     for trial, evidence in lean["trials"].items():
@@ -402,14 +406,12 @@ def evaluate(pack: Path, packet: Path, result: Path, transport: Path, directory:
         gross, net5 = ckpt["gross"], ckpt["net5"]
     targets, *_ = build(panel, "cpu")
     opening = OpeningReplay(dates, bars)
-    cpu = np.stack(
-        [
-            opening.run(
-                weights, (0, 5), annual_borrow=BORROW, long_only=None, rebalance_mask=mask, defer_unquoted=True
-            ).returns
-            for weights, mask in zip(targets.numpy(), target_changes(targets).numpy(), strict=True)
-        ]
-    )
+    paths = [
+        opening.run(weights, (0, 5), annual_borrow=BORROW, long_only=None, rebalance_mask=mask, defer_unquoted=True)
+        for weights, mask in zip(targets.numpy(), target_changes(targets).numpy(), strict=True)
+    ]
+    cpu = np.stack([p.returns for p in paths])
+    turnover = np.stack([p.turnover[0] for p in paths])
     diagnostic = float(np.max(np.abs(cpu - np.stack([gross, net5], axis=1))))
     if not math.isfinite(diagnostic) or diagnostic > PARITY_ATOL:
         raise ValueError(f"Galactic OpeningReplay disagrees with GPU checkpoints: {diagnostic}")
@@ -420,7 +422,7 @@ def evaluate(pack: Path, packet: Path, result: Path, transport: Path, directory:
         "gpu_sha256": bridge["gpu_study_sha256"],
         "preregistration_sha256": sha256_file(directory / "protocol.json"),
         "galactic_opening_replay_max_abs": diagnostic,
-        "recursive": recursive(directory, panel, gross, adv, binary),
+        "recursive": recursive(directory, panel, gross, turnover, adv, binary),
         "shadow": shadow(directory, panel, net5[PRIMARY_INDEX]),
     }
 

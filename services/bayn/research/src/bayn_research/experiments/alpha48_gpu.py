@@ -209,7 +209,7 @@ class Study:
                     ),
                 }
             )
-            return checks, average, native[:, 0], self.experts.checkpoint()
+            return checks, average, turnover[..., costs.index(0)].mean(dim=1), native[:, 0], self.experts.checkpoint()
         sums = [trade[indices].sum(dim=0) for indices in (fold.train_indices, fold.test_indices)]
         checks.update(
             {
@@ -286,7 +286,7 @@ def run(work: Path, binding: dict, precision: str):
     print("Finished both frozen encoders and the future-text parity probe", flush=True)
     study = Study(panel, device, (sec, shocked, pivot))
     full_fit = np.ones(len(study.dates), dtype=bool)
-    full, averaged, nominal, checkpoint = study.score(full_fit)
+    full, averaged, traded, nominal, checkpoint = study.score(full_fit)
     print(f"Completed {len(LABELS)} five-seed arms on all {len(PHASES)} native phases", flush=True)
     folds, train, test = [], [], []
     for fold in study.folds:
@@ -364,5 +364,12 @@ def run(work: Path, binding: dict, precision: str):
     )
     np.savez_compressed(work / "checkpoint.npz", **checkpoint)
     family = averaged[..., [COSTS.index(0), COSTS.index(5)]].permute(1, 2, 0).cpu().numpy()
-    np.savez_compressed(work / "returns.npz", dates=study.dates, arms=LABELS, costs=(0, 5), family=family)
+    np.savez_compressed(
+        work / "returns.npz",
+        dates=study.dates,
+        arms=LABELS,
+        costs=(0, 5),
+        family=family,
+        daily_turnover=traded.T.cpu().numpy(),
+    )
     print("Verified next-open comparison; wrote canonical and CUDA receipts", flush=True)

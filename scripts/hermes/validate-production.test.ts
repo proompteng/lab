@@ -8,7 +8,7 @@ test('accepts the committed Hermes production surfaces', async () => {
 
 test('rejects redirecting the Hermes mirror destination', async () => {
   const files = await loadProductionFiles()
-  const reference = 'TARGET_REF: registry.ide-newton.ts.net/lab/hermes-agent:v2026.9.24-amd64'
+  const reference = 'TARGET_REF: registry.ide-newton.ts.net/lab/hermes-agent:v1.0.6-amd64'
   files.mirrorWorkflow = files.mirrorWorkflow.replace(
     reference,
     reference.replace('lab/hermes-agent', 'lab/wrong-agent'),
@@ -21,7 +21,7 @@ test('rejects redirecting the Hermes mirror destination', async () => {
 
 test('rejects a source-index digest that disagrees with the reviewed Hermes release', async () => {
   const files = await loadProductionFiles()
-  const assignment = 'SOURCE_INDEX_DIGEST: sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7'
+  const assignment = 'SOURCE_INDEX_DIGEST: sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b'
   files.mirrorWorkflow = files.mirrorWorkflow.replace(assignment, `SOURCE_INDEX_DIGEST: sha256:${'0'.repeat(64)}`)
 
   expect(validateProductionContent(files)).toContain(
@@ -375,21 +375,21 @@ test('rejects a mutable Hermes runtime image', async () => {
 test('rejects release evidence that does not enforce the mirrored digest', async () => {
   const files = await loadProductionFiles()
   files.runbook = files.runbook.replace(
-    'test "$mirror_digest" = sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283',
+    'test "$mirror_digest" = sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80',
     'printf \'%s\\n\' "$mirror_digest"',
   )
 
   expect(validateProductionContent(files)).toContain(
-    `${productionPaths.runbook}: missing production invariant "test \\"$mirror_digest\\" = sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283"`,
+    `${productionPaths.runbook}: missing production invariant "test \\"$mirror_digest\\" = sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80"`,
   )
 })
 
-test('rejects a Hermes config that is not pre-migrated to schema 46', async () => {
+test('rejects a Hermes config that is not pre-migrated to schema 59', async () => {
   const files = await loadProductionFiles()
-  files.config = files.config.replace('_config_version: 46', '_config_version: 33')
+  files.config = files.config.replace('_config_version: 59', '_config_version: 46')
 
   expect(validateProductionContent(files)).toContain(
-    `${productionPaths.config}: missing production invariant "_config_version: 46"`,
+    `${productionPaths.config}: missing production invariant "_config_version: 59"`,
   )
 })
 
@@ -1572,12 +1572,29 @@ test('rejects a PR workflow that omits migration audit tests', async () => {
   )
 })
 
+test('rejects a gateway without the existing Secret-backed dashboard basic auth password', async () => {
+  const files = await loadProductionFiles()
+  const gatewayStart = files.statefulSet.indexOf('        - name: hermes\n')
+  const dashboardStart = files.statefulSet.indexOf('        - name: dashboard\n')
+  files.statefulSet =
+    files.statefulSet.slice(0, gatewayStart) +
+    files.statefulSet
+      .slice(gatewayStart, dashboardStart)
+      .replace('name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD', 'name: UNAUTHENTICATED_GATEWAY_DASHBOARD') +
+    files.statefulSet.slice(dashboardStart)
+  expect(
+    validateProductionContent(files).some((failure) => failure.includes('HERMES_DASHBOARD_BASIC_AUTH_PASSWORD')),
+  ).toBe(true)
+})
+
 test('rejects a dashboard without the existing Secret-backed password', async () => {
   const files = await loadProductionFiles()
-  files.statefulSet = files.statefulSet.replace(
-    'name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD',
-    'name: UNAUTHENTICATED_DASHBOARD',
-  )
+  const dashboardStart = files.statefulSet.indexOf('        - name: dashboard\n')
+  files.statefulSet =
+    files.statefulSet.slice(0, dashboardStart) +
+    files.statefulSet
+      .slice(dashboardStart)
+      .replace('name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD', 'name: UNAUTHENTICATED_DASHBOARD')
   expect(
     validateProductionContent(files).some((failure) => failure.includes('HERMES_DASHBOARD_BASIC_AUTH_PASSWORD')),
   ).toBe(true)

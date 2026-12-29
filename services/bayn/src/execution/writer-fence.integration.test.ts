@@ -10,7 +10,13 @@ import { isSqlError } from 'effect/sql/SqlError'
 import { PostgresClientLive } from '../db/postgres-client'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { config as fixtureConfig } from '../testing/runtime-fixtures'
-import { WriterFence, WriterFenceLive } from './writer-fence'
+import {
+  acquireExecutionWriterFence,
+  protectionWrite,
+  WriterFence,
+  WriterFenceLive,
+  type WriterFenceService,
+} from './writer-fence'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -501,6 +507,67 @@ describePostgres('PostgreSQL writer fence lifecycle', () => {
     })
     expect(result.rows).toEqual([{ id: 3 }])
   })
+
+  test.each([true, false])(
+    'bounds partial-stop writes behind a broker heartbeat, release after rollback=%s',
+    async (releaseAfterRollback) => {
+      const locked = await Effect.runPromise(Deferred.make<void>())
+      const release = await Effect.runPromise(Deferred.make<void>())
+      const holder = runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          yield* sql.withTransaction(
+            acquireExecutionWriterFence(sql).pipe(
+              Effect.andThen(Deferred.succeed(locked, undefined)),
+              Effect.andThen(Deferred.await(release)),
+            ),
+          )
+        }),
+      )
+      await Effect.runPromise(Deferred.await(locked))
+      let attempts = 0
+      let writes = 0
+      const result = await contender.runPromiseExit(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const fence = yield* WriterFence
+          const observed: WriterFenceService = {
+            check: fence.check,
+            transaction: (work, finalize) =>
+              Effect.suspend(() => {
+                attempts += 1
+                return fence
+                  .transaction(work, finalize)
+                  .pipe(
+                    Effect.tapError(() =>
+                      releaseAfterRollback
+                        ? Deferred.succeed(release, undefined).pipe(Effect.andThen(Effect.promise(() => holder)))
+                        : Effect.void,
+                    ),
+                  )
+              }),
+          }
+          yield* protectionWrite(
+            observed,
+            Effect.suspend(() => {
+              writes += 1
+              return sql`INSERT INTO writer_fence_test VALUES (4)`
+            }),
+          )
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined))),
+      )
+      await holder
+      expect(attempts).toBe(2)
+      expect(writes).toBe(releaseAfterRollback ? 1 : 0)
+      expect(Exit.isSuccess(result)).toBe(releaseAfterRollback)
+      if (Exit.isFailure(result))
+        expect(Cause.pretty(result.cause)).toContain('another PostgreSQL transaction owns the execution writer fence')
+      const rows = await contender.runPromise(
+        Effect.flatMap(PgClient.PgClient, (sql) => sql`SELECT id FROM writer_fence_test`),
+      )
+      expect(rows).toEqual(releaseAfterRollback ? [{ id: 4 }] : [])
+    },
+  )
 
   test('a second fence cannot enter until the owning transaction commits', async () => {
     const started = await Effect.runPromise(Deferred.make<void>())

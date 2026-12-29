@@ -1,11 +1,12 @@
-import { Clock, Config, Effect, FileSystem, Path, Redacted, Result, Schema } from 'effect'
-import { HttpClient, HttpClientRequest } from 'effect/http'
+import { Clock, Effect, FileSystem, Path, Result, Schema } from 'effect'
+import { HttpClient } from 'effect/http'
 import { MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '@/src/hash'
 import { IsoDateSchema, strictParseOptions } from '@/src/schemas'
 import { makeAlpacaHistoricalClient } from '@/src/market-data/alpaca-history/client'
 import { AlpacaHistoricalKind, type VendorHistoricalCapture } from '@/src/market-data/alpaca-history/model'
+import { alpacaPaperOrigin, fetchAlpacaCalendarRawText, loadAlpacaRestCredentials } from '@/src/market-data/alpaca-rest'
 
 import { HistoricalDatasetRequestSchema, HistoricalDatasetFailure } from '@/src/market-data/alpaca-history/dataset'
 
@@ -129,10 +130,9 @@ export const backfillAlpacaHistory = (input: unknown, directory: string) =>
     const request = yield* Schema.decodeUnknownEffect(HistoricalDatasetRequestSchema, strictParseOptions)(input)
     const fs = yield* FileSystem.FileSystem
     const http = yield* HttpClient.HttpClient
-    const credentials = yield* Config.all({
-      key: Config.Redacted('BAYN_ALPACA_KEY_ID'),
-      secret: Config.Redacted('BAYN_ALPACA_SECRET_KEY'),
-    })
+    const credentials = yield* loadAlpacaRestCredentials.pipe(
+      Effect.mapError((error) => new HistoricalDatasetFailure({ message: error.message })),
+    )
     const historical = yield* makeAlpacaHistoricalClient(http, credentials)
     yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 })
     const encode = (value: unknown) =>
@@ -142,30 +142,27 @@ export const backfillAlpacaHistory = (input: unknown, directory: string) =>
     let calendarText: string
     if (yield* fs.exists(calendarPath)) calendarText = yield* fs.readFileString(calendarPath)
     else {
-      const url = `https://paper-api.alpaca.markets/v2/calendar?start=${request.startDate}&end=${request.endDate}`
-      calendarText = yield* Effect.gen(function* () {
-        const response = yield* http.execute(
-          HttpClientRequest.get(url, {
-            headers: {
-              'APCA-API-KEY-ID': Redacted.value(credentials.key),
-              'APCA-API-SECRET-KEY': Redacted.value(credentials.secret),
-            },
-          }),
-        )
-        if (response.status !== 200)
-          return yield* new HistoricalDatasetFailure({ message: `Alpaca calendar returned HTTP ${response.status}` })
-        return yield* response.text
+      const fetched = yield* fetchAlpacaCalendarRawText({
+        credentials,
+        start: request.startDate,
+        end: request.endDate,
+        origin: alpacaPaperOrigin,
+        includeDateType: false,
+        requestTimeoutMs: 30_000,
       }).pipe(
-        Effect.timeout('30 seconds'),
-        Effect.mapError((cause) =>
-          cause instanceof HistoricalDatasetFailure
-            ? cause
-            : new HistoricalDatasetFailure({
-                message: 'Alpaca calendar request or body failed within its 30 second deadline',
-              }),
+        Effect.mapError(
+          (error) =>
+            new HistoricalDatasetFailure({
+              message:
+                error.reason === 'status' && error.status !== undefined
+                  ? `Alpaca calendar returned HTTP ${error.status}`
+                  : error.reason === 'timeout' || error.reason === 'transport'
+                    ? 'Alpaca calendar request or body failed within its 30 second deadline'
+                    : error.message,
+            }),
         ),
       )
-      yield* Schema.decodeUnknownEffect(Schema.fromJsonString(MarketCalendarResponseSchema))(calendarText)
+      calendarText = fetched.rawText
       yield* writeImmutableDatasetFile(calendarPath, calendarText)
     }
     const calendar = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(MarketCalendarResponseSchema))(

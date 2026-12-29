@@ -4,6 +4,7 @@ import type { BrokerEnvironment } from '../broker/identity'
 import type { readCurrentProtectionClose } from '../db/protection-release'
 import type { ProtectionReleaseReference } from '../execution/events'
 import { BrokerRead } from '../broker/alpaca/model'
+import type { JevProtectionExitOrigin } from '../cycle/runner/pass-observation'
 import type { CycleExecutionPolicy } from '../cycle/model'
 import type { CycleRunnerError, CycleRunResult } from '../cycle/runner/model'
 import { CycleStore } from '../cycle/store/model'
@@ -75,10 +76,10 @@ export type RecoveryFirstCycleAdvance = {
   readonly nextWakeAt?: string
 }
 
-export type RecoveryFirstCycleDriver<R = RecoveryFirstRuntime> = {
-  readonly advance: Effect.Effect<RecoveryFirstCycleAdvance, CycleRunnerError, R>
+export type RecoveryFirstCycleDriver<R = RecoveryFirstRuntime, E = CycleRunnerError> = {
+  readonly advance: Effect.Effect<RecoveryFirstCycleAdvance, E, R>
   readonly timeoutMs: number
-  readonly onTimeout: (error: CycleRunnerError) => Effect.Effect<RecoveryFirstCycleAdvance, CycleRunnerError, R>
+  readonly onTimeout: (error: CycleRunnerError) => Effect.Effect<RecoveryFirstCycleAdvance, E, R>
   /** Retained receipt budget; only an explicit nextWakeAt schedules another command. */
   readonly nextDelayMs: number
 }
@@ -139,8 +140,20 @@ export type PostMutationReconciliation = {
   /** Only ordinary durable cancel intents support lookup-only confirmation before reconciliation. */
   readonly cancellationConfirmationIntentId?: string | undefined
   readonly protectionReleaseCycleId?: string
+  readonly protectionExitOrigin?: JevProtectionExitOrigin
+  readonly brokerRefreshRequired?: false
 }
 
 export type BoundExecutionCycleOutcome = BoundMutationCycleOutcome | PostMutationReconciliation
 
-export type RecoveryFirstCyclePassResult = CycleRunResult | PostMutationReconciliation
+export type RecoveryFirstWaitingCycleResult = Extract<
+  CycleRunResult,
+  { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
+> & {
+  readonly maximumHoldCycleId?: string
+}
+
+export type RecoveryFirstCyclePassResult =
+  | Exclude<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>
+  | RecoveryFirstWaitingCycleResult
+  | PostMutationReconciliation

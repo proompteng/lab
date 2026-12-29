@@ -17,7 +17,7 @@ bun test src tools formal scripts --parallel=8 --timeout=15000 --reporter=junit 
 | All Bayn TypeScript tests    |           647 |          647 |          7,042 |         7,042 |           1,908 |          1,908 |
 
 No files or registered cases qualified for deletion. The one prune removes a second identical call and assertion
-in the [broker normalization test](../../services/bayn/src/simulation-reconciliation/broker-normalization.test.ts).
+in the [broker normalization test](../../services/bayn/src/reconciliation/broker-normalization.test.ts).
 The pure function still runs once for each of the two row orders in that case, against the same expected result.
 No distinct input, assertion, or test case was removed.
 

@@ -46,7 +46,9 @@ def resolve_under_cwd(raw_path: str) -> Path:
     try:
         resolved.relative_to(root)
     except ValueError as exc:
-        raise PatchError(f"patch path must stay under working directory: {raw_path}") from exc
+        raise PatchError(
+            f"patch path must stay under working directory: {raw_path}"
+        ) from exc
     return resolved
 
 
@@ -60,7 +62,7 @@ def parse_section_path(line: str, marker: str) -> str:
 
 
 def is_file_section(line: str) -> bool:
-    return line.startswith("*** Add File: ") or line.startswith("*** Update File: ") or line.startswith("*** Delete File: ")
+    return line.startswith(("*** Add File: ", "*** Update File: ", "*** Delete File: "))
 
 
 def parse_patch(patch: str) -> list[AddFile | DeleteFile | UpdateFile]:
@@ -120,16 +122,24 @@ def parse_patch(patch: str) -> list[AddFile | DeleteFile | UpdateFile]:
                     index += 1
 
                 hunk: list[tuple[str, str]] = []
-                while index < len(lines) - 1 and not lines[index].startswith("@@") and not is_file_section(lines[index]):
+                while (
+                    index < len(lines) - 1
+                    and not lines[index].startswith("@@")
+                    and not is_file_section(lines[index])
+                ):
                     entry = lines[index]
                     if entry == "*** End of File":
                         index += 1
                         break
                     if not entry:
-                        raise PatchError("patch change lines must start with space, '+', or '-'")
+                        raise PatchError(
+                            "patch change lines must start with space, '+', or '-'"
+                        )
                     prefix = entry[0]
                     if prefix not in {" ", "+", "-"}:
-                        raise PatchError(f"unknown patch line prefix {prefix!r}: {entry}")
+                        raise PatchError(
+                            f"unknown patch line prefix {prefix!r}: {entry}"
+                        )
                     hunk.append((prefix, entry[1:]))
                     index += 1
 
@@ -160,7 +170,7 @@ def apply_update(path: Path, hunks: list[list[tuple[str, str]]]) -> str:
     original = path.read_text()
     updated = original
     cursor = 0
-    for hunk in hunks:
+    for index, hunk in enumerate(hunks, 1):
         old = hunk_text(hunk, {" ", "-"})
         new = hunk_text(hunk, {" ", "+"})
         if old:
@@ -168,8 +178,24 @@ def apply_update(path: Path, hunks: list[list[tuple[str, str]]]) -> str:
             if location == -1:
                 location = updated.find(old)
             if location == -1:
-                raise PatchError(f"patch hunk did not match: {path}")
-            updated = f"{updated[:location]}{new}{updated[location + len(old):]}"
+                # Use surviving context only to locate a fresh read, never to apply a fuzzy edit.
+                lines = old.splitlines()
+                anchors = {line: i for i, line in enumerate(lines) if line.strip()}
+                best = max(
+                    (
+                        (len(line.strip()), number - anchors[line])
+                        for number, line in enumerate(original.splitlines(), 1)
+                        if line in anchors
+                    ),
+                    default=(0, 1),
+                )
+                start = max(1, best[1] - 5)
+                raise PatchError(
+                    f"patch hunk did not match: {path} (hunk {index}). "
+                    f"Refresh with read_file startLine={start} endLine={start + 79} "
+                    "in the same session. Inspect git diff for earlier changes before rebuilding the failed hunk."
+                )
+            updated = f"{updated[:location]}{new}{updated[location + len(old) :]}"
             cursor = location + len(new)
         else:
             updated = f"{updated[:cursor]}{new}{updated[cursor:]}"
@@ -198,7 +224,9 @@ def apply_operations(operations: list[AddFile | DeleteFile | UpdateFile]) -> lis
             continue
 
         path = resolve_under_cwd(operation.path)
-        updated = apply_update(path, operation.hunks) if operation.hunks else path.read_text()
+        updated = (
+            apply_update(path, operation.hunks) if operation.hunks else path.read_text()
+        )
         if operation.move_to:
             target = resolve_under_cwd(operation.move_to)
             target.parent.mkdir(parents=True, exist_ok=True)

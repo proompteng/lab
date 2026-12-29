@@ -1,3 +1,5 @@
+import { BrokerEnvironment } from '../broker/identity'
+import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -18,6 +20,7 @@ import { prepareObserveStartup } from './startup'
 const prepare = (strategy: StrategyRuntime) =>
   prepareObserveStartup({
     accountId: 'test-account',
+    brokerEnvironment: BrokerEnvironment.Sandbox,
     authorityGenerationHash: 'b'.repeat(64),
     reconciliationIntervalMs: 30_000,
     reconciliationPassTimeoutMs: 30_000,
@@ -26,7 +29,8 @@ const prepare = (strategy: StrategyRuntime) =>
 
 test('autonomous startup admits the exact source-selected JEV active identity', () => {
   const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
-  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v47')
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v59')
+  expect(activePolicy.model).toBe('jev-1.16.0')
   const provenance = Result.getOrThrow(
     makeRuntimeProvenanceResult({
       ...fixtureRuntime.provenance,
@@ -39,9 +43,16 @@ test('autonomous startup admits the exact source-selected JEV active identity', 
     }),
   )
   const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
+  expect(Result.isFailure(strategyExecutionRiskPolicy('test-account', activeRuntime, BrokerEnvironment.Live))).toBe(
+    true,
+  )
+  expect(
+    Result.getOrThrow(strategyExecutionRiskPolicy('test-account', activeRuntime, BrokerEnvironment.Sandbox))
+      .schemaVersion,
+  ).toBe('bayn.execution-risk-policy.v7')
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6')
+  expect(result.strategyProtocolHash).toBe('f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {

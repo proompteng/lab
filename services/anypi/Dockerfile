@@ -66,6 +66,22 @@ RUN --mount=type=cache,sharing=locked,target=/var/cache/apt \
     ripgrep; \
   rm -rf /var/lib/apt/lists/*
 
+ENV ORX_TELEMETRY_ENV=disabled OPENRESEARCH_CLI_DISABLE_UPDATE=1
+RUN --mount=type=bind,source=openresearch.json,target=/tmp/openresearch.json \
+  set -eu; \
+  arch="$(uname -m)"; \
+  version="$(jq -er .version /tmp/openresearch.json)"; \
+  sha="$(jq -er --arg arch "$arch" '.sha256[$arch]' /tmp/openresearch.json)"; \
+  archive="openresearch-cli-${arch}-unknown-linux-musl"; \
+  curl -fsSL --retry 3 "https://github.com/alphaXiv/OpenResearch/releases/download/v${version}/${archive}.tar.gz" -o /tmp/orx.tgz; \
+  echo "$sha  /tmp/orx.tgz" | sha256sum -c -; \
+  tar -xzf /tmp/orx.tgz -C /tmp "$archive/orx" "$archive/LICENSE"; \
+  install -Dm755 "/tmp/$archive/orx" /usr/local/bin/orx; \
+  install -Dm644 "/tmp/$archive/LICENSE" /usr/local/share/licenses/openresearch/LICENSE; \
+  rm -rf /tmp/orx.tgz "/tmp/$archive"; \
+  test "$(orx --version)" = "orx $version"; \
+  orx skill orx-lit-review | grep -q '^name: orx-lit-review$'
+
 RUN python3 -m pip install --break-system-packages --no-cache-dir "uv==${UV_VERSION}"
 
 RUN set -eux; \

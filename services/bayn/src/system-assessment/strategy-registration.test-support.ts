@@ -3,7 +3,11 @@ import { Result, Schema } from 'effect'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { JevProtocolSchema } from '../jev/protocol'
-import { makeIntradayAlphaPolicy, makePureEtfPolicy } from '../strategy/intraday-alpha/policy'
+import {
+  makeIntradayAlphaPolicy,
+  makeIntradayAlphaV4Policy,
+  makePureEtfPolicy,
+} from '../strategy/intraday-alpha/policy'
 import { makeRepeatedMomentumPolicy } from '../strategy/repeated-momentum/policy'
 import { executionControllerPlanHash } from '../execution/controller-plan'
 import { MarketKind } from '../instruments'
@@ -33,10 +37,12 @@ export const strategyBoundRegistrationFixture = (
       | ResearchStrategyEngine.Jev
       | ResearchStrategyEngine.IntradayAlpha
       | ResearchStrategyEngine.PureEtf
+      | ResearchStrategyEngine.IntradayAlphaV4
     readonly incumbent?:
       | ResearchStrategyEngine.Jev
       | ResearchStrategyEngine.IntradayAlpha
       | ResearchStrategyEngine.PureEtf
+      | ResearchStrategyEngine.IntradayAlphaV4
   } = {},
 ) => {
   const protocol = Schema.decodeUnknownSync(
@@ -59,13 +65,15 @@ export const strategyBoundRegistrationFixture = (
         ? { engine, parameters: makeIntradayAlphaPolicy(protocol) }
         : engine === ResearchStrategyEngine.PureEtf
           ? { engine, parameters: makePureEtfPolicy(protocol) }
-          : engine === ResearchStrategyEngine.Jev
-            ? { engine, parameters: protocol }
-            : engine === ResearchStrategyEngine.EntryAblation
-              ? { engine, parameters: makeEntryAblationPolicy(protocol) }
-              : engine === ResearchStrategyEngine.RepeatedMomentum
-                ? { engine, parameters: makeRepeatedMomentumPolicy(protocol) }
-                : { engine, parameters: frozenProtocol }
+          : engine === ResearchStrategyEngine.IntradayAlphaV4
+            ? { engine, parameters: makeIntradayAlphaV4Policy(protocol) }
+            : engine === ResearchStrategyEngine.Jev
+              ? { engine, parameters: protocol }
+              : engine === ResearchStrategyEngine.EntryAblation
+                ? { engine, parameters: makeEntryAblationPolicy(protocol) }
+                : engine === ResearchStrategyEngine.RepeatedMomentum
+                  ? { engine, parameters: makeRepeatedMomentumPolicy(protocol) }
+                  : { engine, parameters: frozenProtocol }
     const strategyBinding = Result.getOrThrow(makeResearchStrategyBinding(material))
     const policyMaterial = researchStrategyPolicyMaterial(strategyBinding)
     return {

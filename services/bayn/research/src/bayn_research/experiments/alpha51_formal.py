@@ -17,7 +17,13 @@ from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha39_colab import LEASE_MINUTES, _matches_accelerator
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import register
-from bayn_research.experiments.alpha44_formal import formal_replays, publish, read_json, verify_source
+from bayn_research.experiments.alpha44_formal import (
+    formal_replays,
+    pooled_daily_turnover,
+    publish,
+    read_json,
+    verify_source,
+)
 from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUPS
 from bayn_research.experiments.alpha49_formal import verify_audit
 from bayn_research.experiments.alpha49_protocol import MAX_CORRELATION, MAX_PBO, MIN_DSR, MIN_SHARPE, PHASES
@@ -216,12 +222,13 @@ def validate(pack_path, inputs, cuda):
         ):
             raise ValueError("invalid macro-free ten-policy checkpoint")
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         pooled, turnover, positive = check_arrays(paths, panel.dates[WARMUP:], gpu)
-    return gpu, canonical, panel, pooled, turnover, positive
+    return gpu, canonical, panel, pooled, turnover, positive, daily_turnover
 
 
 def evaluate(pack, inputs, cuda, registry, output):
-    gpu, canonical, panel, paths, turnover, positive = validate(pack, inputs, cuda)
+    gpu, canonical, panel, paths, turnover, positive, daily_turnover = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
         paths[:, 0],
@@ -230,6 +237,7 @@ def evaluate(pack, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA51,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBERS,
         policy_parameters=[

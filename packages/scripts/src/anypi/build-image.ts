@@ -38,6 +38,7 @@ const createPrunedContext = async (): Promise<{ dir: string; cleanup: () => void
       cwd: repoRoot,
     })
     copyFileSync(resolve(repoRoot, 'tsconfig.base.json'), resolve(dir, 'tsconfig.base.json'))
+    copyFileSync(resolve(repoRoot, 'nix/images/openresearch.json'), resolve(dir, 'openresearch.json'))
     return { dir, cleanup }
   } catch (error) {
     cleanup()

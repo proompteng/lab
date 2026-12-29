@@ -13,6 +13,7 @@ import { createManagedExecutionHandlers } from '../../v1/managed-execution'
 import { STEERING_AUDIENCE } from '../../../steering/schema'
 import { RESTATE_JWT_V1_HEADER, RESTATE_SIGNATURE_SCHEME_HEADER } from '../auth'
 import { createExecutionControllerHandler } from '../controller-http'
+import { runWorkspaceClaimName } from '../workspace'
 import {
   computeCanonicalInputDigest,
   createDefaultManagedExecutionBackend,
@@ -663,9 +664,9 @@ describe.skipIf(!url)('Durable Managed AgentRun Execution runtime on PostgreSQL'
         const h = new Headers(init?.headers)
         bridgeHeaders.push({
           authorization: h.get('authorization'),
-          workspaceUid: h.get('x-agents-workspace-uid'),
-          attemptGeneration: h.get('x-agents-attempt-generation'),
-          operationId: h.get('x-agents-operation-id'),
+          workspaceUid: h.get('x-agent-run-workspace-uid'),
+          attemptGeneration: h.get('x-agent-run-attempt-generation'),
+          operationId: h.get('x-agent-run-operation-id'),
         })
         return new Response(
           JSON.stringify({
@@ -847,5 +848,161 @@ describe.skipIf(!url)('Durable Managed AgentRun Execution runtime on PostgreSQL'
       toolName: 'git_push',
       reasonCode: 'dispatch_outcome_unknown',
     })
+  })
+
+  it('normalizes /v1-suffixed OpenAI base URLs and resolves envTemplate ANYPI_API_KEY without double /v1/v1/ 404', async () => {
+    const runUid = '44444444-3333-4333-8333-444444444444'
+    const runName = 'managed-flamingo-e2e'
+    const pvcUid = 'pvc-flamingo-uid-1'
+    const s3Objects = new Map<string, Uint8Array>()
+    const seenRequests: Array<{ url: string; auth: string | null }> = []
+
+    const env = {
+      AGENTS_ARTIFACTS_BUCKET: 'agents-artifacts',
+      AGENTS_ARTIFACTS_ENDPOINT: 'https://s3.local',
+      AWS_ACCESS_KEY_ID: 'test-access-key',
+      AWS_SECRET_ACCESS_KEY: 'test-secret-key',
+      AGENTS_RESTATE_INGRESS_URL: 'http://restate.restate.svc:8080',
+      AGENTS_DEFAULT_SERVICE_ACCOUNT: 'agents-runner',
+    }
+    const agentRun = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: runName, namespace: 'agents', uid: runUid, generation: 1 },
+      spec: {
+        agentRef: { name: 'anypi' },
+        runtime: { type: 'job', config: { execution: 'restate', managed: true } },
+        implementation: { inline: { text: 'Summarize live state' } },
+      },
+    }
+    const specHash = hashAgentRunImmutableSpec(agentRun)
+    const provider = {
+      metadata: { name: 'anypi', namespace: 'agents' },
+      spec: {
+        envTemplate: {
+          ANYPI_BASE_URL: 'http://flamingo.flamingo.svc.cluster.local/v1',
+          ANYPI_MODEL: 'qwen38-flash-next-flamingo',
+          ANYPI_API_KEY: 'flamingo-local',
+        },
+      },
+    }
+    const objects = new Map<string, Record<string, unknown>>()
+    let currentRuntimeRef: Record<string, unknown> | null = null
+    const kube = {
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === 'secret' && name === 'agents-artifacts') {
+          return {
+            metadata: { name: 'agents-artifacts', namespace: 'agents' },
+            data: {
+              AWS_ACCESS_KEY_ID: Buffer.from('AKIAEXAMPLE').toString('base64'),
+              AWS_SECRET_ACCESS_KEY: Buffer.from('secret-s3-key').toString('base64'),
+            },
+          }
+        }
+        if (kind === RESOURCE_MAP.PersistentVolumeClaim && name === runWorkspaceClaimName(runUid)) {
+          const found = objects.get(`pvc/${name}`)
+          return found ? structuredClone(found) : null
+        }
+        if (kind === RESOURCE_MAP.Agent && name === 'anypi') {
+          return { metadata: { name: 'anypi', namespace: 'agents' }, spec: { providerRef: { name: 'anypi' } } }
+        }
+        if (kind === RESOURCE_MAP.AgentProvider && name === 'anypi') return provider
+        if (kind === RESOURCE_MAP.AgentRun && name === runName) {
+          return currentRuntimeRef
+            ? { ...agentRun, status: { phase: 'Running', specHash, runtimeRef: currentRuntimeRef } }
+            : structuredClone(agentRun)
+        }
+        return null
+      }),
+      patch: vi.fn(),
+      createManifest: vi.fn(async (manifest: string, namespace?: string | null) => {
+        const parsed = JSON.parse(manifest) as Record<string, unknown>
+        const meta = asRecord(parsed.metadata) ?? {}
+        const created = {
+          ...parsed,
+          metadata: { ...meta, namespace: namespace ?? 'agents', uid: pvcUid },
+          spec: { ...asRecord(parsed.spec), storageClassName: 'rook-ceph-block' },
+          status: { phase: 'Bound' },
+        }
+        objects.set(`pvc/${asString(meta.name)!}`, created)
+        return structuredClone(created)
+      }),
+    } as unknown as KubernetesClient
+
+    const mockFetch = createS3BackingFetch('agents-artifacts', s3Objects, async (reqUrl, init) => {
+      if (reqUrl.startsWith('http://restate.restate.svc:8080/ManagedAgentRunExecution/')) {
+        return new Response(JSON.stringify({ invocationId: 'inv_flamingo_1', status: 'Accepted' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (reqUrl.includes('flamingo.flamingo.svc.cluster.local')) {
+        const h = new Headers(init?.headers)
+        seenRequests.push({ url: reqUrl, auth: h.get('authorization') })
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'flamingo ok' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return null
+    })
+
+    const launched = await launchManagedAgentRun({
+      kube,
+      db: db!,
+      agentRun,
+      provider,
+      implementation: { text: 'Summarize live state' },
+      namespace: 'agents',
+      parameters: {},
+      runtimeConfig: { execution: 'restate', managed: true },
+      specHash,
+      env,
+      fetch: mockFetch,
+      runMigrations: false,
+    })
+    currentRuntimeRef = launched
+
+    const { backend, checkpoints } = createDefaultManagedExecutionBackend({
+      kube,
+      db: db!,
+      namespaces: ['agents'],
+      env,
+      fetch: mockFetch,
+      runMigrations: false,
+    })
+    const initialInputRef = await checkpoints.put(
+      { namespace: 'agents', name: runName, uid: runUid },
+      { refId: String(launched.initialInputRefId), kind: 'run_input', payload: { task: 'Summarize live state' } },
+    )
+    const modelReceipt = await backend.executeModelStep({
+      fence: {
+        namespace: 'agents',
+        name: runName,
+        uid: runUid,
+        workspaceUid: asString(launched.workspaceUid) ?? pvcUid,
+        attemptGeneration: Number(launched.attemptGeneration ?? 1),
+        invocationId: asString(launched.restateInvocationId) ?? 'inv_flamingo_1',
+      },
+      provider: 'anypi',
+      specHash,
+      step: 1,
+      logicalStepId: modelLogicalStepId(1),
+      operationId: deriveManagedOperationId(runUid, modelLogicalStepId(1)),
+      inputDigest: computeCanonicalInputDigest({ step: 1, initialInputRef, transcriptRefs: [] }),
+      initialInputRef,
+      transcriptRefs: [],
+    })
+
+    expect(modelReceipt.status).toBe('completed')
+    expect(seenRequests).toEqual([
+      {
+        url: 'http://flamingo.flamingo.svc.cluster.local/v1/chat/completions',
+        auth: 'Bearer flamingo-local',
+      },
+    ])
   })
 })

@@ -98,6 +98,7 @@ export const writeAuditLog = (
   const envelope = {
     msg: 'agents-shell audit',
     schemaVersion: 2,
+    catalogVersion: config.version,
     eventId: randomUUID(),
     ts: new Date().toISOString(),
     event,

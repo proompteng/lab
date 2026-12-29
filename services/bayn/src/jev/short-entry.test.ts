@@ -38,7 +38,7 @@ import { decideJevExit, JevExitReason, JevExitTargetSchema, jevProfitTargetLimit
 import { jevPricingQuery } from './runtime'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { canonicalHashV1Result } from '../hash'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
@@ -206,6 +206,7 @@ describe('native JeV equity shorts', () => {
     const prepared = Result.getOrThrow(
       makeNativeEntryJudgmentRequest({
         ...input,
+        model: input.protocol.model,
         proposals,
         numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },
       }),
@@ -260,6 +261,7 @@ describe('native JeV equity shorts', () => {
     const prepared = Result.getOrThrow(
       makeNativeEntryJudgmentRequest({
         ...input,
+        model: input.protocol.model,
         proposals,
         symmetric: true,
         numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },
@@ -471,6 +473,7 @@ describe('native JeV equity shorts', () => {
     const prepared = Result.getOrThrow(
       makeNativeEntryJudgmentRequest({
         ...v41Input,
+        model: v41Input.protocol.model,
         proposals,
         symmetric: true,
         numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },

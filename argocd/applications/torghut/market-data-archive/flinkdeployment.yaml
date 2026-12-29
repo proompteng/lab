@@ -14,7 +14,7 @@ spec:
   # Cut over from the skewed v2 quote consumer to the repartitioned v3 consumer.
   # Existing ClickHouse history stays intact; the new group begins at each topic's live head.
   restartNonce: 14
-  flinkVersion: v2_2
+  flinkVersion: v2_3
   serviceAccount: torghut-runtime
   logConfiguration:
     log4j-console.properties: |-

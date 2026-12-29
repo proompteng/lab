@@ -2,7 +2,7 @@ import { Data, Effect, Schema } from 'effect'
 import { SqlClient } from 'effect/sql'
 import { quantityToDecimal } from '../src/quantity'
 import { canonicalHashV1Result } from '../src/hash'
-import { AccountingTransactionRowSchema, accountingTransactionFromRow } from '../src/db/accounting-rows'
+import { AccountingTransactionRowSchema, accountingTransactionFromRow } from '../src/reconciliation/accounting-rows'
 
 class CashSpotCutoverError extends Data.TaggedError('CashSpotCutoverError')<{ readonly message: string }> {}
 

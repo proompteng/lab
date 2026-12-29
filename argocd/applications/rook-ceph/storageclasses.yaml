@@ -92,6 +92,20 @@ spec:
         # Stretch cold 55 TiB media pool deep-scrub cadence to 14 days while keeping
         # replicapool at 7 days so scrub reads stay bounded under osd_max_scrubs=2.
         deep_scrub_interval: "1209600"
+    - name: data-ec
+      failureDomain: osd
+      erasureCoded:
+        dataChunks: 4
+        codingChunks: 1
+      parameters:
+        # Erasure-coded pool for immutable media video trees (/data/media/{movies,tv},
+        # download staging). 4+1 across 6 HDD OSDs (turin amd64 + talos arm64) cuts
+        # raw overhead from 2.0x to 1.25x while keeping 1-OSD fault tolerance and
+        # 1 spare OSD for self-healing. Metadata, RBD, books, and audiobooks stay 2x.
+        allow_ec_overwrites: "true"
+        bulk: "true"
+        pg_num_min: "64"
+        deep_scrub_interval: "1209600"
   metadataServer:
     # Keep a single active MDS until RWX benchmarks show metadata saturation.
     activeCount: 1

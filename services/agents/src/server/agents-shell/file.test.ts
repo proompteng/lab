@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { auditStdout } from './audit'
 import type { AuthContext } from './auth'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { AgentsShellRunner } from './runner'
 import { CommandResultSchema, ReadFileOutputSchema } from './schemas'
 import { createAgentsShellServer } from './server'
@@ -33,7 +33,7 @@ const connect = async () => {
   const root = mkdtempSync(join(tmpdir(), 'shell-file-'))
   roots.push(root)
   mkdirSync(join(root, 'lab'), { recursive: true })
-  const config = defaultAgentsShellConfigFromEnv({
+  const config = testShellConfig({
     AGENTS_SHELL_WORKSPACE_ROOT: root,
     AGENTS_SHELL_AUDIT_LOG_PATH: '',
   })

@@ -25,5 +25,9 @@ export type AgentRunsApiDependencies = {
   ) => Record<string, unknown>
   resolveRepositoryFromParameters?: (params: Record<string, string> | undefined) => string | undefined
   validatePolicies?: (namespace: string, checks: PolicyChecks, kube: KubernetesClient) => Promise<void>
+  authorizeWorkloadIsolatedSubmission?: (
+    request: Request,
+    input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+  ) => Promise<void>
   idGenerator?: () => string
 }

@@ -275,7 +275,7 @@ export const githubTools = {
       success: z.boolean(),
       message: z.string().optional(),
     }),
-    execute: async ({ context: { file, lineNumber, comment, owner, repo, pullNumber: pull_number } }) => {
+    execute: async ({ file, lineNumber, comment, owner, repo, pullNumber: pull_number }) => {
       console.log(`[GitHub] Getting PR ${owner}/${repo}#${pull_number}`)
       try {
         const { data: pr } = await octokit.rest.pulls.get({
@@ -311,13 +311,6 @@ export const githubTools = {
         }
       } catch (error: unknown) {
         console.error('[GitHub] Error commenting on line:', error)
-        if (error instanceof Error) {
-          console.error(`[GitHub] Error details: ${error.message}`)
-          if ('response' in error) {
-            // @ts-expect-error
-            console.error(`[GitHub] API response: ${JSON.stringify(error.response?.data)}`)
-          }
-        }
         return {
           success: false,
           message: error instanceof Error ? error.message : String(error),
@@ -359,9 +352,7 @@ export const githubTools = {
         )
         .optional(),
     }),
-    execute: async ({
-      context: { owner, repo, pullNumber: pull_number, comments, reviewBody = '', event = 'COMMENT' },
-    }) => {
+    execute: async ({ owner, repo, pullNumber: pull_number, comments, reviewBody = '', event = 'COMMENT' }) => {
       console.log(`[GitHub] Creating batch review with ${comments.length} comments for ${owner}/${repo}#${pull_number}`)
       console.log(`[GitHub] Review event: ${event}, body length: ${reviewBody.length} chars`)
 
@@ -488,13 +479,6 @@ export const githubTools = {
         }
       } catch (error: unknown) {
         console.error('[GitHub] Error creating batch comments:', error)
-        if (error instanceof Error) {
-          console.error(`[GitHub] Error details: ${error.message}`)
-          if ('response' in error) {
-            // @ts-expect-error
-            console.error(`[GitHub] API response: ${JSON.stringify(error.response?.data)}`)
-          }
-        }
         return {
           success: false,
           message: error instanceof Error ? error.message : String(error),
@@ -519,7 +503,7 @@ export const githubTools = {
       success: z.boolean(),
       message: z.string().optional(),
     }),
-    execute: async ({ context: { body, event, owner, repo, pullNumber: pull_number } }) => {
+    execute: async ({ body, event, owner, repo, pullNumber: pull_number }) => {
       console.log(`[GitHub] Submitting review for ${owner}/${repo}#${pull_number} with event ${event}`)
       try {
         await octokit.rest.pulls.createReview({
@@ -561,7 +545,7 @@ export const githubTools = {
       changes: z.number().optional(),
       error: z.string().optional(),
     }),
-    execute: async ({ context: { owner, repo, pullNumber: pull_number, filePath } }) => {
+    execute: async ({ owner, repo, pullNumber: pull_number, filePath }) => {
       console.log(`[GitHub] Getting diff for file ${filePath} in ${owner}/${repo}#${pull_number}`)
 
       try {
@@ -652,15 +636,13 @@ export const githubTools = {
       filteredFiles: z.number(),
     }),
     execute: async ({
-      context: {
-        owner,
-        repo,
-        pullNumber: pull_number,
-        page = 1,
-        perPage = 30,
-        skipLockFiles = true,
-        maxFileSize = 100000,
-      },
+      owner,
+      repo,
+      pullNumber: pull_number,
+      page = 1,
+      perPage = 30,
+      skipLockFiles = true,
+      maxFileSize = 100000,
     }) => {
       console.log(`[GitHub] Getting changed files for ${owner}/${repo}#${pull_number} (page ${page})`)
       const { data } = await octokit.rest.pulls.listFiles({
@@ -758,7 +740,7 @@ export const githubTools = {
       size: z.number().optional(),
       error: z.string().optional(),
     }),
-    execute: async ({ context: { owner, repo, pullNumber: pull_number, filePath, ref } }) => {
+    execute: async ({ owner, repo, pullNumber: pull_number, filePath, ref }) => {
       console.log(`[GitHub] Getting content for file ${filePath} in ${owner}/${repo}#${pull_number}`)
 
       try {
@@ -830,7 +812,7 @@ export const githubTools = {
         ref: z.string(),
       }),
     }),
-    execute: async ({ context: { owner, repo, pullNumber: pull_number } }) => {
+    execute: async ({ owner, repo, pullNumber: pull_number }) => {
       console.log(`[GitHub] Getting PR details for repository ${owner}/${repo}#${pull_number}`)
       const { data } = await octokit.rest.pulls.get({
         owner,
@@ -868,7 +850,7 @@ export const githubTools = {
       perPage: z.number(),
       hasMore: z.boolean(),
     }),
-    execute: async ({ context: { owner, repo, pullNumber: pull_number, page = 1, perPage = 30 } }) => {
+    execute: async ({ owner, repo, pullNumber: pull_number, page = 1, perPage = 30 }) => {
       console.log(`[GitHub] Getting review comments for ${owner}/${repo}#${pull_number} (page ${page})`)
       try {
         const { data } = await octokit.rest.pulls.listReviewComments({
@@ -910,8 +892,10 @@ export const githubTools = {
   }),
 }
 
+const agentName = 'GitHub PR Review Agent'
 export const githubAgent = new Agent({
-  name: 'GitHub PR Review Agent',
+  id: agentName,
+  name: agentName,
   instructions: `
 You are an expert code reviewer responsible for conducting comprehensive technical reviews of pull requests to ensure code quality, security, and maintainability across software projects.
 
