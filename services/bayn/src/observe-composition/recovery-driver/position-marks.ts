@@ -7,7 +7,7 @@ import {
 import { OrderSide } from '../../execution/contracts'
 import { currentEquityMarketProfile as market } from '../../jev/markets'
 import { JevPurpose } from '../../jev/portfolio'
-import { isJevProtocolV59 } from '../../jev/protocol-features'
+import { usesXenonExecutionParityV2 } from '../../jev/protocol-features'
 import { IntradayQuoteRowSchema } from '../../market-data/intraday/rows'
 import type { AutonomousCyclePassObservation } from '../../runtime-state'
 import { priceNumberToMicros } from '../../strategy/execution-model/fixed-point'
@@ -29,7 +29,7 @@ export const retainPositionMarks = (
     if (waitReason !== 'JEV_POSITION_HELD' || positionHold === undefined) continue
     const { protocol, portfolio, cycleId, source, symbol, observedAt } = positionHold.evidence
     if (
-      !isJevProtocolV59(protocol) ||
+      !usesXenonExecutionParityV2(protocol) ||
       portfolio.purpose !== JevPurpose.Manage ||
       cycleId !== cycle.identity.cycleId ||
       observedAt > observation.observedAt ||

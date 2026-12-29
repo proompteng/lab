@@ -4008,8 +4008,9 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* asApplication(insertReconciliation(later))
         expect(yield* sql`SELECT source_hash FROM system_pending_evidence`).toEqual([{ source_hash: later }])
         const pending = yield* sql`SELECT * FROM system_pending_evidence`
-        // One writer is still in flight. Replacing the function must preserve both receipts.
-        yield* postgresMigrations
+        // Upgrade the witness function while one writer is in flight. The strategy
+        // cutover takes an exclusive reconciliation lock and must wait for that writer.
+        yield* migratePostgresSchemaWhere((id) => id <= 268)
         expect(yield* sql`SELECT * FROM system_pending_evidence`).toEqual(pending)
         for (const query of [
           sql`DELETE FROM system_pending_evidence`,
@@ -4020,6 +4021,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         expect(yield* observe).toEqual([{ source_hash: later }])
         yield* Deferred.succeed(release, undefined)
         yield* Fiber.join(slowTransaction)
+        yield* postgresMigrations
         const both = [earlier, later].sort().map((source_hash) => ({ source_hash }))
         expect(yield* observe).toEqual(both)
         expect(yield* sql`SELECT count(*)::integer AS count FROM system_pending_evidence`).toEqual([{ count: 0 }])

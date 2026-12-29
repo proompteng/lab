@@ -18,7 +18,7 @@ import {
 import { defaultXenonIntradayCorePolicy as xenon, rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
 import { compositeChartQuestionPolicy, retainedCompositeChartQuestionPolicy } from './chart-questions'
 import { compositeEntryJudgmentPolicy, verifiedStopJudgmentPolicy } from './composite-questions'
-import { jevModel, retainedJevModel, retainedJevModelV49 } from './contract'
+import { JevContractError, jevModel, retainedJevModel, retainedJevModelV49 } from './contract'
 import { entryJudgmentPolicy, retainedEntryJudgmentPolicy, symmetricEntryJudgmentPolicy } from './entry-questions'
 import {
   CurrentJevMarketProfilesSchema,
@@ -67,8 +67,10 @@ import {
   v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
+  v60PortfolioRiskPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
+import { supportsXenonTripleRiskSizing } from './protocol-features'
 import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
 export const hashCompositeQuestions = (instructions: string) =>
@@ -177,17 +179,101 @@ export const v59EquityPolicy = Object.freeze({
 })
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
 
+export const XENON_TRIPLE_RISK_FLAG_KEY = 'bayn_xenon_triple_risk_enabled' as const
+export const XENON_V60_BASELINE_RISK_MULTIPLIER = 1 as const
+export const XENON_V60_TRIPLE_RISK_MULTIPLIER = 3 as const
+export const XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS = 70 as const
+export const XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS = 210 as const
+
+export const XenonRiskScaleProfileSchema = Schema.Literals(['BASELINE_1X', 'TRIPLE_3X'])
+export type XenonRiskScaleProfile = typeof XenonRiskScaleProfileSchema.Type
+
+export interface XenonRiskScaleSelection {
+  readonly profile: XenonRiskScaleProfile
+  readonly flagKey: typeof XENON_TRIPLE_RISK_FLAG_KEY
+  readonly flagEnabled: boolean
+  readonly targetScaleFactor: typeof XENON_V60_BASELINE_RISK_MULTIPLIER | typeof XENON_V60_TRIPLE_RISK_MULTIPLIER
+  readonly entryRiskBudgetBps:
+    | typeof XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS
+    | typeof XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS
+}
+
+export const xenonBaselineRiskSelection: XenonRiskScaleSelection = Object.freeze({
+  profile: 'BASELINE_1X',
+  flagKey: XENON_TRIPLE_RISK_FLAG_KEY,
+  flagEnabled: false,
+  targetScaleFactor: XENON_V60_BASELINE_RISK_MULTIPLIER,
+  entryRiskBudgetBps: XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS,
+})
+
+export const xenonTripleRiskSelection: XenonRiskScaleSelection = Object.freeze({
+  profile: 'TRIPLE_3X',
+  flagKey: XENON_TRIPLE_RISK_FLAG_KEY,
+  flagEnabled: true,
+  targetScaleFactor: XENON_V60_TRIPLE_RISK_MULTIPLIER,
+  entryRiskBudgetBps: XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS,
+})
+
+export const v60XenonScaledSizingPolicy = Object.freeze({
+  schemaVersion: 'bayn.xenon-scaled-sizing-policy.v1' as const,
+  flagKey: XENON_TRIPLE_RISK_FLAG_KEY,
+  defaultFlagEnabled: false as const,
+  defaultProfile: 'BASELINE_1X' as const,
+  allowedProfiles: Object.freeze(['BASELINE_1X', 'TRIPLE_3X'] as const),
+  baselineTargetScaleFactor: XENON_V60_BASELINE_RISK_MULTIPLIER,
+  scaledTargetScaleFactor: XENON_V60_TRIPLE_RISK_MULTIPLIER,
+  baselineEntryRiskBudgetBps: XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS,
+  maximumEntryRiskBudgetBps: XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS,
+  stopDistancesUnchanged: true as const,
+  scalePreFundingBaseTargetsIncludingHedgeOnceOnly: true as const,
+})
+
+export const v60EquityPolicy = Object.freeze({
+  ...v59EquityPolicy,
+  schemaVersion: 'bayn.v60-equity-policy.v1' as const,
+  portfolioRisk: v60PortfolioRiskPolicy,
+  scaledSizing: v60XenonScaledSizingPolicy,
+})
+export const v60EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy))
+
+export const reconciledXenonEquityPolicyHashes = Object.freeze([v59EquityPolicyHash, v60EquityPolicyHash] as const)
+
 interface XenonPolicyIdentity {
   readonly schemaVersion: string
   readonly equityPolicyHash?: string
 }
 
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash
+  (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||
+  (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash)
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
+
+export const canSelectXenonTripleRisk = (protocol: XenonPolicyIdentity): boolean =>
+  supportsXenonTripleRiskSizing(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash
+
+export const resolveXenonRiskScaleSelection = (
+  protocol: XenonPolicyIdentity,
+  tripleRiskEnabled = false,
+): XenonRiskScaleSelection =>
+  tripleRiskEnabled && canSelectXenonTripleRisk(protocol) ? xenonTripleRiskSelection : xenonBaselineRiskSelection
+
+export const requireXenonRiskScaleSelection = (
+  protocol: XenonPolicyIdentity,
+  profile: XenonRiskScaleProfile,
+): Result.Result<XenonRiskScaleSelection, JevContractError> => {
+  if (profile === 'BASELINE_1X') return Result.succeed(xenonBaselineRiskSelection)
+  if (!canSelectXenonTripleRisk(protocol)) {
+    return Result.fail(
+      new JevContractError({
+        message: 'Xenon 3x risk selection requires bayn.jev.protocol.v60 bound to v60EquityPolicyHash',
+      }),
+    )
+  }
+  return Result.succeed(xenonTripleRiskSelection)
+}
 
 const questionPolicyHashByKind: Readonly<Record<JevQuestionPolicyKind, string>> = Object.freeze({
   entry: entryQuestionPolicyHash,
@@ -209,6 +295,7 @@ const equityPolicyHashByProfile: Readonly<Record<Exclude<JevEquityPolicyProfile,
     v56: v56EquityPolicyHash,
     v57: v57EquityPolicyHash,
     v58: v58EquityPolicyHash,
+    v60: v60EquityPolicyHash,
   })
 
 const expectedUniverseByKind: Readonly<Record<JevUniverseKind, readonly string[]>> = Object.freeze({
@@ -485,6 +572,7 @@ export const JevProtocolSchema = Schema.Struct({
       retainedRollingV59EquityPolicyHash,
       retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
+      v60EquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([

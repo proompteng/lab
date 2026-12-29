@@ -613,12 +613,38 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
     ),
   ).toBe(true)
   expect(
-    Result.isSuccess(
+    Result.isFailure(
       decodeCard({
         ...v59Scorecard,
         intraday: {
           ...v59Scorecard.intraday,
           slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V60', strategyProtocol: 'f'.repeat(64) },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: {
+            ...v59Scorecard.intraday.slippage,
+            cohort: 'JEV_V60',
+            strategyProtocol: jevPrograms.JEV_V60.strategyProtocol,
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V61', strategyProtocol: 'f'.repeat(64) },
         },
       }),
     ),
