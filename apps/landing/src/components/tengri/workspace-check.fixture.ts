@@ -4,6 +4,12 @@ import type { Page } from '@playwright/test'
 // Playwright, and requests for the test workspace are consumed by page routes.
 export const checkOrigin = 'https://workspace.invalid'
 
+// A released desktop retains its production connect-src policy. Playwright
+// consumes these connections without forwarding to the gateway.
+export function terminalFixtureOrigin(origin: string) {
+  return origin === checkOrigin ? 'wss://tengri.proompteng.ai' : 'ws://127.0.0.1:8080'
+}
+
 export function desktopTarget(port?: string, release?: string) {
   if (release !== undefined) {
     if (port !== undefined || !/^[a-f0-9]{40}$/.test(release))

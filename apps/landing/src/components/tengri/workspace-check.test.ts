@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
+import { buildContentSecurityPolicy } from '@/lib/tengri/security-headers'
 import {
   checkDesktop,
   checkOrigin,
@@ -7,9 +8,22 @@ import {
   desktopPath,
   desktopTarget,
   requireWorkspaceChecks,
+  terminalFixtureOrigin,
 } from './workspace-check.fixture'
 
 const sha = 'a'.repeat(40)
+
+test('the intercepted review terminal matches the released desktop connection policy', () => {
+  const policy = buildContentSecurityPolicy({ development: false })
+  const connections = policy
+    .split('; ')
+    .find((directive) => directive.startsWith('connect-src '))
+    ?.split(' ')
+  const origin = terminalFixtureOrigin(checkOrigin)
+  expect(origin).toBe('wss://tengri.proompteng.ai')
+  expect(connections).toContain(origin)
+  expect(connections).not.toContain(terminalFixtureOrigin('http://127.0.0.1:4173'))
+})
 
 test('missing, skipped, failing and duplicate scenarios cannot produce a passing release check', () => {
   const specs = ['login', 'timeout', 'restore', 'image', 'publish', 'review'].map((name) => ({
