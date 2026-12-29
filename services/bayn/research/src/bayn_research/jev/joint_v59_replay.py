@@ -23,7 +23,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from multiprocessing import get_context
@@ -140,6 +140,41 @@ ReentryPolicyKind = Literal["off", "post_win_same_max2"]
 SizingPolicyKind = Literal["xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp"]
 ExtraSleeveKind = Literal["none", "ovid_a2"]
 RiskAccountingKind = Literal["current_17765", "fixed_17776"]
+
+
+@dataclass(frozen=True)
+class RollingConfirmationDecision:
+    """Deterministic admission and cost-aware score output."""
+
+    admitted: bool
+    rejection_reason: str | None
+    net_score_bps: float
+    expected_edge_bps: float
+    cost_hurdle_bps: float
+    required_abs_rq_bps: float | None
+    grace_persistence_ratio: float | None
+    is_grace: bool
+
+
+@dataclass(frozen=True)
+class JointRollingHookContext:
+    """Minimal context passed from a replay loop to a RollingConfirmationHook."""
+
+    session: XenonSessionData
+    decision_minute: int
+    origin_minute: int
+    order: XenonPlannedEnterOrder | None
+    completed_p2_baskets: int
+    admitted_p2_legs: int
+    admitted_p2_entry_notional_usd: float
+    benchmark_atr10_bps: float | None
+    planned_leg_notional_override_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class RollingConfirmationHook:
+    evaluate: Callable[[JointRollingHookContext], RollingConfirmationDecision]
+    max_rolling_entry_notional_usd: float | None
 
 
 @dataclass(frozen=True)
@@ -1244,9 +1279,12 @@ def replay_joint_1m(
     q_panels: Mapping[tuple[str, str], Mapping[int, HftQuoteBucket5s]] | None = None,
     t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]] | None = None,
     hft_latency_ms: int = rxe.HFT_LATENCY_MS,
+    rolling_confirmation: RollingConfirmationHook | None = None,
 ) -> JointReplayResult:
     """Strictly causal inline chronological joint replay on 1m (+ optional 5s HFT) panels."""
     rxe._validate_strictly_increasing_sessions(sessions)
+    if rolling_confirmation is not None and any(spec.id == control.id for control in builtin_contenders()):
+        raise ValueError("Rolling confirmation requires a separate contender id")
     if (q_panels is None) != (t_panels is None):
         raise ValueError("HFT replay requires both quote and trade panels")
     use_hft = q_panels is not None and t_panels is not None
@@ -1326,6 +1364,8 @@ def replay_joint_1m(
         closed_rt_by_sym: dict[str, list[tuple[str, float]]] = defaultdict(list)
         counted_p2_origins: set[int] = set()
         rolling_baskets = 0
+        rolling_legs = 0
+        rolling_entry_notional = 0.0
         realized_pnl_usd = 0.0
         day_g = 0.0
         day_f = 0.0
@@ -1336,6 +1376,7 @@ def replay_joint_1m(
         peak_equity = equity_usd
         session_trades: list[JointTradeRecord] = []
         atr_today = planner._atr10_bps(len(sym_names))
+        q_atr = atr_today[q_idx] if q_idx is not None else 240.0
 
         o0 = [sess.bars_by_sym.get(s, {}).get(0).open if 0 in sess.bars_by_sym.get(s, {}) else None for s in sym_names]
         c0 = [sess.bars_by_sym.get(s, {}).get(0).close if 0 in sess.bars_by_sym.get(s, {}) else None for s in sym_names]
@@ -1670,7 +1711,6 @@ def replay_joint_1m(
                         if (q_idx is not None and c_lb[q_idx] is not None and cm[q_idx] is not None and c_lb[q_idx] > 0)
                         else None
                     )
-                    q_atr = atr_today[q_idx] if q_idx is not None else 240.0
                     admitted_p2, gate_reason = _eval_rolling_gate(
                         spec,
                         completed_baskets=rolling_baskets,
@@ -1678,6 +1718,15 @@ def replay_joint_1m(
                         atr_bps=q_atr,
                         minute=m,
                     )
+                    if admitted_p2 and rolling_confirmation is not None:
+                        window = rolling_confirmation.evaluate(
+                            JointRollingHookContext(
+                                sess, m, m, None, rolling_baskets, rolling_legs, rolling_entry_notional, q_atr
+                            )
+                        )
+                        admitted_p2 = window.admitted
+                        if window.rejection_reason:
+                            gate_reason = f"rolling_confirm_{window.rejection_reason}"
                     if not admitted_p2:
                         if is_scored and gate_reason:
                             binding[gate_reason] += 1
@@ -1824,6 +1873,30 @@ def replay_joint_1m(
                             binding["min_notional"] += 1
                         continue
 
+                if slv == "P2_ROLLING" and rolling_confirmation is not None:
+                    cap = rolling_confirmation.max_rolling_entry_notional_usd
+                    remaining = None if cap is None else max(0.0, cap - rolling_entry_notional)
+                    planned = None
+                    if remaining is not None and remaining >= MIN_ORDER_NOTIONAL_USD:
+                        planned = min(requested * limit_px, remaining)
+                    leg = rolling_confirmation.evaluate(
+                        JointRollingHookContext(
+                            sess, m, orig_m, o, rolling_baskets, rolling_legs, rolling_entry_notional, q_atr, planned
+                        )
+                    )
+                    if not leg.admitted:
+                        if is_scored and leg.rejection_reason:
+                            binding[f"rolling_confirm_{leg.rejection_reason}"] += 1
+                        continue
+                    if remaining is not None and requested * limit_px > remaining + 1e-6:
+                        requested = int(remaining // limit_px) if limit_px > 0.0 else 0
+                        if requested < 1 or requested * limit_px < MIN_ORDER_NOTIONAL_USD:
+                            if is_scored:
+                                binding["rolling_confirm_P2_TURNOVER_CAP_REACHED"] += 1
+                            continue
+                        if is_scored:
+                            binding["clamped_rolling_turnover_cap"] += 1
+
                 stop_limit_px = _stop_limit_price(o.stop_price, o.side)
                 if (side_s > 0 and stop_limit_px >= limit_px) or (side_s < 0 and stop_limit_px <= limit_px):
                     if is_scored:
@@ -1932,9 +2005,12 @@ def replay_joint_1m(
                 peak_gross = max(peak_gross, next_g / equity_usd)
                 peak_bp = max(peak_bp, next_bp / equity_usd)
                 peak_risk = max(peak_risk, next_r / equity_usd * 10_000.0)
-                if slv == "P2_ROLLING" and orig_m not in counted_p2_origins:
-                    counted_p2_origins.add(orig_m)
-                    rolling_baskets += 1
+                if slv == "P2_ROLLING":
+                    rolling_legs += 1
+                    rolling_entry_notional += sh * ent_px
+                    if orig_m not in counted_p2_origins:
+                        counted_p2_origins.add(orig_m)
+                        rolling_baskets += 1
             grace_queue = remaining_queue
 
         if open_pos:

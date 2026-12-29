@@ -13,13 +13,14 @@ from bayn_research.jev.joint_v59_replay import (
     ESTIMATED_JEV_COST_PER_SESSION_USD,
     REFERENCE_EQUITY_USD,
     ContenderSpec,
+    JointRollingHookContext,
+    builtin_contenders,
     replay_joint_1m,
 )
 from bayn_research.jev.rolling_confirmation import (
     PASSTHROUGH_PARITY_POLICY,
     PRESPECIFIED_VARIANTS,
     VAULT_SYMBOLS_WITH_BREADTH,
-    JointRollingHookContext,
     RollingConfirmationObservation,
     RollingConfirmationPolicy,
     evaluate_variants_paired,
@@ -483,6 +484,13 @@ def test_rejects_ambiguous_panels_and_control_overrides() -> None:
             evaluate_variants_paired([], panel_name="TEST", variants=variants)
 
 
+def test_joint_replay_preserves_every_builtin_control() -> None:
+    hook = make_rolling_confirmation_hook(PRESPECIFIED_VARIANTS[0])
+    for control in builtin_contenders():
+        with pytest.raises(ValueError, match="separate contender id"):
+            replay_joint_1m([], control, panel_name="TEST", rolling_confirmation=hook)
+
+
 def test_paired_evaluation_determinism_and_cost_sensitivities() -> None:
     sessions = _make_synthetic_sessions(30)
     scored = frozenset(s.date for s in sessions[10:])
@@ -516,7 +524,7 @@ def test_minimal_joint_hook_interface() -> None:
     pol = PRESPECIFIED_VARIANTS[0]
     hook = make_rolling_confirmation_hook(pol)
 
-    win_dec = hook(
+    win_dec = hook.evaluate(
         JointRollingHookContext(
             session=sess,
             decision_minute=60,
@@ -538,7 +546,7 @@ def test_minimal_joint_hook_interface() -> None:
         max_hold_minutes=149,
         tag="P2_MID_ETF",
     )
-    leg_dec = hook(
+    leg_dec = hook.evaluate(
         JointRollingHookContext(
             session=sess,
             decision_minute=61,
@@ -554,7 +562,7 @@ def test_minimal_joint_hook_interface() -> None:
     assert leg_dec.admitted is True
 
     # Exceeding turnover cap via override blocks cleanly.
-    cap_dec = hook(
+    cap_dec = hook.evaluate(
         JointRollingHookContext(
             session=sess,
             decision_minute=61,

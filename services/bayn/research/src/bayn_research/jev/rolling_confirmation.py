@@ -1,16 +1,4 @@
-"""Bounded causal counterfactual for cost-aware Rolling Xenon continuation confirmation.
-
-Tests whether selectively admitting confirmed rolling ``P2_MID`` legs (instead of retiring every
-rolling leg via ``L1_RETIRE_P2`` or admitting every raw rolling signal via ``B0_V59_LIVE``) adds
-durable cost-adjusted edge after explicit regulatory fees and 2/3/5 bp per-side sensitivities.
-
-Strictly causal & research-only:
-  - Uses only trailing complete bars at indices ``<= decision_minute`` (zero lookahead).
-  - Reuses the existing pure Xenon planner, risk/bracket checker, pricing helpers, and exit
-    settlement from ``bayn_research.jev.joint_v59_replay`` / ``xenon_unseen_regime``.
-  - Does NOT modify live TypeScript, ``joint_v59_replay.py``, policies, or capital authority.
-  - All CLI outputs stay outside the checkout (default ``/tmp/rolling-confirmation*``).
-"""
+"""Evaluate rolling Xenon continuation signals against the same execution and risk model as the controls."""
 
 from __future__ import annotations
 
@@ -18,11 +6,10 @@ import argparse
 import hashlib
 import json
 import math
-from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 import numpy as np
 
@@ -35,47 +22,29 @@ from bayn_research.jev.joint_v59_replay import (
     ESTIMATED_JEV_COST_PER_SESSION_USD,
     GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
     META_BY_SYM,
-    META_TICKER_CUTOFF_DATE,
-    MIN_ORDER_NOTIONAL_USD,
     REFERENCE_EQUITY_USD,
-    SHORT_COLLATERAL_RATIO,
     ContenderSpec,
     JointReplayResult,
-    JointTradeRecord,
-    _check_portfolio_and_bracket_risk,
+    JointRollingHookContext,
+    RollingConfirmationDecision,
+    RollingConfirmationHook,
     _daily_net_series,
-    _entry_limit_price,
-    _finalize_position_exit,
-    _stop_limit_price,
     replay_joint_1m,
     summarize_result,
 )
 from bayn_research.jev.rolling_xenon_economics import (
-    HFT_ENTRY_LIMIT_OFFSET_BPS,
     ROLLING_LOOKBACK_MINUTES,
     WARMUP_SESSIONS,
-    _bar_closes_volumes,
     _is_valid_minute_bar,
-    _validate_strictly_increasing_sessions,
     circular_block_bootstrap_ci,
-    is_rolling_xenon_minute,
     load_sip_1m_sessions_range,
     paired_block_sign_flip_p,
 )
 from bayn_research.jev.xenon_unseen_regime import (
-    DEFAULT_XENON_V2D_POLICY,
-    PRENOON_XENON_V2C_POLICY,
     XENON_CANDIDATE_SYMBOLS,
     XENON_SYMBOL_META,
-    XenonBarInput,
-    XenonIntradayCorePlanner,
-    XenonOpenPosition,
-    XenonPlannedEnterOrder,
-    XenonPlannedExitOrder,
     XenonSessionData,
-    XenonSessionStartInput,
     XenonSymbolMeta,
-    _compute_session_end,
     build_xenon_sessions_from_rth_bars,
     load_sip_1m_pre2026_sessions,
 )
@@ -98,42 +67,6 @@ DEFAULT_PANELS: tuple[str, ...] = (
 )
 
 BreadthMode = Literal["none", "spy_only", "spy_or_iwm", "spy_and_iwm"]
-
-JOINT_REPLAY_HOOK_INTERFACE_DOC = """Minimal hook integration into joint_v59_replay.replay_joint_1m (~10 lines):
-
-1. Add optional keyword-only parameter:
-       rolling_confirmation_hook: RollingConfirmationHook | None = None
-2. Track two per-session counters alongside `rolling_baskets`:
-       admitted_p2_legs = 0
-       admitted_p2_entry_notional_usd = 0.0
-3. At rolling window origin (`is_roll_window` check, before `planner.on_bar`):
-       if rolling_confirmation_hook is not None:
-           dec = rolling_confirmation_hook(JointRollingHookContext(
-               session=sess, decision_minute=m, origin_minute=m, order=None,
-               completed_p2_baskets=rolling_baskets,
-               admitted_p2_legs=admitted_p2_legs,
-               admitted_p2_entry_notional_usd=admitted_p2_entry_notional_usd,
-               benchmark_atr10_bps=q_atr,
-           ))
-           if not dec.admitted:
-               if is_scored and dec.rejection_reason:
-                   binding[f"rolling_confirm_{dec.rejection_reason}"] += 1
-               continue
-4. At `P2_ROLLING` grace-queue dispatch (after `sig_b` validation, before order submission):
-       if rolling_confirmation_hook is not None and slv == "P2_ROLLING":
-           dec = rolling_confirmation_hook(JointRollingHookContext(
-               session=sess, decision_minute=m, origin_minute=orig_m, order=o,
-               completed_p2_baskets=rolling_baskets,
-               admitted_p2_legs=admitted_p2_legs,
-               admitted_p2_entry_notional_usd=admitted_p2_entry_notional_usd,
-               benchmark_atr10_bps=q_atr,
-           ))
-           if not dec.admitted:
-               if is_scored and dec.rejection_reason:
-                   binding[f"rolling_confirm_{dec.rejection_reason}"] += 1
-               continue
-5. Increment `admitted_p2_legs += 1` and `admitted_p2_entry_notional_usd += sh * ent_px` after fill.
-"""
 
 
 @dataclass(frozen=True)
@@ -191,42 +124,6 @@ class RollingConfirmationObservation:
     grace_adverse_drift_bps: float | None
 
 
-@dataclass(frozen=True)
-class RollingConfirmationDecision:
-    """Deterministic admission and cost-aware score output."""
-
-    admitted: bool
-    rejection_reason: str | None
-    net_score_bps: float
-    expected_edge_bps: float
-    cost_hurdle_bps: float
-    required_abs_rq_bps: float | None
-    grace_persistence_ratio: float | None
-    is_grace: bool
-
-
-@dataclass(frozen=True)
-class JointRollingHookContext:
-    """Minimal context passed from a replay loop to a RollingConfirmationHook."""
-
-    session: XenonSessionData
-    decision_minute: int
-    origin_minute: int
-    order: XenonPlannedEnterOrder | None
-    completed_p2_baskets: int
-    admitted_p2_legs: int
-    admitted_p2_entry_notional_usd: float
-    benchmark_atr10_bps: float | None
-    planned_leg_notional_override_usd: float | None = None
-
-
-class RollingConfirmationHook(Protocol):
-    """Protocol for an optional rolling-confirmation admission hook in joint replay."""
-
-    def __call__(self, ctx: JointRollingHookContext) -> RollingConfirmationDecision: ...
-
-
-# Fixed prespecified variants (zero post-hoc threshold tuning).
 PASSTHROUGH_PARITY_POLICY = RollingConfirmationPolicy(
     variant_id="PARITY_B0_PASSTHROUGH",
     description="Passthrough parity control matching B0_V59_LIVE rolling behavior",
@@ -766,7 +663,7 @@ def make_rolling_confirmation_hook(policy: RollingConfirmationPolicy) -> Rolling
         )
         return score_rolling_continuation(obs, policy)
 
-    return _hook
+    return RollingConfirmationHook(_hook, None if policy.passthrough else policy.max_rolling_entry_notional_usd)
 
 
 # ---------------------------------------------------------------------------
@@ -783,515 +680,21 @@ def replay_rolling_confirmation_1m(
     equity_usd: float = REFERENCE_EQUITY_USD,
     meta_list: Sequence[XenonSymbolMeta] = XENON_SYMBOL_META,
 ) -> JointReplayResult:
-    """Strictly causal 1m replay applying ``policy`` to rolling ``P2_MID`` origins & grace legs.
-
-    Reuses ``XenonIntradayCorePlanner``, ``_check_portfolio_and_bracket_risk``, ``_entry_limit_price``,
-    ``_stop_limit_price``, and ``_finalize_position_exit`` directly with base exits and unchanged
-    v56/V7/#17765 risk controls (4x DTBP, 1.5x short collateral, post-stop cooldown, 1 order/min, grace=2).
-    """
-    _validate_strictly_increasing_sessions(sessions)
-    scored_set = scored_dates if scored_dates is not None else frozenset(s.date for s in sessions)
-    is_retire = (not policy.passthrough) and policy.max_p2_baskets == 0
-    pol = PRENOON_XENON_V2C_POLICY if is_retire else DEFAULT_XENON_V2D_POLICY
-    planner = XenonIntradayCorePlanner(pol)
-    hook = make_rolling_confirmation_hook(policy)
-    sym_names = [m.symbol for m in meta_list]
-    sym_idx = {s: i for i, s in enumerate(sym_names)}
-    q_idx = sym_idx.get("QQQ")
-    history_length = max(pol.atr_lookback_sessions, pol.dvol_lookback_sessions)
-    incomplete_through = -1
-
-    prev_day = None
-    trades: list[JointTradeRecord] = []
-    daily_gross: dict[str, float] = {}
-    daily_fees: dict[str, float] = {}
-    daily_turnover: dict[str, float] = {}
-    daily_trades: dict[str, int] = {}
-    daily_peak_gross: dict[str, float] = {}
-    daily_peak_risk: dict[str, float] = {}
-    daily_peak_bp: dict[str, float] = {}
-    binding: Counter[str] = Counter()
-    incomplete_sessions: list[str] = []
-    scored_order: list[str] = []
-    entry_attempts = 0
-    entry_fills = 0
-
-    for index, sess in enumerate(sessions):
-        is_scored = sess.date in scored_set
-        missing_candidate = any(
-            (not sess.bars_by_sym.get(sym)) and not (sym == "META" and sess.date < META_TICKER_CUTOFF_DATE)
-            for sym in sym_names
-        )
-        if missing_candidate:
-            incomplete_through = index + history_length
-        session_incomplete = index <= incomplete_through
-        if is_scored and session_incomplete:
-            binding["missing_candidate_session" if missing_candidate else "missing_candidate_history"] += 1
-
-        total_m = sess.total_minutes
-        flatten_m = max(1, total_m - pol.hard_flat_before_close_minutes)
-        phase_close = min(pol.p2_mid_exit_minute, flatten_m - 5)
-
-        planner.on_session_start(
-            XenonSessionStartInput(
-                date=sess.date,
-                equity_usd=equity_usd,
-                total_minutes=total_m,
-                flatten_before_close_minutes=pol.hard_flat_before_close_minutes,
-                symbols=meta_list,
-                has_prev_day=(prev_day is not None),
-                prev_day=prev_day,
-            )
-        )
-
-        grace_queue: list[dict[str, Any]] = []
-        open_pos: dict[str, dict[str, Any]] = {}
-        stopped_sides: set[tuple[str, str]] = set()
-        closed_rt_by_sym: dict[str, list[tuple[str, float]]] = defaultdict(list)
-        counted_p2_origins: set[int] = set()
-        rolling_baskets = 0
-        admitted_p2_legs = 0
-        admitted_p2_entry_notional = 0.0
-        realized_pnl_usd = 0.0
-        day_g = 0.0
-        day_f = 0.0
-        day_t = 0.0
-        peak_gross = 0.0
-        peak_risk = 0.0
-        peak_bp = 0.0
-        peak_equity = equity_usd
-        session_trades: list[JointTradeRecord] = []
-        atr_today = planner._atr10_bps(len(sym_names))
-        q_atr = atr_today[q_idx] if q_idx is not None else 240.0
-
-        o0 = [sess.bars_by_sym.get(s, {}).get(0).open if 0 in sess.bars_by_sym.get(s, {}) else None for s in sym_names]
-        c0 = [sess.bars_by_sym.get(s, {}).get(0).close if 0 in sess.bars_by_sym.get(s, {}) else None for s in sym_names]
-        val0 = [o is not None and c is not None for o, c in zip(o0, c0, strict=True)]
-
-        for m in range(total_m):
-            current_marks: dict[str, float] = {}
-            for s in open_pos:
-                bm = sess.bars_by_sym.get(s, {}).get(m)
-                if _is_valid_minute_bar(bm):
-                    current_marks[s] = bm.close
-
-            # 1. Process base inline exits on open positions.
-            for sym in list(open_pos.keys()):
-                pos = open_pos[sym]
-                if m < pos["entry_min"]:
-                    continue
-                b = sess.bars_by_sym.get(sym, {}).get(m)
-                if not _is_valid_minute_bar(b):
-                    session_incomplete = True
-                    if is_scored:
-                        binding["missing_active_position_bar"] += 1
-                    continue
-                side_s = 1.0 if pos["side"] == "LONG" else -1.0
-                active_stop = pos["stop"]
-                exit_px: float | None = None
-                exit_reason: str | None = None
-                if pos["pending_exit"] is not None:
-                    exit_px = b.open
-                    exit_reason = str(pos["pending_exit"])
-                elif side_s > 0 and b.low <= active_stop:
-                    exit_px = min(b.open, active_stop)
-                    exit_reason = "STOP"
-                elif side_s < 0 and b.high >= active_stop:
-                    exit_px = max(b.open, active_stop)
-                    exit_reason = "STOP"
-
-                if exit_px is None:
-                    if side_s * (b.close - pos["peak_close"]) > 0:
-                        pos["peak_close"] = b.close
-                    if side_s * (b.high if side_s > 0 else b.low) - side_s * pos["peak_high_fav"] > 0:
-                        pos["peak_high_fav"] = b.high if side_s > 0 else b.low
-                    if m >= pos["max_exit"] or m >= flatten_m:
-                        exit_px = b.close
-                        exit_reason = "TIME" if m < flatten_m else "FLATTEN"
-
-                if exit_px is not None and exit_reason is not None:
-                    g, fees, turn = _finalize_position_exit(
-                        sym=sym,
-                        pos=pos,
-                        exit_px=exit_px,
-                        exit_reason=exit_reason,
-                        exit_min=m,
-                        sess_date=sess.date,
-                        is_scored=is_scored,
-                        open_pos=open_pos,
-                        closed_rt_by_sym=closed_rt_by_sym,
-                        stopped_sides=stopped_sides,
-                        session_trades=session_trades,
-                    )
-                    realized_pnl_usd += g - fees
-                    day_g += g
-                    day_f += fees
-                    day_t += turn
-
-            # Update intraday equity peak & utilization metrics.
-            unreal = sum(
-                ((current_marks.get(s, p["entry_px"]) - p["entry_px"]) * (1.0 if p["side"] == "LONG" else -1.0))
-                * p["shares"]
-                for s, p in open_pos.items()
-            )
-            cur_eq = equity_usd + realized_pnl_usd + unreal
-            if cur_eq > peak_equity:
-                peak_equity = cur_eq
-            if open_pos:
-                g_now = sum(p["shares"] * current_marks.get(s, p["entry_px"]) for s, p in open_pos.items())
-                bp_now = sum(
-                    p["shares"]
-                    * current_marks.get(s, p["entry_px"])
-                    * (1.0 if p["side"] == "LONG" else SHORT_COLLATERAL_RATIO)
-                    for s, p in open_pos.items()
-                )
-                r_now = sum(
-                    max(
-                        0.0,
-                        (current_marks.get(s, p["entry_px"]) - p["stop_limit"])
-                        if p["side"] == "LONG"
-                        else (p["stop_limit"] - current_marks.get(s, p["entry_px"])),
-                    )
-                    * p["shares"]
-                    for s, p in open_pos.items()
-                )
-                peak_gross = max(peak_gross, g_now / equity_usd)
-                peak_bp = max(peak_bp, bp_now / equity_usd)
-                peak_risk = max(peak_risk, r_now / equity_usd * 10_000.0)
-
-            # 2. Phase-close exit latch (P2_MID).
-            if m == phase_close and open_pos:
-                for pos in open_pos.values():
-                    if pos["sleeve"] == "P2_ROLLING" and not pos["wh_extended"]:
-                        pos["pending_exit"] = "P2_EXIT"
-
-            # 3. Expire stale grace-queue items (>2 minutes past originating minute).
-            grace_queue = [item for item in grace_queue if m - item["origin_m"] <= MAX_GRACE_MINUTES]
-
-            # 4. Generate opening signals (unchanged from B0_V59_LIVE).
-            new_orders: list[tuple[XenonPlannedEnterOrder, str, int]] = []
-            if m in (0, 1, 29):
-                cm, vm, val_m = _bar_closes_volumes(sess, sym_names, m)
-                pos_list = [
-                    XenonOpenPosition(s, p["side"], p["shares"], cm[sym_idx[s]] or p["entry_px"])
-                    for s, p in open_pos.items()
-                ]
-                if m in (0, 1):
-                    planned = planner.on_bar(
-                        m,
-                        XenonBarInput(
-                            total_minutes=total_m,
-                            positions=pos_list,
-                            o0=o0,
-                            c0=c0,
-                            cm=cm,
-                            vm=vm,
-                            val0=val0,
-                            val_m=val_m,
-                        ),
-                    )
-                else:
-                    c029: list[list[float | None]] = []
-                    for s in sym_names:
-                        bmap = sess.bars_by_sym.get(s, {})
-                        prev_c: float | None = None
-                        row: list[float | None] = []
-                        for k in range(30):
-                            if k in bmap:
-                                prev_c = bmap[k].close
-                            row.append(prev_c)
-                        c029.append(row)
-                    planned = planner.on_bar(
-                        29,
-                        XenonBarInput(
-                            total_minutes=total_m,
-                            positions=pos_list,
-                            o0=o0,
-                            cm=cm,
-                            vm=vm,
-                            closes0to29=c029,
-                            val0=val0,
-                            val_m=val_m,
-                        ),
-                    )
-                for o in planned:
-                    if isinstance(o, XenonPlannedExitOrder):
-                        if o.symbol in open_pos:
-                            open_pos[o.symbol]["pending_exit"] = o.tag
-                    else:
-                        new_orders.append((o, "OPENING", m))
-
-            # Rolling P2_MID window check with confirmation hook.
-            if is_rolling_xenon_minute(m, total_m) and not open_pos and not grace_queue:
-                cm, vm, val_m = _bar_closes_volumes(sess, sym_names, m)
-                lb = m - ROLLING_LOOKBACK_MINUTES
-                if lb >= 0:
-                    c_lb, _v_lb, _val_lb = _bar_closes_volumes(sess, sym_names, lb)
-                    if is_retire:
-                        if is_scored:
-                            binding["rolling_gate_retire"] += 1
-                    else:
-                        win_dec = hook(
-                            JointRollingHookContext(
-                                session=sess,
-                                decision_minute=m,
-                                origin_minute=m,
-                                order=None,
-                                completed_p2_baskets=rolling_baskets,
-                                admitted_p2_legs=admitted_p2_legs,
-                                admitted_p2_entry_notional_usd=admitted_p2_entry_notional,
-                                benchmark_atr10_bps=q_atr,
-                            )
-                        )
-                        if not win_dec.admitted:
-                            if is_scored and win_dec.rejection_reason:
-                                binding[f"rolling_confirm_{win_dec.rejection_reason}"] += 1
-                        else:
-                            planner._p2_done = False
-                            tmp_pol = type(pol)(**{**pol.__dict__, "p2_mid_entry_minute": m})
-                            object.__setattr__(planner, "policy", tmp_pol)
-                            planned_p2 = planner.on_bar(
-                                m,
-                                XenonBarInput(
-                                    total_minutes=total_m,
-                                    positions=[],
-                                    cm=cm,
-                                    vm=vm,
-                                    c150=c_lb,
-                                    val_m=val_m,
-                                    val150=_val_lb,
-                                ),
-                            )
-                            object.__setattr__(planner, "policy", pol)
-                            for o in planned_p2:
-                                if isinstance(o, XenonPlannedEnterOrder):
-                                    new_orders.append((o, "P2_ROLLING", m))
-
-            if new_orders:
-                for o, slv, orig_m in new_orders:
-                    sig_bar = sess.bars_by_sym.get(o.symbol, {}).get(orig_m)
-                    orig_close = sig_bar.close if _is_valid_minute_bar(sig_bar) else None
-                    grace_queue.append({"order": o, "sleeve": slv, "origin_m": orig_m, "orig_close": orig_close})
-
-            if not grace_queue:
-                continue
-
-            # 5. Dispatch orders sequentially (1 order/min, grace=2).
-            submitted_this_min = 0
-            remaining_queue: list[dict[str, Any]] = []
-            for item in grace_queue:
-                o: XenonPlannedEnterOrder = item["order"]
-                slv: str = item["sleeve"]
-                orig_m: int = item["origin_m"]
-                orig_close: float | None = item["orig_close"]
-                if submitted_this_min >= 1:
-                    remaining_queue.append(item)
-                    continue
-                if o.symbol in open_pos:
-                    if is_scored:
-                        binding["symbol_open"] += 1
-                    continue
-                if m + 1 >= flatten_m:
-                    if is_scored:
-                        binding["near_flatten"] += 1
-                    continue
-                if (o.symbol, o.side) in stopped_sides:
-                    if is_scored:
-                        binding["stop_cooldown"] += 1
-                    continue
-
-                sig_b = sess.bars_by_sym.get(o.symbol, {}).get(m)
-                if not _is_valid_minute_bar(sig_b):
-                    if is_scored:
-                        binding["missing_signal_bar"] += 1
-                    session_incomplete = True
-                    continue
-
-                side_s = 1.0 if o.side == "LONG" else -1.0
-                if m > orig_m and orig_close is not None and orig_close > 0.0:
-                    adverse_drift_bps = side_s * (sig_b.close - orig_close) / orig_close * 10_000.0
-                    if adverse_drift_bps > GRACE_ANTI_CHASE_MAX_DRIFT_BPS:
-                        if is_scored:
-                            binding["grace_anti_chase"] += 1
-                        continue
-
-                limit_px = _entry_limit_price(sig_b.close, o.side, HFT_ENTRY_LIMIT_OFFSET_BPS)
-                requested = int(o.notional_usd // limit_px) if limit_px > 0.0 else 0
-                if requested < 1:
-                    if is_scored:
-                        binding["min_notional"] += 1
-                    continue
-
-                # Rolling confirmation hook + bounded rolling entry-notional cap.
-                if slv == "P2_ROLLING":
-                    override_notional: float | None = None
-                    if not policy.passthrough and policy.max_rolling_entry_notional_usd is not None:
-                        rem_budget = max(0.0, policy.max_rolling_entry_notional_usd - admitted_p2_entry_notional)
-                        if rem_budget >= MIN_ORDER_NOTIONAL_USD:
-                            override_notional = min(requested * limit_px, rem_budget)
-                    leg_dec = hook(
-                        JointRollingHookContext(
-                            session=sess,
-                            decision_minute=m,
-                            origin_minute=orig_m,
-                            order=o,
-                            completed_p2_baskets=rolling_baskets,
-                            admitted_p2_legs=admitted_p2_legs,
-                            admitted_p2_entry_notional_usd=admitted_p2_entry_notional,
-                            benchmark_atr10_bps=q_atr,
-                            planned_leg_notional_override_usd=override_notional,
-                        )
-                    )
-                    if not leg_dec.admitted:
-                        if is_scored and leg_dec.rejection_reason:
-                            binding[f"rolling_confirm_{leg_dec.rejection_reason}"] += 1
-                        continue
-                    if not policy.passthrough and policy.max_rolling_entry_notional_usd is not None:
-                        rem_budget = max(0.0, policy.max_rolling_entry_notional_usd - admitted_p2_entry_notional)
-                        if requested * limit_px > rem_budget + 1e-6:
-                            capped_turn = int(rem_budget // limit_px) if limit_px > 0.0 else 0
-                            if capped_turn < 1 or capped_turn * limit_px < MIN_ORDER_NOTIONAL_USD:
-                                if is_scored:
-                                    binding["rolling_confirm_P2_TURNOVER_CAP_REACHED"] += 1
-                                continue
-                            requested = capped_turn
-                            if is_scored:
-                                binding["clamped_rolling_turnover_cap"] += 1
-
-                stop_limit_px = _stop_limit_price(o.stop_price, o.side)
-                if (side_s > 0 and stop_limit_px >= limit_px) or (side_s < 0 and stop_limit_px <= limit_px):
-                    if is_scored:
-                        binding["invalid_bracket"] += 1
-                    continue
-
-                clamped_shares, risk_reason, next_g, next_r, next_bp = _check_portfolio_and_bracket_risk(
-                    order_sym=o.symbol,
-                    order_side=o.side,
-                    shares=requested,
-                    limit_px=limit_px,
-                    stop_limit_px=stop_limit_px,
-                    open_pos=open_pos,
-                    current_marks=current_marks,
-                    equity_usd=equity_usd,
-                    realized_pnl_usd=realized_pnl_usd,
-                    day_start_equity_usd=equity_usd,
-                    last_equity_usd=equity_usd,
-                    peak_equity_usd=peak_equity,
-                    risk_accounting_fix="current_17765",
-                    bp_multiplier=4.0,
-                )
-                if clamped_shares < 1:
-                    if is_scored and risk_reason:
-                        binding[risk_reason] += 1
-                    continue
-                if clamped_shares < requested and is_scored and risk_reason:
-                    binding[f"clamped_{risk_reason}"] += 1
-                requested = clamped_shares
-
-                submitted_this_min += 1
-                nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                if not _is_valid_minute_bar(nb):
-                    session_incomplete = True
-                    if is_scored:
-                        binding["missing_next_open"] += 1
-                    continue
-                if is_scored:
-                    entry_attempts += 1
-                if (side_s > 0 and nb.open > limit_px) or (side_s < 0 and nb.open < limit_px):
-                    if is_scored:
-                        binding["missed_limit_1m_open"] += 1
-                    continue
-                if is_scored:
-                    entry_fills += 1
-                sh = requested
-                ent_px = nb.open
-
-                if (side_s > 0 and ent_px <= o.stop_price) or (side_s < 0 and ent_px >= o.stop_price):
-                    if is_scored:
-                        binding["invalid_bracket"] += 1
-                    continue
-
-                max_ex = min(m + 1 + o.max_hold_minutes, phase_close if slv == "P2_ROLLING" else flatten_m)
-                open_pos[o.symbol] = {
-                    "tag": o.tag,
-                    "side": o.side,
-                    "sleeve": slv,
-                    "shares": sh,
-                    "entry_min": m + 1,
-                    "entry_exec_ms": 0,
-                    "sig_m": m,
-                    "entry_px": ent_px,
-                    "stop": o.stop_price,
-                    "stop_limit": stop_limit_px,
-                    "epl_stop": None,
-                    "peak_close": ent_px,
-                    "peak_high_fav": ent_px,
-                    "wh_extended": False,
-                    "max_exit": max_ex,
-                    "pending_exit": None,
-                    "spread_bps": None,
-                    "delay_drift_bps": None,
-                    "quote_filled": False,
-                }
-                peak_gross = max(peak_gross, next_g / equity_usd)
-                peak_bp = max(peak_bp, next_bp / equity_usd)
-                peak_risk = max(peak_risk, next_r / equity_usd * 10_000.0)
-                if slv == "P2_ROLLING":
-                    admitted_p2_legs += 1
-                    admitted_p2_entry_notional += sh * ent_px
-                    if orig_m not in counted_p2_origins:
-                        counted_p2_origins.add(orig_m)
-                        rolling_baskets += 1
-            grace_queue = remaining_queue
-
-        if open_pos:
-            session_incomplete = True
-            if is_scored:
-                binding["unclosed_eod"] += len(open_pos)
-
-        if session_incomplete and is_scored:
-            incomplete_sessions.append(sess.date)
-
-        if is_scored:
-            scored_order.append(sess.date)
-            if session_incomplete:
-                daily_gross[sess.date] = 0.0
-                daily_fees[sess.date] = 0.0
-                daily_turnover[sess.date] = 0.0
-                daily_trades[sess.date] = 0
-                daily_peak_gross[sess.date] = 0.0
-                daily_peak_risk[sess.date] = 0.0
-                daily_peak_bp[sess.date] = 0.0
-            else:
-                trades.extend(session_trades)
-                daily_gross[sess.date] = day_g
-                daily_fees[sess.date] = day_f
-                daily_turnover[sess.date] = day_t
-                daily_trades[sess.date] = len(session_trades)
-                daily_peak_gross[sess.date] = peak_gross
-                daily_peak_risk[sess.date] = peak_risk
-                daily_peak_bp[sess.date] = peak_bp
-
-        end_in, prev_day = _compute_session_end(sess, meta_list)
-        planner.on_session_end(end_in)
-
-    return JointReplayResult(
-        contender_id=policy.variant_id,
-        panel=panel_name,
-        dates=tuple(scored_order),
-        incomplete_sessions=tuple(incomplete_sessions),
-        daily_gross=daily_gross,
-        daily_fees=daily_fees,
-        daily_turnover=daily_turnover,
-        daily_trades=daily_trades,
-        daily_peak_gross_util=daily_peak_gross,
-        daily_peak_risk_util=daily_peak_risk,
-        daily_peak_bp_util=daily_peak_bp,
-        trades=tuple(trades),
-        binding_counts=dict(sorted(binding.items())),
-        entry_attempts=entry_attempts,
-        entry_fills=entry_fills,
-        unpriced_exits=0,
+    retire = not policy.passthrough and policy.max_p2_baskets == 0
+    spec = ContenderSpec(
+        id=policy.variant_id,
+        description=policy.description,
+        rolling_gate="retire_off" if retire else "current",
+        source="rolling_confirmation",
+    )
+    return replay_joint_1m(
+        sessions,
+        spec,
+        panel_name=panel_name,
+        scored_dates=scored_dates,
+        equity_usd=equity_usd,
+        meta_list=meta_list,
+        rolling_confirmation=None if retire else make_rolling_confirmation_hook(policy),
     )
 
 
@@ -1587,7 +990,6 @@ def run_study(
         "headlineCostBps": HEADLINE_COST_BPS,
         "sensitivityCostBps": list(SENSITIVITY_COST_BPS),
         "vaultDigests": digests,
-        "jointHookInterface": JOINT_REPLAY_HOOK_INTERFACE_DOC,
         "panels": panel_outputs,
     }
 
