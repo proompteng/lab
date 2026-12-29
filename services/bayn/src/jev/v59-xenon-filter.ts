@@ -1,6 +1,5 @@
 import { Result } from 'effect'
 
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   notionalMicrosToUsd,
@@ -30,6 +29,8 @@ import {
   type XenonOrderTag,
 } from './v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES, decodeV59JevResponse, type V59XenonJevRequest } from './v59-xenon-prompt'
+import { usesXenonVetoes } from './protocol-schema'
+import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -125,18 +126,38 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
   return a + b >= limit && c + d >= limit && middle < (a > b ? a : b) && middle < (c > d ? c : d)
 }
 
+export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
+
+export type V59XenonRollingConvictionFlags = {
+  readonly xenonRollingConvictionMode?: boolean
+}
+
+export type V59XenonProtocolAdmissionIdentity = {
+  readonly schemaVersion: string
+  readonly equityPolicyHash?: string
+}
+
+export const baseV59XenonAdmissionMode = (protocol: V59XenonProtocolAdmissionIdentity): V59XenonAdmissionMode =>
+  usesXenonVetoes(protocol) ? 'VETO_ONLY' : 'CONVICTION'
+
 export const resolveV59XenonAdmissionMode = (input: {
-  readonly baseAdmission: 'VETO_ONLY' | 'CONVICTION'
+  readonly baseAdmission?: V59XenonAdmissionMode
   readonly tag: XenonOrderTag
-  readonly featureFlags?: BaynFeatureFlags
-}): 'VETO_ONLY' | 'CONVICTION' =>
-  input.featureFlags?.xenonRollingConvictionMode === true && input.tag.startsWith('P2_MID')
+  readonly protocol?: V59XenonProtocolAdmissionIdentity
+  readonly featureFlags?: V59XenonRollingConvictionFlags
+}): V59XenonAdmissionMode => {
+  const baseAdmission =
+    input.baseAdmission ?? (input.protocol !== undefined ? baseV59XenonAdmissionMode(input.protocol) : 'CONVICTION')
+  const rollingAllowed = input.protocol === undefined || isPaperRollingXenonProtocol(input.protocol)
+  return rollingAllowed && input.featureFlags?.xenonRollingConvictionMode === true && input.tag.startsWith('P2_MID')
     ? 'CONVICTION'
-    : input.baseAdmission
+    : baseAdmission
+}
 
 export const evaluateV59XenonJevFilter = (input: {
-  readonly admission?: 'VETO_ONLY' | 'CONVICTION'
-  readonly featureFlags?: BaynFeatureFlags
+  readonly admission?: V59XenonAdmissionMode
+  readonly protocol?: V59XenonProtocolAdmissionIdentity
+  readonly featureFlags?: V59XenonRollingConvictionFlags
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
@@ -265,7 +286,8 @@ export const evaluateV59XenonJevFilter = (input: {
     return reject('REGIME_EXHAUSTION')
   }
   const effectiveAdmission = resolveV59XenonAdmissionMode({
-    baseAdmission: input.admission ?? 'CONVICTION',
+    ...(input.admission === undefined ? {} : { baseAdmission: input.admission }),
+    ...(input.protocol === undefined ? {} : { protocol: input.protocol }),
     tag: input.tag,
     ...(input.featureFlags === undefined ? {} : { featureFlags: input.featureFlags }),
   })

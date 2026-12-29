@@ -1,7 +1,7 @@
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result } from 'effect'
 import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
-import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { usesReconciledXenonBaskets } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
@@ -81,7 +81,6 @@ export const selectFundedXenonBasket = (
       if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
     }
     const reconciled = usesReconciledXenonBaskets(observation.protocol)
-    const admission = usesXenonVetoes(observation.protocol) ? 'VETO_ONLY' : 'CONVICTION'
     const decisionsBySymbol: Record<string, BasketLegDecision> = {}
     // A leg excluded by the planner before inference has no Jev verdict to reject.
     const orders = reconciled
@@ -113,13 +112,13 @@ export const selectFundedXenonBasket = (
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({
-        admission,
+        protocol: observation.protocol,
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol,
         tag,
         side: order.side,
-        ...(paperRollingFlags === undefined ? {} : { featureFlags: paperRollingFlags }),
+        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
       })
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
