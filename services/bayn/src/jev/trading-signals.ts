@@ -94,7 +94,7 @@ import {
   type PreparedJevBatchCandidate,
   type PreparedJevBatchPlan,
 } from './batch'
-import { prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
+import { decodeJevEvaluationRequest, prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import {
   isOwnedJevObservation,
   reproduceDecodedJevCandidateObservation,
@@ -1530,11 +1530,14 @@ export const reproduceJevRequestFromObservation = (
   )
 
 export const reproduceJevRequestFromVerifiedObservation = (
-  request: JevEvaluationRequest,
+  inputRequest: JevEvaluationRequest,
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
+    const request = isV60PaperXenonProtocol(observation.protocol)
+      ? yield* decodeJevEvaluationRequest(inputRequest)
+      : inputRequest
     if (
       request.cycleId !== observation.cycleId ||
       request.authorityGenerationHash !== observation.authorityGenerationHash ||
@@ -1880,7 +1883,7 @@ export interface PreparedJevBatch {
 // on a retry. Keep their original binding private to the in-memory preparation.
 const preparedBatchInputs = createInternalSlot<string | null>('bayn.jev.preparedBatch')
 
-export const isPreparedJevBatch = (batch: PreparedJevBatch) => preparedBatchInputs.has(batch)
+export const isPreparedJevBatch = (batch: unknown): batch is PreparedJevBatch => preparedBatchInputs.has(batch)
 
 const signalInputsHash = (options?: JevTradingSignalOptions) =>
   canonicalHashV1Result(pickJevTradingSignalOptions(options) ?? {}).pipe(

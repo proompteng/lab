@@ -1,15 +1,24 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, type Schema } from 'effect'
+
+import { canonicalHashV1Result } from '../hash'
 
 import { freezeEvidence } from '../immutable-evidence'
 import { prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
+import { JevCandidatePlanStatus } from './batch'
+import { makeJevDispatch } from './evaluation'
+import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
+import { prepareClaimedEntry } from './entry-inference'
+import { reproduceJevRequestFromObservation, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import {
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
+  prepareObservedBatchRequests,
   withObservedWebullBar,
   xenonTestSession,
 } from './xenon-observed.test-support'
+import { captureXenonWire, xenonDispatches } from './xenon-wire.test-support'
 import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
 const populated = () =>
@@ -28,6 +37,11 @@ const populated = () =>
 const expectRejected = (input: EntryInferenceInput, label: string) => {
   expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(input)), label).toBe(true)
   expect(Result.isFailure(prepareEntryInferenceInput(input)), label).toBe(true)
+}
+
+const record = (value: Schema.Json | undefined) => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Expected an object')
+  return value as Record<string, Schema.Json>
 }
 
 describe('observed V60 entry evidence', () => {
@@ -87,10 +101,10 @@ describe('observed V60 entry evidence', () => {
     const { input } = entryInput
     expect(Result.isSuccess(prepareEntryInferenceInput(structuredClone(input)))).toBe(true)
     const state = input.numericalState
-    const candidate = state['candidate'] as Record<string, unknown>
-    const window = candidate['priceWindow'] as Record<string, unknown>
+    const candidate = record(state['candidate'])
+    const window = record(candidate['priceWindow'])
     expect(window['observedBarCount']).toBe(28)
-    const prices = (patch: Record<string, unknown>) => ({ priceWindow: { ...window, ...patch } })
+    const prices = (patch: Record<string, Schema.Json>) => ({ priceWindow: { ...window, ...patch } })
     for (const patch of [
       prices({ observedBarCount: 30, missingMinuteAt: [] }),
       prices({ missingMinuteAt: [xenonTestSession.at(162), xenonTestSession.at(163)] }),
@@ -102,9 +116,9 @@ describe('observed V60 entry evidence', () => {
       { quote: null },
     ]) {
       const changed = { ...input, numericalState: { ...state, candidate: { ...candidate, ...patch } } }
-      expectRejected(changed as EntryInferenceInput, JSON.stringify(patch))
+      expectRejected(changed, JSON.stringify(patch))
     }
-    const session = state['session'] as Record<string, string>
+    const session = record(state['session'])
     for (const observedAt of [xenonTestSession.at(180), xenonTestSession.at(182, 1000)]) {
       expectRejected({ ...input, numericalState: { ...state, session: { ...session, observedAt } } }, observedAt)
     }
@@ -122,5 +136,97 @@ describe('observed V60 entry evidence', () => {
       const bars = [first!, { ...last!, minuteBeforeWindowEnd }]
       expectRejected({ ...input, chartSource: { ...input.chartSource, bars } }, String(minuteBeforeWindowEnd))
     }
+  })
+})
+
+const evaluationFixture = () => {
+  const fixture = populated()
+  const { plan } = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
+  const amd = plan.candidates.find((entry) => entry.symbol === 'AMD')
+  if (amd?.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected an admitted AMD request')
+  return { fixture, plan, request: amd.request }
+}
+
+const reseal = ({ requestId: _, ...rest }: JevEvaluationRequest) => {
+  const material = { ...rest, requestHash: Result.getOrThrow(canonicalHashV1Result(rest.request)) }
+  return { ...material, requestId: Result.getOrThrow(canonicalHashV1Result(material)) }
+}
+
+describe('observed V60 evaluation and replay', () => {
+  test('stops substituted or copied dispatches before the first HTTP request', async () => {
+    const { prepared } = prepareObservedBatchRequests(populated(), { featureFlags: OBSERVED_ON_FLAGS })
+    const other = prepareObservedBatchRequests(makeObservedEntryFixture({ minute: 45 }), {
+      featureFlags: OBSERVED_ON_FLAGS,
+    }).prepared
+    const substituted = xenonDispatches(prepared)
+    substituted[0] = xenonDispatches(other)[0]!
+    const copied = xenonDispatches(prepared)
+    copied[0] = { ...copied[0]! }
+    for (const dispatches of [substituted, copied]) {
+      const { bodies, outcome } = await captureXenonWire(prepared, dispatches)
+      expect(bodies).toHaveLength(0)
+      expect(Result.isFailure(outcome)).toBe(true)
+    }
+  })
+
+  test('dispatch and single-request reproduction verify the supplied payload and identity, not just the claimed hash', () => {
+    const { fixture, request } = evaluationFixture()
+    const claimedAt = request.observedAt
+    const replay = (candidate: JevEvaluationRequest) =>
+      reproduceJevRequestFromObservation(candidate, fixture.observation.payload, { featureFlags: OBSERVED_ON_FLAGS })
+    expect(Result.isSuccess(replay(structuredClone(request)))).toBe(true)
+    expect(Result.isSuccess(makeJevDispatch({ request: structuredClone(request), claimedAt }))).toBe(true)
+    const changed = structuredClone(request)
+    record(record(changed.request.numericalState['candidate'])['latestTrade'])['size'] = 20
+    for (const candidate of [changed, { ...request, requestId: '0'.repeat(64) }]) {
+      expect(Result.isFailure(makeJevDispatch({ request: candidate, claimedAt }))).toBe(true)
+      expect(Result.isFailure(replay(candidate))).toBe(true)
+    }
+  })
+
+  test('does not refresh the original observation by moving a valid envelope and claim together', () => {
+    const { request } = evaluationFixture()
+    const shift = (at: string) => new Date(Date.parse(at) + 1).toISOString()
+    const observedAt = shift(request.observedAt)
+    const expiresAt = shift(request.expiresAt)
+    const changed = reseal({ ...request, observedAt, expiresAt })
+    expect(Result.isFailure(decodeJevEvaluationRequest(changed))).toBe(true)
+    expect(
+      Result.isFailure(
+        prepareClaimedEntry({
+          requestId: changed.requestId,
+          input: changed.request,
+          claimedAt: observedAt,
+          observedAt,
+          expiresAt,
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('replays cold batches from the original observation even after coordinated edits and rehashing', () => {
+    const { fixture, plan, request } = evaluationFixture()
+    const options = { featureFlags: OBSERVED_ON_FLAGS }
+    const observation = structuredClone(fixture.observation.payload)
+    expect(Result.isSuccess(reproduceJevTradingSignalBatchEvidence(observation, structuredClone(plan), options))).toBe(
+      true,
+    )
+    const changed = structuredClone(request)
+    const state = changed.request.numericalState
+    const tape = record(record(record(state['xenonCandidate'])['featureInputs'])['tapeContext'])
+    const trade = record(record(state['candidate'])['latestTrade'])
+    expect(tape['latestPrintVsQuote']).toBe('INSIDE_SPREAD')
+    trade['price'] = 102
+    tape['latestPrintVsQuote'] = 'ABOVE_ASK'
+    const forged = reseal(changed)
+    expect(Result.isSuccess(decodeJevEvaluationRequest(forged))).toBe(true)
+    expect(Result.isFailure(reproduceJevRequestFromObservation(forged, observation, options))).toBe(true)
+    const { batchId: _, ...rest } = plan
+    const material = {
+      ...rest,
+      candidates: plan.candidates.map((entry) => (entry.symbol === 'AMD' ? { ...entry, request: forged } : entry)),
+    }
+    const rehashed = { ...material, batchId: Result.getOrThrow(canonicalHashV1Result(material)) }
+    expect(Result.isFailure(reproduceJevTradingSignalBatchEvidence(observation, rehashed, options))).toBe(true)
   })
 })
