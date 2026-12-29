@@ -195,6 +195,9 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 type AgentChatProps = {
   user: TengriUser
   workspaceName: string
+  workspaceUid: string
+  dirtyEditor?: boolean
+  operationActive?: boolean
   desktopId: string
   side?: boolean
   onOpenCode?: (path: string) => void
@@ -217,6 +220,9 @@ export function AgentChat(props: AgentChatProps) {
 function AgentChatView({
   user,
   workspaceName,
+  workspaceUid,
+  dirtyEditor = false,
+  operationActive = false,
   active,
   agentId,
   desktopId,
@@ -235,18 +241,6 @@ function AgentChatView({
   const previewAddress = useRef<HTMLInputElement>(null)
   const previewId = useId()
   const [account, setAccount] = useState<TengriCodexAccount | null>(null)
-  const settings = useTengriSettings({
-    user,
-    workspaceName,
-    account,
-    agentId,
-    active: active && !side,
-    onPreview(target) {
-      setDrawerOpen(false)
-      preview.open(target)
-      requestAnimationFrame(() => document.getElementById(previewId)?.focus({ preventScroll: true }))
-    },
-  })
   const [login, setLogin] = useState<TengriCodexLogin | null>(null)
   const [models, setModels] = useState<TengriCodexModel[] | null>(null)
   const [modelError, setModelError] = useState('')
@@ -285,6 +279,7 @@ function AgentChatView({
     new Map(),
   )
   const [prompt, setPrompt] = useState('')
+  const [pageDraft, setPageDraft] = useState<boolean>()
   const [images, setImages] = useState<DraftImage[]>([])
   const imagesRef = useRef<DraftImage[]>([])
   const [selectedElement, setSelectedElement] = useState<PreviewElement>()
@@ -337,8 +332,6 @@ function AgentChatView({
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
-  const compactDrawerOpen = !settings.panel && Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
-  const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
   const accountRefreshGeneration = useRef(0)
   const initialLoginCheck = useRef<AbortController | null>(null)
   const completedTurns = useRef(new Set<string>())
@@ -400,6 +393,37 @@ function AgentChatView({
   const responseStarted = Boolean(activeTurnId || runPhase === 'running')
   const readingImages = images.some((image) => image.input === null)
   const canChangeConversation = !readingImages
+  function draftInChat(text: string) {
+    showChat()
+    setDrawerOpen(false)
+    if (preview.mode !== 'closed') preview.setMode(preview.compact ? 'chat' : 'split')
+    appendSuggestion(text)
+  }
+  const settings = useTengriSettings({
+    user,
+    workspaceName,
+    workspaceUid,
+    account,
+    agentId,
+    active: active && !side,
+    localWork: {
+      dirtyEditor,
+      operationActive,
+      pageDraft,
+      chatActive: responsePending || submitting || workspaceRuns.some((candidate) => !codexRunIsTerminal(candidate)),
+      chatDraft: Boolean(
+        prompt || images.length || selectedElement || recoverableDrafts.length || draftsRef.current.size,
+      ),
+    },
+    onDraft: draftInChat,
+    onPreview(target) {
+      setDrawerOpen(false)
+      preview.open(target)
+      requestAnimationFrame(() => document.getElementById(previewId)?.focus({ preventScroll: true }))
+    },
+  })
+  const compactDrawerOpen = !settings.panel && Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
+  const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
   useEffect(() => {
     if (!archivedThread || readingImages) return
     if (threadIdRef.current === archivedThread) newConversation()
@@ -2691,12 +2715,8 @@ function AgentChatView({
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
             user={user}
-            onDraftReview={(text) => {
-              showChat()
-              setDrawerOpen(false)
-              preview.setMode(preview.compact ? 'chat' : 'split')
-              appendSuggestion(text)
-            }}
+            onDraftReview={draftInChat}
+            onPageDirty={setPageDraft}
             onSettings={settings.open}
             changes={fileChanges}
             onOpenCode={onOpenCode}
@@ -2719,6 +2739,7 @@ function AgentChatView({
               <AgentChat
                 user={user}
                 workspaceName={workspaceName}
+                workspaceUid={workspaceUid}
                 side
                 onPreview={preview.open}
                 active={focused}
