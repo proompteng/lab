@@ -850,7 +850,28 @@ export const selectJevEntryCandidates = (
           ? { graceMinutes: 2 as const }
           : yield* resolveXenonV59LiveSignalOptions(observation)
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
+      const isLiveF1Plan =
+        options?.legacyXenonPlan !== true &&
+        plan.fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('F1_'))
+      const plannedF1DirNotionalMicros = isLiveF1Plan
+        ? (yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })).fullOriginatingOrders.reduce(
+            (sum, order) =>
+              order.action === 'ENTER' && order.tag.startsWith('F1_') && order.tag !== 'F1_MEGA_HEDGE'
+                ? sum + order.notionalMicros
+                : sum,
+            0n,
+          )
+        : undefined
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+      const basketOptions =
+        options?.v59P2ConcentrationPolicy === undefined && plannedF1DirNotionalMicros === undefined
+          ? undefined
+          : {
+              ...(options?.v59P2ConcentrationPolicy === undefined
+                ? {}
+                : { p2ConcentrationPolicy: options.v59P2ConcentrationPolicy }),
+              ...(plannedF1DirNotionalMicros === undefined ? {} : { plannedF1DirNotionalMicros }),
+            }
       return yield* selectFundedXenonBasket(
         observation,
         capacity,
@@ -864,9 +885,7 @@ export const selectJevEntryCandidates = (
             rawResponse: inf.jev.inference.response,
           }
         },
-        options?.v59P2ConcentrationPolicy === undefined
-          ? undefined
-          : { p2ConcentrationPolicy: options.v59P2ConcentrationPolicy },
+        basketOptions,
       )
     }
     if (xenon) {

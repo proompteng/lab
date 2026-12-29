@@ -2460,4 +2460,70 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     const forgedPlan = { ...forgedMaterial, batchId: Result.getOrThrow(canonicalHashV1Result(forgedMaterial)) }
     expect(Result.isFailure(reproduceJevTradingSignalBatch(serializedObs, forgedPlan))).toBe(true)
   })
+
+  test('P2 regression: scales live F1 hedge against the unfiltered directional total when substitutes are exhausted', async () => {
+    const full = makeV59Fixture({ minute: 1, trending: true, shortAllowed: true, barVolume: 5_000 })
+    const fullPlan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(full.owned.verified, { graceMinutes: 2 }))
+    const fullEnters = fullPlan.fullOriginatingOrders.filter((o) => o.action === 'ENTER')
+    const fullHedge = fullEnters.find((o) => o.tag === 'F1_MEGA_HEDGE')!
+    const fullDirMicros = fullEnters
+      .filter((o) => o.tag.startsWith('F1_') && o.tag !== 'F1_MEGA_HEDGE')
+      .reduce((sum, o) => sum + o.notionalMicros, 0n)
+
+    // Leave only NVDA eligible on the directional side by widening every other semi and both ETFs.
+    const wide = { bidPrice: 95, askPrice: 105 }
+    const restricted = makeV59Fixture({
+      minute: 1,
+      trending: true,
+      shortAllowed: true,
+      barVolume: 5_000,
+      quoteOverrides: {
+        INTC: wide,
+        SMH: wide,
+        AVGO: wide,
+        AMD: wide,
+        MU: wide,
+        MRVL: wide,
+        COHR: wide,
+        QQQ: wide,
+        IWM: wide,
+      },
+    })
+    const run = await runV59BatchWithStubClient(restricted, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const requested = run.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+      .sort()
+    expect(requested).toEqual(['AAPL', 'NVDA'])
+
+    const decided = Result.getOrThrow(
+      decideJevEntry({
+        observation: restricted.observation.payload,
+        batchPlan: run.plan,
+        batchResult: run.batchResult,
+        decidedAt: run.decidedAt,
+      }),
+    )
+    expect(decided.selectedSymbols).toEqual(['AAPL'])
+    const nvdaOrder = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(restricted.owned.verified, {
+        graceMinutes: 2,
+        eligibleCandidate: (sym) => sym === 'AAPL' || sym === 'NVDA',
+      }),
+    )
+      .fullOriginatingOrders.filter((o) => o.action === 'ENTER')
+      .find((o) => o.symbol === 'NVDA')!
+    const aaplPlan = decided.exitPolicy.plans['AAPL']!
+    const entryPriceMicros = BigInt(
+      'minimumEntryPriceMicros' in aaplPlan.levels
+        ? aaplPlan.levels.minimumEntryPriceMicros
+        : aaplPlan.levels.maximumEntryPriceMicros,
+    )
+    const expectedHedgeNotionalMicros = (fullHedge.notionalMicros * nvdaOrder.notionalMicros) / fullDirMicros
+    const maxAllowedShares = expectedHedgeNotionalMicros / entryPriceMicros
+    const actualShares = BigInt(aaplPlan.maximumQuantityAtoms) / 1_000_000_000n
+    // Hedge shares MUST reflect the proportionally scaled notional (~1/3), NOT the full unscaled F1 hedge.
+    expect(actualShares).toBeLessThanOrEqual(maxAllowedShares + 1n)
+    expect(actualShares).toBeLessThan(fullHedge.notionalMicros / entryPriceMicros / 2n)
+  })
 })
