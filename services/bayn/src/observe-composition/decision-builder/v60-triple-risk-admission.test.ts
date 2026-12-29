@@ -22,7 +22,12 @@ import {
 } from '../../feature-flags/catalog'
 import { BaynFeatureFlagsLive, BaynFeatureFlagsService } from '../../feature-flags/service'
 import type { FliptFetch } from '../../feature-flags/client'
-import { JevBatchStore, type JevBatchEvidence } from '../../jev/batch-evaluation'
+import {
+  JevBatchStore,
+  retainJevBatchPreparation,
+  retainedJevBatchPreparation,
+  type JevBatchEvidence,
+} from '../../jev/batch-evaluation'
 import { JevClientLive } from '../../jev/client'
 import { entryInferenceFixtureLayer } from '../../jev/entry-inference.test-support'
 import { JevEvaluationStore, makeJevDispatch } from '../../jev/evaluation'
@@ -388,14 +393,17 @@ const runAdmissionPipeline = async (options: PipelineRunOptions) => {
         const dispatches = batch.plan.candidates
           .filter((candidate) => candidate.status === 'REQUESTED')
           .map((candidate) => Result.getOrThrow(makeJevDispatch({ request: candidate.request, claimedAt })))
-        const evidence: JevBatchEvidence = { plan: batch.plan, result: null }
+        const evidence = retainJevBatchPreparation({ plan: batch.plan, result: null }, batch)
         storedBatches.set(batch.plan.batchId, evidence)
         return { ...evidence, dispatches, admissionKind: 'ClaimedForLocalEvaluation' as const }
       }),
     finish: () => Effect.die('unexpected finish'),
     complete: (plan, _obs, result) =>
       Effect.sync(() => {
-        const evidence: JevBatchEvidence = { plan, result }
+        const started = storedBatches.get(plan.batchId)
+        const prepared = started && retainedJevBatchPreparation(started)
+        if (!prepared) throw new Error('Expected the admitted batch')
+        const evidence = retainJevBatchPreparation({ plan, result }, prepared)
         storedBatches.set(plan.batchId, evidence)
         return evidence
       }),
@@ -810,7 +818,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     verifyColdReplay(run.document, fixture.protocol)
   })
 
-  test('resumed batch with Flipt flip between admission (true) and resume (false) produces consistent 1x decision passing cold replay', async () => {
+  test('retained and restored batches allow a sizing change but reject a different signal plan before pricing', async () => {
     const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
     const policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
@@ -835,8 +843,9 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     expect(pass1.compiled.featureFlags?.xenonTripleRisk).toBe(true)
     expect(plannedShares(pass1.document)).toBeGreaterThan(baseline1x)
     expect(pass1.storedBatches.size).toBe(1)
-    const [savedBatchId, savedEvidence] = [...pass1.storedBatches.entries()][0]!
-    expect(savedEvidence.result).not.toBeNull()
+    const [savedBatchId, retained] = [...pass1.storedBatches.entries()][0]!
+    expect(retained.result).not.toBeNull()
+    expect(retainedJevBatchPreparation(retained)).toBeDefined()
     const targetObs =
       pass1.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7'
         ? pass1.document.strategyDecision.evidence.observation
@@ -844,14 +853,23 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     expect(targetObs).toBeDefined()
     const restored = Result.getOrThrow(restoreJevObservation(JSON.parse(JSON.stringify(targetObs))))
 
-    // Pass 2: resume same completed batch after remote Flipt flipped to false (cold cacheTtlMs=0)
-    const resumeAtMs = Date.parse(savedEvidence.result!.completedAt) + 1
-    const resumed = Result.getOrThrow(
-      await runAdmissionPipeline({
+    const resumeAtMs = Date.parse(retained.result!.completedAt) + 1
+    let pricingReads = 0
+    const resume = (savedEvidence: JevBatchEvidence, observedRanking: boolean) =>
+      runAdmissionPipeline({
         fixture,
         policy,
         startAtMs: resumeAtMs,
-        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false).transport),
+        featureFlagsLayer: BaynFeatureFlagsLive(
+          fliptConfig,
+          makeControlledFliptTransport(false, observedRanking).transport,
+        ),
+        onJevRequest: () => {
+          throw new Error('Resume must not request another answer')
+        },
+        onPricingSnapshot: () => {
+          pricingReads++
+        },
         resumeBatch: {
           batchStore: {
             read: (batchId) => Effect.succeed(batchId === savedBatchId ? savedEvidence : null),
@@ -872,15 +890,22 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
             },
           },
         },
-      }),
-    )
-    expect(resumed.compiled.featureFlags?.xenonTripleRisk).toBe(false)
-    if (resumed.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(resumed.document.strategyDecision.featureFlags).toBeUndefined()
+      })
+    for (const saved of [structuredClone(retained), retained]) {
+      const resumed = Result.getOrThrow(await resume(saved, false))
+      expect(resumed.compiled.featureFlags?.xenonTripleRisk).toBe(false)
+      if (resumed.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+        expect(resumed.document.strategyDecision.featureFlags).toBeUndefined()
+      }
+      expect(resumed.document.dispatchable).toBe(true)
+      expect(plannedShares(resumed.document)).toBe(baseline1x)
+      verifyColdReplay(resumed.document, fixture.protocol)
+
+      const priorReads = pricingReads
+      const changedPlan = await resume(saved, true)
+      expect(Result.isFailure(changedPlan)).toBe(true)
+      expect(pricingReads).toBe(priorReads)
     }
-    expect(resumed.document.dispatchable).toBe(true)
-    expect(plannedShares(resumed.document)).toBe(baseline1x)
-    verifyColdReplay(resumed.document, fixture.protocol)
   })
 
   test('xenonObservedRanking is clamped on v59/V7, bound as minimal 2-field v3 on v60/V8, and fails closed on Flipt faults', async () => {

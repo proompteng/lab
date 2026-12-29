@@ -58,6 +58,7 @@ import {
   jevTradeAnchoredQuoteExclusion,
   pickJevTradingSignalOptions,
   reproduceDecodedJevTradingSignalBatchEvidence,
+  reproducePreparedJevTradingSignalBatchEvidence,
   reproduceJevTradingSignalBatchEvidence,
   resolveXenonV59LiveSignalOptions,
   signalPriceMicros,
@@ -359,11 +360,7 @@ export const reproduceDecisionEvidence = (
             evidence.batchPlan,
             pickJevTradingSignalOptions(options),
           )
-        : {
-            observation: prepared.batch.source.verified,
-            plan: prepared.batch.plan,
-            preparedPlan: prepared.batch.preparedPlan,
-          }
+        : yield* reproducePreparedJevTradingSignalBatchEvidence(prepared.batch, options)
     return yield* finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion)
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
@@ -905,6 +902,18 @@ export const selectJevEntryCandidates = (
           )
         : undefined
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+      // The sealed batch can exclude a planned side after candidate selection
+      // (for example, a stop cooldown). There is no answer for that leg.
+      const requestedPlan = isV60PaperXenonProtocol(observation.protocol)
+        ? {
+            ...plan,
+            featureContexts: plan.featureContexts.filter(({ order }) =>
+              requests.some(
+                (request) => request.symbol === order.symbol && request.status === JevCandidatePlanStatus.Requested,
+              ),
+            ),
+          }
+        : plan
       const basketOptions =
         plannedF1DirNotionalMicros === undefined && options?.featureFlags === undefined
           ? undefined
@@ -915,7 +924,7 @@ export const selectJevEntryCandidates = (
       return yield* selectFundedXenonBasket(
         observation,
         capacity,
-        plan,
+        requestedPlan,
         (symbol) => {
           const inf = inferenceBySymbol.get(symbol)
           if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED')
