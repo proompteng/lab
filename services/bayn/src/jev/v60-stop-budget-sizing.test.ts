@@ -1,30 +1,18 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Result } from 'effect'
-import { TestClock } from 'effect/testing'
+import { Result } from 'effect'
 
 import { OrderSide as BrokerOrderSide, OrderStatus as BrokerOrderStatus } from '../broker/alpaca/model'
-import { BrokerEnvironment } from '../broker/identity'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
-import { CycleState } from '../cycle/model'
-import { makeInitialCycle } from '../cycle/store/decisions'
-import { DecisionConstruction } from '../decision-construction'
-import { Authority, KillState, OrderStatus, OrderType, RiskOutcome } from '../execution/contracts'
-import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
+import { OrderStatus, OrderType, RiskOutcome } from '../execution/contracts'
 import { heldBracketRisk } from '../execution/mutation-authority/bracket-risk'
-import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
-import { defaultBaynFeatureFlags, resolveBaynFeatureFlagsOverride, type BaynFeatureFlags } from '../feature-flags'
+import { defaultBaynFeatureFlags } from '../feature-flags'
 import { canonicalHashV1Result } from '../hash'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { regularEquitySessions } from '../market-hours'
-import { buildCompiledCycleDecision } from '../observe-composition/decision-builder'
 import { quantityScale } from '../quantity'
-import type { ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { normalizeSnapshot } from '../reconciliation/broker-normalization'
 import { normalizationFixture } from '../reconciliation/broker-normalization.test-support'
-import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
-import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
-import { makeJevStrategyRuntime } from '../strategy'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import {
@@ -32,12 +20,11 @@ import {
   usdToMicros,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
-import { provenance } from '../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
+import { JevCandidateResultStatus } from './batch'
 import { decideJevEntry } from './decision'
 import { entryCapacity } from './entry-capacity'
-import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
+import { JevOutcome } from './evidence'
 import { jevExitLimitValue } from './liquidation-economics'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
@@ -49,21 +36,22 @@ import {
   candidateJevProtocolV60Identity,
 } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
-import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import { shortCoverCostMicros } from './short-entry'
-import { prepareJevTradingSignalBatch } from './trading-signals'
 import { v60PortfolioRiskPolicy } from './v47-equity-policy'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
-import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { fundXenonEntry, type FundedXenonEntry } from './xenon-orders'
 import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from './xenon-signals'
 
-const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000'
-const PAPER_ACCOUNT_BP_MICROS = '372021120000'
-const TRIPLE_RISK_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
+import {
+  PAPER_ACCOUNT_EQUITY_MICROS,
+  PAPER_ACCOUNT_BP_MICROS,
+  TRIPLE_RISK_FLAGS,
+  buildBatchResultForFixture,
+  buildAndDecodeExecutionDoc,
+} from './xenon-risk.test-support'
 
 const PER_ORDER_1X_MICROS = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 70n) / 10_000n // 651_036_960n
 const PER_ORDER_3X_MICROS = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 210n) / 10_000n // 1_953_110_880n
@@ -401,97 +389,10 @@ const makeFixture = (options?: StopBudgetFixtureOptions) => {
     snapshot,
     draft,
     observation,
+    owned: Result.getOrThrow(ownJevObservation(observation.payload)),
     protectionGroups: normalizedHeld?.protectionGroups,
     makePricingSnapshot,
   }
-}
-
-const buildBatch = async (fixture: ReturnType<typeof makeFixture>, featureFlags?: BaynFeatureFlags) => {
-  const startedMs = Date.parse(fixture.observedAt) + 50
-  const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
-  const owned = Result.getOrThrow(ownJevObservation(fixture.observation.payload))
-  const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(
-      owned,
-      expiresAt,
-      JevBatchPlanVersion.V8,
-      featureFlags === undefined ? undefined : { featureFlags },
-    ),
-  )
-  const plan = prepared.plan
-  const candidates = await Effect.runPromise(
-    Effect.gen(function* () {
-      const out = []
-      for (const candidate of plan.candidates) {
-        if (candidate.status === JevCandidatePlanStatus.Excluded) {
-          out.push({ status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol })
-          continue
-        }
-        const req = candidate.request
-        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
-        const v59Req = built.jevRequest as V59XenonJevRequest
-        const response = makeV59Response(v59Req)
-        const handoffMaterial = {
-          schemaVersion: 'bayn.entry-handoff.v6' as const,
-          requestId: req.requestId,
-          inputHash: req.requestHash,
-          visualRequestHash: built.chartHash,
-          recordedAt: new Date(startedMs + 20).toISOString(),
-          disposition: { status: 'READY' as const, jevRequest: v59Req, jevRequestHash: built.jevRequestHash },
-        }
-        const handoff = { ...handoffMaterial, handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)) }
-        const jev = {
-          status: 'RECEIVED' as const,
-          inference: {
-            requestHash: built.jevRequestHash,
-            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
-            startedAt: new Date(startedMs + 30).toISOString(),
-            completedAt: new Date(startedMs + 130).toISOString(),
-            response,
-          },
-        }
-        const receipt = Result.getOrThrow(
-          makeJevEvaluationReceipt(req, {
-            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-            requestId: req.requestId,
-            startedAt: new Date(startedMs + 10).toISOString(),
-            completedAt: new Date(startedMs + 150).toISOString(),
-            outcome: {
-              status: JevOutcome.Completed,
-              completion: { handoff, completedAt: new Date(startedMs + 140).toISOString(), jev },
-            },
-          }),
-        )
-        const resolution = Result.getOrThrow(
-          makeJevResolution(req, receipt, {
-            schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-            requestId: req.requestId,
-            status: JevResolutionStatus.Recorded,
-            receiptHash: receipt.receiptHash,
-          }),
-        )
-        out.push({
-          status: JevCandidateResultStatus.Resolved as const,
-          symbol: candidate.symbol,
-          requestId: req.requestId,
-          receipt,
-          resolution,
-        })
-      }
-      return out
-    }).pipe(Effect.provide(TestClock.layer())),
-  )
-  const completedAt = new Date(startedMs + 200).toISOString()
-  const decidedAt = new Date(startedMs + 210).toISOString()
-  const batchResult = Result.getOrThrow(
-    makeJevBatchResult(plan, {
-      schemaVersion: 'bayn.jev-batch-result.v1',
-      batchId: plan.batchId,
-      completedAt,
-      candidates,
-    }),
-  )
-  return { prepared, plan, batchResult, decidedAt }
 }
 
 const makeManualOrder = (input: {
@@ -579,73 +480,6 @@ const fundingObs = (fixture: ReturnType<typeof makeFixture>) => ({
     ? {}
     : { equityShortEligibility: fixture.observation.payload.equityShortEligibility }),
 })
-
-const buildExecDoc = async (
-  fixture: ReturnType<typeof makeFixture>,
-  compiled: Result.Result.Success<ReturnType<typeof compileJevEntry>>,
-) => {
-  const { draft, portfolio, protocol, calendar, sessionDate } = fixture
-  const { brokerState } = portfolio
-  const { account } = brokerState
-  const strategy = makeJevStrategyRuntime(protocol, provenance)
-  const policy = Result.getOrThrow(strategyExecutionRiskPolicy(account.accountId, strategy, BrokerEnvironment.Sandbox))
-  const evaluatedAt = new Date(Date.parse(compiled.decision.decidedAt) + 50).toISOString()
-  const authority = {
-    schemaVersion: legacyAuthorityStateSchemaVersion,
-    generationHash: compiled.decision.evidence.observation.authorityGenerationHash,
-    maximum: Authority.Execution,
-    effective: Authority.Execution,
-    kill: KillState.Clear,
-    version: 1,
-    updatedAt: evaluatedAt,
-  }
-  const reconciliation: ReconciliationPassResult = {
-    brokerState,
-    ...(fixture.protectionGroups === undefined ? {} : { protectionGroups: fixture.protectionGroups }),
-    report: {
-      reconciliation: brokerState.reconciliation,
-      metrics: {
-        brokerPollAgeMs: 0,
-        oldestUnknownMutationAgeMs: 0,
-        cashDifferenceMicros: '0',
-        positionDifferenceMicros: '0',
-        equityDifferenceMicros: '0',
-        accountingExact: true,
-        discrepancyCount: 0,
-      },
-    },
-    riskContext: {
-      tradingDate: sessionDate,
-      authority,
-      authorityObservedAt: evaluatedAt,
-      unknownMutationCount: 0,
-      dailyTradedNotionalMicros: '0',
-      dayStartEquityMicros: account.equityMicros,
-      peakEquityMicros: account.equityMicros,
-    },
-  }
-  const decision = await Effect.runPromise(
-    buildCompiledCycleDecision(
-      {
-        authorityGenerationHash: authority.generationHash,
-        cycle: { ...makeInitialCycle(draft, account.observedAt), state: CycleState.Active },
-        executionModel: protocol.executionModel,
-        policy,
-        reconcile: Effect.succeed(reconciliation),
-        strategy,
-      },
-      { authorityRequirement: Authority.Execution, documentMode: Authority.Execution },
-      { ...compiled, signalDate: sessionDate },
-      { schemaVersion: 'bayn.observe-decision-facts.v2', calendar: { value: calendar }, reconciliation, evaluatedAt },
-    ).pipe(
-      Effect.provideService(DecisionConstruction, {
-        observe: constructObserveShadowDecision,
-        execution: constructExecutionDecision,
-      }),
-    ),
-  )
-  return Result.getOrThrow(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(decision))))
-}
 
 describe('V60 executable stop-limit risk budget and held risk accounting', () => {
   test('enforces exact maximal per-order budget (210bp 3x & 70bp 1x) on ETF nominal riskCap LONG and SHORT without widening stops', () => {
@@ -1073,7 +907,7 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
     )
     expect(plan.featureContexts.length).toBe(3)
 
-    const batch = await buildBatch(flatFixture, defaultBaynFeatureFlags)
+    const batch = await buildBatchResultForFixture(flatFixture, defaultBaynFeatureFlags)
     const bySymbol = new Map(
       batch.batchResult.candidates.flatMap((c) => {
         if (c.status !== JevCandidateResultStatus.Resolved) return []
@@ -1257,7 +1091,7 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
         { ...firstCtx!, order: inflatedFirst },
       ],
     }
-    const batch = await buildBatch(fixture, TRIPLE_RISK_FLAGS)
+    const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
     const bySymbol = new Map(
       batch.batchResult.candidates.flatMap((c) => {
         if (c.status !== JevCandidateResultStatus.Resolved) return []
@@ -1378,7 +1212,7 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
         decliningP2: side === 'SHORT',
         barVolume: 100_000,
       })
-      const batch = await buildBatch(fixture, TRIPLE_RISK_FLAGS)
+      const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
       const target = Result.getOrThrow(
         decideJevEntry(
           {
@@ -1407,7 +1241,7 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
       const compiled = Result.getOrThrow(
         compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: TRIPLE_RISK_FLAGS }),
       )
-      const doc = await buildExecDoc(fixture, compiled)
+      const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
       expect(doc.dispatchable).toBe(true)
       expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
 

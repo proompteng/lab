@@ -377,7 +377,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
 }
 
 export const buildBatchResultForFixture = async (
-  fixture: ReturnType<typeof makeScaleFixture>,
+  fixture: Pick<ReturnType<typeof makeScaleFixture>, 'observedAt' | 'protocol' | 'owned'>,
   featureFlags: BaynFeatureFlags = defaultBaynFeatureFlags,
   vetoSymbols: ReadonlySet<string> = new Set(),
 ) => {
@@ -473,7 +473,10 @@ export const buildBatchResultForFixture = async (
 }
 
 export const buildAndDecodeExecutionDoc = async (
-  fixture: ReturnType<typeof makeScaleFixture>,
+  fixture: Pick<
+    ReturnType<typeof makeScaleFixture>,
+    'draft' | 'portfolio' | 'protocol' | 'calendar' | 'sessionDate' | 'protectionGroups'
+  >,
   compiled: Result.Result.Success<ReturnType<typeof compileJevEntry>>,
   peakEquityMicros = fixture.portfolio.brokerState.account.equityMicros,
   dayStartEquityMicros = fixture.portfolio.brokerState.account.equityMicros,
