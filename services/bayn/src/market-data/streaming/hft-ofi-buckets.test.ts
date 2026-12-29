@@ -515,6 +515,23 @@ describe('hft-ofi-buckets', () => {
     expect(flow.tradeBuckets.map((t) => t.uptickVolumeAtoms)).toEqual(['12'])
   })
 
+  test('a late non-final tick blocks its own bucket but not the next independent delta across a gap', () => {
+    const late = { availableAtMs: BASE_MS + 15_001 }
+    let state = emptyHftOfiProjection()
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 0, 100n, 101n, 10n, 10n, late))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 0, 102n, 10n, late))
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 1_000, 100n, 101n, 12n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 1_000, 100n, 7n))
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 10_000, 100n, 101n, 15n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 10_000, 101n, 3n))
+    const flow = readHftOfiSymbolBuckets(state, 'NVDA', isoAt(15_000))
+    expect(flow.quoteBuckets.map((q) => [q.bucketStartAt, q.cksOfiAtoms])).toEqual([[isoAt(10_000), '3']])
+    expect(flow.tradeBuckets.map((t) => [t.bucketStartAt, t.uptickVolumeAtoms])).toEqual([[isoAt(10_000), '3']])
+    const later = readHftOfiSymbolBuckets(state, 'NVDA', isoAt(15_001))
+    expect(later.quoteBuckets.map((q) => q.cksOfiAtoms)).toEqual(['2', '3'])
+    expect(later.tradeBuckets.map((t) => t.downtickVolumeAtoms)).toEqual(['7', '0'])
+  })
+
   test('reproduces #17488 NVDA unanimous-adverse veto end-to-end from raw ticks with exact scale invariance', () => {
     for (const scale of [1n, quantityScale]) {
       let state = emptyHftOfiProjection()

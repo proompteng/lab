@@ -112,6 +112,9 @@ test('owned order flow cannot be changed through a bucket reference or copied to
 })
 
 test('a future ingestion hidden by compaction cannot supply the next quote delta or trade sign', () => {
+  const onTime = entrySnapshot()
   const snapshot = entrySnapshot('2026-09-04T13:32:01.000000001Z')
+  expect(snapshot.manifest.snapshotId).toBe(onTime.manifest.snapshotId)
+  expect(trailing5sTradeBucketsForSnapshot(snapshot)).toEqual(trailing5sTradeBucketsForSnapshot(onTime))
   expect(hftOfiBucketsForSnapshot(snapshot)).toBeUndefined()
 })
