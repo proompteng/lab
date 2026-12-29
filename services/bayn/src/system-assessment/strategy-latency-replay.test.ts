@@ -15,10 +15,7 @@ import {
   decodeJevProtocol,
   defaultJevProtocolDocument,
 } from '../jev/protocol'
-import {
-  makeV7PaperExecutionRiskPolicy,
-  makeV8PaperExecutionRiskPolicy,
-} from '../execution/risk-policy'
+import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { IsoDateSchema, strictParseOptions } from '../schemas'
 import { makeOwnedIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
 import { makeFlatAlphaPortfolio, makeTestTrailingBaseline } from '../strategy/intraday-alpha/test-support'
@@ -32,11 +29,7 @@ import {
   testHash,
   withRegistrationCommitments,
 } from './fixtures.test-support'
-import {
-  bindLatencyReplayInput,
-  latencyReplayExecutionModelHash,
-  latencyReplayPolicyMaterial,
-} from './latency-replay'
+import { bindLatencyReplayInput, latencyReplayExecutionModelHash, latencyReplayPolicyMaterial } from './latency-replay'
 import { registeredAllocationMicros } from './policy'
 import { StrategyBoundSystemSourceCutSchema } from './source-cut'
 import { emptySourceCutFixture } from './source-cut.test-support'
@@ -357,7 +350,10 @@ describe('registered native strategy latency replay binding', () => {
     }
 
     // bindStrategyLatencyReplayInput: Jev v60 accepts V8 and rejects V7; Alpha on v60 rejects V8.
-    const makeV60Bound = (engine: ResearchStrategyEngine.Jev | ResearchStrategyEngine.IntradayAlpha, riskPolicy: typeof v8 | typeof v7) => {
+    const makeV60Bound = (
+      engine: ResearchStrategyEngine.Jev | ResearchStrategyEngine.IntradayAlpha,
+      riskPolicy: typeof v8 | typeof v7,
+    ) => {
       const calendar = ['2026-09-04', '2026-09-08'].map((date) => ({
         date: Schema.decodeUnknownSync(IsoDateSchema)(date),
         open: '09:30',
@@ -485,11 +481,7 @@ describe('registered native strategy latency replay binding', () => {
           models: { jev: jevModel },
           inputDefinition: configuration.protocol.inputDefinition,
           costs: Result.getOrThrow(
-            registeredStrategyReplayInferenceTariff(
-              candidate.inferenceRateCard,
-              interval,
-              candidate.strategyBinding,
-            ),
+            registeredStrategyReplayInferenceTariff(candidate.inferenceRateCard, interval, candidate.strategyBinding),
           ),
           recording,
           recordingHash: testHash(recording),

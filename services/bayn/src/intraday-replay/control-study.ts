@@ -945,8 +945,8 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
     const descriptor = jevProtocolDescriptor(prepared.protocol)
     const envelope = descriptor?.executionRiskEnvelope ?? 'standard'
     const sourceRisk = yield* policyHash === undefined &&
-      envelope === 'standard' &&
-      descriptor?.capabilities.xenon !== true
+    envelope === 'standard' &&
+    descriptor?.capabilities.xenon !== true
       ? makeExecutionRiskPolicy(identity.accountId, equityMarketProfile.universe, input.riskEnvironment)
       : strategyExecutionRiskPolicy(
           input.riskPolicy?.accountId ?? identity.accountId,

@@ -816,8 +816,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     const totalDir3x = dirs3x.reduce((s, o) => s + (o.action === 'ENTER' ? o.notionalMicros : 0n), 0n)
     const remainingDir3x = totalDir3x - (vetoedDir.action === 'ENTER' ? vetoedDir.notionalMicros : 0n)
     const expectedHedge3x = (hedge3x.notionalMicros * remainingDir3x) / totalDir3x
-    const expectedClippedHedge3x =
-      (expectedHedge3x * 278_717_000_000n) / (expectedHedge3x + remainingDir3x)
+    const expectedClippedHedge3x = (expectedHedge3x * 278_717_000_000n) / (expectedHedge3x + remainingDir3x)
     expect(hedgeNotional).toBeLessThan(expectedHedge3x)
     expect(hedgeNotional).toBeGreaterThan(expectedClippedHedge3x - hedgeEntryMicros * 2n)
     expect(hedgeNotional).toBeLessThanOrEqual(expectedClippedHedge3x + hedgeEntryMicros * 2n)
@@ -840,9 +839,7 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(target3xTwoVeto.selectedSymbols).toEqual([hedge3x.symbol])
     const hedge2Plan = target3xTwoVeto.exitPolicy.plans[hedge3x.symbol]!
     const hedge2Notional = (BigInt(hedge2Plan.maximumQuantityAtoms) / quantityScale) * hedgeEntryMicros
-    const remainingDir2 = dirs3x
-      .slice(2)
-      .reduce((s, o) => s + (o.action === 'ENTER' ? o.notionalMicros : 0n), 0n)
+    const remainingDir2 = dirs3x.slice(2).reduce((s, o) => s + (o.action === 'ENTER' ? o.notionalMicros : 0n), 0n)
     const expectedHedge2 = (hedge3x.notionalMicros * remainingDir2) / totalDir3x
     expect(hedge2Notional).toBeGreaterThan(expectedHedge2 - hedgeEntryMicros * 2n)
     expect(hedge2Notional).toBeLessThanOrEqual(expectedHedge2 + hedgeEntryMicros * 2n)
@@ -910,7 +907,12 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     expect(plannedLeg2Shares).toBe(529n)
 
     // When 2 other directional legs are vetoed, the single remaining directional leg fits unclipped at 1076n shares.
-    const otherTwoDirs = new Set(dirs3x.filter((o) => o.symbol !== leg2Sym).slice(0, 2).map((o) => o.symbol))
+    const otherTwoDirs = new Set(
+      dirs3x
+        .filter((o) => o.symbol !== leg2Sym)
+        .slice(0, 2)
+        .map((o) => o.symbol),
+    )
     const batch2Affordable = await buildBatchResultForFixture(fixture2, 3, otherTwoDirs)
     const target2Affordable = Result.getOrThrow(
       decideJevEntry(

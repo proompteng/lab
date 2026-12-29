@@ -29,11 +29,7 @@ import { makeJevStrategyRuntime } from './strategy'
 import type { Policy } from './risk'
 import { config as baseConfig } from './testing/runtime-fixtures'
 import { controlBindingFixture } from './intraday-replay/control-binding.test-support'
-import {
-  controlOpeningUsage,
-  resolveControlOpeningRuntime,
-  runControlOpeningCommand,
-} from './control-opening-command'
+import { controlOpeningUsage, resolveControlOpeningRuntime, runControlOpeningCommand } from './control-opening-command'
 
 const validHash = 'a'.repeat(64)
 
@@ -258,9 +254,9 @@ test('resolveControlOpeningRuntime binds risk policy from the actual strategy pr
     v7,
   )
   const v59BadV8 = makeOpeningApplicationFixture(candidateJevProtocolV59Document, BrokerEnvironment.Sandbox, v8)
-  expect((await Effect.runPromiseExit(resolveControlOpeningRuntime(v59BadV8.application, v59BadV8.configured)))._tag).toBe(
-    'Failure',
-  )
+  expect(
+    (await Effect.runPromiseExit(resolveControlOpeningRuntime(v59BadV8.application, v59BadV8.configured)))._tag,
+  ).toBe('Failure')
   const v59LiveApp: ApplicationPlan = {
     ...v59Ok.application,
     config: {

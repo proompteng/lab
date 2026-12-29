@@ -8,11 +8,7 @@ import {
   makeV8PaperExecutionRiskPolicy,
 } from '../execution/risk-policy'
 import { canonicalHashV1Result, sha256 } from '../hash'
-import {
-  candidateJevProtocolV59Document,
-  candidateJevProtocolV60Document,
-  jevBehaviorHash,
-} from '../jev/protocol'
+import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
 import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
 import { validateBacktestSourceReceipt } from './source'
 import { prepareControlStudy } from './control-study'

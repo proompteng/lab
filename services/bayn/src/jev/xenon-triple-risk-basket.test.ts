@@ -271,7 +271,9 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   })
   const rawQuotes = raw.quotes.map((quote) => {
     const px =
-      flatWithDrift !== undefined ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2)) : quotePriceUsd
+      flatWithDrift !== undefined
+        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
+        : quotePriceUsd
     return {
       ...quote,
       bidPrice: Number((px - 0.02).toFixed(2)),
@@ -282,7 +284,9 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   })
   const rawTrades = raw.trades.map((trade) => {
     const px =
-      flatWithDrift !== undefined ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2)) : quotePriceUsd
+      flatWithDrift !== undefined
+        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
+        : quotePriceUsd
     return { ...trade, price: px }
   })
   const { snapshot } = streamingFixtureFromRaw(
@@ -309,7 +313,9 @@ const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     )
     const endMs = Date.parse(pricingQuery.rangeEndAt)
     const px =
-      flatWithDrift !== undefined ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2)) : quotePriceUsd
+      flatWithDrift !== undefined
+        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
+        : quotePriceUsd
     const quotes = symbols.map((symbol) => {
       const quote = snapshot.latestQuotes[symbol]!
       const eventAt = new Date(endMs).toISOString()
@@ -548,7 +554,11 @@ const executeBasketSequentially = async (input: {
   readonly maxLegs: number
   readonly vetoSymbols?: ReadonlySet<string>
   readonly featureFlags?: BaynFeatureFlags
-  readonly onAfterLeg?: (legIndex: number, executed: ExecutedLeg, state: { equityMicros: bigint; bpMicros: bigint }) => {
+  readonly onAfterLeg?: (
+    legIndex: number,
+    executed: ExecutedLeg,
+    state: { equityMicros: bigint; bpMicros: bigint },
+  ) => {
     equityMicros: bigint
     bpMicros: bigint
   }
@@ -673,7 +683,9 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(totalGross).toBeGreaterThan(V8_MAX_GROSS_AND_NET_MICROS - 5_000_000_000n)
 
     const actualHedge = executed.find((l) => l.symbol === plannedHedge.symbol)!
-    const actualTotalDir = executed.filter((l) => l.symbol !== plannedHedge.symbol).reduce((s, l) => s + l.notionalMicros, 0n)
+    const actualTotalDir = executed
+      .filter((l) => l.symbol !== plannedHedge.symbol)
+      .reduce((s, l) => s + l.notionalMicros, 0n)
     const actualHedgeRatio = Number(actualHedge.notionalMicros) / Number(actualTotalDir)
     expect(ratioDiff(actualHedgeRatio, plannedHedgeRatio)).toBeLessThan(0.01)
   })
@@ -707,7 +719,9 @@ describe('Xenon v60 3x proportional basket funding', () => {
     const actualTotal = totalGross
     for (const leg of executed) {
       const p = planned.find((o) => o.symbol === leg.symbol)!
-      expect(ratioDiff(Number(leg.notionalMicros) / Number(actualTotal), Number(p.notionalMicros) / Number(plannedTotal))).toBeLessThan(0.01)
+      expect(
+        ratioDiff(Number(leg.notionalMicros) / Number(actualTotal), Number(p.notionalMicros) / Number(plannedTotal)),
+      ).toBeLessThan(0.01)
     }
   })
 
@@ -885,7 +899,8 @@ describe('Xenon v60 3x proportional basket funding', () => {
     const actualHedge = executed.find((l) => l.symbol === hedge.symbol)!
     const actualDirs = executed.filter((l) => l.symbol !== hedge.symbol)
     const actualDirTotal = actualDirs.reduce((s, l) => s + l.notionalMicros, 0n)
-    const expectedPostVetoHedgeRatio = Number((hedge.notionalMicros * remainingDirMicros) / totalDirMicros) / Number(remainingDirMicros)
+    const expectedPostVetoHedgeRatio =
+      Number((hedge.notionalMicros * remainingDirMicros) / totalDirMicros) / Number(remainingDirMicros)
     const actualHedgeRatio = Number(actualHedge.notionalMicros) / Number(actualDirTotal)
     expect(ratioDiff(actualHedgeRatio, expectedPostVetoHedgeRatio)).toBeLessThan(0.01)
 

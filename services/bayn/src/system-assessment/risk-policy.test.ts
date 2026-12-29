@@ -68,7 +68,9 @@ test('qualification admits exact V8 paper policy only on v60 Candidate and rejec
     ),
   )
 
-  const v60WithCandidateRisk = (riskPolicy: typeof v8CandidateRisk | typeof v7CandidateRisk | typeof v6CandidateRisk | typeof v4LiveCandidateRisk) => ({
+  const v60WithCandidateRisk = (
+    riskPolicy: typeof v8CandidateRisk | typeof v7CandidateRisk | typeof v6CandidateRisk | typeof v4LiveCandidateRisk,
+  ) => ({
     ...v60Registration,
     policies: v60Registration.policies.map((policy) =>
       policy.policy === JevResearchPolicy.Candidate
@@ -171,7 +173,9 @@ test('qualification admits exact V8 paper policy only on v60 Candidate and rejec
   )
   const v59Candidate = v59Registration.policies.find((policy) => policy.policy === JevResearchPolicy.Candidate)
   if (v59Candidate === undefined) throw new Error('Missing v59 Candidate policy')
-  const v59WithCandidate = (riskPolicy: typeof v8CandidateRisk | typeof v7CandidateRisk | typeof v4LiveCandidateRisk) => ({
+  const v59WithCandidate = (
+    riskPolicy: typeof v8CandidateRisk | typeof v7CandidateRisk | typeof v4LiveCandidateRisk,
+  ) => ({
     ...v59Registration,
     policies: v59Registration.policies.map((policy) =>
       policy.policy === JevResearchPolicy.Candidate

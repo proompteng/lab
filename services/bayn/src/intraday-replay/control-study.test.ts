@@ -1116,9 +1116,7 @@ test('prepareControlStudy binds v60 strictly to V8 Sandbox and rejects V7, Live,
   // Negatives: v60 rejects V7 and Live; legacy v50 rejects V8.
   expect(Result.isFailure(prepareControlStudy({ ...v60Input, riskPolicy: v7 }, base.receipt))).toBe(true)
   expect(
-    Result.isFailure(
-      prepareControlStudy({ ...v60Input, riskEnvironment: BrokerEnvironment.Live }, base.receipt),
-    ),
+    Result.isFailure(prepareControlStudy({ ...v60Input, riskEnvironment: BrokerEnvironment.Live }, base.receipt)),
   ).toBe(true)
   expect(
     Result.isFailure(
@@ -1127,10 +1125,7 @@ test('prepareControlStudy binds v60 strictly to V8 Sandbox and rejects V7, Live,
   ).toBe(true)
   expect(
     Result.isFailure(
-      prepareControlStudy(
-        { ...base.input, riskEnvironment: BrokerEnvironment.Sandbox, riskPolicy: v8 },
-        base.receipt,
-      ),
+      prepareControlStudy({ ...base.input, riskEnvironment: BrokerEnvironment.Sandbox, riskPolicy: v8 }, base.receipt),
     ),
   ).toBe(true)
 })

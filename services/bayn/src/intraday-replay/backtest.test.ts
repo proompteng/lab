@@ -1699,9 +1699,9 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
   expect(preparedV60V11.openingRisk?.riskPolicyHash).toBe(
     testHash({ ...v8, accountId: preparedV60V11.identity.accountId }),
   )
-  expect(
-    Result.isFailure(prepareWithCapture({ ...v60V11, retainedOpeningRisk: openingRiskFor(v7) }, receipt)),
-  ).toBe(true)
+  expect(Result.isFailure(prepareWithCapture({ ...v60V11, retainedOpeningRisk: openingRiskFor(v7) }, receipt))).toBe(
+    true,
+  )
 
   // v13 active v60 strategyBinding prepareBacktest accepts V8 and rejects V7.
   const v60Binding = Result.getOrThrow(
@@ -1725,9 +1725,9 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
   expect(preparedV60V13.openingRisk?.riskPolicyHash).toBe(
     testHash({ ...v8, accountId: preparedV60V13.identity.accountId }),
   )
-  expect(
-    Result.isFailure(prepareWithCapture({ ...v60V13, retainedOpeningRisk: openingRiskFor(v7) }, receipt)),
-  ).toBe(true)
+  expect(Result.isFailure(prepareWithCapture({ ...v60V13, retainedOpeningRisk: openingRiskFor(v7) }, receipt))).toBe(
+    true,
+  )
 
   // reproduceRegisteredJevBacktest: v60 admits V8 and rejects V7; v59 admits V7 and rejects V8.
   const decodedV60V11 = Schema.decodeUnknownSync(BacktestInputV11Schema)(v60V11)
@@ -1757,12 +1757,12 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
     build: v59Build,
     retainedOpeningRisk: openingRiskFor(v8),
   })
-  expect(
-    Result.isSuccess(reproduceRegisteredJevBacktest(v59V11V7, receipt, candidateJevProtocolV59Document)),
-  ).toBe(true)
-  expect(
-    Result.isFailure(reproduceRegisteredJevBacktest(v59V11V8, receipt, candidateJevProtocolV59Document)),
-  ).toBe(true)
+  expect(Result.isSuccess(reproduceRegisteredJevBacktest(v59V11V7, receipt, candidateJevProtocolV59Document))).toBe(
+    true,
+  )
+  expect(Result.isFailure(reproduceRegisteredJevBacktest(v59V11V8, receipt, candidateJevProtocolV59Document))).toBe(
+    true,
+  )
 
   // Legacy v50 rejects V8; unqualified v59 and v49 passed to prepareBacktest still fail.
   expect(
