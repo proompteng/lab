@@ -60,7 +60,10 @@ import {
 } from './reconciliation/broker-history'
 import { decideAccountBaseline } from './reconciliation/broker-normalization'
 import { normalizeTimestamp } from './reconciliation/broker-reconciler-model'
-import { reconciliationObservationCut } from './reconciliation/broker-reconciler-program'
+import {
+  reconciliationLastEquityMicros,
+  reconciliationObservationCut,
+} from './reconciliation/broker-reconciler-program'
 import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -944,7 +947,10 @@ describe('execution reconciliation loop', () => {
           }
       const fresh = emptyRead()
       const stable = {
-        account: { value: account, evidence: evidence('projected-account') },
+        account: {
+          value: { ...account, lastEquityMicros: '1234567890' },
+          evidence: evidence('projected-account'),
+        },
         positions: { value: [], evidence: evidence('projected-positions') },
         history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
       }
@@ -971,6 +977,7 @@ describe('execution reconciliation loop', () => {
       const result = await Effect.runPromise(provide(read, store))
       expect(completions).toBe(accountingExact ? 1 : 0)
       expect(reconciliationObservationCut(result)).toBe(cut)
+      expect(reconciliationLastEquityMicros(result)).toBe('1234567890')
       expect(Result.isSuccess(canonicalHashV1Result(result))).toBe(true)
     },
   )

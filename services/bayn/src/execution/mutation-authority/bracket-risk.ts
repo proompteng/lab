@@ -2,22 +2,19 @@ import { Result } from 'effect'
 import type { Order, Position } from '../../broker/alpaca/model'
 import {
   alpacaOrderSideToContract,
-  alpacaOrderStatusToContract,
   alpacaOrderTypeToContract,
+  isAlpacaActiveRawOrderStatus,
   isAlpacaHeldOrderStatus,
 } from '../../broker/alpaca/wire-adapters'
 import { quantityScale } from '../../quantity'
 import { absolute, divideUp } from '../../risk/account-protection'
-import { OrderSide, OrderStatus, OrderType, type NativeProtection, type Intent } from '../contracts'
+import { OrderSide, OrderType, type NativeProtection, type Intent } from '../contracts'
 import { ocoOrderGroupKey } from './order-pricing'
 import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 
 const remaining = (order: Order) =>
   order.quantityAtoms === undefined ? 0n : BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
-const working = (order: Order) => {
-  const status = alpacaOrderStatusToContract(order.status)
-  return status === OrderStatus.New || status === OrderStatus.PartiallyFilled
-}
+const working = (order: Order) => isAlpacaActiveRawOrderStatus(order.status)
 
 // Only exit legs belonging to an existing position can be removed from the
 // outstanding order book. A held stop needs its active profit sibling.
@@ -47,7 +44,10 @@ const consumeProtection = (stop: Order, outstanding: Map<string, Order>) => {
 // Account equity already reflects mark-to-market P&L. The remaining price loss
 // starts at that mark, not the historical cost. A limit is a scenario, not a
 // guaranteed fill. Missing protection or a gap through the limit admits no new risk.
-const heldLoss = (position: Position, outstanding: Map<string, Order>) => {
+const heldLoss = (
+  position: Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>,
+  outstanding: Map<string, Order>,
+) => {
   const quantity = BigInt(position.quantityAtoms)
   if (quantity === 0n) return 0n
   const sign = quantity > 0n ? 1n : -1n
@@ -85,31 +85,79 @@ const heldLoss = (position: Position, outstanding: Map<string, Order>) => {
   return covered === absolute(quantity) ? divideUp(loss, quantityScale) : null
 }
 
+export const bracketEntryRisk = (
+  intent: Pick<Intent, 'quantityAtoms' | 'limitPriceMicros' | 'symbol'>,
+  protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>,
+): Result.Result<bigint, Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'EntryProtectionUnverified' }>> => {
+  const sign = protection._tag === 'Bracket' ? 1n : -1n
+  const quantity = BigInt(intent.quantityAtoms)
+  const entryLimit = BigInt(intent.limitPriceMicros)
+  const trigger = BigInt(protection.stopPriceMicros)
+  const limit = BigInt(protection.stopLimitPriceMicros)
+  const distance = sign * (entryLimit - limit)
+  if (
+    quantity <= 0n ||
+    entryLimit <= 0n ||
+    trigger <= 0n ||
+    limit <= 0n ||
+    sign * (trigger - limit) < 0n ||
+    distance <= 0n
+  )
+    return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+  return Result.succeed(divideUp(quantity * distance, quantityScale))
+}
+
+export const heldBracketRisk = (
+  positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
+  openOrders: readonly Order[],
+): Result.Result<bigint, Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'EntryProtectionUnverified' }>> => {
+  const outstanding = new Map<string, Order>()
+  for (const order of openOrders) {
+    if (outstanding.has(order.brokerOrderId))
+      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: order.symbol })
+    outstanding.set(order.brokerOrderId, order)
+  }
+  let total = 0n
+  for (const position of positions) {
+    const loss = heldLoss(position, outstanding)
+    if (loss === null) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: position.symbol })
+    total += loss
+  }
+  // An opening root can fill without a current position. Its loss is unknown
+  // until its protection is reconciled, even when buying power is sufficient.
+  const unverified = outstanding.values().next().value
+  if (unverified !== undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: unverified.symbol })
+  return Result.succeed(total)
+}
+
+export const jevBracketRiskBudgets = (input: {
+  readonly equityMicros: bigint
+  readonly maxAggregateOpenRiskBps: number
+  readonly maxDailyLossMicros: bigint
+  readonly dailyAnchorEquityMicros: bigint
+  readonly maxDrawdownMicros: bigint
+  readonly peakEquityMicros: bigint
+}): Record<'open' | 'daily' | 'drawdown', bigint> => {
+  const observedDrawdown =
+    input.peakEquityMicros > input.equityMicros ? input.peakEquityMicros - input.equityMicros : 0n
+  return {
+    open: (input.equityMicros * BigInt(input.maxAggregateOpenRiskBps)) / 10_000n,
+    daily: input.maxDailyLossMicros + (input.equityMicros - input.dailyAnchorEquityMicros),
+    drawdown: input.maxDrawdownMicros - observedDrawdown,
+  }
+}
+
 export const validateBracketRisk = (
   snapshot: ExecutionCapitalSnapshot,
   intent: Pick<Intent, 'quantityAtoms' | 'limitPriceMicros' | 'symbol'>,
   protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>,
   budgets: Record<'open' | 'daily' | 'drawdown', bigint>,
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
-  const sign = protection._tag === 'Bracket' ? 1n : -1n
-  const distance = sign * (BigInt(intent.limitPriceMicros) - BigInt(protection.stopLimitPriceMicros))
-  if (distance <= 0n) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-  let projected = divideUp(BigInt(intent.quantityAtoms) * distance, quantityScale)
-  const outstanding = new Map<string, Order>()
-  for (const order of snapshot.openOrders) {
-    if (outstanding.has(order.brokerOrderId))
-      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: order.symbol })
-    outstanding.set(order.brokerOrderId, order)
-  }
-  for (const position of snapshot.positions) {
-    const loss = heldLoss(position, outstanding)
-    if (loss === null) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: position.symbol })
-    projected += loss
-  }
-  // An opening root can fill without a current position. Its loss is unknown
-  // until its protection is reconciled, even when buying power is sufficient.
-  const unverified = outstanding.values().next().value
-  if (unverified !== undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: unverified.symbol })
+  const entry = bracketEntryRisk(intent, protection)
+  if (Result.isFailure(entry)) return Result.fail(entry.failure)
+  const held = heldBracketRisk(snapshot.positions, snapshot.openOrders)
+  if (Result.isFailure(held)) return Result.fail(held.failure)
+  const projected = entry.success + held.success
   const budget = (['daily', 'drawdown'] as const).reduce<keyof typeof budgets>(
     (smallest, key) => (budgets[key] < budgets[smallest] ? key : smallest),
     'open',
