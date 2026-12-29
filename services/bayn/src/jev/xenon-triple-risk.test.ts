@@ -1,16 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
-import { TestClock } from 'effect/testing'
-
-import { OrderSide as BrokerOrderSide, OrderStatus as BrokerOrderStatus } from '../broker/alpaca/model'
 import { BrokerEnvironment } from '../broker/identity'
-import { normalizeSnapshot } from '../reconciliation/broker-normalization'
-import { normalizationFixture } from '../reconciliation/broker-normalization.test-support'
-import { CycleState } from '../cycle/model'
-import { makeInitialCycle } from '../cycle/store/decisions'
-import { DecisionConstruction } from '../decision-construction'
-import { Authority, KillState, RiskOutcome } from '../execution/contracts'
-import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
+import { RiskOutcome } from '../execution/contracts'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import {
   BaynFeatureFlagsStatic,
@@ -19,31 +10,17 @@ import {
   formatRecordedEntryFeatureFlags,
   readBaynFeatureFlagsSnapshot,
   resolveBaynFeatureFlagsOverride,
-  type BaynFeatureFlags,
 } from '../feature-flags'
 import { strictParseOptions } from '../schemas'
 import { canonicalHashV1Result } from '../hash'
-import { regularEquitySessions } from '../market-hours'
-import { buildCompiledCycleDecision } from '../observe-composition/decision-builder'
 import { quantityScale } from '../quantity'
-import type { ReconciliationPassResult } from '../reconciler'
-import { reconciledStateHash } from '../reconciliation/broker-model'
-import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { makeJevStrategyRuntime } from '../strategy'
-import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { defaultXenonIntradayCorePolicy, xenonIntradayCoreIdentity } from '../strategy/xenon-intraday-core/policy'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { provenance } from '../testing/runtime-fixtures'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
-import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
-import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
-import { JevResolutionStatus, makeJevResolution } from './resolution'
-import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
-import { ownJevObservation } from './observation'
-import { makeJevObservation } from './observation'
-import { decodeJevPortfolio, JevPurpose } from './portfolio'
+import { nativeJevMarketInputs } from './native.test-support'
+import { JevPurpose } from './portfolio'
 import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
@@ -51,440 +28,18 @@ import {
   v58EquityPolicyHash,
   v59EquityPolicyHash,
 } from './protocol'
-import { compileJevEntry, jevPricingQuery } from './runtime'
-import { prepareJevTradingSignalBatch } from './trading-signals'
-import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
-import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { compileJevEntry } from './runtime'
 import { isXenonSessionReentryGateProtocol } from './session-reentry-policy'
 import { isV60PaperXenonDescriptor, isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import {
-  effectiveXenonRiskMultiplier,
-  evaluateXenonPlanWithFullBasket,
-  originatingXenonDecisionMinute,
-} from './xenon-signals'
+import { effectiveXenonRiskMultiplier, evaluateXenonPlanWithFullBasket } from './xenon-signals'
 import { Schema } from 'effect'
-
-const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
-const PAPER_ACCOUNT_BP_MICROS = '372021120000' // 4x DTBP (~$372k)
-const TRIPLE_RISK_FLAGS: BaynFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
-
-const makeScaleFixture = (options?: {
-  readonly minute?: number
-  readonly shortAllowed?: boolean
-  readonly barVolume?: number
-  readonly equityMicros?: string
-  readonly buyingPowerMicros?: string
-  readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
-  readonly heldPositions?: readonly {
-    readonly symbol: string
-    readonly quantityAtoms: string
-    readonly marketPriceMicros: string
-    readonly stopPriceMicros: string
-    readonly stopLimitPriceMicros: string
-    readonly profitLimitPriceMicros: string
-  }[]
-  readonly filledSymbol?: string
-}) => {
-  const minute = options?.minute ?? 1
-  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
-  const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
-  const shortAllowed = options?.shortAllowed ?? true
-  const { calendar, sessionDate } = streamingFixtureRequest()
-  const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
-  const openMs = Date.parse(open)
-  const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
-  const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = basePortfolio.brokerState.account.accountId
-  const equityMicros = options?.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
-  const buyingPowerMicros = options?.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
-
-  const held = options?.heldPositions ?? []
-  const positions = held.map((p) => {
-    const qty = BigInt(p.quantityAtoms)
-    const price = BigInt(p.marketPriceMicros)
-    const mv = (qty * price) / quantityScale
-    return {
-      schemaVersion: 'bayn.position.v2' as const,
-      accountId,
-      symbol: p.symbol,
-      quantityAtoms: p.quantityAtoms,
-      averageEntryPriceMicros: p.marketPriceMicros,
-      costBasisMicros: mv.toString(),
-      marketPriceMicros: p.marketPriceMicros,
-      marketValueMicros: mv.toString(),
-      unrealizedPnlMicros: '0',
-      observedAt,
-    }
-  })
-  const normalizedHeld =
-    held.length === 0
-      ? undefined
-      : (() => {
-          const seed = normalizationFixture(held.length)
-          const bindings = seed.bindings.map((binding, idx) => {
-            const p = held[idx]!
-            const qty = BigInt(p.quantityAtoms)
-            const absQty = (qty < 0n ? -qty : qty).toString()
-            return {
-              ...binding,
-              symbol: p.symbol,
-              quantityAtoms: absQty,
-              protection: {
-                _tag: qty > 0n ? ('Bracket' as const) : ('EquityShortBracket' as const),
-                stopPriceMicros: p.stopPriceMicros,
-                stopLimitPriceMicros: p.stopLimitPriceMicros,
-                profitLimitPriceMicros: p.profitLimitPriceMicros,
-              },
-            }
-          })
-          const rows = seed.snapshot.history.orders.rows.map((observed, idx) => {
-            const p = held[idx]!
-            const qty = BigInt(p.quantityAtoms)
-            const absQty = (qty < 0n ? -qty : qty).toString()
-            const entrySide = qty > 0n ? BrokerOrderSide.Buy : BrokerOrderSide.Sell
-            const exitSide = qty > 0n ? BrokerOrderSide.Sell : BrokerOrderSide.Buy
-            const children = (observed.value.legs ?? []).map((child, j) => ({
-              ...child,
-              accountId,
-              symbol: p.symbol,
-              side: exitSide,
-              quantityAtoms: absQty,
-              status: j === 0 ? BrokerOrderStatus.Held : BrokerOrderStatus.New,
-              limitPriceMicros: j === 0 ? p.stopLimitPriceMicros : p.profitLimitPriceMicros,
-              ...(j === 0 ? { stopPriceMicros: p.stopPriceMicros } : {}),
-              createdAt: observedAt,
-              updatedAt: observedAt,
-              submittedAt: observedAt,
-              observedAt,
-            }))
-            return {
-              ...observed,
-              evidence: { ...observed.evidence, observedAt },
-              value: {
-                ...observed.value,
-                accountId,
-                symbol: p.symbol,
-                side: entrySide,
-                status: BrokerOrderStatus.Filled,
-                quantityAtoms: absQty,
-                filledQuantityAtoms: absQty,
-                legs: children,
-                createdAt: observedAt,
-                updatedAt: observedAt,
-                submittedAt: observedAt,
-                filledAt: observedAt,
-                observedAt,
-              },
-            }
-          })
-          return Result.getOrThrow(
-            normalizeSnapshot(
-              {
-                ...seed.snapshot,
-                account: { ...seed.snapshot.account, value: { ...seed.snapshot.account.value, id: accountId } },
-                history: { ...seed.snapshot.history, orders: { ...seed.snapshot.history.orders, rows } },
-              },
-              bindings,
-            ),
-          )
-        })()
-  const orders =
-    normalizedHeld !== undefined
-      ? normalizedHeld.orderEvents
-          .map((event) => ({
-            ...event.order,
-            schemaVersion: 'bayn.order.v3' as const,
-          }))
-          .toSorted((left, right) =>
-            left.brokerOrderId < right.brokerOrderId ? -1 : left.brokerOrderId > right.brokerOrderId ? 1 : 0,
-          )
-      : []
-  const protectionGroups = normalizedHeld?.protectionGroups
-  const brokerStateBase = {
-    ...basePortfolio.brokerState,
-    account: {
-      ...basePortfolio.brokerState.account,
-      equityMicros,
-      cashMicros: equityMicros,
-      buyingPowerMicros,
-      observedAt,
-    },
-    positions,
-    positionsObservedAt: observedAt,
-    orders,
-    ordersObservedAt: observedAt,
-    unknownOrderCount: 0,
-  }
-  const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
-  const brokerState = {
-    ...brokerStateBase,
-    reconciliation: {
-      ...brokerStateBase.reconciliation,
-      expectedHash: stateHash,
-      observedHash: stateHash,
-      reconciledAt: observedAt,
-    },
-  }
-  const portfolio = Result.getOrThrow(
-    decodeJevPortfolio({
-      purpose: JevPurpose.Entry,
-      brokerState,
-      concurrentDisjointPositions: true,
-    }),
-  )
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
-  const perSymbol = <T>(get: (symbol: string) => T) =>
-    Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
-  const raw = makeIntradayMomentumTestSnapshot(
-    protocol,
-    query,
-    perSymbol(() => 0.002),
-    100,
-    perSymbol(() => 10_000),
-  )
-  const rawBars = raw.bars.map((bar) => ({
-    ...bar,
-    close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
-    volume: options?.barVolume ?? 50_000,
-  }))
-  const { snapshot } = streamingFixtureFromRaw(
-    {
-      ...raw,
-      bars: rawBars,
-    },
-    query,
-  )
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
-    query.candidateSymbols,
-    accountId,
-    observedAt,
-    openMs,
-    shortAllowed,
-    true,
-  )
-  const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
-  const makePricingSnapshot = (symbols: readonly string[], pricingAt: string) => {
-    const pricingQuery = Result.getOrThrow(
-      jevPricingQuery(draft, protocol, calendar, pricingAt, symbols, IntradaySnapshotPurpose.EntryPricing),
-    )
-    const endMs = Date.parse(pricingQuery.rangeEndAt)
-    const quotes = symbols.map((symbol) => {
-      const quote = snapshot.latestQuotes[symbol]!
-      const eventAt = new Date(endMs).toISOString()
-      return {
-        ...quote,
-        eventAt,
-        ingestedAt: eventAt,
-        bidPrice: 100.18,
-        askPrice: 100.22,
-        bidSize: 5_000,
-        askSize: 5_000,
-      }
-    })
-    const trades = symbols.flatMap((symbol) => {
-      const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
-      const print = (offset: number, relativeMs: number, price: number) => {
-        const eventAt = new Date(endMs + relativeMs).toISOString()
-        return { ...trade, sourceOffset: String(offset), eventAt, ingestedAt: eventAt, price }
-      }
-      return [print(1, -2_000, 100.2), print(2, 100, 100.2)]
-    })
-    return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
-  }
-  const observation = Result.getOrThrow(
-    makeJevObservation({
-      cycleId: draft.identity.cycleId,
-      authorityGenerationHash: 'b'.repeat(64),
-      portfolio,
-      protocol,
-      snapshot,
-      xenonHistory,
-      equityShortEligibility,
-      ...(options?.filledSymbol === undefined ? {} : { xenonFilledSymbols: [options.filledSymbol] }),
-    }),
-  )
-  const owned = Result.getOrThrow(ownJevObservation(observation.payload))
-  return {
-    snapshot,
-    makePricingSnapshot,
-    observation,
-    owned,
-    portfolio,
-    protocol,
-    draft,
-    observedAt,
-    calendar,
-    sessionDate,
-    protectionGroups,
-  }
-}
-
-const buildBatchResultForFixture = async (
-  fixture: ReturnType<typeof makeScaleFixture>,
-  featureFlags: BaynFeatureFlags,
-  vetoSymbols: ReadonlySet<string> = new Set(),
-) => {
-  const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
-  const prepared = Result.getOrThrow(
-    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
-  )
-  const { plan } = prepared
-  const startedMs = Date.parse(fixture.observedAt)
-  const candidates = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(startedMs)
-      const out = []
-      for (const candidate of plan.candidates) {
-        if (candidate.status === JevCandidatePlanStatus.Excluded) {
-          out.push({ status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol })
-          continue
-        }
-        const req = candidate.request
-        const { buildV59XenonJevRequestFromEntryInput } = yield* Effect.promise(
-          () => import('./v59-xenon-candidate-request'),
-        )
-        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
-        const v59Req = built.jevRequest as V59XenonJevRequest
-        const response = makeV59Response(v59Req, vetoSymbols.has(candidate.symbol) ? { brokenTape: 0.95 } : undefined)
-        const startedAt = new Date(startedMs + 10).toISOString()
-        const completedAt = new Date(startedMs + 150).toISOString()
-        const handoffMaterial = {
-          schemaVersion: 'bayn.entry-handoff.v6' as const,
-          requestId: req.requestId,
-          inputHash: req.requestHash,
-          visualRequestHash: built.chartHash,
-          recordedAt: new Date(startedMs + 20).toISOString(),
-          disposition: {
-            status: 'READY' as const,
-            jevRequest: v59Req,
-            jevRequestHash: built.jevRequestHash,
-          },
-        }
-        const handoff = {
-          ...handoffMaterial,
-          handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
-        }
-        const jev = {
-          status: 'RECEIVED' as const,
-          inference: {
-            requestHash: built.jevRequestHash,
-            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
-            startedAt: new Date(startedMs + 30).toISOString(),
-            completedAt: new Date(startedMs + 130).toISOString(),
-            response,
-          },
-        }
-        const receipt = Result.getOrThrow(
-          makeJevEvaluationReceipt(req, {
-            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-            requestId: req.requestId,
-            startedAt,
-            completedAt,
-            outcome: {
-              status: JevOutcome.Completed,
-              completion: { handoff, completedAt: new Date(startedMs + 140).toISOString(), jev },
-            },
-          }),
-        )
-        const resolution = Result.getOrThrow(
-          makeJevResolution(req, receipt, {
-            schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-            requestId: req.requestId,
-            status: JevResolutionStatus.Recorded,
-            receiptHash: receipt.receiptHash,
-          }),
-        )
-        out.push({
-          status: JevCandidateResultStatus.Resolved as const,
-          symbol: candidate.symbol,
-          requestId: req.requestId,
-          receipt,
-          resolution,
-        })
-      }
-      return out
-    }).pipe(Effect.provide(TestClock.layer())),
-  )
-  const completedAt = new Date(startedMs + 200).toISOString()
-  const decidedAt = new Date(startedMs + 210).toISOString()
-  const batchResult = Result.getOrThrow(
-    makeJevBatchResult(plan, {
-      schemaVersion: 'bayn.jev-batch-result.v1',
-      batchId: plan.batchId,
-      completedAt,
-      candidates,
-    }),
-  )
-  return { prepared, plan, batchResult, decidedAt }
-}
-
-const buildAndDecodeExecutionDoc = async (
-  fixture: ReturnType<typeof makeScaleFixture>,
-  compiled: Result.Result.Success<ReturnType<typeof compileJevEntry>>,
-  peakEquityMicros = fixture.portfolio.brokerState.account.equityMicros,
-) => {
-  const { draft, portfolio, protocol, calendar, sessionDate } = fixture
-  const { brokerState } = portfolio
-  const { account } = brokerState
-  const strategy = makeJevStrategyRuntime(protocol, provenance)
-  const policy = Result.getOrThrow(strategyExecutionRiskPolicy(account.accountId, strategy, BrokerEnvironment.Sandbox))
-  const evaluatedAt = new Date(Date.parse(compiled.decision.decidedAt) + 50).toISOString()
-  const authority = {
-    schemaVersion: legacyAuthorityStateSchemaVersion,
-    generationHash: compiled.decision.evidence.observation.authorityGenerationHash,
-    maximum: Authority.Execution,
-    effective: Authority.Execution,
-    kill: KillState.Clear,
-    version: 1,
-    updatedAt: evaluatedAt,
-  }
-  const reconciliation: ReconciliationPassResult = {
-    brokerState,
-    ...(fixture.protectionGroups === undefined ? {} : { protectionGroups: fixture.protectionGroups }),
-    report: {
-      reconciliation: brokerState.reconciliation,
-      metrics: {
-        brokerPollAgeMs: 0,
-        oldestUnknownMutationAgeMs: 0,
-        cashDifferenceMicros: '0',
-        positionDifferenceMicros: '0',
-        equityDifferenceMicros: '0',
-        accountingExact: true,
-        discrepancyCount: 0,
-      },
-    },
-    riskContext: {
-      tradingDate: sessionDate,
-      authority,
-      authorityObservedAt: evaluatedAt,
-      unknownMutationCount: 0,
-      dailyTradedNotionalMicros: '0',
-      dayStartEquityMicros: account.equityMicros,
-      peakEquityMicros,
-    },
-  }
-  const decision = await Effect.runPromise(
-    buildCompiledCycleDecision(
-      {
-        authorityGenerationHash: authority.generationHash,
-        cycle: { ...makeInitialCycle(draft, account.observedAt), state: CycleState.Active },
-        executionModel: protocol.executionModel,
-        policy,
-        reconcile: Effect.succeed(reconciliation),
-        strategy,
-      },
-      { authorityRequirement: Authority.Execution, documentMode: Authority.Execution },
-      { ...compiled, signalDate: sessionDate },
-      { schemaVersion: 'bayn.observe-decision-facts.v2', calendar: { value: calendar }, reconciliation, evaluatedAt },
-    ).pipe(
-      Effect.provideService(DecisionConstruction, {
-        observe: constructObserveShadowDecision,
-        execution: constructExecutionDecision,
-      }),
-    ),
-  )
-  return Result.getOrThrow(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(decision))))
-}
+import {
+  PAPER_ACCOUNT_EQUITY_MICROS,
+  TRIPLE_RISK_FLAGS,
+  makeScaleFixture,
+  buildBatchResultForFixture,
+  buildAndDecodeExecutionDoc,
+} from './xenon-risk.test-support'
 
 describe('Xenon v60 3x sizing and risk scale', () => {
   test('effectiveXenonRiskMultiplier enables 3x strictly on v60 Sandbox when xenonTripleRisk=true', () => {
@@ -1047,7 +602,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       minute: 1,
       shortAllowed: true,
       barVolume: 50_000,
-      filledSymbol: hedge3x.symbol,
+      initialHalfSpreadUsd: 0.01,
+      xenonFilledSymbols: [hedge3x.symbol],
       heldPositions: [
         {
           symbol: hedge3x.symbol,
@@ -1135,7 +691,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       minute: 1,
       shortAllowed: true,
       barVolume: 50_000,
-      filledSymbol: hedge3x.symbol,
+      initialHalfSpreadUsd: 0.01,
+      xenonFilledSymbols: [hedge3x.symbol],
       heldPositions: [
         {
           symbol: hedge3x.symbol,
