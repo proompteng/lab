@@ -34,6 +34,7 @@ const main = async () => {
     decisionsBySymbol: {},
     equityUsd: 100_000,
     minOrderNotionalUsd: 3_000,
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
   })
   process.stdout.write(
     JSON.stringify({

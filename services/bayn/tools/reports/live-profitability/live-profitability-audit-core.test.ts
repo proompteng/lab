@@ -1,18 +1,13 @@
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { ConfigProvider, Console, Effect, Result, Schema } from 'effect'
-import { TestClock } from 'effect/testing'
-import { FetchHttpClient, HttpClientResponse } from 'effect/http'
-import { sipTopics } from '@/src/market-data/sip/provenance'
-import { sipUniverse } from '@/src/market-data/sip/universe'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { HttpClient } from 'effect/http'
-import { scorePaperDay } from '@/tools/multi-account-daily-sleeves/paper-results'
-import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { AuditReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
+import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { parseAuditArguments, runAudit } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
 import { analyzeProfitability, paperTouch } from '@/tools/reports/live-profitability/live-profitability-audit-core'
@@ -418,10 +413,10 @@ test('collar misses require executable-side evidence near submission, not just e
     audited({
       ...session,
       entries: [base],
-      orders: [order({ entryId: base.id, status: OrderStatus.Expired })],
+      orders: [order({ entryId: base.id, status: OrderStatus.Expired, submitStartedAt: at('15:00') })],
       market: {
         bars: [],
-        quotes: withQuote ? [iex('QQQ', at('15:00'), '100010000', '100030000')] : [],
+        quotes: withQuote ? [{ ...iex('QQQ', at('15:00'), '100010000', '100030000'), ingestedAt: at('15:00') }] : [],
       },
     })
   expect(audit(true).metrics).toMatchObject({ entryFillRate: 0, collarMissRate: 1, entryFullFillRate: 0 })
@@ -434,17 +429,60 @@ test('uses the latest retained quote before a microsecond submission, not a quot
   const report = audited({
     ...session,
     entries: [base],
-    orders: [order({ entryId: base.id, status: OrderStatus.Expired, openedAt: '2026-11-27T15:00:00.123456Z' })],
+    orders: [
+      order({
+        entryId: base.id,
+        status: OrderStatus.Expired,
+        openedAt: '2026-11-27T15:00:00.123456Z',
+        submitStartedAt: '2026-11-27T15:00:00.123456Z',
+      }),
+    ],
     market: {
       bars: [],
       quotes: [
         iex('QQQ', '2026-11-27T15:00:00.123456001Z', '100014000', '100015000'),
         iex('QQQ', '2026-11-27T15:00:00.123Z', '100018000', '100019000'),
         iex('QQQ', '2026-11-27T15:00:00.123455999Z', '100010000', '100030000'),
-      ],
+      ].map((quote) => ({ ...quote, ingestedAt: quote.at })),
     },
   })
   expect(report.metrics.collarMissRate).toBe(1)
+})
+
+test('collar misses require unambiguous IEX evidence available by the witnessed submit start', () => {
+  const start = '2026-11-27T15:00:00.123456Z'
+  const late = '2026-11-27T15:00:00.123456001Z'
+  const outside = iex('QQQ', at('15:00'), '100010000', '100030000')
+  const inside = { ...iex('QQQ', '2026-11-27T14:59:59.900Z', '100015000', '100020000'), ingestedAt: start }
+  const missed = (
+    quotes: Session['market']['quotes'],
+    side = OrderSide.Buy,
+    submitStartedAt: string | null = start,
+  ) => {
+    const entry = { ...healthy.entries[0]!, side }
+    return audited({
+      ...session,
+      entries: [entry],
+      orders: [order({ entryId: entry.id, side, status: OrderStatus.Canceled, openedAt: late, submitStartedAt })],
+      market: { bars: [], quotes },
+    }).entries[0]!.collarMissed
+  }
+  for (const side of [OrderSide.Buy, OrderSide.Sell]) {
+    const timely = { ...outside, ingestedAt: start }
+    expect(missed([timely], side)).toBe(true)
+    expect(missed([{ ...outside, ingestedAt: late }], side)).toBe(false)
+    expect(missed([outside], side)).toBe(false)
+    expect(missed([{ ...outside, ingestedAt: null }], side)).toBe(false)
+    expect(missed([timely], side, null)).toBe(false)
+  }
+  expect(missed([inside, { ...outside, ingestedAt: late }])).toBe(false)
+  expect(
+    missed([
+      { ...outside, ingestedAt: start },
+      { ...inside, at: outside.at },
+    ]),
+  ).toBe(false)
+  expect(missed([{ ...outside, ingestedAt: '2026-11-27T14:59:59.999999999Z' }])).toBe(false)
 })
 
 test('preserves nanoseconds when ordering stop crossings and excluding quotes at or after termination', () => {
@@ -1001,46 +1039,6 @@ test('the external paper touch shares depth and cannot change the qualification 
   expect(audited(healthy)).toEqual(before)
 })
 
-test('an unavailable consolidated feed leaves the exact PAPER audit intact and fails no other step', async () => {
-  const data = {
-    input: wrap(healthy),
-    clocks: undefined,
-    overnightCash: null,
-    executionQuality: {
-      windowSessions: 30,
-      fillSlippage: [],
-      orderChurn: [],
-      windowFilledIntents: { overall: 0, byStrategySymbol: [] },
-    },
-    daily: { intradayAccountId: 'intraday-paper', date: healthy.date, strategyProtocol: null },
-  }
-  const run = (date: string) =>
-    Effect.runPromise(
-      scorePaperDay({ sessionDate: date }, data).pipe(
-        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({})),
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make(() => Effect.die('must not contact the network')),
-        ),
-        Effect.result,
-      ),
-    )
-  expect(Result.isFailure(await run(monday))).toBe(true)
-  const { intraday } = Result.getOrThrow(await run(healthy.date))
-  const original = audited(healthy)
-  expect(intraday).toMatchObject({
-    date: healthy.date,
-    fills: original.metrics.fills,
-    realizedMicros: original.metrics.realizedMicros,
-    overnightCash: null,
-    flatToFlat: true,
-    extraCostSensitivity: original.extraCostSensitivity,
-    alerts: original.alerts,
-    netRealizedMicros: original.metrics.netRealizedMicros,
-    sip: { status: 'unavailable', reason: 'config' },
-  })
-})
-
 test('marketDrift matches identical minutes across ISO fractional formats and reports conflicts honestly', () => {
   const [result] = analyzeProfitability(
     wrap({
@@ -1080,284 +1078,6 @@ test('marketDrift matches identical minutes across ISO fractional formats and re
   ])
 })
 
-test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires SIP shadow parity receipts', async () => {
-  const withIexBars: Session = {
-    ...healthy,
-    fills: [],
-    market: {
-      quotes: [],
-      bars: [
-        { symbol: 'QQQ', at: '2026-11-27T14:30:00.000Z', feed: 'iex', closeMicros: '500050000' },
-        { symbol: 'QQQ', at: '2026-11-27T14:31:00.000Z', feed: 'iex', closeMicros: '500100000' },
-      ],
-    },
-  }
-  const makePassingSipReceipt = () => {
-    const emptyStats = { count: 1, median: 1, p75: 1, p95: 1 }
-    const feed = {
-      expectedBars: 210,
-      barCount: 210,
-      barCoverage: 1,
-      quoteCount: 1,
-      spreadBps: emptyStats,
-      crossedQuotes: 0,
-      lockedQuotes: 0,
-      oneSidedQuotes: 0,
-      staleQuotes: 0,
-      staleQuoteRate: 0,
-      barIngestLatencyMs: emptyStats,
-      quoteIngestLatencyMs: emptyStats,
-    }
-    const checks = [
-      'sip-universe',
-      ...['QQQ', 'SMH', 'XLK', ...sipUniverse.benchmarks].map((symbol) => `sip-bar-coverage:${symbol}`),
-      'sip-crossed-quotes',
-      'sip-quote-ingest-latency',
-      ...['QQQ', 'SMH', 'XLK'].map((symbol) => `sip-median-spread:${symbol}`),
-    ].map((id) => ({ id, pass: true, criterion: id, actual: 1 }))
-    return {
-      schemaVersion: 'bayn.sip-shadow-parity-report.v1' as const,
-      session: { date: session.date, openAt: session.calendar.openAt, closeAt: session.calendar.closeAt },
-      expectedMinutes: 210,
-      universe: {
-        id: sipUniverse.id,
-        expectedHash: sipUniverse.symbolHash,
-        observedHash: sipUniverse.symbolHash,
-        observedCount: sipUniverse.all73.length,
-        missing: [],
-        unexpected: [],
-        mismatchedSipRows: 0,
-      },
-      gate: { pass: true, checks },
-      pooled: {
-        iex: { ...feed, expectedBars: 73 * 210 },
-        sip: { ...feed, expectedBars: 73 * 210 },
-        barCloseDivergenceBps: emptyStats,
-      },
-      commonSymbolSpreads: {
-        symbols: ['QQQ'],
-        iex: emptyStats,
-        sip: emptyStats,
-        medianSpreadCompressionBps: 2,
-      },
-      bySymbol: ['QQQ', 'SMH', 'XLK', ...sipUniverse.benchmarks].map((symbol) => ({
-        symbol,
-        iex: feed,
-        sip: feed,
-        barCloseDivergenceBps: emptyStats,
-        medianSpreadCompressionBps: 2,
-      })),
-    }
-  }
-  const data = {
-    input: wrap(withIexBars),
-    clocks: undefined,
-    overnightCash: null,
-    executionQuality: {
-      windowSessions: 30,
-      fillSlippage: [],
-      orderChurn: [],
-      windowFilledIntents: { overall: 0, byStrategySymbol: [] },
-    },
-    daily: { intradayAccountId: 'intraday-paper', date: healthy.date, strategyProtocol: null },
-  }
-  const makeHttp = (chResponse: (url: URL) => Response) =>
-    HttpClient.make((request, url) => {
-      if (url.hostname === 'data.alpaca.markets' && url.pathname === '/v2/stocks/bars') {
-        expect(url.searchParams.get('feed')).toBe('sip')
-        expect(url.searchParams.get('adjustment')).toBe('raw')
-        return Effect.succeed(
-          HttpClientResponse.fromWeb(
-            request,
-            Response.json({
-              bars: {
-                QQQ: [
-                  { t: '2026-11-27T14:30:00Z', o: 500, h: 501, l: 499, c: 500, vw: 500, v: 10000 },
-                  { t: '2026-11-27T14:31:00Z', o: 500, h: 501, l: 499, c: 500.05, vw: 500, v: 10000 },
-                ],
-              },
-              next_page_token: null,
-              feed: 'sip',
-              adjustment: 'raw',
-              timeframe: '1Min',
-            }),
-          ),
-        )
-      }
-      if (url.hostname === 'data.alpaca.markets' && url.pathname === '/v2/stocks/quotes') {
-        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ quotes: {}, next_page_token: null })))
-      }
-      return Effect.succeed(HttpClientResponse.fromWeb(request, chResponse(url)))
-    })
-
-  // 1) Explicit receipts.sip PASS + Alpaca SIP 1m drift enrichment
-  const explicit = await Effect.runPromise(
-    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
-      Effect.andThen(scorePaperDay({ sessionDate: healthy.date, sip: makePassingSipReceipt() }, data)),
-      Effect.provideService(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromUnknown({
-          BAYN_ALPACA_KEY_ID: 'k',
-          BAYN_ALPACA_SECRET_KEY: 's',
-        }),
-      ),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        makeHttp(() => new Response('', { status: 500 })),
-      ),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
-      Effect.provide(TestClock.layer()),
-    ),
-  )
-  expect(explicit.scorecard.sessions[0]?.iexSipDrift).toEqual([
-    {
-      symbol: 'QQQ',
-      samples: 2,
-      meanBps: 0.99995,
-      medianBps: 0.99995,
-      absolute: { samples: 2, meanBps: 0.99995, medianBps: 0.99995 },
-      unmatchedMinutes: 0,
-      conflictingMinutes: 0,
-    },
-  ])
-  expect(explicit.scorecard.sessions[0]?.sip).toMatchObject({
-    gate: Gate.Pass,
-    blockingChecks: [],
-    observedSymbols: 73,
-    pooledBarCoverage: 1,
-    medianSpreadCompressionBps: 2,
-  })
-
-  // 2) Automatic ClickHouse read returning 0 SIP rows produces honest FAIL (not INCOMPLETE)
-  const fromEmptyCh = await Effect.runPromise(
-    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
-      Effect.andThen(scorePaperDay({ sessionDate: healthy.date }, data)),
-      Effect.provideService(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromUnknown({
-          BAYN_ALPACA_KEY_ID: 'k',
-          BAYN_ALPACA_SECRET_KEY: 's',
-          BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
-          BAYN_CLICKHOUSE_USERNAME: 'reader',
-          BAYN_CLICKHOUSE_PASSWORD: 'secret',
-        }),
-      ),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        makeHttp((url) => {
-          expect(url.searchParams.get('param_sipTopic')).toBeOneOf([sipTopics.bars, sipTopics.quotes])
-          return new Response('')
-        }),
-      ),
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
-      Effect.provide(TestClock.layer()),
-    ),
-  )
-  expect(fromEmptyCh.scorecard.sessions[0]?.sip.gate).toBe(Gate.Fail)
-  expect(fromEmptyCh.scorecard.sessions[0]?.sip.blockingChecks).toContain('sip-universe')
-
-  // 3) Configured ClickHouse outage preserves structured unavailable reason on intraday.sipShadow
-  const fromFailedCh = await Effect.runPromise(
-    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
-      Effect.andThen(scorePaperDay({ sessionDate: healthy.date }, data)),
-      Effect.provideService(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromUnknown({
-          BAYN_ALPACA_KEY_ID: 'k',
-          BAYN_ALPACA_SECRET_KEY: 's',
-          BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
-          BAYN_CLICKHOUSE_USERNAME: 'reader',
-          BAYN_CLICKHOUSE_PASSWORD: 'secret',
-        }),
-      ),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        makeHttp(() => new Response('secret-password-marker', { status: 500 })),
-      ),
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
-      Effect.provide(TestClock.layer()),
-    ),
-  )
-  expect(fromFailedCh.scorecard.sessions[0]?.sip.gate).toBe(Gate.Incomplete)
-  expect(fromFailedCh.intraday).toMatchObject({
-    sipShadow: { status: 'unavailable', reason: expect.stringContaining('HTTP 500') },
-  })
-  expect(JSON.stringify(fromFailedCh.intraday)).not.toContain('secret-password-marker')
-
-  // 4) Partial retained SIP bars still enrich missing minutes, and Alpaca bar failures surface on intraday.sipBars
-  const partialSip: Session = {
-    ...withIexBars,
-    market: {
-      quotes: [],
-      bars: [
-        ...withIexBars.market.bars,
-        { symbol: 'QQQ', at: '2026-11-27T14:30:00.000Z', feed: 'sip', closeMicros: '500000000' },
-      ],
-    },
-  }
-  const enrichedPartial = await Effect.runPromise(
-    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
-      Effect.andThen(
-        scorePaperDay(
-          { sessionDate: healthy.date, sip: makePassingSipReceipt() },
-          { ...data, input: wrap(partialSip) },
-        ),
-      ),
-      Effect.provideService(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromUnknown({
-          BAYN_ALPACA_KEY_ID: 'k',
-          BAYN_ALPACA_SECRET_KEY: 's',
-        }),
-      ),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        makeHttp(() => new Response('', { status: 500 })),
-      ),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
-      Effect.provide(TestClock.layer()),
-    ),
-  )
-  expect(enrichedPartial.scorecard.sessions[0]?.iexSipDrift).toEqual([
-    {
-      symbol: 'QQQ',
-      samples: 2,
-      meanBps: 0.99995,
-      medianBps: 0.99995,
-      absolute: { samples: 2, meanBps: 0.99995, medianBps: 0.99995 },
-      unmatchedMinutes: 0,
-      conflictingMinutes: 0,
-    },
-  ])
-
-  const failedBars = await Effect.runPromise(
-    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
-      Effect.andThen(scorePaperDay({ sessionDate: healthy.date, sip: makePassingSipReceipt() }, data)),
-      Effect.provideService(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromUnknown({
-          BAYN_ALPACA_KEY_ID: 'k',
-          BAYN_ALPACA_SECRET_KEY: 's',
-        }),
-      ),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make((request) =>
-          Effect.succeed(HttpClientResponse.fromWeb(request, new Response('secret-bar-body', { status: 403 }))),
-        ),
-      ),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
-      Effect.provide(TestClock.layer()),
-    ),
-  )
-  expect(failedBars.intraday).toMatchObject({
-    sipBars: { status: 'unavailable', reason: expect.stringContaining('HTTP 403') },
-  })
-  expect(JSON.stringify(failedBars.intraday)).not.toContain('secret-bar-body')
-})
-
 test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stage latencies', () => {
   const xenonSession: Session = {
     ...healthy,
@@ -1374,6 +1094,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         xenonTag: 'F1_DIR_SEMI',
         barCloseAt: '2026-11-27T14:32:00.000Z',
         decidedAt: '2026-11-27T14:32:00.400Z',
+        riskExpiresAt: '2026-11-27T14:32:02.143Z',
       },
       {
         id: 'xenon-miss-1',
@@ -1387,6 +1108,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         xenonTag: 'F3_W1B_ETF',
         barCloseAt: '2026-11-27T15:00:00.000Z',
         decidedAt: '2026-11-27T15:00:00.500Z',
+        riskExpiresAt: '2026-11-27T15:00:00.649Z',
       },
     ],
     skippedEntries: [
@@ -1468,7 +1190,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         exitReferenceMicros: null,
         openedAt: '2026-11-27T15:00:00.800Z',
         terminalAt: '2026-11-27T15:01:00.000Z',
-        submitStartedAt: '2026-11-27T15:00:00.650Z',
+        submitStartedAt: '2026-11-27T15:00:00.650000Z',
         brokerAckAt: '2026-11-27T15:00:00.800Z',
         protective: false,
       },
@@ -1510,6 +1232,12 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
 
   const audit = analyzeProfitability(wrap(xenonSession))
   const session = audit.sessions[0]!
+  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(audit))
+  expect(receipt.sessions[0]?.entries.map((entry) => entry.riskRemainingAtSubmitStartMs)).toEqual([1543, -1])
+  const missingStart = analyzeProfitability(
+    wrap({ ...xenonSession, orders: xenonSession.orders.map((order) => ({ ...order, submitStartedAt: null })) }),
+  )
+  expect(missingStart.sessions[0]?.entries.every((entry) => !('riskRemainingAtSubmitStartMs' in entry))).toBe(true)
   expect(session.byTag).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),
@@ -1910,4 +1638,129 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
   expect(md).toContain('17 unique (17 raw), 17 usable / 0 unusable')
   expect(md).toContain('counterfactual CONVICTION: 3 admitted / 14 rejected')
   expect(md).toContain('symbol/tag/phase rows exclude unallocated posted/pending fees')
+  expect('p2SingleLegShadow' in s.xenonAttribution!).toBe(false)
+})
+
+test('attributes unsubmitted expired JEV_V59 intents as PRE_SUBMIT WindowExpiry', () => {
+  const day = '2026-12-23'
+  const ts = (hhmm: string) => `${day}T${hhmm}:00.000Z`
+  const audit = analyzeProfitability(
+    wrap({
+      ...session,
+      date: day,
+      dayStartAt: ts('05:00'),
+      asOf: '2026-12-24T01:10:00.000Z',
+      calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+      controller: [pass(ts('19:03'))],
+      reconciliation: {
+        at: '2026-12-24T01:05:00.000Z',
+        positionsAt: '2026-12-24T01:04:00.000Z',
+        exact: true,
+        coversActivity: true,
+        positionCount: 0,
+        positions: [],
+      },
+      entries: [
+        {
+          id: 'e-nvda-expired-retry',
+          sleeve: 'JEV_V59',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(183),
+          signalMicros: '139030000',
+          referenceMicros: '139040000',
+          holdMinutes: 149,
+          xenonTag: 'P2_MID_SEMI',
+          barCloseAt: ts('19:03'),
+          decidedAt: ts('19:03'),
+          intentTerminalOutcome: TerminalOutcome.Expired,
+        },
+      ],
+      orders: [],
+      fills: [],
+      market: { bars: [], quotes: [] },
+    }),
+  )
+  const s = audit.sessions[0]!
+  expect(s.entries[0]).toMatchObject({
+    id: 'e-nvda-expired-retry',
+    filledQuantityAtoms: '0',
+    orderIds: [],
+    skipReason: EntrySkipReason.WindowExpiry,
+  })
+  expect(s.skipAttribution?.byReason[EntrySkipReason.WindowExpiry]).toBe(1)
+  expect(s.skipAttribution?.legs).toEqual([
+    expect.objectContaining({
+      id: 'e-nvda-expired-retry',
+      stage: 'PRE_SUBMIT',
+      reason: EntrySkipReason.WindowExpiry,
+      detail: 'Intent terminated before broker order submission',
+    }),
+  ])
+  expect(s.xenonAttribution?.byPhase.rolling.expiredZeroFillEntries).toBe(1)
+})
+
+test('propagates sorted unique strategyProtocolHashes and omits when absent', () => {
+  const hashA = 'a'.repeat(64)
+  const hashB = 'b'.repeat(64)
+  const baseReport = analyzeProfitability(wrap(session))
+  expect('strategyProtocolHashes' in baseReport.sessions[0]!).toBe(false)
+  expect(renderAuditMarkdown(baseReport)).not.toContain('protocol')
+
+  const singleReport = analyzeProfitability(wrap({ ...session, strategyProtocolHashes: [hashA] }))
+  expect(singleReport.sessions[0]!.strategyProtocolHashes).toEqual([hashA])
+  expect(renderAuditMarkdown(singleReport)).toContain(`; protocol: ${hashA.slice(0, 12)}.`)
+
+  const multiReport = analyzeProfitability(wrap({ ...session, strategyProtocolHashes: [hashB, hashA] }))
+  expect(multiReport.sessions[0]!.strategyProtocolHashes).toEqual([hashA, hashB])
+  expect(renderAuditMarkdown(multiReport)).toContain(`; protocols: ${hashA.slice(0, 12)}, ${hashB.slice(0, 12)}.`)
+
+  expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [] })))).toBe(true)
+  expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [hashA, hashA] })))).toBe(true)
+})
+
+test('decodes legacy AuditInput shadow fields and strips them from emitted AuditReceipt', () => {
+  const legacySession: Session = {
+    ...session,
+    entries: [
+      {
+        id: 'e-legacy-shadow',
+        sleeve: 'JEV_V59',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '139030000',
+        referenceMicros: '139040000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: '2026-11-27T15:00:00.000Z',
+        decidedAt: '2026-11-27T15:00:01.000Z',
+        p2SingleLegShadowSelected: true,
+        p2SingleLegShadowPolicyHash: 'a'.repeat(64),
+        p2SingleLegShadowRevisitedFilledWindow: false,
+        evidenceDriftShadow: {
+          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+          policyHash: 'b'.repeat(64),
+          comparisonHash: 'c'.repeat(64),
+          admitted: true,
+          rejectionKind: null,
+          rejectedSymbol: null,
+          observationAnchorKind: 'tight-quote-midpoint',
+          pricingAnchorKind: 'tight-quote-midpoint',
+          originatingSignalMinute: null,
+        },
+      },
+    ],
+  }
+  const decodedInput = Result.getOrThrow(decodeAuditInput(wrap(legacySession)))
+  const report = analyzeProfitability(decodedInput)
+  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const entry = receipt.sessions[0]!.entries[0]!
+  expect('p2SingleLegShadowSelected' in entry).toBe(false)
+  expect('p2SingleLegShadowPolicyHash' in entry).toBe(false)
+  expect('p2SingleLegShadowRevisitedFilledWindow' in entry).toBe(false)
+  expect('evidenceDriftShadow' in entry).toBe(false)
+  expect('evidenceDriftShadow' in receipt.sessions[0]!).toBe(false)
+  expect('p2SingleLegShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
+  expect('realizedPairShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
 })

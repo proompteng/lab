@@ -65,7 +65,17 @@ const ExecutionQualityScorecardSummary = Schema.Struct({
   observedSessions: Count,
   firstSession: Schema.NullOr(Date),
   lastSession: Schema.NullOr(Date),
-  summary: Schema.Struct(ExecutionQualityMetrics),
+  summary: Schema.Struct({
+    ...ExecutionQualityMetrics,
+    postedFeeDebitMicros: Schema.optionalKey(Money),
+    postedCoinCostMicros: Schema.optionalKey(Money),
+    pendingPostedFeeCount: Schema.optionalKey(Schema.NullOr(Count)),
+    unverifiedFeeDateCount: Schema.optionalKey(Schema.NullOr(Count)),
+    observedFeeMicros: Schema.optionalKey(Money),
+    cryptoCashAccrualsUnverified: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+    totalFeeMicros: Schema.optionalKey(Money),
+    avgTotalFeeBps: Schema.optionalKey(FiniteOrNull),
+  }),
   byStrategySymbol: Schema.Array(
     Schema.Struct({
       strategyName: Schema.NullOr(Text),
@@ -164,6 +174,8 @@ const ShadowChallengerComparisonRowSchema = Schema.Struct({
   cumulativeLiveNetMicros: Micros,
   cumulativeChallengerNetMicros: Micros,
   cumulativeExcessNetMicros: Micros,
+  netExcludingBestThreeMicros: Money,
+  excessExcludingBestThreeMicros: Money,
   meanDailyExcessBps: FiniteOrNull,
   entryFillRateDelta: FiniteOrNull,
   entryVsSignalSlippageDeltaBps: FiniteOrNull,
@@ -176,7 +188,7 @@ const ShadowChallengerComparisonRowSchema = Schema.Struct({
   status: Schema.Literals(['PROMOTED_SIGNAL', 'DECAYED', 'CONTINUE', 'INSUFFICIENT_DATA']),
 })
 const ShadowComparisonScorecardSummary = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v1'),
+  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v2'),
   mode: Schema.Literal('shadow'),
   grantsLiveCapitalAuthority: Schema.Literal(false),
   cohortId: Text,
@@ -187,9 +199,25 @@ const ShadowComparisonScorecardSummary = Schema.Struct({
 
 const KnownJevCohort = Schema.Literals(Object.keys(jevPrograms) as (keyof typeof jevPrograms)[])
 const FutureJevCohort = Schema.String.check(Schema.isPattern(/^JEV_V(?:6\d|[7-9]\d|\d{3,})$/))
+const JevCohortId = Schema.Union([KnownJevCohort, FutureJevCohort])
+const ProtocolCohortSummary = Schema.Struct({
+  cohort: JevCohortId,
+  strategyProtocol: Schema.NullOr(Sha256Schema),
+  strategyProtocolHashes: Schema.Array(Sha256Schema),
+  dates: Schema.Array(Date),
+  sessions: Count,
+  zeroFillSessions: Count,
+  settledSessions: Count,
+  fills: Count,
+  grossRealizedMicros: Money,
+  feesMicros: Money,
+  netRealizedMicros: Money,
+  tradedNotionalMicros: UnsignedMicros,
+  slippage: Distribution,
+})
 const JevCohortSlippage = Schema.Struct({
   ...Distribution.fields,
-  cohort: Schema.Union([KnownJevCohort, FutureJevCohort]),
+  cohort: JevCohortId,
   strategyProtocol: Schema.NullOr(Sha256Schema),
 }).check(
   Schema.makeFilter(
@@ -231,6 +259,8 @@ export const ScorecardReceipt = Schema.Struct({
   }),
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
+  protocolCohorts: Schema.optionalKey(Schema.Array(ProtocolCohortSummary)),
+  // Legacy read-only field retained so bayn-weekly-attribution-report.ts still decodes older scorecards.
   shadowComparison: Schema.optionalKey(Schema.NullOr(ShadowComparisonScorecardSummary)),
   sessions: Schema.Array(
     Schema.Struct({
@@ -238,6 +268,7 @@ export const ScorecardReceipt = Schema.Struct({
       registered: Bool,
       auditSessionSha256: Schema.NullOr(Sha256Schema),
       paperProofSha256: Schema.NullOr(Sha256Schema),
+      strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
       critical: Schema.Array(Text),
       missing: Schema.Array(Text),
       intradayPeakGrossMicros: Money,

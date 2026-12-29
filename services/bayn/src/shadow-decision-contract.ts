@@ -10,7 +10,11 @@ import { entryBracketProtection } from './execution/position-protection'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { isFrozenEvidence } from './immutable-evidence'
 import { createInternalSlot } from './internal-brand'
-import { verifiedJevEntryTargetHash } from './jev/decision'
+import {
+  verifiedJevEntryTargetHash,
+  withVerifiedJevTargetCapture,
+  type VerifiedJevDecisionEvidence,
+} from './jev/decision'
 import { makeEntryAblationPolicy } from './jev/entry-ablation-policy'
 import { jevProfitTargetLimitCeilings, jevProfitTargetLimitFloors } from './jev/exit'
 import {
@@ -61,6 +65,7 @@ import {
   recordedJevProtocolIdentityMatches,
 } from './shadow-decision-contract/jev-verification'
 import {
+  isOwnedExecutionMarketDataBinding,
   isSnapshotExecutionMarketDataBinding,
   reconciledPositionLiquidationBindingSchemaVersion,
   sameStrings,
@@ -104,6 +109,7 @@ export { executionCycleDecisionSchemaVersion, executionDecisionPlannerInput } fr
 const executionMaterialIssues = (
   document: ExecutionDecisionValidationMaterial,
   expectedJevProtocol?: JevProtocol,
+  capturedStrategyDecision?: { readonly target: object | undefined; readonly targetHash: string | undefined },
 ): readonly Schema.FilterIssue[] => {
   const issues: Schema.FilterIssue[] = []
   const planned = document.targetPlan.status === TargetPlanStatus.Planned
@@ -140,7 +146,9 @@ const executionMaterialIssues = (
   }
   const strategyDecision = document.strategyDecision
   if (strategyDecision !== undefined) {
-    const knownStrategyHash = verifiedJevEntryTargetHash(strategyDecision)
+    const knownStrategyHash =
+      verifiedJevEntryTargetHash(strategyDecision) ??
+      (capturedStrategyDecision?.target === strategyDecision ? capturedStrategyDecision.targetHash : undefined)
     const strategyDecisionHash =
       knownStrategyHash !== undefined ? Result.succeed(knownStrategyHash) : canonicalHashV1Result(strategyDecision)
     if (
@@ -180,6 +188,18 @@ const executionMaterialIssues = (
       })
   }
   const isClosePlan = isFlatExecutionTarget(strategyDecision) || usesExtendedCloseLease
+  if (
+    document.executionMarketDataRows?.trailing5sTradeBuckets !== undefined &&
+    (!usesEntryPricingMarketData ||
+      isClosePlan ||
+      document.bindings.strategyName !== 'jev' ||
+      !isProtectedEntryTarget(strategyDecision))
+  ) {
+    issues.push({
+      path: ['executionMarketDataRows'],
+      issue: 'execution trade ranges require a dedicated Jev entry price cut',
+    })
+  }
   if (
     document.entryLimitSlippageBps !== undefined &&
     (isClosePlan ||
@@ -631,11 +651,13 @@ const executionMaterialIssues = (
     // Rehydrate before evaluate() runs the full StateSchema checks and reproduces every approval hash.
     if (
       risk.facts?.state.orders === 'PLANNER' &&
-      (!requiresDurableRiskFacts || !isProtectedEntryTarget(document.strategyDecision) || plannerInput === undefined)
+      (!requiresDurableRiskFacts ||
+        (!isProtectedEntryTarget(document.strategyDecision) && !isFlatExecutionTarget(document.strategyDecision)) ||
+        plannerInput === undefined)
     ) {
       issues.push({
         path: ['deltaRisk', index, 'facts', 'state', 'orders'],
-        issue: 'requires the verified entry planner order history',
+        issue: 'requires the verified planner order history',
       })
       continue
     }
@@ -1020,6 +1042,18 @@ const decodeExecutionDecisionMaterialWithVerifiedTarget = Schema.decodeUnknownRe
   ExecutionDecisionMaterialWithVerifiedTargetSchema,
   strictParseOptions,
 )
+const ExecutionDecisionMaterialWithVerifiedTargetAndBindingSchema = Schema.Struct({
+  ...ExecutionDecisionMaterialSchema.fields,
+  bindings: Schema.Struct({
+    ...ExecutionDecisionMaterialSchema.fields.bindings.fields,
+    decisionMarketData: Schema.optionalKey(Schema.Unknown),
+  }),
+  strategyDecision: Schema.optionalKey(Schema.Unknown),
+})
+const decodeExecutionDecisionMaterialWithVerifiedTargetAndBinding = Schema.decodeUnknownResult(
+  ExecutionDecisionMaterialWithVerifiedTargetAndBindingSchema,
+  strictParseOptions,
+)
 
 export const makeObserveShadowDecisionDocument = (
   material: unknown,
@@ -1067,8 +1101,16 @@ export const makeExecutionDecisionDocument = (
       const detached = detachCanonicalValue(material) as Record<string, unknown>
       const detachedTarget = detached['strategyDecision']
       if (detachedTarget !== undefined && verifiedJevEntryTargetHash(detachedTarget) !== undefined) {
+        const detachedBindings = detached['bindings']
+        const ownedDecisionMarketData =
+          typeof detachedBindings === 'object' &&
+          detachedBindings !== null &&
+          isOwnedExecutionMarketDataBinding((detachedBindings as Record<string, unknown>)['decisionMarketData'])
+        const decodeResult = ownedDecisionMarketData
+          ? decodeExecutionDecisionMaterialWithVerifiedTargetAndBinding(detached)
+          : decodeExecutionDecisionMaterialWithVerifiedTarget(detached)
         return Result.flatMap(
-          Result.mapError(decodeExecutionDecisionMaterialWithVerifiedTarget(detached), (cause) =>
+          Result.mapError(decodeResult, (cause) =>
             makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
           ),
           (decoded) => {
@@ -1106,40 +1148,62 @@ export const decodeExecutionDecisionDocument = (
   )
 }
 
-/** Offline cross-build verifier: reproduce every native execution check against one preregistered Jev protocol. */
-export const decodeRegisteredJevExecutionDecisionDocument = (
+export interface DecodedRegisteredJevExecutionDecision {
+  readonly document: ExecutionDecisionDocument
+  readonly verifiedJevEvidence: VerifiedJevDecisionEvidence | undefined
+}
+
+/** Offline cross-build verifier returning the exact verified Jev evidence produced during decoding. */
+export const decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence = (
   input: unknown,
   expectedProtocol: JevProtocol,
-): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
+): Result.Result<DecodedRegisteredJevExecutionDecision, ShadowDecisionContractFailure> =>
   Result.gen(function* () {
     const protocol = yield* Result.mapError(decodeChartJevProtocol(expectedProtocol), (cause) =>
       decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause),
     )
-    const schema = ExecutionDecisionDocumentBaseSchema.check(
-      Schema.makeFilter((document) => {
-        const issues = [...executionMaterialIssues(document, protocol)]
-        if (
-          document.bindings.strategyName !== 'jev' ||
-          !recordedJevProtocolIdentityMatches(protocol, document.bindings.strategyProtocolHash, protocol)
-        ) {
-          issues.push({
-            path: ['bindings', 'strategyProtocolHash'],
-            issue: 'must match the preregistered Jev protocol identity',
-          })
-        }
-        const { contentHash, ...material } = document
-        const expectedHash = canonicalHashV1Result(material)
-        if (Result.isFailure(expectedHash) || expectedHash.success !== contentHash) {
-          issues.push({ path: ['contentHash'], issue: 'must match the canonical execution decision material' })
-        }
-        return issues
-      }),
-    )
-    return yield* Result.mapError(Schema.decodeUnknownResult(schema, strictParseOptions)(input), (cause) =>
+    const { result, capture } = withVerifiedJevTargetCapture((jevCapture) => {
+      const schema = ExecutionDecisionDocumentBaseSchema.check(
+        Schema.makeFilter((document) => {
+          const issues = [...executionMaterialIssues(document, protocol, jevCapture)]
+          if (
+            document.bindings.strategyName !== 'jev' ||
+            !recordedJevProtocolIdentityMatches(protocol, document.bindings.strategyProtocolHash, protocol)
+          ) {
+            issues.push({
+              path: ['bindings', 'strategyProtocolHash'],
+              issue: 'must match the preregistered Jev protocol identity',
+            })
+          }
+          const { contentHash, ...material } = document
+          const expectedHash = canonicalHashV1Result(material)
+          if (Result.isFailure(expectedHash) || expectedHash.success !== contentHash) {
+            issues.push({ path: ['contentHash'], issue: 'must match the canonical execution decision material' })
+          }
+          return issues
+        }),
+      )
+      return Schema.decodeUnknownResult(schema, strictParseOptions)(input)
+    })
+    const document = yield* Result.mapError(result, (cause) =>
       decodeDocumentFailure(
         'contract',
         'registered Jev execution decision document failed its durable contract',
         cause,
       ),
     )
+    const verifiedJevEvidence =
+      document.strategyDecision !== undefined && capture.target === document.strategyDecision
+        ? capture.source
+        : undefined
+    return { document, verifiedJevEvidence }
   })
+
+/** Offline cross-build verifier: reproduce every native execution check against one preregistered Jev protocol. */
+export const decodeRegisteredJevExecutionDecisionDocument = (
+  input: unknown,
+  expectedProtocol: JevProtocol,
+): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
+  decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence(input, expectedProtocol).pipe(
+    Result.map(({ document }) => document),
+  )

@@ -1,10 +1,12 @@
 import { Result, Schema } from 'effect'
 import { sha256 } from '../hash'
+import { quantityScale } from '../quantity'
 
 import { notionalMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
 import { Sha256Schema } from '../schemas'
 import { reconciliationIncompleteRestrictionReason } from './authority'
+import { pendingExposureBySymbol, type PendingOrderAmount } from './pending-exposure'
 import type { OrderStatus } from './contracts'
 import { legacyAuthorityGenerationV2SchemaVersion, legacyAuthorityGenerationV3SchemaVersion } from './legacy-wire'
 
@@ -46,7 +48,8 @@ export interface ExecutionMandateAllocationFacts {
     readonly filledQuantityAtoms: string
     readonly limitPriceMicros?: string | undefined
     readonly stopPriceMicros?: string | undefined
-    readonly intentId?: string | undefined
+    readonly parentBrokerOrderId?: string | undefined
+    readonly notionalMicros?: string | undefined
     readonly brokerOrderId: string
   }[]
   readonly referencePriceMicros: Readonly<Record<string, string>>
@@ -61,6 +64,7 @@ export type ExecutionMandateAllocationFailure =
     }
   | { readonly _tag: 'InvalidPositionReferenceNotional'; readonly cause: unknown; readonly symbol: string }
   | { readonly _tag: 'MissingPositionReferencePrice'; readonly symbol: string }
+  | { readonly _tag: 'OpenOrderNotionalUnavailable'; readonly symbol: string; readonly brokerOrderId: string }
 
 const nonNegative = (value: bigint): bigint => (value < 0n ? 0n : value)
 const absolute = (value: bigint): bigint => (value < 0n ? -value : value)
@@ -111,40 +115,93 @@ const TERMINAL_ORDER_STATUSES = new Set<string>([
   'EXPIRED',
 ] satisfies readonly `${OrderStatus}`[])
 const isTerminalOrderStatus = (status: string): boolean => TERMINAL_ORDER_STATUSES.has(status)
-const QUANTITY_SCALE = 1_000_000_000n
 
-/**
- * Worst-case net buy/sell envelope across independently executable open orders, grouping mutually
- * exclusive protective orders by (symbol, side, intentId) to match mutation-authority.ts.
- */
-const existingOpenOrderNetEnvelopeMicros = (
-  facts: ExecutionMandateAllocationFacts,
-): { readonly buyMicros: bigint; readonly sellMicros: bigint } => {
-  const orders = facts.openOrders
-  if (orders === undefined || orders.length === 0) return { buyMicros: 0n, sellMicros: 0n }
-  const groupedBuys = new Map<string, bigint>()
-  const groupedSells = new Map<string, bigint>()
-  for (const order of orders) {
-    if (isTerminalOrderStatus(order.status) || order.quantityAtoms === undefined) continue
-    const remaining = BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
-    if (remaining <= 0n) continue
-    const limit = order.limitPriceMicros === undefined ? 0n : BigInt(order.limitPriceMicros)
-    const stop = order.stopPriceMicros === undefined ? 0n : BigInt(order.stopPriceMicros)
+const existingOpenOrderExposure = (facts: ExecutionMandateAllocationFacts) => {
+  const pending: PendingOrderAmount[] = []
+  for (const order of facts.openOrders ?? []) {
+    if (isTerminalOrderStatus(order.status)) continue
+    const remainingAtoms =
+      order.quantityAtoms === undefined ? undefined : BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
+    if (remainingAtoms !== undefined && remainingAtoms <= 0n) continue
+    const limit = BigInt(order.limitPriceMicros ?? '0')
+    const stop = BigInt(order.stopPriceMicros ?? '0')
     const price = limit >= stop ? limit : stop
-    if (price <= 0n) continue
-    const notional = (remaining * price + QUANTITY_SCALE - 1n) / QUANTITY_SCALE
-    const groupKey =
-      order.intentId !== undefined ? `${order.symbol}|${order.side}|${order.intentId}` : order.brokerOrderId
-    const map = order.side === 'BUY' ? groupedBuys : groupedSells
-    const prev = map.get(groupKey) ?? 0n
-    if (notional > prev) map.set(groupKey, notional)
+    const amount =
+      remainingAtoms === undefined
+        ? BigInt(order.notionalMicros ?? '0')
+        : (remainingAtoms * price + quantityScale - 1n) / quantityScale
+    if (amount <= 0n)
+      return Result.fail({
+        _tag: 'OpenOrderNotionalUnavailable' as const,
+        symbol: order.symbol,
+        brokerOrderId: order.brokerOrderId,
+      })
+    // Normalized OCO roots have no order class. Their stop points to the profit order's own broker ID.
+    pending.push({
+      symbol: order.symbol,
+      side: order.side,
+      amount,
+      remainingAtoms,
+      group: order.parentBrokerOrderId ?? order.brokerOrderId,
+    })
   }
   let buyMicros = 0n
-  for (const value of groupedBuys.values()) buyMicros += value
   let sellMicros = 0n
-  for (const value of groupedSells.values()) sellMicros += value
-  return { buyMicros, sellMicros }
+  let openingGrossMicros = 0n
+  for (const exposure of pendingExposureBySymbol(facts.positions, pending).values()) {
+    buyMicros += exposure.buyMicros
+    sellMicros += exposure.sellMicros
+    openingGrossMicros += exposure.openingGrossMicros
+  }
+  return Result.succeed({ buyMicros, sellMicros, openingGrossMicros })
 }
+
+export interface ExecutionMandateExposureEnvelope {
+  readonly currentReferenceGrossExposureMicros: bigint
+  readonly grossHeadroomMicros: bigint
+  readonly longNetHeadroomMicros: bigint
+  readonly shortNetHeadroomMicros: bigint
+  readonly remainingDailyTradedNotionalMicros: bigint | null
+  readonly pendingEnvelope: {
+    readonly buyMicros: bigint
+    readonly sellMicros: bigint
+    readonly openingGrossMicros: bigint
+  }
+}
+
+export const executionMandateExposureEnvelope = (
+  facts: ExecutionMandateAllocationFacts,
+): Result.Result<ExecutionMandateExposureEnvelope, ExecutionMandateAllocationFailure> =>
+  Result.flatMap(currentReferenceGrossExposureMicros(facts), (currentReferenceGrossExposure) => {
+    const pending = existingOpenOrderExposure(facts)
+    if (Result.isFailure(pending)) return Result.fail(pending.failure)
+    const pendingEnvelope = pending.success
+    const grossHeadroomMicros =
+      facts.disjointEntry === true
+        ? nonNegative(facts.maxGrossExposureMicros - currentReferenceGrossExposure - pendingEnvelope.openingGrossMicros)
+        : nonNegative(facts.maxGrossExposureMicros)
+    const currentNet = currentSignedNetExposureMicros(facts)
+    const longNetHeadroomMicros =
+      facts.disjointEntry === true
+        ? nonNegative(facts.maxNetExposureMicros - (currentNet + pendingEnvelope.buyMicros))
+        : nonNegative(facts.maxNetExposureMicros)
+    const shortNetHeadroomMicros =
+      facts.disjointEntry === true
+        ? nonNegative(facts.maxNetExposureMicros - (-currentNet + pendingEnvelope.sellMicros))
+        : nonNegative(facts.maxNetExposureMicros)
+    const remainingDailyTradedNotionalMicros =
+      facts.maxDailyTradedNotionalMicros === null
+        ? null
+        : nonNegative(facts.maxDailyTradedNotionalMicros - facts.dailyTradedNotionalMicros)
+    return Result.succeed({
+      currentReferenceGrossExposureMicros: currentReferenceGrossExposure,
+      grossHeadroomMicros,
+      longNetHeadroomMicros,
+      shortNetHeadroomMicros,
+      remainingDailyTradedNotionalMicros,
+      pendingEnvelope,
+    })
+  })
 
 /**
  * Bounds entry target construction by a sell-plus-buy turnover upper bound. Current reference gross exposure plus
@@ -189,8 +246,16 @@ export const executionMandateAllocationCapitalMicros = (
       grossTargetWeight,
       signedTargetWeights,
     }),
-    ({ currentReferenceGrossExposure, grossTargetWeight, signedTargetWeights }) => {
-      if (remainingReferenceTurnover !== null && currentReferenceGrossExposure > remainingReferenceTurnover) {
+    ({
+      currentReferenceGrossExposure,
+      grossTargetWeight,
+      signedTargetWeights,
+    }): Result.Result<bigint, ExecutionMandateAllocationFailure> => {
+      if (
+        facts.disjointEntry !== true &&
+        remainingReferenceTurnover !== null &&
+        currentReferenceGrossExposure > remainingReferenceTurnover
+      ) {
         return Result.fail({
           _tag: 'CurrentExposureExceedsRemainingTurnover',
           currentReferenceGrossExposureMicros: currentReferenceGrossExposure,
@@ -200,10 +265,9 @@ export const executionMandateAllocationCapitalMicros = (
       if (grossTargetWeight === 0n) return Result.succeed(0n)
       const capitalForNotional = (notional: bigint): bigint =>
         (nonNegative(notional) * WEIGHT_SCALE) / grossTargetWeight
-      const grossHeadroom =
-        facts.disjointEntry === true
-          ? nonNegative(facts.maxGrossExposureMicros - currentReferenceGrossExposure)
-          : facts.maxGrossExposureMicros
+      const envelope = executionMandateExposureEnvelope(facts)
+      if (Result.isFailure(envelope)) return Result.fail(envelope.failure)
+      const { grossHeadroomMicros, longNetHeadroomMicros, shortNetHeadroomMicros } = envelope.success
       const netCapitalCap = (() => {
         if (signedTargetWeights === undefined) {
           return capitalForNotional(facts.maxNetExposureMicros)
@@ -217,17 +281,12 @@ export const executionMandateAllocationCapitalMicros = (
           else if (weight < 0) shortWeightUnits += scaled
         }
         const currentNet = currentSignedNetExposureMicros(facts)
-        const pendingEnvelope = existingOpenOrderNetEnvelopeMicros(facts)
-        const worstPositiveNet = currentNet + pendingEnvelope.buyMicros
-        const worstNegativeNet = -currentNet + pendingEnvelope.sellMicros
         const caps: bigint[] = []
         if (longWeightUnits > 0n) {
-          const longHeadroom = nonNegative(facts.maxNetExposureMicros - worstPositiveNet)
-          caps.push((longHeadroom * WEIGHT_SCALE) / longWeightUnits)
+          caps.push((longNetHeadroomMicros * WEIGHT_SCALE) / longWeightUnits)
         }
         if (shortWeightUnits > 0n) {
-          const shortHeadroom = nonNegative(facts.maxNetExposureMicros - worstNegativeNet)
-          caps.push((shortHeadroom * WEIGHT_SCALE) / shortWeightUnits)
+          caps.push((shortNetHeadroomMicros * WEIGHT_SCALE) / shortWeightUnits)
         }
         if (caps.length === 0) {
           return absolute(currentNet) <= facts.maxNetExposureMicros ? facts.accountEquityMicros : 0n
@@ -237,11 +296,17 @@ export const executionMandateAllocationCapitalMicros = (
       return Result.succeed(
         [
           facts.accountEquityMicros,
-          capitalForNotional(grossHeadroom),
+          capitalForNotional(grossHeadroomMicros),
           netCapitalCap,
           ...(remainingReferenceTurnover === null
             ? []
-            : [capitalForNotional(remainingReferenceTurnover - currentReferenceGrossExposure)]),
+            : [
+                capitalForNotional(
+                  facts.disjointEntry === true
+                    ? remainingReferenceTurnover
+                    : remainingReferenceTurnover - currentReferenceGrossExposure,
+                ),
+              ]),
         ]
           .map(nonNegative)
           .reduce((minimum, value) => (value < minimum ? value : minimum)),

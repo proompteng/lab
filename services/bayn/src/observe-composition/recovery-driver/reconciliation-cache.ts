@@ -16,11 +16,14 @@ import { cyclePassLogFacts } from '../../cycle/runner/pass-decisions'
 import { decideIdleReconciliationCadence } from '../../cycle/runner/reconciliation-cadence'
 import type { CycleDecisionBindingEvidence } from '../../cycle/store/model'
 import { OperationalError } from '../../errors'
+import { canonicalJsonEqualV1 } from '../../hash'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } from '../../execution/contracts'
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { AutonomousCyclePassObservation } from '../../runtime-state'
+import { verifiedObservationSnapshot } from '../../jev/observation'
+import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
 import {
   decisionSourceRows,
   reconstructBoundIntradaySnapshot,
@@ -28,7 +31,7 @@ import {
 } from '../../shadow-decision-contract'
 import { isReconciliationPreparationContention } from '../../reconciliation/broker-containment'
 import { reconciliationObservationCut } from '../../reconciliation/broker-reconciler-program'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, newYorkDateFromEpochMillis } from '../../time'
 import {
   ReconciliationPassTimeoutError,
   observePass,
@@ -56,6 +59,8 @@ export const reconciliationReusableUntil = (
   authority = cached.riskContext.authority,
 ): number | undefined => {
   if (
+    !Number.isFinite(now) ||
+    newYorkDateFromEpochMillis(now) !== cached.riskContext.tradingDate ||
     authority === null ||
     cached.riskContext.authority?.generationHash !== authority.generationHash ||
     cached.riskContext.authority.version !== authority.version ||
@@ -138,7 +143,13 @@ export const reconciliationForPreparation = <R>(
         const current = yield* Ref.get(state)
         if (current.matches('PreflightFresh')) {
           const next = yield* send({ type: 'CONSUME_PREFLIGHT', authority })
-          if (next.matches('ConfirmedFresh') && next.context.cached !== undefined) return next.context.cached
+          if (
+            next.matches('ConfirmedFresh') &&
+            next.context.cached !== undefined &&
+            Number.isFinite(now) &&
+            newYorkDateFromEpochMillis(now) === next.context.cached.riskContext.tradingDate
+          )
+            return next.context.cached
           return yield* refreshAndRemember
         }
         const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
@@ -219,8 +230,36 @@ export const verifyDecisionBindingEvidence = (
       )
     inputs.push({ binding: pricing, rows: document.executionMarketDataRows })
   }
-  return Effect.forEach(inputs, ({ binding: source, rows }) => {
-    const snapshot = rows === undefined ? undefined : reconstructBoundIntradaySnapshot(source, rows)
+  const retainedObservation =
+    'strategyDecision' in document && isProtectedEntryTarget(document.strategyDecision)
+      ? document.strategyDecision.evidence.observation
+      : undefined
+  const retainedDecisionSnapshot =
+    retainedObservation === undefined ? undefined : verifiedObservationSnapshot(retainedObservation)
+  return Effect.forEach(inputs, ({ binding: source, rows }, index) => {
+    const expectedSnapshotSchema =
+      source.schemaVersion === 'bayn.execution-market-data-binding.v4'
+        ? 'bayn.simulated-market-snapshot.v2'
+        : 'bayn.streaming-market-snapshot.v1'
+    const { schemaVersion: _bindingVersion, snapshotSchemaVersion, ...sourceMaterial } = source
+    const snapshot =
+      index === 0 &&
+      retainedObservation !== undefined &&
+      retainedDecisionSnapshot !== undefined &&
+      rows === retainedObservation.rows &&
+      snapshotSchemaVersion === expectedSnapshotSchema &&
+      retainedDecisionSnapshot.manifest.schemaVersion === expectedSnapshotSchema &&
+      retainedDecisionSnapshot.manifest.snapshotId === source.snapshotId &&
+      retainedDecisionSnapshot.manifest.contentHash === source.contentHash &&
+      retainedDecisionSnapshot.manifest.observedAt === source.observedAt &&
+      canonicalJsonEqualV1(
+        { ...sourceMaterial, schemaVersion: snapshotSchemaVersion },
+        retainedDecisionSnapshot.manifest,
+      )
+        ? retainedDecisionSnapshot
+        : rows === undefined
+          ? undefined
+          : reconstructBoundIntradaySnapshot(source, rows)
     if (snapshot === undefined)
       return Effect.fail(
         new CycleDecisionBuildError({
@@ -313,6 +352,12 @@ export const isBusyReconciliationPreparation = (error: CycleRunnerError): boolea
   error.cause instanceof OperationalError &&
   isReconciliationPreparationContention(error.cause.cause)
 
+export const isReconciliationPassTimeout = (error: CycleRunnerError): boolean =>
+  error.operation === 'reconcile' &&
+  error.cause instanceof OperationalError &&
+  error.cause.operation === 'reconciliation' &&
+  error.cause.cause instanceof ReconciliationPassTimeoutError
+
 export const reconciliationMissReason = (
   error: CycleRunnerError,
 ):
@@ -357,12 +402,13 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
     const decision = decideIdleReconciliationCadence(state, nowNanos, input.reconciliationIntervalMs)
     if (
       decision._tag === 'RECONCILE' ||
-      // An admitted wake can find a fresh projection or a released preparation lease before the timer.
+      // An admitted wake can find a fresh projection, a released preparation lease, or a recovered pass before the timer.
       // Revalidate the durable fences; provider failures retain their existing recovery backoff.
       (state.lastFailure !== undefined &&
         (pendingBrokerReconciliation(state.lastFailure) !== undefined ||
           isMissingBrokerObservation(state.lastFailure) ||
-          isBusyReconciliationPreparation(state.lastFailure)))
+          isBusyReconciliationPreparation(state.lastFailure) ||
+          isReconciliationPassTimeout(state.lastFailure)))
     )
       return yield* attemptMutationIdleReconciliation(cadence, reconcile)
     else if (state.lastFailure !== undefined) return yield* state.lastFailure

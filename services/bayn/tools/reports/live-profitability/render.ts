@@ -24,10 +24,15 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         ...session.bySleeve.map((row) => ({ name: row.sleeve, ...row })),
         ...session.bySymbol.map((row) => ({ name: row.symbol, ...row })),
       ]
+      const protocols = session.strategyProtocolHashes
+      const protocolSuffix =
+        protocols !== undefined && protocols.length > 0
+          ? `; protocol${protocols.length === 1 ? '' : 's'}: ${protocols.map((h) => h.slice(0, 12)).join(', ')}`
+          : ''
       return [
         '',
         `## ${session.date} — ${session.verdict}`,
-        `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}.`,
+        `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}${protocolSuffix}.`,
         '',
         '| Scope | Gross $ | Net $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
         '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',

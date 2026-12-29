@@ -5,7 +5,13 @@ import { v59SessionFixture } from '../../src/jev/v59-xenon-cutover.test-support'
 import { IsoDateSchema } from '../../src/schemas'
 import { streamingFixtureRequest } from '../../src/testing/streaming-market-fixture'
 import { OpeningSessionSchema } from './opening-chart-study'
-import { createRollingXenonStudy, planWindows, replayRollingXenon } from './rolling-xenon'
+import {
+  createRollingXenonStudy,
+  estimateRollingXenonEdge,
+  evaluateRollingXenonStudyCost,
+  planWindows,
+  replayRollingXenon,
+} from './rolling-xenon'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const open = Date.parse('2026-09-04T13:30:00Z')
@@ -228,7 +234,16 @@ test('late entries face an immediate phase close, including spread and costs', (
   const q = [end + 900, end + 950, 103.3, 103.31, 10, 5] as const
   const plan = {
     ...planWindows(session, [[sessionDate, minute, symbol, q, [end + 2100, end + 2200, 103.3, 103.31, 10, 5]]]),
-    windows: [{ minute, present: 17, lookbackPresent: 17, signals }],
+    windows: [
+      {
+        minute,
+        present: 17,
+        lookbackPresent: 17,
+        signals,
+        benchmarkAtr10Bps: signals[0]?.atr10Bps ?? null,
+        benchmarkRqBps: signals[0]?.rqBps ?? null,
+      },
+    ],
   }
   const result = replayRollingXenon(plan, 'rolling', 'quotes')
   expect(result.trades).toHaveLength(1)
@@ -340,4 +355,319 @@ test('the funded profit limit exits before a reversal, and simultaneous stop and
   const winner = run(101)
   expect(winner.trades[0]).toMatchObject({ exitMinute: 183, exit: 117.19, stopped: false })
   expect(run(95)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { unpriced: 1 } })
+})
+
+test('one fill per window retains later windows and uses the first funded fill without resizing', () => {
+  const plan = planWindows(session)
+  const { runs } = createRollingXenonStudy('bars')(plan)
+  expect(runs.onePerWindow.trades.map((t) => t.minute)).toEqual([45, 195])
+  expect(runs.onePerWindow.trades[0]).toEqual(runs.rolling.trades[0])
+  expect(runs.onePerWindow.turnover).toBeLessThan(runs.rolling.turnover)
+  const first = plan.windows[0]!
+  const unfunded = { ...first, signals: first.signals.map((s, i) => (i === 0 ? { ...s, notionalUsd: 0 } : s)) }
+  const result = replayRollingXenon({ ...plan, windows: [unfunded] }, 'one-per-window', 'bars')
+  expect(result.trades.map((t) => t.symbol)).toEqual([first.signals[1]!.symbol])
+  expect(result.skips['funding']).toBe(1)
+})
+
+test('the first partial fill closes the entire grace window, without charging for unneeded quotes', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const symbol = window.signals[0]!.symbol
+  const end = at(window.minute + 1)
+  const priced = planWindows(session, [
+    [
+      sessionDate,
+      window.minute,
+      symbol,
+      [end + 900, end + 950, 100.45, 100.46, 100, 100],
+      [end + 2300, end + 2400, 100.45, 100.46, 1, 1],
+    ],
+  ])
+  const isolated = { ...priced, windows: [window] }
+  const candidate = replayRollingXenon(isolated, 'one-per-window', 'quotes')
+  expect(candidate.trades.map((t) => t.shares)).toEqual([1])
+  expect(candidate.netUsd).not.toBeNull()
+  expect(replayRollingXenon(isolated, 'rolling', 'quotes').netUsd).toBeNull()
+  expect(replayRollingXenon({ ...isolated, book: new Map() }, 'one-per-window', 'quotes').netUsd).toBeNull()
+})
+
+test('an execution quote cannot choose a substitute at the same timestamp', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const end = at(window.minute + 1)
+  const simulate = (ask: number) => {
+    const quotes = window.signals.map(
+      ({ symbol }, i) =>
+        [
+          sessionDate,
+          window.minute,
+          symbol,
+          [end + 900, end + 950, 100.45, 100.46, 100, 100],
+          [end + 2300, end + 2400, 100.45, i === 0 ? ask : 100.46, 100, 100],
+        ] as const,
+    )
+    const priced = planWindows(session, quotes)
+    return replayRollingXenon({ ...priced, windows: [window] }, 'one-per-window', 'quotes')
+  }
+  expect(simulate(100.46).trades.map((t) => t.symbol)).toEqual([window.signals[0]!.symbol])
+  expect(simulate(101)).toMatchObject({ trades: [], netUsd: 0, skips: { 'missed-limit': 1 } })
+})
+
+test('the future opening price cannot resize an order, choose another leg or release its reserved capital', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const symbol = window.signals[0]!.symbol
+  const atPrice = (price: number) => {
+    const changed = planWindows({
+      ...session,
+      bars: session.bars.map((b) =>
+        b.symbol === symbol && b.minute === 47
+          ? { ...b, open: price, high: Math.max(b.high, price), low: Math.min(b.low, price) }
+          : b,
+      ),
+    })
+    return { ...changed, windows: [window] }
+  }
+  const run = (price: number) => replayRollingXenon(atPrice(price), 'one-per-window', 'bars')
+  expect(run(100.01).trades[0]!.requested).toBe(run(100.51).trades[0]!.requested)
+  expect(run(101)).toMatchObject({ trades: [], netUsd: 0, skips: { 'missed-limit': 1 } })
+  const basket = (price: number) => replayRollingXenon({ ...atPrice(price), equity: 49000 }, 'rolling', 'bars').trades
+  expect(basket(101)).toEqual(basket(100.45).slice(1))
+})
+
+test('short funding reserves the higher planned price and fails closed if actual collateral exceeds cash', () => {
+  const replay = (improve: number) => {
+    const plan = planWindows({
+      ...session,
+      equityMicros: '93005280000',
+      bars: session.bars.map((b) => {
+        const price = 200 - b.open + (b.minute === 47 ? improve : 0)
+        return { ...b, open: price, high: price, low: price, close: price }
+      }),
+    })
+    return replayRollingXenon({ ...plan, windows: [plan.windows[0]!] }, 'rolling', 'bars')
+  }
+  const result = replay(0)
+  expect(result.trades.map((t) => t.requested)).toEqual([361, 261])
+  expect(result.trades.reduce((sum, t) => sum + 1.5 * 99.55 * t.requested, 0)).toBeLessThanOrEqual(93005.28)
+  expect(result.netUsd).not.toBeNull()
+  expect(replay(0.25)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { 'insufficient-collateral': 1 } })
+})
+
+test('gated-rolling skips weak signals, waits for a fill before capping, and blocks later windows after filling', () => {
+  const plan = planWindows(session)
+  const weakWindow = {
+    ...plan.windows[0]!,
+    benchmarkAtr10Bps: 200,
+    benchmarkRqBps: 5,
+  }
+  const strongWindow = {
+    ...plan.windows[1]!,
+    benchmarkAtr10Bps: 200,
+    benchmarkRqBps: 20,
+  }
+  const cappedWindow = {
+    ...plan.windows[13]!,
+    benchmarkAtr10Bps: 200,
+    benchmarkRqBps: 20,
+  }
+  const result = replayRollingXenon(
+    { ...plan, windows: [weakWindow, strongWindow, cappedWindow] },
+    'gated-rolling',
+    'bars',
+  )
+  expect(result.trades.map((t) => t.minute)).toEqual([strongWindow.minute, strongWindow.minute, strongWindow.minute])
+  expect(result.skips['gate-weak_vol_normalized_signal']).toBe(1)
+  expect(result.skips['gate-p2_session_cap_reached']).toBe(1)
+
+  // Missing entry bars on the first strong window do NOT consume the 1-basket session cap
+  const missingOpen = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 62) })
+  const w1 = { ...missingOpen.windows[1]!, benchmarkAtr10Bps: 200, benchmarkRqBps: 20 }
+  const w2 = { ...missingOpen.windows[2]!, benchmarkAtr10Bps: 200, benchmarkRqBps: 20 }
+  const retried = replayRollingXenon({ ...missingOpen, windows: [w1, w2] }, 'gated-rolling', 'bars')
+  expect(retried.trades.map((t) => t.minute)).toEqual([w2.minute, w2.minute, w2.minute])
+  expect(retried.netUsd).toBeNull()
+
+  // Study output includes gatedRolling alongside existing schedules
+  const study = createRollingXenonStudy('bars')(plan)
+  expect(study.runs.gatedRolling.schedule).toBe('gated-rolling')
+  expect(study.runs.gatedRolling.trades.every((t) => t.minute === study.runs.gatedRolling.trades[0]?.minute)).toBe(true)
+
+  // When no ETF leg is emitted (e.g. tight equity budget), planWindows uses QQQ median ATR10 (matching planner)
+  const tightSemiOnly = planWindows({
+    ...session,
+    equityMicros: '20000000000',
+    xenonHistory: xenonHistory.map((day, i) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([symbol, stats]) => [
+          symbol,
+          { ...stats, rangeBps: symbol === 'QQQ' ? (i === 0 ? 1000 : 200) : 400 },
+        ]),
+      ),
+    })),
+    bars: session.bars.map((b) =>
+      b.symbol === 'QQQ' && b.minute === 45 ? { ...b, open: 100.31, high: 100.31, low: 100.31, close: 100.31 } : b,
+    ),
+  })
+  const firstTightWindow = tightSemiOnly.windows[0]!
+  expect(firstTightWindow.signals.length).toBeGreaterThan(0)
+  expect(firstTightWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
+  expect(firstTightWindow.benchmarkAtr10Bps).toBe(200)
+
+  // QQQ median <= 20 bps falls back to 240 bps, matching XenonIntradayCorePlanner.atr10Bps()
+  const lowRangeSemiOnly = planWindows({
+    ...session,
+    equityMicros: '20000000000',
+    xenonHistory: xenonHistory.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([symbol, stats]) => [
+          symbol,
+          { ...stats, rangeBps: symbol === 'QQQ' ? 15 : 400 },
+        ]),
+      ),
+    })),
+    bars: session.bars.map((b) =>
+      b.symbol === 'QQQ' && b.minute === 45 ? { ...b, open: 100.31, high: 100.31, low: 100.31, close: 100.31 } : b,
+    ),
+  })
+  const firstLowWindow = lowRangeSemiOnly.windows[0]!
+  expect(firstLowWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
+  expect(firstLowWindow.benchmarkAtr10Bps).toBe(240)
+
+  // When IWM leads historical dollar volume and tight equity omits the ETF leg, planWindows preserves IWM's ATR10 (400 bps)
+  const iwmTopSemiOnly = planWindows({
+    ...session,
+    equityMicros: '20000000000',
+    xenonHistory: xenonHistory.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([symbol, stats]) => [
+          symbol,
+          {
+            ...stats,
+            rangeBps: symbol === 'QQQ' ? 200 : 400,
+            volume: symbol === 'IWM' ? 50_000 : symbol === 'QQQ' ? 10_000 : 5_000,
+          },
+        ]),
+      ),
+    })),
+    bars: session.bars.map((b) =>
+      b.symbol === 'IWM' && b.minute === 45 ? { ...b, open: 100.31, high: 100.31, low: 100.31, close: 100.31 } : b,
+    ),
+  })
+  const firstIwmWindow = iwmTopSemiOnly.windows[0]!
+  expect(firstIwmWindow.signals.length).toBeGreaterThan(0)
+  expect(firstIwmWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
+  expect(firstIwmWindow.benchmarkAtr10Bps).toBe(400)
+  expect(replayRollingXenon({ ...iwmTopSemiOnly, windows: [firstIwmWindow] }, 'gated-rolling', 'bars')).toMatchObject({
+    trades: [],
+    skips: { 'gate-weak_vol_normalized_signal': 1 },
+  })
+})
+
+const studyCosts = { grossEdgeBps: 14, uncertaintyBps: 2, spreadBps: 3, delayCostBps: 1, feeBps: 2, slippageBps: 6 }
+
+test('only admits a strictly positive margin after uncertainty and all round trip costs', () => {
+  expect(evaluateRollingXenonStudyCost(studyCosts)).toMatchObject({ status: 'REJECT', hurdleBps: 14, netEdgeBps: 0 })
+  expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 15 })).toMatchObject({
+    status: 'ADMIT',
+    netEdgeBps: 1,
+  })
+  expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: -15 }).status).toBe('REJECT')
+})
+
+test('missing costs, non-finite inputs, and negative costs never admit a leg', () => {
+  for (const v of [null, -1, NaN, Infinity]) {
+    expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 100, feeBps: v })).toEqual({
+      status: 'INSUFFICIENT_EVIDENCE',
+      missing: ['feeBps'],
+      hurdleBps: null,
+      netEdgeBps: null,
+    })
+  }
+})
+
+test('excludes current and future returns and requires independent past sessions', () => {
+  const history = Array.from({ length: 21 }, (_, i) => ({
+    sessionDate: '2026-10-' + String(i + 1).padStart(2, '0'),
+    grossBps: i,
+    feeBps: 1,
+  }))
+  expect(estimateRollingXenonEdge(history, '2026-10-20')).toMatchObject({
+    sampleSize: 19,
+    grossEdgeBps: null,
+    uncertaintyBps: null,
+    feeBps: null,
+    exitSpreadBps: null,
+    exitSpreadSampleSize: 0,
+  })
+  const estimate = estimateRollingXenonEdge(history, '2026-10-21')
+  expect(estimate).toMatchObject({
+    sampleSize: 20,
+    grossEdgeBps: 9.5,
+    feeBps: 1,
+    exitSpreadBps: null,
+    exitSpreadSampleSize: 0,
+  })
+  expect(estimate.uncertaintyBps).toBeCloseTo(1.96 * Math.sqrt(35 / 20))
+  expect(() => estimateRollingXenonEdge([...history, history[0]!], '2026-10-21')).toThrow()
+})
+
+test('fails closed on partial displayed depth and rejects when L1 net edge is already non-positive', () => {
+  expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 20, depthCoverageRatio: 0.5 })).toMatchObject({
+    status: 'INSUFFICIENT_EVIDENCE',
+    hurdleBps: 14,
+    netEdgeBps: 6,
+    missing: ['displayedDepth'],
+  })
+  expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 14, depthCoverageRatio: 0.5 })).toMatchObject({
+    status: 'REJECT',
+    hurdleBps: 14,
+    netEdgeBps: 0,
+    missing: ['displayedDepth'],
+  })
+  expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 10, depthCoverageRatio: 0.5 })).toMatchObject({
+    status: 'REJECT',
+    hurdleBps: 14,
+    netEdgeBps: -4,
+    missing: ['displayedDepth'],
+  })
+  for (const ratio of [1, 1.5]) {
+    expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 15, depthCoverageRatio: ratio })).toMatchObject(
+      {
+        status: 'ADMIT',
+        hurdleBps: 14,
+        netEdgeBps: 1,
+        missing: [],
+      },
+    )
+  }
+  for (const bad of [null, 0, -0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    expect(evaluateRollingXenonStudyCost({ ...studyCosts, grossEdgeBps: 20, depthCoverageRatio: bad })).toEqual({
+      status: 'INSUFFICIENT_EVIDENCE',
+      hurdleBps: null,
+      netEdgeBps: null,
+      missing: ['depthCoverageRatio'],
+    })
+  }
+})
+
+test('averages causal exit spread across prior sessions and rejects invalid exit spreads', () => {
+  const history = Array.from({ length: 20 }, (_, i) => ({
+    sessionDate: '2026-10-' + String(i + 1).padStart(2, '0'),
+    grossBps: 20,
+    feeBps: 1,
+    exitSpreadBps: i < 10 ? 4 : i < 18 ? 10 : null,
+  }))
+  const estimate = estimateRollingXenonEdge(history, '2026-10-21')
+  expect(estimate.exitSpreadSampleSize).toBe(18)
+  expect(estimate.exitSpreadBps).toBeCloseTo((10 * 4 + 8 * 10) / 18)
+  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    expect(() =>
+      estimateRollingXenonEdge([...history.slice(0, 19), { ...history[19]!, exitSpreadBps: bad }], '2026-10-21'),
+    ).toThrow()
+  }
 })

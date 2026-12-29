@@ -438,6 +438,9 @@ export const executionControllerSuccessorSchedule = (
     state.nextDueAt < decodedNextDueAt.success
       ? state.nextDueAt
       : decodedNextDueAt.success
+  const hasHeldPositionEvidence =
+    result.observation?.result === 'SUCCESS' &&
+    (result.observation.positionMarks !== undefined || result.observation.positionHold !== undefined)
   // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
   // without inventing polling from a legacy delay; broker and control events can still wake promptly.
   const availableAt = reconciliationOrAuthorityRetry
@@ -449,7 +452,9 @@ export const executionControllerSuccessorSchedule = (
           result.observation.waitReason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           result.observation.waitReason === 'POST_MUTATION_RECONCILIATION'
         ? dueAt
-        : result.observation.readiness?.availableAt
+        : hasHeldPositionEvidence
+          ? undefined
+          : result.observation.readiness?.availableAt
   return Result.succeed({
     ...(dueAt === undefined ? {} : { nextDueAt: dueAt }),
     ...(availableAt !== undefined && availableAt > result.completedAt ? { marketEligibleAt: availableAt } : {}),

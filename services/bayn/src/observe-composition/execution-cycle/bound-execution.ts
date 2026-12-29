@@ -1,5 +1,6 @@
-import { Effect } from 'effect'
+import { Effect, Result } from 'effect'
 
+import { BrokerRead } from '../../broker/alpaca/model'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
@@ -8,6 +9,7 @@ import { IntentStore } from '../../execution/intents/domain'
 import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSubject } from '../../execution/mandate'
 import { MutationStore } from '../../execution/mutations/model'
 import { SubmissionDenialReason } from '../../execution/submission-denial'
+import { jevBrokerEvidenceFreshUntilMs } from '../../jev/exit'
 import { quantityScale } from '../../quantity'
 import { regularEquitySessionCloseAt } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -181,15 +183,30 @@ export const executePreparedMutationCycleStep = (
         `bound cycle ${cycle.identity.cycleId}: intent ${step.intentId} submit settled ${executed.settlement.outcome}`,
       )
     }
-    if (executed.mutationAdvanced)
+    if (executed.mutationAdvanced) {
+      const candidateWithoutRefresh =
+        step.action === 'RECOVER_SUBMIT' &&
+        step.reconciledTerminalObservation === true &&
+        executed.operation === MutationOperation.Submit &&
+        executed.settlement.outcome === 'accepted'
+      const broker = candidateWithoutRefresh ? yield* BrokerRead : undefined
+      const observationStillCurrent = !candidateWithoutRefresh
+        ? false
+        : broker?.projection === undefined
+          ? true
+          : broker.projection.healthSnapshot !== undefined &&
+            Result.isSuccess(yield* Effect.result(broker.projection.healthSnapshot))
+      const brokerRefreshRequired = !(candidateWithoutRefresh && observationStillCurrent)
       return {
         _tag: 'PostMutationReconciliation',
         cycle,
-        delayMs: mutationIntentReconciliationDelayMs(executed),
+        delayMs: brokerRefreshRequired ? mutationIntentReconciliationDelayMs(executed) : 1,
         logContext,
         observedAt: step.observedAt,
         cancellationConfirmationIntentId: step.action === 'CANCEL' ? step.intentId : undefined,
+        ...(brokerRefreshRequired ? {} : { brokerRefreshRequired: false as const }),
       }
+    }
     return { _tag: 'Wait' as const, observedAt: step.observedAt, waitReason: 'MUTATION_NOT_ADVANCED' }
   })
 
@@ -453,19 +470,60 @@ export const executeBoundExecutionCycle = (
             })
           if (terminalFacts.riskContext.unknownMutationCount !== 0 || !terminalFacts.report.metrics.accountingExact)
             return { _tag: 'Wait', observedAt: step.observedAt, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' }
-          const protection = yield* advancePositionProtection({
-            input,
-            cycle,
-            document,
-            protocol,
-            policy,
-            reconciliation: terminalFacts,
-            capability,
-            closeDue: false,
-            closeExpiresAt: closeWindow.expiresAt,
-            minimumProtectionQuantityAtoms: quantityScale,
-            fractionalProtectionSupported: false,
-          })
+          const runWaitForCloseProtection = (facts: ReconciliationPassResult) =>
+            advancePositionProtection({
+              input,
+              cycle,
+              document,
+              protocol,
+              policy,
+              reconciliation: facts,
+              capability,
+              closeDue: false,
+              closeExpiresAt: closeWindow.expiresAt,
+              minimumProtectionQuantityAtoms: quantityScale,
+              fractionalProtectionSupported: false,
+            })
+          let protectionFacts = terminalFacts
+          let refreshedForProtection = false
+          if (Date.parse(terminalObservedAt) >= jevBrokerEvidenceFreshUntilMs(terminalFacts.brokerState)) {
+            protectionFacts = yield* reconciliation.refresh.pipe(
+              Effect.mapError((cause) =>
+                reconciliationRunnerError(cause, 'position protection refresh reconciliation failed'),
+              ),
+            )
+            refreshedForProtection = true
+            if (
+              protectionFacts.riskContext.unknownMutationCount !== 0 ||
+              !protectionFacts.report.metrics.accountingExact
+            )
+              return {
+                _tag: 'Wait',
+                observedAt: yield* currentUtcInstant,
+                waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
+              }
+          }
+          let protection = yield* runWaitForCloseProtection(protectionFacts)
+          if (
+            !refreshedForProtection &&
+            protection._tag === 'Step' &&
+            protection.step._tag === 'Wait' &&
+            protection.step.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION'
+          ) {
+            const refreshed = yield* reconciliation.refresh.pipe(
+              Effect.mapError((cause) =>
+                reconciliationRunnerError(cause, 'position protection refresh reconciliation failed'),
+              ),
+            )
+            const refreshedNow = yield* currentUtcInstant
+            if (
+              refreshed.riskContext.unknownMutationCount === 0 &&
+              refreshed.report.metrics.accountingExact &&
+              Date.parse(refreshedNow) < jevBrokerEvidenceFreshUntilMs(refreshed.brokerState)
+            ) {
+              protection = yield* runWaitForCloseProtection(refreshed)
+            }
+          }
           const needsLiquidation =
             protection._tag === 'Ready'
               ? protection.exitTarget !== undefined || protection.liquidationRequired === true

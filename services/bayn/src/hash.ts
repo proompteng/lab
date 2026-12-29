@@ -553,6 +553,11 @@ const serializeVerifiedFrozenArray = (
 }
 
 const serializeVerifiedFrozenObject = (value: object, context: CanonicalContext, writer: CanonicalWriter): void => {
+  const cached = frozenCanonicalBytes.get(value)
+  if (cached !== undefined) {
+    writer.writeBytes(cached)
+    return
+  }
   const keys = Object.keys(value)
   const record = value as Record<string, unknown>
   const shape = findKeyShape(context.shapeCache, keys)
@@ -637,6 +642,11 @@ const serializeFrozenEvidenceArray = (
 const serializeFrozenEvidenceObject = (value: object, context: CanonicalContext, writer: CanonicalWriter): void => {
   const { ancestors, path } = context
   if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
+  const cached = frozenCanonicalBytes.get(value)
+  if (cached !== undefined) {
+    writer.writeBytes(cached)
+    return
+  }
   const prototype: unknown = Object.getPrototypeOf(value)
   if (prototype !== Object.prototype && prototype !== null) return validationFailure(path, 'non-plain-object', 'object')
   if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return validationFailure(path, 'symbol-key', 'object')
@@ -952,8 +962,41 @@ const hashStep = <A>(evaluate: () => A): A => {
   }
 }
 
+export const canonicalUtf8BytesV1Result = (value: unknown): Result.Result<Uint8Array, CanonicalHashFailure> => {
+  const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+  if (immutable) {
+    const cached = frozenCanonicalBytes.get(value)
+    if (cached !== undefined) return Result.succeed(Uint8Array.from(cached))
+  }
+  try {
+    const builder = makeUtf8BufferBuilder()
+    serializeCanonicalValue(value, makeCanonicalContext(), builder.writer)
+    const buffer = builder.finish()
+    if (immutable) {
+      frozenCanonicalBytes.set(value, buffer)
+      verifiedFrozenCanonical.add(value)
+      return Result.succeed(Uint8Array.from(buffer))
+    }
+    return Result.succeed(buffer)
+  } catch (cause) {
+    if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+    throw cause
+  }
+}
+
+export const attachVerifiedFrozenCanonicalBytes = (value: object, bytes: Uint8Array, digest?: string): boolean => {
+  if (types.isProxy(value) || !isFrozenEvidence(value)) return false
+  const buffer = Buffer.from(bytes)
+  if (digest !== undefined && sha256(buffer) !== digest) return false
+  frozenCanonicalBytes.set(value, buffer)
+  verifiedFrozenCanonical.add(value)
+  if (digest !== undefined) frozenCanonicalHashes.set(value, digest)
+  return true
+}
+
 export const canonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> => {
-  if (typeof value === 'object' && value !== null) {
+  const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+  if (immutable) {
     const cached = frozenCanonicalHashes.get(value)
     if (cached !== undefined) return Result.succeed(cached)
   }
@@ -965,7 +1008,7 @@ export const canonicalHashV1Result = (value: unknown): Result.Result<string, Can
     serializeCanonicalValue(value, makeCanonicalContext(), stream.writer)
     stream.flush()
     const digest = hashStep(() => hasher.digest('hex'))
-    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+    if (immutable) {
       frozenCanonicalHashes.set(value, digest)
     }
     return Result.succeed(digest)
@@ -990,6 +1033,64 @@ export const canonicalJsonWithHashV1Result = (
       frozenCanonicalHashes.set(value, digest)
     }
     return Result.succeed({ body, hash: digest })
+  } catch (cause) {
+    if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+    throw cause
+  }
+}
+
+export const canonicalCollectionHashesV1Result = <T extends object>(
+  records: readonly T[],
+): Result.Result<
+  { readonly collectionHash: string; readonly itemHashes: ReadonlyMap<T, string> },
+  CanonicalHashFailure
+> => {
+  try {
+    const context = makeCanonicalContext()
+    const collectionHasher = hashStep(() => createHash('sha256'))
+    const itemHashes = new Map<T, string>()
+    const open = Buffer.from([BYTE_OPEN_BRACKET])
+    const comma = Buffer.from([BYTE_COMMA])
+    const close = Buffer.from([BYTE_CLOSE_BRACKET])
+    hashStep(() => collectionHasher.update(open))
+    for (let index = 0; index < records.length; index++) {
+      const record = records[index]!
+      if (index > 0) hashStep(() => collectionHasher.update(comma))
+      const evidenceFrozen = isFrozenEvidence(record)
+      const cachedBytes = evidenceFrozen ? frozenCanonicalBytes.get(record) : undefined
+      const cachedHash = evidenceFrozen ? frozenCanonicalHashes.get(record) : undefined
+      if (cachedBytes !== undefined && cachedHash !== undefined) {
+        hashStep(() => collectionHasher.update(cachedBytes))
+        itemHashes.set(record, cachedHash)
+        continue
+      }
+      const builder = makeUtf8BufferBuilder()
+      context.ancestors.clear()
+      context.path.length = 0
+      try {
+        serializeCanonicalValue(record, context, builder.writer)
+      } catch (cause) {
+        if (cause instanceof CanonicalJsonError && cause.failure.reason !== 'sha256-failed') {
+          throw new CanonicalJsonError({
+            ...cause.failure,
+            path: `$[${index}]${cause.failure.path.slice(1)}`,
+          })
+        }
+        throw cause
+      }
+      const bytes = builder.finish()
+      const digest = hashStep(() => sha256(bytes))
+      hashStep(() => collectionHasher.update(bytes))
+      itemHashes.set(record, digest)
+      if (evidenceFrozen) {
+        if (bytes.byteLength >= FROZEN_ARRAY_CACHE_MIN_BYTES) {
+          frozenCanonicalBytes.set(record, bytes)
+        }
+        frozenCanonicalHashes.set(record, digest)
+      }
+    }
+    hashStep(() => collectionHasher.update(close))
+    return Result.succeed({ collectionHash: hashStep(() => collectionHasher.digest('hex')), itemHashes })
   } catch (cause) {
     if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
     throw cause

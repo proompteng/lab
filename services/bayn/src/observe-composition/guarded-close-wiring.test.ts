@@ -4,6 +4,7 @@ import { TestClock } from 'effect/testing'
 
 import { atTestTime } from '../effect-test-support'
 import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
+import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import { MutationEventType } from '../execution/mutations/model'
@@ -42,6 +43,12 @@ import {
 } from '../jev/v47-equity-policy'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
+import {
+  decodeExecutionDecisionDocument,
+  executionDecisionPlannerInput,
+  executionRiskState,
+  makeExecutionDecisionDocument,
+} from '../shadow-decision-contract'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makePersistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
 import { TargetPlanStatus } from '../target-planner/model'
@@ -64,6 +71,7 @@ import {
   prepareClosingExecutionCycleDecision,
 } from './decision-builder'
 import { adverseClosingQuotePrices } from './intraday-market-data'
+import { readFreshBoundMutationDocument, withPassCycleDecisionDocumentRead } from './execution-cycle'
 import { advancePositionProtection } from './position-protection-interpreter'
 import { prepareObserveStartup } from './startup'
 
@@ -535,6 +543,27 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
     expect(closed.document.bindings.executionMarketData?.schemaVersion).not.toBe(
       'bayn.reconciled-position-liquidation-binding.v1',
     )
+    const risk = closed.document.deltaRisk[0]
+    if (risk?.facts === undefined) throw new Error('Expected close risk facts')
+    expect(risk.facts.state.orders).toBe('PLANNER')
+    const plannerInput = executionDecisionPlannerInput(closed.document)
+    expect(plannerInput).toBeDefined()
+    const rehydrated = JSON.parse(JSON.stringify(closed.document))
+    const decoded = decodeExecutionDecisionDocument(rehydrated)
+    expect(Result.isSuccess(decoded)).toBe(true)
+    if (Result.isSuccess(decoded)) {
+      expect(decoded.success.contentHash).toBe(closed.document.contentHash)
+      expect(executionRiskState(decoded.success.deltaRisk[0]!.facts!.state, plannerInput)?.orders).toEqual(
+        plannerInput!.brokerState.orders,
+      )
+    }
+    const { contentHash: _hash, ...material } = closed.document
+    expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, plannerInput: undefined }))).toBe(true)
+    const tamperedRisk = {
+      ...risk,
+      facts: { ...risk.facts, state: { ...risk.facts.state, ordersObservedAt: '2026-08-18T16:00:00.002Z' } },
+    }
+    expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, deltaRisk: [tamperedRisk] }))).toBe(true)
   })
 
   test('adverseClosingQuotePrices directly rejects >20bp AMZN/MU stub quotes and accepts crypto unchanged', () => {
@@ -566,6 +595,91 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
       expect(muRejected.failure.operation).toBe('close-quote-not-ready')
       expect(muRejected.failure.symbol).toBe('MU')
     }
+  })
+
+  test('withPassCycleDecisionDocumentRead deduplicates reads across nested passes, refreshes completion evidence, and invalidates on bindDecision', async () => {
+    const doc = aaplFixture.entryDocument
+    let reads = 0
+    let failBind = false
+    const store: CycleStoreShape = {
+      acquire: () => Effect.die('unused'),
+      read: () => Effect.die('unused'),
+      readAuthoritySlot: () => Effect.die('unused'),
+      readDecisionDocument: () =>
+        Effect.sync(() => {
+          reads += 1
+          return Option.some(doc)
+        }),
+      readOldestUnfinished: () => Effect.die('unused'),
+      activate: () => Effect.die('unused'),
+      bindDecision: (cycleId) =>
+        failBind
+          ? Effect.fail({
+              _tag: 'CycleStoreError',
+              operation: 'bind-decision',
+              failure: 'store',
+              message: 'boom',
+            } as never)
+          : Effect.succeed({
+              cycle: { ...aaplFixture.cycle, identity: { ...aaplFixture.cycle.identity, cycleId } },
+              changed: true,
+            }),
+      finish: () => Effect.die('unused'),
+      block: () => Effect.die('unused'),
+    }
+
+    await Effect.runPromise(
+      withPassCycleDecisionDocumentRead(
+        Effect.gen(function* () {
+          const cycleStore = yield* CycleStore
+          const r1 = yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          const r2 = yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(Option.isSome(r1) && Option.isSome(r2)).toBe(true)
+          expect(reads).toBe(1)
+
+          // Nested pass wrapper (driver.ts -> recovery-pass.ts) reuses the active outer cache.
+          yield* withPassCycleDecisionDocumentRead(
+            Effect.gen(function* () {
+              const nestedStore = yield* CycleStore
+              const r3 = yield* nestedStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+              expect(Option.isSome(r3)).toBe(true)
+              expect(reads).toBe(1)
+              // Fresh read inside nested wrapper still bypasses the pass cache for live completion evidence.
+              yield* readFreshBoundMutationDocument(aaplFixture.cycle)
+              expect(reads).toBe(2)
+            }),
+          )
+
+          // Fresh read in outer wrapper also bypasses the pass cache.
+          yield* readFreshBoundMutationDocument(aaplFixture.cycle)
+          expect(reads).toBe(3)
+
+          // Successful bindDecision invalidates the cache.
+          yield* cycleStore.bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
+          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(reads).toBe(4)
+
+          // Failed bindDecision also invalidates the cache via ensuring.
+          failBind = true
+          const failed = yield* cycleStore
+            .bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
+            .pipe(Effect.result)
+          expect(Result.isFailure(failed)).toBe(true)
+          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(reads).toBe(5)
+        }),
+      ).pipe(Effect.provideService(CycleStore, store)),
+    )
+    // Separate pass starts with a fresh cache.
+    await Effect.runPromise(
+      withPassCycleDecisionDocumentRead(
+        Effect.gen(function* () {
+          const cycleStore = yield* CycleStore
+          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(reads).toBe(6)
+        }),
+      ).pipe(Effect.provideService(CycleStore, store)),
+    )
   })
 })
 

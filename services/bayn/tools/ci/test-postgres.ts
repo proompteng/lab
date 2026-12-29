@@ -7,8 +7,10 @@ import timings from '@/tools/ci/ci-postgres-timings.json'
 
 export const postgresIntegrationFiles: readonly string[] = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
+  'tools/jev/receipt-observability-export.integration.test.ts',
   'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
   'tools/reports/live-profitability/overnight.integration.test.ts',
+  'tools/reports/scorecard/execution-quality-postgres.integration.test.ts',
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',
   'src/db/visual-non-dispatch-migration.integration.test.ts',
@@ -90,13 +92,17 @@ export const postgresIntegrationFiles: readonly string[] = [
 export const shadowDecisionsFile = 'src/shadow-decision.test.ts'
 export const shadowDecisionsPattern = 'migrated cycle guard|PostgreSQL entry binding and nested'
 
-// These suites inspect or create fixed cluster-wide roles (bayn_audit_ro, bayn_research_writer,
-// bayn_app_fixture) without duplicate-role exception guards. Running them outside the concurrent
-// worker pool prevents pg_authid_rolname_index lock collisions with concurrent migration 0234
-// (bayn_research_writer).
+// Audit/research role suites inspect or create fixed cluster-wide roles (bayn_audit_ro,
+// bayn_research_writer, bayn_app_fixture) without duplicate-role exception guards; running them
+// outside the concurrent worker pool prevents pg_authid_rolname_index lock collisions with
+// concurrent migration 0234 (bayn_research_writer). dispatch-latency.integration.test.ts measures
+// warm EXPLAIN (ANALYZE, BUFFERS) shared buffer counts and must also run serially so concurrent
+// sibling-database DDL cannot overflow PostgreSQL's cluster-wide 4,096-entry sinval queue and
+// trigger InvalidateSystemCaches() between warm-up and measurement.
 export const clusterExclusiveFiles: ReadonlySet<string> = new Set([
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',
+  'src/execution/dispatch-latency.integration.test.ts',
 ])
 
 export const maxShardWorkers = 2

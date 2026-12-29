@@ -8,7 +8,7 @@ import * as Schema from 'effect/Schema'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { auditStdout } from './audit'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { AgentsShellRunner } from './runner'
 import { ExecutionOutputSchema } from './schemas'
 import { createAgentsShellServer } from './server'
@@ -20,7 +20,7 @@ const auth: AuthContext = {
   email: null,
   username: null,
   payload: {},
-  scopes: new Set(['agents-shell.read']),
+  scopes: new Set(['agents-shell.admin']),
 }
 const connections: Array<{
   runner: AgentsShellRunner
@@ -31,7 +31,7 @@ const roots: string[] = []
 const connect = async (maxConcurrentJobs = 4) => {
   const root = mkdtempSync(join(tmpdir(), 'shell-execution-'))
   roots.push(root)
-  const config = defaultAgentsShellConfigFromEnv({ AGENTS_SHELL_WORKSPACE_ROOT: root, AGENTS_SHELL_AUDIT_LOG_PATH: '' })
+  const config = testShellConfig({ AGENTS_SHELL_WORKSPACE_ROOT: root, AGENTS_SHELL_AUDIT_LOG_PATH: '' })
   config.maxConcurrentJobs = maxConcurrentJobs
   const runner = new AgentsShellRunner(config)
   const sessionId = 'repo-execution-test'
@@ -130,7 +130,7 @@ describe('one execution contract', () => {
     ['AGENTS_SHELL_MAX_OUTPUT_BYTES', 'NaN'],
     ['AGENTS_SHELL_MAX_TIMEOUT_SECONDS', '0'],
   ])('rejects invalid resource configuration %s=%s', (key, value) => {
-    expect(() => defaultAgentsShellConfigFromEnv({ [key]: value })).toThrow(key)
+    expect(() => testShellConfig({ [key]: value })).toThrow(key)
   })
   it('publishes one versioned catalog on both in-process and HTTP transports', async () => {
     const { client, runner } = await connect()
@@ -139,7 +139,7 @@ describe('one execution contract', () => {
       expect.arrayContaining(['runtime_doctor', 'target_probe', 'inspect_trajectories', 'auto_ontology']),
     )
     expect(catalog._meta?.['agents-shell/catalog']).toMatchObject({
-      version: '0.4.0',
+      version: '0.6.0',
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
     const handler = createAgentsShellRequestHandler(runner.config, runner)
@@ -421,14 +421,39 @@ describe('one execution contract', () => {
     expect(status.structuredContent).not.toHaveProperty('stdout')
   })
 
-  it('fits an ordinary complete receipt into the minimum reply budget', async () => {
-    const { client, sessionId } = await connect()
+  it.each([0, 180])('fits a complete receipt with %i extra path bytes in the minimum budget', async (length) => {
+    const { client, sessionId, root } = await connect()
+    const cwd = 'a'.repeat(length) || '.'
+    mkdirSync(join(root, cwd), { recursive: true })
     const result = await client.callTool({
       name: 'exec',
-      arguments: { sessionId, requestKey: 'minimum', command: 'printf small', waitMs: 3000, maxBytes: 4096 },
+      arguments: { sessionId, cwd, requestKey: 'minimum', command: 'printf small', waitMs: 3000, maxBytes: 4096 },
     })
-    expect(output(result)).toMatchObject({ state: 'exited', ok: true, stdout: 'small' })
+    expect(output(result)).toMatchObject({ state: 'exited', ok: true, stdout: 'small', cwd: join(root, cwd) })
+    expect(result._meta).toMatchObject({
+      'agents-shell/trace': { tool: 'exec' },
+      'agents-shell/catalog': { sha256: expect.any(String) },
+      'agents-shell/audit': { flushed: true },
+    })
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096)
+  })
+
+  it('drops an expensive preview before sacrificing output and keeps the original receipt for retries', async () => {
+    const { client, sessionId } = await connect()
+    const args = {
+      sessionId,
+      requestKey: 'preview',
+      agentId: 'a'.repeat(128),
+      command: '#' + '\u0001'.repeat(200) + '\nprintf small',
+      waitMs: 3000,
+    }
+    const result = await client.callTool({ name: 'exec', arguments: { ...args, maxBytes: 4096 } })
+    const page = output(result)
+    expect(page).toMatchObject({ commandPreview: '', stdout: 'small', ok: true, stdoutHasMore: false })
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096)
+    const retry = output(await client.callTool({ name: 'exec', arguments: { ...args, maxBytes: 8192 } }))
+    expect(retry).toMatchObject({ jobId: page.jobId, commandHash: page.commandHash, stdout: 'small' })
+    expect(retry.commandPreview).toBe(args.command.slice(0, 160))
   })
 
   it('retrieves exact arbitrary bytes from the first page and permits encoding changes on retries', async () => {
@@ -449,13 +474,14 @@ describe('one execution contract', () => {
     const args = {
       sessionId,
       requestKey: 'metadata',
-      agentId: 'a'.repeat(128),
-      command: '#' + '\u0001'.repeat(200) + '\nprintf happened > touched',
+      agentId: '\u0001'.repeat(128),
+      command: 'printf happened > touched',
       waitMs: 3000,
     }
     const small = await client.callTool({ name: 'exec', arguments: { ...args, maxBytes: 4096 } })
     expect(small.isError).toBe(true)
-    expect(JSON.stringify(small.content)).toContain('reply budget')
+    expect(JSON.stringify(small.content)).toContain('increase maxBytes')
+    expect(Buffer.byteLength(JSON.stringify(small))).toBeLessThanOrEqual(4096)
     expect(runner.jobs.size).toBe(0)
     expect(existsSync(join(root, 'touched'))).toBe(false)
     expect(output(await client.callTool({ name: 'exec', arguments: { ...args, maxBytes: 8192 } }))).toMatchObject({

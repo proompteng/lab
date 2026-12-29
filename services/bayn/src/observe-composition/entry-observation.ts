@@ -8,7 +8,10 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCycle } from '../cycle/model'
 import { operationalError, type OperationalError } from '../errors'
+import type { Fill } from '../execution/contracts'
 import type { ExecutionSessionBinding } from '../execution-session'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
+import type { SessionClosedRoundTrip, SessionReentryError } from '../jev/session-reentry-policy'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import type { JevContractError } from '../jev/contract'
@@ -22,7 +25,7 @@ import {
   candidateJevProtocolV54Document,
   defaultJevProtocolDocument,
 } from '../jev/protocol'
-import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
+import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot, type JevEntryEligibilityLoader } from '../jev/runtime'
 import { JevAvailabilityReason, jevAvailabilityMessage } from '../jev/evidence'
 import { jevStalePricingSymbols } from '../jev/trading-signals'
 import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
@@ -49,6 +52,10 @@ export interface EntryObservationContext {
   readonly sessionDate: AutonomousCycle['identity']['executionSessionDate']
   readonly observedAt: string
   readonly admissionExpiresAt: number
+  readonly featureFlags?: BaynFeatureFlags
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+  readonly sessionFills?: readonly Fill[]
   readonly hasEntryFeature?: NonNullable<IntradayMarketDataService['hasEntryFeature']>
   readonly loadSnapshot: (
     query: IntradaySnapshotQuery,
@@ -96,8 +103,7 @@ const observeEntryEligibility = (symbols: readonly string[]) =>
 export const observeChartEntry = (
   context: EntryObservationContext,
   version: JevBatchPlanVersion.V8 | JevBatchPlanVersion.Ablation,
-  loadEligibility?: Effect.Effect<
-    EntryObservationContext['observation']['equityShortEligibility'],
+  loadEligibility?: JevEntryEligibilityLoader<
     OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
     BrokerRead | CandidateObservationStore
   >,
@@ -110,6 +116,7 @@ export const observeChartEntry = (
         operation: 'current-decision',
         message: 'Chart entry requires a chart strategy',
       })
+    const featureFlags = context.featureFlags ?? defaultBaynFeatureFlags
     const evaluated = yield* evaluateJevObservationFromSnapshot<
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
       CandidateObservationStore | BrokerRead
@@ -120,7 +127,18 @@ export const observeChartEntry = (
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
-      { admissionDeadlineAt: context.admissionExpiresAt },
+      {
+        admissionDeadlineAt: context.admissionExpiresAt,
+        sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
+        featureFlags,
+        ...(context.sessionClosedRoundTrips === undefined
+          ? {}
+          : { sessionClosedRoundTrips: context.sessionClosedRoundTrips }),
+        ...(context.sessionClosedRoundTripsError === undefined
+          ? {}
+          : { sessionClosedRoundTripsError: context.sessionClosedRoundTripsError }),
+        ...(context.sessionFills === undefined ? {} : { sessionFills: context.sessionFills }),
+      },
       loadEligibility,
     ).pipe(
       Effect.catchTag('JevAwaitingEvidence', (cause) =>
@@ -167,7 +185,19 @@ export const observeChartEntry = (
           message: 'Entry admission expired before its decision evidence completed',
           readiness: DecisionReadinessReason.NoEligibleCandidate,
         })
-      return yield* Effect.fromResult(strategy.definition.decide({ market: evidence }))
+      return yield* Effect.fromResult(
+        strategy.definition.decide({
+          market: evidence,
+          featureFlags,
+          ...(context.sessionClosedRoundTrips === undefined
+            ? {}
+            : { sessionClosedRoundTrips: context.sessionClosedRoundTrips }),
+          ...(context.sessionClosedRoundTripsError === undefined
+            ? {}
+            : { sessionClosedRoundTripsError: context.sessionClosedRoundTripsError }),
+          ...(context.sessionFills === undefined ? {} : { sessionFills: context.sessionFills }),
+        }),
+      )
     }).pipe(
       withObservedStage('bayn.jev.entry-selection', { operation: preparation === undefined ? 'replay' : 'retained' }),
     )
@@ -341,7 +371,9 @@ export const observeNativeEntry: EntryObservation = (context) => {
           equityClockSession(context.observedAt, regularEquitySessionCloseAt(context.calendar, context.sessionDate)) ===
             'regular' &&
           isXenonEntryEligibilityRequired(context)
-          ? chartEntryEligibility(context)
+          ? isXenonProtocol(context.strategy.definition.parameters)
+            ? (symbols: readonly string[]) => observeEntryEligibility(symbols)
+            : chartEntryEligibility(context)
           : undefined,
       )
     : Effect.fail(

@@ -10,10 +10,18 @@ import { Result, Schema } from 'effect'
 
 import {
   executionControllerMaximumRecoveryWindow,
+  executionControllerSuccessorSchedule,
   executionDeploymentProgress,
   decodeExecutionControllerState,
+  decodeExecutionControllerTick,
   type ExecutionControllerState,
 } from '../execution/controller'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
+import { ClosedEntryWindowSchema } from '../cycle/runner/pass-observation'
+import { executionAdvanceDeadline } from '../observe-composition/recovery-driver'
+import { testHash } from '../system-assessment/fixtures.test-support'
+import { operationalRegistrationFixture } from '../system-assessment/operational-period.test-support'
 import { TransientExecutionFailure } from '../execution/advance'
 import { sha256 } from '../hash'
 import { ExecutionControllerOutcome } from '../execution/controller-status'
@@ -29,6 +37,7 @@ import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import {
   executionControllerAdvanceRunOptions,
   executionControllerAdvanceMaximumAttempts,
+  executionControllerBoundedRetryDelayMs,
   executionControllerBrokerReadinessMaximumCycles,
   executionControllerDeploymentCompletionMaximumAttempts,
   executionControllerDeploymentCompletionPollIntervalMs,
@@ -1284,12 +1293,56 @@ test.each(['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const
         service: 'BaynBrokerObservations',
         method: 'refresh',
         key: controllerKey,
-        parameter: { sourceRevision },
+        parameter:
+          waitReason === 'PROTECTION_EXIT_COMMITTED' ? { sourceRevision, forceRefresh: true } : { sourceRevision },
         idempotencyKey: 'bayn-post-mutation-refresh-1-4',
       }),
     ])
   },
 )
+
+test('POST_MUTATION_RECONCILIATION binds supersededSnapshotHash while PROTECTION_EXIT_COMMITTED forces refresh', async () => {
+  const lastBrokerSnapshotHash = 'e'.repeat(64)
+  for (const waitReason of ['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const) {
+    let state: ExecutionControllerState = { ...controllerStateFixture(), lastBrokerSnapshotHash }
+    const deliveries: unknown[] = []
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt: '2026-08-13T18:00:01.000Z',
+        observation: {
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason,
+          observedAt: '2026-08-13T18:00:01.000Z',
+        },
+        outcome: { _tag: ExecutionControllerOutcome.Waiting, receiptHash: 'd'.repeat(64), nextDelayMs: 1 },
+      }),
+    })
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: unknown) => deliveries.push(delivery),
+        request: () => ({ id: `refresh-${waitReason}`, attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'refresh',
+        key: controllerKey,
+        parameter:
+          waitReason === 'PROTECTION_EXIT_COMMITTED'
+            ? { sourceRevision, forceRefresh: true }
+            : { sourceRevision, supersededSnapshotHash: lastBrokerSnapshotHash },
+        idempotencyKey: 'bayn-post-mutation-refresh-1-4',
+      }),
+    ])
+  }
+})
 
 test.each([
   { absoluteWake: true, replayed: false, liveAt: '2026-08-13T18:00:05.000Z', delay: 2_000 },
@@ -3834,5 +3887,447 @@ describe('native Restate execution controller', () => {
     state = { ...state, nextSequence: 15, lastProtectionRelease: { proofId, cycleId, checkedAt, sequence: 15 } }
     await noObsObject.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 15 })
     expect(state.lastProtectionRelease).toBeUndefined()
+  })
+
+  test('pre-open WINDOW_CLOSED pass crossing session open keeps scheduling enabled instead of suppressing wakes', async () => {
+    const registration = operationalRegistrationFixture()
+    const candidate = registration.policies[0]
+    const executionPolicy = Result.getOrThrow(
+      makeCycleExecutionPolicyFromModel(registration.obligations.configuration.protocol.executionModel),
+    )
+    const session = selectIntradayExecutionSession(
+      registration.calendar.marketCalendar,
+      executionPolicy,
+      '2026-11-04T14:30:00.000Z',
+    )!
+    const eligibleAtMs = firstIntradayObservationAtMs(session, executionPolicy)
+    const evaluatedAt = new Date(eligibleAtMs - 10).toISOString()
+    const crossedAt = new Date(eligibleAtMs + 5).toISOString()
+    const closedEntryWindow = Schema.decodeUnknownSync(ClosedEntryWindowSchema)({
+      schemaVersion: 'bayn.closed-entry-window.v1',
+      accountId: candidate.riskPolicy.accountId,
+      authorityGenerationHash: candidate.authorityGenerationHash,
+      strategyProtocolHash: candidate.protocolHash,
+      executionPolicy,
+      evaluatedAt,
+      decidedAt: new Date(eligibleAtMs + 2).toISOString(),
+      calendar: registration.calendar.marketCalendar,
+      calendarRead: {
+        requestId: 'controller-open-boundary',
+        status: 200,
+        contentHash: testHash('controller-open-boundary'),
+        observedAt: evaluatedAt,
+      },
+    })
+    const deadline = executionAdvanceDeadline(
+      {
+        observation: { result: 'SUCCESS', outcome: 'WINDOW_CLOSED', observedAt: crossedAt },
+        result: { outcome: 'WINDOW_CLOSED', observedAt: crossedAt, closedEntryWindow },
+      },
+      crossedAt,
+      { recoveryDelayMs: 30_000, financialFreshnessMs: 30_000, sessionCloseStartLeadMs: 5 * 60_000 },
+    )
+    expect(deadline).toBeDefined()
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 4,
+      nextSequence: 12,
+      nextDueAt: new Date(eligibleAtMs).toISOString(),
+    })
+    const deliveries: Delivery[] = []
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        date: { toJSON: async () => crossedAt },
+        request: () => ({ id: 'inv_openBoundary', attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    const object = controllerFixture(
+      config,
+      {
+        advance: async () => ({
+          completedAt: crossedAt,
+          observation: { result: 'SUCCESS' as const, outcome: 'WINDOW_CLOSED' as const, observedAt: crossedAt },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: 'd'.repeat(64),
+            nextDelayMs: 1_000,
+            nextWakeAt: deadline!.at,
+          },
+        }),
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => eligibleAtMs + 5 },
+    )
+    const preview = Result.getOrThrow(
+      executionControllerSuccessorSchedule(state, {
+        completedAt: crossedAt,
+        observation: { result: 'SUCCESS', outcome: 'WINDOW_CLOSED', observedAt: crossedAt },
+        outcome: { _tag: ExecutionControllerOutcome.Waiting, nextWakeAt: deadline!.at },
+      }),
+    )
+    expect(preview.marketDataWakeSuppressed).toBeUndefined()
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 12 })
+    expect(state.marketDataWakeSuppressed).toBeUndefined()
+    expect(state.nextDueAt).toBe(deadline!.at)
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        method: 'tick',
+        delay: 1,
+        parameter: expect.objectContaining({ sequence: 13, attempt: 0 }),
+      }),
+    ])
+  })
+
+  const lastAttempt = executionControllerAdvanceMaximumAttempts(false) - 1
+
+  const recoveryFixture = (sequence: number, at: string, dueIn: number) => {
+    const start = Date.parse(at)
+    const deadline = start + dueIn
+    const controls = {
+      now: start,
+      invocationId: 'inv_wake',
+      outcome: undefined as ExecutionControllerOutcome.Waiting | ExecutionControllerOutcome.Completed | undefined,
+      advances: 0,
+      advanceDuration: 0,
+      state: controllerStateFixture({
+        epoch: 7,
+        initialSequence: 4,
+        nextSequence: sequence,
+        nextDueAt: new Date(deadline).toISOString(),
+        lastBrokerSnapshotHash: '0'.repeat(64),
+      }),
+    }
+    const privateState = new Map<string, unknown>([['deadlineTick', 'inv_deadline']])
+    const messages: Delivery[] = []
+    const cancelled: string[] = []
+    const ids = new Map<string, string>()
+    const failures = new Map<string, TerminalError>()
+    const ctx = {
+      key: controllerKey,
+      get: async (key: string) => (key === 'controller' ? controls.state : (privateState.get(key) ?? null)),
+      set: (key: string, value: unknown) => {
+        if (key === 'controller') controls.state = Result.getOrThrow(decodeExecutionControllerState(value))
+        else privateState.set(key, value)
+      },
+      clear: (key: string) => privateState.delete(key),
+      run: async <A>(_name: string, action: () => Promise<A>) => {
+        const previous = failures.get(controls.invocationId)
+        if (previous) throw previous
+        try {
+          return await action()
+        } catch (error) {
+          if (error instanceof TerminalError) failures.set(controls.invocationId, error)
+          throw error
+        }
+      },
+      date: { now: async () => controls.now, toJSON: async () => new Date(controls.now).toISOString() },
+      request: () => invocationRequest(controls.invocationId),
+      invocation: (id: string) => ({ cancel: () => cancelled.push(String(id)) }),
+      genericSend: (message: Delivery) => {
+        messages.push(message)
+        const key = message.idempotencyKey
+        if (key === undefined) throw new Error('Expected a keyed tick')
+        if (!ids.has(key)) ids.set(key, 'inv_send_' + (ids.size + 1))
+        return { invocationId: Promise.resolve(InvocationIdParser.fromString(ids.get(key)!)) }
+      },
+    } as unknown as TestContext
+    const controller = makeBaynExecutionController(
+      config,
+      {
+        advance: async () => {
+          controls.advances++
+          controls.now += controls.advanceDuration
+          if (controls.outcome === undefined) throw new Error('transient outage')
+          const completedAt = new Date(controls.now).toISOString()
+          return {
+            completedAt,
+            observation: {
+              result: 'SUCCESS',
+              observedAt: completedAt,
+              outcome: 'RECOVERED',
+              recoveryAction: 'WAITING',
+              waitReason: 'JEV_POSITION_HELD',
+            },
+            outcome: {
+              _tag: controls.outcome,
+              receiptHash: 'e'.repeat(64),
+              nextDelayMs: 60_000,
+              ...(controls.outcome === ExecutionControllerOutcome.Waiting
+                ? { nextWakeAt: new Date(controls.now + 30_000).toISOString() }
+                : {}),
+            },
+          }
+        },
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => controls.now },
+    )
+    const { tick, wake } = (controller as unknown as { object: ReturnType<typeof handlers> }).object
+    const fire = (parameter: unknown) => tick(ctx, parameter)
+    const send = (event: unknown) => wake(ctx, event)
+    const broker = (hash: string) =>
+      send({
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'BrokerObservation',
+        sourceRevision,
+        eventId: hash,
+        snapshotHash: hash,
+        observedAt: new Date(controls.now).toISOString(),
+      })
+    const takeTick = () => {
+      expect(messages).toHaveLength(1)
+      const message = messages.shift()!
+      expect(message.method).toBe('tick')
+      const parameter = Result.getOrThrow(decodeExecutionControllerTick(message.parameter))
+      return { ...message, parameter, invocationId: ids.get(message.idempotencyKey!)! }
+    }
+    const initial = { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence }
+    return { controls, start, deadline, initial, messages, cancelled, privateState, fire, send, broker, takeTick }
+  }
+
+  test('enforces single recovery schedule ownership across rollover, probes, armed deadlines, and overlapping wakes', async () => {
+    const issuedAt = '2026-08-13T18:00:00.000Z'
+    const { controls, initial, messages, cancelled, privateState, fire, send, broker, takeTick } = recoveryFixture(
+      12,
+      issuedAt,
+      60_000,
+    )
+    await fire({ ...initial, attempt: lastAttempt })
+    const first = takeTick()
+    expect(cancelled.splice(0)).toEqual(['inv_deadline'])
+    expect(privateState.has('deadlineTick')).toBe(false)
+    await send(marketChange(1))
+    expect(messages).toHaveLength(0)
+    expect(cancelled).toHaveLength(0)
+
+    const snapshot = '1'.repeat(64)
+    await broker(snapshot)
+    const preempt = takeTick()
+    expect(cancelled.splice(0)).toEqual([first.invocationId])
+    expect(preempt).toMatchObject({
+      delay: 0,
+      parameter: { issuedAt, recoveryWindow: 1, retryWindowHash: sha256(`broker-recovery:${snapshot}`) },
+    })
+    controls.invocationId = preempt.invocationId
+    await fire({ ...preempt.parameter, attempt: lastAttempt })
+    const second = takeTick()
+    expect(second.parameter).toMatchObject({ recoveryWindow: 2, issuedAt })
+
+    const prior = controls.advances
+    controls.invocationId = first.invocationId
+    await fire(first.parameter)
+    expect(controls.advances).toBe(prior)
+    expect(messages).toHaveLength(0)
+    const jobId = '2'.repeat(64)
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'InferenceCompleted',
+      sourceRevision,
+      eventId: jobId,
+      epoch: 7,
+      jobId,
+      batchId: '3'.repeat(64),
+      cycleId: '4'.repeat(64),
+      authorityGenerationHash: '5'.repeat(64),
+      expiresAt: '2026-08-13T18:00:30.000Z',
+      completedAt: '2026-08-13T18:00:06.000Z',
+    })
+    expect(cancelled.splice(0)).toEqual([second.invocationId])
+    expect(takeTick()).toMatchObject({
+      delay: 0,
+      parameter: { issuedAt, recoveryWindow: 2, retryWindowHash: sha256(`wake-recovery:InferenceCompleted:${jobId}`) },
+    })
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: '6'.repeat(64),
+      proofId: '6'.repeat(64),
+      cycleId: '7'.repeat(64),
+      checkedAt: '2026-08-13T18:00:07.000Z',
+    })
+    expect(messages).toHaveLength(0)
+    expect(cancelled).toHaveLength(0)
+
+    const probeHash = sha256('same-revision-probe')
+    privateState.set('recoveryTick', probeHash)
+    controls.outcome = ExecutionControllerOutcome.Waiting
+    controls.invocationId = 'inv_probe'
+    await fire({
+      ...initial,
+      attempt: 0,
+      sourceCatchUpRevision: sourceRevision,
+      retryWindowHash: probeHash,
+      recoveryWindow: 1,
+    })
+    expect(controls.advances).toBe(prior + 1)
+    expect(privateState.has('recoveryTick')).toBe(false)
+    expect(privateState.has('recoveryWaiting')).toBe(false)
+    expect(controls.state.nextSequence).toBe(13)
+    const successor = takeTick()
+    expect(successor.parameter.sequence).toBe(13)
+    expect(privateState.get('deadlineTick')).toBe(successor.invocationId)
+
+    privateState.set('recoveryWaiting', {
+      sequence: 12,
+      invocationId: 'inv_staleSeq12',
+      retryWindowHash: second.parameter.retryWindowHash,
+      preempted: false,
+      recoveryWindow: 2,
+    })
+    cancelled.length = 0
+    await send(marketChange(2))
+    expect(cancelled).toEqual(['inv_staleSeq12'])
+    expect(privateState.has('recoveryWaiting')).toBe(false)
+    expect(takeTick().idempotencyKey).toBe('bayn-execution-wake-7-13')
+  })
+
+  test('executionControllerBoundedRetryDelayMs preserves earlier pending deadlines without hot-looping stale ones', () => {
+    const nowMs = Date.parse('2026-12-28T15:00:03.100Z')
+    expect(executionControllerBoundedRetryDelayMs(30_000, undefined, nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, 'not-a-timestamp', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:05.000Z', nowMs)).toBe(1_900)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:01:00.000Z', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:03.100Z', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:02.000Z', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:03.100Z', nowMs - 0.25)).toBe(1)
+  })
+
+  test('preserves a pending JEV_POSITION_HELD protection deadline across early-wake exhaustion, preemption, replay, and stale rollover', async () => {
+    const { controls, start, deadline, initial, cancelled, privateState, fire, broker, takeTick } = recoveryFixture(
+      13,
+      '2026-12-28T15:00:00.000Z',
+      5_000,
+    )
+    controls.now = start + 100
+    await fire({ ...initial, attempt: 0 })
+    const retry = takeTick()
+    expect(retry.delay).toBe(1_000)
+    controls.now += 1_000
+    controls.invocationId = retry.invocationId
+    await fire(retry.parameter)
+    const exhausted = takeTick()
+    expect(exhausted.delay).toBe(2_000)
+    controls.now += 2_000
+    controls.invocationId = exhausted.invocationId
+    await fire(exhausted.parameter)
+    expect(cancelled.splice(0)).toEqual(['inv_deadline'])
+    expect(privateState.has('deadlineTick')).toBe(false)
+    const first = takeTick()
+    expect(first.delay).toBe(1_900)
+    const waiting = structuredClone(privateState.get('recoveryWaiting'))
+
+    controls.now += 500
+    await fire(exhausted.parameter)
+    const replay = takeTick()
+    expect(replay.idempotencyKey).toBe(first.idempotencyKey)
+    expect(replay.parameter).toEqual(first.parameter)
+    expect(replay.delay).toBe(1_400)
+    expect(privateState.get('recoveryWaiting')).toEqual(waiting)
+
+    await broker('1'.repeat(64))
+    const preempt = takeTick()
+    expect(cancelled.splice(0)).toEqual([first.invocationId])
+    expect(preempt.delay).toBe(0)
+    controls.now = deadline - 500
+    controls.invocationId = preempt.invocationId
+    await fire({ ...preempt.parameter, attempt: 1 })
+    const last = takeTick()
+    expect(last.delay).toBe(500)
+
+    controls.now = deadline
+    controls.invocationId = last.invocationId
+    await fire(last.parameter)
+    const second = takeTick()
+    expect(second.delay).toBe(executionControllerRecoveryTickDelayMs)
+    expect(second.parameter.retryWindowHash).not.toBe(first.parameter.retryWindowHash)
+    expect(second.parameter.retryWindowHash).not.toBe(preempt.parameter.retryWindowHash)
+    controls.outcome = ExecutionControllerOutcome.Completed
+    controls.now += executionControllerRecoveryTickDelayMs
+    controls.invocationId = second.invocationId
+    await fire(second.parameter)
+    expect(controls.state.nextSequence).toBe(14)
+    expect(privateState.has('recoveryWaiting')).toBe(false)
+  })
+
+  test.each(['deadline', 'preempted', 'replay'] as const)(
+    'a failed early advance crossing a protection deadline rechecks once, then backs off (%s)',
+    async (scenario) => {
+      const { controls, start, deadline, initial, privateState, cancelled, fire, takeTick } = recoveryFixture(
+        13,
+        '2026-12-28T15:00:00.000Z',
+        5_000,
+      )
+      const issuedAt = new Date(start + 100).toISOString()
+      const preempted = { retryWindowHash: sha256('preempt'), recoveryWindow: 1 }
+      const tick = { ...initial, issuedAt, attempt: lastAttempt, ...(scenario === 'preempted' ? preempted : {}) }
+      if (scenario === 'preempted') {
+        privateState.delete('deadlineTick')
+        privateState.set('recoveryWaiting', {
+          ...preempted,
+          sequence: 13,
+          invocationId: controls.invocationId,
+          preempted: true,
+          issuedAt,
+        })
+      }
+
+      controls.now = deadline - 250
+      controls.advanceDuration = scenario === 'replay' ? 100 : 950
+      await fire(tick)
+      if (scenario === 'replay') {
+        // Replay the journaled failure after the deadline, without another native call.
+        const before = takeTick()
+        expect(before.delay).toBe(150)
+        controls.now = deadline + 700
+        await fire(tick)
+        expect(controls.advances).toBe(1)
+      }
+      expect(cancelled).toEqual(scenario === 'preempted' ? [] : ['inv_deadline'])
+      const recovery = takeTick()
+      expect(recovery.delay).toBe(1)
+      expect(recovery.parameter.issuedAt).toBe(issuedAt)
+      expect(privateState.has('deadlineTick')).toBe(false)
+
+      // issuedAt remains pre-deadline even after the successor has checked the overdue obligation.
+      controls.advanceDuration = 0
+      let pending = recovery
+      for (const expected of [1_000, 2_000, executionControllerRecoveryTickDelayMs]) {
+        controls.now += pending.delay!
+        controls.invocationId = pending.invocationId
+        await fire(pending.parameter)
+        pending = takeTick()
+        expect(pending.delay).toBe(expected)
+        expect(pending.parameter.issuedAt).toBe(issuedAt)
+      }
+      expect(controls.advances).toBe(4)
+    },
+  )
+
+  test('preempted recovery exhausting before a 15s pending deadline schedules its rollover at the deadline', async () => {
+    const { controls, start, initial, privateState, fire, takeTick } = recoveryFixture(
+      13,
+      '2026-12-28T15:00:00.000Z',
+      15_000,
+    )
+    const retryWindowHash = sha256('preempt-15s')
+    const issuedAt = new Date(start + 100).toISOString()
+    controls.now += 6_500
+    controls.invocationId = 'inv_preempt'
+    privateState.delete('deadlineTick')
+    privateState.set('recoveryWaiting', {
+      sequence: 13,
+      invocationId: controls.invocationId,
+      retryWindowHash,
+      preempted: true,
+      issuedAt,
+      recoveryWindow: 1,
+    })
+    await fire({ ...initial, attempt: lastAttempt, issuedAt, retryWindowHash, recoveryWindow: 1 })
+    expect(takeTick().delay).toBe(8_500)
   })
 })

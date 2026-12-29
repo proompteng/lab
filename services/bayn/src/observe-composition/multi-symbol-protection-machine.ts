@@ -92,12 +92,50 @@ export const classifyBracketLegState = (facts: BracketLegObservation): BracketLe
   return 'WorkingPair'
 }
 
+export type OcoRawLegState = 'Working' | 'Held' | 'PendingCancel' | 'PendingReplace'
+
+export const classifyOcoRawLegState = (input: {
+  readonly open: readonly Order[]
+  readonly rawParent: BrokerOrder | undefined
+}): OcoRawLegState => {
+  const { open, rawParent } = input
+  if (rawParent === undefined || open.length === 0) return 'Working'
+  const openIds = new Set(open.map((order) => order.brokerOrderId))
+  const candidates: BrokerOrder[] = [
+    ...(openIds.has(rawParent.brokerOrderId) ? [rawParent] : []),
+    ...(rawParent.legs ?? []).filter((leg) => openIds.has(leg.brokerOrderId)),
+  ]
+  if (candidates.length === 0) return 'Working'
+  if (candidates.some((order) => isAlpacaPendingCancelOrderStatus(order.status))) return 'PendingCancel'
+  if (candidates.some((order) => isAlpacaPendingReplaceOrderStatus(order.status))) return 'PendingReplace'
+  if (isAlpacaHeldOrderStatus(rawParent.status) && openIds.has(rawParent.brokerOrderId)) return 'Held'
+  const openProfit = open.find(
+    (order) => order.orderType === OrderType.Limit && order.brokerOrderId === rawParent.brokerOrderId,
+  )
+  if (openProfit !== undefined && !isAlpacaActiveRawOrderStatus(rawParent.status)) return 'PendingReplace'
+  const openStop = open.find((order) => order.orderType === OrderType.StopLimit)
+  const rawStop = candidates.find((order) => order.brokerOrderId === openStop?.brokerOrderId)
+  if (
+    rawStop !== undefined &&
+    !isAlpacaHeldOrderStatus(rawStop.status) &&
+    !isAlpacaActiveRawOrderStatus(rawStop.status)
+  ) {
+    return 'PendingReplace'
+  }
+  return 'Working'
+}
+
 export type ApprovedProtectionDisposition =
   | { readonly _tag: 'Submit' }
   | { readonly _tag: 'WaitRecoveryOnly' }
   | {
       readonly _tag: 'Skip'
-      readonly reason: 'close-due' | 'decision-expired' | 'close-window-expired'
+      readonly reason:
+        | 'close-due'
+        | 'decision-expired'
+        | 'close-window-expired'
+        | 'exposure-mismatch'
+        | 'open-exit-exists'
     }
 
 export const classifyApprovedProtectionIntent = (input: {
@@ -106,6 +144,9 @@ export const classifyApprovedProtectionIntent = (input: {
   readonly closeExpiresAt: string
   readonly decisionExpiresAt: string | undefined
   readonly recoveryOnly: boolean
+  readonly expectedExposureAtoms?: bigint
+  readonly intentQuantityAtoms?: bigint
+  readonly hasOpenSymbolExitOrder?: boolean
 }): ApprovedProtectionDisposition => {
   if (input.closeDue) return { _tag: 'Skip', reason: 'close-due' }
   if (input.decisionExpiresAt !== undefined && input.observedAt >= input.decisionExpiresAt) {
@@ -113,6 +154,16 @@ export const classifyApprovedProtectionIntent = (input: {
   }
   if (input.observedAt >= input.closeExpiresAt) {
     return { _tag: 'Skip', reason: 'close-window-expired' }
+  }
+  if (
+    input.expectedExposureAtoms !== undefined &&
+    input.intentQuantityAtoms !== undefined &&
+    (input.expectedExposureAtoms <= 0n || input.intentQuantityAtoms !== input.expectedExposureAtoms)
+  ) {
+    return { _tag: 'Skip', reason: 'exposure-mismatch' }
+  }
+  if (input.hasOpenSymbolExitOrder === true) {
+    return { _tag: 'Skip', reason: 'open-exit-exists' }
   }
   if (input.recoveryOnly) return { _tag: 'WaitRecoveryOnly' }
   return { _tag: 'Submit' }
@@ -134,6 +185,7 @@ export const liquidationReasonUrgency = (reason: JevExitReason | undefined): num
       return 5
     case JevExitReason.XenonPhaseClose:
     case JevExitReason.XenonUnmatchedOpening:
+    case JevExitReason.XenonMatureGiveback:
       return 6
     case JevExitReason.XenonRebalance:
       return 7

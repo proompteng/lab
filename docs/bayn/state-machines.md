@@ -683,7 +683,7 @@ stateDiagram-v2
     DeadlineArmed --> DeadlineArmed: TICK_DROPPED / recordNoop
     DeadlineArmed --> DeadlineArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
     DeadlineArmed --> DeadlineArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
-    DeadlineArmed --> DeadlineArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineArmed --> Idle: TICK_FAILED / recordScheduleRecoveryWindow
     DeadlineArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
     DeadlineArmed --> Idle: TICK_COMPLETED / retireAll
     RecoveryProbeArmed --> Idle: RETIRE_ALL / retireAll
@@ -704,8 +704,8 @@ stateDiagram-v2
     DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
     DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [exhaustedCatchUpClearsProbe] / dropExhaustedProbeAndClear
     DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
-    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
-    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineAndRecoveryProbeArmed --> Idle: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
+    DeadlineAndRecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
     DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
     DeadlineAndRecoveryProbeArmed --> Idle: TICK_COMPLETED / retireAll
 ```
@@ -722,32 +722,18 @@ stateDiagram-v2
     Idle --> CaptureScheduled: MUTATION_REFRESH / clearNotifications
     Idle --> Capturing: START_ACTIVATE / resetQuotaRetries
     CaptureScheduled --> CaptureScheduled: RECONCILE [hasNoPendingNotification] / setPendingNotification
-    CaptureScheduled --> CaptureScheduled: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
     CaptureScheduled --> CaptureScheduled: RECONCILE
-    CaptureScheduled --> CaptureScheduled: MUTATION_REFRESH
-    CaptureScheduled --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    CaptureScheduled --> CaptureScheduled: MUTATION_REFRESH / clearNotifications
     CaptureScheduled --> Capturing: START_CAPTURE / resetQuotaRetries
-    CaptureScheduled --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
     CaptureScheduled --> Capturing: START_ACTIVATE / resetQuotaRetries
-    Capturing --> CapturingWithDirtyRequeue: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
-    Capturing --> Capturing: RECONCILE
     Capturing --> Capturing: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
     Capturing --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
     Capturing --> Idle: POLL_PUBLISHED / clearNotifications
     Capturing --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
-    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE [isNewerDirtyNotification] / recordDirtyNotification
-    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE
-    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
-    CapturingWithDirtyRequeue --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
-    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_PUBLISHED / promoteDirtyToPending
-    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
     QuotaBackoff --> QuotaBackoff: RECONCILE [hasNoPendingNotification] / setPendingNotification
-    QuotaBackoff --> QuotaBackoff: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
     QuotaBackoff --> QuotaBackoff: RECONCILE
-    QuotaBackoff --> QuotaBackoff: MUTATION_REFRESH
-    QuotaBackoff --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    QuotaBackoff --> QuotaBackoff: MUTATION_REFRESH / clearNotifications
     QuotaBackoff --> Capturing: START_CAPTURE / resetQuotaRetries
-    QuotaBackoff --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
     QuotaBackoff --> Capturing: START_ACTIVATE / resetQuotaRetries
 ```
 
@@ -788,12 +774,12 @@ stateDiagram-v2
     Sending --> Sending: SEND_CONTROL / beginControlSend
     Sending --> Sending: SEND_DATA / beginDataSend
     Sending --> Sending: CONTROL_SUCCEEDED [staleGeneration]
-    Sending --> Idle: CONTROL_SUCCEEDED / resetPacing
+    Sending --> Idle: CONTROL_SUCCEEDED / markRegistered, resetPacing
     Sending --> Sending: CONTROL_FAILED [staleGeneration]
     Sending --> Idle: CONTROL_FAILED / resetPacing
     Sending --> Sending: DATA_ACK [staleGeneration]
-    Sending --> PacedWaiting: DATA_ACK [hasPaceDelay] / armPacingFromAck
-    Sending --> Idle: DATA_ACK / resetPacing
+    Sending --> PacedWaiting: DATA_ACK [hasPaceDelay] / markRegistered, armPacingFromAck
+    Sending --> Idle: DATA_ACK / markRegistered, resetPacing
     Sending --> Sending: DATA_FAILED [staleGeneration]
     Sending --> PacedWaiting: DATA_FAILED [isRetryableFailure] / armRetryBackoff
     Sending --> Idle: DATA_FAILED / resetPacing

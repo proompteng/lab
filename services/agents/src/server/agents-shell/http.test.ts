@@ -8,7 +8,7 @@ import * as Schema from 'effect/Schema'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthVerifier, type AuthContext } from './auth'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { createAgentsShellRequestHandler } from './http'
 import { AgentsShellRunner } from './runner'
 
@@ -28,7 +28,7 @@ const receiptSchema = Schema.Struct({
 const fixture = () => {
   const root = mkdtempSync(join(tmpdir(), 'agents-shell-http-'))
   roots.push(root)
-  const config = defaultAgentsShellConfigFromEnv({
+  const config = testShellConfig({
     AGENTS_SHELL_WORKSPACE_ROOT: root,
     AGENTS_SHELL_AUDIT_LOG_PATH: '',
     AGENTS_SHELL_RESOURCE: 'https://shell.example.test/mcp',

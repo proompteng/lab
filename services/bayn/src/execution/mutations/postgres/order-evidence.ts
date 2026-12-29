@@ -21,7 +21,7 @@ export const retainMutationOrder = (
   operation: OutcomeStoreOperation,
   input: MutationOutcomeInput,
   order: Order,
-) =>
+): Effect.Effect<{ readonly allDeduplicated: boolean }, MutationStoreError> =>
   Effect.gen(function* () {
     const invalid = (message: string, cause?: unknown) =>
       storeError({ operation, failure: 'invariant', message, ...(cause === undefined ? {} : { cause }) })
@@ -35,7 +35,8 @@ export const retainMutationOrder = (
     const responseChildren = order.legs ?? []
     // A known acceptance can precede the provider's first versioned order observation. Keep the acknowledgement
     // durable, while canonical reconciliation owns any group whose actual provider version is still absent.
-    if (order.updatedAt === undefined || responseChildren.some((child) => child.updatedAt === undefined)) return
+    if (order.updatedAt === undefined || responseChildren.some((child) => child.updatedAt === undefined))
+      return { allDeduplicated: false }
     const orderObservedMs = parseUtcMillis(order.observedAt)
     const evidenceObservedMs = parseUtcMillis(evidence.observedAt)
     if (
@@ -80,14 +81,15 @@ export const retainMutationOrder = (
       return yield* invalid('unprotected mutation order contains unexpected broker children')
     }
     const events = makeBrokerEventInterpreter(sql, fence)
-    yield* events.ingest(parent)
+    let allDeduplicated = (yield* events.ingest(parent)).deduplicated
     for (const child of children) {
       const observed = yield* Effect.fromResult(orderObservation(child, observationEvidence, input.intentId)).pipe(
         Effect.mapError((cause) => invalid('mutation protection child failed normalization', cause)),
       )
       if (observed._tag !== 'Order') return yield* invalid('mutation child did not normalize to an order')
-      yield* events.ingest(observed)
+      if (!(yield* events.ingest(observed)).deduplicated) allDeduplicated = false
     }
+    return { allDeduplicated }
   }).pipe(
     Effect.mapError((cause) =>
       cause instanceof MutationStoreError

@@ -10,9 +10,14 @@ import {
   type Order,
 } from '../../broker/alpaca/model'
 import { normalizeAccountConfigurationResult, normalizeMarketCalendarResult } from '../../broker/alpaca/normalizers'
-import { alpacaOrderStatusToContract, contractAccountStatusToAlpaca } from '../../broker/alpaca/wire-adapters'
+import {
+  alpacaOrderSideToContract,
+  alpacaOrderStatusToContract,
+  contractAccountStatusToAlpaca,
+} from '../../broker/alpaca/wire-adapters'
 import { compareCodePoint } from '../../compare'
-import { AccountStatus, OrderStatus } from '../../execution/contracts'
+import { AccountStatus, OrderSide, OrderStatus, isOcoProtection, isStopProtection } from '../../execution/contracts'
+import { quantityScale } from '../../quantity'
 import { strictParseOptions } from '../../schemas'
 import { readStableBrokerSnapshot } from '../../reconciliation/broker-history'
 import { newYorkDateFromEpochMillis } from '../../time'
@@ -20,6 +25,7 @@ import {
   ReplayBrokerFailure,
   groupOrder,
   groupOrders,
+  isOpenOrder,
   isWorkingOrder,
   publicOrder,
   readFailure,
@@ -27,6 +33,28 @@ import {
   type ReplayBrokerPassState,
 } from './types'
 import type { BrokerValuationOps } from './valuation'
+
+// Only opening roots reserve funds. Held and activated children, OCO roots, stops and covers are exits.
+const openingOrderReserve = (current: ReplayBrokerPassState): bigint => {
+  let reserve = 0n
+  for (const { order } of current.orders) {
+    if (order.parentBrokerOrderId !== undefined || !isOpenOrder(order)) continue
+    if (isStopProtection(order.nativeProtection) || isOcoProtection(order.nativeProtection)) continue
+    const short = order.nativeProtection?._tag === 'EquityShortBracket'
+    if (
+      !short &&
+      (alpacaOrderSideToContract(order.side) !== OrderSide.Buy ||
+        current.ledger.positions.some(
+          (position) => position.symbol === order.symbol && BigInt(position.quantityAtoms) < 0n,
+        ))
+    )
+      continue
+    const remaining = BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
+    const notional = (remaining * BigInt(order.limitPriceMicros) + quantityScale - 1n) / quantityScale
+    reserve += short ? (notional * 3n + 1n) / 2n : notional
+  }
+  return reserve
+}
 
 export const makeBrokerReadPort = (env: ReplayBrokerEnv, valuationOps: BrokerValuationOps) => {
   const {
@@ -77,6 +105,15 @@ export const makeBrokerReadPort = (env: ReplayBrokerEnv, valuationOps: BrokerVal
       const previousClose = current.sessionCloses.find((session) => session.sessionDate === previousSession?.date)
       if (previousSession !== undefined && previousClose === undefined)
         return yield* new ReplayBrokerFailure({ message: `Missing prior session equity for ${previousSession.date}` })
+      const shortReserve = positions
+        .filter((position) => position.side === PositionSide.Short)
+        .reduce(
+          (sum, position) =>
+            sum - BigInt(position.costBasisMicros) + (-BigInt(position.marketValueMicros) * 3n + 1n) / 2n,
+          0n,
+        )
+      const available = BigInt(current.ledger.cashMicros) - shortReserve - openingOrderReserve(current)
+      const buyingPowerMicros = (available > 0n ? available : 0n).toString()
       const equity =
         BigInt(current.ledger.cashMicros) +
         positions.reduce((total, position) => total + BigInt(position.marketValueMicros), 0n)
@@ -85,24 +122,14 @@ export const makeBrokerReadPort = (env: ReplayBrokerEnv, valuationOps: BrokerVal
           cryptoStatus: cryptoEnabled ? 'ACTIVE' : null,
           cryptoFeeTier: null,
           cashReportingQuantumMicros: '1' as const,
-          nonMarginableBuyingPowerMicros: cryptoEnabled ? current.ledger.cashMicros : null,
+          nonMarginableBuyingPowerMicros: cryptoEnabled ? buyingPowerMicros : null,
           id: accountId,
           status: contractAccountStatusToAlpaca(AccountStatus.Active),
           currency: 'USD',
           cashMicros: current.ledger.cashMicros,
           equityMicros: equity.toString(),
           lastEquityMicros: previousClose?.equityMicros ?? current.ledger.openingCashMicros,
-          buyingPowerMicros: (() => {
-            const reserved = positions
-              .filter((position) => position.side === PositionSide.Short)
-              .reduce(
-                (sum, position) =>
-                  sum - BigInt(position.costBasisMicros) + (-BigInt(position.marketValueMicros) * 3n + 1n) / 2n,
-                0n,
-              )
-            const available = BigInt(current.ledger.cashMicros) - reserved
-            return (available > 0n ? available : 0n).toString()
-          })(),
+          buyingPowerMicros,
           ...(config.shortingEnabled === undefined ? {} : { shortingEnabled: config.shortingEnabled }),
           accountBlocked: false,
           tradingBlocked: false,

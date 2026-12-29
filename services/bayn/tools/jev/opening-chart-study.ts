@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 import { MarketCalendarObservationSchema } from '../../src/broker/alpaca/model'
 import { canonicalHashV1Result } from '../../src/hash'
+import { computeXenonBoundedExcursionPrice } from '../../src/jev/annotated-chart-renderer'
 import { JevInferenceSchema } from '../../src/jev/contract'
 import { IsoDateSchema } from '../../src/schemas'
 import {
@@ -82,6 +83,7 @@ export const prepareOpeningPair = (session: OpeningSession) => {
       stopBps,
     }
     const barsForChart = current.map((b) => ({ ...b, minuteBeforeWindowEnd: 2 - b.minute }))
+    const referencePrice = Number(ctx.originatingBarCloseMicros) / 1e6
     const render = (history: readonly OpeningChartBar[]) => {
       const start = performance.now()
       const { request, requestHash } = Result.getOrThrow(
@@ -89,13 +91,20 @@ export const prepareOpeningPair = (session: OpeningSession) => {
           barsForChart,
           history,
           features,
-          Number(ctx.originatingBarCloseMicros) / 1e6,
+          referencePrice,
           Number(bracketMicros.stopPriceMicros) / 1e6,
         ),
       )
       return { request, requestHash, renderMs: performance.now() - start }
     }
-    return { order: ctx.order, features, priorCount: prior.length, control: render([]), candidate: render(prior) }
+    return {
+      order: ctx.order,
+      favorablePrice: computeXenonBoundedExcursionPrice(referencePrice, side, stopBps),
+      features,
+      priorCount: prior.length,
+      control: render([]),
+      candidate: render(prior),
+    }
   })
 }
 

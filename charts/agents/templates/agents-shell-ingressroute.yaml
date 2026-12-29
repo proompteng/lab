@@ -14,7 +14,7 @@ spec:
     {{- end }}
   routes:
     - kind: Rule
-      match: Host(`{{ .Values.agentsShell.ingressRoute.host }}`)
+      match: Host(`{{ required "agentsShell.ingressRoute.host is required" .Values.agentsShell.ingressRoute.host }}`)
       priority: {{ .Values.agentsShell.ingressRoute.priority }}
       {{- with .Values.agentsShell.ingressRoute.middlewares }}
       middlewares:

@@ -7,9 +7,9 @@ import { promisify } from 'node:util'
 
 import { Effect, Schema } from 'effect'
 
-import { READ_SCOPES, WRITE_SCOPES, openReadOnlyAnnotations, shellAnnotations } from '../constants'
+import { READ_SCOPES, ADMIN_SCOPES, openReadOnlyAnnotations, shellAnnotations } from '../constants'
 import { AgentsShellRuntimeError, agentsShellErrorFromUnknown } from '../errors'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import { childEnv } from '../runner'
 import { CommandResultSchema, EmptyInputSchema } from '../schemas'
@@ -114,9 +114,8 @@ const diagnostic = {
   auditResult: false,
   annotations: openReadOnlyAnnotations,
   scopes: READ_SCOPES,
-  ...toolSecurityMeta([READ_SCOPES[0]]),
 }
-export const createIntrospectionTools = (): EffectTool[] => [
+export const createRuntimeTools = (): EffectTool[] => [
   {
     ...diagnostic,
     name: 'runtime_doctor',
@@ -126,7 +125,16 @@ export const createIntrospectionTools = (): EffectTool[] => [
     handler: ({ executables }: typeof localInput.Type, { config }) =>
       Effect.tryPromise({
         try: async () => {
-          const names = executables ?? ['git', 'bun', 'python3', 'kubectl', 'gh', 'rg', 'apply_patch', 'pstack-eval']
+          const names = executables ?? [
+            'git',
+            'bun',
+            'python3',
+            ...(config.integrations.has('kubernetes') ? ['kubectl'] : []),
+            'gh',
+            'rg',
+            'apply_patch',
+            'pstack-eval',
+          ]
           const { stdout } = await run('sh', ['-c', checkCommands, 'sh', ...names], { timeout: 3000 })
           const found = new Set(stdout.trim().split('\n'))
           return jsonTextResult({
@@ -141,6 +149,9 @@ export const createIntrospectionTools = (): EffectTool[] => [
         catch: agentsShellErrorFromUnknown,
       }),
   },
+]
+
+export const createTargetTools = (): EffectTool[] => [
   {
     name: 'target_probe',
     title: 'Inspect target container',
@@ -148,8 +159,7 @@ export const createIntrospectionTools = (): EffectTool[] => [
     inputSchema: targetInput,
     outputSchema: CommandResultSchema,
     annotations: shellAnnotations,
-    scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
+    scopes: ADMIN_SCOPES,
     handler: (args: typeof targetInput.Type, { runner, auth, config }) =>
       Effect.tryPromise({
         try: async () =>
@@ -165,6 +175,9 @@ export const createIntrospectionTools = (): EffectTool[] => [
         catch: agentsShellErrorFromUnknown,
       }),
   },
+]
+
+export const createTrajectoryTools = (): EffectTool[] => [
   {
     ...diagnostic,
     name: 'inspect_trajectories',
@@ -174,6 +187,9 @@ export const createIntrospectionTools = (): EffectTool[] => [
     handler: (args: typeof trajectoryInput.Type, { auth }) =>
       Effect.tryPromise({ try: () => inspect(args, auth.subject), catch: agentsShellErrorFromUnknown }),
   },
+]
+
+export const createOntologyTools = (): EffectTool[] => [
   {
     ...diagnostic,
     name: 'auto_ontology',

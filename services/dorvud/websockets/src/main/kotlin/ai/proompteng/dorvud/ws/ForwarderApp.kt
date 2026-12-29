@@ -100,6 +100,7 @@ private class SipAdmissionRejected(
 internal data class KafkaDeliveryObservation(
   val channel: String?,
   val symbol: String,
+  val eventAt: Instant,
 )
 
 internal fun kafkaDeliveryObservation(
@@ -109,6 +110,7 @@ internal fun kafkaDeliveryObservation(
   KafkaDeliveryObservation(
     channel = marketDataFreshnessChannelFor(env, marketDataChannel),
     symbol = env.symbol,
+    eventAt = env.eventTs,
   )
 
 internal fun alpacaMarketDataStreamUrl(config: ForwarderConfig): String =
@@ -150,11 +152,16 @@ internal fun providerMarketDataIdleRequiresReconnect(
   marketHolidays: Set<LocalDate>,
   equityFeed: EquityFeed?,
   idleTimeoutMs: Long,
+  sharedIex: Boolean = false,
 ): Boolean {
   if (subscribedAt == null || (marketType != AlpacaMarketType.CRYPTO && equityFeed != EquityFeed.Iex)) return false
   if (!marketDataFreshnessGateActive(marketSessionState(now, marketType, marketHolidays), equityFeed, now)) return false
   val lastProviderOrSubscriptionAt = maxOf(subscribedAt, lastProviderMarketDataAt ?: subscribedAt)
-  return now.toEpochMilli() - lastProviderOrSubscriptionAt.toEpochMilli() >= idleTimeoutMs
+  if (now.toEpochMilli() - lastProviderOrSubscriptionAt.toEpochMilli() < idleTimeoutMs) return false
+  if (!sharedIex || equityFeed != EquityFeed.Iex) return true
+  // An observer-only frame may precede the first primary event. Do not count closed hours as idle.
+  val since = now.minusMillis(idleTimeoutMs)
+  return marketDataFreshnessGateActive(marketSessionState(since, marketType, marketHolidays), equityFeed, since)
 }
 
 internal fun alpacaBarsBackfillUrl(config: ForwarderConfig): String =
@@ -369,6 +376,7 @@ class ForwarderApp(
   private val metrics = ForwarderMetrics(Metrics.registry)
   private val marketDataFeeds = config.marketDataFeedConfigs().map { MarketDataFeedRuntimeState(it, config, nowMs) }
   private val coreMarketDataFeed = marketDataFeeds.single { it.config.core }
+  private var iexRelay: IexRelay? = null
   private val barRecovery = BarRecovery(Duration.ofHours(config.barsBackfillLookbackHours))
   private val rest = AlpacaRestClient(config, this.httpClient)
   private val latestMarketData = config.latestMarketData?.let { LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) }
@@ -383,6 +391,21 @@ class ForwarderApp(
             "universeId=${config.universeContract?.id} universeSymbolHash=${config.universeContract?.symbolHash}"
         }
         val producer = producerFactory(config)
+        if (config.aranzalIexRelay) {
+          val primary = coreMarketDataFeed.config
+          if (primary.equityFeed == EquityFeed.Iex && config.jangarSymbolsUrl == null &&
+            alpacaMarketDataStreamUrl(config, primary) == "wss://stream.data.alpaca.markets/v2/iex"
+          ) {
+            try {
+              iexRelay = IexRelay().also { it.start() }
+            } catch (e: Exception) {
+              if (e is CancellationException) throw e
+              logger.error { "IEX relay unavailable, keeping primary plan only (${e.javaClass.simpleName})" }
+            }
+          } else {
+            logger.error { "IEX relay requires a fixed primary IEX feed" }
+          }
+        }
         val tradeUpdatesSequence = SeqTracker()
         val tradeUpdatesDedup =
           if (tradeUpdatesEnabled) {
@@ -494,6 +517,7 @@ class ForwarderApp(
           }
           tradeUpdatesReady.set(false)
           kafkaReady.set(false)
+          iexRelay?.stop()
           runCatching { producer.flush() }
           runCatching { producer.close() }
           runCatching { httpClient.close() }
@@ -665,7 +689,12 @@ class ForwarderApp(
       val established = CompletableDeferred<Unit>()
       val streaming =
         async {
-          receiveMarketDataSession(producer, feed, symbolsTracker, { established.complete(Unit) }, onReady)
+          val relay = iexRelay?.takeIf { feed === coreMarketDataFeed }
+          try {
+            receiveMarketDataSession(producer, feed, symbolsTracker, { established.complete(Unit) }, onReady, relay)
+          } finally {
+            relay?.disconnected()
+          }
           check(established.isCompleted) { "alpaca market-data session closed before subscription feed=${feed.config.feed}" }
         }
       val acknowledged =
@@ -683,8 +712,10 @@ class ForwarderApp(
     symbolsTracker: SymbolsTracker,
     onEstablished: () -> Unit,
     onReady: () -> Unit,
+    relay: IexRelay?,
   ) {
     val url = alpacaMarketDataStreamUrl(config, feed.config)
+    val share = relay?.let { IexSharing(feed.config.desiredSymbolsByChannel(symbolsTracker.current())) }
     httpClient.webSocketWithBoundedCleanup({
       url(url)
       if (feed.config.marketType == AlpacaMarketType.OPTIONS) {
@@ -749,11 +780,17 @@ class ForwarderApp(
             continue
           }
 
-          val elements = decodeMarketDataFrame(frame) ?: return emptyList()
+          val elements = decodeMarketDataFrame(frame)
+          if (elements == null) {
+            relay?.disconnected()
+            return emptyList()
+          }
+          if (authOk) relay?.offer(frame, elements, share?.pending == true)
           val messages: List<JsonElement> =
             if (elements is JsonArray) elements.toList() else listOf(elements)
           val decoded =
             messages.mapNotNull { el ->
+              if (share != null && !share.forPrimary(el)) return@mapNotNull null
               try {
                 if (feed.config.marketType == AlpacaMarketType.CRYPTO && el is JsonObject &&
                   (el["T"] as? JsonPrimitive)?.content in setOf("t", "q", "b", "u", "o")
@@ -856,7 +893,7 @@ class ForwarderApp(
         symbolsByChannel: Map<String, Collection<String>>,
       ) {
         val batchesByChannel =
-          feed.config.channels.associateWith { channel ->
+          symbolsByChannel.keys.associateWith { channel ->
             symbolsByChannel[channel]
               .orEmpty()
               .map { it.trim().uppercase() }
@@ -1019,7 +1056,8 @@ class ForwarderApp(
                 return@forEach
               }
               is AlpacaSubscription -> {
-                val actualSubscribedByChannel = msg.subscribedSymbolsByChannel(feed.config.channels)
+                val primaryAck = share?.forPrimary(msg) ?: msg
+                val actualSubscribedByChannel = primaryAck.subscribedSymbolsByChannel(feed.config.channels)
                 val desiredSymbolsByChannel = feed.config.desiredSymbolsByChannel(symbolsTracker.current())
                 if (consolidatedSip) {
                   check(
@@ -1033,7 +1071,7 @@ class ForwarderApp(
                   missingDesiredSymbolsByChannel(desiredSymbolsByChannel, actualSubscribedByChannel)
                 val missing = missingByChannel.values.flatten().distinct()
                 val wsStatus =
-                  msg.toMarketDataWebsocketStatus(
+                  primaryAck.toMarketDataWebsocketStatus(
                     previous = feed.websocketStatus.get(),
                     desiredSymbolsByChannel = desiredSymbolsByChannel,
                     authOk = authOk,
@@ -1057,6 +1095,9 @@ class ForwarderApp(
                 }
                 subscribedOk = wsStatus.subscriptionOk
                 updateWsReady()
+                if (subscribedOk) {
+                  share?.afterPrimaryAck()?.let { additional -> applySubscribeByChannel(additional) }
+                }
                 publishObservationStatus(
                   producer,
                   feed,
@@ -1089,6 +1130,10 @@ class ForwarderApp(
                 return@forEach
               }
               is AlpacaError -> {
+                if (share?.rejectedAddition(msg.code) == true) {
+                  logger.warn { "Alpaca declined additional IEX coverage (405), retaining the primary subscription" }
+                  return@forEach
+                }
                 authOk = false
                 subscribedOk = false
                 val errorClass = ReadinessClassifier.classifyAlpacaError(msg.code, msg.msg)
@@ -1157,6 +1202,7 @@ class ForwarderApp(
               marketHolidays = config.optionsMarketHolidays,
               equityFeed = feed.config.equityFeed,
               idleTimeoutMs = config.marketDataReadIdleTimeoutMs,
+              sharedIex = share != null,
             )
           ) {
             error("alpaca websocket feed=${feed.config.feed} received no provider market data for ${config.marketDataReadIdleTimeoutMs}ms")
@@ -1301,7 +1347,7 @@ class ForwarderApp(
   }
 
   internal suspend fun pollLatestMarketData(producer: KafkaProducer<String, String>) {
-    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next) { envelopes, onAcknowledged ->
+    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next, coreMarketDataFeed.channelFreshness) { envelopes, onAcknowledged ->
       // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
       // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
       val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
@@ -1744,6 +1790,7 @@ class ForwarderApp(
             delivery.channel,
             delivery.symbol,
             serializedSequence,
+            delivery.eventAt,
           )
           recordKafkaSuccess(feed)
         }

@@ -15,3 +15,6 @@ spec:
     - name: metrics
       port: 9090
       targetPort: metrics
+    - name: iex-relay
+      port: 8098
+      targetPort: iex-relay

@@ -229,6 +229,69 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
     )
   })
 
+  test('property: applyV59BasketHedgePolicy enforces SINGLE_LEG_PER_WINDOW invariants for P2_MID baskets', () => {
+    const p2Symbols = ['NVDA', 'SMH', 'QQQ'] as const
+    checkProperty(
+      'xenon-basket-p2-single-leg-concentration',
+      fc.property(
+        fc.array(fc.constantFrom<'ADMIT' | 'REJECT' | 'MISSING'>('ADMIT', 'REJECT', 'MISSING'), {
+          minLength: 3,
+          maxLength: 3,
+        }),
+        fc.array(fc.boolean(), { minLength: 3, maxLength: 3 }),
+        (states, filledFlags) => {
+          const orders = [
+            makeOrder('NVDA', 'LONG', 'P2_MID_SEMI', 26_000),
+            makeOrder('SMH', 'LONG', 'P2_MID_SEMI', 26_000),
+            makeOrder('QQQ', 'LONG', 'P2_MID_ETF', 32_000),
+          ]
+          const decisionsBySymbol: Record<string, ReturnType<typeof makeFilterDecision>> = {}
+          const reconciledFills = new Set<string>()
+          p2Symbols.forEach((sym, idx) => {
+            if (filledFlags[idx]) reconciledFills.add(sym)
+            if (states[idx] === 'ADMIT') decisionsBySymbol[sym] = makeFilterDecision(true)
+            else if (states[idx] === 'REJECT') decisionsBySymbol[sym] = makeFilterDecision(false)
+          })
+          const result = applyV59BasketHedgePolicy({
+            orders,
+            decisionsBySymbol,
+            reconciledFills,
+            p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+          })
+          const admittedSet = new Set(result.admittedOrders.map((o) => o.symbol))
+          // Every filled leg is preserved fail-closed
+          for (const sym of reconciledFills) {
+            expect(admittedSet.has(sym)).toBe(true)
+          }
+          // Never admit a rejected or missing unfilled leg
+          p2Symbols.forEach((sym, idx) => {
+            if (!reconciledFills.has(sym) && states[idx] !== 'ADMIT') {
+              expect(admittedSet.has(sym)).toBe(false)
+            }
+          })
+          if (reconciledFills.size > 0) {
+            expect(admittedSet).toEqual(reconciledFills)
+            p2Symbols.forEach((sym, idx) => {
+              if (!reconciledFills.has(sym) && states[idx] === 'ADMIT') {
+                expect(result.droppedReasons[sym]).toBe('VETO_UNHEDGED_P2_CONCENTRATION')
+              }
+            })
+          } else {
+            const firstAdmitted = p2Symbols.find((_, idx) => states[idx] === 'ADMIT')
+            expect(result.admittedOrders.map((o) => o.symbol)).toEqual(
+              firstAdmitted === undefined ? [] : [firstAdmitted],
+            )
+            p2Symbols.forEach((sym, idx) => {
+              if (states[idx] === 'ADMIT' && sym !== firstAdmitted) {
+                expect(result.droppedReasons[sym]).toBe('VETO_UNHEDGED_P2_CONCENTRATION')
+              }
+            })
+          }
+        },
+      ),
+    )
+  })
+
   test('property: isRollingXenonMinute honors flatten margin across all regular and early-close session lengths', () => {
     checkProperty(
       'xenon-rolling-minute-flatten-margin',
@@ -241,6 +304,44 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
           expect(minute).toBeLessThan(329)
         }
       }),
+    )
+  })
+
+  test('property: plannedF1DirNotionalMicros bounds F1 hedge scaling even when directional legs are omitted from orders', () => {
+    checkProperty(
+      'xenon-basket-f1-planned-dir-scaling-bound',
+      fc.property(
+        fc.integer({ min: 5_000, max: 40_000 }),
+        fc.integer({ min: 5_000, max: 40_000 }),
+        fc.integer({ min: 5_000, max: 40_000 }),
+        fc.integer({ min: 5_000, max: 40_000 }),
+        (filledDirUsd, omittedDir1Usd, omittedDir2Usd, hedgeUsd) => {
+          const filledDir = makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', filledDirUsd)
+          const hedge = makeOrder('AAPL', 'SHORT', 'F1_MEGA_HEDGE', hedgeUsd)
+          const plannedTotalMicros =
+            usdToNotionalMicros(filledDirUsd) +
+            usdToNotionalMicros(omittedDir1Usd) +
+            usdToNotionalMicros(omittedDir2Usd)
+          const res = applyV59BasketHedgePolicy({
+            orders: [filledDir, hedge],
+            decisionsBySymbol: { AAPL: makeFilterDecision(true) },
+            reconciledFills: new Set(['NVDA']),
+            plannedF1DirNotionalMicros: plannedTotalMicros,
+            equityUsd: 100_000,
+            minOrderNotionalUsd: 3_000,
+            mode: 'STRICT_HEDGE_PRESERVING',
+          })
+          const admittedHedge = res.admittedOrders.find((o) => o.tag === 'F1_MEGA_HEDGE')
+          if (admittedHedge !== undefined) {
+            const expectedExact = (hedge.notionalMicros * filledDir.notionalMicros) / plannedTotalMicros
+            // Half-to-even rounding to cents adds at most 1 cent (10_000n micros).
+            expect(admittedHedge.notionalMicros <= expectedExact + 10_000n).toBe(true)
+            expect(admittedHedge.notionalMicros < hedge.notionalMicros).toBe(true)
+          } else {
+            expect(res.admittedOrders).toEqual([])
+          }
+        },
+      ),
     )
   })
 })

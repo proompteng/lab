@@ -256,7 +256,7 @@ images:
   digest: sha256:182cf87609221e4629beb63e81642c04933b4527681f2ac0a669188e4cd2901a
 - name: temporal-worker-runtime
   newName: registry.ide-newton.ts.net/lab/temporal-worker
-  digest: sha256:3d3b62c8f4ce52953eb04bffdd1bf102fbf6e779a28131c88282fabb2ee01e84
+  digest: sha256:8359626a25e918dea1c69b303dc365b873a2de2c1ccd674ad14a7b1dd4136758
 configMapGenerator:
 - name: temporal-cassandra-upgrade-scripts
   files:

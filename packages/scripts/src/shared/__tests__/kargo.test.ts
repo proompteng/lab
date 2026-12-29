@@ -218,6 +218,12 @@ const expected = {
       'argocd/applications/restate',
     ],
   },
+  aranzal: {
+    creationCriteria: 'image-revision',
+    images: [imageRepo('aranzal')],
+    apps: ['aranzal'],
+    includePaths: [],
+  },
   opencode: {
     creationCriteria: 'image-revision',
     images: [imageRepo('opencode')],
@@ -462,7 +468,6 @@ const expected = {
       'nix/images/jangar.nix',
       'nix/images/openai-codex-cli.nix',
       'argocd/applications/jangar',
-      'argocd/bootstrap/jangar',
     ],
   },
   torghut: {
@@ -563,12 +568,7 @@ const expected = {
     creationCriteria: 'single',
     images: [imageRepo('buzz')],
     apps: ['buzz'],
-    includePaths: [
-      'third_party/buzz',
-      '.github/workflows/buzz-relay-build-push.yml',
-      'argocd/applications/buzz',
-      'argocd/bootstrap/buzz',
-    ],
+    includePaths: ['third_party/buzz', '.github/workflows/buzz-relay-build-push.yml', 'argocd/applications/buzz'],
   },
 } as const
 
@@ -949,7 +949,7 @@ describe('Kargo direct-push GitOps contract', () => {
     expect(publish.steps.at(-1)['continue-on-error']).toBeUndefined()
   })
 
-  it('pairs promoted Redis bootstrap selection with the matching publisher and Warehouse', () => {
+  it('pairs Buzz and Jangar publishers with their Warehouses after Redis 8 bootstrap retirement', () => {
     for (const [name, workflowPath] of [
       ['buzz', '.github/workflows/buzz-relay-build-push.yml'],
       ['jangar', '.github/workflows/jangar-build-push.yaml'],
@@ -959,7 +959,7 @@ describe('Kargo direct-push GitOps contract', () => {
       const subscriptions = byName(warehouses).get(name)?.spec?.subscriptions as Array<Record<string, any>>
       const sourcePaths = subscriptions.find((subscription) => subscription.git)?.git?.includePaths
       expect(sourcePaths).toEqual(paths)
-      expect(sourcePaths).toContain(`argocd/bootstrap/${name}`)
+      expect(sourcePaths).not.toContain(`argocd/bootstrap/${name}`)
       expect(sourcePaths).toContain(`argocd/applications/${name}`)
       expect(applicationSetElements.find((element) => element.name === name)?.path).toBe(`argocd/applications/${name}`)
     }

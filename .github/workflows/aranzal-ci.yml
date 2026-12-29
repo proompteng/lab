@@ -1,0 +1,137 @@
+name: Aranzal
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - 'services/aranzal/src/**'
+      - 'services/aranzal/Cargo.toml'
+      - 'services/aranzal/Cargo.lock'
+      - 'services/aranzal/Dockerfile'
+      - 'services/aranzal/.dockerignore'
+      - 'argocd/applications/aranzal/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aranzal-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: registry.ide-newton.ts.net/lab/aranzal
+  SOURCE: https://github.com/proompteng/lab
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/scripts/aranzal-tests.lock
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/aranzal -> target
+      - name: Fetch locked dependencies
+        working-directory: services/aranzal
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python -m pip install --require-hashes --only-binary=:all: -r ../../.github/scripts/aranzal-tests.lock
+          python -m pip check
+      - name: Check native engine and offline research tools
+        working-directory: services/aranzal
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          LAB_GIT_SHA: ${{ github.sha }}
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --frozen --all-targets -- -D warnings
+          cargo test --frozen
+          python -m pytest -q tests
+
+  build:
+    needs: test
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'proompteng/lab')
+    runs-on: ${{ github.event_name == 'pull_request' && matrix.hosted || matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            hosted: ubuntu-24.04
+            runner: arc-amd64
+          - arch: arm64
+            hosted: ubuntu-24.04-arm
+            runner: arc-arm64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "created=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-buildkit
+      - uses: docker/build-push-action@v6
+        with:
+          context: services/aranzal
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          build-args: LAB_GIT_SHA=${{ github.sha }}
+          tags: ${{ env.IMAGE }}:prepare-${{ github.run_id }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.source.outputs.created }}
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'proompteng/lab'
+    runs-on: arc-amd64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify platform images and publish the immutable index
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          created="$(git show -s --format=%cI HEAD)"
+          platforms=()
+          for arch in amd64 arm64; do
+            digest="$(crane digest --platform "linux/$arch" "$IMAGE:prepare-$GITHUB_RUN_ID-$arch")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            crane config "$IMAGE@$digest" | jq -e --arg arch "$arch" --arg created "$created" '
+              .os == "linux" and .architecture == $arch and
+              .config.User == "65532:65532" and
+              .config.Entrypoint == ["/usr/local/bin/aranzal"] and .config.Cmd == ["serve"] and
+              (.config.ExposedPorts | has("8080/tcp")) and
+              (.config.Env | index("LAB_GIT_SHA=" + env.GITHUB_SHA) != null) and
+              .config.Labels["org.opencontainers.image.source"] == env.SOURCE and
+              .config.Labels["org.opencontainers.image.revision"] == env.GITHUB_SHA and
+              .config.Labels["org.opencontainers.image.created"] == $created' >/dev/null
+            platforms+=(--arch-tag "linux/$arch=$IMAGE@$digest")
+          done
+          bun run packages/scripts/src/shared/oci.ts create-index \
+            --image "$IMAGE" --tag "prepare-$GITHUB_RUN_ID" "${platforms[@]}" \
+            --annotation "org.opencontainers.image.source=$SOURCE" \
+            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --kargo-tag "kargo-sha-$GITHUB_SHA"

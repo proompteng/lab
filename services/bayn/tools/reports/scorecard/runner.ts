@@ -21,9 +21,6 @@ import {
   scorecardError,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { AccountId } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
-import type { OpeningCapture } from '@/tools/multi-account-daily-sleeves/opening-capture'
-import { readOpeningObserve } from './opening-observe'
-import { readRollingXenonCostShadow } from './rolling-xenon-cost-shadow'
 
 enum OutputFormat {
   Markdown = 'markdown',
@@ -36,7 +33,6 @@ const Options = Schema.Struct({
   'intraday-dir': Schema.optionalKey(path),
   postgres: Schema.optionalKey(Schema.Boolean),
   session: Schema.optionalKey(IsoDateSchema),
-  'shadow-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
   format: Schema.optionalKey(format),
@@ -46,7 +42,7 @@ const Options = Schema.Struct({
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
   '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD])',
-  '  [--shadow-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
   '  For --postgres use node dist/bayn-daily-scorecard.js in the Bayn image. It reads the PAPER standby and fresh receipts for --session or today in New York.',
 ].join('\n')
 
@@ -60,7 +56,6 @@ const parseOptions = (args: readonly string[]) =>
             'intraday-dir': { type: 'string' },
             postgres: { type: 'boolean' },
             session: { type: 'string' },
-            'shadow-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
             format: { type: 'string' },
@@ -110,25 +105,6 @@ const readDirectory = Effect.fn('bayn.scorecard.readDirectory')(function* (
   return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
 })
 
-const readOptionalDirectory = Effect.fn('bayn.scorecard.readOptionalDirectory')(function* (
-  fs: FileSystem.FileSystem,
-  directory: string,
-  label: string,
-) {
-  const names = yield* fs.readDirectory(directory).pipe(
-    Effect.catchIf(
-      ({ reason }) => reason._tag === 'NotFound',
-      () => Effect.succeed(null),
-    ),
-    Effect.mapError((cause) => scorecardError(`Cannot read receipt directory: ${label}`, cause)),
-  )
-  if (names === null) return []
-  const documents = yield* Effect.forEach(names.filter((name) => name.endsWith('.json')).sort(), (file, i) =>
-    readJson(fs, join(directory, file), `${label} JSON file #${i + 1}`),
-  )
-  return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
-})
-
 const transientConnectionCodes = new Set([
   'ECONNREFUSED',
   'ETIMEDOUT',
@@ -157,33 +133,7 @@ export const isTransientConnectionCause = (value: unknown, depth = 0): boolean =
 const standbyStartupRetryTimes = 4
 const standbyStartupRetrySchedule = Schedule.spaced('2 seconds')
 
-// Freeze the first captured observation per window before reading prices or outcomes.
-// A failed research read must not affect settlement or qualification.
-const readQuoteCuts = (sql: PgClient.PgClient, account: string, date: string) =>
-  sql`
-  WITH times AS (
-    SELECT o.cycle_id, o.content_hash, o.observed_at,
-      floor(extract(epoch FROM (o.observed_at - c.execution_open_at)) / 600)::int AS slot
-    FROM autonomous_cycles c JOIN intraday_candidate_observations o USING(cycle_id)
-    WHERE c.account_id=${account} AND c.execution_session_date=${date}::date AND c.strategy_name='jev'
-      AND o.observed_at>=c.execution_open_at AND o.observed_at<c.execution_close_at
-      AND mod(extract(epoch FROM (o.observed_at - c.execution_open_at)),600) >= 60
-      AND mod(extract(epoch FROM (o.observed_at - c.execution_open_at)),600) < 240
-  ), cuts AS MATERIALIZED (
-    SELECT DISTINCT ON (slot) slot, cycle_id, content_hash, observed_at
-    FROM times ORDER BY slot,observed_at,content_hash COLLATE "C"
-  )
-  SELECT slot, to_char(t.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
-    o.content_hash AS hash, o.payload #> '{rows,quotes}' AS quotes
-  FROM cuts t JOIN intraday_candidate_observations o USING (cycle_id,content_hash)
-  ORDER BY slot
-  `.pipe(Effect.match({ onFailure: () => null, onSuccess: (rows): unknown => rows }))
-
-interface DailyShadows {
-  readonly openingCapture?: OpeningCapture
-}
-
-const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string, shadows?: DailyShadows) =>
+const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string) =>
   Effect.gen(function* () {
     const username = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_SCORECARD_POSTGRES_USERNAME')
     const password = yield* Config.Redacted('BAYN_SCORECARD_POSTGRES_PASSWORD')
@@ -197,21 +147,12 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const executionQuality = yield* readExecutionQuality(sql, date, account)
       const clock = clocks.get(date)
       const overnightCash = yield* readOvernightCash(sql, date, account, clock?.nextOpen ?? null)
-      const cuts =
-        shadows !== undefined && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
-      const diagnostics =
-        shadows === undefined
-          ? {}
-          : {
-              openingObserve: yield* readOpeningObserve(sql, account, date, shadows.openingCapture),
-              rollingXenonCostShadow: yield* readRollingXenonCostShadow(
-                sql,
-                account,
-                date,
-                clock?.strategyProtocol ?? null,
-              ),
-            }
-      return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts, ...diagnostics }
+      return {
+        input: validated,
+        executionQuality,
+        overnightCash,
+        clocks: clock,
+      }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -241,15 +182,16 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
     ),
   )
 
-export const readPaperDay = (session?: string, shadows?: DailyShadows) =>
+export const readPaperDay = (session?: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
-    if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
+    const issue = auditRuntimeIssue()
+    if (issue !== null) return yield* scorecardError(issue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-    const audit = yield* readStandbyAudit(fs, intradayAccountId, date, shadows)
+    const audit = yield* readStandbyAudit(fs, intradayAccountId, date)
     return { ...audit, daily: { intradayAccountId, date, strategyProtocol: audit.clocks?.strategyProtocol ?? null } }
   })
 
@@ -283,10 +225,6 @@ export const runScorecard = (args: readonly string[]) =>
     const { daily, ...evidence } = yield* readEvidence(fs, options)
     const sip =
       options['sip-dir'] === undefined ? undefined : yield* readDirectory(fs, options['sip-dir'], 'SIP shadow')
-    const shadowChallengers =
-      options['shadow-dir'] === undefined
-        ? undefined
-        : yield* readOptionalDirectory(fs, options['shadow-dir'], 'shadow challengers')
     const qualification =
       options['qualification-file'] === undefined
         ? {}
@@ -296,7 +234,6 @@ export const runScorecard = (args: readonly string[]) =>
         {
           ...evidence,
           ...qualification,
-          ...(shadowChallengers === undefined || shadowChallengers.length === 0 ? {} : { shadowChallengers }),
           ...(sip === undefined ? {} : { sip }),
         },
         daily,

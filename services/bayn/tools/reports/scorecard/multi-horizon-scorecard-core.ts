@@ -1,19 +1,23 @@
 import { Data, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
+import { instrumentMarket, MarketKind } from '@/src/instruments'
 import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday/time'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import {
+  analyzeJevCohort,
   inJevScope,
   jevPrograms,
   jevSlippage,
   measuredJevTrips,
-  selectJevProgram,
+  sessionJevProgram,
+  sessionProtocolHashes,
+  summarizeJevProtocolCohorts,
   type JevProgram,
+  type JevProtocolCohortSummary,
 } from '@/tools/reports/scorecard/jev-cohort'
-import { compareLiveVsShadowChallengers } from '@/src/forward-performance/prospective-shadow-challenger'
 import {
   AuditAlert,
   AuditReceipt,
@@ -23,7 +27,6 @@ import {
   type ExecutionQualityOrderChurnRow,
   QualificationFile,
   SessionCalendar,
-  ShadowChallengerSessionReceipt,
   SipReceipt,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
@@ -51,7 +54,6 @@ export const scorecardError = (message: string, cause: unknown) =>
 const Input = Schema.Struct({
   intraday: Schema.Array(AuditReceipt),
   executionQuality: Schema.optionalKey(ExecutionQualityInput),
-  shadowChallengers: Schema.optionalKey(Schema.Array(ShadowChallengerSessionReceipt)),
   sip: Schema.optionalKey(Schema.Array(SipReceipt)),
   qualification: Schema.optionalKey(QualificationFile),
 })
@@ -380,13 +382,15 @@ const aggregateExecutionQualityGroup = (
 
 const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => {
   if (input === undefined) return null
-  const observedDates = [
+  const executionDates = [
     ...new Set([
       ...input.fillSlippage.map((row) => row.sessionDate),
       ...input.orderChurn.map((row) => row.sessionDate),
     ]),
   ].sort()
-  const allowSingleSessionFallback = observedDates.length <= 1
+  const feeDates = new Set((input.postedFees ?? []).map((row) => row.sessionDate))
+  const observedDates = executionDates.length > 0 ? executionDates : [...feeDates].sort()
+  const allowSingleSessionFallback = executionDates.length <= 1
   const windowFilledIntentsByGroup = new Map<string, number>(
     (input.windowFilledIntents?.byStrategySymbol ?? []).map((row) => [
       strategySymbolKey(row.strategyName, row.symbol),
@@ -440,17 +444,66 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
         allowSingleSessionFallback,
       ),
     }))
+  const baseSummary = aggregateExecutionQualityGroup(
+    input.fillSlippage,
+    input.orderChurn,
+    input.windowFilledIntents?.overall ?? null,
+    allowSingleSessionFallback,
+  )
+  let postedFeeDebitMicros: string | null = null
+  let postedCoinCostMicros: string | null = null
+  let pendingPostedFeeCount: number | null = null
+  let unverifiedFeeDateCount: number | null = null
+  let observedFeeMicros: string | null = null
+  let cryptoCashAccrualsUnverified: boolean | null = null
+  let totalFeeMicros: string | null = null
+  let avgTotalFeeBps: number | null = null
+  if (input.postedFees !== undefined) {
+    const postedFeeDebit = input.postedFees.reduce((sum, row) => sum + BigInt(row.postedFeeDebitMicros), 0n)
+    const postedCoinCost = input.postedFees.reduce((sum, row) => sum + BigInt(row.postedCoinCostMicros), 0n)
+    const pendingCount = input.postedFees.reduce((sum, row) => sum + row.pendingFeeCount, 0)
+    const observedFee = BigInt(baseSummary.totalFillFeeMicros) + postedFeeDebit + postedCoinCost
+    const totalNotional = BigInt(baseSummary.totalNotionalMicros)
+    postedFeeDebitMicros = postedFeeDebit.toString()
+    postedCoinCostMicros = postedCoinCost.toString()
+    pendingPostedFeeCount = pendingCount
+    // Activity counts can rule out coverage, but cannot establish a fee-to-fill link.
+    // Keep all observed costs at account level, including on equity/crypto overlap days.
+    const cryptoFills = new Map<ExecutionQualityFillSlippageRow['sessionDate'], number>()
+    for (const { sessionDate, symbol, fillCount } of input.fillSlippage) {
+      const count = instrumentMarket(symbol) === MarketKind.Crypto ? fillCount : 0
+      cryptoFills.set(sessionDate, (cryptoFills.get(sessionDate) ?? 0) + count)
+    }
+    unverifiedFeeDateCount =
+      input.postedFees.filter((row) => row.cryptoFeeCount !== cryptoFills.get(row.sessionDate)).length +
+      [...cryptoFills].filter(([date, count]) => count > 0 && !feeDates.has(date)).length
+    // The audit role sees statement cash and posted coin inventory, but not unmatched
+    // crypto cash accruals. Even matching activity counts can conceal a partial charge.
+    cryptoCashAccrualsUnverified =
+      [...cryptoFills.values()].some((count) => count > 0) ||
+      input.postedFees.some((row) => row.cryptoFeeCount !== 0 || row.postedCoinCostMicros !== '0')
+    observedFeeMicros = observedFee.toString()
+    if (!cryptoCashAccrualsUnverified && pendingCount === 0 && unverifiedFeeDateCount === 0) {
+      totalFeeMicros = observedFeeMicros
+      if (totalNotional > 0n) avgTotalFeeBps = (10_000 * Number(observedFee)) / Number(totalNotional)
+    }
+  }
   return {
     windowSessions: input.windowSessions,
     observedSessions: observedDates.length,
     firstSession: observedDates.at(0) ?? null,
     lastSession: observedDates.at(-1) ?? null,
-    summary: aggregateExecutionQualityGroup(
-      input.fillSlippage,
-      input.orderChurn,
-      input.windowFilledIntents?.overall ?? null,
-      allowSingleSessionFallback,
-    ),
+    summary: {
+      ...baseSummary,
+      postedFeeDebitMicros,
+      postedCoinCostMicros,
+      pendingPostedFeeCount,
+      unverifiedFeeDateCount,
+      observedFeeMicros,
+      cryptoCashAccrualsUnverified,
+      totalFeeMicros,
+      avgTotalFeeBps,
+    },
     byStrategySymbol,
   }
 }
@@ -733,10 +786,19 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       ({ date }) => date,
       'intraday audit',
     )
-    const program = selectJevProgram([...audits.values()], daily?.strategyProtocol)
-    if (program === 'MIXED') return yield* fail('Cannot pool different Jev protocols', { _tag: 'MixedJevProtocols' })
-    const jev = receipts.qualification === undefined ? program : undefined
-    const boundJev = jev !== undefined && daily?.strategyProtocol === jev.strategyProtocol
+    const cohortSelection = analyzeJevCohort([...audits.values()], daily?.strategyProtocol)
+    if (cohortSelection === 'MIXED')
+      return yield* fail('Cannot pool different Jev protocols', { _tag: 'MixedJevProtocols' })
+    const jev = receipts.qualification === undefined ? cohortSelection?.program : undefined
+    const mixedJevProtocols = jev !== undefined && (cohortSelection?.mixedProtocols ?? false)
+    const singleProtocolHash = jev !== undefined ? (cohortSelection?.singleProtocolHash ?? null) : null
+    const boundJev =
+      jev !== undefined &&
+      !mixedJevProtocols &&
+      (daily !== undefined
+        ? daily.strategyProtocol === jev.strategyProtocol &&
+          (singleProtocolHash === null || singleProtocolHash === daily.strategyProtocol)
+        : singleProtocolHash !== null && singleProtocolHash === jev.strategyProtocol)
     if (jev !== undefined && daily !== undefined && (audits.size !== 1 || !audits.has(daily.date)))
       return yield* fail(`${jev.label} protocol must bind one matching audit session`, { _tag: 'InvalidDailyScope' })
     const sip = yield* index(receipts.sip ?? [], (receipt) => receipt.session.date, 'SIP shadow')
@@ -783,7 +845,8 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       const missing: string[] = []
       const paperDate = session !== undefined || audit !== undefined
       if (sharedEtf && paperDate && session === undefined) missing.push('No registered PAPER session calendar binding')
-      const intraday = audit === undefined ? null : inspectIntradayAudit(audit, session, jev)
+      const sessionProgram = jev !== undefined && audit !== undefined ? sessionJevProgram(audit, jev) : jev
+      const intraday = audit === undefined ? null : inspectIntradayAudit(audit, session, sessionProgram)
       if (intraday === null) {
         if (daily === undefined ? paperDate : date === daily.date) missing.push('Missing intraday audit')
       } else {
@@ -792,7 +855,8 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         if (jev !== undefined) {
           if (daily !== undefined && !boundJev)
             critical.push(`Missing, mixed or invalid ${jev.label} strategy protocol`)
-          if (daily === undefined) missing.push(`${jev.label} strategy protocol is unverified`)
+          if (daily === undefined && !boundJev && !mixedJevProtocols)
+            missing.push(`${jev.label} strategy protocol is unverified`)
         } else if (proof === undefined)
           missing.push('Receipt-bound PAPER v3 scope, peak gross and risk/cost proof is missing')
         else if (!proof.stopEvidenceComplete) missing.push('Stop-limit gap-through observation coverage is incomplete')
@@ -808,6 +872,9 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         registered: session !== undefined,
         auditSessionSha256: auditHashes.get(date) ?? null,
         paperProofSha256: proof?.sourceSha256 ?? null,
+        ...(audit?.strategyProtocolHashes === undefined
+          ? {}
+          : { strategyProtocolHashes: sessionProtocolHashes(audit) }),
         critical,
         missing,
         intradayPeakGrossMicros: str(peak),
@@ -838,13 +905,28 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const missing = paperRows.flatMap((row) => row.missing.map((reason) => `${row.date}: ${reason}`))
     if (daily !== undefined && jev === undefined)
       missing.push('Daily isolated shadow evidence is not shared-account qualification evidence')
+    if (mixedJevProtocols && daily === undefined) {
+      missing.push(
+        cohortSelection!.distinctProtocolHashes.length > 1
+          ? `Mixed ${jev.label} strategy protocols across sessions (${cohortSelection!.distinctProtocolHashes.length} distinct hashes); pooled metrics withheld`
+          : `Mixed ${jev.label} strategy protocol coverage across sessions; pooled metrics withheld`,
+      )
+    }
     const slippage =
       jev !== undefined
-        ? {
-            ...jevSlippage([...audits.values()], jev),
-            cohort: jev.cohort,
-            strategyProtocol: boundJev ? jev.strategyProtocol : null,
-          }
+        ? mixedJevProtocols
+          ? {
+              samples: 0,
+              meanBps: null,
+              medianBps: null,
+              cohort: jev.cohort,
+              strategyProtocol: null,
+            }
+          : {
+              ...jevSlippage([...audits.values()], jev),
+              cohort: jev.cohort,
+              strategyProtocol: boundJev ? jev.strategyProtocol : null,
+            }
         : b0Slippage(analyzed.flatMap((row) => row.samples))
     if ('cohort' in slippage) {
       missing.push(
@@ -865,6 +947,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     let rolling20NetMicros: string | null = null
     const economicsByDate = new Map(
       analyzed.map((row, i) => {
+        if (mixedJevProtocols) return [row.date, { cumulativeNetMicros: null, rolling20NetMicros: null }]
         cumulative = cumulative === null || row.net === null ? null : cumulative + row.net
         if (i + 1 >= sessionMinimum)
           rolling20NetMicros = str(total(analyzed.slice(i + 1 - sessionMinimum, i + 1).map((row) => row.net)))
@@ -875,12 +958,11 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const latest = last === undefined ? undefined : economicsByDate.get(last.date)
     const auditValues = [...audits.values()]
     const xenonDiag = summarizeXenonDiagnostics(auditValues)
-    const includeXenonDiagnostics = jev?.cohort === 'JEV_V58' || jev?.cohort === 'JEV_V59' || xenonDiag.hasAny
-    const shadowComparison =
-      receipts.shadowChallengers !== undefined && receipts.shadowChallengers.length > 0
-        ? yield* compareLiveVsShadowChallengers(auditValues, receipts.shadowChallengers).pipe(
-            Result.mapError((cause) => scorecardError(cause.message, cause)),
-          )
+    const includeXenonDiagnostics =
+      !mixedJevProtocols && (jev?.cohort === 'JEV_V58' || jev?.cohort === 'JEV_V59' || xenonDiag.hasAny)
+    const protocolCohorts =
+      jev !== undefined && (mixedJevProtocols || (cohortSelection?.distinctProtocolHashes.length ?? 0) > 0)
+        ? summarizeJevProtocolCohorts(auditValues, jev, new Map(rows.map((row) => [row.date, row.net])))
         : undefined
     return {
       schemaVersion: 'bayn.multi-horizon-scorecard.v1',
@@ -901,14 +983,16 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       },
       executionQuality: summarizeExecutionQuality(receipts.executionQuality),
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
-      ...(shadowComparison === undefined ? {} : { shadowComparison }),
+      ...(protocolCohorts === undefined ? {} : { protocolCohorts }),
       sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
         ...row,
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
         netMicros: str(net),
         riskAdjustedNetMicros: str(adjusted),
         slippage:
-          jev !== undefined && audits.has(row.date) ? jevSlippage([audits.get(row.date)!], jev) : summary(samples),
+          jev !== undefined && audits.has(row.date)
+            ? jevSlippage([audits.get(row.date)!], sessionJevProgram(audits.get(row.date)!, jev))
+            : summary(samples),
       })),
     } as const
   })
@@ -929,6 +1013,32 @@ const bp = (value: number | null) => (value === null ? '—' : value.toFixed(4))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(2)}%`)
 const ratio = (value: number | null) => (value === null ? '—' : value.toFixed(2))
 
+const executionFees = (summary: NonNullable<Scorecard['executionQuality']>['summary']) => {
+  if (summary.observedFeeMicros === null)
+    return `avg direct fill fee ${bp(summary.avgFillFeeBps)} bp (posted fees unread)`
+  const details = [`direct ${dollars(summary.totalFillFeeMicros)}`, `posted ${dollars(summary.postedFeeDebitMicros)}`]
+  if (summary.postedCoinCostMicros !== null && summary.postedCoinCostMicros !== '0')
+    details.push(`coin inventory ${dollars(summary.postedCoinCostMicros)}`)
+  if ((summary.pendingPostedFeeCount ?? 0) > 0) details.push(`${summary.pendingPostedFeeCount} pending`)
+  if ((summary.unverifiedFeeDateCount ?? 0) > 0)
+    details.push(
+      `${summary.unverifiedFeeDateCount} unverified fee date${summary.unverifiedFeeDateCount === 1 ? '' : 's'}`,
+    )
+  if (summary.cryptoCashAccrualsUnverified === true) details.push('crypto cash accruals unverified')
+  const rate =
+    summary.avgTotalFeeBps === null
+      ? `observed fees ${dollars(summary.observedFeeMicros)}, fee rate unavailable`
+      : `avg fee ${bp(summary.avgTotalFeeBps)} bp`
+  return `${rate} (${details.join(', ')})`
+}
+
+const protocolLabel = (cohort: JevProtocolCohortSummary) =>
+  cohort.strategyProtocol !== null
+    ? cohort.strategyProtocol.slice(0, 12)
+    : cohort.strategyProtocolHashes.length > 1
+      ? `MIXED (${cohort.strategyProtocolHashes.map((h) => h.slice(0, 12)).join(', ')})`
+      : 'UNVERIFIED'
+
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
   const { intraday, sessions, executionQuality } = scorecard
   const slips = intraday.slippage
@@ -936,8 +1046,24 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     executionQuality === null
       ? []
       : [
-          `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, avg fee ${bp(executionQuality.summary.avgFillFeeBps)} bp, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
+          `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, ${executionFees(
+            executionQuality.summary,
+          )}, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
         ]
+  const cohortLines =
+    'protocolCohorts' in scorecard && scorecard.protocolCohorts !== undefined && scorecard.protocolCohorts.length > 0
+      ? [
+          '',
+          '### Protocol cohorts (isolated; trading net excludes operating/inference costs)',
+          '',
+          '| Protocol | Sessions (0-fill) | Fills | Gross | Fees | Trading net | Traded notional | RT mean bp (n) | Dates |',
+          '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+          ...scorecard.protocolCohorts.map(
+            (row) =>
+              `| ${protocolLabel(row)} | ${row.sessions} (${row.zeroFillSessions}) | ${row.fills} | ${dollars(row.grossRealizedMicros)} | ${dollars(row.feesMicros)} | ${dollars(row.netRealizedMicros)} | ${dollars(row.tradedNotionalMicros)} | ${bp(row.slippage.meanBps)} (${row.slippage.samples}) | ${row.dates.join(', ')} |`,
+          ),
+        ]
+      : []
   const xenonDiagLines =
     'xenonDiagnostics' in scorecard && scorecard.xenonDiagnostics !== undefined
       ? [
@@ -972,17 +1098,6 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
               ]),
         ]
       : []
-  const shadowLines =
-    'shadowComparison' in scorecard && scorecard.shadowComparison !== undefined
-      ? [
-          `- Shadow challenger comparison (${scorecard.shadowComparison.challengers.length} challengers, ${scorecard.shadowComparison.totalLiveSessions} live sessions): ${scorecard.shadowComparison.challengers
-            .map(
-              (c) =>
-                `${c.challengerId} [${c.status}] matched=${c.matchedSessions} live=${dollars(c.cumulativeLiveNetMicros)} shadow=${dollars(c.cumulativeChallengerNetMicros)} excess=${dollars(c.cumulativeExcessNetMicros)} (${bp(c.meanDailyExcessBps)} bp/d)`,
-            )
-            .join('; ')}.`,
-        ]
-      : []
   return [
     '# Bayn multi-horizon daily paper qualification',
     '',
@@ -997,8 +1112,8 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
     ...eqLine,
     ...xenonDiagLines,
-    ...shadowLines,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
+    ...cohortLines,
     '',
     '| Execution session | Intraday net | Cumulative | Rolling 20 | Intraday peak | SIP shadow |',
     '| --- | ---: | ---: | ---: | ---: | --- |',

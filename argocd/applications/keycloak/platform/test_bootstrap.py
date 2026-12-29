@@ -42,6 +42,10 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertIn("https://agent.meta.ai/api/hatch/oauth/callback", conf_doc["redirectUris"])
         self.assertIn("https://chatgpt.com/connector_platform_oauth_redirect", conf_doc["redirectUris"])
         self.assertIn("https://chatgpt.com/connector/oauth/*", conf_doc["redirectUris"])
+        self.assertIn(
+            "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:agents-shell-openwebui/callback",
+            conf_doc["redirectUris"],
+        )
 
         pub_doc = self.bootstrap.build_client_doc(public, None)
         self.assertTrue(pub_doc["publicClient"])
@@ -74,11 +78,13 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertIn("*.oaistatic.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.claude.ai", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.opencode.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.ide-newton.ts.net", cfg["cimd-allow-permitted-domains"])
         self.assertIn("127.0.0.1", cfg["cimd-allow-permitted-domains"])
         self.assertIn("localhost", cfg["cimd-allow-permitted-domains"])
 
         cond_cfg = policy["conditions"][0]["configuration"]
         self.assertIn("*.opencode.ai", cond_cfg["client-id-uri-allow-permitted-domains"])
+        self.assertIn("*.ide-newton.ts.net", cond_cfg["client-id-uri-allow-permitted-domains"])
         self.assertNotIn("127.0.0.1", cond_cfg["client-id-uri-allow-permitted-domains"])
         self.assertNotIn("localhost", cond_cfg["client-id-uri-allow-permitted-domains"])
 

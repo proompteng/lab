@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { XenonHistory } from './xenon-history'
 import {
   isXenonProtocol,
@@ -24,7 +25,7 @@ import { strictParseOptions } from '../schemas'
 import { parseUtcMillis } from '../time'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 
-import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
+import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import {
   hftOfiBucketsForSnapshot,
@@ -106,7 +107,15 @@ const verifyObservation = <
           intradayAgeNanos(observation.observedAt, record.ingestedAt) < 0n,
       )
     )
-      return yield* Result.fail(invalidObservation(JevObservationCheck.Snapshot))
+      return yield* Result.fail(
+        invalidObservation(
+          JevObservationCheck.Snapshot,
+          new IntradaySnapshotFailure({
+            reason: 'not-ready',
+            message: 'Jev is waiting for a market snapshot without future event or ingestion timestamps',
+          }),
+        ),
+      )
     if (
       snapshot.manifest.candidateSymbols?.join('|') !== requestedCandidates.join('|') ||
       requestedCandidates.length === 0 ||
@@ -341,6 +350,13 @@ const verifiedRestoredObservationSlot = createInternalSlot<VerifiedJevObservatio
 export const isVerifiedRestoredJevObservation = (value: unknown): value is typeof JevObservationSchema.Type =>
   isFrozenEvidence(value) && verifiedRestoredObservationSlot.has(value)
 
+export const verifiedObservationSnapshot = (observation: unknown): StrategyMarketSnapshot | undefined =>
+  isFrozenEvidence(observation) ? verifiedRestoredObservationSlot.get(observation)?.snapshot : undefined
+
+export const reproduceDecodedJevCandidateObservation = (
+  observation: typeof JevObservationSchema.Type,
+): Result.Result<VerifiedJevObservation, JevContractError> => reproduceObservation(observation)
+
 export const reproduceJevCandidateObservation = (
   input: unknown,
 ): Result.Result<VerifiedJevObservation, JevContractError> => {
@@ -375,20 +391,12 @@ export interface OwnedJevObservation {
 
 const ownedObservationFlag = createInternalFlag('bayn.jev.ownedObservation')
 
-const sealObservation = (payload: JevObservation, verified: OwnedJevObservation['verified']) =>
-  Result.gen(function* () {
-    if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
-      return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    const ownedPayload = Object.isExtensible(payload) ? payload : { ...payload }
-    verifiedRestoredObservationSlot.attach(ownedPayload, verified)
-    const source: OwnedJevObservation = {
-      [OwnedObservationTypeId]: true,
-      payload: ownedPayload,
-      verified,
-    }
-    ownedObservationFlag.mark(source)
-    return freezeEvidence(source)
-  })
+const sealObservation = (payload: JevObservation, verified: OwnedJevObservation['verified']): OwnedJevObservation => {
+  verifiedRestoredObservationSlot.attach(payload, verified)
+  const source: OwnedJevObservation = { [OwnedObservationTypeId]: true, payload, verified }
+  ownedObservationFlag.mark(source)
+  return freezeEvidence(source)
+}
 
 const detachObservation = <A>(input: A) =>
   Result.try({
@@ -400,7 +408,13 @@ export const ownJevObservation = (input: JevObservation) =>
   Result.gen(function* () {
     const payload = yield* detachObservation(input)
     const verified = yield* reproduceJevCandidateObservation(payload)
-    return yield* sealObservation(payload, verified)
+    // An external payload must still match the identity of its decoded representation.
+    if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
+      return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
+    const { snapshot: _snapshot, contentHash: _contentHash, ...sealedPayload } = verified
+    verifiedRestoredObservationSlot.attach(sealedPayload, verified)
+    freezeEvidence(sealedPayload)
+    return sealObservation(sealedPayload as unknown as JevObservation, verified)
   })
 
 export const isOwnedJevObservation = (observation: OwnedJevObservation) => ownedObservationFlag.has(observation)
@@ -502,19 +516,34 @@ export const makeOwnedJevObservation = (input: Parameters<typeof jevObservationP
     const {
       portfolio: _portfolio,
       manifest,
+      rows,
       ...observation
     } = yield* jevObservationPayload({
       ...context,
       snapshot,
       portfolio,
     })
+    // The owned snapshot supplies a frozen manifest and freshly materialized archive rows.
+    // Detach only caller-owned context, then persist the same graph that verifyObservation hashes.
     const detached = yield* detachObservation(observation)
-    const payload = { ...detached, manifest, portfolio }
-    const decoded = yield* decodeObservationEnvelope(payload).pipe(
-      Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)),
-    )
-    const verified = yield* verifyObservation({ ...decoded, portfolio }, snapshot)
-    return yield* sealObservation(payload, verified)
+    const {
+      manifest: _manifest,
+      rows: _rows,
+      portfolio: _decodedPortfolio,
+      ...decoded
+    } = yield* decodeObservationEnvelope({
+      ...detached,
+      manifest,
+      rows,
+      portfolio,
+    }).pipe(Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)))
+    if (!isDeepStrictEqual(decoded, detached))
+      return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
+    const frozenRows = freezeEvidence(rows)
+    const frozenManifest = freezeEvidence(manifest) as unknown as Readonly<Record<string, unknown>>
+    const payload = { ...decoded, manifest: frozenManifest, rows: frozenRows, portfolio }
+    const verified = yield* verifyObservation(payload, snapshot)
+    return sealObservation(payload as unknown as JevObservation, verified)
   })
 
 /** Restore the current typed graph while retaining the exact admitted source identity. */

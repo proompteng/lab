@@ -1,7 +1,7 @@
 import { Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { quantityScale, quantityToDecimal } from '@/src/quantity'
 import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
@@ -11,6 +11,7 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  quoteArrival,
   type AuditInput,
   type AuditSession as Session,
   type AuditEntry as Entry,
@@ -31,6 +32,7 @@ const round = (value: number) => Number(value.toFixed(6))
 const notionalPerMicro = (priceScale / 1_000_000n) * quantityScale
 const usdMicros = (notional: bigint) => notional / notionalPerMicro
 const fillNotional = (fill: Fill) => BigInt(fill.priceAtoms) * BigInt(fill.quantityAtoms)
+export const tradedNotionalMicros = (fills: readonly Fill[]) => usdMicros(add(fills.map(fillNotional)))
 const quantity = (fills: readonly Fill[]) => add(fills.map((fill) => BigInt(fill.quantityAtoms)))
 const delta = (fill: Fill) => sign(fill.side) * BigInt(fill.quantityAtoms)
 const working = (order: Order) =>
@@ -347,91 +349,124 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
-    .map((entry) => {
-      const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
-        (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
-      )
-      const matched = orders
-        .flatMap(orderFills)
-        .toSorted((a, b) => compareIntradayInstants(a.at, b.at) || byKey(a.id, b.id))
-      const filled = quantity(matched)
-      const collarMissed =
-        filled === 0n &&
-        orders.length > 0 &&
-        orders.every((order) => {
-          if (
-            order.limitMicros === null ||
-            order.terminalAt === null ||
-            (order.status !== OrderStatus.Expired && order.status !== OrderStatus.Canceled)
-          )
-            return false
-          // Count only an observed outside-collar quote at submission, not every canceled or expired entry.
-          const outsideAtSubmit = (quotes.get(order.symbol) ?? [])
-            .filter(
-              ({ at, feed }) =>
-                feed === 'iex' &&
-                atOrBefore(at, order.openedAt) &&
-                intradayAgeNanos(order.openedAt, at) <= millisecondsAsNanos(1_000),
+    .map(
+      ({
+        riskExpiresAt,
+        p2SingleLegShadowSelected: _p2Selected,
+        p2SingleLegShadowPolicyHash: _p2PolicyHash,
+        p2SingleLegShadowRevisitedFilledWindow: _p2Revisited,
+        evidenceDriftShadow: _driftShadow,
+        ...entry
+      }) => {
+        const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
+          (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
+        )
+        const matched = orders
+          .flatMap(orderFills)
+          .toSorted((a, b) => compareIntradayInstants(a.at, b.at) || byKey(a.id, b.id))
+        const filled = quantity(matched)
+        const collarMissed =
+          filled === 0n &&
+          orders.length > 0 &&
+          orders.every((order) => {
+            const submit = order.submitStartedAt
+            if (
+              submit == null ||
+              order.limitMicros === null ||
+              order.terminalAt === null ||
+              before(order.terminalAt, submit) ||
+              (order.status !== OrderStatus.Expired && order.status !== OrderStatus.Canceled)
             )
-            .at(-1)
-          const price = outsideAtSubmit === undefined ? null : oppositePrice(order, outsideAtSubmit)
-          return price !== null && pastLimit(order, price)
-        })
-      const postSubmitSkipReason: EntrySkipReason | undefined =
-        filled === 0n && orders.length > 0
-          ? collarMissed
-            ? EntrySkipReason.CollarMiss
-            : orders.some((order) => order.status === OrderStatus.Expired)
+              return false
+            // Require every retained quote at the latest available event time to agree the limit was missed.
+            const book = quotes.get(order.symbol) ?? []
+            let latest: string | undefined
+            for (let i = book.length - 1; i >= 0; i--) {
+              const quote = book[i]!
+              if (latest !== undefined && before(quote.at, latest)) break
+              if (before(submit, quote.at) || quote.feed !== 'iex') continue
+              if (intradayAgeNanos(submit, quote.at) > millisecondsAsNanos(1_000)) break
+              const arrival = quoteArrival(quote)
+              if (arrival === null || before(submit, arrival)) continue
+              const price = oppositePrice(order, quote)
+              if (price === null || !pastLimit(order, price)) return false
+              latest = quote.at
+            }
+            return latest !== undefined
+          })
+        const postSubmitSkipReason: EntrySkipReason | undefined =
+          filled === 0n && orders.length > 0
+            ? collarMissed
+              ? EntrySkipReason.CollarMiss
+              : orders.some((order) => order.status === OrderStatus.Expired)
+                ? EntrySkipReason.WindowExpiry
+                : orders.some((order) => order.status === OrderStatus.Rejected)
+                  ? EntrySkipReason.BrokerRejected
+                  : orders.some((order) => order.status === OrderStatus.Canceled)
+                    ? EntrySkipReason.OrderCanceled
+                    : undefined
+            : undefined
+        const preSubmitIntentSkipReason: EntrySkipReason | undefined =
+          filled === 0n && orders.length === 0 && entry.intentTerminalOutcome != null
+            ? entry.intentTerminalOutcome === TerminalOutcome.Expired
               ? EntrySkipReason.WindowExpiry
-              : orders.some((order) => order.status === OrderStatus.Rejected)
+              : entry.intentTerminalOutcome === TerminalOutcome.Rejected
                 ? EntrySkipReason.BrokerRejected
-                : orders.some((order) => order.status === OrderStatus.Canceled)
+                : entry.intentTerminalOutcome === TerminalOutcome.Canceled
                   ? EntrySkipReason.OrderCanceled
-                  : undefined
-          : undefined
-      const firstOrder = orders[0]
-      const firstFill = matched[0]
-      const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
-        .map((order) => order.brokerAckAt ?? order.openedAt)
-        .toSorted((a, b) => compareIntradayInstants(a, b))
-      const earliestProtectionAckAt = protectiveAckTimes[0] ?? null
-      const submitStartedAt = firstOrder?.submitStartedAt ?? null
-      const explicitBrokerAckAt = firstOrder?.brokerAckAt ?? null
-      const ackOrOpenAt = firstOrder === undefined ? null : (explicitBrokerAckAt ?? firstOrder.openedAt)
-      const hasExplicitTiming =
-        entry.xenonTag !== undefined ||
-        entry.barCloseAt !== undefined ||
-        entry.decidedAt !== undefined ||
-        firstOrder?.submitStartedAt !== undefined ||
-        firstOrder?.brokerAckAt !== undefined
-      const latenciesMs: EntryLatenciesMs = {
-        barCloseToDecisionMs: latencyMs(entry.barCloseAt, entry.decidedAt),
-        decisionToSubmitMs: latencyMs(entry.decidedAt, submitStartedAt),
-        submitToAckMs: latencyMs(submitStartedAt, explicitBrokerAckAt),
-        ackToFirstFillMs: latencyMs(ackOrOpenAt, firstFill?.at ?? null),
-        fillToProtectionAckMs: latencyMs(firstFill?.at ?? null, earliestProtectionAckAt),
-        barCloseToFirstFillMs: latencyMs(entry.barCloseAt, firstFill?.at ?? null),
-      }
-      const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
-      const includeSkipReason =
-        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || postSubmitSkipReason !== undefined
-      const displaySlip = (reference: (fill: Fill) => string | null) => {
-        const result = slippage(matched, reference)
-        return result === null ? null : round(result)
-      }
-      return {
-        ...entry,
-        orderIds: orders.map(({ id }) => id).sort(),
-        filledQuantityAtoms: filled.toString(),
-        fullyFilled: filled === BigInt(entry.quantityAtoms),
-        collarMissed,
-        versusSignalBps: displaySlip(() => entry.signalMicros),
-        versusReferenceBps: displaySlip(() => entry.referenceMicros),
-        versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
-        ...(includeSkipReason && postSubmitSkipReason !== undefined ? { skipReason: postSubmitSkipReason } : {}),
-        ...(hasAnyLatency ? { latenciesMs } : {}),
-      }
-    })
+                  : entry.intentTerminalOutcome === TerminalOutcome.Blocked
+                    ? EntrySkipReason.OtherUnfunded
+                    : undefined
+            : undefined
+        const entrySkipReason = postSubmitSkipReason ?? preSubmitIntentSkipReason
+        const firstOrder = orders[0]
+        const firstFill = matched[0]
+        const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
+          .map((order) => order.brokerAckAt ?? order.openedAt)
+          .toSorted((a, b) => compareIntradayInstants(a, b))
+        const earliestProtectionAckAt = protectiveAckTimes[0] ?? null
+        const submitStartedAt = firstOrder?.submitStartedAt ?? null
+        const explicitBrokerAckAt = firstOrder?.brokerAckAt ?? null
+        const ackOrOpenAt = firstOrder === undefined ? null : (explicitBrokerAckAt ?? firstOrder.openedAt)
+        const hasExplicitTiming =
+          entry.xenonTag !== undefined ||
+          entry.barCloseAt !== undefined ||
+          entry.decidedAt !== undefined ||
+          firstOrder?.submitStartedAt !== undefined ||
+          firstOrder?.brokerAckAt !== undefined
+        const latenciesMs: EntryLatenciesMs = {
+          barCloseToDecisionMs: latencyMs(entry.barCloseAt, entry.decidedAt),
+          decisionToSubmitMs: latencyMs(entry.decidedAt, submitStartedAt),
+          submitToAckMs: latencyMs(submitStartedAt, explicitBrokerAckAt),
+          ackToFirstFillMs: latencyMs(ackOrOpenAt, firstFill?.at ?? null),
+          fillToProtectionAckMs: latencyMs(firstFill?.at ?? null, earliestProtectionAckAt),
+          barCloseToFirstFillMs: latencyMs(entry.barCloseAt, firstFill?.at ?? null),
+        }
+        const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
+        const includeSkipReason =
+          entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || entrySkipReason !== undefined
+        const displaySlip = (reference: (fill: Fill) => string | null) => {
+          const result = slippage(matched, reference)
+          return result === null ? null : round(result)
+        }
+        return {
+          ...entry,
+          orderIds: orders.map(({ id }) => id).sort(),
+          filledQuantityAtoms: filled.toString(),
+          fullyFilled: filled === BigInt(entry.quantityAtoms),
+          collarMissed,
+          versusSignalBps: displaySlip(() => entry.signalMicros),
+          versusReferenceBps: displaySlip(() => entry.referenceMicros),
+          versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
+          ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
+          // Keep signed risk time separate from elapsed latencies. Broker open and fill times cannot substitute for submit.
+          ...(riskExpiresAt !== undefined && submitStartedAt !== null
+            ? { riskRemainingAtSubmitStartMs: Number(intradayAgeNanos(riskExpiresAt, submitStartedAt)) / 1_000_000 }
+            : {}),
+          ...(hasAnyLatency ? { latenciesMs } : {}),
+        }
+      },
+    )
 
   const stopReports = session.orders
     .filter((order) => order.type === OrderType.StopLimit && order.protective)
@@ -681,7 +716,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     const directFees = add(executions.map((fill) => BigInt(fill.feeMicros)))
     const sessionFees =
       symbol === undefined && sleeve === undefined && tag === undefined ? BigInt(session.postedFeeDebitMicros) : 0n
-    const notional = usdMicros(add(executions.map(fillNotional)))
+    const notional = tradedNotionalMicros(executions)
     const complete = executions.every((fill) => fill.realizedMicros !== null) && session.missingFillEvents === 0
     const unrealized =
       exposure.some((row) => row.eodUnrealizedMicros === null) || !eodEvidence
@@ -847,11 +882,16 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         side: entry.side,
         xenonTag: entry.xenonTag ?? null,
         reason: entry.skipReason,
-        stage: 'POST_SUBMIT' as const,
+        stage: entry.orderIds.length === 0 ? ('PRE_SUBMIT' as const) : ('POST_SUBMIT' as const),
         plannedNotionalMicros,
         barCloseAt: entry.barCloseAt ?? null,
         decidedAt: entry.decidedAt ?? null,
-        detail: entry.collarMissed ? 'Outside-collar quote observed at submission' : null,
+        detail:
+          entry.orderIds.length === 0 && entry.intentTerminalOutcome != null
+            ? 'Intent terminated before broker order submission'
+            : entry.collarMissed
+              ? 'Outside-collar quote observed at submission'
+              : null,
       },
     ]
   })
@@ -953,7 +993,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       const complete = pFills.every((f) => f.realizedMicros !== null) && session.missingFillEvents === 0
       const gross = add(pFills.map((f) => BigInt(f.realizedMicros ?? '0')))
       const directFees = add(pFills.map((f) => BigInt(f.feeMicros)))
-      const notional = usdMicros(add(pFills.map(fillNotional)))
+      const notional = tradedNotionalMicros(pFills)
       return {
         entries: pEntries.length,
         uniqueSignals,
@@ -1195,6 +1235,9 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     date: session.date,
     asOf: session.asOf,
     calendar: session.calendar,
+    ...(session.strategyProtocolHashes !== undefined && session.strategyProtocolHashes.length > 0
+      ? { strategyProtocolHashes: [...session.strategyProtocolHashes].sort() }
+      : {}),
     verdict:
       alerts.length > 0 || losses || slippageGate.promotion === 'FAIL'
         ? 'FAIL'

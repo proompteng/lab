@@ -9,14 +9,24 @@ import {
 import { OrderStatus } from '../broker/alpaca/model'
 import { quantityScale } from '../quantity'
 import {
+  XENON_DIRECTIONAL_WINNER_HOLD_TAGS,
   computeExtendedTargetPriceMicros,
   decodeJevExitEconomicsPolicy,
+  decodeXenonDirectionalWinnerHoldPolicy,
+  decodeXenonMatureGivebackPolicy,
   describeJevExitEconomicsPolicy,
+  evaluateXenonMatureGivebackExit,
+  evaluateXenonWinnerHoldExtension,
+  isXenonDirectionalWinnerHoldTag,
   jevExitEconomicsCandidates,
   jevExitEconomicsControls,
   resolveEffectiveExitDeadlineMs,
   simulateCausalBracketExit,
   toDynamicExitPolicy,
+  xenonDirectionalWinnerHoldPolicy,
+  xenonDirectionalWinnerHoldPolicyHash,
+  xenonMatureGivebackPolicy,
+  xenonMatureGivebackPolicyHash,
   type CausalBracketBar,
 } from './exit-economics'
 import { v47EquityPolicyHash, v51EquityPolicyHash, v52Be20Policy, v52EquityPolicyHash } from './v47-equity-policy'
@@ -712,6 +722,283 @@ describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
       rawExitPriceMicros: 101_000_000n,
       completedBarMfeMicros: 0n,
       closeMfeMicros: 0n,
+    })
+  })
+})
+
+describe('Xenon directional winner hold extension policy', () => {
+  test('validates policy schema and produces deterministic canonical hash', () => {
+    expect(decodeXenonDirectionalWinnerHoldPolicy(xenonDirectionalWinnerHoldPolicy)).toEqual(
+      xenonDirectionalWinnerHoldPolicy,
+    )
+    expect(xenonDirectionalWinnerHoldPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(xenonDirectionalWinnerHoldPolicy.preserveProtectiveStop).toBe(true)
+    expect(xenonDirectionalWinnerHoldPolicy.minimumFavorableBps).toBe(0)
+    expect(() =>
+      decodeXenonDirectionalWinnerHoldPolicy({
+        ...xenonDirectionalWinnerHoldPolicy,
+        eligibleTags: [],
+      }),
+    ).toThrow()
+    expect(() =>
+      decodeXenonDirectionalWinnerHoldPolicy({
+        ...xenonDirectionalWinnerHoldPolicy,
+        preserveProtectiveStop: false,
+      }),
+    ).toThrow()
+    expect(() =>
+      decodeXenonDirectionalWinnerHoldPolicy({
+        ...xenonDirectionalWinnerHoldPolicy,
+        minimumFavorableBps: -1,
+      }),
+    ).toThrow()
+  })
+
+  test('extends strictly profitable LONG and SHORT directional tags only', () => {
+    for (const tag of XENON_DIRECTIONAL_WINNER_HOLD_TAGS) {
+      expect(isXenonDirectionalWinnerHoldTag(tag)).toBe(true)
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'LONG',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 100_000_001n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' })
+
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'SHORT',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 99_999_999n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' })
+
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'LONG',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 100_000_000n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: false, reason: 'NOT_PROFITABLE' })
+
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag,
+          side: 'SHORT',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 100_000_001n,
+          currentMinute: 194,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: false, reason: 'NOT_PROFITABLE' })
+    }
+
+    for (const ineligibleTag of ['F1_MEGA_HEDGE', 'F3_W1A_L', 'F3_W1A_S', 'F3_W1B_ETF', 'UNKNOWN']) {
+      expect(isXenonDirectionalWinnerHoldTag(ineligibleTag)).toBe(false)
+      expect(
+        evaluateXenonWinnerHoldExtension({
+          tag: ineligibleTag,
+          side: 'LONG',
+          entryPriceMicros: 100_000_000n,
+          completedBarCloseMicros: 105_000_000n,
+          currentMinute: 120,
+          flattenMinute: 385,
+          alreadyExtended: false,
+        }),
+      ).toEqual({ extendToFlatten: false, reason: 'INELIGIBLE_TAG' })
+    }
+  })
+
+  test('fails closed on alreadyExtended, flatten boundary, invalid prices, and minimumFavorableBps', () => {
+    const base = {
+      tag: 'P2_MID_SEMI',
+      side: 'LONG' as const,
+      entryPriceMicros: 100_000_000n,
+      completedBarCloseMicros: 101_000_000n,
+      currentMinute: 194,
+      flattenMinute: 385,
+      alreadyExtended: false,
+    }
+    expect(evaluateXenonWinnerHoldExtension({ ...base, alreadyExtended: true })).toEqual({
+      extendToFlatten: false,
+      reason: 'ALREADY_EXTENDED',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, currentMinute: 385 })).toEqual({
+      extendToFlatten: false,
+      reason: 'AT_OR_PAST_FLATTEN',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, currentMinute: 390 })).toEqual({
+      extendToFlatten: false,
+      reason: 'AT_OR_PAST_FLATTEN',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, currentMinute: -1 })).toEqual({
+      extendToFlatten: false,
+      reason: 'AT_OR_PAST_FLATTEN',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, entryPriceMicros: 0n })).toEqual({
+      extendToFlatten: false,
+      reason: 'INVALID_PRICE',
+    })
+    expect(evaluateXenonWinnerHoldExtension({ ...base, completedBarCloseMicros: -1n })).toEqual({
+      extendToFlatten: false,
+      reason: 'INVALID_PRICE',
+    })
+
+    const thresholdPolicy = { ...xenonDirectionalWinnerHoldPolicy, minimumFavorableBps: 50 }
+    expect(
+      evaluateXenonWinnerHoldExtension({ ...base, completedBarCloseMicros: 100_499_999n }, thresholdPolicy),
+    ).toEqual({ extendToFlatten: false, reason: 'NOT_PROFITABLE' })
+    expect(
+      evaluateXenonWinnerHoldExtension({ ...base, completedBarCloseMicros: 100_500_000n }, thresholdPolicy),
+    ).toEqual({ extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' })
+  })
+})
+
+describe('xenonMatureGivebackPolicy', () => {
+  test('decodes canonically with deterministic SHA-256 hash and preserves protective stop', () => {
+    expect(xenonMatureGivebackPolicy).toEqual({
+      schemaVersion: 'bayn.xenon-mature-giveback-policy.v1',
+      mode: 'MATURE_PEAK_GIVEBACK_EXIT',
+      eligibleTags: ['F1_DIR_SEMI', 'F1_DIR_ETF', 'P2_MID_SEMI', 'P2_MID_ETF'],
+      armBps: 50,
+      minimumHoldMinutes: 75,
+      givebackBpsOfPeak: 5_000,
+      preserveProtectiveStop: true,
+    })
+    expect(xenonMatureGivebackPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(() =>
+      decodeXenonMatureGivebackPolicy({ ...xenonMatureGivebackPolicy, preserveProtectiveStop: false }),
+    ).toThrow()
+    expect(() => decodeXenonMatureGivebackPolicy({ ...xenonMatureGivebackPolicy, armBps: 0 })).toThrow()
+  })
+
+  test('triggers symmetrically for LONG and SHORT at exact arm, hold, and giveback boundaries', () => {
+    // LONG: entry = 100.00, 50bp arm = 100.50 (gain 0.50), 50% giveback = 100.25.
+    expect(
+      evaluateXenonMatureGivebackExit({
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+        entryPriceMicros: 100_000_000n,
+        peakCompletedCloseMicros: 100_500_000n,
+        completedBarCloseMicros: 100_250_000n,
+        holdMinutes: 75,
+        currentMinute: 120,
+        flattenMinute: 385,
+      }),
+    ).toEqual({ shouldExit: true, reason: 'MATURE_GIVEBACK_TRIGGERED' })
+    expect(
+      evaluateXenonMatureGivebackExit({
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+        entryPriceMicros: 100_000_000n,
+        peakCompletedCloseMicros: 100_500_000n,
+        completedBarCloseMicros: 100_250_001n,
+        holdMinutes: 75,
+        currentMinute: 120,
+        flattenMinute: 385,
+      }),
+    ).toEqual({ shouldExit: false, reason: 'GIVEBACK_BELOW_THRESHOLD' })
+    expect(
+      evaluateXenonMatureGivebackExit({
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+        entryPriceMicros: 100_000_000n,
+        peakCompletedCloseMicros: 100_499_999n,
+        completedBarCloseMicros: 100_100_000n,
+        holdMinutes: 75,
+        currentMinute: 120,
+        flattenMinute: 385,
+      }),
+    ).toEqual({ shouldExit: false, reason: 'PEAK_NOT_ARMED' })
+    expect(
+      evaluateXenonMatureGivebackExit({
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+        entryPriceMicros: 100_000_000n,
+        peakCompletedCloseMicros: 100_600_000n,
+        completedBarCloseMicros: 100_200_000n,
+        holdMinutes: 74,
+        currentMinute: 120,
+        flattenMinute: 385,
+      }),
+    ).toEqual({ shouldExit: false, reason: 'HOLD_TOO_SHORT' })
+
+    // SHORT: entry = 100.00, 50bp arm = 99.50 (gain 0.50), 50% giveback = 99.75.
+    expect(
+      evaluateXenonMatureGivebackExit({
+        tag: 'F1_DIR_ETF',
+        side: 'SHORT',
+        entryPriceMicros: 100_000_000n,
+        peakCompletedCloseMicros: 99_500_000n,
+        completedBarCloseMicros: 99_750_000n,
+        holdMinutes: 75,
+        currentMinute: 120,
+        flattenMinute: 385,
+      }),
+    ).toEqual({ shouldExit: true, reason: 'MATURE_GIVEBACK_TRIGGERED' })
+    expect(
+      evaluateXenonMatureGivebackExit({
+        tag: 'F1_DIR_ETF',
+        side: 'SHORT',
+        entryPriceMicros: 100_000_000n,
+        peakCompletedCloseMicros: 99_500_000n,
+        completedBarCloseMicros: 99_749_999n,
+        holdMinutes: 75,
+        currentMinute: 120,
+        flattenMinute: 385,
+      }),
+    ).toEqual({ shouldExit: false, reason: 'GIVEBACK_BELOW_THRESHOLD' })
+  })
+
+  test('fails closed on ineligible tags, invalid timing, and non-positive prices', () => {
+    const base = {
+      tag: 'P2_MID_SEMI',
+      side: 'LONG' as const,
+      entryPriceMicros: 100_000_000n,
+      peakCompletedCloseMicros: 101_000_000n,
+      completedBarCloseMicros: 100_400_000n,
+      holdMinutes: 80,
+      currentMinute: 120,
+      flattenMinute: 385,
+    }
+    for (const tag of ['F1_MEGA_HEDGE', 'F3_W1A_L', 'F3_W1A_S', 'F3_W1B_ETF', 'UNKNOWN']) {
+      expect(evaluateXenonMatureGivebackExit({ ...base, tag })).toEqual({
+        shouldExit: false,
+        reason: 'INELIGIBLE_TAG',
+      })
+    }
+    expect(evaluateXenonMatureGivebackExit({ ...base, holdMinutes: -1 })).toEqual({
+      shouldExit: false,
+      reason: 'INVALID_TIMING',
+    })
+    expect(evaluateXenonMatureGivebackExit({ ...base, currentMinute: 385 })).toEqual({
+      shouldExit: false,
+      reason: 'INVALID_TIMING',
+    })
+    expect(evaluateXenonMatureGivebackExit({ ...base, entryPriceMicros: 0n })).toEqual({
+      shouldExit: false,
+      reason: 'INVALID_PRICE',
+    })
+    expect(evaluateXenonMatureGivebackExit({ ...base, peakCompletedCloseMicros: 0n })).toEqual({
+      shouldExit: false,
+      reason: 'INVALID_PRICE',
+    })
+    expect(evaluateXenonMatureGivebackExit({ ...base, completedBarCloseMicros: -5n })).toEqual({
+      shouldExit: false,
+      reason: 'INVALID_PRICE',
     })
   })
 })

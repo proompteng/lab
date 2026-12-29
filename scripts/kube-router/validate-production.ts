@@ -30,7 +30,7 @@ const agentsSafetySelector = {
 const retiredSafetyNamespace = 'bayn'
 const safetyNamespaces = [...trafficNeutralSafetyNamespaces, retiredSafetyNamespace]
 const enforcedNamespaces = ['hermes']
-const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch', 'traefik']
+const optionalReviewedNamespaces = ['aranzal', 'glitchtip', 'jangar', 'openresearch', 'traefik']
 const retiredSafetySelector = {
   'network-policy.proompteng.ai/retired-rollout-policy': retiredSafetyNamespace,
 }
@@ -41,6 +41,8 @@ export const productionPaths = {
   rbac: 'argocd/applications/kube-router/rbac.yaml',
   safetyPolicies: 'argocd/applications/kube-router/safety-policies.yaml',
   preflightHook: 'argocd/applications/kube-router/preflight-hook.yaml',
+  aranzalIngressPolicies: 'argocd/applications/aranzal/network-policy.yaml',
+  aranzalEgressPolicies: 'argocd/applications/aranzal/egress.yaml',
   atuinPolicies: 'argocd/applications/agents/atuin/server.yaml',
   buzzPolicies: 'argocd/applications/buzz/networkpolicy.yaml',
   devboxPolicies: 'argocd/applications/devbox/network-policy.yaml',
@@ -89,6 +91,7 @@ export const productionPaths = {
 } as const
 
 export const reviewedPolicySources = {
+  aranzal: ['aranzalIngressPolicies', 'aranzalEgressPolicies'],
   atuin: ['atuinPolicies'],
   buzz: ['buzzPolicies', 'kargoSmokePolicies'],
   'codex-devbox': ['devboxPolicies', 'kargoSmokePolicies'],
