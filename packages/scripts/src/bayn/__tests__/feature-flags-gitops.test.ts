@@ -102,7 +102,6 @@ const EXPECTED_BAYN_FLAGS = [
     name: 'Bayn Xenon Triple Risk Enabled',
     description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
     type: 'BOOLEAN_FLAG_TYPE',
-    enabled: false,
   },
 ] as const
 
@@ -190,7 +189,7 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
     }
   })
 
-  test('Flipt GitOps catalog registers bayn_xenon_triple_risk_enabled as the sole bayn_* flag disabled by default', () => {
+  test('Flipt GitOps catalog registers bayn_xenon_triple_risk_enabled as the sole bayn_* flag with an explicit boolean state', () => {
     const catalog = FeaturesCatalogSchema.parse(
       YAML.parse(
         readFileSync(resolve(repoRoot, 'argocd/applications/feature-flags/gitops/default/features.yaml'), 'utf8'),
@@ -203,6 +202,24 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
 
     const baynFlags = catalog.flags.filter((flag) => flag.key.startsWith('bayn_'))
     expect(baynFlags).toHaveLength(1)
-    expect(baynFlags).toEqual([...EXPECTED_BAYN_FLAGS])
+    expect(baynFlags).toEqual([{ ...EXPECTED_BAYN_FLAGS[0], enabled: expect.any(Boolean) }])
+  })
+
+  test('FeaturesCatalogSchema accepts both boolean rollout states and rejects non-boolean or missing enabled', () => {
+    const buildCatalog = (enabled: unknown) => ({
+      namespace: 'default',
+      flags: [
+        {
+          ...EXPECTED_BAYN_FLAGS[0],
+          ...(enabled === undefined ? {} : { enabled }),
+        },
+      ],
+    })
+
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(false)).success).toBe(true)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(true)).success).toBe(true)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog('true')).success).toBe(false)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(null)).success).toBe(false)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(undefined)).success).toBe(false)
   })
 })

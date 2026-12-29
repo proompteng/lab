@@ -375,7 +375,7 @@ describe('Bayn feature flags client and service', () => {
     expect(staticResult.snapshot).toEqual(resolveBaynFeatureFlagsOverride(overrides))
     expect(staticResult.flagValue).toBe(true)
 
-    const liveResult = await Effect.runPromise(
+    const liveTrue = await Effect.runPromise(
       readBaynFeatureFlagsSnapshot.pipe(
         Effect.provide(
           BaynFeatureFlagsLive(enabledConfig(), async () =>
@@ -385,6 +385,51 @@ describe('Bayn feature flags client and service', () => {
       ),
     )
 
-    expect(liveResult).toEqual({ xenonTripleRisk: true })
+    const liveFalse = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provide(
+          BaynFeatureFlagsLive(enabledConfig(), async () =>
+            jsonResponse({ enabled: false, flagKey: FLAG_KEY, reason: 'FLAG_DISABLED_EVALUATION_REASON' }),
+          ),
+        ),
+      ),
+    )
+
+    const unavailableCapture = makeWarningCapture()
+    const liveUnavailableStatus = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provide(
+          BaynFeatureFlagsLive(enabledConfig(), async () => new Response('service unavailable', { status: 503 })),
+        ),
+        Effect.provide(unavailableCapture.layer),
+      ),
+    )
+    const liveUnavailableNetwork = await Effect.runPromise(
+      readBaynFeatureFlagsSnapshot.pipe(
+        Effect.provide(
+          BaynFeatureFlagsLive(enabledConfig(), async () => {
+            throw new TypeError('connect ECONNREFUSED')
+          }),
+        ),
+        Effect.provide(unavailableCapture.layer),
+      ),
+    )
+
+    expect(liveTrue).toEqual({ xenonTripleRisk: true })
+    expect(liveFalse).toEqual({ xenonTripleRisk: false })
+    expect(liveUnavailableStatus).toEqual({ xenonTripleRisk: false })
+    expect(liveUnavailableNetwork).toEqual({ xenonTripleRisk: false })
+    expect(unavailableCapture.warnings).toHaveLength(2)
+    expect(unavailableCapture.warnings[0]?.annotations).toMatchObject({
+      event: 'bayn.feature-flags.evaluate-fallback',
+      flagKey: FLAG_KEY,
+      reason: 'http-status',
+      httpStatus: 503,
+    })
+    expect(unavailableCapture.warnings[1]?.annotations).toMatchObject({
+      event: 'bayn.feature-flags.evaluate-fallback',
+      flagKey: FLAG_KEY,
+      reason: 'network-error',
+    })
   })
 })

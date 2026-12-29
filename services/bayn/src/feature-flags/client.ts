@@ -2,10 +2,7 @@ import { Clock, Data, Duration, Effect, Ref, Result, Schema, Semaphore } from 'e
 
 import type { FeatureFlagsRuntimeConfig } from '../config/model'
 import {
-  BAYN_FEATURE_FLAG_CATALOG,
-  baynFeatureFlagsFromEvaluations,
-  defaultBaynFeatureFlags,
-  featureFlagValueFromSnapshot,
+  BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlagKey,
   type BaynFeatureFlags,
@@ -21,7 +18,7 @@ export type FliptEvaluationFallbackReason =
   | 'invalid-payload'
   | 'network-error'
 
-export class FliptEvaluationError extends Data.TaggedError('FliptEvaluationError')<{
+class FliptEvaluationError extends Data.TaggedError('FliptEvaluationError')<{
   readonly flagKey: BaynFeatureFlagKey
   readonly reason: FliptEvaluationFallbackReason
   readonly httpStatus?: number
@@ -37,8 +34,6 @@ interface CachedFeatureFlagsSnapshot {
   readonly flags: BaynFeatureFlags
   readonly expiresAtMs: number
 }
-
-const FLIPT_EVALUATION_CONCURRENCY = 4
 
 // Flipt v2 returns additional metadata fields (requestId, requestDurationMillis, timestamp, segmentKeys, etc.).
 const FliptBooleanResponseSchema = Schema.Struct({
@@ -62,7 +57,7 @@ const isAbortOrTimeoutCause = (cause: unknown): boolean => {
   return cause.name === 'AbortError' || cause.name === 'TimeoutError'
 }
 
-export const fliptBooleanEvaluateEndpoint = (baseUrl: string): string =>
+const fliptBooleanEvaluateEndpoint = (baseUrl: string): string =>
   `${baseUrl.trim().replace(/\/+$/, '')}/evaluate/v1/boolean`
 
 const logFallback = (
@@ -187,7 +182,7 @@ const evaluateBooleanOnce = (
 export const makeStaticBaynFeatureFlagsClient = (overrides?: Partial<BaynFeatureFlags>): FeatureFlagsClient => {
   const snapshot = resolveBaynFeatureFlagsOverride(overrides)
   return {
-    evaluateBoolean: (flagKey) => Effect.succeed(featureFlagValueFromSnapshot(snapshot, flagKey)),
+    evaluateBoolean: () => Effect.succeed(snapshot.xenonTripleRisk),
     snapshot: Effect.succeed(snapshot),
   }
 }
@@ -218,15 +213,13 @@ export const makeBaynFeatureFlagsService = (
     const cacheRef = yield* Ref.make<CachedFeatureFlagsSnapshot | undefined>(undefined)
     const refreshGate = yield* Semaphore.make(1)
 
-    const evaluateAll = Effect.forEach(
-      BAYN_FEATURE_FLAG_CATALOG,
-      (entry) => evaluateRemoteBoolean(entry.flagKey).pipe(Effect.map((enabled) => [entry.flagKey, enabled] as const)),
-      { concurrency: FLIPT_EVALUATION_CONCURRENCY },
-    ).pipe(Effect.map((entries) => baynFeatureFlagsFromEvaluations(new Map(entries))))
+    const evaluateSnapshot: Effect.Effect<BaynFeatureFlags> = evaluateRemoteBoolean(
+      BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
+    ).pipe(Effect.map((xenonTripleRisk) => Object.freeze({ xenonTripleRisk })))
 
     const snapshot: Effect.Effect<BaynFeatureFlags> = Effect.gen(function* () {
       if (config.cacheTtlMs <= 0) {
-        return yield* evaluateAll
+        return yield* evaluateSnapshot
       }
       const nowMs = yield* Clock.currentTimeMillis
       const cached = yield* Ref.get(cacheRef)
@@ -240,7 +233,7 @@ export const makeBaynFeatureFlagsService = (
           if (rechecked !== undefined && checkNowMs < rechecked.expiresAtMs) {
             return rechecked.flags
           }
-          const flags = yield* evaluateAll
+          const flags = yield* evaluateSnapshot
           const completedAtMs = yield* Clock.currentTimeMillis
           yield* Ref.set(cacheRef, {
             flags,
@@ -251,8 +244,7 @@ export const makeBaynFeatureFlagsService = (
       )
     })
 
-    const evaluateBoolean = (flagKey: BaynFeatureFlagKey): Effect.Effect<boolean> =>
-      snapshot.pipe(Effect.map((flags) => featureFlagValueFromSnapshot(flags, flagKey)))
+    const evaluateBoolean = (): Effect.Effect<boolean> => snapshot.pipe(Effect.map((flags) => flags.xenonTripleRisk))
 
     return {
       evaluateBoolean,
@@ -260,5 +252,3 @@ export const makeBaynFeatureFlagsService = (
     } satisfies FeatureFlagsClient
   })
 }
-
-export { defaultBaynFeatureFlags }

@@ -1,17 +1,17 @@
 import { Schema } from 'effect'
 
+export const BAYN_XENON_TRIPLE_RISK_FLAG_KEY = 'bayn_xenon_triple_risk_enabled' as const
+
 export const BAYN_FEATURE_FLAG_CATALOG = [
   {
     field: 'xenonTripleRisk',
-    flagKey: 'bayn_xenon_triple_risk_enabled',
+    flagKey: BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
     defaultValue: false,
     description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
   },
 ] as const
 
-export type BaynFeatureFlagCatalogEntry = (typeof BAYN_FEATURE_FLAG_CATALOG)[number]
-export type BaynFeatureFlagKey = BaynFeatureFlagCatalogEntry['flagKey']
-export type BaynFeatureFlagField = BaynFeatureFlagCatalogEntry['field']
+export type BaynFeatureFlagKey = (typeof BAYN_FEATURE_FLAG_CATALOG)[number]['flagKey']
 
 export interface BaynFeatureFlags {
   readonly xenonTripleRisk: boolean
@@ -30,18 +30,6 @@ export const resolveBaynFeatureFlagsOverride = (partial?: Partial<BaynFeatureFla
   return Object.freeze({
     xenonTripleRisk: partial.xenonTripleRisk ?? false,
   })
-}
-
-export const baynFeatureFlagsFromEvaluations = (values: ReadonlyMap<BaynFeatureFlagKey, boolean>): BaynFeatureFlags =>
-  Object.freeze({
-    xenonTripleRisk: values.get('bayn_xenon_triple_risk_enabled') ?? false,
-  })
-
-export const featureFlagValueFromSnapshot = (flags: BaynFeatureFlags, flagKey: BaynFeatureFlagKey): boolean => {
-  switch (flagKey) {
-    case 'bayn_xenon_triple_risk_enabled':
-      return flags.xenonTripleRisk
-  }
 }
 
 export const hasEnabledBaynFeatureFlag = (flags: BaynFeatureFlags | undefined): flags is BaynFeatureFlags =>
