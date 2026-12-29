@@ -6,6 +6,7 @@ import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { ObservedMarketSchema } from './xenon-observed-market'
+import { TapeContextSchema } from './xenon-tape-context'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -237,6 +238,7 @@ const TAG_SEMANTICS: Readonly<
 
 export interface XenonFeatureInputs {
   readonly observedMarket?: typeof ObservedMarketSchema.Type
+  readonly tapeContext?: typeof TapeContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -327,6 +329,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
+    tapeContext: Schema.optionalKey(TapeContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -378,6 +381,7 @@ export const buildXenonCandidateState = (
         spreadCondition: bucketXenonSpreadCondition(input.spreadBps, input.wideRecovered),
         stopWidthBucket: bucketXenonStopWidth(input.stopBps),
         ...(input.observedMarket === undefined ? {} : { observedMarket: input.observedMarket }),
+        ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
       },
     }
     return yield* Schema.decodeUnknownResult(

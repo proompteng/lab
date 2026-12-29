@@ -14,6 +14,7 @@ import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { ObservedMarketSchema } from './xenon-observed-market'
+import { TapeContextSchema } from './xenon-tape-context'
 import { usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
@@ -38,6 +39,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   ),
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
+    tapeContext: Schema.optionalKey(TapeContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -97,6 +99,12 @@ const extractXenonChartParameters = (
       (!isJevProtocolV60(input.protocol) || !context.tag.startsWith('P2_MID'))
     ) {
       return yield* Result.fail(new JevContractError({ message: 'Observed market facts require a v60 rolling entry' }))
+    }
+    if (
+      context.featureInputs.tapeContext !== undefined &&
+      (!isJevProtocolV60(input.protocol) || !context.tag.startsWith('P2_MID'))
+    ) {
+      return yield* Result.fail(new JevContractError({ message: 'Tape context requires a v60 rolling entry' }))
     }
     if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))

@@ -23,6 +23,7 @@ import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { observedMarketForCandidate } from './xenon-observed-market'
+import { tapeContextForCandidate } from './xenon-tape-context'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { exchangeSessions } from '../market-hours'
@@ -1156,13 +1157,30 @@ export const xenonV59RequestFromObservation = (
     const candidateState = material.numericalState['candidate']
     if (typeof candidateState !== 'object' || candidateState === null)
       return yield* unavailable(`Xenon v59 candidate state missing for ${symbol}`)
+    const tapeContext =
+      ctx.observedRanking === true
+        ? tapeContextForCandidate({
+            symbol,
+            observedAt: snapshot.manifest.observedAt,
+            windowEndAt: snapshot.manifest.rangeEndAt,
+            lastBarEventAt: built.lastBarEventAt,
+            lastClose: built.lastClose,
+            maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+            session: material.numericalState['session'],
+            candidate: candidateState,
+          })
+        : undefined
+    const xenonContext =
+      tapeContext === undefined
+        ? built.context
+        : { ...built.context, featureInputs: { ...built.context.featureInputs, tapeContext } }
     return yield* prepareEntryInferenceInput({
       ...material,
       chartSource: { ...material.chartSource, bars: built.bars },
       numericalState: {
         ...material.numericalState,
         candidate: { ...(candidateState as Record<string, unknown>), bars1m: built.bars },
-        xenonCandidate: openingHistory === undefined ? built.context : { ...built.context, openingHistory },
+        xenonCandidate: openingHistory === undefined ? xenonContext : { ...xenonContext, openingHistory },
       },
     })
   })
@@ -1184,6 +1202,8 @@ const buildXenonV59CandidateContext = (
       readonly close: number
       readonly volume: number
     }[]
+    readonly lastBarEventAt: string
+    readonly lastClose: number
   },
   JevContractError
 > =>
@@ -1274,7 +1294,8 @@ const buildXenonV59CandidateContext = (
         stopBps: ctx.stopBps,
       },
     }
-    return { context, bars: visibleBars }
+    const latestBar = byMinute.get(latestMinute)!
+    return { context, bars: visibleBars, lastBarEventAt: latestBar.eventAt, lastClose: latestBar.close }
   })
 
 type XenonV59PlanningMode = 'live' | 'legacy'
