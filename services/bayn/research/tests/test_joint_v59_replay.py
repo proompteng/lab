@@ -16,6 +16,7 @@ from bayn_research.jev.joint_v59_replay import (
     _confirms_grace_move,
     _hft_execute_order,
     _hft_pre_submission_anchor,
+    _size_rolling_by_strength,
     builtin_contenders,
     compute_interaction_deltas,
     load_contenders,
@@ -1163,3 +1164,38 @@ def test_grace_confirm_rejects_nonrepresentable_prices() -> None:
         assert not _confirms_grace_move(100, px, "LONG", 3.0)
     assert not _confirms_grace_move(0.0, 100, "LONG", 3.0)
     assert not _confirms_grace_move(100, 100.03, "LONG", 3.5)
+
+
+def test_signal_budget_only_reduces_aligned_rolling_orders() -> None:
+    semi = XenonPlannedEnterOrder("NVDA", "LONG", 32_000, 98, 149, "P2_MID_SEMI")
+    etf = XenonPlannedEnterOrder("IWM", "LONG", 16_000, 98, 149, "P2_MID_ETF")
+
+    def size(orders, price=128.25, atr=156.25):
+        return _size_rolling_by_strength(orders, {"QQQ": 0, "IWM": 1}, [128.0, 128.0], [140.0, price], [120.0, atr])
+
+    # IWM rose 19.53125 bp. Half the existing strong threshold means half the size on both legs.
+    assert size([semi, etf]) == [replace(semi, notional_usd=16_000), replace(etf, notional_usd=8_000)]
+    short = [replace(o, side="SHORT") for o in (semi, etf)]
+    assert size(short, 127.75) == [replace(short[0], notional_usd=16_000), replace(short[1], notional_usd=8_000)]
+    assert size([semi, etf], 130) == [semi, etf]
+    assert size([semi, etf], 127) == []
+    assert size([semi, etf], None) == []
+    assert size([semi, etf], atr=float("nan")) == []
+    assert size([semi]) == []
+    assert size([semi, etf, etf]) == []
+    assert size([semi, short[1]]) == []
+    assert size([replace(semi, notional_usd=5_999), etf]) == [replace(etf, notional_usd=8_000)]
+
+
+def test_signal_budget_never_resizes_opening_trades() -> None:
+    sessions = _make_synthetic_sessions(18)
+    options = {"scored_dates": frozenset(s.date for s in sessions[12:]), "panel_name": "SYNTH"}
+    control = ContenderSpec(id="base", description="control", confirm_grace_move=True)
+    scaled = replace(control, id="scale", sizing_policy="rolling_signal_strength")
+    before = replay_joint_1m(sessions, control, **options)
+    after = replay_joint_1m(sessions, scaled, **options)
+    assert after.sizing_policy == "rolling_signal_strength"
+    assert [t for t in before.trades if t.sleeve == "OPENING"]
+    assert [t for t in before.trades if t.sleeve == "OPENING"] == [t for t in after.trades if t.sleeve == "OPENING"]
+    assert any(t.sleeve == "P2_ROLLING" for t in after.trades)
+    assert sum(after.daily_turnover.values()) < sum(before.daily_turnover.values())

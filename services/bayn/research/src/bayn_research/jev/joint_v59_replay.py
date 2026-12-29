@@ -25,7 +25,7 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any, Literal
@@ -147,7 +147,7 @@ RollingGateKind = Literal["current", "retire_off", "strong_1x", "fixed_m180", "p
 EntryExecutionKind = Literal["clamped_touch", "unclamped_10bp", "unclamped_10bp_wide_20bp"]
 ExitPolicyKind = Literal["base", "wh_0bp", "mg_50_75_50", "wh_mg_50_75_50", "epl_50_75_50", "wh_epl_50_75_50"]
 ReentryPolicyKind = Literal["off", "post_win_same_max2"]
-SizingPolicyKind = Literal["xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp"]
+SizingPolicyKind = Literal["xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp", "rolling_signal_strength"]
 ExtraSleeveKind = Literal["none", "ovid_a2"]
 RiskAccountingKind = Literal["current_17765", "fixed_17776"]
 OpeningFillPolicyKind = Literal["normal", "no_opening_fills"]
@@ -160,7 +160,9 @@ VALID_EXIT_POLICIES: frozenset[str] = frozenset(
     {"base", "wh_0bp", "mg_50_75_50", "wh_mg_50_75_50", "epl_50_75_50", "wh_epl_50_75_50"}
 )
 VALID_REENTRY_POLICIES: frozenset[str] = frozenset({"off", "post_win_same_max2"})
-VALID_SIZING_POLICIES: frozenset[str] = frozenset({"xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp"})
+VALID_SIZING_POLICIES: frozenset[str] = frozenset(
+    {"xenon_waterfall", "alloc_edge_cash_qp", "alloc_edge_pure_qp", "rolling_signal_strength"}
+)
 VALID_EXTRA_SLEEVES: frozenset[str] = frozenset({"none", "ovid_a2"})
 VALID_RISK_ACCOUNTING_FIXES: frozenset[str] = frozenset({"current_17765", "fixed_17776"})
 VALID_OPENING_FILL_POLICIES: frozenset[str] = frozenset({"normal", "no_opening_fills"})
@@ -294,7 +296,9 @@ class ContenderSpec:
                 raise ValueError(f"Invalid {num_field}={num_val!r}; expected finite non-negative number or None")
 
         if (
-            self.opening_fill_policy != "normal" or self.confirm_grace_move
+            self.opening_fill_policy != "normal"
+            or self.confirm_grace_move
+            or self.sizing_policy == "rolling_signal_strength"
         ) and self.id in PINNED_BUILTIN_CONTENDER_IDS:
             raise ValueError(f"Contender id {self.id!r} is reserved for pinned builtin contenders")
 
@@ -963,6 +967,7 @@ class JointReplayResult:
     unpriced_exits: int
     opening_fill_policy: OpeningFillPolicyKind = "normal"
     confirm_grace_move: bool = False
+    sizing_policy: SizingPolicyKind = "xenon_waterfall"
 
 
 # ---------------------------------------------------------------------------
@@ -1413,6 +1418,39 @@ def _finalize_position_exit(
         )
     del open_pos[sym]
     return g, fees, turn
+
+
+def _size_rolling_by_strength(
+    orders: Sequence[XenonPlannedEnterOrder],
+    symbol_index: Mapping[str, int],
+    lookback: Sequence[float | None],
+    current: Sequence[float | None],
+    atr_bps: Sequence[float],
+) -> list[XenonPlannedEnterOrder]:
+    """Scale a rolling basket once at origin, up to its existing size at the strong-signal threshold."""
+    benchmarks = [o for o in orders if o.tag == "P2_MID_ETF"]
+    if len(benchmarks) != 1 or any(o.side != benchmarks[0].side for o in orders):
+        return []
+    benchmark = benchmarks[0]
+    idx = symbol_index.get(benchmark.symbol)
+    if idx is None:
+        return []
+    start, end, atr = lookback[idx], current[idx], atr_bps[idx]
+    if start is None or end is None or not all(math.isfinite(x) and x > 0 for x in (start, end, atr)):
+        return []
+    move = (end / start - 1) * 10_000 * (1 if benchmark.side == "LONG" else -1)
+    full_size_bps = max(rxe.STRONG_MIN_RQ_BPS, rxe.STRONG_ATR_MULT * atr)
+    if move >= full_size_bps:
+        return list(orders)
+    if move <= 0:
+        return []
+    fraction = move / full_size_bps
+    # Leave released risk unused, including when a sibling falls below the order minimum.
+    return [
+        replace(o, notional_usd=target)
+        for o in orders
+        if (target := math.floor(o.notional_usd * fraction * 100) / 100) >= MIN_ORDER_NOTIONAL_USD
+    ]
 
 
 def _rolling_close_atoms(price: float) -> int | None:
@@ -1909,6 +1947,11 @@ def replay_joint_1m(
                         if spec.rolling_gate != "fixed_m180":
                             object.__setattr__(planner, "policy", pol)
                         p2_enters = [o for o in planned_p2 if isinstance(o, XenonPlannedEnterOrder)]
+                        if p2_enters and spec.sizing_policy == "rolling_signal_strength":
+                            scaled = _size_rolling_by_strength(p2_enters, sym_idx, c_lb, cm, atr_today)
+                            if is_scored and scaled != p2_enters:
+                                binding["rolling_strength_reduced" if scaled else "rolling_strength_skipped"] += 1
+                            p2_enters = scaled
                         if p2_enters and spec.sizing_policy in ("alloc_edge_cash_qp", "alloc_edge_pure_qp"):
                             allocs = _alloc_edge_qp_notionals(
                                 p2_enters,
@@ -2215,6 +2258,7 @@ def replay_joint_1m(
         unpriced_exits=unpriced_exits,
         opening_fill_policy=spec.opening_fill_policy,
         confirm_grace_move=spec.confirm_grace_move,
+        sizing_policy=spec.sizing_policy,
     )
 
 
@@ -2334,6 +2378,7 @@ def summarize_result(
         "panel": res.panel,
         "openingFillPolicy": res.opening_fill_policy,
         "confirmGraceMove": res.confirm_grace_move,
+        "sizingPolicy": res.sizing_policy,
         "eligibleSessions": n_elig,
         "completeSessions": n_comp,
         "incompleteSessions": len(res.incomplete_sessions),
@@ -2383,7 +2428,12 @@ def compute_interaction_deltas(
 ) -> dict[str, dict[str, Any]]:
     """Compute Interaction = Joint_Net - (Base + sum(Isolated_Deltas)) on shared complete dates."""
     base = panel_results.get("B0_V59_LIVE")
-    if base is None or base.opening_fill_policy != "normal" or base.confirm_grace_move:
+    if (
+        base is None
+        or base.opening_fill_policy != "normal"
+        or base.confirm_grace_move
+        or base.sizing_policy != "xenon_waterfall"
+    ):
         return {}
     base_series = _daily_net_series(base, headline_bps)
 
@@ -2858,7 +2908,7 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
                 "entry_execution": "clamped_touch | unclamped_10bp | unclamped_10bp_wide_20bp",
                 "exit_policy": "base | wh_0bp | mg_50_75_50 | wh_mg_50_75_50 | epl_50_75_50 | wh_epl_50_75_50",
                 "reentry_policy": "off | post_win_same_max2",
-                "sizing_policy": "xenon_waterfall | alloc_edge_cash_qp | alloc_edge_pure_qp",
+                "sizing_policy": "xenon_waterfall | alloc_edge_cash_qp | alloc_edge_pure_qp | rolling_signal_strength",
                 "extra_sleeves": "none | ovid_a2",
                 "risk_accounting_fix": "current_17765 | fixed_17776",
                 "opening_fill_policy": "normal | no_opening_fills",
@@ -2972,6 +3022,8 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             cid_label = f"{cid} [{s['openingFillPolicy']}]" if s.get("openingFillPolicy", "normal") != "normal" else cid
             if s.get("confirmGraceMove"):
                 cid_label += " [grace confirmed]"
+            if s.get("sizingPolicy") == "rolling_signal_strength":
+                cid_label += " [signal sized]"
             lines.append(
                 f"| `{cid_label}` | {s['completeSessions']}/{s['eligibleSessions']} | {s['trades']} | {f_str} | "
                 f"{cg['0']['meanPerDayUsd']:+.2f} | {cg['2']['meanPerDayUsd']:+.2f} | "

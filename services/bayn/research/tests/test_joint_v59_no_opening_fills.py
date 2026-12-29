@@ -630,6 +630,7 @@ def test_contender_json_validation_reporting_and_pinned_defaults(tmp_path: Path)
         {"id": "BAD_BP_BOOL", "bp_multiplier": True},
         {"id": "BAD_GATE", "rolling_gate": "unknown_gate"},
         {"id": "B0_V59_LIVE", "confirm_grace_move": True},
+        {"id": "B0_V59_LIVE", "sizing_policy": "rolling_signal_strength"},
         {"id": "CONFLICT", "confirm_grace_move": True, "confirmGraceMove": False},
         {"id": "BAD_GRACE", "confirm_grace_move": "false"},
         [{"id": "DUP"}, {"id": "DUP"}],
