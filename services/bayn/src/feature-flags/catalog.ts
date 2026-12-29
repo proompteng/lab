@@ -1,9 +1,11 @@
 import { Schema } from 'effect'
 
+export const BAYN_XENON_TRIPLE_RISK_FLAG_KEY = 'bayn_xenon_triple_risk_enabled' as const
+
 export const BAYN_FEATURE_FLAG_CATALOG = [
   {
     field: 'xenonTripleRisk',
-    flagKey: 'bayn_xenon_triple_risk_enabled',
+    flagKey: BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
     defaultValue: false,
     description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
   },

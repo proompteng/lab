@@ -286,4 +286,22 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
       expect(typeof flag.enabled, `${flag.key} must declare an explicit boolean enabled state`).toBe('boolean')
     }
   })
+
+  test('FeaturesCatalogSchema accepts both boolean rollout states and rejects non-boolean or missing enabled', () => {
+    const buildCatalog = (enabled: unknown) => ({
+      namespace: 'default',
+      flags: [
+        {
+          ...EXPECTED_BAYN_FLAGS[0],
+          ...(enabled === undefined ? {} : { enabled }),
+        },
+      ],
+    })
+
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(false)).success).toBe(true)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(true)).success).toBe(true)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog('true')).success).toBe(false)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(null)).success).toBe(false)
+    expect(FeaturesCatalogSchema.safeParse(buildCatalog(undefined)).success).toBe(false)
+  })
 })
