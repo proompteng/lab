@@ -190,7 +190,9 @@ export const conservativeXenonEntryEconomics = (input: {
       limitPriceMicros: input.stopLimitPriceMicros,
     })
     const conservativeStopLossMicros =
-      acquisitionCostMicros > stopExit.conservativeNetMicros ? acquisitionCostMicros - stopExit.conservativeNetMicros : 0n
+      acquisitionCostMicros > stopExit.conservativeNetMicros
+        ? acquisitionCostMicros - stopExit.conservativeNetMicros
+        : 0n
     const exposureWithFeesMicros = exposureNotionalMicros + entryFees.cashMicros
     const requiredBuyingPowerMicros =
       acquisitionCostMicros > exposureWithFeesMicros ? acquisitionCostMicros : exposureWithFeesMicros
@@ -619,13 +621,8 @@ export const fundXenonEntry = (
             shares: candidateShares,
           })
         const meetsMinima = (econ: ConservativeXenonEntryEconomics): boolean =>
-          econ.side === 'SHORT'
-            ? econ.saleNetProceedsMicros > 0n
-            : econ.notionalMicros >= minimumBuyNotionalMicros
-        const maxSharesMatching = (
-          upper: bigint,
-          predicate: (econ: ConservativeXenonEntryEconomics) => boolean,
-        ) =>
+          econ.side === 'SHORT' ? econ.saleNetProceedsMicros > 0n : econ.notionalMicros >= minimumBuyNotionalMicros
+        const maxSharesMatching = (upper: bigint, predicate: (econ: ConservativeXenonEntryEconomics) => boolean) =>
           Result.gen(function* () {
             if (upper <= 0n) return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
             const upperEcon = yield* evalAtShares(upper)
@@ -665,7 +662,11 @@ export const fundXenonEntry = (
         let aggregateUpperShares = perOrderMaxShares < availableShares ? perOrderMaxShares : availableShares
         const aggRiskUpperShares = effectiveRiskBudgetMicros / perSharePriceRisk
         if (aggRiskUpperShares < aggregateUpperShares) aggregateUpperShares = aggRiskUpperShares
-        if (aggregateUpperShares === perOrderMaxShares && perOrderFit.econ.conservativeStopLossMicros <= effectiveRiskBudgetMicros && perOrderFit.econ.requiredBuyingPowerMicros <= effectiveBuyingPowerMicros) {
+        if (
+          aggregateUpperShares === perOrderMaxShares &&
+          perOrderFit.econ.conservativeStopLossMicros <= effectiveRiskBudgetMicros &&
+          perOrderFit.econ.requiredBuyingPowerMicros <= effectiveBuyingPowerMicros
+        ) {
           shares = perOrderFit.shares
           finalizedEconomics = perOrderFit.econ
         } else {
@@ -676,7 +677,8 @@ export const fundXenonEntry = (
               econ.requiredBuyingPowerMicros <= effectiveBuyingPowerMicros &&
               econ.exposureNotionalMicros <= effectiveMaxSymbolMicros,
           )
-          if (aggregateFit.shares <= 0n || aggregateFit.econ === undefined || !meetsMinima(aggregateFit.econ)) return null
+          if (aggregateFit.shares <= 0n || aggregateFit.econ === undefined || !meetsMinima(aggregateFit.econ))
+            return null
           shares = aggregateFit.shares
           finalizedEconomics = aggregateFit.econ
         }

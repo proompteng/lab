@@ -107,7 +107,11 @@ export const entryCapacity = (
       if (isV60) {
         const markMicros = BigInt(position.marketPriceMicros)
         if (markMicros <= 0n) return null
-        const v60Stops: { readonly remainingAtoms: bigint; readonly perShareRisk: bigint; readonly stopLimitMicros: bigint }[] = []
+        const v60Stops: {
+          readonly remainingAtoms: bigint
+          readonly perShareRisk: bigint
+          readonly stopLimitMicros: bigint
+        }[] = []
         for (const order of activeStopOrders) {
           const remainingAtoms =
             order.quantityAtoms === undefined
@@ -191,7 +195,8 @@ export const entryCapacity = (
           coveredAtoms += allocAtoms
           const allocEntryRiskMicros = (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
           // Clamp underwater offset per stop allocation so a triggered/above-mark stop cannot offset risk on a lower stop.
-          const allocUnderwaterLossMicros = underwaterLossMicros > 0n ? (underwaterLossMicros * allocAtoms) / absQty : 0n
+          const allocUnderwaterLossMicros =
+            underwaterLossMicros > 0n ? (underwaterLossMicros * allocAtoms) / absQty : 0n
           if (allocEntryRiskMicros > allocUnderwaterLossMicros) {
             remainingCoveredRiskMicros += allocEntryRiskMicros - allocUnderwaterLossMicros
           }

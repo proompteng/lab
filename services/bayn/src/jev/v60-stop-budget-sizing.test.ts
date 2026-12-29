@@ -655,23 +655,21 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
         ['3x', TRIPLE_RISK_FLAGS, PER_ORDER_3X_MICROS, 130_207_390_000n],
       ] as const) {
         const fixture = makeFixture({ priceUsd: 100, shortAllowed: true })
-        const cap = entryCapacity({ protocol: fixture.protocol, portfolio: fixture.portfolio }, { featureFlags: flags })!
+        const cap = entryCapacity(
+          { protocol: fixture.protocol, portfolio: fixture.portfolio },
+          { featureFlags: flags },
+        )!
         const order = makeManualOrder({ symbol: 'QQQ', side, refPriceUsd: 100, notionalMicros, tag: 'P2_MID_ETF' })
         const funded = Result.getOrThrow(
-          fundXenonEntry(
-            fundingObs(fixture),
-            order,
-            cap.availableSharesFor,
-            {
-              executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-              minute: fixture.minute,
-              originatingMinute: fixture.origin,
-              originatingBarCloseMicros: usdToMicros(100),
-              featureFlags: flags,
-              remainingOpenRiskMicros: cap.remainingOpenRiskMicros,
-              buyingPowerMicros: cap.buyingPowerMicros,
-            },
-          ),
+          fundXenonEntry(fundingObs(fixture), order, cap.availableSharesFor, {
+            executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+            minute: fixture.minute,
+            originatingMinute: fixture.origin,
+            originatingBarCloseMicros: usdToMicros(100),
+            featureFlags: flags,
+            remainingOpenRiskMicros: cap.remainingOpenRiskMicros,
+            buyingPowerMicros: cap.buyingPowerMicros,
+          }),
         )!
         expect(funded).not.toBeNull()
         // Stop prices stay exactly equal to planXenonProtectiveBracket (never repriced/widened).
@@ -717,20 +715,15 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
         tag: 'P2_MID_SEMI',
       })
       const funded = Result.getOrThrow(
-        fundXenonEntry(
-          fundingObs(fixture),
-          order,
-          cap.availableSharesFor,
-          {
-            executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-            minute: fixture.minute,
-            originatingMinute: fixture.origin,
-            originatingBarCloseMicros: usdToMicros(originUsd),
-            featureFlags: TRIPLE_RISK_FLAGS,
-            remainingOpenRiskMicros: cap.remainingOpenRiskMicros,
-            buyingPowerMicros: cap.buyingPowerMicros,
-          },
-        ),
+        fundXenonEntry(fundingObs(fixture), order, cap.availableSharesFor, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: fixture.minute,
+          originatingMinute: fixture.origin,
+          originatingBarCloseMicros: usdToMicros(originUsd),
+          featureFlags: TRIPLE_RISK_FLAGS,
+          remainingOpenRiskMicros: cap.remainingOpenRiskMicros,
+          buyingPowerMicros: cap.buyingPowerMicros,
+        }),
       )!
       expect(funded).not.toBeNull()
       expect(funded.exitPlan.levels.stopPriceMicros).toBe(order.bracketMicros.stopPriceMicros.toString())
@@ -764,20 +757,15 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
         tag: 'P2_MID_SEMI',
       })
       const funded = Result.getOrThrow(
-        fundXenonEntry(
-          fundingObs(fixture),
-          order,
-          cap.availableSharesFor,
-          {
-            executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-            minute: fixture.minute,
-            originatingMinute: fixture.origin,
-            originatingBarCloseMicros: usdToMicros(15),
-            featureFlags: TRIPLE_RISK_FLAGS,
-            remainingOpenRiskMicros: cap.remainingOpenRiskMicros,
-            buyingPowerMicros: cap.buyingPowerMicros,
-          },
-        ),
+        fundXenonEntry(fundingObs(fixture), order, cap.availableSharesFor, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: fixture.minute,
+          originatingMinute: fixture.origin,
+          originatingBarCloseMicros: usdToMicros(15),
+          featureFlags: TRIPLE_RISK_FLAGS,
+          remainingOpenRiskMicros: cap.remainingOpenRiskMicros,
+          buyingPowerMicros: cap.buyingPowerMicros,
+        }),
       )!
       expect(funded).not.toBeNull()
       expect(conservativeLossOf(funded)).toBeLessThanOrEqual(PER_ORDER_3X_MICROS)
@@ -832,20 +820,15 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
       expect(tightBudget).toBeLessThan(fullLossWithFees)
 
       const funded = Result.getOrThrow(
-        fundXenonEntry(
-          fundingObs(fixture),
-          order,
-          () => targetShares,
-          {
-            executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-            minute: fixture.minute,
-            originatingMinute: fixture.origin,
-            originatingBarCloseMicros: usdToMicros(100),
-            featureFlags: TRIPLE_RISK_FLAGS,
-            remainingOpenRiskMicros: tightBudget,
-            buyingPowerMicros: BigInt(PAPER_ACCOUNT_BP_MICROS),
-          },
-        ),
+        fundXenonEntry(fundingObs(fixture), order, () => targetShares, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: fixture.minute,
+          originatingMinute: fixture.origin,
+          originatingBarCloseMicros: usdToMicros(100),
+          featureFlags: TRIPLE_RISK_FLAGS,
+          remainingOpenRiskMicros: tightBudget,
+          buyingPowerMicros: BigInt(PAPER_ACCOUNT_BP_MICROS),
+        }),
       )!
       expect(funded).not.toBeNull()
       expect(sharesOf(funded)).toBe(targetShares - 1n)
@@ -885,7 +868,9 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
 
         const absQty = 100n * quantityScale
         const priceRisk =
-          side === 'LONG' ? ((mark - stopLimitPrice) * absQty) / quantityScale : ((stopLimitPrice - mark) * absQty) / quantityScale
+          side === 'LONG'
+            ? ((mark - stopLimitPrice) * absQty) / quantityScale
+            : ((stopLimitPrice - mark) * absQty) / quantityScale
         const feeAt = fixture.portfolio.brokerState.positionsObservedAt
         const exitFees =
           side === 'LONG'
@@ -909,7 +894,8 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
                   quantityAtoms: absQty,
                   priceMicros: stopLimitPrice,
                 }),
-              ) - ((absQty * stopLimitPrice + quantityScale - 1n) / quantityScale)
+              ) -
+              (absQty * stopLimitPrice + quantityScale - 1n) / quantityScale
 
         // Compare directly against execution-fence heldBracketRisk (price-only) + exit fees.
         const heldPriceOnly = Result.getOrThrow(
@@ -937,7 +923,8 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
         const expectedRemaining = OPEN_RISK_3X_MICROS - (priceRisk + exitFees)
         expect(cap.remainingOpenRiskMicros).toBe(expectedRemaining)
         // Strictly less remaining capacity than naive avgEntry-to-stopPrice!
-        const naiveAvgToStop = ((side === 'LONG' ? avgEntry - stopPrice : stopPrice - avgEntry) * absQty) / quantityScale
+        const naiveAvgToStop =
+          ((side === 'LONG' ? avgEntry - stopPrice : stopPrice - avgEntry) * absQty) / quantityScale
         expect(priceRisk + exitFees).toBeGreaterThan(naiveAvgToStop)
       }
     }
@@ -1091,19 +1078,30 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
       batch.batchResult.candidates.flatMap((c) => {
         if (c.status !== JevCandidateResultStatus.Resolved) return []
         const completion =
-          c.receipt !== null && c.receipt.outcome.status === JevOutcome.Completed ? c.receipt.outcome.completion : undefined
-        if (completion === undefined || completion.handoff.disposition.status !== 'READY' || completion.jev.status !== 'RECEIVED') return []
-        return [[c.symbol, { request: completion.handoff.disposition.jevRequest as V59XenonJevRequest, rawResponse: completion.jev.inference.response }]]
+          c.receipt !== null && c.receipt.outcome.status === JevOutcome.Completed
+            ? c.receipt.outcome.completion
+            : undefined
+        if (
+          completion === undefined ||
+          completion.handoff.disposition.status !== 'READY' ||
+          completion.jev.status !== 'RECEIVED'
+        )
+          return []
+        return [
+          [
+            c.symbol,
+            {
+              request: completion.handoff.disposition.jevRequest as V59XenonJevRequest,
+              rawResponse: completion.jev.inference.response,
+            },
+          ],
+        ]
       }),
     )
     const basket = Result.getOrThrow(
-      selectFundedXenonBasket(
-        fundingObs(flatFixture),
-        cap,
-        plan,
-        (symbol) => bySymbol.get(symbol),
-        { featureFlags: defaultBaynFeatureFlags },
-      ),
+      selectFundedXenonBasket(fundingObs(flatFixture), cap, plan, (symbol) => bySymbol.get(symbol), {
+        featureFlags: defaultBaynFeatureFlags,
+      }),
     )
     expect(basket.selected).toHaveLength(1)
     const selectedPlan = basket.selected[0]!.exitPlan
@@ -1137,7 +1135,14 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
       const notional = targetShares * entry
       const entryFees = Result.getOrThrow(
         calculateSessionFees(
-          [{ symbol: 'QQQ', side: side === 'SHORT' ? 'sell' : 'buy', quantityAtoms: targetShares * quantityScale, notionalMicros: notional }],
+          [
+            {
+              symbol: 'QQQ',
+              side: side === 'SHORT' ? 'sell' : 'buy',
+              quantityAtoms: targetShares * quantityScale,
+              notionalMicros: notional,
+            },
+          ],
           fixture.protocol.executionModel,
           1_000_000n,
           cryptoMaximumTakerFeeBps,
@@ -1148,20 +1153,15 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
       // Set BP to exactly rawBp (1 micro short of fees if fees > 0, else rawBp - 1n).
       const marginalBp = entryFees > 0n ? rawBp + entryFees - 1n : rawBp - 1n
       const funded = Result.getOrThrow(
-        fundXenonEntry(
-          fundingObs(fixture),
-          order,
-          () => targetShares,
-          {
-            executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-            minute: fixture.minute,
-            originatingMinute: fixture.origin,
-            originatingBarCloseMicros: usdToMicros(100),
-            featureFlags: TRIPLE_RISK_FLAGS,
-            remainingOpenRiskMicros: OPEN_RISK_3X_MICROS,
-            buyingPowerMicros: marginalBp,
-          },
-        ),
+        fundXenonEntry(fundingObs(fixture), order, () => targetShares, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: fixture.minute,
+          originatingMinute: fixture.origin,
+          originatingBarCloseMicros: usdToMicros(100),
+          featureFlags: TRIPLE_RISK_FLAGS,
+          remainingOpenRiskMicros: OPEN_RISK_3X_MICROS,
+          buyingPowerMicros: marginalBp,
+        }),
       )!
       expect(funded).not.toBeNull()
       expect(sharesOf(funded)).toBe(targetShares - 1n)
@@ -1169,20 +1169,15 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
 
       // Infeasible BP (< 1 share) returns null cleanly.
       const impossible = Result.getOrThrow(
-        fundXenonEntry(
-          fundingObs(fixture),
-          order,
-          () => targetShares,
-          {
-            executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-            minute: fixture.minute,
-            originatingMinute: fixture.origin,
-            originatingBarCloseMicros: usdToMicros(100),
-            featureFlags: TRIPLE_RISK_FLAGS,
-            remainingOpenRiskMicros: OPEN_RISK_3X_MICROS,
-            buyingPowerMicros: entry - 1n,
-          },
-        ),
+        fundXenonEntry(fundingObs(fixture), order, () => targetShares, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: fixture.minute,
+          originatingMinute: fixture.origin,
+          originatingBarCloseMicros: usdToMicros(100),
+          featureFlags: TRIPLE_RISK_FLAGS,
+          remainingOpenRiskMicros: OPEN_RISK_3X_MICROS,
+          buyingPowerMicros: entry - 1n,
+        }),
       )
       expect(impossible).toBeNull()
     }
@@ -1267,9 +1262,24 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
       batch.batchResult.candidates.flatMap((c) => {
         if (c.status !== JevCandidateResultStatus.Resolved) return []
         const completion =
-          c.receipt !== null && c.receipt.outcome.status === JevOutcome.Completed ? c.receipt.outcome.completion : undefined
-        if (completion === undefined || completion.handoff.disposition.status !== 'READY' || completion.jev.status !== 'RECEIVED') return []
-        return [[c.symbol, { request: completion.handoff.disposition.jevRequest as V59XenonJevRequest, rawResponse: completion.jev.inference.response }]]
+          c.receipt !== null && c.receipt.outcome.status === JevOutcome.Completed
+            ? c.receipt.outcome.completion
+            : undefined
+        if (
+          completion === undefined ||
+          completion.handoff.disposition.status !== 'READY' ||
+          completion.jev.status !== 'RECEIVED'
+        )
+          return []
+        return [
+          [
+            c.symbol,
+            {
+              request: completion.handoff.disposition.jevRequest as V59XenonJevRequest,
+              rawResponse: completion.jev.inference.response,
+            },
+          ],
+        ]
       }),
     )
     const basket = Result.getOrThrow(
