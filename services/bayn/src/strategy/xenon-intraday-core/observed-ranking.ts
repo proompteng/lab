@@ -1,5 +1,5 @@
 import type { XenonIntradayCorePolicy } from './policy'
-import type { XenonCluster, XenonSymbolMeta } from './signals'
+import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   minValidUniverseSymbols: 4,
@@ -126,7 +126,7 @@ export const selectObservedP2Candidates = (input: {
   readonly atr: readonly number[]
   readonly dvol: readonly number[]
   readonly observed: XenonObservedP2Input
-  readonly eligibleCandidate?: (symbol: string) => boolean
+  readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
 }): XenonObservedP2Selection => {
   const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
@@ -216,6 +216,7 @@ export const selectObservedP2Candidates = (input: {
   if (universeMedianRetBps * side < 0) {
     return emptySelection(rqBps, rqBenchmarkAtr10Bps)
   }
+  const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
 
   const corePool: XenonObservedRankedCandidate[] = []
   const etfPool: XenonObservedRankedCandidate[] = []
@@ -256,7 +257,7 @@ export const selectObservedP2Candidates = (input: {
       continue
     }
 
-    if (eligibleCandidate !== undefined && !eligibleCandidate(meta.symbol)) continue
+    if (eligibleCandidate !== undefined && !eligibleCandidate(meta.symbol, orderSide)) continue
     if (rawRet30 === undefined || !Number.isFinite(rawRet30)) continue
     if (validQuote === null) continue
     if (stats === null || !Number.isFinite(stats.windowDollarVolumeUsd) || stats.windowDollarVolumeUsd <= 0) continue

@@ -448,4 +448,112 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(amd3x.symbol).toBe('AMD')
     expect(amd3x.notionalUsd).toBeGreaterThan(amd1x.notionalUsd * 2.5)
   })
+
+  test('passes actual computed direction to eligibleCandidate before ranking and replaces blocked cluster leaders', () => {
+    const longScenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: {
+        QQQ: 35,
+        AMD: 110,
+        NVDA: 85,
+        MSFT: 95,
+      },
+    })
+    const longCalls: [string, 'LONG' | 'SHORT'][] = []
+    const longSelection = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: longScenario.cm,
+      c150: longScenario.c150,
+      valM: longScenario.valM,
+      val150: longScenario.val150,
+      atr: longScenario.atr,
+      dvol: longScenario.dvol,
+      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats },
+      eligibleCandidate: (symbol, side) => {
+        longCalls.push([symbol, side])
+        return !(symbol === 'AMD' && side === 'LONG')
+      },
+    })
+    expect(longCalls.some(([sym, side]) => sym === 'AMD' && side === 'LONG')).toBe(true)
+    expect(longCalls.every(([, side]) => side === 'LONG')).toBe(true)
+    expect(longSelection.coreLegs.map((c) => c.sym)).toEqual(['MSFT', 'NVDA'])
+    expect(longSelection.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+
+    // Opposite-side block must NOT disqualify AMD on SHORT, while same-side SHORT block promotes NVDA
+    const shortScenario = baseScenario({
+      defaultRet30Bps: -20,
+      ret30Bps: {
+        QQQ: -35,
+        AMD: -110,
+        NVDA: -85,
+        MSFT: -95,
+      },
+    })
+    const shortOppBlock = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: shortScenario.cm,
+      c150: shortScenario.c150,
+      valM: shortScenario.valM,
+      val150: shortScenario.val150,
+      atr: shortScenario.atr,
+      dvol: shortScenario.dvol,
+      observed: { quotes: shortScenario.quotes, windowStats: shortScenario.windowStats },
+      eligibleCandidate: (symbol, side) => !(symbol === 'AMD' && side === 'LONG'),
+    })
+    expect(shortOppBlock.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+
+    const shortSameBlockCalls: [string, 'LONG' | 'SHORT'][] = []
+    const shortSameBlock = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: shortScenario.cm,
+      c150: shortScenario.c150,
+      valM: shortScenario.valM,
+      val150: shortScenario.val150,
+      atr: shortScenario.atr,
+      dvol: shortScenario.dvol,
+      observed: { quotes: shortScenario.quotes, windowStats: shortScenario.windowStats },
+      eligibleCandidate: (symbol, side) => {
+        shortSameBlockCalls.push([symbol, side])
+        return !(symbol === 'AMD' && side === 'SHORT')
+      },
+    })
+    expect(shortSameBlockCalls.some(([sym, side]) => sym === 'AMD' && side === 'SHORT')).toBe(true)
+    expect(shortSameBlockCalls.every(([, side]) => side === 'SHORT')).toBe(true)
+    expect(shortSameBlock.coreLegs.map((c) => c.sym)).toEqual(['MSFT', 'NVDA'])
+
+    // Pinned symbol retains its cluster slot even when eligibleCandidate returns false for it
+    const pinnedKept = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: longScenario.cm,
+      c150: longScenario.c150,
+      valM: longScenario.valM,
+      val150: longScenario.val150,
+      atr: longScenario.atr,
+      dvol: longScenario.dvol,
+      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats },
+      pinnedSymbols: new Set(['AMD']),
+      eligibleCandidate: (symbol, side) => !(symbol === 'AMD' && side === 'LONG'),
+    })
+    expect(pinnedKept.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+
+    // When all peers in a cluster fail eligibility, no backfill occurs and other clusters keep max 1 leg
+    const clusterExhausted = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: longScenario.cm,
+      c150: longScenario.c150,
+      valM: longScenario.valM,
+      val150: longScenario.val150,
+      atr: longScenario.atr,
+      dvol: longScenario.dvol,
+      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats },
+      eligibleCandidate: (symbol) => portfolioRiskClusterForSymbol(symbol) !== 'SEMICONDUCTORS',
+    })
+    expect(clusterExhausted.coreLegs.map((c) => c.sym)).toEqual(['MSFT'])
+    expect(clusterExhausted.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+  })
 })
