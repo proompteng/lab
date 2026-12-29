@@ -184,6 +184,8 @@ _CONTENDER_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
         "riskAccountingFix",
         "opening_fill_policy",
         "openingFillPolicy",
+        "confirm_grace_move",
+        "confirmGraceMove",
         "custom_max_p2_baskets",
         "customMaxP2Baskets",
         "custom_min_rq_bps",
@@ -234,6 +236,8 @@ class ContenderSpec:
     source: str = "builtin"
     # Explicit opt-in stress policy suppressing F1/F3 OPENING fills only
     opening_fill_policy: OpeningFillPolicyKind = "normal"
+    # Opt in to the delayed entry rule shipped after the frozen baseline.
+    confirm_grace_move: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip() or self.id != self.id.strip():
@@ -260,6 +264,8 @@ class ContenderSpec:
             raise ValueError(f"Invalid simultaneous_batch={self.simultaneous_batch!r}; expected bool")
         if not isinstance(self.p2_single_leg, bool):
             raise ValueError(f"Invalid p2_single_leg={self.p2_single_leg!r}; expected bool")
+        if not isinstance(self.confirm_grace_move, bool):
+            raise ValueError(f"Invalid confirm_grace_move={self.confirm_grace_move!r}; expected bool")
         if (
             isinstance(self.bp_multiplier, bool)
             or not isinstance(self.bp_multiplier, (int, float))
@@ -287,11 +293,10 @@ class ContenderSpec:
             ):
                 raise ValueError(f"Invalid {num_field}={num_val!r}; expected finite non-negative number or None")
 
-        if self.opening_fill_policy != "normal" and self.id in PINNED_BUILTIN_CONTENDER_IDS:
-            raise ValueError(
-                f"Contender id {self.id!r} is reserved for pinned builtin contenders and cannot use "
-                f"opening_fill_policy={self.opening_fill_policy!r}"
-            )
+        if (
+            self.opening_fill_policy != "normal" or self.confirm_grace_move
+        ) and self.id in PINNED_BUILTIN_CONTENDER_IDS:
+            raise ValueError(f"Contender id {self.id!r} is reserved for pinned builtin contenders")
 
     @staticmethod
     def from_dict(data: Mapping[str, Any]) -> ContenderSpec:
@@ -354,6 +359,7 @@ class ContenderSpec:
             bp_multiplier=float(raw_bp),
             source=raw_source,
             opening_fill_policy=_get_field("opening_fill_policy", "openingFillPolicy", "normal"),
+            confirm_grace_move=_get_field("confirm_grace_move", "confirmGraceMove", False),
         )
 
 
@@ -956,6 +962,7 @@ class JointReplayResult:
     entry_fills: int
     unpriced_exits: int
     opening_fill_policy: OpeningFillPolicyKind = "normal"
+    confirm_grace_move: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1406,6 +1413,26 @@ def _finalize_position_exit(
         )
     del open_pos[sym]
     return g, fees, turn
+
+
+def _rolling_close_atoms(price: float) -> int | None:
+    """Match scaledNumber(close, ..., 1e9) at the PAPER entry boundary."""
+    scaled = price * 1_000_000_000
+    if not math.isfinite(scaled) or scaled <= 0 or scaled >= 2**53:
+        return None
+    atoms = round(scaled)
+    if atoms <= 0 or abs(scaled - atoms) > max(1e-9, math.ulp(1.0) * scaled * 4):
+        return None
+    return atoms
+
+
+def _confirms_grace_move(start: float, end: float, side: str, minimum_bps: float) -> bool:
+    base, current = _rolling_close_atoms(start), _rolling_close_atoms(end)
+    if base is None or current is None:
+        return False
+    move = current - base if side == "LONG" else base - current
+    numerator, denominator = minimum_bps.as_integer_ratio()
+    return move * 10_000 * denominator >= base * numerator
 
 
 def replay_joint_1m(
@@ -1962,6 +1989,18 @@ def replay_joint_1m(
                         session_incomplete = True
                     continue
 
+                if spec.confirm_grace_move and slv == "P2_ROLLING" and m > orig_m:
+                    # Keep the lookback fixed at the originating checkpoint. Never consult the fill bar.
+                    anchor = sess.bars_by_sym[o.symbol].get(orig_m - rxe.ROLLING_LOOKBACK_MINUTES)
+                    if not rxe._is_valid_minute_bar(anchor):
+                        if is_scored:
+                            binding["grace_missing_lookback"] += 1
+                        continue
+                    if not _confirms_grace_move(anchor.close, sig_b.close, o.side, pol.p2_mid_min_return_bps):
+                        if is_scored:
+                            binding["grace_move_unconfirmed"] += 1
+                        continue
+
                 # Grace anti-chase guard (25bp drift from originating bar close)
                 side_s = 1.0 if o.side == "LONG" else -1.0
                 if m > orig_m and orig_close is not None and orig_close > 0.0:
@@ -2175,6 +2214,7 @@ def replay_joint_1m(
         entry_fills=entry_fills,
         unpriced_exits=unpriced_exits,
         opening_fill_policy=spec.opening_fill_policy,
+        confirm_grace_move=spec.confirm_grace_move,
     )
 
 
@@ -2293,6 +2333,7 @@ def summarize_result(
         "contenderId": res.contender_id,
         "panel": res.panel,
         "openingFillPolicy": res.opening_fill_policy,
+        "confirmGraceMove": res.confirm_grace_move,
         "eligibleSessions": n_elig,
         "completeSessions": n_comp,
         "incompleteSessions": len(res.incomplete_sessions),
@@ -2342,7 +2383,7 @@ def compute_interaction_deltas(
 ) -> dict[str, dict[str, Any]]:
     """Compute Interaction = Joint_Net - (Base + sum(Isolated_Deltas)) on shared complete dates."""
     base = panel_results.get("B0_V59_LIVE")
-    if base is None or base.opening_fill_policy != "normal":
+    if base is None or base.opening_fill_policy != "normal" or base.confirm_grace_move:
         return {}
     base_series = _daily_net_series(base, headline_bps)
 
@@ -2821,6 +2862,7 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
                 "extra_sleeves": "none | ovid_a2",
                 "risk_accounting_fix": "current_17765 | fixed_17776",
                 "opening_fill_policy": "normal | no_opening_fills",
+                "confirm_grace_move": "bool (default false) checks delayed legs against the original 30m anchor",
                 "source": "PR # or branch",
             },
             indent=2,
@@ -2928,6 +2970,8 @@ def render_joint_markdown(report: Mapping[str, Any]) -> str:
             p_str = f"{pd['pSignFlip']:.4f}" if pd else "-"
             f_str = f"{s['fillRate'] * 100:.1f}%" if s["fillRate"] is not None else "-"
             cid_label = f"{cid} [{s['openingFillPolicy']}]" if s.get("openingFillPolicy", "normal") != "normal" else cid
+            if s.get("confirmGraceMove"):
+                cid_label += " [grace confirmed]"
             lines.append(
                 f"| `{cid_label}` | {s['completeSessions']}/{s['eligibleSessions']} | {s['trades']} | {f_str} | "
                 f"{cg['0']['meanPerDayUsd']:+.2f} | {cg['2']['meanPerDayUsd']:+.2f} | "

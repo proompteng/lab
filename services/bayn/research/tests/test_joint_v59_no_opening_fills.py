@@ -590,25 +590,28 @@ def test_contender_json_validation_reporting_and_pinned_defaults(tmp_path: Path)
     # Default & pinned builtin contenders preserve normal behavior.
     assert ContenderSpec(id="D", description="d").opening_fill_policy == "normal"
     assert all(c.opening_fill_policy == "normal" for c in builtin_contenders())
+    assert all(not c.confirm_grace_move for c in builtin_contenders())
 
     # JSON loader accepts snake_case and camelCase.
     fp_snake = tmp_path / "snake.json"
     fp_snake.write_text(
-        json.dumps({"id": "STRESS_SNAKE", "opening_fill_policy": "no_opening_fills"}),
+        json.dumps({"id": "STRESS_SNAKE", "opening_fill_policy": "no_opening_fills", "confirm_grace_move": True}),
         encoding="utf-8",
     )
     loaded_snake = load_contenders(str(fp_snake))
     assert len(loaded_snake) == 1
     assert loaded_snake[0].opening_fill_policy == "no_opening_fills"
+    assert loaded_snake[0].confirm_grace_move
 
     fp_camel = tmp_path / "camel.json"
     fp_camel.write_text(
-        json.dumps({"id": "STRESS_CAMEL", "openingFillPolicy": "no_opening_fills"}),
+        json.dumps({"id": "STRESS_CAMEL", "openingFillPolicy": "no_opening_fills", "confirmGraceMove": True}),
         encoding="utf-8",
     )
     loaded_camel = load_contenders(str(fp_camel))
     assert len(loaded_camel) == 1
     assert loaded_camel[0].opening_fill_policy == "no_opening_fills"
+    assert loaded_camel[0].confirm_grace_move
 
     # Strict validation rejects bad values, unknown/conflicting keys, reserved IDs, and duplicates.
     invalid_payloads: list[object] = [
@@ -626,6 +629,9 @@ def test_contender_json_validation_reporting_and_pinned_defaults(tmp_path: Path)
         {"id": "BAD_BP_ZERO", "bp_multiplier": 0},
         {"id": "BAD_BP_BOOL", "bp_multiplier": True},
         {"id": "BAD_GATE", "rolling_gate": "unknown_gate"},
+        {"id": "B0_V59_LIVE", "confirm_grace_move": True},
+        {"id": "CONFLICT", "confirm_grace_move": True, "confirmGraceMove": False},
+        {"id": "BAD_GRACE", "confirm_grace_move": "false"},
         [{"id": "DUP"}, {"id": "DUP"}],
         "not-a-mapping",
     ]

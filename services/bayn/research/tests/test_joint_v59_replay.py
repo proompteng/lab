@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from bayn_research.jev.hft_ofi_microstructure import HftQuoteBucket5s, HftTradeBucket5s
@@ -12,6 +13,7 @@ from bayn_research.jev.joint_v59_replay import (
     ContenderSpec,
     _alloc_edge_qp_notionals,
     _check_portfolio_and_bracket_risk,
+    _confirms_grace_move,
     _hft_execute_order,
     _hft_pre_submission_anchor,
     builtin_contenders,
@@ -1127,3 +1129,37 @@ def test_compute_interaction_deltas_uses_shared_complete_date_intersection() -> 
         ),
     }
     assert "J1_STRONG_UNCLAMP" not in compute_interaction_deltas(empty_results)
+
+
+def test_grace_move_uses_original_anchor_and_inclusive_directional_threshold() -> None:
+    assert _confirms_grace_move(100, 100.03, "LONG", 3)
+    assert not _confirms_grace_move(100, 100.029999, "LONG", 3)
+    assert _confirms_grace_move(100, 99.97, "SHORT", 3)
+    assert not _confirms_grace_move(100, 99.970001, "SHORT", 3)
+    sessions = _make_synthetic_sessions(14)
+    last = sessions[-1]
+    spec = ContenderSpec(id="delayed", description="early rolling", opening_fill_policy="no_opening_fills")
+    opts = {"panel_name": "SYNTH", "scored_dates": frozenset([last.date])}
+    base = replay_joint_1m(sessions, spec, **opts)
+    delayed = next(t for t in base.trades if t.signal_minute == 46)
+    assert delayed.side == "SHORT"
+    bars = last.bars_by_sym[delayed.symbol]
+    # A flat move relative to minute 15 invalidates a queued leg at minute 46.
+    # Keep the future open at the same price to make the unguarded limit fill.
+    price = bars[15].close
+    for minute in (46, 47):
+        bars[minute] = MinuteBar(open=price, high=price, low=price, close=price, vwap=price, volume=50_000)
+    before = replay_joint_1m(sessions, spec, **opts)
+    after = replay_joint_1m(sessions, replace(spec, confirm_grace_move=True), **opts)
+    assert any(t.symbol == delayed.symbol and t.signal_minute == 46 for t in before.trades)
+    assert not any(t.symbol == delayed.symbol and t.signal_minute == 46 for t in after.trades)
+    assert after.binding_counts["grace_move_unconfirmed"] > 0
+    assert not before.incomplete_sessions and not after.incomplete_sessions
+    assert after.confirm_grace_move and not before.confirm_grace_move
+
+
+def test_grace_confirm_rejects_nonrepresentable_prices() -> None:
+    for px in [float("inf"), float("nan"), 100.0300000001, 10_000_000.0]:
+        assert not _confirms_grace_move(100, px, "LONG", 3.0)
+    assert not _confirms_grace_move(0.0, 100, "LONG", 3.0)
+    assert not _confirms_grace_move(100, 100.03, "LONG", 3.5)
