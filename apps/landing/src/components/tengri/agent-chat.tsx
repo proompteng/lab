@@ -196,6 +196,7 @@ type AgentChatProps = {
   user: TengriUser
   workspaceName: string
   workspaceUid: string
+  runtimeEpoch: string
   dirtyEditor?: boolean
   operationActive?: boolean
   desktopId: string
@@ -221,6 +222,7 @@ function AgentChatView({
   user,
   workspaceName,
   workspaceUid,
+  runtimeEpoch,
   dirtyEditor = false,
   operationActive = false,
   active,
@@ -402,7 +404,35 @@ function AgentChatView({
     if (preview.mode !== 'closed') preview.setMode(preview.compact ? 'chat' : 'split')
     appendSuggestion(text)
   }
+  // A resumed chat from the previous runtime must never qualify as a fresh
+  // recovery. Only use messages restored from history, never streamed drafts.
+  const [openedEpoch] = useState(runtimeEpoch)
+  const recoveredChat = useMemo(() => {
+    if (
+      !account?.authenticated ||
+      !threadId ||
+      !threadReady ||
+      recoveryFailed ||
+      replayRecovering ||
+      runtimeEpoch !== openedEpoch
+    )
+      return null
+    const messages = historyItems.flatMap((item) =>
+      item.id && (item.kind === 'assistant-text' || item.kind === 'user-message') ? [item.id] : [],
+    )
+    return messages.length ? { runtimeEpoch, threadId, messages } : null
+  }, [
+    account?.authenticated,
+    threadId,
+    threadReady,
+    recoveryFailed,
+    replayRecovering,
+    runtimeEpoch,
+    openedEpoch,
+    historyItems,
+  ])
   const settings = useTengriSettings({
+    recoveredChat,
     user,
     workspaceName,
     workspaceUid,
@@ -2700,6 +2730,7 @@ function AgentChatView({
                 user={user}
                 workspaceName={workspaceName}
                 workspaceUid={workspaceUid}
+                runtimeEpoch={runtimeEpoch}
                 side
                 onPreview={preview.open}
                 active={focused}

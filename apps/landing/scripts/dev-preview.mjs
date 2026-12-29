@@ -66,6 +66,8 @@ const designSamples = {
       controllerRevision: sampleRevision,
       assignedGuestSha256: 'c7036db449a2430f'.repeat(4),
       defaultGuestSha256: '290c5f82172845fa'.repeat(4),
+      homeBindingSha256: '71d2'.repeat(16),
+      runtimeEpoch: readyAgent.runtimeEpoch,
       guestReady: true,
       activeRunPin: false,
     },

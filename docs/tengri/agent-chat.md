@@ -154,7 +154,19 @@ The report omits workspace and account identifiers, file contents, prompts and d
 The panel flags known active work and unsaved changes in this desktop. Check other sessions, terminal processes
 and pending work before an interruption. A guest keeps its image through sleep and wake. Changing a claimed
 image requires an operator and the [retained-home procedure](operations.md#replacing-a-claimed-guest-while-retaining-its-home).
-After maintenance, recheck the versions, reopen the conversation and verify retained files.
+
+When the guest differs, you can save a **Recovery check** before planned maintenance.
+
+1. Finish active work, save your changes and reopen an existing conversation. Choose **Save recovery check**.
+   This stores the two image digests and hashes of the home binding, session and a restored message identifier
+   in this browser for your account and workspace. It saves no message text and starts no maintenance.
+2. After the operator completes the cold boot, reload the desktop in the same browser profile and reopen
+   that conversation. Load earlier messages if needed. Open **Settings → Versions** again.
+3. **Recovery check passed** requires a new session, the planned guest still matching the release, the same
+   home claim and the saved message in restored history. The desktop and controller must agree. This check
+   cannot verify every file or the contents of the disk. Confirm your files separately, then choose **Clear check**.
+
+Clearing browser storage removes the comparison. An ordinary sleep and wake retains the old image.
 
 ### Use the right pane
 
