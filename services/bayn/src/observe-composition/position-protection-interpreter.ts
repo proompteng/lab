@@ -1019,25 +1019,30 @@ export const advancePositionProtection = (request: {
             bracketOwner: isBracketProtection(owner.intent.protection),
           }
         } else if (stop !== undefined && stop.intentId !== undefined) {
-          if (owner !== undefined && owner.intent.protection !== undefined)
-            protection = {
-              _tag: 'Armed',
-              intentId: stop.intentId,
-              method: isBracketProtection(owner.intent.protection)
-                ? 'BRACKET'
-                : isOcoProtection(owner.intent.protection)
-                  ? 'OCO'
-                  : 'STOP_LIMIT',
-              quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
-              stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
-              stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
-              profitLimitPriceMicros: isStopProtection(owner.intent.protection)
-                ? null
-                : BigInt(
-                    open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
-                      ?.limitPriceMicros ?? '0',
-                  ),
+          if (owner !== undefined && owner.intent.protection !== undefined) {
+            const method = isBracketProtection(owner.intent.protection)
+              ? 'BRACKET'
+              : isOcoProtection(owner.intent.protection)
+                ? 'OCO'
+                : 'STOP_LIMIT'
+            const expectedTimeInForce = protectionTimeInForce(method === 'STOP_LIMIT' ? 'STOP_LIMIT' : 'OCO', symbol)
+            if (open.every((order) => order.timeInForce === expectedTimeInForce)) {
+              protection = {
+                _tag: 'Armed',
+                intentId: stop.intentId,
+                method,
+                quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
+                stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
+                stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
+                profitLimitPriceMicros: isStopProtection(owner.intent.protection)
+                  ? null
+                  : BigInt(
+                      open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
+                        ?.limitPriceMicros ?? '0',
+                    ),
+              }
             }
+          }
         }
         if (protection._tag === 'Absent') {
           const orphan = open[0]
