@@ -1977,7 +1977,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     expect(unrelatedBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual([])
   })
 
-  test('opening F1 rotates leaders on live quotes and wires side-aware spread and depth into Jev request without observedMarket', () => {
+  test('opening F1 rotates leaders on live quotes and wires side-aware spread and depth into the observed Jev request', () => {
     const observedAt = at(2, 1_000)
     const portfolio = xenonOpeningPortfolioAt(observedAt)
     const accountId = portfolio.brokerState.account.accountId
@@ -2079,8 +2079,13 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       expect(built.context.featureInputs.tobUsd).toBeCloseTo(expectedTob, 6)
       const expectedSpread = ((q.askPrice - q.bidPrice) / ((q.askPrice + q.bidPrice) / 2)) * 10_000
       expect(built.context.featureInputs.spreadBps).toBeCloseTo(expectedSpread, 4)
-      const state = built.jevRequest.state as { readonly candidate?: { readonly observedMarket?: unknown } }
-      expect(state.candidate?.observedMarket).toBeUndefined()
+      const { candidate } = built.jevRequest.state
+      expect(candidate.observedMarket).toMatchObject({
+        minuteBars: 'COMPLETE',
+        closeVsFiveMinuteVwap: 'UNAVAILABLE',
+        fastVsSlowEma: 'UNAVAILABLE',
+      })
+      expect(candidate.marketContext?.webullBarDirection).toBe('UNAVAILABLE')
     }
 
     // Batch cold replay succeeds with observedRanking ON and fails with flag OFF.

@@ -23,6 +23,7 @@ import {
 import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
+import { marketContextForCandidate } from './xenon-market-context'
 import { observedMarketForCandidate } from './xenon-observed-market'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
@@ -1165,13 +1166,37 @@ export const xenonV59RequestFromObservation = (
     const candidateState = material.numericalState['candidate']
     if (typeof candidateState !== 'object' || candidateState === null)
       return yield* unavailable(`Xenon v59 candidate state missing for ${symbol}`)
+    const marketContext =
+      built.latestIexBar === undefined
+        ? undefined
+        : marketContextForCandidate({
+            side: ctx.order.side,
+            symbol,
+            windowEndAt: snapshot.manifest.rangeEndAt,
+            observedAt: snapshot.manifest.observedAt,
+            iexLastBarAtMs: built.latestIexBar.barAtMs,
+            iexLastOpenMicros: built.latestIexBar.openMicros,
+            iexLastCloseMicros: built.latestIexBar.closeMicros,
+            webullContext: material.numericalState.webullContext,
+            macro: material.numericalState.macro,
+          })
+    const contextWithMarket =
+      marketContext === undefined
+        ? built.context
+        : {
+            ...built.context,
+            featureInputs: {
+              ...built.context.featureInputs,
+              marketContext,
+            },
+          }
     return yield* prepareEntryInferenceInput({
       ...material,
       chartSource: { ...material.chartSource, bars: built.bars },
       numericalState: {
         ...material.numericalState,
         candidate: { ...(candidateState as Record<string, unknown>), bars1m: built.bars },
-        xenonCandidate: openingHistory === undefined ? built.context : { ...built.context, openingHistory },
+        xenonCandidate: openingHistory === undefined ? contextWithMarket : { ...contextWithMarket, openingHistory },
       },
     })
   })
@@ -1194,6 +1219,11 @@ const buildXenonV59CandidateContext = (
       readonly close: number
       readonly volume: number
     }[]
+    readonly latestIexBar?: {
+      readonly barAtMs: number
+      readonly openMicros: bigint
+      readonly closeMicros: bigint
+    }
   },
   JevContractError
 > =>
@@ -1285,8 +1315,21 @@ const buildXenonV59CandidateContext = (
     const stopPriceMicros = ctx.order.bracketMicros.stopPriceMicros
     const latestMinute = orderedMinutes.at(-1)!
     const technicalReceipt = index.technicalBySymbol.get(ctx.order.symbol)
+    const latestBar = byMinute.get(latestMinute)!
+    const latestIexBar =
+      ctx.observedRanking === true
+        ? {
+            barAtMs: openMs + latestMinute * 60_000,
+            openMicros: yield* signalPriceMicros(latestBar.open, 'observed open').pipe(
+              Result.mapError((cause) => new JevContractError({ message: 'Invalid observed opening price', cause })),
+            ),
+            closeMicros: yield* signalPriceMicros(latestBar.close, 'observed close').pipe(
+              Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
+            ),
+          }
+        : undefined
     const observedMarket =
-      ctx.observedRanking === true && ctx.order.tag.startsWith('P2_MID')
+      latestIexBar !== undefined
         ? observedMarketForCandidate({
             technical: technicalReceipt?.value,
             technicalAvailableAtMs: technicalReceipt?.availableAtMs,
@@ -1296,10 +1339,8 @@ const buildXenonV59CandidateContext = (
             windowEndMs: index.rangeEndMs,
             observedAt: snapshot.manifest.observedAt,
             observedAtMs: Date.parse(snapshot.manifest.observedAt),
-            lastBarAtMs: openMs + latestMinute * 60_000,
-            lastCloseMicros: yield* signalPriceMicros(byMinute.get(latestMinute)!.close, 'observed close').pipe(
-              Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
-            ),
+            lastBarAtMs: latestIexBar.barAtMs,
+            lastCloseMicros: latestIexBar.closeMicros,
             hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
             bars: orderedMinutes.map((m) => byMinute.get(m)!),
           })
@@ -1334,7 +1375,7 @@ const buildXenonV59CandidateContext = (
         stopBps: ctx.stopBps,
       },
     }
-    return { context, bars: visibleBars }
+    return latestIexBar === undefined ? { context, bars: visibleBars } : { context, bars: visibleBars, latestIexBar }
   })
 
 type XenonV59PlanningMode = 'live' | 'legacy'
