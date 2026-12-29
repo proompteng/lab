@@ -271,6 +271,7 @@ function guestActionAgentId(action: TengriAction) {
     case 'revoke-preview-session':
     case 'sleep-agent':
     case 'update-power-settings':
+    case 'workspace-versions':
       return null
     default:
       return action.agentId
