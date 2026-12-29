@@ -76,7 +76,7 @@ import {
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
-import { isXenonSessionReentryGateProtocol, type SessionReentrySourceOptions } from './session-reentry-policy'
+import { isXenonSessionReentryGateProtocol } from './session-reentry-policy'
 import {
   hasEnabledBaynFeatureFlag,
   recordedEntryFeatureFlagsToSnapshot,
@@ -338,9 +338,8 @@ export type JevEntrySessionContext = {
 }
 
 export type JevObservationEvaluationOptions = JevBatchEvaluationOptions &
-  SessionReentrySourceOptions & {
+  JevTradingSignalOptions & {
     readonly sessionContext?: JevEntrySessionContext
-    readonly featureFlags?: BaynFeatureFlags
   }
 
 export type JevEntryEligibilityLoader<E, R> =
@@ -487,21 +486,11 @@ export const loadNativeEntryObservation = <E, R>(
       const planned = canScopeXenon
         ? evaluateXenonPlanWithFullBasket(
             preflightObservation,
-            v60PreflightOptions !== undefined
-              ? v60PreflightOptions.sessionClosedRoundTrips !== undefined
-                ? {
-                    ...v60PreflightOptions,
-                    ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
-                  }
-                : {
-                    ...v60PreflightOptions,
-                    ...pickJevTradingSignalOptions(signalOptions),
-                  }
-              : {
-                  graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
-                  ...pickJevTradingSignalOptions(signalOptions),
-                  eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
-                },
+            v60PreflightOptions ?? {
+              graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
+              ...pickJevTradingSignalOptions(signalOptions),
+              eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
+            },
           )
         : undefined
       if (planned !== undefined && Result.isFailure(planned) && usesObservedP2(preflightObservation, signalOptions))

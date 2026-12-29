@@ -32,7 +32,7 @@ import {
   ReconciliationStatus,
   type Valuation,
 } from '../execution/contracts'
-import { resolveCausalSessionClosedRoundTrips } from '../jev/session-reentry-policy'
+import { resolveCausalSessionReentry } from '../jev/session-reentry-policy'
 import { makeFeePageReader } from './broker-history'
 import { persistStableSnapshot } from './broker-persistence'
 import { runReconciliation } from './broker-reconciler-program'
@@ -1155,24 +1155,24 @@ test('persistStableSnapshot retains exact reconciledAt fills for downstream reso
   const expected = [{ symbol: 'NVDA', side: 'LONG' as const, netPnlMicros: '-120000', closedAt: reconciledAt }]
   expect(
     Result.getOrThrow(
-      resolveCausalSessionClosedRoundTrips({
+      resolveCausalSessionReentry({
         sessionDate: '2026-12-29',
         accountId,
         cutoffAt: reconciledAt,
         cutoffInclusive: true,
         sessionFills: result.sessionFills!,
       }),
-    ),
+    ).sessionClosedRoundTrips,
   ).toEqual(expected)
   expect(
     Result.getOrThrow(
-      resolveCausalSessionClosedRoundTrips({
+      resolveCausalSessionReentry({
         sessionDate: '2026-12-29',
         accountId,
         cutoffAt: '2026-12-29T15:10:00.001Z',
         sessionFills: result.sessionFills!,
       }),
-    ),
+    ).sessionClosedRoundTrips,
   ).toEqual(expected)
 })
 

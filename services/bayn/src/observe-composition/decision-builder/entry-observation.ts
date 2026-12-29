@@ -25,7 +25,7 @@ import {
   hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
   pickSessionReentrySourceOptions,
-  resolveCausalSessionClosedRoundTrips,
+  resolveCausalSessionReentry,
 } from '../../jev/session-reentry-policy'
 import {
   filterSessionStoppedSidesForSession,
@@ -454,7 +454,7 @@ export const compileObserveStrategyDecision = <R>(
       )
       const initialHasFilledOrders = hasPositiveFilledBrokerOrders(initialFacts.reconciliation.brokerState.orders)
       yield* Effect.fromResult(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: initialReconciliationSessionDate,
           accountId: portfolio.brokerState.account.accountId,
           cutoffAt: initialFacts.reconciliation.brokerState.reconciliation.reconciledAt,
@@ -662,8 +662,8 @@ export const compileObserveStrategyDecision = <R>(
       })
     if (reentryGateActive && decision.selectedSymbols.length > 0) {
       const refreshedHasFilledOrders = hasPositiveFilledBrokerOrders(reconciliation.brokerState.orders)
-      const closedRoundTrips = yield* Effect.fromResult(
-        resolveCausalSessionClosedRoundTrips({
+      const history = yield* Effect.fromResult(
+        resolveCausalSessionReentry({
           sessionDate: refreshedSessionDate,
           accountId: reconciliation.brokerState.account.accountId,
           cutoffAt: pricingAt,
@@ -685,24 +685,22 @@ export const compileObserveStrategyDecision = <R>(
           }),
         ),
       )
-      if (closedRoundTrips.length > 0) {
-        for (const symbol of decision.selectedSymbols) {
-          const plan = decision.exitPolicy.plans[symbol]
-          if (plan === undefined) continue
-          const gate = evaluateResolvedSessionReentryGate({
-            closedRoundTrips,
-            symbol,
-            side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
-            evaluatedAt: pricingAt,
-            allowEqualEvaluatedAt: true,
-            policy: defaultSessionReentryPolicy,
+      for (const symbol of decision.selectedSymbols) {
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan === undefined) continue
+        const gate = evaluateResolvedSessionReentryGate({
+          history,
+          symbol,
+          side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+          evaluatedAt: pricingAt,
+          allowEqualEvaluatedAt: true,
+          policy: defaultSessionReentryPolicy,
+        })
+        if (!gate.admitted) {
+          return yield* new JevAwaitingEvidence({
+            message: `Xenon target ${symbol} blocked by same-session reentry gate: ${gate.reason ?? 'REJECTED'}`,
+            readiness: DecisionReadinessReason.NoEligibleCandidate,
           })
-          if (!gate.admitted) {
-            return yield* new JevAwaitingEvidence({
-              message: `Xenon target ${symbol} blocked by same-session reentry gate: ${gate.reason ?? 'REJECTED'}`,
-              readiness: DecisionReadinessReason.NoEligibleCandidate,
-            })
-          }
         }
       }
     }

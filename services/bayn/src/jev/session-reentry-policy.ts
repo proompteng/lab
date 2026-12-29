@@ -25,16 +25,18 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export type SessionReentryFeeModel = Pick<ExecutionModel, 'fees'>
 
-export interface SessionReentrySourceOptions {
+export interface SessionReentrySourceOptions extends Partial<SessionReentryHistory> {
   readonly sessionFills?: readonly Fill[]
   readonly sessionCarryFills?: readonly Fill[]
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
 }
 
 export const pickSessionReentrySourceOptions = (source?: SessionReentrySourceOptions): SessionReentrySourceOptions => ({
   ...(source?.sessionFills === undefined ? {} : { sessionFills: source.sessionFills }),
   ...(source?.sessionCarryFills === undefined ? {} : { sessionCarryFills: source.sessionCarryFills }),
+  ...(source?.sessionIncompleteSymbols === undefined
+    ? {}
+    : { sessionIncompleteSymbols: source.sessionIncompleteSymbols }),
   ...(source?.sessionClosedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: source.sessionClosedRoundTrips }),
   ...(source?.sessionClosedRoundTripsError === undefined
     ? {}
@@ -53,6 +55,7 @@ export type SessionReentrySide = 'LONG' | 'SHORT'
 
 export type SessionReentryRejectionReason =
   | 'MAX_SYMBOL_ROUND_TRIPS_REACHED'
+  | 'INCOMPLETE_POSITION_HISTORY'
   | 'PRIOR_CLOSE_NON_POSITIVE'
   | 'OPPOSITE_SIDE_REENTRY_BLOCKED'
   | 'NON_CAUSAL_PRIOR_CLOSE'
@@ -147,6 +150,16 @@ export const SessionClosedRoundTripsSchema = Schema.Array(SessionClosedRoundTrip
     expected: 'canonically sorted session closed round trips',
   }),
 )
+
+export const SessionReentryHistorySchema = Schema.Struct({
+  sessionClosedRoundTrips: SessionClosedRoundTripsSchema,
+  sessionIncompleteSymbols: Schema.Array(SymbolSchema).check(
+    Schema.makeFilter((symbols) => symbols.every((symbol, i) => i === 0 || symbol > symbols[i - 1]!), {
+      expected: 'unique sorted symbols with unresolved fills',
+    }),
+  ),
+})
+export type SessionReentryHistory = typeof SessionReentryHistorySchema.Type
 
 export interface SessionReentryGateDecision {
   readonly admitted: boolean
@@ -492,7 +505,7 @@ const buildRoundTripFeeInputsByDate = (legs: readonly RoundTripFeeLeg[]): Readon
  * `expectedPositions` are supplied, stale terminal orders, over-filled orders, and
  * position/fill divergences fail closed.
  */
-export const deriveSessionClosedRoundTrips = (input: {
+const deriveSessionReentryHistory = (input: {
   readonly fills: readonly Fill[]
   readonly priorSessionFills?: readonly Fill[]
   readonly expectedPositions?: readonly SessionReentryExpectedPosition[]
@@ -504,7 +517,7 @@ export const deriveSessionClosedRoundTrips = (input: {
   readonly asOfInclusive?: boolean
   readonly feeModel?: SessionReentryFeeModel
   readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
-}): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
+}): Result.Result<SessionReentryHistory, SessionReentryError> => {
   const feeModel = input.feeModel ?? intradayExecutionModel
   const takerFeeBps = input.cryptoTakerFeeBps ?? cryptoMaximumTakerFeeBps
   const orderFilledById = validateBrokerOrders(input.brokerOrders)
@@ -657,38 +670,30 @@ export const deriveSessionClosedRoundTrips = (input: {
     }
   }
 
-  return Result.succeed(closedTrips)
+  return Result.succeed({
+    sessionClosedRoundTrips: closedTrips,
+    sessionIncompleteSymbols: orderedSymbols.filter((symbol) => derivedPositionBySymbol.get(symbol) !== 0n),
+  })
 }
 
-/**
- * Resolve canonically sorted, strictly causal closed round trips for `sessionDate`.
- *
- * Precedence (fail-closed):
- * 1. If `sessionClosedRoundTripsError` is present, propagate it immediately (never swallow).
- * 2. If `brokerOrders` is present, validate there are no stale terminal orders with zero filled quantity.
- * 3. Else if `sessionFills` (or `sessionCarryFills`) is present, derive causally using broker `occurredAt`,
- *    validating `expectedPositions` and `brokerOrders` when supplied.
- * 4. Else if `sessionClosedRoundTrips` is present, validate every entry belongs to `sessionDate`
- *    and satisfies `cutoffAt` / `cutoffMinute`, then return canonically sorted trips.
- * 5. Else if `requireSource` is true, fail closed; otherwise return `[]`.
- */
-export const resolveCausalSessionClosedRoundTrips = (input: {
-  readonly sessionDate: string
-  readonly accountId?: string
-  readonly cutoffAt?: string
-  readonly cutoffInclusive?: boolean
-  readonly cutoffMinute?: number
-  readonly requireSource?: boolean
-  readonly sessionFills?: readonly Fill[]
-  readonly sessionCarryFills?: readonly Fill[]
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly expectedPositions?: readonly SessionReentryExpectedPosition[]
-  readonly requireCompletePositionCoverage?: boolean
-  readonly brokerOrders?: readonly SessionReentryBrokerOrder[]
-  readonly feeModel?: SessionReentryFeeModel
-  readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
-}): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
+export const deriveSessionClosedRoundTrips = (input: Parameters<typeof deriveSessionReentryHistory>[0]) =>
+  deriveSessionReentryHistory(input).pipe(Result.map((history) => history.sessionClosedRoundTrips))
+
+export const resolveCausalSessionReentry = (
+  input: SessionReentrySourceOptions & {
+    readonly sessionDate: string
+    readonly accountId?: string
+    readonly cutoffAt?: string
+    readonly cutoffInclusive?: boolean
+    readonly cutoffMinute?: number
+    readonly requireSource?: boolean
+    readonly expectedPositions?: readonly SessionReentryExpectedPosition[]
+    readonly requireCompletePositionCoverage?: boolean
+    readonly brokerOrders?: readonly SessionReentryBrokerOrder[]
+    readonly feeModel?: SessionReentryFeeModel
+    readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
+  },
+): Result.Result<SessionReentryHistory, SessionReentryError> => {
   if (!isIsoDate(input.sessionDate)) {
     return fail(`Invalid sessionDate for session round-trip resolution: ${input.sessionDate}`)
   }
@@ -715,7 +720,7 @@ export const resolveCausalSessionClosedRoundTrips = (input: {
     if (input.sessionFills === undefined) {
       return fail(`Missing same-session fills alongside carry fills for ${input.sessionDate}`)
     }
-    return deriveSessionClosedRoundTrips({
+    return deriveSessionReentryHistory({
       fills: input.sessionFills,
       sessionDate: input.sessionDate,
       ...(input.sessionCarryFills === undefined ? {} : { priorSessionFills: input.sessionCarryFills }),
@@ -729,7 +734,7 @@ export const resolveCausalSessionClosedRoundTrips = (input: {
       ...(input.cutoffInclusive === undefined ? {} : { asOfInclusive: input.cutoffInclusive }),
       ...(input.feeModel === undefined ? {} : { feeModel: input.feeModel }),
       ...(input.cryptoTakerFeeBps === undefined ? {} : { cryptoTakerFeeBps: input.cryptoTakerFeeBps }),
-    }).pipe(Result.map(canonicalizeSessionClosedRoundTrips))
+    })
   }
   if (input.sessionClosedRoundTrips !== undefined) {
     const clockKindBySymbol = new Map<string, 'at' | 'minute'>()
@@ -780,12 +785,15 @@ export const resolveCausalSessionClosedRoundTrips = (input: {
         clockKindBySymbol.set(trip.symbol, clockKind)
       }
     }
-    return Result.succeed(canonicalizeSessionClosedRoundTrips(input.sessionClosedRoundTrips))
+    return Result.succeed({
+      sessionClosedRoundTrips: canonicalizeSessionClosedRoundTrips(input.sessionClosedRoundTrips),
+      sessionIncompleteSymbols: input.sessionIncompleteSymbols ?? [],
+    })
   }
   if (input.requireSource === true) {
     return fail(`Missing causal session history for ${input.sessionDate}`)
   }
-  return Result.succeed([])
+  return Result.succeed({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: input.sessionIncompleteSymbols ?? [] })
 }
 
 const rejectDecision = (
@@ -898,7 +906,7 @@ export const evaluateSessionReentryGate = (input: {
  * fails closed if no supplied cutoff matches the symbol's recorded close clock.
  */
 export const evaluateResolvedSessionReentryGate = (input: {
-  readonly closedRoundTrips: readonly SessionClosedRoundTrip[]
+  readonly history: SessionReentryHistory
   readonly symbol: string
   readonly side: SessionReentrySide
   readonly evaluatedAt?: string
@@ -906,7 +914,10 @@ export const evaluateResolvedSessionReentryGate = (input: {
   readonly evaluatedMinute?: number
   readonly policy?: SessionReentryPolicy
 }): SessionReentryGateDecision => {
-  const symbolTrips = input.closedRoundTrips.filter((trip) => trip.symbol === input.symbol)
+  const symbolTrips = input.history.sessionClosedRoundTrips.filter((trip) => trip.symbol === input.symbol)
+  if (input.history.sessionIncompleteSymbols.includes(input.symbol)) {
+    return rejectDecision('INCOMPLETE_POSITION_HISTORY', symbolTrips.length, null, null)
+  }
   if (symbolTrips.length === 0) {
     return {
       admitted: true,

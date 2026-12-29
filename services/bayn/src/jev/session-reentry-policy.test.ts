@@ -14,7 +14,7 @@ import {
   extractCanonicalSessionCarryFills,
   hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
-  resolveCausalSessionClosedRoundTrips,
+  resolveCausalSessionReentry,
 } from './session-reentry-policy'
 
 const makeFill = (overrides: {
@@ -386,8 +386,8 @@ describe('session-reentry-policy', () => {
     expect(isXenonSessionReentryGateProtocol(undefined)).toBe(false)
   })
 
-  test('resolveCausalSessionClosedRoundTrips propagates errors, prefers sessionFills, canonicalizes, and fails closed', () => {
-    const propagated = resolveCausalSessionClosedRoundTrips({
+  test('resolveCausalSessionReentry propagates errors, prefers sessionFills, canonicalizes, and fails closed', () => {
+    const propagated = resolveCausalSessionReentry({
       sessionDate: '2026-12-23',
       cutoffAt: '2026-12-23T17:00:00.000Z',
       sessionClosedRoundTripsError: { _tag: 'SessionReentryError', message: 'cross-zero failure' },
@@ -430,7 +430,7 @@ describe('session-reentry-policy', () => {
       }),
     ]
     const fromFills = Result.getOrThrow(
-      resolveCausalSessionClosedRoundTrips({
+      resolveCausalSessionReentry({
         sessionDate: '2026-12-23',
         cutoffAt: '2026-12-23T17:00:00.000Z',
         sessionFills: fills,
@@ -439,7 +439,7 @@ describe('session-reentry-policy', () => {
         ],
       }),
     )
-    expect(fromFills).toEqual([
+    expect(fromFills.sessionClosedRoundTrips).toEqual([
       // 10 sh QQQ @ $500 -> $501 on 2026-12-23: gross 10_000_000 minus modeled SEC 110_000 + CAT 10_000 = 9_880_000.
       { symbol: 'QQQ', side: 'LONG', netPnlMicros: '9880000', closedAt: '2026-12-23T16:00:00.000Z' },
     ])
@@ -454,7 +454,7 @@ describe('session-reentry-policy', () => {
 
     expect(
       Result.isSuccess(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffAt: '2026-12-23T17:00:00.000Z',
           sessionClosedRoundTrips: unsorted,
@@ -465,7 +465,7 @@ describe('session-reentry-policy', () => {
     // Out-of-session close fails closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffAt: '2026-12-23T17:00:00.000Z',
           sessionClosedRoundTrips: [
@@ -478,7 +478,7 @@ describe('session-reentry-policy', () => {
     // Equal/future close fails closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffAt: '2026-12-23T17:00:00.000Z',
           sessionClosedRoundTrips: [
@@ -491,7 +491,7 @@ describe('session-reentry-policy', () => {
     // Missing causal timestamp fails closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffAt: '2026-12-23T17:00:00.000Z',
           sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100' }],
@@ -502,7 +502,7 @@ describe('session-reentry-policy', () => {
     // Invalid PnL fails closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffAt: '2026-12-23T17:00:00.000Z',
           sessionClosedRoundTrips: [
@@ -515,7 +515,7 @@ describe('session-reentry-policy', () => {
     // Minute-based cutoff admits closedMinute <= cutoffMinute and rejects > cutoffMinute.
     expect(
       Result.isSuccess(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffMinute: 90,
           sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 90 }],
@@ -524,7 +524,7 @@ describe('session-reentry-policy', () => {
     ).toBe(true)
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-23',
           cutoffMinute: 90,
           sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 91 }],
@@ -1028,7 +1028,7 @@ describe('session-reentry-policy', () => {
     // cutoffAt without cutoffMinute + closedMinute-only trip must fail closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T16:00:00.000Z',
           sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 30 }],
@@ -1039,7 +1039,7 @@ describe('session-reentry-policy', () => {
     // cutoffMinute without cutoffAt + closedAt-only trip must fail closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffMinute: 90,
           sessionClosedRoundTrips: [
@@ -1052,7 +1052,7 @@ describe('session-reentry-policy', () => {
     // Both cutoffs set + trip with valid closedAt < cutoffAt AND future closedMinute > cutoffMinute must fail closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T16:00:00.000Z',
           cutoffMinute: 90,
@@ -1072,7 +1072,7 @@ describe('session-reentry-policy', () => {
     // Same symbol mixing closedAt-only and closedMinute-only trips must fail closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T16:00:00.000Z',
           cutoffMinute: 90,
@@ -1259,7 +1259,7 @@ describe('session-reentry-policy', () => {
     expect(hasPositiveFilledBrokerOrders([{ filledQuantityAtoms: '0', status: OrderStatus.Canceled }])).toBe(false)
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T15:10:00.000Z',
           sessionFills: [],
@@ -1279,7 +1279,7 @@ describe('session-reentry-policy', () => {
     })
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T15:10:00.000Z',
           sessionFills: [open],
@@ -1297,7 +1297,7 @@ describe('session-reentry-policy', () => {
     // Unclosed fill with flat expectedPositions (missing closing fill or excluded boundary close) fails closed.
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T15:10:00.000Z',
           sessionFills: [open],
@@ -1317,7 +1317,7 @@ describe('session-reentry-policy', () => {
     })
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T15:10:00.000Z',
           sessionFills: [orphanClose],
@@ -1337,7 +1337,7 @@ describe('session-reentry-policy', () => {
     })
     expect(
       Result.isFailure(
-        resolveCausalSessionClosedRoundTrips({
+        resolveCausalSessionReentry({
           sessionDate: '2026-12-29',
           cutoffAt: '2026-12-29T15:10:00.000Z',
           sessionFills: [open, partialClose],

@@ -52,7 +52,12 @@ import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
-import { prepareJevTradingSignalBatch, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
+import {
+  prepareJevTradingSignalBatch,
+  reproduceJevTradingSignalBatchEvidence,
+  makeJevTradingSignalRequest,
+  type JevTradingSignalOptions,
+} from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
@@ -235,10 +240,9 @@ const makeLossRoundTrip = (input: {
   ]
 }
 
-const runBatchAndEvidence = (fixture: ReturnType<typeof makeFixture>, sessionFills?: readonly Fill[]) => {
+const runBatchAndEvidence = (fixture: ReturnType<typeof makeFixture>, signalOptions?: JevTradingSignalOptions) => {
   const startedMs = Date.parse(fixture.observedAt)
   const expiresAt = new Date(startedMs + fixture.protocol.inferenceValidityMs).toISOString()
-  const signalOptions = sessionFills === undefined ? undefined : { sessionFills }
   const batch = Result.getOrThrow(
     prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, signalOptions),
   )
@@ -391,7 +395,7 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     )
     expect(signalsWithForeign.map((ctx) => ctx.order.symbol)).toContain(candidate.symbol)
 
-    const { plan, evidence } = runBatchAndEvidence(fx, foreignFills)
+    const { plan, evidence } = runBatchAndEvidence(fx, { sessionFills: foreignFills })
     const reqSymbols = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol)
     expect(reqSymbols).toContain(candidate.symbol)
 
@@ -643,7 +647,7 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
       }),
     ]
     const v60Fx = makeFixture({ minute: 90, shortAllowed: false })
-    const { plan, evidence } = runBatchAndEvidence(v60Fx, partialLossFills)
+    const { plan, evidence } = runBatchAndEvidence(v60Fx, { sessionFills: partialLossFills })
     const target = Result.getOrThrow(decideJevEntry(evidence, { sessionFills: partialLossFills }))
     const coldTarget = JSON.parse(JSON.stringify(target))
     expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(
@@ -749,96 +753,15 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     const sessionCarryFills = [carryFill]
     const opts = { sessionFills, sessionCarryFills }
 
-    const fx = makeFixture({ minute: 90, shortAllowed: false })
-    const expiresAt = new Date(Date.parse(fx.observedAt) + fx.protocol.inferenceValidityMs).toISOString()
-    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(fx.owned, expiresAt, JevBatchPlanVersion.V8, opts))
-    const requestedSymbols = batch.plan.candidates
-      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
-      .map((c) => c.symbol)
-    expect(requestedSymbols).not.toContain(loser.symbol)
-
-    const target = Result.getOrThrow(
-      decideJevEntry(
-        {
-          observation: fx.observation.payload,
-          batchPlan: batch.plan,
-          batchResult: Result.getOrThrow(
-            makeJevBatchResult(batch.plan, {
-              schemaVersion: 'bayn.jev-batch-result.v1',
-              batchId: batch.plan.batchId,
-              completedAt: new Date(Date.parse(fx.observedAt) + 200).toISOString(),
-              candidates: batch.plan.candidates.map((candidate) => {
-                if (candidate.status === JevCandidatePlanStatus.Excluded) {
-                  return { symbol: candidate.symbol, status: JevCandidateResultStatus.Excluded as const }
-                }
-                const req = candidate.request
-                const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
-                const response = makeV59Response(built.jevRequest as V59XenonJevRequest)
-                const startedMs = Date.parse(fx.observedAt)
-                const handoffMaterial = {
-                  schemaVersion: 'bayn.entry-handoff.v6' as const,
-                  requestId: req.requestId,
-                  inputHash: req.requestHash,
-                  visualRequestHash: built.chartHash,
-                  recordedAt: new Date(startedMs + 20).toISOString(),
-                  disposition: {
-                    status: 'READY' as const,
-                    jevRequest: built.jevRequest as V59XenonJevRequest,
-                    jevRequestHash: built.jevRequestHash,
-                  },
-                }
-                const handoff = {
-                  ...handoffMaterial,
-                  handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
-                }
-                const receipt = Result.getOrThrow(
-                  makeJevEvaluationReceipt(req, {
-                    schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-                    requestId: req.requestId,
-                    startedAt: new Date(startedMs + 10).toISOString(),
-                    completedAt: new Date(startedMs + 150).toISOString(),
-                    outcome: {
-                      status: JevOutcome.Completed,
-                      completion: {
-                        handoff,
-                        completedAt: new Date(startedMs + 140).toISOString(),
-                        jev: {
-                          status: 'RECEIVED' as const,
-                          inference: {
-                            requestHash: built.jevRequestHash,
-                            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
-                            startedAt: new Date(startedMs + 30).toISOString(),
-                            completedAt: new Date(startedMs + 130).toISOString(),
-                            response,
-                          },
-                        },
-                      },
-                    },
-                  }),
-                )
-                const resolution = Result.getOrThrow(
-                  makeJevResolution(req, receipt, {
-                    schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-                    requestId: req.requestId,
-                    status: JevResolutionStatus.Recorded,
-                    receiptHash: receipt.receiptHash,
-                  }),
-                )
-                return {
-                  status: JevCandidateResultStatus.Resolved as const,
-                  symbol: candidate.symbol,
-                  requestId: req.requestId,
-                  receipt,
-                  resolution,
-                }
-              }),
-            }),
-          ),
-          decidedAt: new Date(Date.parse(fx.observedAt) + 200).toISOString(),
-        },
-        opts,
-      ),
+    const { plan, evidence } = runBatchAndEvidence(probe, opts)
+    const requested = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(requested.length).toBeGreaterThan(0)
+    expect(requested.map((c) => c.symbol)).not.toContain(loser.symbol)
+    expect(Result.isFailure(makeJevTradingSignalRequest(probe.observation.payload, loser.symbol, opts))).toBe(true)
+    expect(Result.isSuccess(makeJevTradingSignalRequest(probe.observation.payload, requested[0]!.symbol, opts))).toBe(
+      true,
     )
+    const target = Result.getOrThrow(decideJevEntry(evidence, opts))
     expect(target.selectedSymbols).not.toContain(loser.symbol)
     expect(target.sessionClosedRoundTrips?.some((t) => t.symbol === loser.symbol && BigInt(t.netPnlMicros) < 0n)).toBe(
       true,
@@ -863,22 +786,14 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     })
     const expiresAt = new Date(Date.parse(probe.observedAt) + probe.protocol.inferenceValidityMs).toISOString()
 
-    // With flat positions, excluding the closing fill at occurredAt === observedAt must FAIL CLOSED.
-    expect(
-      Result.isFailure(
-        prepareJevTradingSignalBatch(probe.owned, expiresAt, JevBatchPlanVersion.V8, {
-          sessionFills: exactBoundaryLoss,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        xenonEntryOrdersWithFeatures(probe.owned.verified, {
-          graceMinutes: 2,
-          sessionFills: exactBoundaryLoss,
-        }),
-      ),
-    ).toBe(true)
+    const exact = { sessionFills: exactBoundaryLoss }
+    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(probe.owned, expiresAt, JevBatchPlanVersion.V8, exact))
+    const requested = batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(requested.length).toBeGreaterThan(0)
+    expect(requested.map((c) => c.symbol)).not.toContain(loser.symbol)
+    expect(batch.plan.sessionReentry).toEqual({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: [loser.symbol] })
+    const orders = Result.getOrThrow(xenonEntryOrdersWithFeatures(probe.owned.verified, { graceMinutes: 2, ...exact }))
+    expect(orders.map(({ order }) => order.symbol)).not.toContain(loser.symbol)
 
     // Stale terminal Filled order with filledQuantityAtoms='0' is rejected by both decodeJevPortfolio
     // and directly at xenonEntryOrdersWithFeatures before any Jev request.

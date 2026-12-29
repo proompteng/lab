@@ -43,8 +43,8 @@ import {
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
   pickSessionReentrySourceOptions,
-  resolveCausalSessionClosedRoundTrips,
-  type SessionClosedRoundTrip,
+  resolveCausalSessionReentry,
+  type SessionReentryHistory,
   type SessionReentryFeeModel,
   type SessionReentrySourceOptions,
 } from './session-reentry-policy'
@@ -567,27 +567,27 @@ export const evaluateXenonPlanWithFullBasket = (
   if (Result.isFailure(window)) return Result.fail(window.failure)
   const { open, totalMinutes, minute, originatingMinute } = window.success
   const reentryCutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-  let resolvedClosedRoundTrips: readonly SessionClosedRoundTrip[] = []
+  let history: SessionReentryHistory | undefined
   if (isXenonSessionReentryGateProtocol(protocol)) {
     const accountId = portfolio?.brokerState.account.accountId
-    const resolved = resolveCausalSessionClosedRoundTrips({
+    const resolved = resolveCausalSessionReentry({
       sessionDate,
       ...(accountId === undefined ? {} : { accountId }),
       cutoffAt: reentryCutoffAt,
       cutoffMinute: minute,
       ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
-      ...(portfolio === undefined ? {} : { expectedPositions: portfolio.brokerState.positions }),
       ...(portfolio?.brokerState.orders === undefined ? {} : { brokerOrders: portfolio.brokerState.orders }),
       ...pickSessionReentrySourceOptions(options),
     })
     if (Result.isFailure(resolved)) {
       return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
     }
-    resolvedClosedRoundTrips = resolved.success
+    history = resolved.success
   }
   const admitsReentry = (symbol: string, side: XenonOrderSide): boolean =>
+    history === undefined ||
     evaluateResolvedSessionReentryGate({
-      closedRoundTrips: resolvedClosedRoundTrips,
+      history,
       symbol,
       side,
       evaluatedAt: reentryCutoffAt,
@@ -704,7 +704,7 @@ export const evaluateXenonPlanWithFullBasket = (
   let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
   if (observedRankingEnabled && cutoffNanos !== null) {
     const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-    if (resolvedClosedRoundTrips.length > 0) {
+    if (history !== undefined) {
       eligibleCandidate = (symbol, side) => {
         if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
         return side === undefined || xenonFilledSymbols.includes(symbol) || admitsReentry(symbol, side)
@@ -906,7 +906,7 @@ export const evaluateXenonPlanWithFullBasket = (
     }
   }
 
-  if (resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
+  if (history !== undefined && orders.some((order) => order.action === 'ENTER')) {
     const admitsOrder = (order: XenonPlannedOrder): boolean =>
       order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
     fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)

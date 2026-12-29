@@ -179,7 +179,7 @@ export const observeChartEntry = (
         strategy.definition.decide({
           market: evidence,
           featureFlags,
-          ...pickSessionReentrySourceOptions(context),
+          ...evidence.batchPlan.sessionReentry,
         }),
       )
     }).pipe(
