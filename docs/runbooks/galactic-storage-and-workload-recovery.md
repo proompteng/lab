@@ -4,6 +4,10 @@ Use this runbook when a Talos node, Ceph, the private registry, and many unrelat
 the safe recovery sequence used for the 2026-08-23 Turin NVMe incident. It does not replace the destructive OSD migration
 or recreate procedures in [`rook-ceph-on-talos.md`](rook-ceph-on-talos.md).
 
+For a [planned three-node shutdown and restart](galactic-full-shutdown.md), capture the original
+workload and storage state before stopping writers. For missing MCIO disks see
+[Turin Micron hotplug recovery](../../devices/turin/docs/micron-hotplug.md).
+
 ## Recovery Contract
 
 Restore in this order:

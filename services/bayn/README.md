@@ -536,11 +536,17 @@ warnings retain operation, failure kind, retryability and HTTP status without re
 discards retained history. A retryable snapshot rejection keeps its already verified session for the next quota-paced
 poll. Transport failures, exhausted request or capture deadlines, acquisition failures, permission failures, defects
 and interruption dispose its scoped runtime before settlement. The next poll lazily creates a new dispatcher and
-repeats account and permission verification. A stalled GET header read switches to an isolated connection after five
-seconds. For descending, time-bounded order history, the isolated retry can use the remaining header budget. With
-two configured retries that gives a slow page up to ten more seconds without restarting every cursor after five.
-Open orders and other ordinary reads retain five-second attempts. The original whole-read deadline still covers
-every retry, response body and validation. Every attempt remains quota-accounted.
+repeats account and permission verification. A stalled GET header read switches to an isolated connection after five seconds. For descending,
+time-bounded order history with two configured retries, the intermediate isolated retry is capped at
+eight seconds so a stalled retry poisons that pool and rotates to a fresh isolated connection for a
+third attempt of up to ten seconds inside the 23-second header budget, leaving headroom for body
+decompression and validation inside the 30-second read timeout. Open orders and other ordinary reads
+retain five-second attempts. The original whole-read deadline still covers every retry, response
+body and validation. Every attempt remains quota-accounted. On a fresh capture (without a reused
+predecessor), a `HistoryChanged` mismatch between the initial before/after brackets may perform at
+most one bracket slide when at least eight seconds remain, quota headroom remains above the reserve
+floor, and PostgreSQL confirms the claimed ticket is still unfenced. Cached continuous-generation
+drift and repeated mismatches still fail closed with `HistoryChanged`.
 Defects and interruption retain their original failure semantics.
 
 For transport diagnosis, query `bayn.alpaca.read` spans by `broker.operation`, `broker.read.retry_policy`
