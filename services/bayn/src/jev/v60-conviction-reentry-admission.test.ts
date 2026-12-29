@@ -71,6 +71,7 @@ import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
   reproduceJevTradingSignalBatchEvidence,
+  reproducePreparedJevTradingSignalBatchEvidence,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
@@ -947,6 +948,18 @@ describe('V60 upstream stopped and reentry suppression', () => {
       const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)), { sessionFills })
       expect(batch.calledSymbols).not.toContain(symbol)
       expect(batch.calledSymbols).toContain(planned[1]!.order.symbol)
+      const admitted = batch.plan.sessionReentry
+      expect(admitted).toEqual({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: [symbol] })
+      const resumed = Result.getOrThrow(reproducePreparedJevTradingSignalBatchEvidence(batch.prepared, admitted))
+      expect(resumed.preparedPlan).toBe(batch.prepared.preparedPlan)
+      expect(
+        Result.isFailure(
+          reproducePreparedJevTradingSignalBatchEvidence(batch.prepared, {
+            ...admitted,
+            sessionIncompleteSymbols: [],
+          }),
+        ),
+      ).toBe(true)
       const target = Result.getOrThrow(decideJevEntry(batch.evidence, { sessionFills }))
       expect(target.selectedSymbols).not.toContain(symbol)
       expect(target.selectedSymbols).toHaveLength(1)

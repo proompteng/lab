@@ -1932,7 +1932,14 @@ export const prepareJevTradingSignalBatch = (
     }
     const bindInputs =
       isV60PaperXenonProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
-    preparedBatchInputs.attach(batch, bindInputs ? yield* signalInputsHash(options) : null)
+    // Warm decisions resume from the admitted cut, not the account's entire fill ledger.
+    const admittedInputs = bindInputs
+      ? yield* signalInputsHash({
+          ...batch.plan.sessionReentry,
+          ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        })
+      : null
+    preparedBatchInputs.attach(batch, admittedInputs)
     return Object.freeze(batch)
   })
 
