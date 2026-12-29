@@ -9,7 +9,7 @@ import kotlin.test.assertTrue
 
 class IexSharingTest {
   private val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
-  private val quotes = "AAPL AMZN GOOGL META MSFT NVDA TSLA".split(" ")
+  private val quotes = "AAPL AMZN GOOGL META MSFT NVDA QQQ".split(" ")
   private val trades = listOf("NVDA")
   private val plan = mapOf("bars" to bars, "trades" to trades, "quotes" to quotes)
 

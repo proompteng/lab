@@ -254,7 +254,7 @@ class TestMarketDataAndRecovery(_TestLiveConfigManifestContractBase):
             ),
             (
                 {
-                    "ALPACA_MARKET_DATA_QUOTES_SYMBOLS": "AAPL,AMZN,GOOGL,IWM,META,MSFT,NVDA,TSLA"
+                    "ALPACA_MARKET_DATA_QUOTES_SYMBOLS": "AAPL,AMZN,GOOGL,IWM,META,MSFT,NVDA,QQQ"
                 },
                 "WebSocket quotes",
             ),

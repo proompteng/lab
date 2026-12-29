@@ -111,9 +111,9 @@ class ForwarderConfigTest {
   @Test
   fun `split latest quote and trade lists allow asymmetric WS channels within thirty IEX units`() {
     val symbols = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,NVDA,QQQ,SMH,SNDK,SPY,TSLA,WDC"
-    val streamedQuotes = "AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA"
+    val streamedQuotes = "AAPL,AMZN,GOOGL,META,MSFT,NVDA,QQQ"
     val streamedTrades = "NVDA"
-    val latestQuotes = "AMD,AVGO,COHR,CRDO,INTC,IWM,LITE,MRVL,MU,NFLX,QQQ,SMH,SNDK,SPY,WDC"
+    val latestQuotes = "AMD,AVGO,COHR,CRDO,INTC,IWM,LITE,MRVL,MU,NFLX,SMH,SNDK,SPY,TSLA,WDC"
     val latestTrades = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,QQQ,SMH,SNDK,SPY,TSLA,WDC"
     val base =
       mapOf(
