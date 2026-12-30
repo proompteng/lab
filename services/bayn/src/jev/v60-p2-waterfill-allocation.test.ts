@@ -1118,4 +1118,23 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     expect(intc.econ.conservativeStopLossMicros + msft.econ.conservativeStopLossMicros).toBeLessThanOrEqual(riskCap)
     expect(intc.econ.requiredBuyingPowerMicros + msft.econ.requiredBuyingPowerMicros).toBeLessThanOrEqual(bpCap)
   })
+
+  test('water-filled full fill on leg 1 does NOT double-shrink leg 2 or leg 3 below remaining joint budget', async () => {
+    // 3 equal LONG legs @ $100, 150bp stop (~$1.70/sh), 400bp session cap ($3,720).
+    // Leg 1 fills completely at its water-filled share count (~728 sh, NOT 1,077 standalone).
+    // Legs 2 and 3 must NOT be double-shrunk to 728/1077 (~67%) of standalone: together all 3
+    // must utilize >95% of the 400bp session risk budget!
+    const executed = await executeP2Sequential({
+      minute: 180,
+      shortAllowed: false,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' || s === 'MSFT' ? 95 : s === 'QQQ' ? 40 : 10),
+      volumeFor: () => 50_000,
+    })
+    expect(executed).toHaveLength(3)
+    const totalRemainingRisk = executed.reduce((sum, l) => sum + (l.stopLossMicros - l.entryFeeMicros), 0n)
+    const sessionRiskCap = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n
+    expect(totalRemainingRisk).toBeLessThanOrEqual(sessionRiskCap)
+    expect(totalRemainingRisk).toBeGreaterThan((sessionRiskCap * 95n) / 100n)
+  }, 20_000)
 })
