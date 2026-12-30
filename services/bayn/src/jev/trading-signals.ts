@@ -32,7 +32,7 @@ import { priceXenonEntry } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { tapeContextForCandidate } from './xenon-tape-context'
-import { marketContextForCandidate } from './xenon-market-context'
+import { marketContextForCandidate, observedEquityMacroContext } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
   observedMarketForCandidate,
@@ -324,20 +324,28 @@ const indexedEquityMacroContext = (snapshot: StrategyMarketSnapshot, index: Snap
   if (index[key] !== undefined) return index[key]
   const computed = Result.gen(function* () {
     const spy = indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? []
-    const causal = observed
-      ? spy.filter((bar) => {
-          const event = observedIexTime(bar, 'SPY', index)
-          return (
-            bar.final &&
-            event !== null &&
-            event % 60_000_000_000n === 0n &&
-            event < millisecondsAsNanos(index.rangeEndMs) &&
-            !index.excludedSymbolSet.has('SPY')
+    if (observed) {
+      const regularSession = isContinuousMarket(snapshot.manifest.calendar)
+        ? undefined
+        : regularEquitySessions(snapshot.manifest.calendar).find(
+            (entry) => entry.date === snapshot.manifest.sessionDate,
           )
-        })
-      : spy
+      return regularSession === undefined
+        ? Result.getOrThrow(equityMacroContext([], snapshot.manifest.observedAt))
+        : observedEquityMacroContext({
+            bars: spy,
+            source: snapshot.manifest,
+            eligibleSymbols: index.symbols,
+            excludedSymbols: index.excludedSymbolSet,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            rangeEndAt: snapshot.manifest.rangeEndAt,
+            observedAt: snapshot.manifest.observedAt,
+            minimumWatermarkLagMs: snapshot.manifest.minimumWatermarkLagMs,
+          })
+    }
     const spyBars = yield* Result.all(
-      causal.map((bar) =>
+      spy.map((bar) =>
         signalPriceMicros(bar.close, 'SPY close').pipe(
           Result.map((close) => ({
             symbol: bar.symbol,
@@ -1308,6 +1316,7 @@ const indexedXenonRequest = (
               iexLastBarAtMs: latestIexBar.barAtMs,
               iexLastOpenMicros: latestIexBar.openMicros,
               iexLastCloseMicros: latestIexBar.closeMicros,
+              iexLastVolume: latestIexBar.volume,
               webullContext: material.numericalState.webullContext,
               macro: material.numericalState.macro,
             }),
@@ -1365,6 +1374,7 @@ const buildXenonV59CandidateContext = (
     readonly latestIexBar?: {
       readonly eventAt: string
       readonly close: number
+      readonly volume: number
       readonly barAtMs: number
       readonly openMicros: bigint
       readonly closeMicros: bigint
@@ -1463,6 +1473,7 @@ const buildXenonV59CandidateContext = (
         ? {
             eventAt: latestBar.eventAt,
             close: latestBar.close,
+            volume: latestBar.volume,
             barAtMs: openMs + latestMinute * 60_000,
             openMicros: yield* signalPriceMicros(latestBar.open, 'observed open').pipe(
               Result.mapError((cause) => new JevContractError({ message: 'Invalid observed opening price', cause })),
