@@ -354,7 +354,7 @@ export const makeCycleBindingPrograms = (
               Effect.bind('documents', ({ cycle }) =>
                 cycle.bindings.decisionHash === undefined
                   ? Effect.succeed([])
-                  : queries.selectDecisionDocuments(input.cycleId),
+                  : queries.selectDecisionDocuments(input.cycleId, { includeStoreEvidence: false }),
               ),
               Effect.flatMap(({ cycle, documents }) =>
                 liftCycleDecision(
