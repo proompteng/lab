@@ -4727,6 +4727,127 @@ describePostgres('Durable per-account broker observations', () => {
       })
     }))
 
+  test('representation-equivalent activity replay reconciles under original transport_event_id and preserves cut while invalid/poisoned/expired/foreign cuts fail closed', async () =>
+    run(function* (sql, predecessor) {
+      const scenario = yield* runActivityHandoverScenario(sql, predecessor, 'ready-handoff')
+      const session = scenario.successorHeartbeat.session
+      const original: BrokerActivityEvent = { ...activityEvent(2, 2, 'fill', undefined, 102), session }
+      const captureForFill = yield* scenario.deliverActivity(original, 'fill2-orig')
+      expect({ invalidations: scenario.invalidations(), hasCapture: captureForFill !== undefined }).toEqual({
+        invalidations: 1,
+        hasCapture: true,
+      })
+      const filledAt = '2026-11-21T16:00:02.123456789Z'
+      const rawOrder = Result.getOrThrow(
+        decodeOrder(filledOrderResponse(activityRef(102), 'buy', '1', filledAt, '102')),
+      )
+      yield* scenario.completeCapture(captureForFill!, 'fill2-cut', [
+        Result.getOrThrow(normalizeOrderResult(rawOrder, accountId, filledAt)),
+      ])
+      const replayedJson = JSON.stringify(
+        Object.fromEntries(Object.entries(JSON.parse(original.activityJson) as Record<string, unknown>).reverse()),
+      )
+      const replay: BrokerActivityEvent = { ...activityWithJson(original, replayedJson), session }
+      expect(replay.eventId).not.toBe(original.eventId)
+      expect(replay.contentHash).not.toBe(original.contentHash)
+
+      const reconcileDeliveries: Array<{ idempotencyKey: string; parameter: unknown }> = []
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const actObj = (
+        makeBaynBrokerActivities(
+          {
+            controllerKey: session.identityHash,
+            sourceRevision: session.sourceRevision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verify: (candidate) => Result.succeed(candidate as BrokerActivityEvent),
+            cursor: () => runEffect(scenario.successor.readActivityCursor),
+            record: (_signal, ev) => runEffect(scenario.successor.recordActivity(ev, projectBrokerActivity(ev))),
+            completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+            heartbeat: () => Promise.reject(new Error('unexpected heartbeat')),
+          },
+        ) as unknown as { object: { ingest: (ctx: ObjectContext, candidate: unknown) => Promise<{ eventId: string }> } }
+      ).object
+      const ingestReceipt = yield* Effect.promise(() =>
+        actObj.ingest(
+          {
+            key: session.identityHash,
+            request: () => ({ id: 'act-replay-dec30', attemptCompletedSignal: new AbortController().signal }),
+            run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+            genericSend: (delivery: { idempotencyKey: string; parameter: unknown }) =>
+              reconcileDeliveries.push(delivery),
+          } as unknown as ObjectContext,
+          replay,
+        ),
+      )
+      expect(ingestReceipt.eventId).toBe(replay.eventId)
+      expect(reconcileDeliveries).toEqual([
+        expect.objectContaining({
+          idempotencyKey: `broker-activity-reconcile:${original.eventId}`,
+          parameter: { eventId: original.eventId, activityEvent: true },
+        }),
+      ])
+
+      const redundantCapture = yield* scenario.drainReconcile(reconcileDeliveries[0]!.parameter, 'queued-replay')
+      const [obsRow] = yield* sql<{ snapshotHash: string }>`
+        SELECT snapshot_hash AS "snapshotHash" FROM broker_observations WHERE account_id = ${accountId}`
+      expect({
+        redundantCapture,
+        invalidations: scenario.invalidations(),
+        available: yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash),
+        readOk: Result.isSuccess(yield* Effect.result(scenario.successor.readForReconciliation)),
+        foreignAvailable: yield* predecessor.isSnapshotAvailable(obsRow!.snapshotHash),
+      }).toEqual({
+        redundantCapture: undefined,
+        invalidations: 1,
+        available: true,
+        readOk: true,
+        foreignAvailable: false,
+      })
+
+      // Poisoned receipt referencing the original delivery fails closed on replay.
+      yield* sql`INSERT INTO broker_activity_coverage_receipts(
+        account_id,transport_event_id,source_revision,session_id,request_id,received_at,cursor,
+        replay_from_id,replay_until_id,event_count,prefix_hash,range_request_hash,completion_hash,
+        observed_cursor,observed_event_count,observed_prefix_hash,observed_range_request_hash,
+        observed_completion_hash,status,reason
+      ) VALUES (
+        ${accountId},${original.eventId},${session.sourceRevision},${session.sessionId},${session.requestId},
+        ${original.receivedAt}::timestamptz,${original.sourceEventId},'00000000000000000000000000',
+        ${original.sourceEventId},1,${'1'.repeat(64)},${'2'.repeat(64)},${'3'.repeat(64)},
+        ${original.sourceEventId},1,${'1'.repeat(64)},${'2'.repeat(64)},${'3'.repeat(64)},
+        'POISONED','LATE_PUBLICATION'
+      )`
+      expect(yield* scenario.successor.recordActivity(replay, projectBrokerActivity(replay))).toEqual({
+        _tag: 'CoverageConflict',
+        eventId: replay.eventId,
+      })
+
+      // Expired cut and genuinely new post-publish activity both fail closed.
+      const [{ observedAt: originalObservedAt }] = yield* sql<{ observedAt: string }>`
+        SELECT observed_at::text AS "observedAt" FROM broker_observations WHERE account_id = ${accountId}`
+      yield* sql`UPDATE broker_observations SET observed_at = clock_timestamp() - interval '61 seconds'
+        WHERE account_id = ${accountId}`
+      expect(yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash)).toBe(false)
+      yield* sql`UPDATE broker_observations SET observed_at = ${originalObservedAt}::timestamptz
+        WHERE account_id = ${accountId}`
+      expect(yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash)).toBe(true)
+      const newFill: BrokerActivityEvent = { ...activityEvent(3, 3, 'fill', undefined, 103), session }
+      const newCapture = yield* scenario.deliverActivity(newFill, 'new-fill-after-replay')
+      expect({
+        invalidations: scenario.invalidations(),
+        hasCapture: newCapture !== undefined,
+        available: yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash),
+      }).toEqual({
+        invalidations: 2,
+        hasCapture: true,
+        available: false,
+      })
+    }))
+
   test('protection-probe quota reservation propagates through refresh into first-attempt capture without QuotaWait', async () =>
     run(function* (sql, store) {
       yield* store.activate(0)

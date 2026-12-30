@@ -376,7 +376,8 @@ export type BrokerActivityPersistenceResult<A> =
   | { readonly _tag: 'RetiredRevision'; readonly activeSourceRevision: string | null }
 
 export type BrokerActivityRecordResult =
-  | BrokerActivityPersistenceResult<BrokerActivityReceipt>
+  | { readonly _tag: 'Accepted'; readonly receipt: BrokerActivityReceipt; readonly reconcileEventId?: string }
+  | { readonly _tag: 'RetiredRevision'; readonly activeSourceRevision: string | null }
   | { readonly _tag: 'SourceConflict'; readonly eventId: string }
   | { readonly _tag: 'CoverageConflict'; readonly eventId: string }
 

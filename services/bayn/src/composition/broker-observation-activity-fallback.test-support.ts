@@ -75,6 +75,7 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
       const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
       const arrived =
         (s.mode === 'handoff-arrives' && elapsed >= 12_000) ||
+        (s.mode === 'handoff-subsecond' && elapsed >= 10_100) ||
         (s.mode === 'handoff-reconnect' && elapsed >= 27_873) ||
         (s.mode === 'handoff-lost-after-claim' && elapsed >= 17_411)
       const reconnectedMidCapture = s.mode === 'handoff-session-changed' && s.cursorReadsAfterClaim >= 2

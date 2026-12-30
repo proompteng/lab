@@ -84,6 +84,7 @@ const ActivityProjectionRows = Schema.Array(
   Schema.Struct({
     projection: Schema.Literals(['FILL', 'FEE', 'BUST', 'CANONICAL_ONLY', 'DUPLICATE', 'RECONCILE_REQUIRED']),
     sourceEventHash: Schema.String,
+    transportEventId: Schema.String,
     equivalentContent: Schema.Boolean,
   }),
 ).check(Schema.isMaxLength(1))
@@ -181,6 +182,7 @@ export const makeActivityCursorStore = (ctx: BrokerObservationStoreContext) => {
 
   const retainedActivityProjection = (event: BrokerActivityEvent) =>
     sql`SELECT projection.outcome AS projection, original.source_event_hash AS "sourceEventHash",
+        original.transport_event_id AS "transportEventId",
         original.activity_json::jsonb = ${event.activityJson}::jsonb AS "equivalentContent"
       FROM broker_activity_events AS original
       JOIN broker_activity_event_projections AS projection USING (account_id,source_event_id)
@@ -199,10 +201,14 @@ export const makeActivityCursorStore = (ctx: BrokerObservationStoreContext) => {
       Effect.flatMap(Schema.decodeUnknownEffect(ActivityPrefixRows, strictParseOptions)),
     )
 
-  const activityCoveragePoisonedBy = (transportEventId: string) =>
+  const activityCoveragePoisonedBy = (transportEventId: string, retainedTransportEventId?: string) =>
     sql`SELECT EXISTS (
         SELECT 1 FROM broker_activity_coverage_receipts
-        WHERE account_id = ${accountId} AND transport_event_id = ${transportEventId}
+        WHERE account_id = ${accountId}
+          AND (
+            transport_event_id = ${transportEventId}
+            OR (${retainedTransportEventId ?? null}::text IS NOT NULL AND transport_event_id = ${retainedTransportEventId ?? null})
+          )
           AND status = 'POISONED'
       ) AS poisoned`.pipe(
       Effect.flatMap(
@@ -264,10 +270,11 @@ export const makeActivityCursorStore = (ctx: BrokerObservationStoreContext) => {
           if (admission.success._tag === 'Replay') {
             if (retained === undefined)
               return yield* observationUnavailable('Activity replay is missing its retained projection')
-            if (yield* activityCoveragePoisonedBy(event.eventId))
+            if (yield* activityCoveragePoisonedBy(event.eventId, retained.transportEventId))
               return { _tag: 'CoverageConflict', eventId: event.eventId } as const
             return {
               _tag: 'Accepted',
+              reconcileEventId: retained.transportEventId,
               receipt: {
                 accepted: true,
                 eventId: event.eventId,
