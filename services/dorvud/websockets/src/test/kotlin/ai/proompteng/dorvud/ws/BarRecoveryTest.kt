@@ -198,7 +198,7 @@ class BarRecoveryTest {
       assertEquals(listOf(BarRecoveryPublication(sndkCorrected, correction = true)), firstSent)
 
       val second =
-        recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) { _, _ ->
+        recovery.reconcile(scanNow.plusSeconds(30), setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) { _, _ ->
           error("unchanged corrected bar was republished")
         }
       assertEquals(0, second.published)
@@ -206,7 +206,7 @@ class BarRecoveryTest {
 
       val thirdSent = mutableListOf<BarRecoveryPublication>()
       val third =
-        recovery.reconcile(scanNow.plusSeconds(120), setOf("SNDK", "SPY"), { unchanged + sndkRevisedAgain }) { pub, _ -> thirdSent += pub }
+        recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { unchanged + sndkRevisedAgain }) { pub, _ -> thirdSent += pub }
       assertEquals(1, third.published)
       assertEquals(1, third.corrections)
       assertEquals(listOf(BarRecoveryPublication(sndkRevisedAgain, correction = true)), thirdSent)

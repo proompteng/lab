@@ -363,7 +363,7 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
   )?.value
   if (priorFeature === undefined) throw new Error('Missing AAPL feature')
   const freshTicks = (observedAtMs: number, offsetStart: number) => [
-    ...query.symbols.map((symbol, index) => ({
+    ...universe.symbols.map((symbol, index) => ({
       topic: universe.topics.quotes,
       partition: 0,
       offset: String(offsetStart + index),
@@ -391,7 +391,7 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
         },
       }),
     })),
-    ...query.symbols.map((symbol, index) => ({
+    ...universe.symbols.map((symbol, index) => ({
       topic: universe.topics.trades,
       partition: 0,
       offset: String(offsetStart + index),
@@ -557,12 +557,12 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
   }
   const lateQuery = { ...query, observedAt: new Date(lateObservedMs).toISOString() }
   const lateCompletion = streamingFixtureFromRaw(lateRaw, lateQuery).snapshot
-  expect(lateCompletion.manifest.candidateExclusions.map((entry) => entry.symbol)).toEqual(['AAPL'])
+  expect(lateCompletion.manifest.candidateExclusions?.map((entry) => entry.symbol)).toEqual(['AAPL'])
 
   const nextMinuteEndMs = Date.parse(query.rangeEndAt) + 60_000
   const nextMinuteBars = [
     ...lateRaw.bars,
-    ...query.symbols.map((symbol, index) => {
+    ...universe.symbols.map((symbol, index) => {
       const base = lateRaw.bars.findLast((bar) => bar.symbol === symbol) ?? target
       return {
         ...base,
@@ -576,14 +576,14 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
   ]
   const nextMinuteQuotes = raw.quotes.map((quote) => ({
     ...quote,
-    eventAt: new Date(nextMinuteEndMs + 2_000).toISOString(),
-    ingestedAt: new Date(nextMinuteEndMs + 2_000).toISOString(),
+    eventAt: new Date(nextMinuteEndMs + 4_000).toISOString(),
+    ingestedAt: new Date(nextMinuteEndMs + 4_000).toISOString(),
     sourceOffset: String(70_000 + Number(quote.sourceOffset)),
   }))
   const nextMinuteTrades = raw.trades.map((trade) => ({
     ...trade,
-    eventAt: new Date(nextMinuteEndMs + 2_000).toISOString(),
-    ingestedAt: new Date(nextMinuteEndMs + 2_000).toISOString(),
+    eventAt: new Date(nextMinuteEndMs + 4_000).toISOString(),
+    ingestedAt: new Date(nextMinuteEndMs + 4_000).toISOString(),
     sourceOffset: String(80_000 + Number(trade.sourceOffset)),
   }))
   const historicalAccepted = streamingFixtureFromRaw(
