@@ -15,6 +15,7 @@ import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
 
+import { recordedEntryFeatureFlagsToSnapshot } from '../feature-flags'
 import { canonicalJsonEqualV1 } from '../hash'
 import { maximumBrokerObservationAgeMs } from '../broker/alpaca/observed-snapshot'
 import { resolveAlphaRegularSession, noiseAreaBands } from '../strategy/intraday-alpha/signals'
@@ -312,14 +313,28 @@ export const jevBasketExitReason = (
       )
         return undefined
       // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
-      const orders = yield* xenonOrders({
-        snapshot: {
-          manifest: { ...manifest, rangeEndAt },
-          bars: snapshot.bars.filter((bar) => bar.eventAt < rangeEndAt),
+      const orders = yield* xenonOrders(
+        {
+          ...(protocol.schemaVersion !== undefined && isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })
+            ? {
+                protocol: {
+                  schemaVersion: protocol.schemaVersion,
+                  ...(protocol.equityPolicyHash === undefined ? {} : { equityPolicyHash: protocol.equityPolicyHash }),
+                  maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+                },
+              }
+            : {}),
+          snapshot: {
+            manifest: { ...manifest, rangeEndAt },
+            bars: snapshot.bars.filter((bar) => bar.eventAt < rangeEndAt),
+          },
+          portfolio,
+          xenonHistory: portfolio.xenonHistory,
         },
-        portfolio,
-        xenonHistory: portfolio.xenonHistory,
-      })
+        portfolio.entryFeatureFlags === undefined
+          ? undefined
+          : { featureFlags: recordedEntryFeatureFlagsToSnapshot(portfolio.entryFeatureFlags) },
+      )
       return orders.some(
         (order) =>
           order.action === 'EXIT' && order.tag === JevExitReason.XenonRebalance && order.symbol === plan.levels.symbol,

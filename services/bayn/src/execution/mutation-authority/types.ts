@@ -150,7 +150,7 @@ export type ExecutionCapitalLimitFailure =
     }
   | {
       readonly _tag: 'ProjectedEntryRiskExceeded'
-      readonly budget: 'open' | 'daily' | 'drawdown'
+      readonly budget: 'order' | 'open' | 'daily' | 'drawdown'
       readonly remainingMicros: string
       readonly projectedMicros: string
     }
@@ -243,6 +243,7 @@ export interface ExecutionCapitalLimitContext {
   readonly regularEquityCloseAt?: string
   readonly riskPolicySchemaVersion?: Policy['schemaVersion']
   readonly committedXenonTripleRisk?: boolean
+  readonly committedShortBidMicros?: bigint
 }
 
 export type PersistedCapitalGrantRefreshFailure =

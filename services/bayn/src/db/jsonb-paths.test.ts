@@ -4,6 +4,7 @@ import * as Statement from 'effect/sql/Statement'
 
 import {
   ClosureDocumentPaths,
+  DecisionDeltaRiskPaths,
   DecisionDocumentPaths,
   FeeDataJsonbPaths,
   InferenceWorkPayloadPaths,
@@ -95,6 +96,7 @@ describe('src/db/jsonb-paths', () => {
 
   test('every catalog entry produces a valid fragment with zero parameters', () => {
     const catalogs = [
+      DecisionDeltaRiskPaths,
       DecisionDocumentPaths,
       ClosureDocumentPaths,
       ObservationPayloadPaths,
