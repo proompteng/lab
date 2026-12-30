@@ -115,6 +115,45 @@ describe('xenon tapeContext', () => {
     })
   })
 
+  test('requires true missing minutes and exact endpoints, not just matching counts', () => {
+    for (const missingMinuteAt of [
+      ['2026-09-04T16:10:00.000Z', '2026-09-04T16:10:00.000Z'],
+      ['2026-09-04T16:11:00.000Z', '2026-09-04T16:10:00.000Z'],
+      ['2026-09-04T16:00:00.000Z'],
+      ['2026-09-04T16:10:00.000000001Z'],
+      [BASE_LAST_BAR_AT],
+      [BASE_WINDOW_END_AT],
+    ]) {
+      const input = makeBaseInput()
+      input.candidate.priceWindow.observedBarCount -= missingMinuteAt.length
+      input.candidate.priceWindow.missingMinuteAt = missingMinuteAt
+      expect(tapeContextForCandidate(input)).toEqual({ ...UNAVAILABLE_ALL, latestPrintVsQuote: 'AT_ASK' })
+    }
+    const shifted = makeBaseInput()
+    shifted.candidate.priceWindow.contextStartAt = '2026-09-04T16:00:00.000Z'
+    expect(tapeContextForCandidate(shifted)).toEqual({ ...UNAVAILABLE_ALL, latestPrintVsQuote: 'AT_ASK' })
+
+    const opening = makeBaseInput()
+    opening.candidate.priceWindow.contextStartAt = '2026-09-04T16:29:00.000Z'
+    opening.candidate.priceWindow.expectedBarCount = 2
+    opening.candidate.priceWindow.observedBarCount = 2
+    expect(tapeContextForCandidate(opening)).toEqual({
+      ...UNAVAILABLE_ALL,
+      recentWindowRangeLocation: 'UPPER_THIRD',
+      latestPrintVsQuote: 'AT_ASK',
+    })
+
+    const sparse = makeBaseInput()
+    sparse.candidate.priceWindow.observedBarCount = 28
+    sparse.candidate.priceWindow.missingMinuteAt = [BASE_WINDOW_START_AT, '2026-09-04T16:26:00.000Z']
+    expect(tapeContextForCandidate(sparse)).toMatchObject({
+      thirtyToFifteenMinutePath: 'UNAVAILABLE',
+      fiveToOneMinutePath: 'UNAVAILABLE',
+      recentWindowRangeLocation: 'UPPER_THIRD',
+      fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
+    })
+  })
+
   test('classifies latest move vs volatility and rejects degenerate or missing bars', () => {
     const cases: readonly [
       number | null,
