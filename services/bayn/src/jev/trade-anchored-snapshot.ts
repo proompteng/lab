@@ -29,15 +29,19 @@ export interface Trailing5sTradeBucketQueryOptions {
 
 const formatBucketTimestamp = (nanos: bigint): string => new Date(Number(nanos / NANOS_PER_MS)).toISOString()
 
+const isUtcTimestampString = (value: unknown): value is string =>
+  typeof value === 'string' && isUtcSourceTimestamp(value)
+
 const resolveSingleSnapshotTrailing5sTradeBucket = (
   snapshot: StrategyMarketSnapshot,
   symbol: string,
   evaluatedAt: string,
   maximumAgeMs: number,
 ): Result.Result<Trailing5sTradeBucket | undefined, JevContractError> => {
+  const snapshotObservedAt = snapshot.manifest?.observedAt
   if (
-    !isUtcSourceTimestamp(snapshot.manifest.observedAt) ||
-    !isUtcSourceTimestamp(evaluatedAt) ||
+    !isUtcTimestampString(snapshotObservedAt) ||
+    !isUtcTimestampString(evaluatedAt) ||
     !Number.isSafeInteger(maximumAgeMs) ||
     maximumAgeMs < 0
   ) {
@@ -45,7 +49,7 @@ const resolveSingleSnapshotTrailing5sTradeBucket = (
   }
 
   const evaluatedAtNanos = intradayInstantNanos(evaluatedAt)
-  const snapshotObservedAtNanos = intradayInstantNanos(snapshot.manifest.observedAt)
+  const snapshotObservedAtNanos = intradayInstantNanos(snapshotObservedAt)
   const cutoffNanos = evaluatedAtNanos < snapshotObservedAtNanos ? evaluatedAtNanos : snapshotObservedAtNanos
   const durationNanos = millisecondsAsNanos(TRAILING_5S_TRADE_BUCKET_DURATION_MS)
   const maximumAgeNanos = millisecondsAsNanos(maximumAgeMs)
@@ -78,7 +82,7 @@ const resolveSingleSnapshotTrailing5sTradeBucket = (
 
   for (const trade of snapshot.trades) {
     if (trade.symbol !== symbol) continue
-    if (!isUtcSourceTimestamp(trade.eventAt) || !isUtcSourceTimestamp(trade.ingestedAt)) continue
+    if (!isUtcTimestampString(trade.eventAt) || !isUtcTimestampString(trade.ingestedAt)) continue
     if (!Number.isFinite(trade.size) || trade.size <= 0) continue
     const eventNanos = intradayInstantNanos(trade.eventAt)
     if (eventNanos < 0n) continue
@@ -146,20 +150,22 @@ export const trailing5sTradeBucketForSymbol = (
   symbol: string,
   options?: Trailing5sTradeBucketQueryOptions,
 ): Result.Result<Trailing5sTradeBucket | undefined, JevContractError> => {
-  const evaluatedAt = options?.evaluatedAt ?? snapshot.manifest.observedAt
+  const evaluatedAt = options?.evaluatedAt ?? snapshot.manifest?.observedAt
   const maximumAgeMs = options?.maximumAgeMs ?? TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS
-  if (!isUtcSourceTimestamp(evaluatedAt) || !Number.isSafeInteger(maximumAgeMs) || maximumAgeMs < 0) {
+  if (!isUtcTimestampString(evaluatedAt) || !Number.isSafeInteger(maximumAgeMs) || maximumAgeMs < 0) {
     return Result.succeed(undefined)
   }
   const currentSnapshot = options?.currentSnapshot
   if (currentSnapshot !== undefined) {
     const currentResult = resolveSingleSnapshotTrailing5sTradeBucket(currentSnapshot, symbol, evaluatedAt, maximumAgeMs)
     if (Result.isFailure(currentResult) || currentResult.success !== undefined) return currentResult
+    const currentObservedAt = currentSnapshot.manifest?.observedAt
+    const snapshotObservedAt = snapshot.manifest?.observedAt
     if (
       hasEvaluatedTrailing5sTradeBucketForSnapshot(currentSnapshot, symbol) &&
-      isUtcSourceTimestamp(currentSnapshot.manifest.observedAt) &&
-      isUtcSourceTimestamp(snapshot.manifest.observedAt) &&
-      intradayInstantNanos(currentSnapshot.manifest.observedAt) >= intradayInstantNanos(snapshot.manifest.observedAt)
+      isUtcTimestampString(currentObservedAt) &&
+      isUtcTimestampString(snapshotObservedAt) &&
+      intradayInstantNanos(currentObservedAt) >= intradayInstantNanos(snapshotObservedAt)
     ) {
       return Result.succeed(undefined)
     }

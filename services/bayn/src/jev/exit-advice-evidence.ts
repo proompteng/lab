@@ -2,17 +2,14 @@ import { Result, Schema } from 'effect'
 
 import { TechnicalReadiness } from '../market-data/features/technical-contract'
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
-import { compareIntradayInstants, intradayAgeNanos } from '../market-data/intraday/time'
-import {
-  hftOfiBucketsForSnapshot,
-  trailing5sTradeBucketsForSnapshot,
-  type StrategyMarketSnapshot,
-} from '../market-data/streaming/snapshot'
+import { intradayAgeNanos } from '../market-data/intraday/time'
+import { hftOfiBucketsForSnapshot, type StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
-import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { utcInstantFromEpochMillis } from '../time'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
+import { TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS } from './trade-anchored-entry'
+import { trailing5sTradeBucketForSymbol } from './trade-anchored-snapshot'
 import { formatWebullEntryContext, indexWebullEntryBars, type WebullEntryContext } from './webull-entry-context'
 import {
   BenchmarkSessionVwapDirectionSchema,
@@ -734,68 +731,26 @@ interface ValidatedTrailingTradeRange {
 
 const readTrailing5sTradeRange = (input: {
   readonly contextSnapshot: StrategyMarketSnapshot
+  readonly currentSnapshot?: StrategyMarketSnapshot | undefined
   readonly snapshotNotLookahead: boolean
   readonly symbol: string
   readonly observedAt: string
-  readonly observedMs: number
 }): ValidatedTrailingTradeRange | null => {
-  const { contextSnapshot, snapshotNotLookahead, symbol, observedAt, observedMs } = input
-  if (snapshotNotLookahead) {
-    const preCompactedMap = trailing5sTradeBucketsForSnapshot(contextSnapshot)
-    if (preCompactedMap !== undefined) {
-      const bucket = preCompactedMap[symbol]
-      if (bucket === undefined) return null
-      if (!Number.isSafeInteger(bucket.tradeCount) || bucket.tradeCount <= 0) return null
-      const high = parsePositiveMicros(bucket.highPriceMicros)
-      const low = parsePositiveMicros(bucket.lowPriceMicros)
-      const close = parsePositiveMicros(bucket.closePriceMicros)
-      if (high === null || low === null || close === null || low > close || close > high) return null
-      return { high, low, close, tradeCount: bucket.tradeCount }
-    }
-  }
-  const trades = contextSnapshot.trades
-  if (!Array.isArray(trades) || trades.length === 0) return null
-  const bucketEndMs = Math.floor(observedMs / 5_000) * 5_000
-  const bucketStartMs = bucketEndMs - 5_000
-  let high = 0n
-  let low = 0n
-  let close = 0n
-  let tradeCount = 0
-  let latestEventAt = ''
-  let latestOffset = -1n
-  for (const trade of trades) {
-    if (trade.symbol !== symbol) continue
-    if (!Number.isFinite(trade.price) || !Number.isFinite(trade.size) || trade.price <= 0 || trade.size <= 0) continue
-    if (intradayAgeNanos(observedAt, trade.ingestedAt) < 0n || intradayAgeNanos(observedAt, trade.eventAt) < 0n) {
-      continue
-    }
-    const ms = Date.parse(trade.eventAt)
-    if (!Number.isFinite(ms) || ms < bucketStartMs || ms >= bucketEndMs) continue
-    const priceResult = priceNumberToMicros(trade.price, `trailing 5s trade for ${symbol}`, 'NEAREST')
-    if (Result.isFailure(priceResult) || priceResult.success <= 0n) continue
-    const price = priceResult.success
-    if (high === 0n || price > high) high = price
-    if (low === 0n || price < low) low = price
-    tradeCount += 1
-    const offset = (() => {
-      try {
-        return BigInt(trade.sourceOffset)
-      } catch {
-        return 0n
-      }
-    })()
-    if (
-      latestEventAt === '' ||
-      compareIntradayInstants(trade.eventAt, latestEventAt) > 0 ||
-      (compareIntradayInstants(trade.eventAt, latestEventAt) === 0 && offset >= latestOffset)
-    ) {
-      latestEventAt = trade.eventAt
-      latestOffset = offset
-      close = price
-    }
-  }
-  if (tradeCount === 0 || high <= 0n || low <= 0n || close <= 0n) return null
-  return { high, low, close, tradeCount }
+  const { contextSnapshot, currentSnapshot, snapshotNotLookahead, symbol, observedAt } = input
+  if (!snapshotNotLookahead) return null
+  const resolved = trailing5sTradeBucketForSymbol(contextSnapshot, symbol, {
+    evaluatedAt: observedAt,
+    maximumAgeMs: TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+    ...(currentSnapshot === undefined ? {} : { currentSnapshot }),
+  })
+  if (Result.isFailure(resolved) || resolved.success === undefined) return null
+  const bucket = resolved.success
+  if (!Number.isSafeInteger(bucket.tradeCount) || bucket.tradeCount <= 0) return null
+  const high = parsePositiveMicros(bucket.highPriceMicros)
+  const low = parsePositiveMicros(bucket.lowPriceMicros)
+  const close = parsePositiveMicros(bucket.closePriceMicros)
+  if (high === null || low === null || close === null || low > close || close > high) return null
+  return { high, low, close, tradeCount: bucket.tradeCount }
 }
 
 const classifyTrailingTrade = (input: {
@@ -881,6 +836,7 @@ export interface JevExitAdviceExtractedEvidence {
 
 export const extractJevExitAdviceMarketEvidence = (input: {
   readonly contextSnapshot: StrategyMarketSnapshot
+  readonly currentSnapshot?: StrategyMarketSnapshot | undefined
   readonly symbol: string
   readonly positionSide: 'LONG' | 'SHORT'
   readonly firstFillMs: number
@@ -899,6 +855,7 @@ export const extractJevExitAdviceMarketEvidence = (input: {
 }): JevExitAdviceExtractedEvidence => {
   const {
     contextSnapshot,
+    currentSnapshot,
     symbol,
     positionSide,
     firstFillMs,
@@ -1111,10 +1068,10 @@ export const extractJevExitAdviceMarketEvidence = (input: {
     ? null
     : readTrailing5sTradeRange({
         contextSnapshot,
+        currentSnapshot,
         snapshotNotLookahead,
         symbol,
         observedAt,
-        observedMs,
       })
   const trailingTrade = classifyTrailingTrade({
     range: trailingRange,
