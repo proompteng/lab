@@ -1,6 +1,7 @@
 package ai.proompteng.dorvud.ta.flink
 
 import ai.proompteng.dorvud.platform.Envelope
+import ai.proompteng.dorvud.platform.LATEST_REST_SOURCE
 import ai.proompteng.dorvud.platform.Window
 import ai.proompteng.dorvud.ta.producer.AvroSerde
 import ai.proompteng.dorvud.ta.stream.AlpacaBarPayload
@@ -1508,8 +1509,12 @@ internal class TaSignalsFunction(
   private lateinit var queuedRebuildFrom: ValueState<Instant>
   private lateinit var closedSessionRebuilds: ListState<SignalRebuildState>
   private lateinit var rebuildTimer: ValueState<Long>
+  private lateinit var quoteHistory: MapState<Long, IndexedQuoteState>
+  private lateinit var quoteHistoryBounds: ValueState<QuoteHistoryBounds>
   private lateinit var rejected: Counter
+  private lateinit var rejectedQuotes: Counter
   private val retainedBars = maxOf(61, signalHistoryLimit(config.vwapWindow, config.realizedVolWindow, barDuration))
+  private val quoteRetentionSeconds = quoteHistoryRetentionSeconds(config)
 
   override fun open(openContext: OpenContext) {
     val names = signalStateDescriptorNames(barDuration, timestampAnchor, resetLegacyOneSecondState)
@@ -1528,7 +1533,16 @@ internal class TaSignalsFunction(
     closedSessionRebuilds =
       runtimeContext.getListState(ListStateDescriptor("$namespace-closed-session-rebuilds-v1", SignalRebuildState::class.java))
     rebuildTimer = runtimeContext.getState(ValueStateDescriptor("$namespace-rebuild-timer-v1", Long::class.java))
+    quoteHistory =
+      runtimeContext.getMapState(
+        MapStateDescriptor("$namespace-quote-history-v1", Long::class.javaObjectType, IndexedQuoteState::class.java),
+      )
+    quoteHistoryBounds =
+      runtimeContext.getState(
+        ValueStateDescriptor("$namespace-quote-history-bounds-v1", QuoteHistoryBounds::class.java),
+      )
     rejected = runtimeContext.metricGroup.counter("signal_bar_rejections_total")
+    rejectedQuotes = runtimeContext.metricGroup.counter("signal_quote_rejections_total")
   }
 
   override fun processElement1(
@@ -1544,7 +1558,8 @@ internal class TaSignalsFunction(
       LoggerFactory.getLogger("ta-signals").warn("Rejected indicator bar symbol={} reason={}", value.symbol, error.message)
       return
     }
-    val start = signalBarEndTime(value.payload.t, barDuration, timestampAnchor).minus(barDuration)
+    val barEndTime = signalBarEndTime(value.payload.t, barDuration, timestampAnchor)
+    val start = barEndTime.minus(barDuration)
     val date = start.atZone(ZoneId.of("America/New_York")).toLocalDate().toString()
     val previousDate = sessionDate.value()
     if (previousDate != null && date < previousDate) return
@@ -1575,7 +1590,7 @@ internal class TaSignalsFunction(
     }
     inputRevisions.put(key, SignalInputRevision(value.ingestTs, value.seq))
     if (existing?.envelope?.payload == value.payload) return
-    val canonical = CanonicalSignalBar(value, if (existing == null) quoteState.value() else existing.quote)
+    val canonical = CanonicalSignalBar(value, if (existing == null) lookupQuoteAsOf(barEndTime) else existing.quote)
     canonicalBars.put(key, canonical)
     if (pendingRebuild.value() != null) {
       queuedRebuildFrom.update(minOf(queuedRebuildFrom.value() ?: value.payload.t, value.payload.t))
@@ -1652,14 +1667,103 @@ internal class TaSignalsFunction(
     }
   }
 
+  private fun migrateLegacyQuoteStateIfNeeded() {
+    if (quoteHistoryBounds.value() != null) return
+    val legacy = quoteState.value() ?: return
+    quoteState.clear()
+    if (!isValidExecutableQuote(legacy.payload) || legacy.eventTs != legacy.payload.t) return
+    val legacyEntry =
+      IndexedQuoteState(
+        eventTs = legacy.eventTs,
+        payload = legacy.payload,
+        sourcePriority = 0,
+        seq = Long.MIN_VALUE,
+        ingestTs = Instant.MIN,
+      )
+    val bucketSec = quoteBucketEndSecond(legacyEntry.eventTs)
+    quoteHistory.put(bucketSec, legacyEntry)
+    quoteHistoryBounds.update(QuoteHistoryBounds(bucketSec, bucketSec))
+  }
+
   override fun processElement2(
     value: Envelope<QuotePayload>,
     ctx: Context,
     out: Collector<Envelope<TaSignalsPayload>>,
   ) {
-    val current = quoteState.value()
-    if (quoteStateAccepts(current, value.eventTs)) {
-      quoteState.update(TimedQuoteState(eventTs = value.eventTs, payload = value.payload))
+    if (!isAcceptedQuoteEnvelope(value)) {
+      rejectedQuotes.inc()
+      return
+    }
+    migrateLegacyQuoteStateIfNeeded()
+    val incoming =
+      IndexedQuoteState(
+        eventTs = value.eventTs,
+        payload = value.payload,
+        sourcePriority = quoteSourcePriority(value.source),
+        seq = value.seq,
+        ingestTs = value.ingestTs,
+      )
+    val bucketSec = quoteBucketEndSecond(incoming.eventTs)
+    val bounds = quoteHistoryBounds.value()
+    if (bounds == null) {
+      quoteHistory.put(bucketSec, incoming)
+      quoteHistoryBounds.update(QuoteHistoryBounds(bucketSec, bucketSec))
+      return
+    }
+    val minRetained = saturatingAdd(bounds.maxBucketSec, -quoteRetentionSeconds)
+    if (bucketSec < minRetained) return
+    if (bucketSec > bounds.maxBucketSec) {
+      val cutoff = saturatingAdd(bucketSec, -quoteRetentionSeconds)
+      if (bounds.maxBucketSec < cutoff) {
+        quoteHistory.clear()
+        quoteHistory.put(bucketSec, incoming)
+        quoteHistoryBounds.update(QuoteHistoryBounds(bucketSec, bucketSec))
+        return
+      }
+      quoteHistory.put(bucketSec, incoming)
+      var newMin = bounds.minBucketSec
+      while (newMin < cutoff) {
+        quoteHistory.remove(newMin)
+        newMin += 1L
+      }
+      quoteHistoryBounds.update(QuoteHistoryBounds(newMin, bucketSec))
+      return
+    }
+    val existing = quoteHistory.get(bucketSec)
+    if (!quoteHistoryAccepts(existing, incoming)) return
+    quoteHistory.put(bucketSec, incoming)
+    if (bucketSec < bounds.minBucketSec) {
+      quoteHistoryBounds.update(QuoteHistoryBounds(bucketSec, bounds.maxBucketSec))
+    }
+  }
+
+  private fun lookupQuoteAsOf(barEndTime: Instant): TimedQuoteState? {
+    migrateLegacyQuoteStateIfNeeded()
+    val bounds = quoteHistoryBounds.value() ?: return null
+    val targetBucket = quoteBucketEndSecond(barEndTime)
+    val latestBucket = minOf(targetBucket, bounds.maxBucketSec)
+    val earliestBucket =
+      if (config.quoteStaleAfterMs > 0) {
+        val minFreshBucket =
+          runCatching { quoteBucketEndSecond(barEndTime.minusMillis(config.quoteStaleAfterMs)) }
+            .getOrDefault(Long.MIN_VALUE)
+        maxOf(bounds.minBucketSec, minFreshBucket)
+      } else {
+        bounds.minBucketSec
+      }
+    if (latestBucket < earliestBucket) return null
+    var bucket = latestBucket
+    while (true) {
+      val candidate = quoteHistory.get(bucket)
+      if (candidate != null && !candidate.eventTs.isAfter(barEndTime)) {
+        return if (isQuoteFreshForBar(candidate.eventTs, barEndTime, config.quoteStaleAfterMs)) {
+          candidate.toTimedQuoteState()
+        } else {
+          null
+        }
+      }
+      if (bucket == earliestBucket) return null
+      bucket -= 1L
     }
   }
 
@@ -1882,10 +1986,93 @@ internal fun taSignalOutputSource(inputSource: String): String =
     else -> inputSource
   }
 
+internal const val MAX_QUOTE_HISTORY_BUCKETS: Int = 600
+internal const val MIN_QUOTE_HISTORY_LAG_HEADROOM_MS: Long = 120_000L
+private val ACCEPTED_QUOTE_SOURCES: Set<String> = setOf("ws", LATEST_REST_SOURCE)
+
 data class TimedQuoteState(
   val eventTs: Instant,
   val payload: QuotePayload,
 ) : Serializable
+
+internal data class IndexedQuoteState(
+  val eventTs: Instant,
+  val payload: QuotePayload,
+  val sourcePriority: Int,
+  val seq: Long,
+  val ingestTs: Instant,
+) : Serializable {
+  fun toTimedQuoteState(): TimedQuoteState = TimedQuoteState(eventTs = eventTs, payload = payload)
+}
+
+internal data class QuoteHistoryBounds(
+  val minBucketSec: Long,
+  val maxBucketSec: Long,
+) : Serializable
+
+internal fun quoteHistoryRetentionSeconds(config: FlinkTaConfig): Long {
+  val staleMs = config.quoteStaleAfterMs.coerceAtLeast(0L)
+  val lagHeadroomMs =
+    maxOf(
+      MIN_QUOTE_HISTORY_LAG_HEADROOM_MS,
+      saturatingAdd(
+        saturatingAdd(config.maxOutOfOrderMs.coerceAtLeast(0L), config.watermarkIdleTimeoutMs.coerceAtLeast(0L)),
+        15_000L,
+      ),
+    )
+  val totalMs = saturatingAdd(staleMs, lagHeadroomMs)
+  val seconds = (totalMs / 1_000L) + if (totalMs % 1_000L == 0L) 0L else 1L
+  return seconds.coerceIn(1L, (MAX_QUOTE_HISTORY_BUCKETS - 1).toLong())
+}
+
+private fun saturatingAdd(
+  left: Long,
+  right: Long,
+): Long =
+  when {
+    right > 0L && left > Long.MAX_VALUE - right -> Long.MAX_VALUE
+    right < 0L && left < Long.MIN_VALUE - right -> Long.MIN_VALUE
+    else -> left + right
+  }
+
+internal fun quoteBucketEndSecond(ts: Instant): Long = if (ts.nano == 0) ts.epochSecond else Math.addExact(ts.epochSecond, 1L)
+
+internal fun quoteSourcePriority(source: String): Int = if (source.equals("ws", ignoreCase = true)) 2 else 1
+
+internal fun isValidExecutableQuote(payload: QuotePayload): Boolean =
+  payload.bp.isFinite() &&
+    payload.ap.isFinite() &&
+    payload.bs.isFinite() &&
+    payload.`as`.isFinite() &&
+    payload.bp > 0.0 &&
+    payload.ap > 0.0 &&
+    payload.bp <= payload.ap &&
+    payload.bs >= 0.0 &&
+    payload.`as` >= 0.0
+
+internal fun isAcceptedQuoteEnvelope(value: Envelope<QuotePayload>): Boolean =
+  value.isFinal &&
+    value.source.lowercase() in ACCEPTED_QUOTE_SOURCES &&
+    value.eventTs == value.payload.t &&
+    isValidExecutableQuote(value.payload)
+
+internal fun compareQuoteOrder(
+  left: IndexedQuoteState,
+  right: IndexedQuoteState,
+): Int =
+  compareValues(left.eventTs, right.eventTs).takeIf { it != 0 }
+    ?: compareValues(left.sourcePriority, right.sourcePriority).takeIf { it != 0 }
+    ?: compareValues(left.seq, right.seq).takeIf { it != 0 }
+    ?: compareValues(left.ingestTs, right.ingestTs).takeIf { it != 0 }
+    ?: left.payload.bp.compareTo(right.payload.bp).takeIf { it != 0 }
+    ?: left.payload.ap.compareTo(right.payload.ap).takeIf { it != 0 }
+    ?: left.payload.bs.compareTo(right.payload.bs).takeIf { it != 0 }
+    ?: left.payload.`as`.compareTo(right.payload.`as`)
+
+internal fun quoteHistoryAccepts(
+  current: IndexedQuoteState?,
+  incoming: IndexedQuoteState,
+): Boolean = current == null || compareQuoteOrder(incoming, current) > 0
 
 internal fun quoteStateAccepts(
   current: TimedQuoteState?,
@@ -1897,7 +2084,10 @@ internal fun freshQuotePayloadForBar(
   barTs: Instant,
   quoteStaleAfterMs: Long,
 ): QuotePayload? =
-  if (quote != null && isQuoteFreshForBar(quote.eventTs, barTs, quoteStaleAfterMs)) {
+  if (quote != null &&
+    isValidExecutableQuote(quote.payload) &&
+    isQuoteFreshForBar(quote.eventTs, barTs, quoteStaleAfterMs)
+  ) {
     quote.payload
   } else {
     null
@@ -1910,7 +2100,7 @@ internal fun isQuoteFreshForBar(
 ): Boolean {
   if (quoteTs.isAfter(barTs)) return false
   if (quoteStaleAfterMs <= 0) return true
-  return Duration.between(quoteTs, barTs).toMillis() <= quoteStaleAfterMs
+  return Duration.between(quoteTs, barTs) <= Duration.ofMillis(quoteStaleAfterMs)
 }
 
 data class SessionAccumulatorState(
