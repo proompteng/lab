@@ -212,6 +212,75 @@ export const conservativeXenonEntryEconomics = (input: {
     return result
   })
 
+/** Finds the maximal whole-share quantity fitting per-order exposure and conservative stop-limit risk caps. */
+export const maxExecutableV60PerOrderShares = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly symbol: string
+  readonly side: XenonPlannedEnterOrder['side']
+  readonly feeAt: string
+  readonly entryPriceMicros: bigint
+  readonly exposurePriceMicros: bigint
+  readonly stopLimitPriceMicros: bigint
+  readonly upperShares: bigint
+  readonly maxSymbolExposureMicros: bigint
+  readonly perOrderRiskBudgetMicros: bigint
+}) =>
+  Result.gen(function* () {
+    const perSharePriceRisk =
+      input.side === 'SHORT'
+        ? input.stopLimitPriceMicros - input.entryPriceMicros
+        : input.entryPriceMicros - input.stopLimitPriceMicros
+    if (
+      input.upperShares <= 0n ||
+      input.exposurePriceMicros <= 0n ||
+      input.maxSymbolExposureMicros <= 0n ||
+      input.perOrderRiskBudgetMicros <= 0n ||
+      perSharePriceRisk <= 0n
+    ) {
+      return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
+    }
+    let upper = input.upperShares
+    const maxExposureShares = input.maxSymbolExposureMicros / input.exposurePriceMicros
+    if (maxExposureShares < upper) upper = maxExposureShares
+    const maxRiskShares = input.perOrderRiskBudgetMicros / perSharePriceRisk
+    if (maxRiskShares < upper) upper = maxRiskShares
+    if (upper <= 0n) {
+      return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
+    }
+    const evalAt = (shares: bigint) =>
+      conservativeXenonEntryEconomics({
+        protocol: input.protocol,
+        symbol: input.symbol,
+        side: input.side,
+        feeAt: input.feeAt,
+        entryPriceMicros: input.entryPriceMicros,
+        exposurePriceMicros: input.exposurePriceMicros,
+        stopLimitPriceMicros: input.stopLimitPriceMicros,
+        shares,
+      })
+    const fits = (econ: ConservativeXenonEntryEconomics): boolean =>
+      econ.conservativeStopLossMicros <= input.perOrderRiskBudgetMicros &&
+      econ.exposureNotionalMicros <= input.maxSymbolExposureMicros
+    const upperEcon = yield* evalAt(upper)
+    if (fits(upperEcon)) return { shares: upper, econ: upperEcon }
+    let low = 0n
+    let high = upper - 1n
+    let bestShares = 0n
+    let bestEcon: ConservativeXenonEntryEconomics | undefined
+    while (low < high) {
+      const mid = (low + high + 1n) / 2n
+      const econ = yield* evalAt(mid)
+      if (fits(econ)) {
+        low = mid
+        bestShares = mid
+        bestEcon = econ
+      } else {
+        high = mid - 1n
+      }
+    }
+    return { shares: bestShares, econ: bestEcon }
+  })
+
 export const evaluateXenonGraceAntiChaseGuard = (input: {
   readonly side: XenonPlannedEnterOrder['side']
   readonly minute: number
@@ -714,11 +783,7 @@ export const fundXenonEntry = (
             return { shares: bestShares, econ: bestEcon }
           })
 
-        const perOrderMaxExposureShares = effectiveMaxSymbolMicros / exposurePriceMicros
         let perOrderUpperShares = requestedShares < maxSymbolWeightShares ? requestedShares : maxSymbolWeightShares
-        if (perOrderMaxExposureShares < perOrderUpperShares) perOrderUpperShares = perOrderMaxExposureShares
-        const perOrderRiskUpperShares = perOrderRiskBudgetMicros / perSharePriceRisk
-        if (perOrderRiskUpperShares < perOrderUpperShares) perOrderUpperShares = perOrderRiskUpperShares
         if (short && order.tag.startsWith('P2_MID')) {
           let shortLiquidityMaxShares: bigint
           if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
@@ -734,12 +799,18 @@ export const fundXenonEntry = (
           }
           if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
         }
-        const perOrderFit = yield* maxSharesMatching(
-          perOrderUpperShares,
-          (econ) =>
-            econ.conservativeStopLossMicros <= perOrderRiskBudgetMicros &&
-            econ.exposureNotionalMicros <= effectiveMaxSymbolMicros,
-        )
+        const perOrderFit = yield* maxExecutableV60PerOrderShares({
+          protocol,
+          symbol,
+          side,
+          feeAt: rangeEndAt,
+          entryPriceMicros: entry,
+          exposurePriceMicros,
+          stopLimitPriceMicros,
+          upperShares: perOrderUpperShares,
+          maxSymbolExposureMicros: effectiveMaxSymbolMicros,
+          perOrderRiskBudgetMicros,
+        })
         if (perOrderFit.shares <= 0n || perOrderFit.econ === undefined || !meetsMinima(perOrderFit.econ)) return null
         perOrderMaxShares = perOrderFit.shares
 
