@@ -15,14 +15,15 @@ import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
 import { MarketContextSchema, verifyXenonMarketContextAgainstEvidence } from './xenon-market-context'
-import { TapeContextSchema } from './xenon-tape-context'
+import { TapeContextSchema, TapeContextV2Schema, XenonTapeContextAnySchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
-import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonTapeContextV2, usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import {
   v59XenonJevPolicyHash,
+  v60TapeV2XenonJevPolicyHash,
   v60XenonJevPolicyHash,
   V59_XENON_ORDER_TAGS,
   type XenonFeatureInputs,
@@ -53,7 +54,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
     marketContext: Schema.optionalKey(MarketContextSchema),
-    tapeContext: Schema.optionalKey(TapeContextSchema),
+    tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
@@ -106,9 +107,13 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
       )
     }
-    const questionSet: XenonQuestionSetVersion = isJevProtocolV60(input.protocol) ? 'v60' : 'v59'
+    const questionSet: XenonQuestionSetVersion = usesXenonTapeContextV2(input.protocol)
+      ? 'v60_tape_v2'
+      : isJevProtocolV60(input.protocol)
+        ? 'v60'
+        : 'v59'
     if (
-      questionSet === 'v60' &&
+      (questionSet === 'v60' || questionSet === 'v60_tape_v2') &&
       !('equityPolicyHash' in input.protocol && usesReconciledXenonBaskets(input.protocol))
     ) {
       return yield* Result.fail(
@@ -123,6 +128,17 @@ const extractXenonChartParameters = (
         (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
       ),
     )
+    if (context.featureInputs.tapeContext !== undefined) {
+      const compatible =
+        questionSet === 'v60_tape_v2'
+          ? Schema.is(TapeContextV2Schema)(context.featureInputs.tapeContext)
+          : Schema.is(TapeContextSchema)(context.featureInputs.tapeContext)
+      if (!compatible) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Xenon ${questionSet} rejects incompatible tapeContext schema version` }),
+        )
+      }
+    }
     if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
@@ -371,9 +387,19 @@ export const buildV59XenonJevRequestFromEntryInput = (
       pngHash: rendered.pngHash,
       questionSet,
     })
-    const policyHash = questionSet === 'v60' ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
+    const policyHash =
+      questionSet === 'v60_tape_v2'
+        ? v60TapeV2XenonJevPolicyHash
+        : questionSet === 'v60'
+          ? v60XenonJevPolicyHash
+          : v59XenonJevPolicyHash
     const chartHash = yield* canonicalHashV1Result({
-      schemaVersion: questionSet === 'v60' ? 'bayn.xenon-v60-chart-binding.v1' : 'bayn.xenon-v59-chart-binding.v1',
+      schemaVersion:
+        questionSet === 'v60_tape_v2'
+          ? 'bayn.xenon-v60-tape-v2-chart-binding.v1'
+          : questionSet === 'v60'
+            ? 'bayn.xenon-v60-chart-binding.v1'
+            : 'bayn.xenon-v59-chart-binding.v1',
       pngHash: rendered.pngHash,
       policyHash,
       assetKey: prepared.assetKey,

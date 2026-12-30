@@ -47,6 +47,7 @@ export {
   XENON_QUESTION_SET_VERSIONS,
   XENON_V60_EVIDENCE_MODES,
   XENON_V60_QUESTION_SET_SCHEMA_VERSION,
+  XENON_V60_TAPE_V2_QUESTION_SET_SCHEMA_VERSION,
   V59ChoiceCriterionSchema,
   V59ImageAssetSchema,
   V59ScoreCriterionSchema,
@@ -57,6 +58,7 @@ export {
   V59XenonQuestionSchema,
   XenonQuestionSetVersionSchema,
   buildV59XenonJevRequest,
+  buildV60TapeV2XenonQuestions,
   buildV60XenonQuestions,
   decodeV59JevResponse,
   evaluateV59ChoiceOrderInvariance,
@@ -64,6 +66,8 @@ export {
   resolveXenonQuestionSetVersion,
   resolveXenonV60EvidenceMode,
   reverseV59ChoiceOptions,
+  v60TapeV2XenonJevPolicyHash,
+  v60TapeV2XenonQuestionSetFingerprint,
   v60XenonQuestionSetFingerprint,
   v60XenonJevPolicyHash,
   type PreparedV59XenonJevRequest,
@@ -94,3 +98,4 @@ export {
 } from './v59-xenon-filter'
 
 export { PeerContextSchema, type XenonPeerContext } from './xenon-peer-context'
+export { TapeContextV2Schema, type XenonTapeContextV2 } from './xenon-tape-context'

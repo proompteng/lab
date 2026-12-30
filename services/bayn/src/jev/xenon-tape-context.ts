@@ -4,13 +4,118 @@ import {
   RANGE_LOCATION_LITERALS,
   VOLUME_RATIO_LITERALS,
   classifyPriceRangeLocation,
+  classifyVolumeRatio,
   classifyVolumeRatioValue,
   parseUtcNanos,
 } from './xenon-observed-market'
 
 export const TAPE_CONTEXT_MAX_BYTES = 500
+export const XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION = 'bayn.xenon-tape-context.v2' as const
 
 const MINUTE_NANOS = 60_000_000_000n
+const MS_NANOS = 1_000_000n
+
+export const DirectionalWindowPathSchema = Schema.Literals([
+  'FAVORABLE_FOLLOW_THROUGH',
+  'FAVORABLE_PULLBACK',
+  'FAVORABLE_STALLED',
+  'FAVORABLE_REVERSED_ADVERSE',
+  'ADVERSE_FOLLOW_THROUGH',
+  'ADVERSE_PULLBACK',
+  'ADVERSE_STALLED',
+  'ADVERSE_REVERSED_FAVORABLE',
+  'FLAT_TO_FAVORABLE',
+  'FLAT_TO_ADVERSE',
+  'FLAT',
+  'UNAVAILABLE',
+])
+
+export const LatestPrintVsQuoteV2Schema = Schema.Literals([
+  'ABOVE_ASK',
+  'AT_ASK',
+  'INSIDE_SPREAD',
+  'AT_BID',
+  'AT_LOCKED_QUOTE',
+  'BELOW_BID',
+  'PRINT_ABOVE_EARLIER_QUOTE',
+  'PRINT_BELOW_EARLIER_QUOTE',
+  'QUOTE_ABOVE_PRIOR_PRINT',
+  'QUOTE_BELOW_PRIOR_PRINT',
+  'PRIOR_PRINT_IN_LATER_QUOTE',
+  'UNAVAILABLE',
+])
+
+export const TapeContextV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal(XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION),
+  thirtyToFifteenMinutePath: DirectionalWindowPathSchema,
+  fiveToOneMinutePath: DirectionalWindowPathSchema,
+  latestOneMinuteMoveVsVolatility: Schema.Literals([
+    'FLAT',
+    'WITHIN_VOLATILITY',
+    'ELEVATED_VS_VOLATILITY',
+    'OUTSIZED_VS_VOLATILITY',
+    'UNAVAILABLE',
+  ]),
+  recentWindowRangeLocation: Schema.Literals([...RANGE_LOCATION_LITERALS, 'UNAVAILABLE']),
+  fifteenMinuteVsPriorShareVolume: Schema.Literals([...VOLUME_RATIO_LITERALS, 'UNAVAILABLE']),
+  latestPrintVsQuote: LatestPrintVsQuoteV2Schema,
+})
+
+export type XenonTapeContextV2 = typeof TapeContextV2Schema.Type
+
+export const UNAVAILABLE_TAPE_CONTEXT_V2: XenonTapeContextV2 = Object.freeze({
+  schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+  thirtyToFifteenMinutePath: 'UNAVAILABLE',
+  fiveToOneMinutePath: 'UNAVAILABLE',
+  latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
+  recentWindowRangeLocation: 'UNAVAILABLE',
+  fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
+  latestPrintVsQuote: 'UNAVAILABLE',
+})
+
+export interface TapeContextV2Bar {
+  readonly symbol: string
+  readonly eventAt: string
+  readonly ingestedAt: string
+  readonly marketSession: string
+  readonly final: boolean
+  readonly open: number
+  readonly high: number
+  readonly low: number
+  readonly close: number
+  readonly volume: number
+}
+
+export interface TapeContextV2Quote {
+  readonly symbol?: string
+  readonly bidPrice: number
+  readonly askPrice: number
+  readonly bidSize: number
+  readonly askSize: number
+  readonly eventAt: string
+  readonly ingestedAt?: string
+}
+
+export interface TapeContextV2Trade {
+  readonly symbol?: string
+  readonly price: number
+  readonly size: number
+  readonly eventAt: string
+  readonly ingestedAt?: string
+}
+
+export interface TapeContextV2Input {
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly observedAt: string
+  readonly sessionOpenAt: string
+  readonly windowEndAt: string
+  readonly maximumQuoteAgeMs: number
+  readonly bars: readonly TapeContextV2Bar[]
+  readonly quote: TapeContextV2Quote | undefined
+  readonly latestTrade: TapeContextV2Trade | undefined
+  readonly excluded?: boolean
+}
 
 export const ExactWindowPathSchema = Schema.Literals([
   'UP_FOLLOW_THROUGH',
@@ -49,6 +154,9 @@ export const TapeContextSchema = Schema.Struct({
 })
 
 export type XenonTapeContext = typeof TapeContextSchema.Type
+
+export const XenonTapeContextAnySchema = Schema.Union([TapeContextSchema, TapeContextV2Schema])
+export type XenonTapeContextAny = typeof XenonTapeContextAnySchema.Type
 
 export const UNAVAILABLE_TAPE_CONTEXT: XenonTapeContext = Object.freeze({
   thirtyToFifteenMinutePath: 'UNAVAILABLE',
@@ -266,6 +374,268 @@ export const tapeContextForCandidate = (input: {
       expectedBarCount,
       finiteNumber(priceWindow['totalVolume']),
     ),
+    latestPrintVsQuote,
+  }
+}
+
+const isValidTimestampedQuote = (
+  quote: TapeContextV2Quote | undefined,
+  symbol: string,
+  observedNanos: bigint,
+  maxAgeNanos: bigint,
+): { readonly quote: TapeContextV2Quote; readonly eventNanos: bigint } | null => {
+  if (quote === undefined) return null
+  if (quote.symbol !== undefined && quote.symbol !== symbol) return null
+  if (
+    !Number.isFinite(quote.bidPrice) ||
+    !Number.isFinite(quote.askPrice) ||
+    !Number.isFinite(quote.bidSize) ||
+    !Number.isFinite(quote.askSize) ||
+    quote.bidPrice <= 0 ||
+    quote.askPrice < quote.bidPrice ||
+    quote.bidSize <= 0 ||
+    quote.askSize <= 0
+  ) {
+    return null
+  }
+  const eventNanos = parseUtcNanos(quote.eventAt)
+  if (eventNanos === null || eventNanos > observedNanos || observedNanos - eventNanos > maxAgeNanos) {
+    return null
+  }
+  if (quote.ingestedAt !== undefined) {
+    const ingestedNanos = parseUtcNanos(quote.ingestedAt)
+    if (ingestedNanos === null || ingestedNanos > observedNanos) return null
+  }
+  return { quote, eventNanos }
+}
+
+const isValidTimestampedTrade = (
+  trade: TapeContextV2Trade | undefined,
+  symbol: string,
+  observedNanos: bigint,
+  maxAgeNanos: bigint,
+): { readonly trade: TapeContextV2Trade; readonly eventNanos: bigint } | null => {
+  if (trade === undefined) return null
+  if (trade.symbol !== undefined && trade.symbol !== symbol) return null
+  if (!Number.isFinite(trade.price) || !Number.isFinite(trade.size) || trade.price <= 0 || trade.size <= 0) {
+    return null
+  }
+  const eventNanos = parseUtcNanos(trade.eventAt)
+  if (eventNanos === null || eventNanos > observedNanos || observedNanos - eventNanos > maxAgeNanos) {
+    return null
+  }
+  if (trade.ingestedAt !== undefined) {
+    const ingestedNanos = parseUtcNanos(trade.ingestedAt)
+    if (ingestedNanos === null || ingestedNanos > observedNanos) return null
+  }
+  return { trade, eventNanos }
+}
+
+const classifyLatestPrintVsQuoteV2 = (
+  input: TapeContextV2Input,
+  observedNanos: bigint,
+  maxAgeNanos: bigint,
+): XenonTapeContextV2['latestPrintVsQuote'] => {
+  const validQuote = isValidTimestampedQuote(input.quote, input.symbol, observedNanos, maxAgeNanos)
+  const validTrade = isValidTimestampedTrade(input.latestTrade, input.symbol, observedNanos, maxAgeNanos)
+  if (validQuote === null || validTrade === null) return 'UNAVAILABLE'
+  const { bidPrice, askPrice } = validQuote.quote
+  const { price } = validTrade.trade
+  if (validTrade.eventNanos < validQuote.eventNanos) {
+    if (price > askPrice) return 'QUOTE_BELOW_PRIOR_PRINT'
+    if (price < bidPrice) return 'QUOTE_ABOVE_PRIOR_PRINT'
+    return 'PRIOR_PRINT_IN_LATER_QUOTE'
+  }
+  if (validTrade.eventNanos > validQuote.eventNanos) {
+    if (price > askPrice) return 'PRINT_ABOVE_EARLIER_QUOTE'
+    if (price < bidPrice) return 'PRINT_BELOW_EARLIER_QUOTE'
+    if (bidPrice === askPrice) return 'AT_LOCKED_QUOTE'
+    if (price === askPrice) return 'AT_ASK'
+    if (price === bidPrice) return 'AT_BID'
+    return 'INSIDE_SPREAD'
+  }
+  if (price > askPrice) return 'ABOVE_ASK'
+  if (price < bidPrice) return 'BELOW_BID'
+  if (bidPrice === askPrice) return 'AT_LOCKED_QUOTE'
+  if (price === askPrice) return 'AT_ASK'
+  if (price === bidPrice) return 'AT_BID'
+  return 'INSIDE_SPREAD'
+}
+
+const isValidBarOhlcv = (bar: TapeContextV2Bar): boolean =>
+  Number.isFinite(bar.open) &&
+  Number.isFinite(bar.high) &&
+  Number.isFinite(bar.low) &&
+  Number.isFinite(bar.close) &&
+  Number.isFinite(bar.volume) &&
+  bar.open > 0 &&
+  bar.low > 0 &&
+  bar.close > 0 &&
+  bar.high >= bar.low &&
+  bar.high >= bar.open &&
+  bar.high >= bar.close &&
+  bar.low <= bar.open &&
+  bar.low <= bar.close &&
+  bar.volume >= 0
+
+const hasContiguousBars = (
+  byMinutesAgo: ReadonlyMap<number, TapeContextV2Bar>,
+  start: number,
+  end: number,
+): boolean => {
+  for (let m = start; m <= end; m += 1) {
+    if (!byMinutesAgo.has(m)) return false
+  }
+  return true
+}
+
+const classifyDisjointDirectionalPath = (
+  byMinutesAgo: ReadonlyMap<number, TapeContextV2Bar>,
+  outerMinutes: number,
+  innerMinutes: number,
+  side: 'LONG' | 'SHORT',
+): typeof DirectionalWindowPathSchema.Type => {
+  if (!hasContiguousBars(byMinutesAgo, 1, outerMinutes)) return 'UNAVAILABLE'
+  const outerBar = byMinutesAgo.get(outerMinutes)
+  const splitBar = byMinutesAgo.get(innerMinutes + 1)
+  const latestBar = byMinutesAgo.get(1)
+  if (outerBar === undefined || splitBar === undefined || latestBar === undefined) return 'UNAVAILABLE'
+  const dir = side === 'LONG' ? 1 : -1
+  const priorDir = dir * (splitBar.close - outerBar.open)
+  const recentDir = dir * (latestBar.close - splitBar.close)
+  const netDir = dir * (latestBar.close - outerBar.open)
+  if (priorDir > 0) {
+    if (recentDir > 0) return 'FAVORABLE_FOLLOW_THROUGH'
+    if (recentDir === 0) return 'FAVORABLE_STALLED'
+    return netDir > 0 ? 'FAVORABLE_PULLBACK' : 'FAVORABLE_REVERSED_ADVERSE'
+  }
+  if (priorDir < 0) {
+    if (recentDir < 0) return 'ADVERSE_FOLLOW_THROUGH'
+    if (recentDir === 0) return 'ADVERSE_STALLED'
+    return netDir < 0 ? 'ADVERSE_PULLBACK' : 'ADVERSE_REVERSED_FAVORABLE'
+  }
+  if (recentDir > 0) return 'FLAT_TO_FAVORABLE'
+  if (recentDir < 0) return 'FLAT_TO_ADVERSE'
+  return 'FLAT'
+}
+
+const classifyLatestOneMinuteMoveVsRmsVolatility = (
+  byMinutesAgo: ReadonlyMap<number, TapeContextV2Bar>,
+  recentWindowMinutes: number,
+): XenonTapeContextV2['latestOneMinuteMoveVsVolatility'] => {
+  const latestBar = byMinutesAgo.get(1)
+  const priorBar = byMinutesAgo.get(2)
+  if (latestBar === undefined || priorBar === undefined) return 'UNAVAILABLE'
+  let sumSq = 0
+  let pairCount = 0
+  for (let m = 2; m < recentWindowMinutes; m += 1) {
+    const newer = byMinutesAgo.get(m)
+    const older = byMinutesAgo.get(m + 1)
+    if (newer === undefined || older === undefined) continue
+    const ret = Math.log(newer.close / older.close)
+    if (!Number.isFinite(ret)) return 'UNAVAILABLE'
+    sumSq += ret * ret
+    pairCount += 1
+  }
+  if (pairCount < 2) return 'UNAVAILABLE'
+  const rmsVol = Math.sqrt(sumSq / pairCount)
+  const latestMove = Math.abs(Math.log(latestBar.close / priorBar.close))
+  if (!Number.isFinite(latestMove) || !Number.isFinite(rmsVol)) return 'UNAVAILABLE'
+  if (latestMove === 0 && rmsVol === 0) return 'FLAT'
+  if (latestMove <= rmsVol) return 'WITHIN_VOLATILITY'
+  if (latestMove <= rmsVol * 2) return 'ELEVATED_VS_VOLATILITY'
+  return 'OUTSIZED_VS_VOLATILITY'
+}
+
+/**
+ * Derives direction-normalized, disjoint-leg, temporally ordered tape context (`v2`) directly
+ * from verified final regular-session bars and timestamped quote/trade observations.
+ */
+export const tapeContextV2ForCandidate = (input: TapeContextV2Input): XenonTapeContextV2 => {
+  if (input.excluded === true || !Number.isFinite(input.maximumQuoteAgeMs) || input.maximumQuoteAgeMs < 0) {
+    return UNAVAILABLE_TAPE_CONTEXT_V2
+  }
+  const observedNanos = parseUtcNanos(input.observedAt)
+  if (observedNanos === null) return UNAVAILABLE_TAPE_CONTEXT_V2
+  const maxAgeNanos = Number.isInteger(input.maximumQuoteAgeMs)
+    ? BigInt(input.maximumQuoteAgeMs) * MS_NANOS
+    : BigInt(Math.floor(input.maximumQuoteAgeMs * 1_000_000))
+  const latestPrintVsQuote = classifyLatestPrintVsQuoteV2(input, observedNanos, maxAgeNanos)
+
+  const sessionOpenNanos = parseUtcNanos(input.sessionOpenAt)
+  const windowEndNanos = parseUtcNanos(input.windowEndAt)
+  if (
+    sessionOpenNanos === null ||
+    windowEndNanos === null ||
+    windowEndNanos <= sessionOpenNanos ||
+    windowEndNanos > observedNanos ||
+    (windowEndNanos - sessionOpenNanos) % MINUTE_NANOS !== 0n
+  ) {
+    return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+  }
+  const elapsedMinutes = Number((windowEndNanos - sessionOpenNanos) / MINUTE_NANOS)
+  const recentWindowMinutes = Math.min(30, elapsedMinutes)
+  const recentStartNanos = windowEndNanos - BigInt(recentWindowMinutes) * MINUTE_NANOS
+
+  const byMinutesAgo = new Map<number, TapeContextV2Bar>()
+  for (const bar of input.bars) {
+    if (bar.symbol !== input.symbol) continue
+    const eventNanos = parseUtcNanos(bar.eventAt)
+    if (eventNanos === null) return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+    if (eventNanos < recentStartNanos) continue
+    if (!bar.final || bar.marketSession !== 'regular') {
+      return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+    }
+    const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+    if (ingestedNanos === null || ingestedNanos > observedNanos) {
+      return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+    }
+    if (eventNanos >= windowEndNanos || (windowEndNanos - eventNanos) % MINUTE_NANOS !== 0n) {
+      return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+    }
+    if (!isValidBarOhlcv(bar)) {
+      return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+    }
+    const minutesAgo = Number((windowEndNanos - eventNanos) / MINUTE_NANOS)
+    if (byMinutesAgo.has(minutesAgo)) {
+      return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+    }
+    byMinutesAgo.set(minutesAgo, bar)
+  }
+
+  const latestBar = byMinutesAgo.get(1)
+  if (latestBar === undefined) {
+    return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
+  }
+
+  let recentWindowRangeLocation: XenonTapeContextV2['recentWindowRangeLocation'] = 'UNAVAILABLE'
+  if (hasContiguousBars(byMinutesAgo, 1, recentWindowMinutes)) {
+    let rangeLow = Infinity
+    let rangeHigh = -Infinity
+    for (let m = 1; m <= recentWindowMinutes; m += 1) {
+      const bar = byMinutesAgo.get(m)!
+      if (bar.low < rangeLow) rangeLow = bar.low
+      if (bar.high > rangeHigh) rangeHigh = bar.high
+    }
+    recentWindowRangeLocation = classifyPriceRangeLocation(latestBar.close, rangeLow, rangeHigh)
+  }
+
+  let fifteenMinuteVsPriorShareVolume: XenonTapeContextV2['fifteenMinuteVsPriorShareVolume'] = 'UNAVAILABLE'
+  if (recentWindowMinutes === 30 && hasContiguousBars(byMinutesAgo, 1, 30)) {
+    let recentVolume = 0
+    let priorVolume = 0
+    for (let m = 1; m <= 15; m += 1) recentVolume += byMinutesAgo.get(m)!.volume
+    for (let m = 16; m <= 30; m += 1) priorVolume += byMinutesAgo.get(m)!.volume
+    fifteenMinuteVsPriorShareVolume = classifyVolumeRatio(recentVolume, priorVolume)
+  }
+
+  return {
+    schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+    thirtyToFifteenMinutePath: classifyDisjointDirectionalPath(byMinutesAgo, 30, 15, input.side),
+    fiveToOneMinutePath: classifyDisjointDirectionalPath(byMinutesAgo, 5, 1, input.side),
+    latestOneMinuteMoveVsVolatility: classifyLatestOneMinuteMoveVsRmsVolatility(byMinutesAgo, recentWindowMinutes),
+    recentWindowRangeLocation,
+    fifteenMinuteVsPriorShareVolume,
     latestPrintVsQuote,
   }
 }

@@ -38,6 +38,8 @@ import {
   v58EquityPolicyHash,
   v59EquityPolicyHash,
   v60EquityPolicyHash,
+  v60TapeV2EquityPolicyHash,
+  usesXenonTapeContextV2,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -135,12 +137,16 @@ export {
   resolveXenonRiskScaleSelection,
   symmetricQuestionPolicyHash,
   usesReconciledXenonBaskets,
+  usesXenonTapeContextV2,
   usesXenonVetoes,
   v58EquityPolicyHash,
   v59EquityPolicy,
   v59EquityPolicyHash,
   v60EquityPolicy,
   v60EquityPolicyHash,
+  v60EquityPolicyHashes,
+  v60TapeV2EquityPolicy,
+  v60TapeV2EquityPolicyHash,
   v60XenonScaledSizingPolicy,
   verifiedStopQuestionPolicyHash,
   xenonBaselineRiskSelection,
@@ -390,6 +396,11 @@ export const candidateJevProtocolV60Document = Object.freeze({
   maximumSymbolWeight: v60MaximumSymbolWeight,
 } as const)
 
+export const candidateJevProtocolV60TapeV2Document = Object.freeze({
+  ...candidateJevProtocolV60Document,
+  equityPolicyHash: v60TapeV2EquityPolicyHash,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -444,6 +455,7 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
   }
+  if (usesXenonTapeContextV2(protocol)) return candidateJevProtocolV60TapeV2Document
   return jevDocumentsByVersion[protocol.schemaVersion]
 }
 
@@ -549,4 +561,8 @@ export const candidateJevProtocolV59Identity = makeCandidateJevProtocolIdentity(
 export const candidateJevProtocolV60Identity = makeCandidateJevProtocolIdentity(
   candidateJevProtocolV60Document,
   v60EquityPolicyHash,
+)
+export const candidateJevProtocolV60TapeV2Identity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV60TapeV2Document,
+  v60TapeV2EquityPolicyHash,
 )

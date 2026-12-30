@@ -17,7 +17,7 @@ import {
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { usesXenonVetoes } from './protocol-schema'
+import { usesXenonTapeContextV2, usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
   originatingXenonDecisionMinute,
@@ -31,7 +31,7 @@ import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strateg
 import { priceXenonEntry } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { tapeContextForCandidate } from './xenon-tape-context'
+import { tapeContextForCandidate, tapeContextV2ForCandidate } from './xenon-tape-context'
 import { marketContextForCandidate } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
@@ -1280,16 +1280,29 @@ export const xenonV59RequestFromObservation = (
               webullContext: material.numericalState.webullContext,
               macro: material.numericalState.macro,
             }),
-            tapeContext: tapeContextForCandidate({
-              symbol,
-              observedAt: snapshot.manifest.observedAt,
-              windowEndAt: snapshot.manifest.rangeEndAt,
-              lastBarEventAt: latestIexBar.eventAt,
-              lastClose: latestIexBar.close,
-              maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
-              session: material.numericalState.session,
-              candidate: candidateState,
-            }),
+            tapeContext: usesXenonTapeContextV2(observation.protocol)
+              ? tapeContextV2ForCandidate({
+                  symbol,
+                  side: ctx.order.side,
+                  observedAt: snapshot.manifest.observedAt,
+                  sessionOpenAt: latestIexBar.sessionOpenAt,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+                  bars: snapshot.bars,
+                  quote,
+                  latestTrade: indexedLatestTrades(snapshot, index).get(symbol),
+                  excluded: index.exclusionsBySymbol.has(symbol),
+                })
+              : tapeContextForCandidate({
+                  symbol,
+                  observedAt: snapshot.manifest.observedAt,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  lastBarEventAt: latestIexBar.eventAt,
+                  lastClose: latestIexBar.close,
+                  maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+                  session: material.numericalState.session,
+                  candidate: candidateState,
+                }),
           }
     return yield* prepareEntryInferenceInput({
       ...material,
@@ -1326,6 +1339,7 @@ const buildXenonV59CandidateContext = (
       readonly volume: number
     }[]
     readonly latestIexBar?: {
+      readonly sessionOpenAt: string
       readonly eventAt: string
       readonly close: number
       readonly barAtMs: number
@@ -1430,6 +1444,7 @@ const buildXenonV59CandidateContext = (
     const latestIexBar =
       ctx.observedRanking === true
         ? {
+            sessionOpenAt: regularSession.openAt,
             eventAt: latestBar.eventAt,
             close: latestBar.close,
             barAtMs: openMs + latestMinute * 60_000,
