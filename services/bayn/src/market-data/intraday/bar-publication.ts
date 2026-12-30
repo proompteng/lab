@@ -20,7 +20,7 @@ export const sameBarMarketValues = (a: IntradayBar, b: IntradayBar): boolean =>
   a.marketSession === b.marketSession &&
   a.delayClass === b.delayClass &&
   a.symbol === b.symbol &&
-  intradayInstantNanos(a.eventAt) === intradayInstantNanos(b.eventAt) &&
+  (a.eventAt === b.eventAt || intradayInstantNanos(a.eventAt) === intradayInstantNanos(b.eventAt)) &&
   a.final === b.final &&
   a.schemaVersion === b.schemaVersion &&
   a.sourceTopic === b.sourceTopic &&

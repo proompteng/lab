@@ -2,6 +2,10 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import {
+  decodeGeneratedIntradayBarRow,
+  decodeGeneratedIntradayBarRows,
+  decodeGeneratedIntradayQuoteRows,
+  decodeGeneratedIntradayTradeRows,
   decodeIntradayArchiveWatermarkRows,
   decodeIntradayBarRows,
   decodeIntradayQuoteRows,
@@ -98,5 +102,104 @@ describe('intraday archive row decoding', () => {
     expect(Result.isFailure(decodeIntradayTradeRows([{ ...trade, price: '0' }]))).toBe(true)
     expect(Result.isFailure(decodeIntradayTradeRows([{ ...trade, size: '-1' }]))).toBe(true)
     expect(Result.isFailure(decodeIntradayTradeRows([{ ...trade, delay_class: 'real_time_exchange_only' }]))).toBe(true)
+  })
+
+  test('fast row decoders preserve strict/generated parity, detached copies, and native_payload semantics', () => {
+    const bar = {
+      ...identity,
+      event_at: '2026-08-18T13:35:00.000Z',
+      ingested_at: '2026-08-18T13:36:00.000Z',
+      source_topic: 'torghut.bars.v1',
+      channel: 'bars' as const,
+      is_final: 1 as const,
+      open: 100,
+      high: 101,
+      low: 99.5,
+      close: 100.5,
+      volume: 0,
+      vwap: null,
+      trade_count: null,
+    }
+    const quote = {
+      ...identity,
+      bid_price: 0,
+      bid_size: 0,
+      ask_price: 100.02,
+      ask_size: 13,
+    }
+    const trade = {
+      ...identity,
+      source_topic: 'torghut.trades.v1',
+      price: 100.015,
+      size: 5,
+    }
+
+    // Detached copy: mutating input does not mutate decoded output.
+    const snapshots = [bar, { ...bar, native_payload: '{}' }]
+    const reads: string[] = []
+    const archived = new Proxy(snapshots, {
+      get(rows, key, receiver) {
+        if (key === '0' || key === '1') reads.push(key)
+        return Reflect.get(rows, key, receiver)
+      },
+    })
+    expect(Result.getOrThrow(decodeIntradayBarRows(archived))).toEqual(snapshots)
+    expect(reads).toEqual(['0', '1'])
+
+    const mutableBar = { ...bar }
+    const decodedBar = Result.getOrThrow(decodeIntradayBarRows([mutableBar]))[0]!
+    mutableBar.open = 999
+    expect(decodedBar.open).toBe(100)
+    expect(Object.hasOwn(decodedBar, 'native_payload')).toBe(false)
+
+    // Single-row generated decoder matches array decoder.
+    const singleBar = Result.getOrThrow(decodeGeneratedIntradayBarRow(bar))
+    expect(singleBar).toEqual(Result.getOrThrow(decodeGeneratedIntradayBarRows([bar]))[0]!)
+
+    // native_payload: undefined must fail in both archive and generated decoders.
+    const barWithUndefinedNative = { ...bar, native_payload: undefined }
+    expect(Result.isFailure(decodeIntradayBarRows([barWithUndefinedNative]))).toBe(true)
+    expect(Result.isFailure(decodeGeneratedIntradayBarRows([barWithUndefinedNative]))).toBe(true)
+    expect(Result.isFailure(decodeGeneratedIntradayBarRow(barWithUndefinedNative))).toBe(true)
+
+    // Excess properties rejected by archive decoders, stripped by generated decoders.
+    const barWithExcess = { ...bar, extra_field: true }
+    const quoteWithExcess = { ...quote, extra_field: true }
+    const tradeWithExcess = { ...trade, extra_field: true }
+    expect(Result.isFailure(decodeIntradayBarRows([barWithExcess]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayQuoteRows([quoteWithExcess]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayTradeRows([tradeWithExcess]))).toBe(true)
+    expect(Object.hasOwn(Result.getOrThrow(decodeGeneratedIntradayBarRows([barWithExcess]))[0]!, 'extra_field')).toBe(
+      false,
+    )
+    expect(
+      Object.hasOwn(Result.getOrThrow(decodeGeneratedIntradayQuoteRows([quoteWithExcess]))[0]!, 'extra_field'),
+    ).toBe(false)
+    expect(
+      Object.hasOwn(Result.getOrThrow(decodeGeneratedIntradayTradeRows([tradeWithExcess]))[0]!, 'extra_field'),
+    ).toBe(false)
+
+    // Valid withdrawn quote side (0 price with 0 size) accepted; 0 price with >0 size rejected.
+    expect(Result.isSuccess(decodeIntradayQuoteRows([quote]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayQuoteRows([{ ...quote, bid_size: 1 }]))).toBe(true)
+
+    // Crypto rows require native_payload string.
+    const cryptoTrade = {
+      ...trade,
+      feed: 'us' as const,
+      market_session: 'continuous' as const,
+      delay_class: 'real_time_crypto' as const,
+      native_payload: '{"T":"t"}',
+    }
+    expect(Result.isSuccess(decodeIntradayTradeRows([cryptoTrade]))).toBe(true)
+    const { native_payload: _omitted, ...cryptoWithoutNative } = cryptoTrade
+    expect(Result.isFailure(decodeIntradayTradeRows([cryptoWithoutNative]))).toBe(true)
+
+    // Non-plain object prototype falls back cleanly to Schema decoder.
+    const protoBar = Object.create(null)
+    Object.assign(protoBar, bar)
+    expect(Result.getOrThrow(decodeIntradayBarRows([protoBar]))[0]).toEqual(bar)
+    expect(Result.isFailure(decodeIntradayBarRows([null]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayBarRows([{ ...bar, open: '\u00a0100' }]))).toBe(true)
   })
 })
