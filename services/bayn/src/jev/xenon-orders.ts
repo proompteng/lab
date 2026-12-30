@@ -31,6 +31,8 @@ import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exi
 import {
   defaultShortLiquidityGatePolicyV2,
   evaluateShortLiquidityGateV2,
+  isMegaCapShortLiquidityTierSymbol,
+  maxShortSharesForMegaCapLiquidity,
   type ShortLiquidityGateDecision,
   type ShortLiquidityGatePolicyV2,
 } from './short-liquidity-gate'
@@ -645,6 +647,7 @@ export const fundXenonEntry = (
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
+      let displayedBidQuantityAtoms: bigint | undefined
       if (isJevProtocolV60(protocol)) {
         if (equity <= 0n) return null
         const riskScale = resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk)
@@ -716,6 +719,21 @@ export const fundXenonEntry = (
         if (perOrderMaxExposureShares < perOrderUpperShares) perOrderUpperShares = perOrderMaxExposureShares
         const perOrderRiskUpperShares = perOrderRiskBudgetMicros / perSharePriceRisk
         if (perOrderRiskUpperShares < perOrderUpperShares) perOrderUpperShares = perOrderRiskUpperShares
+        if (short) {
+          let shortLiquidityMaxShares: bigint
+          if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
+            shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({
+              symbol,
+              entryPriceMicros: entry,
+              prior1mVolumeShares,
+              policy: shortLiquidityGatePolicy,
+            })
+          } else {
+            displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
+            shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
+          }
+          if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
+        }
         const perOrderFit = yield* maxSharesMatching(
           perOrderUpperShares,
           (econ) =>
@@ -760,7 +778,8 @@ export const fundXenonEntry = (
           !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
         )
           return null
-        const displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
+        const resolvedDisplayedBidQuantityAtoms =
+          displayedBidQuantityAtoms ?? (yield* quantityFromNumber(quote.bidSize))
         const plannedNotionalMicros = shares * entry
         shortLiquidityGateDecision = yield* Result.try({
           try: () =>
@@ -771,7 +790,7 @@ export const fundXenonEntry = (
                 plannedQuantityAtoms: quantityAtoms,
                 plannedNotionalMicros,
                 prior1mVolumeShares,
-                displayedBidQuantityAtoms,
+                displayedBidQuantityAtoms: resolvedDisplayedBidQuantityAtoms,
                 observedAt,
                 ...(latestTrade !== undefined && tradeMicros !== undefined
                   ? {
@@ -795,7 +814,12 @@ export const fundXenonEntry = (
     }
 
     const notionalMicros = shares * entry
-    const weight = Number((notionalMicros * 1_000_000_000n + equity - 1n) / equity) / 1_000_000_000
+    const weightScale = 1_000_000_000n
+    const ceilBillionths = (notionalMicros * weightScale + equity - 1n) / equity
+    const floorBillionths = (notionalMicros * weightScale) / equity
+    const weightBillionths =
+      (equity * ceilBillionths) / weightScale < (shares + 1n) * entry ? ceilBillionths : floorBillionths
+    const weight = Number(weightBillionths) / Number(weightScale)
     const entryFeeMicros =
       finalizedEconomics !== undefined
         ? finalizedEconomics.entryFeeMicros

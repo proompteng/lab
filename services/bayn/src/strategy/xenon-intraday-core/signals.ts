@@ -139,6 +139,7 @@ export interface XenonPrevDaySummary {
 export interface XenonSessionStartInput {
   readonly date: string
   readonly equityUsd: number
+  readonly equityMicros?: bigint
   readonly totalMinutes: number
   readonly flattenBeforeCloseMinutes: number
   readonly symbols: readonly XenonSymbolMeta[]
@@ -490,6 +491,8 @@ export class XenonIntradayCorePlanner {
   private activeIndices: number[] = []
   private prevDay: XenonPrevDaySummary | null = null
   private equityUsd = 92_905.77
+  private equityMicros = 92_905_770_000n
+  private readonly useStopLimitBracketRiskCapForP2: boolean
   private flattenMin = 385
 
   private bar0Sc: number[] | null = null
@@ -503,9 +506,13 @@ export class XenonIntradayCorePlanner {
   private lastObservedAtr10Bps: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
 
-  constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
+  constructor(
+    policy: XenonIntradayCorePolicy,
+    options?: { readonly riskMultiplier?: XenonRiskMultiplier; readonly useStopLimitBracketRiskCapForP2?: boolean },
+  ) {
     this.policy = policy
     this.sizing = resolveXenonEffectiveSizingLimits(policy, options?.riskMultiplier ?? XENON_BASE_RISK_MULTIPLIER)
+    this.useStopLimitBracketRiskCapForP2 = options?.useStopLimitBracketRiskCapForP2 === true
     this.candidateSymbolSet = new Set(policy.candidateSymbols)
   }
 
@@ -624,6 +631,7 @@ export class XenonIntradayCorePlanner {
     this.lastSymbols = names
     this.symbols = filteredSymbols
     this.equityUsd = input.equityUsd
+    this.equityMicros = input.equityMicros ?? BigInt(Math.round(input.equityUsd * 1_000_000))
     this.flattenMin = Math.max(
       1,
       input.totalMinutes - Math.max(input.flattenBeforeCloseMinutes, this.policy.hardFlatBeforeCloseMinutes),
@@ -770,7 +778,7 @@ export class XenonIntradayCorePlanner {
     const stopPct = stopBps / 10_000
     const stopPrice = roundHalfToEven(refPx * (1.0 - sideNum * stopPct), 4)
     const riskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
-    const capped = Math.min(notionalUsd, riskCap)
+    let capped = Math.min(notionalUsd, riskCap)
     if (capped < this.policy.minOrderNotionalUsd) return null
     const side: XenonOrderSide = sideNum > 0 ? 'LONG' : 'SHORT'
     const bracketMicros = planXenonProtectiveBracket({
@@ -782,8 +790,27 @@ export class XenonIntradayCorePlanner {
       entryLimitSlippageBps: this.policy.maximumEntryLimitSlippageBps,
     })
     if (bracketMicros === null) return null
-    const roundedNotionalUsd = roundHalfToEven(capped, 2)
-    const notionalMicros = BigInt(Math.round(roundedNotionalUsd * 100)) * CENT_MICROS
+    let bracketRiskCapMicros: bigint | undefined
+    if (this.useStopLimitBracketRiskCapForP2 && tag.startsWith('P2_MID')) {
+      const perShareStopLimitRiskMicros =
+        side === 'SHORT'
+          ? bracketMicros.stopLimitPriceMicros - bracketMicros.entryLimitPriceMicros
+          : bracketMicros.entryLimitPriceMicros - bracketMicros.stopLimitPriceMicros
+      if (perShareStopLimitRiskMicros <= 0n) return null
+      const riskBudgetMicros = (this.equityMicros * BigInt(this.sizing.riskBudgetBps)) / BPS_BIG
+      const maxBracketShares = riskBudgetMicros / perShareStopLimitRiskMicros
+      bracketRiskCapMicros = ((maxBracketShares * bracketMicros.entryLimitPriceMicros) / CENT_MICROS) * CENT_MICROS
+      capped = Math.min(capped, notionalMicrosToUsd(bracketRiskCapMicros))
+      if (capped < this.policy.minOrderNotionalUsd) return null
+    }
+    const rawRoundedNotionalUsd = roundHalfToEven(capped, 2)
+    const rawNotionalMicros = BigInt(Math.round(rawRoundedNotionalUsd * 100)) * CENT_MICROS
+    const notionalMicros =
+      bracketRiskCapMicros !== undefined && rawNotionalMicros > bracketRiskCapMicros
+        ? bracketRiskCapMicros
+        : rawNotionalMicros
+    const roundedNotionalUsd =
+      notionalMicros === rawNotionalMicros ? rawRoundedNotionalUsd : notionalMicrosToUsd(notionalMicros)
     return {
       action: 'ENTER',
       symbol: sym,

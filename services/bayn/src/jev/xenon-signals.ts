@@ -546,11 +546,15 @@ export const evaluateXenonPlanWithFullBasket = (
     histDvols.push(dollarVolumes)
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
-  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+  const planner = new XenonIntradayCorePlanner(policy, {
+    riskMultiplier,
+    ...(isV60PaperXenonProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
+  })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,
     equityUsd,
+    equityMicros: BigInt(portfolio.brokerState.account.equityMicros),
     totalMinutes,
     flattenBeforeCloseMinutes: policy.hardFlatBeforeCloseMinutes,
     symbols,

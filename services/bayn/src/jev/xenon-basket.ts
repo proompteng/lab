@@ -1,6 +1,6 @@
 import { xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
-import { quantityScale } from '../quantity'
+import { quantityFromNumber, quantityScale } from '../quantity'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { XENON_TRIPLE_RISK_MULTIPLIER } from '../strategy/xenon-intraday-core/policy'
 import {
@@ -27,7 +27,13 @@ import {
   type evaluateXenonPlanWithFullBasket,
   type XenonCandidateFeatureContext,
 } from './xenon-signals'
-import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import {
+  conservativeXenonEntryEconomics,
+  fundXenonEntry,
+  type FundedXenonEntry,
+  type XenonFundingObservation,
+} from './xenon-orders'
+import { isMegaCapShortLiquidityTierSymbol, maxShortSharesForMegaCapLiquidity } from './short-liquidity-gate'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -248,9 +254,22 @@ export const selectFundedXenonBasket = (
     function* fundV60Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
       const heldBasketOrders = admittedOrders.filter(isHeld)
       const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
+      if (unfilledBasketOrders.length === 0) return undefined
+      if (heldSymbols.size + unfilledBasketOrders.length > observation.protocol.maximumPositions) return undefined
+      const clusterCounts = new Map(capacity.heldClusterDirectionCounts)
+      for (const order of unfilledBasketOrders) {
+        const cluster = portfolioRiskClusterForSymbol(order.symbol)
+        if (cluster === undefined) continue
+        const key = `${cluster}:${order.side}`
+        const nextCount = (clusterCounts.get(key) ?? 0) + 1
+        if (nextCount > capacity.portfolioRiskPolicy.maxSameDirectionPerCluster) return undefined
+        clusterCounts.set(key, nextCount)
+      }
 
       // Derive held-fill scale ceiling so subsequent legs match already-filled notional ratios
       // instead of re-enlarging when equity or buying power changes between fills.
+      const isP2Plan = admittedOrders.every((order) => order.tag.startsWith('P2_MID'))
+      const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
       let heldCapPpb = BASKET_SCALE_DENOM
       const admDirMicros = isF1Plan
         ? admittedOrders
@@ -273,49 +292,111 @@ export const selectFundedXenonBasket = (
         const fillNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
         const heldWholeShares = absQtyAtoms / quantityScale
         const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+        let effectiveTargetMicros = expectedTargetMicros
+        if (isP2Plan && unitPriceMicros > 0n) {
+          let maxExecutableShares = effectiveMaxPerSymbolMicros / unitPriceMicros
+          const perShareStopRisk =
+            order.side === 'SHORT'
+              ? order.bracketMicros.stopLimitPriceMicros - unitPriceMicros
+              : unitPriceMicros - order.bracketMicros.stopLimitPriceMicros
+          if (perShareStopRisk > 0n) {
+            maxExecutableShares = minBigInt(maxExecutableShares, capacity.perOrderRiskBudgetMicros / perShareStopRisk)
+          }
+          if (order.side === 'SHORT' && shortLiquidityGatePolicy !== undefined) {
+            if (isMegaCapShortLiquidityTierSymbol(order.symbol, shortLiquidityGatePolicy)) {
+              const lastBar = observation.snapshot.bars.findLast(
+                (bar) =>
+                  bar.symbol === order.symbol &&
+                  bar.final &&
+                  Date.parse(bar.eventAt) === Date.parse(observation.snapshot.manifest.rangeEndAt) - 60_000,
+              )
+              const prior1mVolumeShares =
+                lastBar !== undefined && Number.isFinite(lastBar.volume) && lastBar.volume > 0
+                  ? BigInt(Math.floor(lastBar.volume))
+                  : 0n
+              const liqCap = maxShortSharesForMegaCapLiquidity({
+                symbol: order.symbol,
+                entryPriceMicros: unitPriceMicros,
+                prior1mVolumeShares,
+                policy: shortLiquidityGatePolicy,
+              })
+              if (liqCap > 0n) maxExecutableShares = minBigInt(maxExecutableShares, liqCap)
+            } else {
+              const quote = observation.snapshot.latestQuotes[order.symbol]
+              if (quote !== undefined) {
+                const bidQty = quantityFromNumber(quote.bidSize)
+                if (Result.isSuccess(bidQty)) {
+                  const liqCap = bidQty.success / quantityScale
+                  if (liqCap > 0n) maxExecutableShares = minBigInt(maxExecutableShares, liqCap)
+                }
+              }
+            }
+          }
+          if (heldWholeShares < maxExecutableShares && perShareStopRisk > 0n) {
+            const nextEcon = conservativeXenonEntryEconomics({
+              protocol: observation.protocol,
+              symbol: order.symbol,
+              side: order.side,
+              feeAt: observation.snapshot.manifest.rangeEndAt,
+              entryPriceMicros: unitPriceMicros,
+              exposurePriceMicros: unitPriceMicros,
+              stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
+              shares: heldWholeShares + 1n,
+            })
+            if (
+              Result.isSuccess(nextEcon) &&
+              nextEcon.success.conservativeStopLossMicros > capacity.perOrderRiskBudgetMicros
+            ) {
+              maxExecutableShares = heldWholeShares
+            }
+          }
+          effectiveTargetMicros = minBigInt(expectedTargetMicros, maxExecutableShares * unitPriceMicros)
+        }
         if (
-          expectedTargetMicros > 0n &&
-          fillNotionalMicros < expectedTargetMicros &&
-          (heldWholeShares + 1n) * unitPriceMicros <= expectedTargetMicros
+          effectiveTargetMicros > 0n &&
+          fillNotionalMicros < effectiveTargetMicros &&
+          (heldWholeShares + 1n) * unitPriceMicros <= effectiveTargetMicros
         ) {
-          heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / expectedTargetMicros)
+          heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / effectiveTargetMicros)
         }
       }
 
-      // Compute analytic upper bound on proportional scale across gross, BP (150% shorts), net, and per-symbol caps.
-      let rawGross = 0n
-      let rawBp = 0n
-      let rawNet = 0n
-      let rawMaxLeg = 0n
-      for (const order of unfilledBasketOrders) {
-        rawGross += order.notionalMicros
-        rawBp += order.side === 'SHORT' ? (order.notionalMicros * 3n + 1n) / 2n : order.notionalMicros
-        rawNet += order.side === 'SHORT' ? -order.notionalMicros : order.notionalMicros
-        if (order.notionalMicros > rawMaxLeg) rawMaxLeg = order.notionalMicros
-      }
-
       let upperPpb = heldCapPpb
-      if (rawGross > 0n) {
-        upperPpb = minBigInt(upperPpb, (effectiveRemainingGrossMicros * BASKET_SCALE_DENOM) / rawGross)
-      }
-      if (rawBp > 0n) {
-        upperPpb = minBigInt(upperPpb, (clampNonNegative(capacity.buyingPowerMicros) * BASKET_SCALE_DENOM) / rawBp)
-      }
-      if (rawNet > 0n) {
-        upperPpb = minBigInt(
-          upperPpb,
-          (clampNonNegative(effectiveMaxNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet,
-        )
-      } else if (rawNet < 0n) {
-        upperPpb = minBigInt(
-          upperPpb,
-          (clampNonNegative(effectiveMaxNetMicros + heldNetMicros) * BASKET_SCALE_DENOM) / -rawNet,
-        )
-      } else if (absBigInt(heldNetMicros) > effectiveMaxNetMicros) {
-        upperPpb = 0n
-      }
-      if (rawMaxLeg > 0n) {
-        upperPpb = minBigInt(upperPpb, (effectiveMaxPerSymbolMicros * BASKET_SCALE_DENOM) / rawMaxLeg)
+      if (!isP2Plan) {
+        // Compute analytic upper bound on proportional scale across gross, BP (150% shorts), net, and per-symbol caps
+        // for hedged F1/F3 baskets so a per-order-capped leg cannot let sibling/hedge legs grow disproportionately.
+        let rawGross = 0n
+        let rawBp = 0n
+        let rawNet = 0n
+        let rawMaxLeg = 0n
+        for (const order of unfilledBasketOrders) {
+          rawGross += order.notionalMicros
+          rawBp += order.side === 'SHORT' ? (order.notionalMicros * 3n + 1n) / 2n : order.notionalMicros
+          rawNet += order.side === 'SHORT' ? -order.notionalMicros : order.notionalMicros
+          if (order.notionalMicros > rawMaxLeg) rawMaxLeg = order.notionalMicros
+        }
+        if (rawGross > 0n) {
+          upperPpb = minBigInt(upperPpb, (effectiveRemainingGrossMicros * BASKET_SCALE_DENOM) / rawGross)
+        }
+        if (rawBp > 0n) {
+          upperPpb = minBigInt(upperPpb, (clampNonNegative(capacity.buyingPowerMicros) * BASKET_SCALE_DENOM) / rawBp)
+        }
+        if (rawNet > 0n) {
+          upperPpb = minBigInt(
+            upperPpb,
+            (clampNonNegative(effectiveMaxNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet,
+          )
+        } else if (rawNet < 0n) {
+          upperPpb = minBigInt(
+            upperPpb,
+            (clampNonNegative(effectiveMaxNetMicros + heldNetMicros) * BASKET_SCALE_DENOM) / -rawNet,
+          )
+        } else if (absBigInt(heldNetMicros) > effectiveMaxNetMicros) {
+          upperPpb = 0n
+        }
+        if (rawMaxLeg > 0n) {
+          upperPpb = minBigInt(upperPpb, (effectiveMaxPerSymbolMicros * BASKET_SCALE_DENOM) / rawMaxLeg)
+        }
       }
       if (upperPpb <= 0n) return undefined
 
