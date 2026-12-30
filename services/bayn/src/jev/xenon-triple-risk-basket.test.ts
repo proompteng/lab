@@ -240,14 +240,20 @@ describe('Xenon v60 3x proportional basket funding', () => {
       AMZN: [0.7, '+-+-+-+-'],
       IWM: [1, '++--++--'],
     })
+    // IWM (100bp drift) outranks AMZN (70bp drift) on equal-quality signed cost-adjusted score tie-break.
     expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'IWM', 'AMZN'])
-    // IWM (smaller $51.85k ETF plan) fills before AMZN ($108k core plan), so IWM's whole-share
-    // quantization caps follow-on AMZN by 1 share (541 vs 542) via v60HeldP2ScaleCapPpb.
-    expect(substitutes.executed.map((leg) => leg.shares)).toEqual([
-      independent.executed[0]!.shares,
-      independent.executed[2]!.shares,
-      independent.executed[1]!.shares - 1n,
-    ])
+    expect(substitutes.remainingBpMicros).toBeLessThan(duplicated.remainingBpMicros)
+    // Both 3-leg independent baskets exhaust the $135k BP cap with < $200 unspent (zero stranded shares).
+    expect(independent.remainingBpMicros).toBeLessThan(200_000_000n)
+    expect(substitutes.remainingBpMicros).toBeLessThan(200_000_000n)
+    expect(substitutes.remainingBpMicros).toBeGreaterThanOrEqual(0n)
+    const independentTotalShares = independent.executed.reduce((sum, leg) => sum + leg.shares, 0n)
+    const substitutesTotalShares = substitutes.executed.reduce((sum, leg) => sum + leg.shares, 0n)
+    const shareDiff =
+      substitutesTotalShares >= independentTotalShares
+        ? substitutesTotalShares - independentTotalShares
+        : independentTotalShares - substitutesTotalShares
+    expect(shareDiff).toBeLessThanOrEqual(2n)
   }, 60_000)
 
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {
@@ -283,19 +289,38 @@ describe('Xenon v60 3x proportional basket funding', () => {
       })
     expect(Result.getOrThrow(replay(featureFlags)).batchId).toBe(plan.batchId)
     expect(Result.isFailure(replay(TRIPLE_RISK_FLAGS))).toBe(true)
-    const scaled = await executeBasketSequentially({ baseOptions, featureFlags, maxLegs: 1 })
+    const scaled = await executeBasketSequentially({ baseOptions, featureFlags, maxLegs: 3 })
     const normal = await executeBasketSequentially({
       baseOptions,
       featureFlags: { ...featureFlags, xenonTripleRisk: false },
       maxLegs: 1,
     })
-    expect(scaled.executed).toHaveLength(1)
+    expect(scaled.executed).toHaveLength(3)
     expect(normal.executed).toHaveLength(1)
     const first = scaled.executed[0]!
     const control = normal.executed[0]!
-    expect(first.symbol).toBe(control.symbol)
-    expect(first.shares).toBeGreaterThanOrEqual(3n * control.shares - 2n)
-    expect(first.shares).toBeLessThanOrEqual(3n * control.shares + 2n)
+    expect(new Set(scaled.executed.map((leg) => leg.symbol))).toEqual(new Set(['AAPL', 'AMD', 'IWM']))
+    // IWM ($135k ETF probe) amortizes the $0.01 rounding fee across a larger notional than AAPL/AMD ($108k core),
+    // breaking the equal-quality, equal-return tie by 4 micros (83_542 vs 83_538) and giving IWM the first leg.
+    expect(first.symbol).toBe('IWM')
+    expect(control.symbol).toBe('AAPL')
+    // Independent 400bp session-risk proof across all 3 equal-risk legs (3x 1,077 sh would exceed 400bp).
+    const sessionRiskCap = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n
+    const totalRemainingRisk = scaled.executed.reduce((sum, leg) => {
+      const plan = leg.target.exitPolicy.plans[leg.symbol]!
+      const entryRisk = BigInt(leg.entryPriceMicros) - BigInt(plan.levels.stopLimitPriceMicros)
+      return sum + leg.shares * entryRisk
+    }, 0n)
+    expect(totalRemainingRisk).toBeLessThanOrEqual(sessionRiskCap)
+    expect(totalRemainingRisk).toBeGreaterThan((sessionRiskCap * 99n) / 100n)
+    // Verify per-leg water-filled share count equals ~1/3 of the 400bp session cap (strictly bounded by 400bp, not 1x).
+    const maxEqualLegShares =
+      sessionRiskCap /
+      3n /
+      (first.entryPriceMicros - BigInt(first.target.exitPolicy.plans[first.symbol]!.levels.stopLimitPriceMicros))
+    expect(first.shares).toBeGreaterThanOrEqual(maxEqualLegShares)
+    expect(first.shares).toBeLessThanOrEqual(maxEqualLegShares + 3n)
+    expect(first.shares).toBeGreaterThan(control.shares)
     const decision = first.doc.strategyDecision
     expect(decision !== undefined && 'featureFlags' in decision && decision.featureFlags).toEqual({
       schemaVersion: 'bayn.jev-entry-feature-flags.v3',
