@@ -18,7 +18,7 @@ class Doctor(unittest.TestCase):
             Path(os.getenv("CODEX_HOME", Path.home() / ".codex")) / "skills/pstack",
             self.root,
         )
-        (self.home / "config.toml").write_text("[agents]\nenabled=false\n")
+        (self.home / "config.toml").write_text("[agents]\nenabled=true\n")
 
     def verify(self, code, marker):
         p = subprocess.run(
@@ -34,7 +34,7 @@ class Doctor(unittest.TestCase):
         self.assertIn(marker, p.stdout)
 
     def test_rerun(self):
-        self.verify(0, "PASS")
+        self.verify(0, "dispatch enabled")
         self.verify(0, "PASS")
 
     def test_change(self):
@@ -56,5 +56,5 @@ class Doctor(unittest.TestCase):
         self.verify(1, "pstack:reflect")
 
     def test_agents(self):
-        (self.home / "config.toml").write_text("[agents]\nenabled=true\n")
+        (self.home / "config.toml").write_text("[agents]\nenabled=false\n")
         self.verify(1, "dispatch")
