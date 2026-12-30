@@ -3,11 +3,14 @@ import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
+  selectObservedP2BasketLegs,
   selectObservedP2Candidates,
+  type XenonExposurePreference,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
   type XenonObservedP2Selection,
   type XenonObservedQuote,
+  type XenonObservedRankedCandidate,
 } from './observed-ranking'
 import {
   isRollingXenonMinute,
@@ -139,6 +142,7 @@ export interface XenonPrevDaySummary {
 export interface XenonSessionStartInput {
   readonly date: string
   readonly equityUsd: number
+  readonly equityMicros?: bigint
   readonly totalMinutes: number
   readonly flattenBeforeCloseMinutes: number
   readonly symbols: readonly XenonSymbolMeta[]
@@ -159,6 +163,11 @@ export interface XenonBarInput {
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly eligibleObservedP2Order?: (
+    order: XenonPlannedEnterOrder,
+    pinnedOrders?: readonly XenonPlannedEnterOrder[],
+  ) => boolean
+  readonly preferIndependent?: XenonExposurePreference
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
@@ -490,6 +499,8 @@ export class XenonIntradayCorePlanner {
   private activeIndices: number[] = []
   private prevDay: XenonPrevDaySummary | null = null
   private equityUsd = 92_905.77
+  private equityMicros = 92_905_770_000n
+  private readonly useStopLimitBracketRiskCapForP2: boolean
   private flattenMin = 385
 
   private bar0Sc: number[] | null = null
@@ -503,9 +514,13 @@ export class XenonIntradayCorePlanner {
   private lastObservedAtr10Bps: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
 
-  constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
+  constructor(
+    policy: XenonIntradayCorePolicy,
+    options?: { readonly riskMultiplier?: XenonRiskMultiplier; readonly useStopLimitBracketRiskCapForP2?: boolean },
+  ) {
     this.policy = policy
     this.sizing = resolveXenonEffectiveSizingLimits(policy, options?.riskMultiplier ?? XENON_BASE_RISK_MULTIPLIER)
+    this.useStopLimitBracketRiskCapForP2 = options?.useStopLimitBracketRiskCapForP2 === true
     this.candidateSymbolSet = new Set(policy.candidateSymbols)
   }
 
@@ -624,6 +639,7 @@ export class XenonIntradayCorePlanner {
     this.lastSymbols = names
     this.symbols = filteredSymbols
     this.equityUsd = input.equityUsd
+    this.equityMicros = input.equityMicros ?? BigInt(Math.round(input.equityUsd * 1_000_000))
     this.flattenMin = Math.max(
       1,
       input.totalMinutes - Math.max(input.flattenBeforeCloseMinutes, this.policy.hardFlatBeforeCloseMinutes),
@@ -770,7 +786,7 @@ export class XenonIntradayCorePlanner {
     const stopPct = stopBps / 10_000
     const stopPrice = roundHalfToEven(refPx * (1.0 - sideNum * stopPct), 4)
     const riskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
-    const capped = Math.min(notionalUsd, riskCap)
+    let capped = Math.min(notionalUsd, riskCap)
     if (capped < this.policy.minOrderNotionalUsd) return null
     const side: XenonOrderSide = sideNum > 0 ? 'LONG' : 'SHORT'
     const bracketMicros = planXenonProtectiveBracket({
@@ -782,8 +798,27 @@ export class XenonIntradayCorePlanner {
       entryLimitSlippageBps: this.policy.maximumEntryLimitSlippageBps,
     })
     if (bracketMicros === null) return null
-    const roundedNotionalUsd = roundHalfToEven(capped, 2)
-    const notionalMicros = BigInt(Math.round(roundedNotionalUsd * 100)) * CENT_MICROS
+    let bracketRiskCapMicros: bigint | undefined
+    if (this.useStopLimitBracketRiskCapForP2 && tag.startsWith('P2_MID')) {
+      const perShareStopLimitRiskMicros =
+        side === 'SHORT'
+          ? bracketMicros.stopLimitPriceMicros - bracketMicros.entryLimitPriceMicros
+          : bracketMicros.entryLimitPriceMicros - bracketMicros.stopLimitPriceMicros
+      if (perShareStopLimitRiskMicros <= 0n) return null
+      const riskBudgetMicros = (this.equityMicros * BigInt(this.sizing.riskBudgetBps)) / BPS_BIG
+      const maxBracketShares = riskBudgetMicros / perShareStopLimitRiskMicros
+      bracketRiskCapMicros = ((maxBracketShares * bracketMicros.entryLimitPriceMicros) / CENT_MICROS) * CENT_MICROS
+      capped = Math.min(capped, notionalMicrosToUsd(bracketRiskCapMicros))
+      if (capped < this.policy.minOrderNotionalUsd) return null
+    }
+    const rawRoundedNotionalUsd = roundHalfToEven(capped, 2)
+    const rawNotionalMicros = BigInt(Math.round(rawRoundedNotionalUsd * 100)) * CENT_MICROS
+    const notionalMicros =
+      bracketRiskCapMicros !== undefined && rawNotionalMicros > bracketRiskCapMicros
+        ? bracketRiskCapMicros
+        : rawNotionalMicros
+    const roundedNotionalUsd =
+      notionalMicros === rawNotionalMicros ? rawRoundedNotionalUsd : notionalMicrosToUsd(notionalMicros)
     return {
       action: 'ENTER',
       symbol: sym,
@@ -1484,15 +1519,20 @@ export class XenonIntradayCorePlanner {
             obsQuotes === undefined || input.eligibleCandidate === undefined
               ? input.eligibleCandidate
               : (sym: string) => input.eligibleCandidate!(sym, dAm > 0 ? 'LONG' : 'SHORT')
+          const ranked = this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols).filter(
+            (e) => !activeBySym.has(e.sym),
+          )
+          const prefer = input.pinnedSymbols === undefined ? input.preferIndependent : undefined
           const etfs = selectRankedLegs(
-            this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols).filter(
-              (e) => !activeBySym.has(e.sym),
-            ),
-            1,
+            ranked,
+            prefer === undefined ? 1 : ranked.length,
             sideEligible,
             input.pinnedSymbols,
           )
-          const topEtf = etfs[0]
+          const topEtf =
+            prefer !== undefined && etfs[0] !== undefined
+              ? prefer([{ leader: etfs[0], alternatives: etfs.slice(1) }], dAm > 0 ? 'LONG' : 'SHORT', positions)[0]
+              : etfs[0]
           if (topEtf !== undefined) {
             const qNot = Math.min(this.sizing.etfCapUsd, remG, remN)
             const o = this.makeEnterOrder(
@@ -1550,6 +1590,9 @@ export class XenonIntradayCorePlanner {
           atr,
           dvol: dv,
           observed: { quotes: obsQuotes, windowStats: obsStats },
+          ...(input.eligibleObservedP2Order === undefined && input.preferIndependent !== undefined
+            ? { preferIndependent: input.preferIndependent }
+            : {}),
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })
@@ -1557,38 +1600,309 @@ export class XenonIntradayCorePlanner {
         this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
         this.lastObservedP2 = selected
         if (selected.side !== null) {
+          const side = selected.side
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
-          let used = 0.0
-          for (const leg of selected.coreLegs) {
-            const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
-            const o = this.makeEnterOrder(
+          const makeCoreOrder = (leg: XenonObservedRankedCandidate, nU: number) =>
+            this.makeEnterOrder(
               leg.sym,
-              selected.side,
+              side,
               nU,
               leg.px,
               this.policy.p2MidHoldMinutes,
               leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
               this.policy.p2StopBps,
             )
-            if (o !== null) {
-              orders.push(o)
-              used += o.notionalUsd
-            }
-          }
-          for (const etf of selected.etfLegs) {
-            const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
-            const o = this.makeEnterOrder(
+          const makeEtfOrder = (etf: XenonObservedRankedCandidate, nU: number) =>
+            this.makeEnterOrder(
               etf.sym,
-              selected.side,
+              side,
               nU,
               etf.px,
               this.policy.p2MidHoldMinutes,
               'P2_MID_ETF',
               this.policy.etfStopBps,
             )
-            if (o !== null) {
-              orders.push(o)
-              used += o.notionalUsd
+          const selectLegs = (
+            rankedCoreCandidates: readonly XenonObservedRankedCandidate[],
+            rankedEtfCandidates: readonly XenonObservedRankedCandidate[],
+          ) =>
+            selectObservedP2BasketLegs({
+              side,
+              rankedCoreCandidates,
+              rankedEtfCandidates,
+              ...(input.preferIndependent === undefined ? {} : { preferIndependent: input.preferIndependent }),
+            })
+          let used = 0.0
+          if (input.eligibleObservedP2Order === undefined) {
+            for (const leg of selected.coreLegs) {
+              const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
+              const o = makeCoreOrder(leg, nU)
+              if (o !== null) {
+                orders.push(o)
+                used += o.notionalUsd
+              }
+            }
+            for (const etf of selected.etfLegs) {
+              const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
+              const o = makeEtfOrder(etf, nU)
+              if (o !== null) {
+                orders.push(o)
+                used += o.notionalUsd
+              }
+            }
+          } else {
+            const eligibleOrder = input.eligibleObservedP2Order
+            const probeCap = Math.min(this.sizing.p2EquityCapUsd * vsc, budget)
+            const pinnedCoreOrders: XenonPlannedEnterOrder[] = []
+            let pinnedCoreUsed = 0.0
+            let pinnedCoreCount = 0
+            const pinnedCoreClusters = new Map<XenonCluster, number>()
+            for (const leg of selected.rankedCoreCandidates) {
+              if (pinnedCoreCount >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+              if (!leg.pinned) continue
+              const count = pinnedCoreClusters.get(leg.cluster) ?? 0
+              if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+              const o = makeCoreOrder(leg, Math.min(this.sizing.p2EquityCapUsd * vsc, budget - pinnedCoreUsed))
+              if (o === null) continue
+              pinnedCoreOrders.push(o)
+              pinnedCoreUsed += o.notionalUsd
+              pinnedCoreCount += 1
+              pinnedCoreClusters.set(leg.cluster, count + 1)
+            }
+
+            const hasPinnedEtf = selected.rankedEtfCandidates.some((etf) => etf.pinned)
+            const buildPinnedOrders = (
+              coreUsedForEtf: number,
+            ): {
+              readonly pinnedOrders: XenonPlannedEnterOrder[]
+              readonly pinnedEtfNotionalKey: string
+            } => {
+              if (!hasPinnedEtf) return { pinnedOrders: pinnedCoreOrders, pinnedEtfNotionalKey: '' }
+              const pinnedOrders = [...pinnedCoreOrders]
+              let pinnedEtfUsed = coreUsedForEtf
+              let pinnedEtfCount = 0
+              const notionals: string[] = []
+              for (const etf of selected.rankedEtfCandidates) {
+                if (pinnedEtfCount >= OBSERVED_P2_RANKING_CONFIG.maxEtfLegs) break
+                if (!etf.pinned) continue
+                const o = makeEtfOrder(etf, Math.min(this.sizing.etfCapUsd * vsc, budget - pinnedEtfUsed))
+                if (o === null) continue
+                pinnedOrders.push(o)
+                pinnedEtfUsed += o.notionalUsd
+                pinnedEtfCount += 1
+                notionals.push(`${etf.sym}:${o.notionalMicros.toString()}`)
+              }
+              return { pinnedOrders, pinnedEtfNotionalKey: notionals.join(',') }
+            }
+
+            type SelectedPassResult = {
+              readonly passCoreOrders: XenonPlannedEnterOrder[]
+              readonly passCoreLegs: XenonObservedRankedCandidate[]
+              readonly passEtfOrders: XenonPlannedEnterOrder[]
+              readonly passEtfLegs: XenonObservedRankedCandidate[]
+              readonly passTested: Map<string, boolean>
+              readonly passCoreUsed: number
+              readonly passUsed: number
+            }
+
+            // Re-run peer preference and funding as a single decision on every exclusion
+            // so unfundable independent alternatives never evict fundable orders and funded
+            // dependent leaders yield to fundable independent alternatives.
+            const runSelectedPass = (pinnedOrders: readonly XenonPlannedEnterOrder[]): SelectedPassResult => {
+              const excluded = new Set<string>()
+              const passTested = new Map<string, boolean>()
+              const memo = new Map<string, boolean>()
+              const checkEligible = (order: XenonPlannedEnterOrder): boolean => {
+                const key = `${order.symbol}:${order.notionalMicros.toString()}`
+                const cached = memo.get(key)
+                if (cached !== undefined) return cached
+                const ok = eligibleOrder(order, pinnedOrders)
+                memo.set(key, ok)
+                return ok
+              }
+              const maxIterations = selected.rankedCoreCandidates.length + selected.rankedEtfCandidates.length + 1
+              for (let iter = 0; iter < maxIterations; iter++) {
+                const availableCore = selected.rankedCoreCandidates.filter((leg) => leg.pinned || !excluded.has(leg.sym))
+                const availableEtf = selected.rankedEtfCandidates.filter((etf) => etf.pinned || !excluded.has(etf.sym))
+                const { coreLegs, etfLegs } = selectLegs(availableCore, availableEtf)
+                const passCoreOrders: XenonPlannedEnterOrder[] = []
+                const passCoreLegs: XenonObservedRankedCandidate[] = []
+                const passEtfOrders: XenonPlannedEnterOrder[] = []
+                const passEtfLegs: XenonObservedRankedCandidate[] = []
+                let passUsed = 0.0
+                let failedSym: string | undefined
+
+                for (const leg of coreLegs) {
+                  const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - passUsed)
+                  const o = makeCoreOrder(leg, nU)
+                  if (o === null) {
+                    if (leg.pinned) continue
+                    if (nU === probeCap) passTested.set(leg.sym, false)
+                    failedSym = leg.sym
+                    break
+                  }
+                  if (!leg.pinned) {
+                    const ok = checkEligible(o)
+                    if (ok || nU === probeCap) passTested.set(leg.sym, ok)
+                    if (!ok) {
+                      failedSym = leg.sym
+                      break
+                    }
+                  }
+                  passCoreOrders.push(o)
+                  passCoreLegs.push(leg)
+                  passUsed += o.notionalUsd
+                }
+
+                const passCoreUsed = passUsed
+                if (failedSym === undefined) {
+                  for (const etf of etfLegs) {
+                    const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - passUsed)
+                    const o = makeEtfOrder(etf, nU)
+                    if (o === null) {
+                      if (etf.pinned) continue
+                      failedSym = etf.sym
+                      break
+                    }
+                    if (!etf.pinned && !checkEligible(o)) {
+                      failedSym = etf.sym
+                      break
+                    }
+                    passEtfOrders.push(o)
+                    passEtfLegs.push(etf)
+                    passUsed += o.notionalUsd
+                  }
+                }
+
+                if (failedSym === undefined || excluded.has(failedSym)) {
+                  return {
+                    passCoreOrders,
+                    passCoreLegs,
+                    passEtfOrders,
+                    passEtfLegs,
+                    passTested,
+                    passCoreUsed,
+                    passUsed,
+                  }
+                }
+                excluded.add(failedSym)
+              }
+              return {
+                passCoreOrders: [],
+                passCoreLegs: [],
+                passEtfOrders: [],
+                passEtfLegs: [],
+                passTested,
+                passCoreUsed: 0.0,
+                passUsed: 0.0,
+              }
+            }
+
+            let initialCoreUsedForEtf = pinnedCoreUsed
+            if (hasPinnedEtf) {
+              initialCoreUsedForEtf = 0.0
+              for (const leg of selectLegs(selected.rankedCoreCandidates, selected.rankedEtfCandidates).coreLegs) {
+                const o = makeCoreOrder(leg, Math.min(this.sizing.p2EquityCapUsd * vsc, budget - initialCoreUsedForEtf))
+                if (o !== null) initialCoreUsedForEtf += o.notionalUsd
+              }
+            }
+
+            // Reconcile pinned ETF planned notional against the actually admitted core usage
+            // when unfundable core legs shrink core usage and enlarge the ETF's budget share.
+            // If core admission cycles between ETF notionals, keep the earlier smaller-core
+            // pass and verify each emitted non-pinned leg against its resulting ETF notional.
+            let chosenPinned = buildPinnedOrders(initialCoreUsedForEtf)
+            let chosen = runSelectedPass(chosenPinned.pinnedOrders)
+            if (hasPinnedEtf) {
+              const passByEtfKey = new Map([
+                [chosenPinned.pinnedEtfNotionalKey, { pinned: chosenPinned, chosen }],
+              ])
+              const maxReconcileIterations = selected.rankedCoreCandidates.length + 2
+              for (let iter = 0; iter < maxReconcileIterations; iter++) {
+                const actualPinned = buildPinnedOrders(chosen.passCoreUsed)
+                if (actualPinned.pinnedEtfNotionalKey === chosenPinned.pinnedEtfNotionalKey) break
+                const prior = passByEtfKey.get(actualPinned.pinnedEtfNotionalKey)
+                if (prior !== undefined) {
+                  const stablePinned = buildPinnedOrders(prior.chosen.passCoreUsed)
+                  const stableCoreOrders: XenonPlannedEnterOrder[] = []
+                  const stableCoreLegs: XenonObservedRankedCandidate[] = []
+                  const stableTested = new Map(prior.chosen.passTested)
+                  let stableCoreUsed = 0.0
+                  for (let idx = 0; idx < prior.chosen.passCoreOrders.length; idx++) {
+                    const leg = prior.chosen.passCoreLegs[idx]!
+                    const order = prior.chosen.passCoreOrders[idx]!
+                    const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - stableCoreUsed)
+                    if (!leg.pinned) {
+                      const ok = eligibleOrder(order, stablePinned.pinnedOrders)
+                      if (ok || nU === probeCap) stableTested.set(leg.sym, ok)
+                      if (!ok) continue
+                    }
+                    stableCoreOrders.push(order)
+                    stableCoreLegs.push(leg)
+                    stableCoreUsed += order.notionalUsd
+                  }
+                  const stableEtfOrders: XenonPlannedEnterOrder[] = []
+                  const stableEtfLegs: XenonObservedRankedCandidate[] = []
+                  let stableTotalUsed = stableCoreUsed
+                  for (const etf of prior.chosen.passEtfLegs) {
+                    const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - stableTotalUsed)
+                    const o = makeEtfOrder(etf, nU)
+                    if (o === null) continue
+                    if (!etf.pinned && !eligibleOrder(o, stablePinned.pinnedOrders)) continue
+                    stableEtfOrders.push(o)
+                    stableEtfLegs.push(etf)
+                    stableTotalUsed += o.notionalUsd
+                  }
+                  chosenPinned = buildPinnedOrders(stableCoreUsed)
+                  chosen = {
+                    passCoreOrders: stableCoreOrders,
+                    passCoreLegs: stableCoreLegs,
+                    passEtfOrders: stableEtfOrders,
+                    passEtfLegs: stableEtfLegs,
+                    passTested: stableTested,
+                    passCoreUsed: stableCoreUsed,
+                    passUsed: stableTotalUsed,
+                  }
+                  break
+                }
+                chosenPinned = actualPinned
+                chosen = runSelectedPass(chosenPinned.pinnedOrders)
+                passByEtfKey.set(chosenPinned.pinnedEtfNotionalKey, { pinned: chosenPinned, chosen })
+              }
+            }
+
+            const admittedCoreLegs = chosen.passCoreLegs
+            const admittedEtfLegs = chosen.passEtfLegs
+            const testedCoreEligibility = chosen.passTested
+            const pinnedOrders = chosenPinned.pinnedOrders
+            for (const o of chosen.passCoreOrders) orders.push(o)
+            for (const o of chosen.passEtfOrders) orders.push(o)
+            used = chosen.passUsed
+
+            const netSignalBpsBySymbol = new Map<string, number>()
+            for (const leg of [...admittedCoreLegs, ...admittedEtfLegs]) {
+              if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
+            }
+            let shortEligibilitySymbols = selected.shortEligibilitySymbols
+            if (side < 0) {
+              const coreBySym = new Map(selected.rankedCoreCandidates.map((leg) => [leg.sym, leg]))
+              const admittedCoreSyms = new Set(admittedCoreLegs.map((leg) => leg.sym))
+              shortEligibilitySymbols = selected.shortEligibilitySymbols.filter((sym) => {
+                const leg = coreBySym.get(sym)
+                if (leg === undefined) return true
+                if (admittedCoreSyms.has(sym)) return true
+                const tested = testedCoreEligibility.get(sym)
+                if (tested !== undefined) return tested
+                const probeOrder = makeCoreOrder(leg, probeCap)
+                return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+              })
+            }
+            this.lastObservedP2 = {
+              ...selected,
+              coreLegs: admittedCoreLegs,
+              etfLegs: admittedEtfLegs,
+              shortEligibilitySymbols,
+              netSignalBpsBySymbol,
             }
           }
         }

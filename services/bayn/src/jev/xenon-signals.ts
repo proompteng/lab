@@ -25,6 +25,7 @@ import {
   XENON_BASE_RISK_MULTIPLIER,
   xenonFlattenMinute,
   xenonP2ExitMinute,
+  XENON_TRIPLE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
 import { usesRollingXenon } from './protocol-features'
@@ -52,8 +53,11 @@ import {
   type SessionReentryFeeModel,
   type SessionReentrySourceOptions,
 } from './session-reentry-policy'
-import { v52CandidateSymbols } from './v47-equity-policy'
+import { portfolioRiskPolicyForProtocol, v52CandidateSymbols } from './v47-equity-policy'
+import { preferIndependentXenonLegs } from './xenon-concentration'
+import type { XenonExposurePreference } from '../strategy/xenon-intraday-core/observed-ranking'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
+import type { PeerContextIndex } from './xenon-peer-context'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
   const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
@@ -128,6 +132,11 @@ export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly featureFlags?: BaynFeatureFlags
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly eligibleObservedP2Order?: (
+    order: XenonPlannedEnterOrder,
+    pinnedOrders?: readonly XenonPlannedEnterOrder[],
+  ) => Result.Result<boolean, JevContractError>
+  readonly peerIndexFor?: (signalLookbackStartMinute: number) => PeerContextIndex | null
 }
 
 export interface XenonCandidateFeatureContext {
@@ -648,11 +657,15 @@ export const evaluateXenonPlanWithFullBasket = (
     histDvols.push(dollarVolumes)
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
-  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+  const planner = new XenonIntradayCorePlanner(policy, {
+    riskMultiplier,
+    ...(isV60PaperXenonProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
+  })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,
     equityUsd,
+    equityMicros: BigInt(portfolio.brokerState.account.equityMicros),
     totalMinutes,
     flattenBeforeCloseMinutes: policy.hardFlatBeforeCloseMinutes,
     symbols,
@@ -715,7 +728,10 @@ export const evaluateXenonPlanWithFullBasket = (
   let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
-  const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
+  const hasEligibilityFilter =
+    options?.eligibleCandidate !== undefined ||
+    options?.eligibleF1Hedge !== undefined ||
+    options?.eligibleObservedP2Order !== undefined
   const pinnedSymbols =
     (hasEligibilityFilter || observedRankingEnabled) && xenonFilledSymbols.length > 0
       ? new Set(xenonFilledSymbols)
@@ -743,10 +759,51 @@ export const evaluateXenonPlanWithFullBasket = (
       ),
     )
   }
+  let peerResolved = false
+  let resolvedPrefer: XenonExposurePreference | null = null
+  const preferIndependent: XenonExposurePreference | undefined =
+    observedRankingEnabled && originatingMinute !== 1 && protocol !== undefined && options?.peerIndexFor !== undefined
+      ? (slots, side, held) => {
+          if (slots.length === 0) return []
+          if (!peerResolved) {
+            peerResolved = true
+            const peers = options.peerIndexFor!(signalLookbackStartMinute)
+            resolvedPrefer =
+              peers == null
+                ? null
+                : preferIndependentXenonLegs(
+                    peers,
+                    originatingMinute,
+                    phaseTwo,
+                    portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
+                  )
+          }
+          return resolvedPrefer === null ? slots.map((slot) => slot.leader) : resolvedPrefer(slots, side, held)
+        }
+      : undefined
   const executionEligibility = {
+    ...(preferIndependent === undefined ? {} : { preferIndependent }),
     ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
+  let observedP2OrderError: JevContractError | undefined
+  const observedP2OrderEligibility =
+    observedP2Active && options?.eligibleObservedP2Order !== undefined
+      ? {
+          eligibleObservedP2Order: (
+            order: XenonPlannedEnterOrder,
+            pinnedOrders?: readonly XenonPlannedEnterOrder[],
+          ): boolean => {
+            if (observedP2OrderError !== undefined) return false
+            const decision = options.eligibleObservedP2Order!(order, pinnedOrders)
+            if (Result.isFailure(decision)) {
+              observedP2OrderError = decision.failure
+              return false
+            }
+            return decision.success
+          },
+        }
+      : {}
   const pinnedSides =
     observedOpeningActive && pinnedSymbols !== undefined
       ? new Map(
@@ -787,7 +844,9 @@ export const evaluateXenonPlanWithFullBasket = (
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
       ...executionEligibility,
+      ...observedP2OrderEligibility,
     })
+    if (observedP2OrderError !== undefined) return Result.fail(observedP2OrderError)
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs

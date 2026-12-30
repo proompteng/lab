@@ -1,5 +1,11 @@
 import type { XenonIntradayCorePolicy } from './policy'
-import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
+import type { XenonCluster, XenonOpenPosition, XenonOrderSide, XenonSymbolMeta } from './signals'
+
+export type XenonExposurePreference = <T extends { readonly sym: string }>(
+  slots: readonly { readonly leader: T; readonly alternatives: readonly T[] }[],
+  side: XenonOrderSide,
+  held: readonly Pick<XenonOpenPosition, 'symbol' | 'side'>[],
+) => readonly T[]
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   minValidUniverseSymbols: 4,
@@ -75,6 +81,8 @@ export interface XenonObservedP2Selection {
   readonly side: 1 | -1 | null
   readonly coreLegs: readonly XenonObservedRankedCandidate[]
   readonly etfLegs: readonly XenonObservedRankedCandidate[]
+  readonly rankedCoreCandidates: readonly XenonObservedRankedCandidate[]
+  readonly rankedEtfCandidates: readonly XenonObservedRankedCandidate[]
   readonly shortEligibilitySymbols: readonly string[]
   readonly netSignalBpsBySymbol: ReadonlyMap<string, number>
 }
@@ -174,6 +182,8 @@ const emptySelection = (
   side: null,
   coreLegs: [],
   etfLegs: [],
+  rankedCoreCandidates: [],
+  rankedEtfCandidates: [],
   shortEligibilitySymbols,
   netSignalBpsBySymbol: new Map(),
 })
@@ -264,6 +274,45 @@ export const observedP2ContinuationRejection = (input: {
 const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
   a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
 
+export const selectObservedP2BasketLegs = (input: {
+  readonly side: 1 | -1
+  readonly rankedCoreCandidates: readonly XenonObservedRankedCandidate[]
+  readonly rankedEtfCandidates: readonly XenonObservedRankedCandidate[]
+  readonly preferIndependent?: XenonExposurePreference
+}): {
+  readonly coreLegs: readonly XenonObservedRankedCandidate[]
+  readonly etfLegs: readonly XenonObservedRankedCandidate[]
+} => {
+  const config = OBSERVED_P2_RANKING_CONFIG
+  let selected: XenonObservedRankedCandidate[] = []
+  const clusterCounts = new Map<XenonCluster, number>()
+  for (const candidate of input.rankedCoreCandidates) {
+    if (selected.length >= config.maxCoreLegs) break
+    const count = clusterCounts.get(candidate.cluster) ?? 0
+    if (count >= config.maxCoreLegsPerCluster) continue
+    selected.push(candidate)
+    clusterCounts.set(candidate.cluster, count + 1)
+  }
+
+  selected.push(...input.rankedEtfCandidates.slice(0, config.maxEtfLegs))
+  if (input.preferIndependent !== undefined) {
+    const orderSide: XenonOrderSide = input.side > 0 ? 'LONG' : 'SHORT'
+    const pinned = selected.filter((leg) => leg.pinned)
+    const held = pinned.map((leg) => ({ symbol: leg.sym, side: orderSide }))
+    const slots = selected
+      .filter((leg) => !leg.pinned)
+      .map((leader) => {
+        const pool = leader.cluster === 'BROAD_INDEX' ? input.rankedEtfCandidates : input.rankedCoreCandidates
+        const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
+        return { leader, alternatives }
+      })
+    selected = [...pinned, ...input.preferIndependent(slots, orderSide, held)]
+  }
+  const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareRankedCandidates)
+  const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX')
+  return { coreLegs, etfLegs }
+}
+
 export const selectObservedP2Candidates = (input: {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
@@ -276,6 +325,7 @@ export const selectObservedP2Candidates = (input: {
   readonly observed: XenonObservedP2Input
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
+  readonly preferIndependent?: XenonExposurePreference
 }): XenonObservedP2Selection => {
   const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
   const nSym = symbols.length
@@ -418,20 +468,28 @@ export const selectObservedP2Candidates = (input: {
   }
 
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
-  const coreLegs: XenonObservedRankedCandidate[] = []
-  const clusterCounts = new Map<XenonCluster, number>()
-  for (const candidate of corePool.sort(compareRankedCandidates)) {
-    if (coreLegs.length >= config.maxCoreLegs) break
-    const count = clusterCounts.get(candidate.cluster) ?? 0
-    if (count >= config.maxCoreLegsPerCluster) continue
-    coreLegs.push(candidate)
-    clusterCounts.set(candidate.cluster, count + 1)
-  }
-  const etfLegs = etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs)
+  const rankedCoreCandidates = corePool.sort(compareRankedCandidates)
+  const rankedEtfCandidates = etfPool.sort(compareRankedCandidates)
+  const { coreLegs, etfLegs } = selectObservedP2BasketLegs({
+    side,
+    rankedCoreCandidates,
+    rankedEtfCandidates,
+    ...(input.preferIndependent === undefined ? {} : { preferIndependent: input.preferIndependent }),
+  })
   const netSignalBpsBySymbol = new Map<string, number>()
   for (const leg of [...coreLegs, ...etfLegs]) {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 
-  return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, shortEligibilitySymbols, netSignalBpsBySymbol }
+  return {
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    side,
+    coreLegs,
+    etfLegs,
+    rankedCoreCandidates,
+    rankedEtfCandidates,
+    shortEligibilitySymbols,
+    netSignalBpsBySymbol,
+  }
 }
