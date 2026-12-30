@@ -19,7 +19,7 @@ import {
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { originatingXenonDecisionMinute, evaluateXenonPlanWithFullBasket } from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonEntryWindow } from './xenon-window'
@@ -46,11 +46,12 @@ import {
   type Trailing5sTradeBucket,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
+import { trailing5sTradeBucketForSymbol } from './trade-anchored-snapshot'
 import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
-  trailing5sTradeBucketForSymbol,
+  usesObservedP2,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
@@ -485,10 +486,12 @@ export const loadNativeEntryObservation = <E, R>(
       }
       const v60PreflightOptions =
         canScopeXenon && (isV60 || reentryGateActive)
-          ? yield* Effect.fromResult(resolveXenonV59LiveSignalOptions(preflightObservation, undefined, signalOptions))
+          ? yield* Effect.fromResult(
+              resolveXenonV59LiveSignalOptions(preflightObservation, undefined, signalOptions, 'preflight'),
+            )
           : undefined
       const planned = canScopeXenon
-        ? xenonEntryOrdersWithFeatures(
+        ? evaluateXenonPlanWithFullBasket(
             preflightObservation,
             v60PreflightOptions !== undefined
               ? v60PreflightOptions.sessionClosedRoundTrips !== undefined
@@ -507,6 +510,8 @@ export const loadNativeEntryObservation = <E, R>(
                 },
           )
         : undefined
+      if (planned !== undefined && Result.isFailure(planned) && usesObservedP2(preflightObservation, signalOptions))
+        return yield* planned.failure
       if (planned !== undefined && Result.isSuccess(planned)) {
         const heldSymbols =
           input.portfolio.concurrentDisjointPositions === true
@@ -523,8 +528,8 @@ export const loadNativeEntryObservation = <E, R>(
         const cooldownWindow = checkPostStopCooldown
           ? postStopCooldownWindowForProtocol(input.protocol, initialSnapshot.manifest.observedAt)
           : undefined
-        const shortSymbolSet = new Set<string>()
-        if (!concurrentCapacityReached) {
+        const shortSymbolSet = new Set(planned.success.observedP2ShortPeers)
+        if (!concurrentCapacityReached && planned.success.observedP2ShortPeers === undefined) {
           const isShortAllowedByCooldown = (symbol: string) =>
             !(
               checkPostStopCooldown &&
@@ -534,7 +539,7 @@ export const loadNativeEntryObservation = <E, R>(
           let needShortMegaHedgePeers = false
           let needShortSemiPeers = false
           let needShortEtfPeers = false
-          for (const ctx of planned.success) {
+          for (const ctx of planned.success.featureContexts) {
             const { symbol, side, tag } = ctx.order
             if (heldSymbols?.has(symbol) === true) continue
             if (side === 'SHORT') {

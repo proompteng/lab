@@ -88,7 +88,7 @@ def main() -> None:
     games_lan_resource = resource("Service", "pelican-games-lan")
     games_lan_annotations = games_lan_resource["metadata"].get("annotations", {})
     assert games_lan_annotations.get("metallb.io/address-pool") == "metallb-ip-pool"
-    assert games_lan_annotations.get("metallb.io/loadBalancerIPs") == "100.100.244.184"
+    assert games_lan_annotations.get("metallb.io/loadBalancerIPs") == "100.100.244.185"
     games_lan_svc = games_lan_resource["spec"]
     assert games_lan_svc["type"] == "LoadBalancer"
     assert games_lan_svc["externalTrafficPolicy"] == "Local"

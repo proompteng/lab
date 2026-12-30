@@ -211,7 +211,7 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
     }
   })
 
-  test('Flipt GitOps catalog registers the exact 2 retained bayn_* boolean flags, both defaulting false', () => {
+  test('Flipt GitOps catalog registers the exact 2 retained bayn_* boolean flags, both enabled for V60 PAPER', () => {
     const catalog = FeaturesCatalogSchema.parse(
       YAML.parse(
         readFileSync(resolve(repoRoot, 'argocd/applications/feature-flags/gitops/default/features.yaml'), 'utf8'),
@@ -237,7 +237,7 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
       })),
     ).toEqual([...EXPECTED_BAYN_FLAGS])
     for (const flag of baynFlags) {
-      expect(flag.enabled, `${flag.key} must default to false until reviewed rollout`).toBe(false)
+      expect(flag.enabled, `${flag.key} must be enabled for the reviewed V60 PAPER rollout`).toBe(true)
     }
   })
 

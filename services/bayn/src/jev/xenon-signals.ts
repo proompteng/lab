@@ -10,6 +10,7 @@ import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
+import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
@@ -355,16 +356,18 @@ const extractObservedWindowStats = (
     ) {
       return null
     }
+    if (bar.volume === 0) {
+      if (t === startMinute || t === endMinute) return null
+      continue
+    }
     if (t >= volumeStartMinute) {
       totalVolume += bar.volume
-      if (bar.volume > 0) {
-        if (bar.vwap !== undefined && bar.vwap !== null) {
-          vwapDollarVolumeUsd += bar.vwap * bar.volume
-          dollarVolumeUsd += bar.vwap * bar.volume
-        } else {
-          vwapComplete = false
-          dollarVolumeUsd += bar.close * bar.volume
-        }
+      if (bar.vwap !== undefined && bar.vwap !== null) {
+        vwapDollarVolumeUsd += bar.vwap * bar.volume
+        dollarVolumeUsd += bar.vwap * bar.volume
+      } else {
+        vwapComplete = false
+        dollarVolumeUsd += bar.close * bar.volume
       }
       if (!Number.isFinite(dollarVolumeUsd) || !Number.isFinite(vwapDollarVolumeUsd) || !Number.isFinite(totalVolume)) {
         return null
@@ -376,7 +379,7 @@ const extractObservedWindowStats = (
   if (endMinute - 5 >= startMinute) {
     const endBar = byMinute.get(endMinute)
     const refBar = byMinute.get(endMinute - 5)
-    if (endBar !== undefined && refBar !== undefined) {
+    if (endBar !== undefined && refBar !== undefined && refBar.volume > 0) {
       const ret = (endBar.close / refBar.close - 1) * 10_000
       if (Number.isFinite(ret)) retRecentBps = ret
     }
@@ -433,12 +436,31 @@ export const xenonDecisionWindow = (
   return Result.succeed({ session, open, totalMinutes, minute, originatingMinute })
 }
 
-const evaluateXenonPlan = (
+export const rollingCloseRejection = (
+  symbol: string,
+  side: XenonOrderSide,
+  startClose: number | undefined,
+  endClose: number | undefined,
+): string | undefined => {
+  if (startClose === undefined || endClose === undefined)
+    return `Xenon target ${symbol} lacks completed rolling evidence`
+  const start = scaledNumber(startClose, 'rolling close', 1_000_000_000)
+  const end = scaledNumber(endClose, 'rolling close', 1_000_000_000)
+  if (Result.isFailure(start) || Result.isFailure(end) || start.success <= 0n || end.success <= 0n)
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  const move = side === 'SHORT' ? start.success - end.success : end.success - start.success
+  if (move * 10_000n < start.success * BigInt(policy.p2MidMinReturnBps))
+    return `Xenon target ${symbol} no longer confirms the ${policy.p2MidMinReturnBps}bp rolling signal during grace`
+  return undefined
+}
+
+export const evaluateXenonPlanWithFullBasket = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<
   {
     readonly orders: readonly XenonPlannedOrder[]
+    readonly observedP2ShortPeers?: readonly string[]
     readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
     readonly rqBps: number | null
@@ -665,6 +687,22 @@ const evaluateXenonPlan = (
       ...executionEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
+    if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
+      // Keep the checkpoint and any fills pinned. Only a pending leg needs
+      // to confirm again on this completed bar before requesting an answer.
+      orders = orders.filter((order) => {
+        if (order.action !== 'ENTER') return true
+        const bars = bySymbol.get(order.symbol)
+        return (
+          rollingCloseRejection(
+            order.symbol,
+            order.side,
+            bars?.get(signalLookbackStartMinute)?.close,
+            bars?.get(minute)?.close,
+          ) === undefined
+        )
+      })
+    }
   } else {
     const opening = {
       o0: rows.map((row) => row.get(0)?.open ?? null),
@@ -774,7 +812,7 @@ const evaluateXenonPlan = (
   }
 
   const signalMetrics = planner.exportSignalMetrics()
-  const observedNetSignals = planner.exportObservedNetSignalBps()
+  const observedP2 = planner.exportObservedP2()
   const featureContexts: XenonCandidateFeatureContext[] = []
   if (orders.some((order) => order.action === 'ENTER')) {
     const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = signalMetrics
@@ -782,8 +820,9 @@ const evaluateXenonPlan = (
       if (order.action !== 'ENTER') continue
       const symbolIndex = symbolIndexByName.get(order.symbol)
       const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
+      const atr10Bps = symbolIndex === undefined ? undefined : atr[symbolIndex]
       const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
-      if (symbolIndex === undefined || meta === undefined || originatingBar === undefined) {
+      if (symbolIndex === undefined || meta === undefined || atr10Bps === undefined || originatingBar === undefined) {
         return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
@@ -798,7 +837,7 @@ const evaluateXenonPlan = (
         }
         tobUsd = order.side === 'LONG' ? quote.askNotionalUsd : quote.bidNotionalUsd
         if (isObservedP2Leg) {
-          const netSignal = observedNetSignals.get(order.symbol)
+          const netSignal = observedP2?.netSignalBpsBySymbol.get(order.symbol)
           if (netSignal === undefined || !Number.isFinite(netSignal)) {
             return invalid(`Missing observed signal for ${order.symbol} under observed ranking`)
           }
@@ -813,7 +852,7 @@ const evaluateXenonPlan = (
         mktEr,
         rqBps,
         rawSignalValue,
-        atr10Bps: atr[symbolIndex] ?? 240.0,
+        atr10Bps,
         volScale,
         dvol10Usd: dvol[symbolIndex] ?? 0.0,
         tobUsd,
@@ -830,30 +869,17 @@ const evaluateXenonPlan = (
     orders,
     fullOriginatingOrders,
     featureContexts,
+    ...(observedP2Active ? { observedP2ShortPeers: observedP2?.shortEligibilitySymbols ?? [] } : {}),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })
 }
 
-export const evaluateXenonPlanWithFullBasket = (
-  observation: XenonObservation,
-  options?: XenonSignalOptions,
-): Result.Result<
-  {
-    readonly orders: readonly XenonPlannedOrder[]
-    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
-    readonly featureContexts: readonly XenonCandidateFeatureContext[]
-    readonly rqBps: number | null
-    readonly rqBenchmarkAtr10Bps: number | null
-  },
-  JevContractError
-> => evaluateXenonPlan(observation, options)
-
 export const xenonOrders = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonPlannedOrder[], JevContractError> =>
-  evaluateXenonPlan(observation, options).pipe(Result.map(({ orders }) => orders))
+  evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ orders }) => orders))
 
 export const xenonEntryOrders = (
   observation: XenonObservation,
@@ -867,4 +893,4 @@ export const xenonEntryOrdersWithFeatures = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonCandidateFeatureContext[], JevContractError> =>
-  evaluateXenonPlan(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))
+  evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))

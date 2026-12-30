@@ -1231,6 +1231,49 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     })
   })
 
+  test('v60 flatten waits for crossed fills, then cancels the resized stop before releasing the balance', async () => {
+    const sc = await buildV60Scenario({
+      totalShares: 360,
+      filledShares: 360,
+      accountId: 'v60-crossed-flatten',
+      entryPriceMicros: 250_000_000n,
+    })
+    const at = utcInstantFromEpochMillis(
+      Date.parse(sc.fx.cycle.window.executionCloseAt) - v60.flattenBeforeCloseMinutes * 60_000,
+    )
+    const { parent, profit, stop } = sc.makeBracketOrders(at, 360)
+    const cancels: string[] = []
+    const advance = (visible: number, status: OrderStatus) =>
+      runAdvance({
+        sc,
+        at,
+        closeDue: true,
+        recon: sc.makeReconV8(
+          at,
+          [makePositionRecord(sc.fx.accountId, sc.symbol, visible, sc.entryMicros, at)],
+          [
+            parent,
+            { ...profit, quantityAtoms: sh(310).toString(), filledQuantityAtoms: sh(10).toString(), status },
+            { ...stop, quantityAtoms: sh(350).toString(), filledQuantityAtoms: sh(50).toString(), status },
+          ],
+        ),
+        protective: [{ intent: sc.entryIntent, stateVersion: 1, updatedAt: sc.fx.entryAt }],
+        marketData: makeMarketService(sc.symbol, 250, 250.05, at),
+        flags: { xenonTripleRisk: true },
+        cancels,
+      })
+
+    expect(await advance(310, OrderStatus.PartiallyFilled)).toMatchObject({
+      _tag: 'Step',
+      step: { _tag: 'Wait', waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
+    })
+    expect(cancels).toEqual([])
+    expect(await advance(300, OrderStatus.PartiallyFilled)).toMatchObject({ _tag: 'PostMutationReconciliation' })
+    expect(cancels).toEqual([`${sc.entryIntent.intentId}:${stop.brokerOrderId}`])
+    expect(await advance(300, OrderStatus.Canceled)).toEqual({ _tag: 'Ready' })
+    expect(cancels).toHaveLength(1)
+  })
+
   test('over-limit entry stops block new Entry via decideAccountProtection but never block V8 OCO re-arm or flatten', async () => {
     const sc = await buildV60Scenario({
       symbol: 'NFLX',

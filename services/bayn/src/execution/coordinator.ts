@@ -172,19 +172,18 @@ export const dryRunSubmit = (
     ),
   )
 
+// nextInstant may put STARTED ahead of the local clock. Never move a broker timestamp.
+const localOutcomeInstant = (started: MutationEvent) =>
+  currentInstant.pipe(Effect.map((now) => (now < started.occurredAt ? started.occurredAt : now)))
+
 const denyStartedSubmit = (
   mutations: MutationStore['Service'],
   started: MutationEvent,
   denialReason: SubmissionDenialReason,
 ) =>
-  currentInstant.pipe(
+  localOutcomeInstant(started).pipe(
     Effect.flatMap((occurredAt) =>
-      mutations.submitDenied(
-        started.intentId,
-        started.requestHash,
-        occurredAt < started.occurredAt ? started.occurredAt : occurredAt,
-        denialReason,
-      ),
+      mutations.submitDenied(started.intentId, started.requestHash, occurredAt, denialReason),
     ),
   )
 
@@ -201,7 +200,7 @@ const persistSubmitDecision = (
         services.mutations.submitRejected(started.intentId, started.requestHash, evidence),
       SubmitDenied: ({ denialReason }) => denyStartedSubmit(services.mutations, started, denialReason),
       SubmitUnknown: ({ brokerOrderId, evidence }) =>
-        (evidence === undefined ? currentInstant : Effect.succeed(evidence.observedAt)).pipe(
+        (evidence === undefined ? localOutcomeInstant(started) : Effect.succeed(evidence.observedAt)).pipe(
           Effect.flatMap((occurredAt) =>
             services.mutations.submitUnknown(
               started.intentId,
@@ -364,36 +363,39 @@ export const submitProtectionClose = (prepared: PreparedProtectionClose, consist
 
 const persistCancelDecision = (
   services: MutationServices,
-  intentId: string,
-  requestHash: string,
+  started: MutationEvent,
   brokerOrderId: string,
   decision: CancelPersistenceDecision,
 ) =>
   Match.value(decision).pipe(
     Match.tagsExhaustive({
       CancelAccepted: ({ evidence }) =>
-        services.mutations.cancelAccepted(intentId, requestHash, brokerOrderId, evidence),
+        services.mutations.cancelAccepted(started.intentId, started.requestHash, brokerOrderId, evidence),
       CancelUnknown: ({ evidence }) =>
-        (evidence === undefined ? currentInstant : Effect.succeed(evidence.observedAt)).pipe(
+        (evidence === undefined ? localOutcomeInstant(started) : Effect.succeed(evidence.observedAt)).pipe(
           Effect.flatMap((occurredAt) =>
-            services.mutations.cancelUnknown(intentId, requestHash, brokerOrderId, occurredAt, evidence),
+            services.mutations.cancelUnknown(
+              started.intentId,
+              started.requestHash,
+              brokerOrderId,
+              occurredAt,
+              evidence,
+            ),
           ),
         ),
     }),
   )
 
-const cancelAtBroker = (services: MutationServices, intentId: string, requestHash: string, brokerOrderId: string) =>
+const cancelAtBroker = (services: MutationServices, started: MutationEvent, brokerOrderId: string) =>
   services.broker.cancel(brokerOrderId).pipe(
     Effect.matchEffect({
-      onFailure: (error) =>
-        persistCancelDecision(services, intentId, requestHash, brokerOrderId, decideCancelFailure(error)),
+      onFailure: (error) => persistCancelDecision(services, started, brokerOrderId, decideCancelFailure(error)),
       onSuccess: (receipt) =>
         persistCancelDecision(
           services,
-          intentId,
-          requestHash,
+          started,
           brokerOrderId,
-          decideCancelSuccess(brokerOrderId, requestHash, receipt),
+          decideCancelSuccess(brokerOrderId, started.requestHash, receipt),
         ),
     }),
   )
@@ -422,9 +424,7 @@ const startCancel = (
       ),
     ),
     Effect.flatMap((started) =>
-      started.started
-        ? cancelAtBroker(services, stored.intent.intentId, requestHash, brokerOrderId)
-        : Effect.succeed(started.event),
+      started.started ? cancelAtBroker(services, started.event, brokerOrderId) : Effect.succeed(started.event),
     ),
   )
 

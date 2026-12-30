@@ -68,7 +68,7 @@ spec:
                 name: bayn-valkey-connection
           env:
             - name: BAYN_CODE_REVISION
-              value: 1fcf162085b43fb9ce191ad90abf7869fe63173c
+              value: ba226ad118a84718e9225eda061be6fc99937547
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
               value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
             - name: RESTATE_INGRESS_ORIGIN
@@ -90,7 +90,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:a22c8f49ce54bf5d476fcf28f1ac1a5b41b90e63cd370408ef41f49f72df21e4
+              value: sha256:be31096b7dc3f81365f8bba32dbe7c2b0a1ce705c40a1fee963181f747829934
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
@@ -106,6 +106,14 @@ spec:
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY
               value: none
+            - name: BAYN_CAPITAL_ACTIVATION_REQUEST
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-auth
+                  key: capital-activation-request
+                  optional: true
+            - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
+              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:be31096b7dc3f81365f8bba32dbe7c2b0a1ce705c40a1fee963181f747829934\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"ba226ad118a84718e9225eda061be6fc99937547\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:a22c8f49ce54bf5d476fcf28f1ac1a5b41b90e63cd370408ef41f49f72df21e4\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"1fcf162085b43fb9ce191ad90abf7869fe63173c\"\n  },\n  \"requestHash\": \"fc5abdb8dc153c5a81e61e8741bde69403806f6461df29d3f42e04d04d4fca0a\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT

@@ -47,6 +47,14 @@ type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionRea
 
 const BASKET_SCALE_DENOM = 1_000_000_000n
 
+// At most four opening legs or three rolling legs. Try all together first,
+// then every way to keep a higher priority leg before giving it up.
+const fundingChoices = (ranked: readonly XenonPlannedEnterOrder[]) => {
+  let choices: XenonPlannedEnterOrder[][] = [[]]
+  for (const leg of ranked) choices = choices.flatMap((choice) => [[...choice, leg], choice])
+  return choices.filter((choice) => choice.length > 0)
+}
+
 const absBigInt = (value: bigint): bigint => (value < 0n ? -value : value)
 const minBigInt = (a: bigint, b: bigint): bigint => (a < b ? a : b)
 const maxBigInt = (a: bigint, b: bigint): bigint => (a > b ? a : b)
@@ -190,9 +198,9 @@ export const selectFundedXenonBasket = (
           ? suppliedF1DirNotionalMicros
           : filteredF1DirNotionalMicros
         : undefined
-    const selectBasket = () =>
+    const selectBasket = (candidates = orders) =>
       applyV59BasketHedgePolicy({
-        orders,
+        orders: candidates,
         decisionsBySymbol,
         mode: 'STRICT_HEDGE_PRESERVING',
         equityMicros,
@@ -207,9 +215,6 @@ export const selectFundedXenonBasket = (
       }
     }
 
-    // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
-    // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
-    // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
     const isV60 = isV60PaperXenonProtocol(observation.protocol)
     const isV60TripleRisk =
       effectiveXenonRiskMultiplier(observation.protocol, options?.featureFlags) === XENON_TRIPLE_RISK_MULTIPLIER
@@ -238,57 +243,17 @@ export const selectFundedXenonBasket = (
     const origF1DirMicros = isF1Plan ? (plannedF1DirNotionalMicros ?? 0n) : 0n
     const featureFlagOption = options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
 
-    const rejectUnfundedSymbols = (symbolsToReject: readonly string[]) => {
-      fundedBySymbol.clear()
-      for (const sym of symbolsToReject) {
-        entryPlanRejections[sym] = 'NO_FUNDED_CANDIDATES'
-        delete decisionsBySymbol[sym]
-      }
-      finalBasket = selectBasket()
-    }
+    const isHeld = (order: XenonPlannedEnterOrder) => filledSet.has(order.symbol) || heldSymbols.has(order.symbol)
 
-    const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
-    let finalBasket = basket
-    for (let iteration = 0; iteration <= orders.length; iteration++) {
-      if (!isV60) {
-        let changed = false
-        for (const order of finalBasket.admittedOrders) {
-          if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
-          const prior = fundedBySymbol.get(order.symbol)
-          if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
-          const ctx = contextBySymbol.get(order.symbol)
-          const funded =
-            ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx, featureFlagOption)
-          if (funded === null) {
-            changed = true
-            fundedBySymbol.delete(order.symbol)
-            entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
-            delete decisionsBySymbol[order.symbol]
-          } else {
-            fundedBySymbol.set(order.symbol, { notionalMicros: order.notionalMicros, funded })
-          }
-        }
-        if (!changed) break
-        finalBasket = selectBasket()
-        continue
-      }
-
-      const heldBasketOrders: XenonPlannedEnterOrder[] = []
-      const unfilledBasketOrders: XenonPlannedEnterOrder[] = []
-      for (const order of finalBasket.admittedOrders) {
-        if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) {
-          heldBasketOrders.push(order)
-        } else {
-          unfilledBasketOrders.push(order)
-        }
-      }
-      if (unfilledBasketOrders.length === 0) break
+    function* fundV60Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
+      const heldBasketOrders = admittedOrders.filter(isHeld)
+      const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
 
       // Derive held-fill scale ceiling so subsequent legs match already-filled notional ratios
       // instead of re-enlarging when equity or buying power changes between fills.
       let heldCapPpb = BASKET_SCALE_DENOM
       const admDirMicros = isF1Plan
-        ? finalBasket.admittedOrders
+        ? admittedOrders
             .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
             .reduce((sum, order) => sum + order.notionalMicros, 0n)
         : 0n
@@ -352,14 +317,10 @@ export const selectFundedXenonBasket = (
       if (rawMaxLeg > 0n) {
         upperPpb = minBigInt(upperPpb, (effectiveMaxPerSymbolMicros * BASKET_SCALE_DENOM) / rawMaxLeg)
       }
-      if (upperPpb <= 0n) {
-        rejectUnfundedSymbols(unfilledBasketOrders.map((order) => order.symbol))
-        continue
-      }
+      if (upperPpb <= 0n) return undefined
 
       const evaluateScaledBasket = (scalePpb: bigint) =>
         Result.gen(function* () {
-          const failedSymbols: string[] = []
           const entries: {
             readonly order: XenonPlannedEnterOrder
             readonly funded: FundedXenonEntry
@@ -379,10 +340,7 @@ export const selectFundedXenonBasket = (
               scalePpb === BASKET_SCALE_DENOM
                 ? order.notionalMicros
                 : scaleNotionalMicrosFloorToCents(order.notionalMicros, scalePpb, BASKET_SCALE_DENOM)
-            if (scaledNotionalMicros <= 0n) {
-              failedSymbols.push(order.symbol)
-              continue
-            }
+            if (scaledNotionalMicros <= 0n) continue
             const scaledOrder: XenonPlannedEnterOrder =
               scaledNotionalMicros === order.notionalMicros
                 ? order
@@ -394,10 +352,7 @@ export const selectFundedXenonBasket = (
             const ctx = contextBySymbol.get(order.symbol)
             const funded =
               ctx === undefined ? null : yield* fundV59Order(observation, capacity, scaledOrder, ctx, featureFlagOption)
-            if (funded === null) {
-              failedSymbols.push(order.symbol)
-              continue
-            }
+            if (funded === null) continue
             const entryPriceMicros = fundedEntryPriceMicros(funded)
             const shares = BigInt(funded.exitPlan.maximumQuantityAtoms) / quantityScale
             const requestedShares = entryPriceMicros > 0n ? scaledNotionalMicros / entryPriceMicros : 0n
@@ -455,8 +410,9 @@ export const selectFundedXenonBasket = (
             entries.push({ order, funded, entryPriceMicros })
           }
 
+          const complete = entries.length === unfilledBasketOrders.length
           const fitsAggregate =
-            failedSymbols.length === 0 &&
+            complete &&
             !anyDisproportionatelyClipped &&
             fitsPerSymbol &&
             fitsPrefixNet &&
@@ -464,27 +420,12 @@ export const selectFundedXenonBasket = (
             sumBp <= capacity.buyingPowerMicros &&
             sumOpenRisk <= capacity.remainingOpenRiskMicros
 
-          return { failedSymbols, entries, fitsAggregate }
+          return { complete, entries, fitsAggregate }
         })
 
-      const commitFundedEntries = (
-        entries: readonly { readonly order: XenonPlannedEnterOrder; readonly funded: FundedXenonEntry }[],
-      ) => {
-        fundedBySymbol.clear()
-        for (const { order, funded } of entries) {
-          fundedBySymbol.set(order.symbol, { notionalMicros: order.notionalMicros, funded })
-        }
-      }
-
       const evalAtUpper = yield* evaluateScaledBasket(upperPpb)
-      if (evalAtUpper.failedSymbols.length > 0) {
-        rejectUnfundedSymbols(evalAtUpper.failedSymbols)
-        continue
-      }
-      if (evalAtUpper.fitsAggregate) {
-        commitFundedEntries(evalAtUpper.entries)
-        break
-      }
+      if (!evalAtUpper.complete) return undefined
+      if (evalAtUpper.fitsAggregate) return evalAtUpper.entries[0]?.funded
 
       let minOneSharePpb = 1n
       for (const { order, entryPriceMicros } of evalAtUpper.entries) {
@@ -493,19 +434,9 @@ export const selectFundedXenonBasket = (
         const legMinPpb = (neededNotional * BASKET_SCALE_DENOM + order.notionalMicros - 1n) / order.notionalMicros
         if (legMinPpb > minOneSharePpb) minOneSharePpb = legMinPpb
       }
-      if (minOneSharePpb >= upperPpb) {
-        rejectUnfundedSymbols(unfilledBasketOrders.map((order) => order.symbol))
-        continue
-      }
+      if (minOneSharePpb >= upperPpb) return undefined
       const evalAtMin = yield* evaluateScaledBasket(minOneSharePpb)
-      if (!evalAtMin.fitsAggregate) {
-        rejectUnfundedSymbols(
-          evalAtMin.failedSymbols.length > 0
-            ? evalAtMin.failedSymbols
-            : unfilledBasketOrders.map((order) => order.symbol),
-        )
-        continue
-      }
+      if (!evalAtMin.fitsAggregate) return undefined
 
       let low = minOneSharePpb
       let high = upperPpb - 1n
@@ -520,29 +451,77 @@ export const selectFundedXenonBasket = (
           high = mid - 1n
         }
       }
-      commitFundedEntries(bestEval.entries)
-      break
-    }
-    for (const symbol of Object.keys(finalBasket.droppedReasons)) {
-      if (reconciled && !contextBySymbol.has(symbol)) continue
-      entryPlanRejections[symbol] ??= Object.hasOwn(basket.droppedReasons, symbol)
-        ? 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
-        : 'NO_FUNDED_CANDIDATES'
+      return bestEval.entries[0]?.funded
     }
 
-    const prioritizeByJevEvidence =
-      isV60 &&
-      options?.featureFlags?.xenonObservedRanking === true &&
-      finalBasket.admittedOrders.length > 0 &&
-      finalBasket.admittedOrders.every((order) => order.tag.startsWith('P2_MID'))
-    const funded = selectExecutableFundedOrder({
-      admittedOrders: finalBasket.admittedOrders,
-      filledSet,
-      heldSymbols,
-      fundedBySymbol,
-      decisionsBySymbol,
-      prioritizeByJevEvidence,
-    })
+    let funded: FundedXenonEntry | undefined
+    if (isV60) {
+      const enters = orders.filter((order) => order.action === 'ENTER')
+      const held = enters.filter(isHeld)
+      const pending = enters.filter((order) => !isHeld(order) && decisionsBySymbol[order.symbol]?.admitted)
+      const observedP2 =
+        options?.featureFlags?.xenonObservedRanking === true && pending.every((o) => o.tag.startsWith('P2_MID'))
+      const rank = new Map(basket.admittedOrders.map((order, index) => [order.symbol, index]))
+      const ranked = pending.toSorted((a, b) => {
+        if (!observedP2) return (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
+        return Number(
+          decisionsBySymbol[b.symbol]!.compositeQualityMicros - decisionsBySymbol[a.symbol]!.compositeQualityMicros,
+        )
+      })
+      let fundedLegs: readonly XenonPlannedEnterOrder[] = []
+      for (const choice of fundingChoices(ranked)) {
+        // Always start from unscaled orders. Recheck the pair and rescale the
+        // hedge against the original plan; a prior fill cannot be dropped.
+        const candidates = [...held, ...choice]
+        const { admittedOrders } = selectBasket(candidates)
+        if (admittedOrders.length !== candidates.length) continue
+        funded = yield* fundV60Basket(admittedOrders)
+        if (funded === undefined) continue
+        fundedLegs = choice
+        break
+      }
+      for (const leg of pending) {
+        if (!fundedLegs.includes(leg)) entryPlanRejections[leg.symbol] = 'NO_FUNDED_CANDIDATES'
+      }
+    } else {
+      const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
+      let finalBasket = basket
+      for (let iteration = 0; iteration <= orders.length; iteration++) {
+        let changed = false
+        for (const order of finalBasket.admittedOrders) {
+          if (isHeld(order)) continue
+          const prior = fundedBySymbol.get(order.symbol)
+          if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
+          const ctx = contextBySymbol.get(order.symbol)
+          const entry =
+            ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx, featureFlagOption)
+          if (entry === null) {
+            changed = true
+            fundedBySymbol.delete(order.symbol)
+            entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
+            delete decisionsBySymbol[order.symbol]
+          } else {
+            fundedBySymbol.set(order.symbol, { notionalMicros: order.notionalMicros, funded: entry })
+          }
+        }
+        if (!changed) break
+        finalBasket = selectBasket()
+      }
+      for (const symbol of Object.keys(finalBasket.droppedReasons)) {
+        if (reconciled && !contextBySymbol.has(symbol)) continue
+        entryPlanRejections[symbol] ??= Object.hasOwn(basket.droppedReasons, symbol)
+          ? 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+          : 'NO_FUNDED_CANDIDATES'
+      }
+      for (const order of finalBasket.admittedOrders) {
+        if (isHeld(order)) continue
+        const verified = fundedBySymbol.get(order.symbol)
+        if (verified?.notionalMicros !== order.notionalMicros) continue
+        funded = verified.funded
+        break
+      }
+    }
+
     if (funded !== undefined) {
       return {
         entryPlanRejections,
@@ -554,33 +533,3 @@ export const selectFundedXenonBasket = (
     }
     return { entryPlanRejections, selected: [] }
   })
-
-function selectExecutableFundedOrder(input: {
-  readonly admittedOrders: readonly XenonPlannedEnterOrder[]
-  readonly filledSet: ReadonlySet<string>
-  readonly heldSymbols: ReadonlySet<string>
-  readonly fundedBySymbol: ReadonlyMap<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>
-  readonly decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>
-  readonly prioritizeByJevEvidence: boolean
-}): FundedXenonEntry | undefined {
-  let bestFunded: FundedXenonEntry | undefined
-  let bestQualityMicros: bigint | undefined
-  for (const order of input.admittedOrders) {
-    if (input.filledSet.has(order.symbol) || input.heldSymbols.has(order.symbol)) continue
-    const verified = input.fundedBySymbol.get(order.symbol)
-    if (verified === undefined || verified.notionalMicros !== order.notionalMicros) continue
-    if (!input.prioritizeByJevEvidence) return verified.funded
-    const decision = input.decisionsBySymbol[order.symbol]
-    const qualityMicros = decision?.admitted === true ? decision.compositeQualityMicros : undefined
-    if (bestFunded === undefined) {
-      bestFunded = verified.funded
-      bestQualityMicros = qualityMicros
-      continue
-    }
-    if (qualityMicros !== undefined && (bestQualityMicros === undefined || qualityMicros > bestQualityMicros)) {
-      bestFunded = verified.funded
-      bestQualityMicros = qualityMicros
-    }
-  }
-  return bestFunded
-}
