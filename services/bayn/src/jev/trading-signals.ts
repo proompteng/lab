@@ -20,6 +20,7 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
+  effectiveXenonRiskMultiplier,
   originatingXenonDecisionMinute,
   xenonDecisionWindow,
   xenonEntryOrdersWithFeatures,
@@ -1036,7 +1037,10 @@ const pricedP2Sides = (
     const bars = indexedBarsBySymbol(snapshot, index).get(symbol)?.byEventMs
     const origin = bars?.get(index.rangeStartMs + originatingMinute * 60_000)
     const lastBar = bars?.get(index.rangeEndMs - 60_000)
-    const sides = new Map<XenonOrderSide, PricedXenonEntry>()
+    const sides = new Map<
+      XenonOrderSide,
+      { readonly priced: PricedXenonEntry; readonly originatingBarCloseMicros: bigint }
+    >()
     if (
       origin?.final !== true ||
       lastBar?.final !== true ||
@@ -1053,6 +1057,7 @@ const pricedP2Sides = (
       portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX'
         ? defaultXenonIntradayCorePolicy.etfStopBps
         : defaultXenonIntradayCorePolicy.p2StopBps
+    const originatingBarCloseMicros = usdToMicros(origin.close)
     for (const side of ['LONG', 'SHORT'] as const) {
       const price = yield* priceXenonEntry({
         symbol,
@@ -1063,7 +1068,7 @@ const pricedP2Sides = (
         minute,
         originatingMinute,
         stopBps,
-        originatingBarCloseMicros: usdToMicros(origin.close),
+        originatingBarCloseMicros,
         options: {
           tradeAnchoredEntryPolicy,
           ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
@@ -1073,7 +1078,7 @@ const pricedP2Sides = (
           (cause) => new JevContractError({ message: `Cannot price observed P2 candidate ${symbol}`, cause }),
         ),
       )
-      if (price !== null) sides.set(side, price)
+      if (price !== null) sides.set(side, { priced: price, originatingBarCloseMicros })
     }
     return sides
   })
@@ -1143,7 +1148,13 @@ export const resolveXenonV59LiveSignalOptions = (
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const observedP2 = usesObservedP2(observation, options)
-    const marketEligible = new Map<string, ReadonlyMap<XenonOrderSide, PricedXenonEntry | null>>()
+    const marketEligible = new Map<
+      string,
+      ReadonlyMap<
+        XenonOrderSide,
+        { readonly priced: PricedXenonEntry; readonly originatingBarCloseMicros: bigint } | null
+      >
+    >()
 
     for (const symbol of manifest.candidateSymbols ?? protocol.candidateSymbols) {
       if (filledSet.has(symbol)) continue
@@ -1162,7 +1173,10 @@ export const resolveXenonV59LiveSignalOptions = (
         !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index)
       )
         continue
-      const sides: ReadonlyMap<XenonOrderSide, PricedXenonEntry | null> = observedP2
+      const sides: ReadonlyMap<
+        XenonOrderSide,
+        { readonly priced: PricedXenonEntry; readonly originatingBarCloseMicros: bigint } | null
+      > = observedP2
         ? yield* pricedP2Sides(observation, index, symbol, signalMinute, originatingMinute)
         : new Map([
             ['LONG', null],
@@ -1236,12 +1250,15 @@ export const resolveXenonV59LiveSignalOptions = (
         order: Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0],
         pinnedOrders?: readonly Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0][],
       ) => {
-        const priced = marketEligible.get(order.symbol)?.get(order.side)
-        if (priced === null || priced === undefined) return Result.succeed(false)
+        const entry = marketEligible.get(order.symbol)?.get(order.side)
+        if (entry === null || entry === undefined) return Result.succeed(false)
         return canFundV60ObservedOrder({
           observation: fundingObservation,
           order,
-          priced,
+          priced: entry.priced,
+          originatingBarCloseMicros: entry.originatingBarCloseMicros,
+          minute: signalMinute,
+          originatingMinute,
           capacity,
           ...(pinnedOrders === undefined ? {} : { pinnedOrders }),
           stage,

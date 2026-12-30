@@ -75,8 +75,6 @@ export interface XenonObservedP2Selection {
   readonly side: 1 | -1 | null
   readonly coreLegs: readonly XenonObservedRankedCandidate[]
   readonly etfLegs: readonly XenonObservedRankedCandidate[]
-  readonly rankedCoreCandidates: readonly XenonObservedRankedCandidate[]
-  readonly rankedEtfCandidates: readonly XenonObservedRankedCandidate[]
   readonly shortEligibilitySymbols: readonly string[]
   readonly netSignalBpsBySymbol: ReadonlyMap<string, number>
 }
@@ -176,8 +174,6 @@ const emptySelection = (
   side: null,
   coreLegs: [],
   etfLegs: [],
-  rankedCoreCandidates: [],
-  rankedEtfCandidates: [],
   shortEligibilitySymbols,
   netSignalBpsBySymbol: new Map(),
 })
@@ -279,9 +275,23 @@ export const selectObservedP2Candidates = (input: {
   readonly dvol: readonly number[]
   readonly observed: XenonObservedP2Input
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
+  readonly excludedEntrySymbols?: ReadonlySet<string>
   readonly pinnedSymbols?: ReadonlySet<string>
 }): XenonObservedP2Selection => {
-  const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
+  const {
+    policy,
+    symbols,
+    cm,
+    c150,
+    valM,
+    val150,
+    atr,
+    dvol,
+    observed,
+    eligibleCandidate,
+    excludedEntrySymbols,
+    pinnedSymbols,
+  } = input
   const nSym = symbols.length
   if (
     !Number.isFinite(policy.minOrderNotionalUsd) ||
@@ -402,6 +412,7 @@ export const selectObservedP2Candidates = (input: {
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const logDenom = Math.log1p(config.liqRefMultiple)
   for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+    if (excludedEntrySymbols?.has(sym) === true) continue
     const netRet30Bps = side * retBps - 2 * spreadBps
     if (netRet30Bps < config.minNetSignalBps) continue
     const volBps = Math.max(atrBps, 50)
@@ -422,32 +433,20 @@ export const selectObservedP2Candidates = (input: {
   }
 
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
-  const rankedCoreCandidates = corePool.sort(compareRankedCandidates)
   const coreLegs: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
-  for (const candidate of rankedCoreCandidates) {
+  for (const candidate of corePool.sort(compareRankedCandidates)) {
     if (coreLegs.length >= config.maxCoreLegs) break
     const count = clusterCounts.get(candidate.cluster) ?? 0
     if (count >= config.maxCoreLegsPerCluster) continue
     coreLegs.push(candidate)
     clusterCounts.set(candidate.cluster, count + 1)
   }
-  const rankedEtfCandidates = etfPool.sort(compareRankedCandidates)
-  const etfLegs = rankedEtfCandidates.slice(0, config.maxEtfLegs)
+  const etfLegs = etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs)
   const netSignalBpsBySymbol = new Map<string, number>()
   for (const leg of [...coreLegs, ...etfLegs]) {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 
-  return {
-    rqBps,
-    rqBenchmarkAtr10Bps,
-    side,
-    coreLegs,
-    etfLegs,
-    rankedCoreCandidates,
-    rankedEtfCandidates,
-    shortEligibilitySymbols,
-    netSignalBpsBySymbol,
-  }
+  return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, shortEligibilitySymbols, netSignalBpsBySymbol }
 }

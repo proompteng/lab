@@ -42,6 +42,11 @@ import {
   PAPER_ACCOUNT_EQUITY_MICROS,
 } from './xenon-risk.test-support'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { v52CandidateSymbols } from './v47-equity-policy'
+import { selectObservedP2Candidates } from '../strategy/xenon-intraday-core/observed-ranking'
+import type { XenonSymbolMeta } from '../strategy/xenon-intraday-core/signals'
+import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   evaluateXenonPlanWithFullBasket,
   originatingXenonDecisionMinute,
@@ -1028,5 +1033,88 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
       }),
     )
     expect(cyclePlan.featureContexts.map((c) => c.order.symbol)).toEqual(['MSFT'])
+  })
+
+  test('selectObservedP2Candidates excludedEntrySymbols preserves benchmark, median, and pinned legs while feeding the single selector', () => {
+    const meta: readonly XenonSymbolMeta[] = v52CandidateSymbols.map((symbol) => {
+      const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
+      return {
+        symbol,
+        baseHalfSpreadBps,
+        tobUsd,
+        cluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER',
+      }
+    })
+    const n = meta.length
+    const c150 = meta.map(() => 100)
+    const cm = meta.map((m) =>
+      m.symbol === 'QQQ'
+        ? 100.35
+        : m.symbol === 'AMD'
+          ? 101.2
+          : m.symbol === 'NVDA'
+            ? 100.95
+            : m.symbol === 'AVGO'
+              ? 100.85
+              : m.symbol === 'MSFT'
+                ? 101.1
+                : 100.15,
+    )
+    const quotes = cm.map((px, i) => {
+      const half = meta[i]!.symbol === 'QQQ' ? 0.005 : 0.01
+      return {
+        bidPrice: px - half,
+        askPrice: px + half,
+        midPrice: px,
+        spreadBps: ((2 * half) / px) * 10_000,
+        bidNotionalUsd: 50_000,
+        askNotionalUsd: 50_000,
+      }
+    })
+    const windowStats = cm.map(() => ({
+      barCount: 30,
+      windowDollarVolumeUsd: 5_000_000,
+      pathEfficiency: 0.8,
+      retRecentBps: 5,
+      windowVwap: 100,
+    }))
+    const baseInput = {
+      policy: defaultXenonIntradayCorePolicy,
+      symbols: meta,
+      cm,
+      c150,
+      valM: Array.from({ length: n }, () => true),
+      val150: Array.from({ length: n }, () => true),
+      atr: Array.from({ length: n }, () => 120),
+      dvol: Array.from({ length: n }, () => 50_000_000),
+      observed: { quotes, windowStats },
+      pinnedSymbols: new Set(['AVGO']),
+    }
+    const base = selectObservedP2Candidates(baseInput)
+    const excluded = selectObservedP2Candidates({
+      ...baseInput,
+      excludedEntrySymbols: new Set(['AMD', 'QQQ', 'AVGO']),
+    })
+    expect(excluded.rqBps).toBe(base.rqBps)
+    expect(excluded.rqBenchmarkAtr10Bps).toBe(base.rqBenchmarkAtr10Bps)
+    expect(excluded.side).toBe(base.side)
+    expect(excluded.coreLegs.some((leg) => leg.sym === 'AVGO' && leg.pinned)).toBe(true)
+    expect(excluded.coreLegs.map((leg) => leg.sym)).not.toContain('AMD')
+    expect(excluded.etfLegs.map((leg) => leg.sym)).not.toContain('QQQ')
+    const contraryCm = cm.map((px, i) => (meta[i]!.symbol === 'QQQ' ? 99.65 : px))
+    const contraryQuotes = quotes.map((q, i) =>
+      meta[i]!.symbol === 'QQQ'
+        ? { ...q, bidPrice: 99.645, askPrice: 99.655, midPrice: 99.65, spreadBps: (0.01 / 99.65) * 10_000 }
+        : q,
+    )
+    const vetoed = selectObservedP2Candidates({
+      ...baseInput,
+      cm: contraryCm,
+      observed: { quotes: contraryQuotes, windowStats },
+      excludedEntrySymbols: new Set(['QQQ']),
+    })
+    expect(vetoed.rqBps).toBeLessThan(0)
+    expect(vetoed.side).toBeNull()
+    expect(vetoed.coreLegs).toEqual([])
   })
 })

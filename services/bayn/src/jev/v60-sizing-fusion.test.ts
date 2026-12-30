@@ -215,6 +215,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           observation: obs,
           order,
           priced,
+          originatingBarCloseMicros: usdToMicros(100.0),
+          minute: 180,
+          originatingMinute: 180,
           capacity: spyCap,
           stage: 'verified',
           featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
@@ -274,6 +277,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
             observation: obs,
             order,
             priced,
+            originatingBarCloseMicros: usdToMicros(100.0),
+            minute: 180,
+            originatingMinute: 180,
             capacity: exactBpCap,
             stage: 'verified',
             featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
@@ -317,6 +323,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           observation: obs,
           order: qqqOrder,
           priced: qqqPriced,
+          originatingBarCloseMicros: usdToMicros(100),
+          minute: 180,
+          originatingMinute: 180,
           capacity: cap,
           stage: 'verified',
           featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
@@ -337,6 +346,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           observation: zeroObs,
           order: qqqOrder,
           priced: zeroPriced,
+          originatingBarCloseMicros: usdToMicros(100),
+          minute: 180,
+          originatingMinute: 180,
           capacity: capOf(zeroFix),
           stage: 'verified',
           featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
@@ -375,6 +387,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           observation: obs,
           order: baseOrder,
           priced: zeroProfitPriced,
+          originatingBarCloseMicros: usdToMicros(100),
+          minute: 180,
+          originatingMinute: 180,
           capacity: cap,
           stage: 'verified',
           featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
@@ -500,6 +515,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           observation: obsOf(heldFix),
           order: followOn,
           priced: followOnPriced!,
+          originatingBarCloseMicros: followOnCtx.originatingBarCloseMicros,
+          minute: 181,
+          originatingMinute: 180,
           capacity: heldCap,
           pinnedOrders: [firstOrder],
           stage: 'verified',
@@ -554,11 +572,111 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           observation: cleanObs,
           order,
           priced,
+          originatingBarCloseMicros: usdToMicros(100),
+          minute: 180,
+          originatingMinute: 180,
           capacity: adverseCap,
           stage: 'verified',
           featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
         }),
       ),
     ).toBe(false)
+  })
+
+  test('enforces 3x #17870 (88474b21) marketable overlap of trade and quote limits for LONG and SHORT across preselection, funding, and P7 authority', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const short = side === 'SHORT'
+      const fix = makeScaleFixture({
+        minute: 180,
+        shortAllowed: short,
+        decliningP2: short,
+        quotePriceUsd: 100.0,
+        initialHalfSpreadUsd: 0.01,
+        barVolume: 200_000,
+      })
+      const baseObs = obsOf(fix)
+      const q = baseObs.snapshot.latestQuotes['NVDA']!
+      // Small pullback leaves fresh trade just outside the spread (100.01 LONG, 99.99 SHORT);
+      // overlap of the trade and quote limits retains 100.10 LONG / 99.90 SHORT.
+      const bidPrice = short ? 100 : 99.98
+      const askPrice = short ? 100.02 : 100
+      const tradePrice = short ? 99.99 : 100.01
+      const tradeEventAt = new Date(Date.parse(baseObs.snapshot.manifest.observedAt) - 2_000).toISOString()
+      const obs = {
+        ...baseObs,
+        snapshot: {
+          ...baseObs.snapshot,
+          latestQuotes: {
+            ...baseObs.snapshot.latestQuotes,
+            NVDA: { ...q, bidPrice, askPrice, bidSize: 5_000, askSize: 5_000 },
+          },
+          trades: [
+            ...baseObs.snapshot.trades.filter((t) => t.symbol !== 'NVDA'),
+            {
+              ...baseObs.snapshot.trades.find((t) => t.symbol === 'NVDA')!,
+              price: tradePrice,
+              eventAt: tradeEventAt,
+              ingestedAt: tradeEventAt,
+            },
+          ],
+        },
+      }
+      const order = makeOrder(fix, 'NVDA', side, 100.0, 120_000_000_000n, 'P2_MID_SEMI', 150)
+      const priced = priceOrder(obs, order, 180, 100.0)!
+      expect(priced).not.toBeNull()
+      // Bounded marketable overlap retains 100.10 LONG / 99.90 SHORT.
+      expect(priced.entry).toBe(short ? 99_900_000n : 100_100_000n)
+
+      const cap = capOf(fix)
+      const preOk = Result.getOrThrow(
+        canFundV60ObservedOrder({
+          observation: obs,
+          order,
+          priced,
+          originatingBarCloseMicros: usdToMicros(100.0),
+          minute: 180,
+          originatingMinute: 180,
+          capacity: cap,
+          stage: 'verified',
+          featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+        }),
+      )
+      const funded = fundLeg(obs, order, cap, 180, 100.0)!
+      expect(preOk).toBe(true)
+      expect(funded).not.toBeNull()
+      const econ = funded.conservativeEconomics!
+      expect(econ.exposureNotionalMicros).toBe(
+        (BigInt(econ.quantityAtoms) / quantityScale) *
+          conservativeXenonExposurePriceMicros({
+            side,
+            entryPriceMicros: priced.entry,
+            bidMicros: priced.bid,
+            askMicros: priced.ask,
+            recoveredWideQuote: priced.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true,
+          }),
+      )
+      const authority = Result.getOrThrow(
+        priceBracketEntry(
+          { symbol: 'NVDA', quantityAtoms: econ.quantityAtoms.toString(), limitPriceMicros: priced.entry.toString() },
+          short
+            ? {
+                _tag: 'EquityShortBracket',
+                stopPriceMicros: priced.stopPriceMicros.toString(),
+                stopLimitPriceMicros: priced.stopLimitPriceMicros.toString(),
+                profitLimitPriceMicros: priced.target.toString(),
+              }
+            : {
+                _tag: 'Bracket',
+                stopPriceMicros: priced.stopPriceMicros.toString(),
+                stopLimitPriceMicros: priced.stopLimitPriceMicros.toString(),
+                profitLimitPriceMicros: priced.target.toString(),
+              },
+          obs.snapshot.manifest.rangeEndAt,
+          econ.exposureNotionalMicros / (BigInt(econ.quantityAtoms) / quantityScale),
+        ),
+      )
+      expect(authority.lossMicros).toBe(econ.conservativeStopLossMicros)
+      expect(authority.requiredBuyingPowerMicros).toBe(econ.requiredBuyingPowerMicros)
+    }
   })
 })

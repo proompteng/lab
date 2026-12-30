@@ -14,10 +14,10 @@ import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import {
   notionalMicrosToUsd,
-  type XenonPlannedEnterOrder,
   planXenonProtectiveBracket,
   scaleNotionalMicrosFloorToCents,
   usdToMicros,
+  type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import { JevContractError } from './contract'
@@ -101,6 +101,8 @@ export interface XenonFundingOptions {
   readonly featureFlags?: BaynFeatureFlags
   readonly remainingOpenRiskMicros?: bigint
   readonly buyingPowerMicros?: bigint
+  readonly priced?: PricedXenonEntry
+  readonly skipShortBorrowCheck?: boolean
 }
 
 export type XenonFundingObservation = {
@@ -415,381 +417,6 @@ export const priceXenonEntry = (input: {
 
 export type PricedXenonEntry = NonNullable<Result.Result.Success<ReturnType<typeof priceXenonEntry>>>
 
-const BASKET_SCALE_DENOM = 1_000_000_000n
-const absBigInt = (value: bigint): bigint => (value < 0n ? -value : value)
-const minBigInt = (a: bigint, b: bigint): bigint => (a < b ? a : b)
-const maxBigInt = (a: bigint, b: bigint): bigint => (a > b ? a : b)
-
-type V60TargetEconomics =
-  | { readonly side: 'SHORT'; readonly profitCostMicros: bigint }
-  | { readonly side: 'LONG'; readonly profitExit: Result.Result.Success<ReturnType<typeof jevExitLimitValue>> }
-
-export const v60HeldP2ScaleCapPpb = (input: {
-  readonly protocol: JevProtocolMaterial
-  readonly feeAt: string
-  readonly equityMicros: bigint
-  readonly maxSymbolExposureMicros: bigint
-  readonly perOrderRiskBudgetMicros: bigint
-  readonly positions: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number][]
-  readonly heldOrders: readonly XenonPlannedEnterOrder[]
-  readonly useExecutableRiskCap: boolean
-}) =>
-  Result.gen(function* () {
-    const heldPositionBySymbol = new Map<string, (typeof input.positions)[number]>()
-    for (const position of input.positions) {
-      if (BigInt(position.quantityAtoms) !== 0n) heldPositionBySymbol.set(position.symbol, position)
-    }
-    let heldCapPpb = BASKET_SCALE_DENOM
-    for (const order of input.heldOrders) {
-      const pos = heldPositionBySymbol.get(order.symbol)
-      if (pos === undefined || order.notionalMicros <= 0n) continue
-      const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
-      if (absQtyAtoms === 0n) continue
-      const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
-      const fillNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
-      const heldWholeShares = absQtyAtoms / quantityScale
-      const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-      let effectiveTargetMicros = order.notionalMicros
-      if (input.useExecutableRiskCap && unitPriceMicros > 0n) {
-        const heldEntryPriceMicros =
-          order.side === 'SHORT'
-            ? minBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-            : maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-        const heldExposurePriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-        const nominalWholeShares = heldEntryPriceMicros > 0n ? order.notionalMicros / heldEntryPriceMicros : 0n
-        const maxSymbolWeightBps = BigInt(Math.round(input.protocol.maximumSymbolWeight * 10_000))
-        const maxSymbolWeightShares =
-          input.equityMicros > 0n && heldEntryPriceMicros > 0n
-            ? (input.equityMicros * maxSymbolWeightBps) / (10_000n * heldEntryPriceMicros)
-            : 0n
-        const heldUpperShares = minBigInt(nominalWholeShares, maxSymbolWeightShares)
-        const execFit = yield* maxExecutableV60Shares({
-          protocol: input.protocol,
-          symbol: order.symbol,
-          side: order.side,
-          feeAt: input.feeAt,
-          entryPriceMicros: heldEntryPriceMicros,
-          exposurePriceMicros: heldExposurePriceMicros,
-          stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-          upperShares: heldUpperShares,
-          maxSymbolExposureMicros: input.maxSymbolExposureMicros,
-          riskBudgetMicros: input.perOrderRiskBudgetMicros,
-        })
-        if (execFit.shares > 0n && heldWholeShares >= execFit.shares) continue
-        if (execFit.shares < nominalWholeShares) {
-          effectiveTargetMicros = minBigInt(order.notionalMicros, execFit.shares * unitPriceMicros)
-        }
-      }
-      if (
-        effectiveTargetMicros > 0n &&
-        fillNotionalMicros < effectiveTargetMicros &&
-        (heldWholeShares + 1n) * unitPriceMicros <= effectiveTargetMicros
-      ) {
-        heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / effectiveTargetMicros)
-      }
-    }
-    return heldCapPpb
-  })
-
-const sizeAndValidateV60XenonEntry = (input: {
-  readonly observation: XenonFundingObservation
-  readonly order: XenonPlannedEnterOrder
-  readonly priced: PricedXenonEntry
-  readonly availableSharesFor: (
-    side: XenonPlannedEnterOrder['side'],
-    entryPriceMicros: bigint,
-    stopLimitPriceMicros: bigint,
-    exposurePriceMicros?: bigint,
-  ) => bigint
-  readonly equity: bigint
-  readonly checkShortBorrow: boolean
-  readonly options?: XenonFundingOptions
-}) =>
-  Result.gen(function* () {
-    const { observation, order, priced, availableSharesFor, equity, checkShortBorrow, options } = input
-    const { symbol, side } = order
-    const { protocol, snapshot, portfolio } = observation
-    const { observedAt, rangeEndAt } = snapshot.manifest
-    const regularCloseAt = regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate)
-    const quote = snapshot.latestQuotes[symbol]
-    if (portfolio === undefined || quote === undefined || equity <= 0n) return null
-    const account = portfolio.brokerState.account
-    const short = side === 'SHORT'
-    const {
-      entry,
-      stopLimitPriceMicros,
-      target,
-      bid,
-      ask,
-      prior1mVolumeShares,
-      latestTrade,
-      tradeMicros,
-      lastBarCloseMicros,
-      tightFreshQuoteConfirmed,
-      shortLiquidityGatePolicy,
-      tradeAnchoredEntryDecision,
-    } = priced
-    const requestedShares = order.notionalMicros / entry
-    const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
-    const maxSymbolWeightShares = (equity * maxSymbolWeightBps) / (10_000n * entry)
-
-    const riskScale = resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk)
-    const tripleRisk = riskScale.targetScaleFactor === 3
-    const paperLimits = xenonPaperEntryLimits(equity, tripleRisk)
-    const perOrderRiskBudgetMicros = paperLimits.maxOrderRiskMicros
-    const effectiveRiskBudgetMicros =
-      options?.remainingOpenRiskMicros !== undefined && options.remainingOpenRiskMicros < perOrderRiskBudgetMicros
-        ? options.remainingOpenRiskMicros
-        : perOrderRiskBudgetMicros
-    const effectiveBuyingPowerMicros = options?.buyingPowerMicros ?? BigInt(account.buyingPowerMicros)
-    const effectiveMaxSymbolMicros = cappedMicros(
-      paperLimits.maxOrderNotionalMicros,
-      paperLimits.maxSymbolExposureMicros,
-    )
-    const recoveredWideQuote = tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
-    const exposurePriceMicros = conservativeXenonExposurePriceMicros({
-      side,
-      entryPriceMicros: entry,
-      bidMicros: bid,
-      askMicros: ask,
-      recoveredWideQuote,
-    })
-    const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
-    const perSharePriceRisk = short ? stopLimitPriceMicros - entry : entry - stopLimitPriceMicros
-    const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros, exposurePriceMicros)
-    if (
-      perSharePriceRisk <= 0n ||
-      effectiveRiskBudgetMicros <= 0n ||
-      effectiveBuyingPowerMicros <= 0n ||
-      availableShares <= 0n
-    )
-      return null
-
-    let displayedBidQuantityAtoms: bigint | undefined
-    let perOrderUpperShares = requestedShares < maxSymbolWeightShares ? requestedShares : maxSymbolWeightShares
-    if (short && order.tag.startsWith('P2_MID')) {
-      let shortLiquidityMaxShares: bigint
-      if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
-        shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({
-          symbol,
-          entryPriceMicros: entry,
-          prior1mVolumeShares,
-          policy: shortLiquidityGatePolicy,
-        })
-      } else {
-        displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
-        shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
-      }
-      if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
-    }
-    const perOrderFit = yield* maxExecutableV60Shares({
-      protocol,
-      symbol,
-      side,
-      feeAt: rangeEndAt,
-      entryPriceMicros: entry,
-      exposurePriceMicros,
-      stopLimitPriceMicros,
-      upperShares: perOrderUpperShares,
-      maxSymbolExposureMicros: effectiveMaxSymbolMicros,
-      riskBudgetMicros: perOrderRiskBudgetMicros,
-      minimumBuyNotionalMicros,
-    })
-    if (perOrderFit.shares <= 0n || perOrderFit.econ === undefined) return null
-    const perOrderMaxShares = perOrderFit.shares
-
-    const aggregateUpperShares = perOrderMaxShares < availableShares ? perOrderMaxShares : availableShares
-    let shares: bigint
-    let finalizedEconomics: ConservativeXenonEntryEconomics
-    if (
-      aggregateUpperShares === perOrderMaxShares &&
-      perOrderFit.econ.conservativeStopLossMicros <= effectiveRiskBudgetMicros &&
-      perOrderFit.econ.requiredBuyingPowerMicros <= effectiveBuyingPowerMicros
-    ) {
-      shares = perOrderFit.shares
-      finalizedEconomics = perOrderFit.econ
-    } else {
-      const aggregateFit = yield* maxExecutableV60Shares({
-        protocol,
-        symbol,
-        side,
-        feeAt: rangeEndAt,
-        entryPriceMicros: entry,
-        exposurePriceMicros,
-        stopLimitPriceMicros,
-        upperShares: aggregateUpperShares,
-        maxSymbolExposureMicros: effectiveMaxSymbolMicros,
-        riskBudgetMicros: effectiveRiskBudgetMicros,
-        buyingPowerMicros: effectiveBuyingPowerMicros,
-        minimumBuyNotionalMicros,
-      })
-      if (aggregateFit.shares <= 0n || aggregateFit.econ === undefined) return null
-      shares = aggregateFit.shares
-      finalizedEconomics = aggregateFit.econ
-    }
-
-    const quantityAtoms = finalizedEconomics.quantityAtoms
-    let shortLiquidityGateDecision: ShortLiquidityGateDecision | undefined
-    if (short) {
-      if (equityClockSession(observedAt, regularCloseAt) !== 'regular') return null
-      if (
-        checkShortBorrow &&
-        !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
-      )
-        return null
-      const resolvedDisplayedBidQuantityAtoms = displayedBidQuantityAtoms ?? (yield* quantityFromNumber(quote.bidSize))
-      shortLiquidityGateDecision = yield* Result.try({
-        try: () =>
-          evaluateShortLiquidityGateV2(
-            {
-              symbol,
-              side: 'SHORT',
-              plannedQuantityAtoms: quantityAtoms,
-              plannedNotionalMicros: finalizedEconomics.notionalMicros,
-              prior1mVolumeShares,
-              displayedBidQuantityAtoms: resolvedDisplayedBidQuantityAtoms,
-              observedAt,
-              ...(latestTrade !== undefined && tradeMicros !== undefined
-                ? {
-                    freshTrade: {
-                      priceMicros: tradeMicros.toString(),
-                      eventAt: latestTrade.eventAt,
-                      ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
-                    },
-                  }
-                : {}),
-              completedBarClosePriceMicros: lastBarCloseMicros,
-              tightFreshQuoteConfirmed,
-            },
-            shortLiquidityGatePolicy,
-          ),
-        catch: (cause) =>
-          new JevContractError({ message: `Short liquidity gate evaluation failed for ${symbol}`, cause }),
-      })
-      if (!shortLiquidityGateDecision.admitted) return null
-    }
-
-    const economics = { protocol, symbol, feeAt: rangeEndAt, quantityAtoms }
-    let targetEconomics: V60TargetEconomics
-    if (finalizedEconomics.side === 'SHORT') {
-      const profitCostMicros = yield* shortCoverCostMicros({ ...economics, priceMicros: target })
-      if (
-        finalizedEconomics.saleNetProceedsMicros >= finalizedEconomics.stopCoverCostMicros ||
-        finalizedEconomics.saleNetProceedsMicros <= profitCostMicros
-      )
-        return null
-      targetEconomics = { side: 'SHORT', profitCostMicros }
-    } else {
-      const profitExit = yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
-      if (
-        finalizedEconomics.stopExit.conservativeNetMicros >= finalizedEconomics.acquisitionCostMicros ||
-        profitExit.conservativeNetMicros <= finalizedEconomics.acquisitionCostMicros
-      )
-        return null
-      targetEconomics = { side: 'LONG', profitExit }
-    }
-
-    return { shares, quantityAtoms, perOrderMaxShares, finalizedEconomics, shortLiquidityGateDecision, targetEconomics }
-  })
-
-export const canFundV60ObservedOrder = (input: {
-  readonly observation: XenonFundingObservation
-  readonly order: XenonPlannedEnterOrder
-  readonly priced: PricedXenonEntry
-  readonly capacity: NonNullable<ReturnType<typeof entryCapacity>>
-  readonly pinnedOrders?: readonly XenonPlannedEnterOrder[]
-  readonly stage: 'preflight' | 'verified'
-  readonly featureFlags?: BaynFeatureFlags
-}): Result.Result<boolean, JevContractError> =>
-  Result.gen(function* () {
-    const { observation, order, priced, capacity, pinnedOrders, stage, featureFlags } = input
-    const { symbol, side, bracketMicros, maxHoldMinutes } = order
-    const { protocol, snapshot, portfolio } = observation
-    if (
-      portfolio?.purpose !== JevPurpose.Entry ||
-      maxHoldMinutes > protocol.maximumHoldingMinutes ||
-      priced.stopPriceMicros !== bracketMicros.stopPriceMicros ||
-      priced.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros ||
-      capacity.heldSymbols.size + 1 > protocol.maximumPositions
-    )
-      return false
-    const cluster = portfolioRiskClusterForSymbol(symbol)
-    if (
-      cluster !== undefined &&
-      (capacity.heldClusterDirectionCounts.get(`${cluster}:${side}`) ?? 0) >=
-        capacity.portfolioRiskPolicy.maxSameDirectionPerCluster
-    )
-      return false
-
-    const {
-      equityMicros,
-      buyingPowerMicros,
-      heldNetMicros,
-      maxPortfolioNetMicros,
-      remainingGrossMicros,
-      remainingOpenRiskMicros,
-      perOrderRiskBudgetMicros,
-    } = capacity
-    const maxSymbolMicros = capacity.maxSymbolExposureMicros ?? capacity.maxPortfolioGrossMicros
-    const heldCapPpb =
-      pinnedOrders !== undefined && pinnedOrders.length > 0
-        ? yield* v60HeldP2ScaleCapPpb({
-            protocol,
-            feeAt: snapshot.manifest.rangeEndAt,
-            equityMicros,
-            maxSymbolExposureMicros: maxSymbolMicros,
-            perOrderRiskBudgetMicros,
-            positions: portfolio.brokerState.positions,
-            heldOrders: pinnedOrders,
-            useExecutableRiskCap: true,
-          })
-        : BASKET_SCALE_DENOM
-    if (heldCapPpb <= 0n) return false
-
-    const scaledNotionalMicros =
-      heldCapPpb === BASKET_SCALE_DENOM
-        ? order.notionalMicros
-        : scaleNotionalMicrosFloorToCents(order.notionalMicros, heldCapPpb, BASKET_SCALE_DENOM)
-    if (scaledNotionalMicros <= 0n) return false
-    const scaledOrder: XenonPlannedEnterOrder =
-      scaledNotionalMicros === order.notionalMicros
-        ? order
-        : { ...order, notionalMicros: scaledNotionalMicros, notionalUsd: notionalMicrosToUsd(scaledNotionalMicros) }
-    const sized = yield* sizeAndValidateV60XenonEntry({
-      observation,
-      order: scaledOrder,
-      priced,
-      availableSharesFor: capacity.availableSharesFor,
-      equity: equityMicros,
-      checkShortBorrow: stage === 'verified',
-      options: {
-        ...(featureFlags === undefined ? {} : { featureFlags }),
-        remainingOpenRiskMicros,
-        buyingPowerMicros,
-      },
-    })
-    if (sized === null) return false
-
-    const { notionalMicros, exposureNotionalMicros, requiredBuyingPowerMicros, conservativeStopLossMicros } =
-      sized.finalizedEconomics
-    const short = side === 'SHORT'
-    const minNet = heldNetMicros + (short ? -exposureNotionalMicros : notionalMicros)
-    const maxNet = heldNetMicros + (short ? -notionalMicros : exposureNotionalMicros)
-    return (
-      exposureNotionalMicros <= maxSymbolMicros &&
-      exposureNotionalMicros <= remainingGrossMicros &&
-      minNet >= -maxPortfolioNetMicros &&
-      maxNet <= maxPortfolioNetMicros &&
-      requiredBuyingPowerMicros <= buyingPowerMicros &&
-      conservativeStopLossMicros <= remainingOpenRiskMicros &&
-      conservativeStopLossMicros <= perOrderRiskBudgetMicros
-    )
-  }).pipe(
-    Result.mapError(
-      (cause) => new JevContractError({ message: 'Could not evaluate V60 observed order funding', cause }),
-    ),
-  )
-
 /** Bayn's PAPER bracket requires a take-profit leg even for time-based Xenon exits. */
 export const fundXenonEntry = (
   observation: XenonFundingObservation,
@@ -840,7 +467,6 @@ export const fundXenonEntry = (
     let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
     let perOrderMaxShares: bigint | undefined
     let finalizedEconomics: ConservativeXenonEntryEconomics | undefined
-    let v60TargetEconomics: V60TargetEconomics | undefined
 
     if (executionParityMode === 'v58_legacy') {
       const bracket = planXenonProtectiveBracket({
@@ -921,18 +547,20 @@ export const fundXenonEntry = (
         originatingBarCloseMicros = usdToMicros(originatingBar.close)
       }
 
-      const priced = yield* priceXenonEntry({
-        symbol,
-        side,
-        protocol,
-        snapshot,
-        lastBar,
-        originatingBarCloseMicros,
-        minute: effectiveMinute,
-        originatingMinute: effectiveOriginatingMinute,
-        stopBps: bracketMicros.stopDistanceBps,
-        options,
-      })
+      const priced =
+        options?.priced ??
+        (yield* priceXenonEntry({
+          symbol,
+          side,
+          protocol,
+          snapshot,
+          lastBar,
+          originatingBarCloseMicros,
+          minute: effectiveMinute,
+          originatingMinute: effectiveOriginatingMinute,
+          stopBps: bracketMicros.stopDistanceBps,
+          options,
+        }))
       if (
         priced === null ||
         priced.stopPriceMicros !== bracketMicros.stopPriceMicros ||
@@ -956,67 +584,145 @@ export const fundXenonEntry = (
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
+      let displayedBidQuantityAtoms: bigint | undefined
       if (isJevProtocolV60(protocol)) {
-        const v60 = yield* sizeAndValidateV60XenonEntry({
-          observation,
-          order,
-          priced,
-          availableSharesFor,
-          equity,
-          checkShortBorrow: true,
-          ...(options === undefined ? {} : { options }),
+        if (equity <= 0n) return null
+        const riskScale = resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk)
+        const tripleRisk = riskScale.targetScaleFactor === 3
+        const paperLimits = xenonPaperEntryLimits(equity, tripleRisk)
+        const perOrderRiskBudgetMicros = paperLimits.maxOrderRiskMicros
+        const effectiveRiskBudgetMicros =
+          options?.remainingOpenRiskMicros !== undefined && options.remainingOpenRiskMicros < perOrderRiskBudgetMicros
+            ? options.remainingOpenRiskMicros
+            : perOrderRiskBudgetMicros
+        const effectiveBuyingPowerMicros = options?.buyingPowerMicros ?? BigInt(account.buyingPowerMicros)
+        const effectiveMaxSymbolMicros = cappedMicros(
+          paperLimits.maxOrderNotionalMicros,
+          paperLimits.maxSymbolExposureMicros,
+        )
+        const exposurePriceMicros = conservativeXenonExposurePriceMicros({
+          side,
+          entryPriceMicros: entry,
+          bidMicros: priced.bid,
+          askMicros: priced.ask,
+          recoveredWideQuote: tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true,
         })
-        if (v60 === null) return null
-        shares = v60.shares
-        quantityAtoms = v60.quantityAtoms
-        perOrderMaxShares = v60.perOrderMaxShares
-        finalizedEconomics = v60.finalizedEconomics
-        shortLiquidityGateDecision = v60.shortLiquidityGateDecision
-        v60TargetEconomics = v60.targetEconomics
+        const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
+        const perSharePriceRisk = short ? stopLimitPriceMicros - entry : entry - stopLimitPriceMicros
+        const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros, exposurePriceMicros)
+        if (
+          perSharePriceRisk <= 0n ||
+          effectiveRiskBudgetMicros <= 0n ||
+          effectiveBuyingPowerMicros <= 0n ||
+          availableShares <= 0n
+        )
+          return null
+
+        let perOrderUpperShares = requestedShares < maxSymbolWeightShares ? requestedShares : maxSymbolWeightShares
+        if (short && order.tag.startsWith('P2_MID')) {
+          let shortLiquidityMaxShares: bigint
+          if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
+            shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({
+              symbol,
+              entryPriceMicros: entry,
+              prior1mVolumeShares,
+              policy: shortLiquidityGatePolicy,
+            })
+          } else {
+            displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
+            shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
+          }
+          if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
+        }
+        const perOrderFit = yield* maxExecutableV60Shares({
+          protocol,
+          symbol,
+          side,
+          feeAt: rangeEndAt,
+          entryPriceMicros: entry,
+          exposurePriceMicros,
+          stopLimitPriceMicros,
+          upperShares: perOrderUpperShares,
+          maxSymbolExposureMicros: effectiveMaxSymbolMicros,
+          riskBudgetMicros: perOrderRiskBudgetMicros,
+          minimumBuyNotionalMicros,
+        })
+        if (perOrderFit.shares <= 0n || perOrderFit.econ === undefined) return null
+        perOrderMaxShares = perOrderFit.shares
+
+        const aggregateUpperShares = perOrderMaxShares < availableShares ? perOrderMaxShares : availableShares
+        if (
+          aggregateUpperShares === perOrderMaxShares &&
+          perOrderFit.econ.conservativeStopLossMicros <= effectiveRiskBudgetMicros &&
+          perOrderFit.econ.requiredBuyingPowerMicros <= effectiveBuyingPowerMicros
+        ) {
+          shares = perOrderFit.shares
+          finalizedEconomics = perOrderFit.econ
+        } else {
+          const aggregateFit = yield* maxExecutableV60Shares({
+            protocol,
+            symbol,
+            side,
+            feeAt: rangeEndAt,
+            entryPriceMicros: entry,
+            exposurePriceMicros,
+            stopLimitPriceMicros,
+            upperShares: aggregateUpperShares,
+            maxSymbolExposureMicros: effectiveMaxSymbolMicros,
+            riskBudgetMicros: effectiveRiskBudgetMicros,
+            buyingPowerMicros: effectiveBuyingPowerMicros,
+            minimumBuyNotionalMicros,
+          })
+          if (aggregateFit.shares <= 0n || aggregateFit.econ === undefined) return null
+          shares = aggregateFit.shares
+          finalizedEconomics = aggregateFit.econ
+        }
       } else {
         const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
         shares = requestedShares < availableShares ? requestedShares : availableShares
         if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
         if (shares <= 0n || equity <= 0n) return null
-        quantityAtoms = shares * quantityScale
-        if (short) {
-          if (
-            equityClockSession(observedAt, regularCloseAt) !== 'regular' ||
-            !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
-          )
-            return null
-          const displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
-          const plannedNotionalMicros = shares * entry
-          shortLiquidityGateDecision = yield* Result.try({
-            try: () =>
-              evaluateShortLiquidityGateV2(
-                {
-                  symbol,
-                  side: 'SHORT',
-                  plannedQuantityAtoms: quantityAtoms,
-                  plannedNotionalMicros,
-                  prior1mVolumeShares,
-                  displayedBidQuantityAtoms,
-                  observedAt,
-                  ...(latestTrade !== undefined && tradeMicros !== undefined
-                    ? {
-                        freshTrade: {
-                          priceMicros: tradeMicros.toString(),
-                          eventAt: latestTrade.eventAt,
-                          ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
-                        },
-                      }
-                    : {}),
-                  completedBarClosePriceMicros: lastBarCloseMicros,
-                  tightFreshQuoteConfirmed,
-                },
-                shortLiquidityGatePolicy,
-              ),
-            catch: (cause) =>
-              new JevContractError({ message: `Short liquidity gate evaluation failed for ${symbol}`, cause }),
-          })
-          if (!shortLiquidityGateDecision.admitted) return null
-        }
+      }
+      quantityAtoms = shares * quantityScale
+      if (short) {
+        if (
+          equityClockSession(observedAt, regularCloseAt) !== 'regular' ||
+          (options?.skipShortBorrowCheck !== true &&
+            !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt))
+        )
+          return null
+        const resolvedDisplayedBidQuantityAtoms =
+          displayedBidQuantityAtoms ?? (yield* quantityFromNumber(quote.bidSize))
+        const plannedNotionalMicros = shares * entry
+        shortLiquidityGateDecision = yield* Result.try({
+          try: () =>
+            evaluateShortLiquidityGateV2(
+              {
+                symbol,
+                side: 'SHORT',
+                plannedQuantityAtoms: quantityAtoms,
+                plannedNotionalMicros,
+                prior1mVolumeShares,
+                displayedBidQuantityAtoms: resolvedDisplayedBidQuantityAtoms,
+                observedAt,
+                ...(latestTrade !== undefined && tradeMicros !== undefined
+                  ? {
+                      freshTrade: {
+                        priceMicros: tradeMicros.toString(),
+                        eventAt: latestTrade.eventAt,
+                        ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+                      },
+                    }
+                  : {}),
+                completedBarClosePriceMicros: lastBarCloseMicros,
+                tightFreshQuoteConfirmed,
+              },
+              shortLiquidityGatePolicy,
+            ),
+          catch: (cause) =>
+            new JevContractError({ message: `Short liquidity gate evaluation failed for ${symbol}`, cause }),
+        })
+        if (!shortLiquidityGateDecision.admitted) return null
       }
     }
 
@@ -1069,10 +775,7 @@ export const fundXenonEntry = (
         finalizedEconomics?.side === 'SHORT'
           ? finalizedEconomics.stopCoverCostMicros
           : yield* shortCoverCostMicros({ ...economics, priceMicros: stopLimitPriceMicros })
-      const profitCost =
-        v60TargetEconomics?.side === 'SHORT'
-          ? v60TargetEconomics.profitCostMicros
-          : yield* shortCoverCostMicros({ ...economics, priceMicros: target })
+      const profitCost = yield* shortCoverCostMicros({ ...economics, priceMicros: target })
       if (isJevProtocolV60(protocol) && (proceeds >= stopCost || proceeds <= profitCost)) return null
       const exitPlan = yield* Schema.decodeUnknownResult(ShortFundedExitPlanSchema)({
         schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
@@ -1105,10 +808,7 @@ export const fundXenonEntry = (
       finalizedEconomics?.side === 'LONG'
         ? finalizedEconomics.stopExit
         : yield* jevExitLimitValue({ ...economics, limitPriceMicros: stopLimitPriceMicros })
-    const profit =
-      v60TargetEconomics?.side === 'LONG'
-        ? v60TargetEconomics.profitExit
-        : yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
+    const profit = yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
     if (
       isJevProtocolV60(protocol) &&
       (stop.conservativeNetMicros >= acquisitionCostMicros || profit.conservativeNetMicros <= acquisitionCostMicros)
@@ -1137,4 +837,183 @@ export const fundXenonEntry = (
     }
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Could not fund Xenon protective bracket', cause })),
+  )
+
+const BASKET_SCALE_DENOM = 1_000_000_000n
+const absBigInt = (value: bigint): bigint => (value < 0n ? -value : value)
+const minBigInt = (a: bigint, b: bigint): bigint => (a < b ? a : b)
+const maxBigInt = (a: bigint, b: bigint): bigint => (a > b ? a : b)
+
+export const v60HeldP2ScaleCapPpb = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly feeAt: string
+  readonly equityMicros: bigint
+  readonly maxSymbolExposureMicros: bigint
+  readonly perOrderRiskBudgetMicros: bigint
+  readonly positions: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number][]
+  readonly heldOrders: readonly XenonPlannedEnterOrder[]
+  readonly useExecutableRiskCap: boolean
+}) =>
+  Result.gen(function* () {
+    const heldPositionBySymbol = new Map<string, (typeof input.positions)[number]>()
+    for (const position of input.positions) {
+      if (BigInt(position.quantityAtoms) !== 0n) heldPositionBySymbol.set(position.symbol, position)
+    }
+    let heldCapPpb = BASKET_SCALE_DENOM
+    for (const order of input.heldOrders) {
+      const pos = heldPositionBySymbol.get(order.symbol)
+      if (pos === undefined || order.notionalMicros <= 0n) continue
+      const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
+      if (absQtyAtoms === 0n) continue
+      const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
+      const fillNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
+      const heldWholeShares = absQtyAtoms / quantityScale
+      const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+      let effectiveTargetMicros = order.notionalMicros
+      if (input.useExecutableRiskCap && unitPriceMicros > 0n) {
+        const heldEntryPriceMicros =
+          order.side === 'SHORT'
+            ? minBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+            : maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+        const heldExposurePriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+        const nominalWholeShares = heldEntryPriceMicros > 0n ? order.notionalMicros / heldEntryPriceMicros : 0n
+        const maxSymbolWeightBps = BigInt(Math.round(input.protocol.maximumSymbolWeight * 10_000))
+        const maxSymbolWeightShares =
+          input.equityMicros > 0n && heldEntryPriceMicros > 0n
+            ? (input.equityMicros * maxSymbolWeightBps) / (10_000n * heldEntryPriceMicros)
+            : 0n
+        const heldUpperShares = minBigInt(nominalWholeShares, maxSymbolWeightShares)
+        const execFit = yield* maxExecutableV60Shares({
+          protocol: input.protocol,
+          symbol: order.symbol,
+          side: order.side,
+          feeAt: input.feeAt,
+          entryPriceMicros: heldEntryPriceMicros,
+          exposurePriceMicros: heldExposurePriceMicros,
+          stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
+          upperShares: heldUpperShares,
+          maxSymbolExposureMicros: input.maxSymbolExposureMicros,
+          riskBudgetMicros: input.perOrderRiskBudgetMicros,
+        })
+        if (execFit.shares > 0n && heldWholeShares >= execFit.shares) continue
+        if (execFit.shares < nominalWholeShares) {
+          effectiveTargetMicros = minBigInt(order.notionalMicros, execFit.shares * unitPriceMicros)
+        }
+      }
+      if (
+        effectiveTargetMicros > 0n &&
+        fillNotionalMicros < effectiveTargetMicros &&
+        (heldWholeShares + 1n) * unitPriceMicros <= effectiveTargetMicros
+      ) {
+        heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / effectiveTargetMicros)
+      }
+    }
+    return heldCapPpb
+  })
+
+/** Pre-Jev V60 observed P2 fundability check delegating all sizing, fees, risk, and liquidity to fundXenonEntry. */
+export const canFundV60ObservedOrder = (input: {
+  readonly observation: XenonFundingObservation
+  readonly order: XenonPlannedEnterOrder
+  readonly priced: PricedXenonEntry
+  readonly originatingBarCloseMicros: bigint
+  readonly minute: number
+  readonly originatingMinute: number
+  readonly capacity: NonNullable<ReturnType<typeof entryCapacity>>
+  readonly pinnedOrders?: readonly XenonPlannedEnterOrder[]
+  readonly stage: 'preflight' | 'verified'
+  readonly featureFlags?: BaynFeatureFlags
+}): Result.Result<boolean, JevContractError> =>
+  Result.gen(function* () {
+    const {
+      observation,
+      order,
+      priced,
+      originatingBarCloseMicros,
+      minute,
+      originatingMinute,
+      capacity,
+      pinnedOrders,
+      stage,
+      featureFlags,
+    } = input
+    const { symbol, side } = order
+    const { protocol, snapshot, portfolio } = observation
+    if (portfolio?.purpose !== JevPurpose.Entry || capacity.heldSymbols.size + 1 > protocol.maximumPositions) {
+      return false
+    }
+    const cluster = portfolioRiskClusterForSymbol(symbol)
+    if (
+      cluster !== undefined &&
+      (capacity.heldClusterDirectionCounts.get(`${cluster}:${side}`) ?? 0) >=
+        capacity.portfolioRiskPolicy.maxSameDirectionPerCluster
+    ) {
+      return false
+    }
+
+    const {
+      equityMicros,
+      buyingPowerMicros,
+      heldNetMicros,
+      maxPortfolioNetMicros,
+      remainingGrossMicros,
+      remainingOpenRiskMicros,
+      perOrderRiskBudgetMicros,
+    } = capacity
+    const maxSymbolMicros = capacity.maxSymbolExposureMicros ?? capacity.maxPortfolioGrossMicros
+    const heldCapPpb =
+      pinnedOrders !== undefined && pinnedOrders.length > 0
+        ? yield* v60HeldP2ScaleCapPpb({
+            protocol,
+            feeAt: snapshot.manifest.rangeEndAt,
+            equityMicros,
+            maxSymbolExposureMicros: maxSymbolMicros,
+            perOrderRiskBudgetMicros,
+            positions: portfolio.brokerState.positions,
+            heldOrders: pinnedOrders,
+            useExecutableRiskCap: true,
+          })
+        : BASKET_SCALE_DENOM
+    if (heldCapPpb <= 0n) return false
+
+    const scaledNotionalMicros =
+      heldCapPpb === BASKET_SCALE_DENOM
+        ? order.notionalMicros
+        : scaleNotionalMicrosFloorToCents(order.notionalMicros, heldCapPpb, BASKET_SCALE_DENOM)
+    if (scaledNotionalMicros <= 0n) return false
+    const scaledOrder: XenonPlannedEnterOrder =
+      scaledNotionalMicros === order.notionalMicros
+        ? order
+        : { ...order, notionalMicros: scaledNotionalMicros, notionalUsd: notionalMicrosToUsd(scaledNotionalMicros) }
+    const funded = yield* fundXenonEntry(observation, scaledOrder, capacity.availableSharesFor, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      minute,
+      originatingMinute,
+      originatingBarCloseMicros,
+      priced,
+      skipShortBorrowCheck: stage === 'preflight',
+      remainingOpenRiskMicros,
+      buyingPowerMicros,
+      ...(featureFlags === undefined ? {} : { featureFlags }),
+    })
+    const economics = funded?.conservativeEconomics
+    if (economics === undefined) return false
+
+    const { notionalMicros, exposureNotionalMicros, requiredBuyingPowerMicros, conservativeStopLossMicros } = economics
+    const short = side === 'SHORT'
+    const minNet = heldNetMicros + (short ? -exposureNotionalMicros : notionalMicros)
+    const maxNet = heldNetMicros + (short ? -notionalMicros : exposureNotionalMicros)
+    return (
+      exposureNotionalMicros <= maxSymbolMicros &&
+      exposureNotionalMicros <= remainingGrossMicros &&
+      minNet >= -maxPortfolioNetMicros &&
+      maxNet <= maxPortfolioNetMicros &&
+      requiredBuyingPowerMicros <= buyingPowerMicros &&
+      conservativeStopLossMicros <= remainingOpenRiskMicros &&
+      conservativeStopLossMicros <= perOrderRiskBudgetMicros
+    )
+  }).pipe(
+    Result.mapError(
+      (cause) => new JevContractError({ message: 'Could not evaluate V60 observed order funding', cause }),
+    ),
   )
