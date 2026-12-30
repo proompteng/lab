@@ -1244,12 +1244,12 @@ const indexedXenonRequest = (
     const { snapshot } = observation
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return yield* unavailable('Xenon v59 requires a current quote for each candidate leg')
+    const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
     if (ctx.observedRanking === true) {
-      const trade = indexedLatestTrades(snapshot, index).get(symbol)
       if (
         observation.observedAt !== snapshot.manifest.observedAt ||
         observedIexTime(quote, symbol, index) === null ||
-        (trade !== undefined && observedIexTime(trade, symbol, index) === null)
+        (latestTrade !== undefined && observedIexTime(latestTrade, symbol, index) === null)
       )
         return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
     }
@@ -1319,9 +1319,10 @@ const indexedXenonRequest = (
                   sessionOpenAt: latestIexBar.sessionOpenAt,
                   windowEndAt: snapshot.manifest.rangeEndAt,
                   maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
-                  bars: snapshot.bars,
+                  source: snapshot.manifest,
+                  bars: latestIexBar.verifiedBars,
                   quote,
-                  latestTrade: indexedLatestTrades(snapshot, index).get(symbol),
+                  latestTrade,
                   excluded: index.exclusionsBySymbol.has(symbol),
                 })
               : tapeContextForCandidate({
@@ -1382,6 +1383,7 @@ const buildXenonV59CandidateContext = (
       readonly barAtMs: number
       readonly openMicros: bigint
       readonly closeMicros: bigint
+      readonly verifiedBars: readonly SnapshotBar[]
     }
   },
   JevContractError
@@ -1472,8 +1474,9 @@ const buildXenonV59CandidateContext = (
     const latestMinute = orderedMinutes.at(-1)!
     const technicalReceipt = index.technicalBySymbol.get(ctx.order.symbol)
     const latestBar = byMinute.get(latestMinute)!
+    const verifiedBars = ctx.observedRanking === true ? orderedMinutes.map((m) => byMinute.get(m)!) : undefined
     const latestIexBar =
-      ctx.observedRanking === true
+      verifiedBars !== undefined
         ? {
             sessionOpenAt: regularSession.openAt,
             eventAt: latestBar.eventAt,
@@ -1485,6 +1488,7 @@ const buildXenonV59CandidateContext = (
             closeMicros: yield* signalPriceMicros(latestBar.close, 'observed close').pipe(
               Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
             ),
+            verifiedBars,
           }
         : undefined
     const observedMarket =
@@ -1501,7 +1505,7 @@ const buildXenonV59CandidateContext = (
             lastBarAtMs: latestIexBar.barAtMs,
             lastCloseMicros: latestIexBar.closeMicros,
             hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
-            bars: orderedMinutes.map((m) => byMinute.get(m)!),
+            bars: latestIexBar.verifiedBars,
             side: ctx.order.side,
             ...(observedQuote === undefined ? {} : { quote: observedQuote }),
             barContext: computeObservedMarketBarContext({

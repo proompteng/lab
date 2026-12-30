@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { freezeEvidence } from '../immutable-evidence'
 import { prepareJevRequest } from './contract'
+import { prepareEntryInferenceInput } from './entry-inference-input'
 import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
@@ -51,6 +54,7 @@ import {
   XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
   tapeContextForCandidate,
   tapeContextV2ForCandidate,
+  tapeContextV2FromEvidence,
   type TapeContextV2Bar,
   type TapeContextV2Input,
   type XenonTapeContextV2,
@@ -60,6 +64,7 @@ import {
   makeObservedEntryFixture,
   makeXenonFeatureInputs,
   sampleXenonChart,
+  xenonTestSession,
 } from './xenon-observed.test-support'
 import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
@@ -986,5 +991,265 @@ describe('V60 tape context v2 semantic proof', () => {
     expect(candidateJevProtocolV60TapeV2Identity.equityPolicyHash).toBe(v60TapeV2EquityPolicyHash)
     expect(candidateJevProtocolV60TapeV2Identity.protocolHash).not.toBe(candidateJevProtocolV60Identity.protocolHash)
     expect(candidateJevProtocolV59Document.schemaVersion).toBe('bayn.jev.protocol.v59')
+  })
+})
+
+describe('V60 tape context v2 source-snapshot and nanosecond ordering parity', () => {
+  test('orders prints by 1ns timestamp deltas across builder and evidence verifier and rejects tampered ageMs', () => {
+    const fixture = makeObservedEntryFixture({
+      protocolDocument: candidateJevProtocolV60TapeV2Document,
+    })
+    const { verified } = fixture.owned
+    const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
+    const baseQuote = verified.snapshot.latestQuotes['AMD']!
+    const baseTrade = verified.snapshot.trades.find((trade) => trade.symbol === 'AMD')!
+    const quoteEventMs = Date.parse(baseQuote.eventAt)
+    const quoteEventIso = new Date(quoteEventMs).toISOString()
+    const oneNsAfter = quoteEventIso.replace('Z', '000001Z')
+    const oneNsBefore = new Date(quoteEventMs - 1).toISOString().replace('Z', '999999Z')
+
+    const runWithTrade = (
+      eventAt: string,
+      price: number,
+      freeze: boolean,
+      reverseTrades: boolean,
+      keepBaseTrade: boolean,
+    ) => {
+      const nextTrade = {
+        ...baseTrade,
+        eventAt,
+        ingestedAt: eventAt,
+        price,
+        sourceOffset: '99999',
+      }
+      const otherTrades = verified.snapshot.trades.filter((t) => t.symbol !== 'AMD')
+      const amdTrades = keepBaseTrade ? [nextTrade, baseTrade] : [nextTrade]
+      const trades = reverseTrades ? [...otherTrades, ...amdTrades].toReversed() : [...amdTrades, ...otherTrades]
+      const snapshot = {
+        ...verified.snapshot,
+        latestQuotes: {
+          ...verified.snapshot.latestQuotes,
+          AMD: { ...baseQuote, eventAt: quoteEventIso, ingestedAt: quoteEventIso },
+        },
+        trades,
+      }
+      if (freeze) freezeEvidence(snapshot)
+      const entry = Result.getOrThrow(xenonV59RequestFromObservation({ ...verified, snapshot }, context))
+      const prepared = Result.getOrThrow(prepareEntryInferenceInput(entry.input))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared.input))
+      return { entry, prepared, built }
+    }
+
+    const afterAsk = runWithTrade(oneNsAfter, baseQuote.askPrice + 0.02, false, true, true)
+    expect(afterAsk.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('PRINT_ABOVE_EARLIER_QUOTE')
+
+    const afterAskFrozen = runWithTrade(oneNsAfter, baseQuote.askPrice + 0.02, true, false, true)
+    expect(afterAskFrozen.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('PRINT_ABOVE_EARLIER_QUOTE')
+
+    const afterBid = runWithTrade(oneNsAfter, baseQuote.bidPrice - 0.02, true, true, true)
+    expect(afterBid.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('PRINT_BELOW_EARLIER_QUOTE')
+
+    const beforeQuote = runWithTrade(oneNsBefore, baseQuote.askPrice + 0.02, true, true, false)
+    expect(beforeQuote.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('QUOTE_BELOW_PRIOR_PRINT')
+
+    // Tampering candidate.latestTrade.ageMs to invert print/quote order must fail closed.
+    const tampered = structuredClone(afterAsk.entry.input) as unknown as {
+      numericalState: { candidate: { quote: { ageMs: number }; latestTrade: { ageMs: number } } }
+    }
+    tampered.numericalState.candidate.latestTrade.ageMs = tampered.numericalState.candidate.quote.ageMs + 0.000001
+    expect(Result.isFailure(prepareEntryInferenceInput(tampered as never))).toBe(true)
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tampered as never))).toBe(true)
+  })
+
+  test('matches P5 source-cut filtering across extended capture, early close, missing T-20 bar, and poisoned bars', () => {
+    const date = xenonTestSession.sessionDate
+    const extendedEarlyClose = Result.getOrThrow(
+      normalizeMarketCalendarResult(
+        [{ date, session_open: '0400', session_close: '2000', open: '09:30', close: '13:00' }],
+        {
+          start: date,
+          end: date,
+        },
+      ),
+    )
+    const t20Iso = xenonTestSession.at(145)
+    const missingFixture = makeObservedEntryFixture({
+      minute: 165,
+      calendar: extendedEarlyClose,
+      protocolDocument: candidateJevProtocolV60TapeV2Document,
+      filterBars: (bar) => bar.symbol !== 'AMD' || bar.eventAt !== t20Iso,
+    })
+    const { entryInput, built } = buildObservedCandidateRequest(missingFixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const prepared = Result.getOrThrow(prepareEntryInferenceInput(entryInput.input))
+    expect(Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared.input)).jevRequestHash).toBe(
+      built.jevRequestHash,
+    )
+    expect(built.context.featureInputs.tapeContext).toMatchObject({
+      schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+      thirtyToFifteenMinutePath: 'UNAVAILABLE',
+      fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
+      recentWindowRangeLocation: 'UNAVAILABLE',
+      fiveToOneMinutePath: 'FAVORABLE_FOLLOW_THROUGH',
+    })
+
+    // Poisoned or out-of-session candidate bars on an otherwise full snapshot fail closed just like retained V60.
+    const fullFixture = makeObservedEntryFixture({
+      minute: 165,
+      calendar: extendedEarlyClose,
+      protocolDocument: candidateJevProtocolV60TapeV2Document,
+    })
+    const { verified } = fullFixture.owned
+    const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
+    const sample = verified.snapshot.bars.find((b) => b.symbol === 'AMD' && b.eventAt === t20Iso)!
+    const premarketBar = {
+      ...sample,
+      eventAt: xenonTestSession.at(-30),
+      ingestedAt: xenonTestSession.at(-29),
+      marketSession: 'pre' as const,
+      sourceOffset: '900001',
+    }
+    const inProgressBar = {
+      ...sample,
+      eventAt: xenonTestSession.at(165),
+      ingestedAt: verified.observedAt,
+      final: false,
+      sourceOffset: '900002',
+    }
+    // A premarket bar before the regular open is ignored cleanly; poisoned or in-progress bars fail closed.
+    const premarketResult = Result.getOrThrow(
+      xenonV59RequestFromObservation(
+        { ...verified, snapshot: { ...verified.snapshot, bars: [premarketBar, ...verified.snapshot.bars] } },
+        context,
+      ),
+    )
+    expect(
+      Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(premarketResult.input)).context.featureInputs.tapeContext,
+    ).toMatchObject({
+      schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+      thirtyToFifteenMinutePath: 'FAVORABLE_FOLLOW_THROUGH',
+      fiveToOneMinutePath: 'FAVORABLE_FOLLOW_THROUGH',
+    })
+
+    const rejectedSnapshots = [
+      {
+        label: 'wrong universeSymbolHash',
+        snapshot: {
+          ...verified.snapshot,
+          bars: verified.snapshot.bars.map((b) =>
+            b.symbol === 'AMD' && b.eventAt === t20Iso ? { ...b, universeSymbolHash: '0'.repeat(64) } : b,
+          ),
+        },
+      },
+      {
+        label: 'future ingestedAt',
+        snapshot: {
+          ...verified.snapshot,
+          bars: verified.snapshot.bars.map((b) =>
+            b.symbol === 'AMD' && b.eventAt === t20Iso
+              ? { ...b, ingestedAt: verified.observedAt.replace('Z', '000001Z') }
+              : b,
+          ),
+        },
+      },
+      {
+        label: 'in-progress bar',
+        snapshot: { ...verified.snapshot, bars: [...verified.snapshot.bars, inProgressBar] },
+      },
+    ]
+    for (const { label, snapshot } of rejectedSnapshots) {
+      expect(Result.isFailure(xenonV59RequestFromObservation({ ...verified, snapshot }, context)), label).toBe(true)
+    }
+  })
+
+  test('rejects mismatched IEX source fields directly in tapeContextV2ForCandidate and over-age rounding in tapeContextV2FromEvidence', () => {
+    const source = {
+      feed: 'iex' as const,
+      delayClass: 'real_time_exchange_only' as const,
+      universeId: 'universe-test',
+      universeSymbolHash: 'a'.repeat(64),
+    }
+    const validIdentity = {
+      provider: 'alpaca',
+      feed: source.feed,
+      delayClass: source.delayClass,
+      universeId: source.universeId,
+      universeSymbolHash: source.universeSymbolHash,
+      marketSession: 'regular',
+    }
+    const baseBars = makeContiguousBars(30, (m) => {
+      const open = 100 + (30 - m) * 0.02
+      return { open, close: open + 0.02 }
+    }).map((b) => ({ ...b, ...validIdentity }))
+    const baseQuote = {
+      symbol: 'AMD',
+      bidPrice: 100.59,
+      askPrice: 100.61,
+      bidSize: 400,
+      askSize: 400,
+      eventAt: '2026-12-28T16:30:00.500Z',
+      ingestedAt: '2026-12-28T16:30:00.550Z',
+      ...validIdentity,
+    }
+    const baseTrade = {
+      symbol: 'AMD',
+      price: 100.6,
+      size: 100,
+      eventAt: '2026-12-28T16:30:00.500Z',
+      ingestedAt: '2026-12-28T16:30:00.550Z',
+      ...validIdentity,
+    }
+    const baseline = tapeContextV2ForCandidate(
+      makeV2Input({ source, bars: baseBars, quote: baseQuote, latestTrade: baseTrade }),
+    )
+    expect(baseline.fiveToOneMinutePath).toBe('FAVORABLE_FOLLOW_THROUGH')
+    expect(baseline.latestPrintVsQuote).toBe('INSIDE_SPREAD')
+
+    for (const bad of [
+      { universeSymbolHash: 'b'.repeat(64) },
+      { delayClass: 'delayed_15m_consolidated' },
+      { marketSession: 'pre' },
+    ]) {
+      const badBar = tapeContextV2ForCandidate(
+        makeV2Input({
+          source,
+          bars: baseBars.map((b, i) => (i === baseBars.length - 1 ? { ...b, ...bad } : b)),
+          quote: baseQuote,
+          latestTrade: baseTrade,
+        }),
+      )
+      expect(badBar.fiveToOneMinutePath).toBe('UNAVAILABLE')
+      expect(badBar.latestPrintVsQuote).toBe('INSIDE_SPREAD')
+
+      const badQuote = tapeContextV2ForCandidate(
+        makeV2Input({ source, bars: baseBars, quote: { ...baseQuote, ...bad }, latestTrade: baseTrade }),
+      )
+      expect(badQuote.latestPrintVsQuote).toBe('UNAVAILABLE')
+
+      const badTrade = tapeContextV2ForCandidate(
+        makeV2Input({ source, bars: baseBars, quote: baseQuote, latestTrade: { ...baseTrade, ...bad } }),
+      )
+      expect(badTrade.latestPrintVsQuote).toBe('UNAVAILABLE')
+    }
+
+    // Sub-nanosecond over-age value must not round down to pass maximumQuoteAgeMs.
+    const evidenceBars = baseBars.map((b, idx) => ({
+      minuteBeforeWindowEnd: baseBars.length - idx,
+      open: b.open,
+      high: b.high,
+      low: b.low,
+      close: b.close,
+      volume: b.volume,
+    }))
+    const overAge = tapeContextV2FromEvidence({
+      side: 'LONG',
+      observedAt: OBSERVED_AT,
+      sessionStartMs: Date.parse(SESSION_OPEN_AT),
+      windowEndMs: WINDOW_END_MS,
+      maximumQuoteAgeMs: 10_000,
+      bars: evidenceBars,
+      quote: { bid: 100.59, ask: 100.61, bidSize: 100, askSize: 100, ageMs: 10_000.0000004 },
+      latestTrade: { price: 100.6, size: 100, ageMs: 500 },
+    })
+    expect(overAge.latestPrintVsQuote).toBe('UNAVAILABLE')
   })
 })

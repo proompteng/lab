@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 import { MarketKind } from '../instruments'
 import { marketHistoryMinutes } from '../market-data/history'
 import { strictParseOptions } from '../schemas'
+import { matchesObservedIexSource, type IexSource } from './signal-window'
 import {
   RANGE_LOCATION_LITERALS,
   VOLUME_RATIO_LITERALS,
@@ -87,6 +88,11 @@ export interface TapeContextV2Bar {
   readonly low: number
   readonly close: number
   readonly volume: number
+  readonly provider?: string
+  readonly feed?: string
+  readonly delayClass?: string
+  readonly universeId?: string
+  readonly universeSymbolHash?: string
 }
 
 export interface TapeContextV2Quote {
@@ -97,6 +103,12 @@ export interface TapeContextV2Quote {
   readonly askSize: number
   readonly eventAt: string
   readonly ingestedAt?: string
+  readonly marketSession?: string
+  readonly provider?: string
+  readonly feed?: string
+  readonly delayClass?: string
+  readonly universeId?: string
+  readonly universeSymbolHash?: string
 }
 
 export interface TapeContextV2Trade {
@@ -105,6 +117,12 @@ export interface TapeContextV2Trade {
   readonly size: number
   readonly eventAt: string
   readonly ingestedAt?: string
+  readonly marketSession?: string
+  readonly provider?: string
+  readonly feed?: string
+  readonly delayClass?: string
+  readonly universeId?: string
+  readonly universeSymbolHash?: string
 }
 
 export interface TapeContextV2Input {
@@ -118,6 +136,7 @@ export interface TapeContextV2Input {
   readonly quote: TapeContextV2Quote | undefined
   readonly latestTrade: TapeContextV2Trade | undefined
   readonly excluded?: boolean
+  readonly source?: IexSource
 }
 
 export const ExactWindowPathSchema = Schema.Literals([
@@ -414,14 +433,40 @@ export const tapeContextForCandidate = (input: {
   }
 }
 
+interface OptionalSourceIdentity {
+  readonly provider?: string
+  readonly feed?: string
+  readonly delayClass?: string
+  readonly universeId?: string
+  readonly universeSymbolHash?: string
+}
+
+const matchesOptionalSource = (record: OptionalSourceIdentity, source: IexSource | undefined): boolean => {
+  if (source === undefined) return true
+  if (
+    typeof record.provider !== 'string' ||
+    typeof record.feed !== 'string' ||
+    typeof record.delayClass !== 'string' ||
+    typeof record.universeId !== 'string' ||
+    typeof record.universeSymbolHash !== 'string'
+  ) {
+    return false
+  }
+  return matchesObservedIexSource(record as IexSource & { readonly provider: string }, source)
+}
+
 const isValidTimestampedQuote = (
   quote: TapeContextV2Quote | undefined,
   symbol: string,
   observedNanos: bigint,
   maxAgeNanos: bigint,
+  source: IexSource | undefined,
 ): { readonly quote: TapeContextV2Quote; readonly eventNanos: bigint } | null => {
   if (quote === undefined) return null
   if (quote.symbol !== undefined && quote.symbol !== symbol) return null
+  if (source !== undefined && (quote.marketSession !== 'regular' || !matchesOptionalSource(quote, source))) {
+    return null
+  }
   if (
     !Number.isFinite(quote.bidPrice) ||
     !Number.isFinite(quote.askPrice) ||
@@ -450,9 +495,13 @@ const isValidTimestampedTrade = (
   symbol: string,
   observedNanos: bigint,
   maxAgeNanos: bigint,
+  source: IexSource | undefined,
 ): { readonly trade: TapeContextV2Trade; readonly eventNanos: bigint } | null => {
   if (trade === undefined) return null
   if (trade.symbol !== undefined && trade.symbol !== symbol) return null
+  if (source !== undefined && (trade.marketSession !== 'regular' || !matchesOptionalSource(trade, source))) {
+    return null
+  }
   if (!Number.isFinite(trade.price) || !Number.isFinite(trade.size) || trade.price <= 0 || trade.size <= 0) {
     return null
   }
@@ -499,8 +548,8 @@ const classifyLatestPrintVsQuoteV2 = (
   observedNanos: bigint,
   maxAgeNanos: bigint,
 ): XenonTapeContextV2['latestPrintVsQuote'] => {
-  const validQuote = isValidTimestampedQuote(input.quote, input.symbol, observedNanos, maxAgeNanos)
-  const validTrade = isValidTimestampedTrade(input.latestTrade, input.symbol, observedNanos, maxAgeNanos)
+  const validQuote = isValidTimestampedQuote(input.quote, input.symbol, observedNanos, maxAgeNanos, input.source)
+  const validTrade = isValidTimestampedTrade(input.latestTrade, input.symbol, observedNanos, maxAgeNanos, input.source)
   if (validQuote === null || validTrade === null) return 'UNAVAILABLE'
   const order: -1 | 0 | 1 =
     validTrade.eventNanos < validQuote.eventNanos ? -1 : validTrade.eventNanos > validQuote.eventNanos ? 1 : 0
@@ -672,7 +721,7 @@ export const tapeContextV2ForCandidate = (input: TapeContextV2Input): XenonTapeC
     const eventNanos = parseUtcNanos(bar.eventAt)
     if (eventNanos === null) return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
     if (eventNanos < recentStartNanos) continue
-    if (!bar.final || bar.marketSession !== 'regular') {
+    if (!bar.final || bar.marketSession !== 'regular' || !matchesOptionalSource(bar, input.source)) {
       return { ...UNAVAILABLE_TAPE_CONTEXT_V2, latestPrintVsQuote }
     }
     const ingestedNanos = parseUtcNanos(bar.ingestedAt)
@@ -744,13 +793,20 @@ export const tapeContextV2FromEvidence = (input: TapeContextV2EvidenceInput): Xe
     Number.isFinite(latestTrade.size) &&
     Number.isFinite(latestTrade.ageMs) &&
     latestTrade.price > 0 &&
-    latestTrade.size > 0
+    quote.ageMs >= 0 &&
+    quote.ageMs <= input.maximumQuoteAgeMs &&
+    latestTrade.ageMs >= 0 &&
+    latestTrade.ageMs <= input.maximumQuoteAgeMs
   ) {
-    const quoteAgeNanos = BigInt(Math.round(quote.ageMs * 1_000_000))
-    const tradeAgeNanos = BigInt(Math.round(latestTrade.ageMs * 1_000_000))
-    if (quoteAgeNanos >= 0n && quoteAgeNanos <= maxAgeNanos && tradeAgeNanos >= 0n && tradeAgeNanos <= maxAgeNanos) {
-      const order: -1 | 0 | 1 = tradeAgeNanos > quoteAgeNanos ? -1 : tradeAgeNanos < quoteAgeNanos ? 1 : 0
-      latestPrintVsQuote = classifyPrintPlacement(latestTrade.price, quote.bid, quote.ask, order)
+    const quoteAgeNanosRaw = Math.round(quote.ageMs * 1_000_000)
+    const tradeAgeNanosRaw = Math.round(latestTrade.ageMs * 1_000_000)
+    if (Number.isSafeInteger(quoteAgeNanosRaw) && Number.isSafeInteger(tradeAgeNanosRaw)) {
+      const quoteAgeNanos = BigInt(quoteAgeNanosRaw)
+      const tradeAgeNanos = BigInt(tradeAgeNanosRaw)
+      if (quoteAgeNanos >= 0n && quoteAgeNanos <= maxAgeNanos && tradeAgeNanos >= 0n && tradeAgeNanos <= maxAgeNanos) {
+        const order: -1 | 0 | 1 = tradeAgeNanos > quoteAgeNanos ? -1 : tradeAgeNanos < quoteAgeNanos ? 1 : 0
+        latestPrintVsQuote = classifyPrintPlacement(latestTrade.price, quote.bid, quote.ask, order)
+      }
     }
   }
 
