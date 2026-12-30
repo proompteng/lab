@@ -135,6 +135,18 @@ fn command_target(command: &Command) -> Result<(Action, Resource, bool), Status>
         Command::ReserveWorkspace(_) => (Action::WorkspaceCreate, policy::platform(), false),
         Command::ReleaseReservation(_) => (Action::WorkspaceEnroll, policy::platform(), true),
         Command::CompleteWorkspaceRemoval(_) => (Action::WorkspaceEnroll, policy::platform(), true),
+        Command::SetWorkspaceRuntime(c) if c.for_removal => {
+            if c.running {
+                return Err(Status::invalid_argument(
+                    "a removal must stop the workspace",
+                ));
+            }
+            (
+                Action::WorkspaceDelete,
+                policy::workspace(&c.workspace_uid),
+                true,
+            )
+        }
         Command::SetWorkspaceRuntime(c) => (
             if c.running {
                 Action::WorkspaceResume
@@ -292,7 +304,7 @@ pub(crate) async fn prepare(
                 | Command::EnrollWorkspace(_)
                 | Command::ReleaseReservation(_)
                 | Command::CompleteWorkspaceRemoval(_)
-        ) || matches!(command, Command::SetWorkspaceRuntime(c) if !c.running));
+        ) || matches!(command, Command::SetWorkspaceRuntime(c) if !c.running && !c.for_removal));
     if controller_command {
         if peer != CONTROLLER_ID || context.actor != Some(decision::workload_actor(peer)) {
             return Err(Status::permission_denied("controller command required"));
@@ -752,11 +764,19 @@ pub(crate) async fn prepare(
             parse_uuid(&c.runtime_epoch)?;
             let row = client
                 .query_one(
-                    "SELECT running,state,runtime_epoch FROM ofz.workspaces WHERE uid=$1",
+                    "SELECT running,state,runtime_epoch,removal_pending FROM ofz.workspaces WHERE uid=$1",
                     &[&parse_uuid(&c.workspace_uid)?],
                 )
                 .await
                 .map_err(sql_error)?;
+            if c.running && row.get::<_, bool>(3) {
+                let mut pending = Status::failed_precondition("workspace deletion pending");
+                pending.metadata_mut().insert(
+                    "x-ofz-workspace-state",
+                    tonic::metadata::MetadataValue::from_static("deleting"),
+                );
+                return Err(pending);
+            }
             if c.running && row.get::<_, String>(1) != "active" {
                 return Err(Status::failed_precondition("workspace quarantined"));
             }
@@ -1298,11 +1318,12 @@ pub(crate) async fn finalize(
         }
         Command::SetWorkspaceRuntime(c) => {
             tx.execute(
-                "UPDATE ofz.workspaces SET running=$2,runtime_epoch=$3 WHERE uid=$1",
+                "UPDATE ofz.workspaces SET running=$2,runtime_epoch=$3,removal_pending=removal_pending OR $4 WHERE uid=$1",
                 &[
                     &parse_uuid(&c.workspace_uid)?,
                     &c.running,
                     &parse_uuid(&c.runtime_epoch)?,
+                    &c.for_removal,
                 ],
             )
             .await

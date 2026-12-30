@@ -355,6 +355,7 @@ impl WorkspaceAuthorization {
                     .command(
                         &ofz::operation_id(&uid, &format!("stop/{}", agent.spec.runtime_epoch)),
                         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+                            for_removal: false,
                             workspace_uid: uid,
                             running: false,
                             runtime_epoch: agent.spec.runtime_epoch.clone(),

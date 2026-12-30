@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
 use chrono::{DateTime, Utc};
 use kube::{
     Api, Client, ResourceExt,
@@ -12,50 +11,7 @@ use kube::{
 };
 use serde_json::json;
 
-use crate::{
-    crd::MicroVM,
-    guest::{GuestPool, authorization::GuestAuthority},
-};
-
-#[derive(Clone)]
-pub struct AgentWorkMonitor {
-    guests: GuestPool,
-    authority: GuestAuthority,
-    activity: ActivityTracker,
-}
-
-impl AgentWorkMonitor {
-    pub fn new(guests: GuestPool, authority: GuestAuthority, activity: ActivityTracker) -> Self {
-        Self {
-            guests,
-            authority,
-            activity,
-        }
-    }
-
-    // Read directly from the guest; an absent subscriber, lost replay window or
-    // controller restart must never turn ongoing work into an idle workspace.
-    pub async fn permits_sleep(&self, microvm: &MicroVM) -> anyhow::Result<bool> {
-        let guest = self
-            .guests
-            .for_microvm(microvm, self.authority.probe())
-            .await?;
-        let work = guest.codex_activity().await?;
-        let now = Utc::now();
-        let idle_ms = work.idle_for_ms.min(i64::MAX as u64) as i64;
-        if work.working || idle_ms < i64::from(microvm.spec.power.idle_timeout_minutes) * 60_000 {
-            let changed_at = if work.working {
-                now
-            } else {
-                now.checked_sub_signed(chrono::Duration::milliseconds(idle_ms))
-                    .ok_or_else(|| anyhow::anyhow!("invalid agent idle interval"))?
-            };
-            self.activity.touch_agent_work(microvm, changed_at).await?;
-            return Ok(false);
-        }
-        Ok(true)
-    }
-}
+use crate::crd::MicroVM;
 
 const STREAM_ACTIVITY_INTERVAL: Duration = Duration::from_secs(10);
 const CONTROL_ADMISSION_RETRY_BUDGET: Duration = Duration::from_secs(1);
@@ -64,19 +20,15 @@ pub const LAST_ACTIVITY_ANNOTATION: &str = "runtime.proompteng.ai/last-activity-
 pub(crate) const CONTROL_ADMISSION_ANNOTATION: &str = "runtime.proompteng.ai/control-admitted-at";
 pub const RESUME_STARTED_AT_ANNOTATION: &str = "runtime.proompteng.ai/resume-started-at";
 pub const ACTIVE_RUN_ANNOTATION: &str = "runtime.proompteng.ai/active-run";
-const IDLE_SLEEP_PREFIX: &str = "idle-sleep/";
-
-pub fn has_idle_sleep_claim(microvm: &MicroVM) -> bool {
+// Previous controllers reused the run-pin annotation for an idle stop. A
+// rolling upgrade must discard only that marker, never an actual set of runs.
+pub fn legacy_idle_marker(microvm: &MicroVM) -> bool {
     microvm
         .metadata
         .annotations
         .as_ref()
         .and_then(|a| a.get(ACTIVE_RUN_ANNOTATION))
-        .is_some_and(|claim| claim == &format!("{IDLE_SLEEP_PREFIX}{}", microvm.spec.runtime_epoch))
-}
-
-pub fn is_idle_sleep_claim(value: &str) -> bool {
-    value.starts_with(IDLE_SLEEP_PREFIX)
+        .is_some_and(|value| value.starts_with("idle-sleep/"))
 }
 
 pub fn has_active_run_pin(microvm: &MicroVM) -> bool {
@@ -85,7 +37,7 @@ pub fn has_active_run_pin(microvm: &MicroVM) -> bool {
         .annotations
         .as_ref()
         .and_then(|a| a.get(ACTIVE_RUN_ANNOTATION))
-        .is_some_and(|value| !is_idle_sleep_claim(value))
+        .is_some_and(|_| !legacy_idle_marker(microvm))
 }
 
 pub fn current_ready_at(microvm: &MicroVM) -> Option<&str> {
@@ -102,22 +54,6 @@ pub fn current_ready_at(microvm: &MicroVM) -> Option<&str> {
         return None;
     }
     status.ready_at.as_deref()
-}
-
-pub async fn claim_idle_sleep(
-    client: Client,
-    namespace: &str,
-    microvm: &MicroVM,
-) -> anyhow::Result<MicroVM> {
-    use kube::ResourceExt;
-    let api: Api<MicroVM> = Api::namespaced(client, namespace);
-    let uid = microvm
-        .uid()
-        .context("MicroVM UID required for idle sleep")?;
-    let version = microvm
-        .resource_version()
-        .context("MicroVM resource version required for idle sleep")?;
-    Ok(api.patch(&microvm.name_any(),&PatchParams::default(),&Patch::Merge(json!({"metadata":{"uid":uid,"resourceVersion":version,"annotations":{ACTIVE_RUN_ANNOTATION:format!("{IDLE_SLEEP_PREFIX}{}",microvm.spec.runtime_epoch)}}}))).await?)
 }
 
 #[derive(Clone, Copy)]
@@ -142,9 +78,8 @@ impl ActivityTracker {
         }
     }
 
-    // Control admission and idle sleep contend on the same resource version.
-    // Admit against the sleep fence before issuing authority, including on cached clients.
-    // Background observers contend on that fence without resetting the idle clock.
+    // Revalidate the retained workspace and runtime before issuing authority, including for cached clients.
+    // Observations use their own timestamp so only interactions count as user activity.
     pub(crate) async fn admit_control(
         &self,
         claim: &crate::slot::Claim,
@@ -177,15 +112,10 @@ impl ActivityTracker {
                 || agent.spec.runtime_epoch != claim.runtime_epoch
                 || agent.metadata.deletion_timestamp.is_some()
                 || agent.spec.desired_state != crate::crd::MicroVMDesiredState::Running
-                || agent
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.get(ACTIVE_RUN_ANNOTATION))
-                    .is_some_and(|value| is_idle_sleep_claim(value))
+                || legacy_idle_marker(&agent)
             {
                 return Err(tonic::Status::failed_precondition(
-                    "workspace is sleeping or unavailable; resume it explicitly",
+                    "workspace is not available",
                 ));
             }
             let version = agent.resource_version().ok_or_else(|| {
@@ -211,7 +141,7 @@ impl ActivityTracker {
                 Ok(_) => return Ok(now),
                 Err(kube::Error::Api(error)) if error.code == 409 => {
                     // Other replicas and reconcilers do not share the local lock.
-                    // Jitter breaks repeated collisions; each retry rechecks sleep.
+                    // Jitter breaks repeated collisions; each retry rechecks the runtime.
                     let delay = Duration::from_millis(rand::random_range(5..=backoff_ms));
                     if tokio::time::Instant::now() + delay >= retry_deadline {
                         break;
@@ -233,7 +163,7 @@ impl ActivityTracker {
 
     // Coalesce stream activity writes per connection using the claim-bound CAS.
     // Advance the throttle only after Kubernetes confirms the update so transient
-    // failures retry on the next interaction and committed sleep fails closed.
+    // failures retry on the next interaction and an unavailable runtime fails closed.
     pub(crate) async fn record_stream_activity(
         &self,
         claim: &crate::slot::Claim,
@@ -256,25 +186,6 @@ impl ActivityTracker {
                 agent_id,
                 &PatchParams::default(),
                 &Patch::Merge(activity_metadata_patch(now)),
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn touch_agent_work(
-        &self,
-        microvm: &MicroVM,
-        at: DateTime<Utc>,
-    ) -> Result<(), kube::Error> {
-        let agents: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
-        agents
-            .patch(
-                &microvm.name_any(),
-                &PatchParams::default(),
-                &Patch::Merge(json!({
-                    "metadata": { "uid": microvm.uid(), "resourceVersion": microvm.resource_version(),
-                        "annotations": { LAST_AGENT_WORK_ANNOTATION: at.to_rfc3339() } }
-                })),
             )
             .await?;
         Ok(())
@@ -321,43 +232,6 @@ pub fn last_activity_at_with_ready(microvm: &MicroVM, ready_at: Option<&str>) ->
     .map(|(_, value)| value.to_owned())
 }
 
-pub fn idle_deadline_passed(microvm: &MicroVM, now: DateTime<Utc>) -> bool {
-    if microvm
-        .metadata
-        .annotations
-        .as_ref()
-        .is_some_and(|values| values.contains_key(ACTIVE_RUN_ANNOTATION))
-    {
-        return false;
-    }
-    effective_idle_deadline_at(microvm).is_some_and(|deadline| deadline <= now)
-}
-
-pub fn effective_idle_deadline(microvm: &MicroVM) -> Option<String> {
-    effective_idle_deadline_at(microvm).map(|deadline| deadline.to_rfc3339())
-}
-
-fn effective_idle_deadline_at(microvm: &MicroVM) -> Option<DateTime<Utc>> {
-    let minutes = microvm.spec.power.idle_timeout_minutes;
-    if minutes == 0
-        || has_active_run_pin(microvm)
-        || microvm.spec.desired_state != crate::crd::MicroVMDesiredState::Running
-    {
-        return None;
-    }
-    let configured_deadline = DateTime::parse_from_rfc3339(&microvm.spec.idle_deadline)
-        .ok()
-        .map(|value| value.with_timezone(&Utc));
-    let activity_deadline = last_activity_at(microvm)
-        .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
-        .map(|value| value.with_timezone(&Utc) + chrono::Duration::minutes(i64::from(minutes)));
-
-    configured_deadline
-        .into_iter()
-        .chain(activity_deadline)
-        .max()
-}
-
 fn activity_metadata_patch(now: DateTime<Utc>) -> serde_json::Value {
     json!({
         "metadata": {
@@ -372,8 +246,7 @@ fn activity_metadata_patch(now: DateTime<Utc>) -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::crd::{
-        IDLE_MINUTES, MicroVMArchitecture, MicroVMDesiredState, MicroVMResources, MicroVMSpec,
-        MicroVMStatus,
+        MicroVMArchitecture, MicroVMDesiredState, MicroVMResources, MicroVMSpec, MicroVMStatus,
     };
     use http::{Request, Response, StatusCode};
     use kube::client::Body as KubeBody;
@@ -391,9 +264,7 @@ mod tests {
                 image: format!("registry.example/nanoagent@sha256:{}", "a".repeat(64)),
                 architecture: MicroVMArchitecture::Amd64,
                 resources: MicroVMResources::default(),
-                power: Default::default(),
                 created_at: (now - chrono::Duration::hours(2)).to_rfc3339(),
-                idle_deadline: (now - chrono::Duration::hours(1)).to_rfc3339(),
                 slot: None,
             },
         )
@@ -472,10 +343,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observer_admission_preserves_idle_expiry_and_sleep_exclusion() {
+    async fn observer_admission_preserves_user_activity_and_excludes_legacy_transitions() {
         let now = Utc::now();
         let mut agent = test_microvm(now);
-        agent.spec.power.idle_timeout_minutes = 1;
         agent.metadata.uid = Some("11111111-1111-4111-8111-111111111111".into());
         agent.metadata.resource_version = Some("1".into());
         let claim = crate::slot::Claim {
@@ -524,8 +394,12 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                idle_deadline_passed(&state.lock().unwrap(), Utc::now()),
-                "background observation must not reset idle expiry"
+                !state
+                    .lock()
+                    .unwrap()
+                    .annotations()
+                    .contains_key(LAST_ACTIVITY_ANNOTATION),
+                "background observation must not count as user activity"
             );
         }
         tracker
@@ -533,8 +407,12 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !idle_deadline_passed(&state.lock().unwrap(), Utc::now()),
-            "user work must reset idle expiry"
+            state
+                .lock()
+                .unwrap()
+                .annotations()
+                .contains_key(LAST_ACTIVITY_ANNOTATION),
+            "user work records activity"
         );
         state
             .lock()
@@ -674,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn newest_activity_source_extends_the_effective_idle_deadline() {
+    fn newest_activity_source_wins() {
         let now = Utc::now();
         let now_text = now.to_rfc3339();
         let mut microvm = test_microvm(now);
@@ -691,23 +569,10 @@ mod tests {
             last_activity_at(&microvm).as_deref(),
             Some(now_text.as_str())
         );
-        assert_eq!(
-            effective_idle_deadline(&microvm).as_deref(),
-            Some(
-                (now + chrono::Duration::minutes(IDLE_MINUTES))
-                    .to_rfc3339()
-                    .as_str()
-            ),
-        );
-        assert!(!idle_deadline_passed(&microvm, now));
-        assert!(idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::minutes(IDLE_MINUTES + 1),
-        ));
     }
 
     #[test]
-    fn guest_work_and_user_activity_extend_idle_independently() {
+    fn guest_work_and_user_activity_are_tracked_independently() {
         let now = Utc::now();
         let mut microvm = test_microvm(now);
         microvm.metadata.annotations = Some(std::collections::BTreeMap::from([
@@ -726,172 +591,40 @@ mod tests {
             last_activity_at(&microvm),
             Some((now + chrono::Duration::minutes(10)).to_rfc3339())
         );
-        assert!(!idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::minutes(IDLE_MINUTES)
-        ));
     }
 
     #[test]
-    fn disabled_idle_sleep_ignores_even_expired_deadlines() {
+    fn current_ready_at_ignores_stale_epochs_and_pods() {
         let now = Utc::now();
         let mut microvm = test_microvm(now);
-        microvm.spec.power.idle_timeout_minutes = 0;
-        assert_eq!(effective_idle_deadline(&microvm), None);
-        assert!(!idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::days(10)
-        ));
-    }
-
-    #[test]
-    fn an_active_run_survives_idle_expiry_and_worker_outage() {
-        let now = Utc::now();
-        let mut microvm = test_microvm(now);
-        microvm.metadata.annotations.get_or_insert_default().insert(
-            ACTIVE_RUN_ANNOTATION.into(),
-            "11111111-1111-4111-8111-111111111111".into(),
-        );
-        assert!(!idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::days(2)
-        ));
-        microvm
-            .metadata
-            .annotations
-            .as_mut()
-            .unwrap()
-            .remove(ACTIVE_RUN_ANNOTATION);
-        assert!(idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::days(2)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_stale_idle_decision_cannot_overwrite_a_concurrent_run_pin() {
-        let (service, mut handle) =
-            tower_test::mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-        let mut agent = test_microvm(Utc::now());
-        agent.metadata.uid = Some("11111111-1111-4111-8111-111111111111".into());
-        agent.metadata.resource_version = Some("11".into());
-        let claim = tokio::spawn(async move {
-            claim_idle_sleep(Client::new(service, "tengri"), "tengri", &agent).await
+        microvm.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot-1".into(),
+            pod_uid: "pod-1".into(),
+            pvc_name: "pvc-1".into(),
+            pvc_uid: "pvc-uid-1".into(),
+            epoch: 1,
         });
-        let (request, response) = handle.next_request().await.unwrap();
-        let patch: serde_json::Value =
-            serde_json::from_slice(&request.into_body().collect_bytes().await.unwrap()).unwrap();
-        assert_eq!(
-            patch["metadata"]["uid"],
-            "11111111-1111-4111-8111-111111111111"
-        );
-        assert_eq!(patch["metadata"]["resourceVersion"], "11");
-        assert!(
-            patch["metadata"]["annotations"][ACTIVE_RUN_ANNOTATION]
-                .as_str()
-                .unwrap()
-                .starts_with(IDLE_SLEEP_PREFIX)
-        );
-        response.send_response(Response::builder().status(StatusCode::CONFLICT).header("content-type","application/json").body(KubeBody::from(br#"{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"resource version changed","code":409}"#.to_vec())).unwrap());
-        let error = claim.await.unwrap().unwrap_err();
-        assert!(
-            matches!(error.downcast_ref::<kube::Error>(),Some(kube::Error::Api(error)) if error.code==409)
-        );
-    }
+        microvm.status = Some(MicroVMStatus {
+            phase: crate::crd::MicroVMPhase::Ready,
+            guest_ready: true,
+            runtime_epoch: microvm.spec.runtime_epoch.clone(),
+            pod_uid: Some("pod-1".into()),
+            ready_at: Some(now.to_rfc3339()),
+            ..MicroVMStatus::default()
+        });
+        assert_eq!(current_ready_at(&microvm), Some(now.to_rfc3339().as_str()));
+        let mut stale_epoch = microvm.clone();
+        stale_epoch.status.as_mut().unwrap().runtime_epoch =
+            "55555555-5555-4555-8555-555555555555".into();
+        assert!(current_ready_at(&stale_epoch).is_none());
 
-    #[test]
-    fn idle_sleep_claims_survive_controller_replacement_and_bind_the_runtime_epoch() {
-        let mut agent = test_microvm(Utc::now());
-        agent.metadata.annotations.get_or_insert_default().insert(
-            ACTIVE_RUN_ANNOTATION.into(),
-            format!("{IDLE_SLEEP_PREFIX}{}", agent.spec.runtime_epoch),
-        );
-        assert!(has_idle_sleep_claim(&agent));
-        agent.spec.runtime_epoch = "another-runtime".into();
-        assert!(!has_idle_sleep_claim(&agent));
-    }
-
-    #[test]
-    fn activity_uses_the_selected_idle_timeout() {
-        let now = Utc::now();
-        let mut microvm = test_microvm(now);
-        microvm.spec.power.idle_timeout_minutes = 5;
-        microvm.metadata.annotations = Some(std::collections::BTreeMap::from([(
-            LAST_ACTIVITY_ANNOTATION.to_owned(),
-            now.to_rfc3339(),
-        )]));
-        assert!(!idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::minutes(4)
-        ));
-        assert!(idle_deadline_passed(
-            &microvm,
-            now + chrono::Duration::minutes(5)
-        ));
-    }
-
-    #[test]
-    fn current_ready_at_gives_full_interval_after_slow_restore_and_ignores_stale_epochs() {
-        let now = Utc::now();
-        for timeout_minutes in [1_u32, 2, 5] {
-            let mut microvm = test_microvm(now);
-            microvm.spec.power.idle_timeout_minutes = timeout_minutes;
-            // Restore started 10 minutes ago (already past spec.idle_deadline), but guest only became ready now.
-            microvm.spec.idle_deadline =
-                (now - chrono::Duration::minutes(10 - i64::from(timeout_minutes))).to_rfc3339();
-            microvm.spec.slot = Some(crate::crd::MicroVMSlot {
-                name: "slot-1".into(),
-                pod_uid: "pod-1".into(),
-                pvc_name: "pvc-1".into(),
-                pvc_uid: "pvc-uid-1".into(),
-                epoch: 1,
-            });
-            microvm.status = Some(MicroVMStatus {
-                phase: crate::crd::MicroVMPhase::Ready,
-                guest_ready: true,
-                runtime_epoch: microvm.spec.runtime_epoch.clone(),
-                pod_uid: Some("pod-1".into()),
-                ready_at: Some(now.to_rfc3339()),
-                ..MicroVMStatus::default()
-            });
-            assert!(!idle_deadline_passed(
-                &microvm,
-                now + chrono::Duration::minutes(i64::from(timeout_minutes))
-                    - chrono::Duration::seconds(1),
-            ));
-            assert!(idle_deadline_passed(
-                &microvm,
-                now + chrono::Duration::minutes(i64::from(timeout_minutes)),
-            ));
-
-            // Stale runtime_epoch or pod_uid cannot extend idle from a previous activation.
-            let mut stale_epoch = microvm.clone();
-            stale_epoch.status.as_mut().unwrap().runtime_epoch =
-                "55555555-5555-4555-8555-555555555555".into();
-            assert!(current_ready_at(&stale_epoch).is_none());
-            assert!(idle_deadline_passed(&stale_epoch, now));
-
-            let mut stale_pod = microvm.clone();
-            stale_pod.status.as_mut().unwrap().pod_uid = Some("pod-old".into());
-            assert!(current_ready_at(&stale_pod).is_none());
-            assert!(idle_deadline_passed(&stale_pod, now));
-        }
-
-        // Pinned active runs and sleeping workspaces expose no countdown deadline.
-        let mut pinned = test_microvm(now);
-        pinned.metadata.annotations.get_or_insert_default().insert(
-            ACTIVE_RUN_ANNOTATION.into(),
-            r#"["11111111-1111-4111-8111-111111111111"]"#.into(),
-        );
-        assert!(effective_idle_deadline(&pinned).is_none());
-
-        let mut sleeping = test_microvm(now);
-        sleeping.spec.desired_state = crate::crd::MicroVMDesiredState::Sleeping;
-        assert!(effective_idle_deadline(&sleeping).is_none());
+        let mut stale_pod = microvm.clone();
+        stale_pod.status.as_mut().unwrap().pod_uid = Some("pod-old".into());
+        assert!(current_ready_at(&stale_pod).is_none());
     }
 
     #[tokio::test]
-    async fn record_stream_activity_coalesces_only_on_success_and_fails_closed_on_sleep() {
+    async fn record_stream_activity_coalesces_only_on_success_and_fails_closed_during_migration() {
         let now = Utc::now();
         let mut agent = test_microvm(now);
         agent.metadata.uid = Some("11111111-1111-4111-8111-111111111111".into());
@@ -977,11 +710,11 @@ mod tests {
             .unwrap();
         assert_eq!(state.lock().unwrap().3, patches_after_success);
 
-        // Once the window expires and idle-sleep claims the workspace, activity fails closed.
+        // While an old transition is still recorded, activity fails closed.
         last_confirmed = Some(Instant::now() - STREAM_ACTIVITY_INTERVAL);
         state.lock().unwrap().0.annotations_mut().insert(
             ACTIVE_RUN_ANNOTATION.into(),
-            format!("{IDLE_SLEEP_PREFIX}{}", claim.runtime_epoch),
+            format!("idle-sleep/{}", claim.runtime_epoch),
         );
         assert_eq!(
             tracker

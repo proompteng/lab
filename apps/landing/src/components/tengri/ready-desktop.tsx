@@ -1,6 +1,6 @@
 'use client'
 
-import { LoaderCircle, LogOut, Moon, Trash2 } from 'lucide-react'
+import { LoaderCircle, LogOut, Trash2 } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
 import {
   memo,
@@ -54,7 +54,6 @@ import {
 import { FinderApp, type FinderOpenRequest } from './finder-app'
 import { MenuBar } from './menu-bar'
 import { SettingsApp } from './settings-app'
-import { commitDesktopLifecycleAction, selectSleepRequestError } from './settings-model'
 import { Spotlight } from './spotlight'
 import { TengriMark } from './tengri-mark'
 import { TerminalApp } from './terminal-app'
@@ -62,7 +61,7 @@ import { focusWindowContent } from './window-focus'
 
 type TargetedCodeOpenRequest = CodeOpenRequest & { targetWindowId: string }
 type TargetedFinderOpenRequest = FinderOpenRequest & { targetWindowId: string }
-type CommittedTransition = 'delete' | 'sign-out' | 'sleep'
+type CommittedTransition = 'delete' | 'sign-out'
 type DesktopIdentity = { agentId: string; id: string }
 type DesktopIdentityLease = {
   identity: Promise<string>
@@ -261,7 +260,7 @@ export function ReadyDesktop({
     initialWindowState(viewport, ['finder', 'tengri']),
   )
   const focusDesktopWindow = useCallback((id: string) => dispatch({ type: 'focus', id }), [])
-  const [busyAction, setBusyAction] = useState<'delete' | 'sign-out' | 'sleep' | null>(null)
+  const [busyAction, setBusyAction] = useState<'delete' | 'sign-out' | null>(null)
   useEffect(() => {
     if (busyAction !== null || (process.env.NODE_ENV === 'development' && hasDesignSamples(agent.id))) return
     const controller = new AbortController()
@@ -678,65 +677,54 @@ export function ReadyDesktop({
     setMenuOpen(null)
   }, [appendDesktopWindow])
 
-  const mutate = useCallback(
-    async (action: 'delete-agent' | 'sleep-agent') => {
-      if (lifecycleTransitionReleaseRef.current) return
-      if (hasActiveTengriGuestOperations(agent.id)) {
-        setError('Wait for the current guest request to finish before changing the agent lifecycle.')
-        return
+  const deleteAgent = useCallback(async () => {
+    if (lifecycleTransitionReleaseRef.current) return
+    if (hasActiveTengriGuestOperations(agent.id)) {
+      setError('Wait for the current guest request to finish before changing the agent lifecycle.')
+      return
+    }
+    if (dirtyCodeWindowsRef.current.size > 0) {
+      setError('Save or close every edited Code tab before changing the agent lifecycle.')
+      return
+    }
+    const releaseLifecycleTransition = beginTengriLifecycleTransition(agent.id)
+    lifecycleTransitionReleaseRef.current = releaseLifecycleTransition
+    setBusyAction('delete')
+    setError('')
+    let committed = false
+    try {
+      for (const guard of codeGuardsRef.current.values()) {
+        if (!(await guard(false)))
+          throw new Error('Save or close every edited Code tab before changing the agent lifecycle.')
       }
-      if (dirtyCodeWindowsRef.current.size > 0) {
-        setError('Save or close every edited Code tab before changing the agent lifecycle.')
-        return
-      }
-      const releaseLifecycleTransition = beginTengriLifecycleTransition(agent.id)
-      lifecycleTransitionReleaseRef.current = releaseLifecycleTransition
-      setBusyAction(action === 'delete-agent' ? 'delete' : 'sleep')
-      setError('')
-      let committed = false
-      try {
-        for (const guard of codeGuardsRef.current.values()) {
-          if (!(await guard(false)))
-            throw new Error('Save or close every edited Code tab before changing the agent lifecycle.')
+      await runTengriAction<null>(
+        { action: 'delete-agent', agentId: agent.id, workspaceUid: agent.uid },
+        { principalId: user.id },
+      )
+      committed = true
+      setCommittedTransition('delete')
+      for (const closeTerminal of terminalCloseHandlersRef.current.values()) closeTerminal()
+      publishDeletedDesktopState(agent.id)
+      setConfirmOpen(false)
+      await onChanged()
+    } catch (cause) {
+      setError(
+        committed
+          ? 'Tengri accepted the deletion request. Refresh to check its progress.'
+          : cause instanceof Error
+            ? cause.message
+            : 'Tengri couldn’t delete the workspace.',
+      )
+    } finally {
+      if (!committed) {
+        releaseLifecycleTransition()
+        if (lifecycleTransitionReleaseRef.current === releaseLifecycleTransition) {
+          lifecycleTransitionReleaseRef.current = null
         }
-        await commitDesktopLifecycleAction({
-          action,
-          request: () =>
-            runTengriAction<TengriAgent | null>(
-              { action, agentId: agent.id, workspaceUid: agent.uid },
-              { principalId: user.id },
-            ),
-          onCommitted: (committedAction) => {
-            committed = true
-            setCommittedTransition(committedAction === 'sleep-agent' ? 'sleep' : 'delete')
-            if (committedAction === 'delete-agent') {
-              for (const closeTerminal of terminalCloseHandlersRef.current.values()) closeTerminal()
-              publishDeletedDesktopState(agent.id)
-              setConfirmOpen(false)
-            }
-          },
-        })
-        if (action === 'delete-agent') await onChanged()
-      } catch (cause) {
-        setError(
-          committed
-            ? 'The lifecycle request was accepted, but the latest controller state could not be loaded.'
-            : cause instanceof Error
-              ? cause.message
-              : 'The agent lifecycle request failed',
-        )
-      } finally {
-        if (!committed) {
-          releaseLifecycleTransition()
-          if (lifecycleTransitionReleaseRef.current === releaseLifecycleTransition) {
-            lifecycleTransitionReleaseRef.current = null
-          }
-        }
-        setBusyAction(null)
       }
-    },
-    [agent.id, agent.uid, user.id, onChanged],
-  )
+      setBusyAction(null)
+    }
+  }, [agent.id, agent.uid, user.id, onChanged])
 
   const signOut = useCallback(async () => {
     if (lifecycleTransitionReleaseRef.current) return
@@ -807,14 +795,13 @@ export function ReadyDesktop({
     setConfirmOpen(true)
   }, [])
   const handleSignOut = useCallback(() => void signOut(), [signOut])
-  const handleSleep = useCallback(() => void mutate('sleep-agent'), [mutate])
   const layoutReady = desktopId !== null && hydratedDesktopId === desktopId
 
   if (committedTransition) {
     return (
       <LifecycleTransitionScreen
         agentName={agent.displayName}
-        error={selectSleepRequestError(error, connectionWarning)}
+        error={error || connectionWarning}
         transition={committedTransition}
       />
     )
@@ -958,9 +945,7 @@ export function ReadyDesktop({
                   instanceId={desktopWindow.id}
                   lifecycleDisabled={guestOperationActive}
                   onDelete={openDeleteConfirmation}
-                  onChanged={onChanged}
                   onSignOut={handleSignOut}
-                  onSleep={handleSleep}
                   user={user}
                 />
               )}
@@ -1006,7 +991,7 @@ export function ReadyDesktop({
         description="This permanently deletes the workspace, including its files, chats and published apps. This cannot be undone."
         error={error}
         onCancel={() => setConfirmOpen(false)}
-        onConfirm={() => void mutate('delete-agent')}
+        onConfirm={() => void deleteAgent()}
         open={confirmOpen}
         title={`Delete “${agent.displayName}”?`}
       />
@@ -1023,19 +1008,10 @@ function LifecycleTransitionScreen({
   error: string
   transition: CommittedTransition
 }) {
-  const Icon = transition === 'sleep' ? Moon : transition === 'delete' ? Trash2 : LogOut
-  const title =
-    transition === 'sleep'
-      ? `Putting ${agentName} to sleep`
-      : transition === 'delete'
-        ? `Deleting ${agentName}`
-        : 'Signing out'
+  const Icon = transition === 'delete' ? Trash2 : LogOut
+  const title = transition === 'delete' ? `Deleting ${agentName}` : 'Signing out'
   const detail =
-    transition === 'sleep'
-      ? 'Guest applications are disconnected while the controller removes the microVM Pod. Your workspace is retained.'
-      : transition === 'delete'
-        ? 'Tengri is removing the microVM and its persistent workspace. This desktop will close when deletion is confirmed.'
-        : 'Tengri is closing this authenticated desktop session.'
+    transition === 'delete' ? 'Tengri is deleting this workspace and its files.' : 'Tengri is closing this session.'
 
   return (
     <main className="font-geist relative grid h-[100dvh] min-h-[520px] w-screen place-items-center overflow-hidden bg-[#161827] px-5 text-white">

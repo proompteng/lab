@@ -49,9 +49,6 @@ spec:
                 maxLength: 64
                 minLength: 1
                 type: string
-              idleDeadline:
-                format: date-time
-                type: string
               image:
                 pattern: ^[^@[:space:]]+@sha256:[a-f0-9]{64}$
                 type: string
@@ -62,19 +59,6 @@ spec:
                 format: uint64
                 minimum: 0.0
                 type: integer
-              power:
-                default:
-                  idleTimeoutMinutes: 60
-                properties:
-                  idleTimeoutMinutes:
-                    description: Zero disables automatic sleep. Manual sleep remains available.
-                    format: uint32
-                    maximum: 1440.0
-                    minimum: 0.0
-                    type: integer
-                required:
-                - idleTimeoutMinutes
-                type: object
               reservationId:
                 type: string
               resources:
@@ -144,7 +128,6 @@ spec:
             - createdAt
             - desiredState
             - displayName
-            - idleDeadline
             - image
             - ownerHash
             - policyVersion

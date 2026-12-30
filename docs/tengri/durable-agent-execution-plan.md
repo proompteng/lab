@@ -4,7 +4,7 @@ Production acceptance passed on 2026-10-25 for source `4523865de9a8178826b603220
 The exact four-image cohort is deployed through Kargo and Argo, with guest API 8, native Codex 0.164.0,
 and Restate service revision 7. Authenticated checks passed in the owner's built-in browser, including
 replacement of both original workers during one foreground command. The original home, native history,
-saved login, and authorization policy remain intact. Normal publication is restored and automatic sleep is 60 minutes.
+saved login, and authorization policy remain intact. Normal publication resumed with a 60-minute idle policy at that time. The [current lifecycle](operations.md#lifecycle-behavior) has no idle stop.
 
 This closes the implementation and production acceptance work identified in
 [the research](durable-agent-execution-research.md). [The audit](../../.audit/tengri-durable-execution.tsv)
