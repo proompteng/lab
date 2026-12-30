@@ -124,6 +124,30 @@ export const isRollingXenonMinute = (minute: number, totalMinutes?: number) =>
   minute < maxRollingXenonMinuteExclusive(totalMinutes) &&
   minute % rollingXenonSchedule.intervalMinutes === 0
 
+export const xenonFlattenMinute = (totalMinutes: number): number =>
+  totalMinutes - commonRules.hardFlatBeforeCloseMinutes
+
+export const xenonP2ExitMinute = (totalMinutes: number): number =>
+  Math.min(commonRules.p2MidExitMinute, xenonFlattenMinute(totalMinutes) - 5)
+
+export const xenonWaveBaseHoldMinutes = (tag: string): number =>
+  tag === 'F3_W1B_ETF' ? 90 : tag.startsWith('P2_') ? commonRules.p2MidHoldMinutes : commonRules.preNoonHoldMinutes
+
+export const effectiveXenonHoldMinutes = (input: {
+  readonly tag: string
+  readonly effectiveMinute: number
+  readonly totalMinutes: number
+}): number => {
+  const baseHold = xenonWaveBaseHoldMinutes(input.tag)
+  if (!Number.isInteger(input.effectiveMinute) || !Number.isInteger(input.totalMinutes) || input.totalMinutes <= 0) {
+    return 0
+  }
+  const exitMinute = input.tag.startsWith('P2_')
+    ? xenonP2ExitMinute(input.totalMinutes)
+    : xenonFlattenMinute(input.totalMinutes) - 1
+  return Math.max(0, Math.min(baseHold, exitMinute - input.effectiveMinute))
+}
+
 const expectedCandidateSymbols = v52EquityMarketProfile.candidateSymbols
 
 const CandidateSymbolsSchema = Schema.Array(Schema.String).check(

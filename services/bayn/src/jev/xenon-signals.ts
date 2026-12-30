@@ -14,9 +14,13 @@ import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
-  rollingXenonSchedule,
+  effectiveXenonHoldMinutes,
   isRollingXenonMinute,
+  maxRollingXenonMinuteExclusive,
+  rollingXenonSchedule,
   XENON_BASE_RISK_MULTIPLIER,
+  xenonFlattenMinute,
+  xenonP2ExitMinute,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
 import { usesRollingXenon } from './protocol-features'
@@ -153,19 +157,36 @@ export const originatingXenonDecisionMinute = (
 ): number | null => {
   if (!Number.isInteger(minute) || minute < 0) return null
   if (totalMinutes !== undefined && minute >= totalMinutes) return null
+  const boundV60Session = isV60PaperXenonProtocol(protocol) && totalMinutes !== undefined
+  if (boundV60Session && (!Number.isInteger(totalMinutes) || totalMinutes <= 0)) return null
+  const flattenMin = boundV60Session ? xenonFlattenMinute(totalMinutes) : undefined
+  const rollingLimit = boundV60Session
+    ? Math.min(maxRollingXenonMinuteExclusive(totalMinutes), xenonP2ExitMinute(totalMinutes))
+    : undefined
+  if (flattenMin !== undefined && minute >= flattenMin - 1) return null
   if (protocol !== undefined && usesRollingXenon(protocol)) {
     const start = minute - (minute % rollingXenonSchedule.intervalMinutes)
-    if (isRollingXenonMinute(start, totalMinutes) && minute - start <= graceMinutes) return start
+    if (
+      isRollingXenonMinute(start, totalMinutes) &&
+      minute - start <= graceMinutes &&
+      (rollingLimit === undefined || minute < rollingLimit)
+    )
+      return start
   }
   const latestP2EntryExclusive =
     totalMinutes === undefined
       ? undefined
       : totalMinutes - policy.hardFlatBeforeCloseMinutes - rollingXenonSchedule.minimumMinutesBeforeFlatten
   for (const decisionMinute of xenonDecisionMinutes) {
+    if (flattenMin !== undefined) {
+      if (decisionMinute === 1 && 1 >= Math.min(150, flattenMin - 10)) continue
+      if (decisionMinute === 29 && flattenMin - 29 < 45) continue
+    }
     if (
       decisionMinute === policy.p2MidEntryMinute &&
-      latestP2EntryExclusive !== undefined &&
-      decisionMinute >= latestP2EntryExclusive
+      (rollingLimit !== undefined
+        ? decisionMinute >= rollingLimit || minute >= rollingLimit
+        : latestP2EntryExclusive !== undefined && decisionMinute >= latestP2EntryExclusive)
     )
       continue
     if (minute >= decisionMinute && minute <= decisionMinute + graceMinutes) return decisionMinute
@@ -809,6 +830,21 @@ export const evaluateXenonPlanWithFullBasket = (
       order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
     fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
     orders = orders.filter(admitsOrder)
+  }
+
+  if (isV60PaperXenonProtocol(protocol)) {
+    const clampOrderHold = (list: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] =>
+      list.flatMap((order): readonly XenonPlannedOrder[] => {
+        if (order.action !== 'ENTER') return [order]
+        const maxHoldMinutes = effectiveXenonHoldMinutes({
+          tag: order.tag,
+          effectiveMinute: minute,
+          totalMinutes,
+        })
+        return maxHoldMinutes > 0 ? [{ ...order, maxHoldMinutes }] : []
+      })
+    fullOriginatingOrders = clampOrderHold(fullOriginatingOrders)
+    orders = clampOrderHold(orders)
   }
 
   const signalMetrics = planner.exportSignalMetrics()

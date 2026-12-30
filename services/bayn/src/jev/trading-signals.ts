@@ -1322,11 +1322,25 @@ const indexedXenonRequest = (
               candidate: candidateState,
             }),
           }
+    const v60HoldMinutes = isV60PaperXenonProtocol(observation.protocol) ? ctx.order.maxHoldMinutes : undefined
     return yield* prepareEntryInferenceInput({
       ...material,
       chartSource: { ...material.chartSource, bars: built.bars },
       numericalState: {
         ...material.numericalState,
+        ...(v60HoldMinutes === undefined
+          ? {}
+          : {
+              task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+              ...(material.numericalState.entryEconomics === null
+                ? {}
+                : {
+                    entryEconomics: {
+                      ...material.numericalState.entryEconomics,
+                      maximumHoldingMinutes: v60HoldMinutes,
+                    },
+                  }),
+            }),
         candidate: {
           ...candidateState,
           bars1m: built.bars,
