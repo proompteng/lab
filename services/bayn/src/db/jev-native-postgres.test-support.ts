@@ -12,6 +12,7 @@ import { CycleStoreLive } from '../cycle/store/postgres'
 import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { OrderSide, OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
+import type { RecordedEntryFeatureFlags } from '../feature-flags/catalog'
 import { makeJevDefinition } from '../jev/decision'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
 import { clientOrderIdForIntentId } from '../execution/intents/domain'
@@ -133,6 +134,7 @@ export const seedManagedPosition = (
     readonly nativeProtection?: 'strategy' | 'tampered'
     readonly settleEntry?: boolean
     readonly completeNativeEntry?: boolean
+    readonly entryFeatureFlags?: RecordedEntryFeatureFlags
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -296,7 +298,11 @@ export const seedManagedPosition = (
         policyHash: '3'.repeat(64),
         authorityGenerationHash: nativeInput.authorityGenerationHash,
       },
-      strategyDecision: { schemaVersion: 'bayn.jev-entry-target.v7', exitPolicy: portfolio.exitPolicy },
+      strategyDecision: {
+        schemaVersion: 'bayn.jev-entry-target.v7',
+        exitPolicy: portfolio.exitPolicy,
+        ...(options.entryFeatureFlags === undefined ? {} : { featureFlags: options.entryFeatureFlags }),
+      },
       orderedIntentIds: portfolio.entryIntentIds,
     }
     yield* acquireEntryCycle(entryAt)
