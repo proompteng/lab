@@ -451,6 +451,11 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
         dailyTradedNotionalMicros: '0',
         dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
         peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        sessionDrawdown: {
+          highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+          maxDrawdownBpsFloor: 0,
+          priorDenial: false,
+        },
       },
     }
   }
@@ -987,7 +992,7 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
     verifyColdReplay(document, fixture.protocol)
 
     // Verify the final submit guard also approves with fresh affirmative short eligibility.
-    expect(requireCommittedTripleRisk(document)).toBe(false)
+    expect(requireCommittedTripleRisk(document)).toBe(true)
     expect(Result.isSuccess(verifyShortSubmitGuard(fixture, policy, document, facts.evaluatedAt))).toBe(true)
   })
 
