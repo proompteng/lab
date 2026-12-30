@@ -10,7 +10,7 @@ import { IntentStore } from '../../execution/intents/domain'
 import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSubject } from '../../execution/mandate'
 import { MutationEventType, MutationStore } from '../../execution/mutations/model'
 import { SubmissionDenialReason } from '../../execution/submission-denial'
-import { jevBrokerEvidenceFreshUntilMs } from '../../jev/exit'
+import { jevBrokerEvidenceFreshUntilMs, jevProfitTargetHoldingDeadlineAt } from '../../jev/exit'
 import { quantityScale } from '../../quantity'
 import { regularEquitySessionCloseAt } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -36,7 +36,11 @@ import type {
   ReconciliationRuntime,
   RecoveryFirstRuntime,
 } from '../model'
-import { mutationIntentReconciliationDelayMs, type PreparedMutationCycleStep } from '../mutation-decisions'
+import {
+  documentWorkingCloseCancelDueAt,
+  mutationIntentReconciliationDelayMs,
+  type PreparedMutationCycleStep,
+} from '../mutation-decisions'
 import {
   prepareMutationIntent,
   type MutationPreparationFacts,
@@ -218,6 +222,24 @@ export const executePreparedMutationCycleStep = (
     return { _tag: 'Wait' as const, observedAt: step.observedAt, waitReason: 'MUTATION_NOT_ADVANCED' }
   })
 
+type PendingMutationStep = Exclude<PreparedMutationCycleStep, { readonly _tag: 'Execute' }>
+
+const withWorkingCloseDeadline = (
+  step: PendingMutationStep,
+  document: ExecutionDecisionDocument | undefined,
+  allowSubmit: boolean,
+  submitCutoffAt: string,
+): PendingMutationStep => {
+  if (!allowSubmit || document === undefined || step._tag !== 'Wait' || step.waitReason !== 'intent-nonterminal')
+    return step
+  const target =
+    document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' ? document.strategyDecision : undefined
+  const deadline = jevProfitTargetHoldingDeadlineAt(target)
+  if (Result.isFailure(deadline)) return step
+  const closeCancelDueAt = documentWorkingCloseCancelDueAt(document, submitCutoffAt, deadline.success)
+  return closeCancelDueAt === undefined ? step : { ...step, closeCancelDueAt }
+}
+
 export const executeBoundExecutionCycle = (
   input: ObserveAutonomousCycleInput,
   preparation: ObserveStartupPreparation,
@@ -253,10 +275,7 @@ export const executeBoundExecutionCycle = (
       document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
       (document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
         document.strategyDecision.phase === 'NOISE_AREA_TREND')
-    const closeDue =
-      observedAt >= closeWindow.startAt ||
-      (!isPerLegAlphaClosure &&
-        committedClosure?.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5')
+    const closeDue = observedAt >= closeWindow.startAt || (!isPerLegAlphaClosure && committedClosure !== undefined)
     const closeOnlyContainmentReason =
       document.targetPlan.status === TargetPlanStatus.Blocked &&
       (document.targetPlan.reason === TargetPlanReason.ShortPositionNotAllowed ||
@@ -363,6 +382,7 @@ export const executeBoundExecutionCycle = (
           capability,
           closeDue: true,
           closeExpiresAt: closeWindow.expiresAt,
+          closeSubmitCutoffAt: closeWindow.submitCutoffAt,
           ...(activeClosure === undefined ? {} : { committedClosure: activeClosure }),
         })
         phase = stepBoundCyclePhase(phase, {
@@ -438,22 +458,27 @@ export const executeBoundExecutionCycle = (
           : entryPhaseInput
         entryContinuationAllowed = !closeOnly
         const submissionObservedAt = yield* currentUtcInstant
-        step = yield* prepareNextMutationIntent({
+        const allowSubmit = executionMutationSubmissionAllowed({
+          capability: capability._tag,
+          phase: closeOnly ? 'CLOSE' : 'ENTRY',
+          submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
+          observedAt: submissionObservedAt,
+        })
+        const nextStep = yield* prepareNextMutationIntent({
           input: phaseInput,
           preparation,
           policy,
           cycle,
           document: closeDocument ?? document,
           reconcile: closeReconciliation === undefined ? reconcile : Effect.succeed(closeReconciliation),
+          allowSubmit,
           allowCancel: capability._tag !== 'RecoveryOnly',
-          allowSubmit: executionMutationSubmissionAllowed({
-            capability: capability._tag,
-            phase: closeOnly ? 'CLOSE' : 'ENTRY',
-            submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
-            observedAt: submissionObservedAt,
-          }),
           ...(entryContinuationAllowed ? { confirmedReconciledTerminalIntentIds } : {}),
         })
+        step =
+          nextStep._tag === 'Execute'
+            ? nextStep
+            : withWorkingCloseDeadline(nextStep, closeDocument, allowSubmit, boundCloseWindow.submitCutoffAt)
       }
     }
     const regularEquityCloseAt = regularEquitySessionCloseAt(
@@ -695,6 +720,12 @@ export const executeBoundExecutionCycle = (
         }
         if (closure._tag !== 'Close') return closure
         const boundCloseWindow = boundExecutionCycleCloseWindow(closeWindow, closure.document)
+        const allowSubmit = executionMutationSubmissionAllowed({
+          capability: capability._tag,
+          phase: 'CLOSE',
+          submissionCutoffAt: boundCloseWindow.submitCutoffAt,
+          observedAt: yield* currentUtcInstant,
+        })
         const closeStep = yield* prepareNextMutationIntent({
           input: {
             ...input,
@@ -708,14 +739,10 @@ export const executeBoundExecutionCycle = (
           document: closure.document,
           reconcile: closure.reconciliation === undefined ? reconcile : Effect.succeed(closure.reconciliation),
           allowCancel: capability._tag !== 'RecoveryOnly',
-          allowSubmit: executionMutationSubmissionAllowed({
-            capability: capability._tag,
-            phase: 'CLOSE',
-            submissionCutoffAt: boundCloseWindow.submitCutoffAt,
-            observedAt: yield* currentUtcInstant,
-          }),
+          allowSubmit,
         })
-        if (closeStep._tag !== 'Execute') return closeStep
+        if (closeStep._tag !== 'Execute')
+          return withWorkingCloseDeadline(closeStep, closure.document, allowSubmit, boundCloseWindow.submitCutoffAt)
         return yield* executeStep({ ...closeStep, observedAt: yield* currentUtcInstant }, true)
       }
       case 'Block':

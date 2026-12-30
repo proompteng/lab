@@ -13,6 +13,7 @@ import {
   OrderType,
   ReconciliationStatus,
   TerminalOutcome,
+  TimeInForce,
   type Intent,
   type Order,
   type Position,
@@ -564,6 +565,70 @@ export const mutationRecoveryIsDue = (event: MutationEvent, observedAt: string):
 
 export const executionSubmitExpiresAt = (documentExpiresAt: string, riskDecisionExpiresAt: string): string =>
   riskDecisionExpiresAt < documentExpiresAt ? riskDecisionExpiresAt : documentExpiresAt
+
+export const workingDiscretionaryCloseOrderMaxAgeMs = 10_000
+
+export const workingCloseOrderCancelDueAt = (input: {
+  readonly intent: Pick<Intent, 'orderType' | 'timeInForce' | 'createdAt'>
+  readonly mutationPhase: 'ENTRY' | 'CLOSE'
+  readonly submitExpiresAt: string
+  readonly profitHoldingDeadlineAt?: string
+}): string | undefined => {
+  if (
+    input.mutationPhase !== 'CLOSE' ||
+    input.profitHoldingDeadlineAt !== undefined ||
+    input.intent.orderType !== OrderType.Limit ||
+    input.intent.timeInForce !== TimeInForce.Day
+  ) {
+    return undefined
+  }
+  const staleAtMs = Date.parse(input.intent.createdAt) + workingDiscretionaryCloseOrderMaxAgeMs
+  const submitExpiresAtMs = Date.parse(input.submitExpiresAt)
+  if (!Number.isSafeInteger(staleAtMs) || !Number.isSafeInteger(submitExpiresAtMs)) {
+    return undefined
+  }
+  return new Date(Math.min(staleAtMs, submitExpiresAtMs)).toISOString()
+}
+
+export const documentWorkingCloseCancelDueAt = (
+  document: {
+    readonly createdAt: string
+    readonly targetPlan: {
+      readonly intentTargets: readonly Pick<Intent, 'orderType' | 'timeInForce'>[]
+    }
+    readonly deltaRisk: readonly {
+      readonly evaluation: {
+        readonly decision: {
+          readonly expiresAt: string
+        }
+      }
+    }[]
+  },
+  submitCutoffAt: string,
+  profitHoldingDeadlineAt?: string,
+): string | undefined => {
+  if (profitHoldingDeadlineAt !== undefined) return undefined
+  let earliest: string | undefined
+  for (const [index, target] of document.targetPlan.intentTargets.entries()) {
+    const riskBinding = document.deltaRisk[index]
+    if (riskBinding === undefined) continue
+    const submitExpiresAt = executionSubmitExpiresAt(submitCutoffAt, riskBinding.evaluation.decision.expiresAt)
+    const dueAt = workingCloseOrderCancelDueAt({
+      intent: {
+        orderType: target.orderType,
+        timeInForce: target.timeInForce,
+        createdAt: document.createdAt,
+      },
+      mutationPhase: 'CLOSE',
+      submitExpiresAt,
+      ...(profitHoldingDeadlineAt === undefined ? {} : { profitHoldingDeadlineAt }),
+    })
+    if (dueAt !== undefined && (earliest === undefined || dueAt < earliest)) {
+      earliest = dueAt
+    }
+  }
+  return earliest
+}
 
 export const expiredExecutionPlanTerminalReason = (
   observedAt: string,

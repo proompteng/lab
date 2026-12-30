@@ -76,6 +76,7 @@ import {
   mutationRecoveryIsDue,
   executionCycleHasFilledIntent,
   executionSubmitExpiresAt,
+  workingCloseOrderCancelDueAt,
   type ExecutionCycleIntentTerminalEvidence,
   type PreparedMutationCycleStep,
 } from './mutation-decisions'
@@ -1094,6 +1095,17 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               submissionCutoffAt,
               prepared.riskBinding.evaluation.decision.expiresAt,
             )
+            const submitExpiresAt = executionSubmitExpiresAt(
+              submissionCutoffAt,
+              prepared.riskBinding.evaluation.decision.expiresAt,
+            )
+            const cancelDueAt =
+              workingCloseOrderCancelDueAt({
+                intent: record.intent,
+                mutationPhase,
+                submitExpiresAt,
+                ...(profitHoldingDeadlineAt === undefined ? {} : { profitHoldingDeadlineAt }),
+              }) ?? submitExpiresAt
             const immediateCancel =
               allowCancel &&
               (drainOpenOrders ||
@@ -1105,9 +1117,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                   partialFillObserved) ||
                 (mutationPhase === 'ENTRY'
                   ? facts.evaluatedAt >= entryExpiresAt
-                  : allowSubmit &&
-                    facts.evaluatedAt >=
-                      executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt)))
+                  : allowSubmit && facts.evaluatedAt >= cancelDueAt))
             if (immediateCancel) {
               return {
                 _tag: 'Execute',

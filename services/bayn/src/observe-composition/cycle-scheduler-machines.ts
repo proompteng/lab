@@ -273,6 +273,7 @@ export const waitingReasonUrgencyTier = (waitReason: CycleWaitReason | undefined
 export const effectiveWaitingDeadlineAt = (result: RecoveryFirstWaitingCycleResult): string => {
   const candidates = [
     result.entryExpiryDueAt,
+    result.closeCancelDueAt,
     result.maximumHoldExitAt ?? result.maximumHoldDueAt,
     result.readiness?.availableAt,
     result.cycle.window.executionCloseAt,
