@@ -17,9 +17,11 @@ pub use codex_history::CodexHistoryPart;
 mod codex_options;
 mod pool;
 pub(crate) mod rpc;
+mod runtime;
 
 pub use codex_options::CodexOptions;
 pub use pool::GuestPool;
+pub(crate) use runtime::GuestRuntime;
 
 pub(crate) const GUEST_API_PORT: u16 = 8443;
 pub const EDITOR_PORT: u16 = 13337;

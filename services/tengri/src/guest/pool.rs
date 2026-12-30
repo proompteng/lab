@@ -8,13 +8,10 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::{Mutex, OnceCell};
 
 use super::{
-    GUEST_API_PORT, GuestClient, GuestError, GuestTransport, authorization::GuestAuthorization,
+    GUEST_API_PORT, GuestClient, GuestError, GuestRuntime, GuestTransport,
+    authorization::GuestAuthorization,
 };
-use crate::{
-    crd::{MicroVM, MicroVMPhase},
-    identity::WorkloadIdentity,
-    slot::Claim,
-};
+use crate::{identity::WorkloadIdentity, slot::Claim};
 
 const MAX_CONNECTIONS: usize = 6;
 const MAX_AGE: Duration = Duration::from_secs(60);
@@ -30,6 +27,7 @@ pub(super) struct GuestTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crd::MicroVMPhase;
     use crate::guest::rpc::{
         proto,
         test_server::{TestServer, TestService},
@@ -38,17 +36,13 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn agent() -> MicroVM {
+    pub(super) fn agent() -> GuestRuntime {
         serde_json::from_value(json!({
             "apiVersion":"runtime.proompteng.ai/v1alpha1", "kind":"MicroVM",
             "metadata":{"name":"agent-a", "uid":"11111111-1111-4111-8111-111111111111", "generation":2},
             "spec":{
-                "reservationId":"77f8ce6b-18c5-4f7b-950c-b5639b70619e",
-                "runtimeEpoch":"39d272fe-2781-4bc2-886c-a2993865f646", "policyVersion":1,
-                "displayName":"Agent", "ownerHash":"owner", "desiredState":"Running",
-                "image":"test-image", "architecture":"amd64", "resources":{"cpuMillis":4000,"memoryMib":8192,"workspaceGib":32},
-                "createdAt":"2026-10-11T00:00:00Z",
-                "slot":{"name":"slot-a","podUid":"33333333-3333-4333-8333-333333333333","pvcName":"home-a","pvcUid":"home-uid","epoch":7}
+                "runtimeEpoch":"39d272fe-2781-4bc2-886c-a2993865f646", "desiredState":"Running",
+                "slot":{"name":"slot-a","podUid":"33333333-3333-4333-8333-333333333333","epoch":7}
             },
             "status":{"phase":"Ready", "guestReady":true, "podUid":"33333333-3333-4333-8333-333333333333", "podIp":"127.0.0.1", "observedGeneration":2}
         })).unwrap()
@@ -142,7 +136,12 @@ mod tests {
             );
             principal.context.runtime_epoch = agent.spec.runtime_epoch.clone();
             let access = authorization
-                .agent_access(&principal, &agent, "/workspace")
+                .agent_access(
+                    &principal,
+                    &agent.metadata,
+                    &agent.spec.runtime_epoch,
+                    "/workspace",
+                )
                 .unwrap();
             let guest = pool
                 .for_microvm(&agent, authority.user(access))
@@ -175,7 +174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_controls_cannot_race_an_idle_sleep_reservation() {
+    async fn cached_controls_recheck_a_concurrent_workspace_pause() {
         use crate::{
             activity::ACTIVE_RUN_ANNOTATION, auth::Principal, authz::WorkspaceAuthorization, ofz,
         };
@@ -205,7 +204,6 @@ mod tests {
         agent.metadata.resource_version = Some("11".into());
         let current = Arc::new(std::sync::Mutex::new(agent.clone()));
         let state = current.clone();
-        // 1: a reservation wins the admission CAS; 2: Kubernetes is unavailable.
         let mode = Arc::new(AtomicU8::new(0));
         let admission_mode = mode.clone();
         let patches = Arc::new(AtomicUsize::new(0));
@@ -238,14 +236,9 @@ mod tests {
                             status = http::StatusCode::CONFLICT;
                             json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"activity changed concurrently","code":409})
                         } else if mode.swap(0, Ordering::SeqCst) == 1 {
-                            let sleep_claim = format!("idle-sleep/{}", agent.spec.runtime_epoch);
-                            agent
-                                .metadata
-                                .annotations
-                                .get_or_insert_default()
-                                .insert(ACTIVE_RUN_ANNOTATION.into(), sleep_claim);
+                            agent.spec.desired_state = crate::crd::MicroVMDesiredState::Sleeping;
                             status = http::StatusCode::CONFLICT;
-                            json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"sleep reservation won","code":409})
+                            json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"workspace paused","code":409})
                         } else {
                             writes.fetch_add(1, Ordering::SeqCst);
                             agent.metadata.annotations.get_or_insert_default().insert(
@@ -298,7 +291,9 @@ mod tests {
             ofz::proto::Action::CodexControl,
         );
         principal.context.runtime_epoch = agent.spec.runtime_epoch.clone();
-        let access = authorization.agent_access(&principal, &agent, "").unwrap();
+        let access = authorization
+            .agent_access(&principal, &agent.metadata, &agent.spec.runtime_epoch, "")
+            .unwrap();
         let guest = pool
             .for_microvm(
                 &agent,
@@ -318,7 +313,7 @@ mod tests {
                 .codex_call("thread/resume", json!({"threadId":"thread-a"}))
                 .await
                 .is_err(),
-            "a sleep reservation winning the CAS must prevent dispatch through a cached guest"
+            "a concurrent pause must prevent dispatch through a cached guest"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(patches.load(Ordering::SeqCst), 1);
@@ -327,18 +322,11 @@ mod tests {
                 .codex_call("thread/resume", json!({"threadId":"thread-a"}))
                 .await
                 .is_err(),
-            "persisted reservations must block subsequent controls"
+            "the pause must block subsequent controls"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        current
-            .lock()
-            .unwrap()
-            .metadata
-            .annotations
-            .as_mut()
-            .unwrap()
-            .remove(ACTIVE_RUN_ANNOTATION);
+        current.lock().unwrap().spec.desired_state = crate::crd::MicroVMDesiredState::Running;
         mode.store(2, Ordering::SeqCst);
         assert!(
             guest
@@ -356,7 +344,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(patches.load(Ordering::SeqCst), 2);
 
-        // Durable run pins remain valid controls; they are not sleep claims.
         current
             .lock()
             .unwrap()
@@ -366,7 +353,7 @@ mod tests {
             .unwrap()
             .insert(
                 ACTIVE_RUN_ANNOTATION.into(),
-                "22222222-2222-4222-8222-222222222222".into(),
+                json!(["22222222-2222-4222-8222-222222222222"]).to_string(),
             );
         guest
             .codex_call("thread/resume", json!({"threadId":"thread-a"}))
@@ -379,8 +366,16 @@ mod tests {
             let guest = pool
                 .for_microvm(
                     &agent,
-                    super::super::authorization::GuestAuthority::fixture()
-                        .user(authorization.agent_access(&principal, &agent, "").unwrap()),
+                    super::super::authorization::GuestAuthority::fixture().user(
+                        authorization
+                            .agent_access(
+                                &principal,
+                                &agent.metadata,
+                                &agent.spec.runtime_epoch,
+                                "",
+                            )
+                            .unwrap(),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -694,7 +689,12 @@ mod tests {
         let mut codex_principal = principal.clone();
         codex_principal.action = Action::CodexControl;
         let codex_access = authorization
-            .agent_access(&codex_principal, &agent, "thread-current")
+            .agent_access(
+                &codex_principal,
+                &agent.metadata,
+                &agent.spec.runtime_epoch,
+                "thread-current",
+            )
             .unwrap();
         let codex = codex_pool
             .for_microvm(&agent, codex_authority.user(codex_access))
@@ -882,19 +882,12 @@ mod tests {
 
 impl GuestTarget {
     pub fn from_microvm(
-        microvm: &MicroVM,
+        microvm: &GuestRuntime,
         identity: &WorkloadIdentity,
     ) -> Result<Self, GuestError> {
         let id = microvm.name_any();
         let status = microvm
-            .status
-            .as_ref()
-            .filter(|status| {
-                microvm.metadata.deletion_timestamp.is_none()
-                    && status.phase == MicroVMPhase::Ready
-                    && status.guest_ready
-                    && status.observed_generation >= microvm.metadata.generation.unwrap_or_default()
-            })
+            .ready_status()
             .ok_or_else(|| GuestError::NotReady(id.clone()))?;
         let ip: IpAddr = status
             .pod_ip
@@ -922,7 +915,7 @@ impl GuestTarget {
         #[cfg(not(test))]
         let _ = identity;
         Ok(Self {
-            claim: crate::slot::client::claim_for(microvm)?,
+            claim: microvm.claim()?,
             pod_uid: pod_uid.to_owned(),
             address: SocketAddr::new(ip, port),
             slot_name: slot.name.clone(),
@@ -964,7 +957,7 @@ impl GuestPool {
         incarnation: Option<&str>,
         authorization: GuestAuthorization,
     ) -> Result<GuestClient, GuestError> {
-        let api: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
+        let api: Api<GuestRuntime> = Api::namespaced(self.client.clone(), &self.namespace);
         let microvm = api.get(id).await?;
         if incarnation.is_some_and(|expected| microvm.metadata.uid.as_deref() != Some(expected)) {
             return Err(GuestError::Api {
@@ -977,13 +970,12 @@ impl GuestPool {
 
     pub async fn for_microvm(
         &self,
-        microvm: &MicroVM,
+        microvm: &GuestRuntime,
         authorization: GuestAuthorization,
     ) -> Result<GuestClient, GuestError> {
         let target = GuestTarget::from_microvm(microvm, &self.identity)?;
         let issuer = authorization
-            .bind(microvm)
-            .map_err(super::rpc::rpc_error)?
+            .bind(&target)
             .with_activity(self.activity.clone());
         let certificate = self.identity.certificate_revision()?;
         let now = Instant::now();
@@ -1036,19 +1028,14 @@ impl GuestPool {
 mod maintenance_tests {
     use super::*;
     use crate::guest::authorization::GuestAuthority;
-    use serde_json::json;
 
     #[tokio::test]
     async fn terminal_cleanup_cannot_read_workspace_content() {
-        let agent: MicroVM = serde_json::from_value(json!({
-            "apiVersion":"runtime.proompteng.ai/v1alpha1","kind":"MicroVM",
-            "metadata":{"name":"agent-a","uid":"11111111-1111-4111-8111-111111111111"},
-            "spec":{"reservationId":"77f8ce6b-18c5-4f7b-950c-b5639b70619e","runtimeEpoch":"39d272fe-2781-4bc2-886c-a2993865f646","policyVersion":1,"displayName":"Agent","ownerHash":"owner","desiredState":"Running","image":"test","architecture":"amd64","resources":{"cpuMillis":4000,"memoryMib":8192,"workspaceGib":32},"createdAt":"2026-10-11T00:00:00Z","slot":{"name":"slot-a","podUid":"33333333-3333-4333-8333-333333333333","pvcName":"home-a","pvcUid":"home-uid","epoch":7}}
-        })).unwrap();
+        let target =
+            GuestTarget::from_microvm(&tests::agent(), &WorkloadIdentity::Fixture(8443)).unwrap();
         let issuer = GuestAuthority::fixture()
             .cleanup("terminal-1")
-            .bind(&agent)
-            .unwrap();
+            .bind(&target);
         let error = issuer
             .sign(
                 "/proompteng.runtime.guest.v1.NanoagentService/ListFiles",
