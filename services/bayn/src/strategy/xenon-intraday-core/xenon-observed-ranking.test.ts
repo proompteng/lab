@@ -10,6 +10,7 @@ import {
 } from './policy'
 import {
   computeObservedAtr10Bps,
+  computeObservedRawAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
   selectObservedP2Candidates,
@@ -1372,9 +1373,9 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(legacyPlanner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBe(240)
   })
 
-  test('observed F1, F3_W1A, and P2 preserve valid low ranges (0 < med <= 20) instead of fabricating 240 or dropping them', () => {
+  test('observed F1 preserves valid raw low ranges (0 < med <= 20) while P2 enforces > 20bp and admits real CALM ranges', () => {
     const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
-    const histRanges = Array.from({ length: 10 }, () =>
+    const lowRanges = Array.from({ length: 10 }, () =>
       symbols.map(({ symbol }) => (symbol === 'INTC' || symbol === 'QQQ' ? 18 : 120)),
     )
 
@@ -1384,7 +1385,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
     const vm = symbols.map(() => 1_000)
     const val = symbols.map(() => true)
-    const f1Planner = makeCustomOpeningPlanner({ trending: true, histRanges })
+    const f1Planner = makeCustomOpeningPlanner({ trending: true, histRanges: lowRanges })
     f1Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
     const f1Orders = f1Planner.onBar(1, {
       totalMinutes: 390,
@@ -1402,30 +1403,67 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const semiSyms = f1Orders.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)
     expect(semiSyms[0]).toBe('INTC')
 
-    // 2. Observed P2 keeps QQQ=18 and INTC=18 instead of dropping them to NaN via med > 20.
-    const p2 = baseScenario({
-      ret30Bps: { QQQ: 35, IWM: 30, INTC: 95, MSFT: 85, AMD: 40 },
-    })
-    const p2Planner = p2.makePlanner()
-    p2Planner.importHistory({ ...p2Planner.exportHistory(), histRanges })
-    p2Planner.onSessionStart({
-      date: '2026-09-04',
-      equityUsd: 93_005.28,
-      totalMinutes: 390,
-      flattenBeforeCloseMinutes: 5,
-      symbols,
-      hasPrevDay: true,
-      prevDay: { close: symbols.map(() => 99), rangeBps: histRanges.at(-1)! },
-    })
-    const p2Orders = p2Planner.onBar(180, {
-      ...p2,
+    // 2. Observed F3_W1A also preserves valid raw 55.3bp ranges (never 240).
+    const calmRanges = Array.from({ length: 10 }, () => symbols.map(() => 55.3))
+    const f3Planner = makeCustomOpeningPlanner({ trending: false, histRanges: calmRanges })
+    f3Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    f3Planner.onBar(1, {
       totalMinutes: 390,
       positions: [],
-      rollingEntry: true,
-      observedRanking: p2,
+      o0,
+      c0,
+      cm: c0,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
     })
-    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(18)
-    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(18)
+    expect(f3Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(55.3)
+    expect(f3Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(55.3)
+
+    // 3. Observed P2 rejects 15bp, 18bp, and 20bp (NaN atr10Bps, excluded from P2 selection).
+    const runP2WithRanges = (histRanges: number[][]) => {
+      const p2 = baseScenario({
+        ret30Bps: { QQQ: 35, IWM: 30, INTC: 95, MSFT: 85, AMD: 40 },
+      })
+      const p2Planner = p2.makePlanner()
+      p2Planner.importHistory({ ...p2Planner.exportHistory(), histRanges })
+      p2Planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols,
+        hasPrevDay: true,
+        prevDay: { close: symbols.map(() => 99), rangeBps: histRanges.at(-1)! },
+      })
+      const p2Orders = p2Planner.onBar(180, {
+        ...p2,
+        totalMinutes: 390,
+        positions: [],
+        rollingEntry: true,
+        observedRanking: p2,
+      })
+      return { p2Planner, p2Orders }
+    }
+    for (const belowFloor of [15, 18, 20]) {
+      const subFloorRanges = Array.from({ length: 10 }, () =>
+        symbols.map(({ symbol }) => (symbol === 'INTC' || symbol === 'QQQ' ? belowFloor : 120)),
+      )
+      const { p2Planner, p2Orders } = runP2WithRanges(subFloorRanges)
+      expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBeNaN()
+      expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBeNaN()
+      expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).not.toContain('INTC')
+      expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).not.toContain('QQQ')
+    }
+
+    // 4. Observed P2 admits real CALM ranges strictly > 20bp (55.3bp / 60bp) without fabricating 240.
+    const realCalmRanges = Array.from({ length: 10 }, () =>
+      symbols.map(({ symbol }) => (symbol === 'QQQ' ? 55.3 : symbol === 'INTC' ? 60 : 120)),
+    )
+    const { p2Planner, p2Orders } = runP2WithRanges(realCalmRanges)
+    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(55.3)
+    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(60)
     expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['INTC', 'MSFT', 'QQQ'])
   })
 
@@ -1630,9 +1668,22 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], 10)).toBe(180)
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10)).toBeUndefined()
-    expect(computeObservedAtr10Bps([18, 18, 18, 18, 18, 18, 18, 18, 18, 18], 10)).toBe(18)
-    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBe(20)
+    expect(computeObservedAtr10Bps([15, 15, 15, 15, 15, 15, 15, 15, 15, 15], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([18, 18, 18, 18, 18, 18, 18, 18, 18, 18], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01], 10)).toBe(
+      20.01,
+    )
+    expect(computeObservedAtr10Bps([55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3], 10)).toBe(55.3)
     expect(computeObservedAtr10Bps([100, 120, 140, 160, 180, 200, 220, 240, 260, 280], 10)).toBe(190)
+    expect(computeObservedRawAtr10Bps([180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([15, 15, 15, 15, 15, 15, 15, 15, 15, 15], 10)).toBe(15)
+    expect(computeObservedRawAtr10Bps([18, 18, 18, 18, 18, 18, 18, 18, 18, 18], 10)).toBe(18)
+    expect(computeObservedRawAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBe(20)
+    expect(computeObservedRawAtr10Bps([55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3], 10)).toBe(55.3)
   })
 
   test('enforces exact LONG and SHORT boundaries from OBSERVED_P2_RANKING_CONFIG', () => {
@@ -1709,6 +1760,32 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 301,
       }),
     ).toContain('volatility')
+    for (const subFloorAtr of [15, 20]) {
+      expect(
+        observedP2ContinuationRejection({
+          symbol: 'AMD',
+          side: 'LONG',
+          startClose: 100,
+          endClose: 100.19,
+          quote: makeQuote(100.19, 2, 10_000, 10_000),
+          windowStats: { ...validStats, windowVwap: 100.19 },
+          atrBps: subFloorAtr,
+        }),
+      ).toContain('volatility')
+    }
+    for (const validLowAtr of [20.01, 55.3]) {
+      expect(
+        observedP2ContinuationRejection({
+          symbol: 'AMD',
+          side: 'LONG',
+          startClose: 100,
+          endClose: 100.19,
+          quote: makeQuote(100.19, 2, 10_000, 10_000),
+          windowStats: { ...validStats, windowVwap: 100.19 },
+          atrBps: validLowAtr,
+        }),
+      ).toBeUndefined()
+    }
 
     // Cross-multiplied exact 25bp spread: 23.97 / 24.03 is exactly 25bp (passes spread check).
     const exactSpreadQuote: XenonObservedQuote = {

@@ -2,6 +2,7 @@ import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
   computeObservedAtr10Bps,
+  computeObservedRawAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
@@ -691,16 +692,17 @@ export class XenonIntradayCorePlanner {
     return Array.from({ length: nSym }, (): number => 240.0)
   }
 
-  private observedAtr10Bps(nSym: number): number[] {
+  private observedAtr10Bps(nSym: number, mode: 'opening' | 'p2'): number[] {
     const lookback = this.policy.atrLookbackSessions
     const tail = this.histRanges.slice(-lookback)
     const out = Array.from({ length: nSym }, () => Number.NaN)
     if (tail.length !== lookback || tail.some((row) => row.length !== nSym)) return out
     const previous = this.prevDay?.rangeBps
     if (previous == null || previous.length !== nSym) return out
+    const compute = mode === 'p2' ? computeObservedAtr10Bps : computeObservedRawAtr10Bps
     for (let si = 0; si < nSym; si++) {
       if (!(toNum(previous[si]) > 0)) continue
-      const med = computeObservedAtr10Bps(
+      const med = compute(
         tail.map((row) => toNum(row[si])),
         lookback,
       )
@@ -1050,7 +1052,7 @@ export class XenonIntradayCorePlanner {
 
       const mktOb = meanFinite(obBps)
       const mac = this.ens235CumMedBps()
-      this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym)
+      this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym, 'opening')
       this.lastObservedDvol10Usd = rawObsQuotes === undefined ? null : this.observedDvol10(nSym)
       const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
       const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)
@@ -1448,7 +1450,7 @@ export class XenonIntradayCorePlanner {
         input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
       if (rawObsQuotes !== undefined && rawObsQuotes.length !== nSym) return orders
       this.w1bDone = true
-      this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym)
+      this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym, 'opening')
       this.lastObservedDvol10Usd = rawObsQuotes === undefined ? null : this.observedDvol10(nSym)
       const obsQuotes =
         this.lastObservedAtr10Bps === null
@@ -1575,7 +1577,7 @@ export class XenonIntradayCorePlanner {
       // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
       this.p2Done = true
 
-      this.lastObservedAtr10Bps = input.observedRanking === undefined ? null : this.observedAtr10Bps(nSym)
+      this.lastObservedAtr10Bps = input.observedRanking === undefined ? null : this.observedAtr10Bps(nSym, 'p2')
       this.lastObservedDvol10Usd = input.observedRanking === undefined ? null : this.observedDvol10(nSym)
       const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
       const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)

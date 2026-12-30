@@ -180,7 +180,9 @@ const emptySelection = (
 
 const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
 
-export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
+export const OBSERVED_P2_MIN_ATR10_BPS = 20
+
+export const computeObservedRawAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
   if (!Number.isInteger(lookback) || lookback <= 0 || ranges.length < lookback) return undefined
   const tail = ranges.slice(-lookback)
   const latest = tail.at(-1)
@@ -189,6 +191,11 @@ export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: num
   if (positive.length < Math.ceil(lookback / 2)) return undefined
   const med = medianFinite(positive)
   return Number.isFinite(med) && med > 0 ? med : undefined
+}
+
+export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
+  const med = computeObservedRawAtr10Bps(ranges, lookback)
+  return med !== undefined && med > OBSERVED_P2_MIN_ATR10_BPS ? med : undefined
 }
 
 export const observedP2ContinuationRejection = (input: {
@@ -234,7 +241,7 @@ export const observedP2ContinuationRejection = (input: {
   if (sideSign * driftBps < -config.maxAdverseQuoteDriftBps) {
     return `Xenon target ${symbol} adverse quote drift exceeds ${config.maxAdverseQuoteDriftBps}bp during grace`
   }
-  if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
+  if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= OBSERVED_P2_MIN_ATR10_BPS) {
     return `Xenon target ${symbol} lacks valid volatility evidence during grace`
   }
   const netRetBps = sideSign * retBps - 2 * quote.spreadBps

@@ -9,6 +9,7 @@ import {
   type BrokerReadShape,
 } from '../../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../../broker/alpaca/normalizers'
+import { canonicalHashV1Result } from '../../hash'
 import { v52EquityMarketProfile } from '../../jev/markets'
 import { loadXenonHistory, makeXenonHistorySource, XenonHistorySource } from './xenon-history'
 
@@ -405,4 +406,44 @@ test('Xenon validates early-close latest session proof, over-dense bar counts, v
     )
   const orderErr = await Effect.runPromise(Effect.flip(unsorted.source.load('2026-11-30', unsortedCal)))
   expect(orderErr.operation).toBe('xenon-history')
+
+  // 5. Canonical calendar with an out-of-order session strictly before the last-10 slice must fail closed before ClickHouse.
+  const preSliceDates = ['2026-11-11', '2026-11-12', ...earlyDates]
+  let preSliceReads = 0
+  const preSliceSql = Object.assign(
+    (strings: TemplateStringsArray) => {
+      if (!strings.join('?').includes('FROM signal.intraday_bars_1m_v2')) return {}
+      preSliceReads++
+      return Effect.succeed(makeEarlyFixture().rows)
+    },
+    { param: (type: string, value: unknown) => ({ type, value }) },
+  ) as unknown as ClickhouseClient.ClickhouseClient
+  const preSliceSource = makeXenonHistorySource(preSliceSql)
+  const preSliceCal: BrokerReadShape['marketCalendar'] = (query) =>
+    calendar(preSliceDates)(query).pipe(
+      Effect.map((res) => {
+        const providerSessions = [
+          res.value.providerSessions[1]!,
+          res.value.providerSessions[0]!,
+          ...res.value.providerSessions.slice(2),
+        ]
+        const sessions = [res.value.sessions[1]!, res.value.sessions[0]!, ...res.value.sessions.slice(2)]
+        const { normalizedResponseHash: _oldHash, ...rest } = res.value
+        const material = {
+          ...rest,
+          providerSessions,
+          sessions,
+        }
+        return {
+          ...res,
+          value: {
+            ...material,
+            normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(material)),
+          },
+        }
+      }),
+    )
+  const preSliceErr = await Effect.runPromise(Effect.flip(preSliceSource.load('2026-11-30', preSliceCal)))
+  expect(preSliceErr.operation).toBe('xenon-history')
+  expect(preSliceReads).toBe(0)
 })

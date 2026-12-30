@@ -2021,7 +2021,7 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
     }
   })
 
-  test('proven fills never become phantom pending orders on corrupt history and active calm P2 survives grace', () => {
+  test('proven fills never become phantom pending orders on corrupt history and P2 enforces >20bp floor while admitting CALM', () => {
     const metaShort = {
       symbol: 'META',
       quantityAtoms: (-100n * quantityScale).toString(),
@@ -2150,16 +2150,23 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       expect(plan.featureContexts).toEqual([])
     }
 
-    // 4. Valid active P2 with low 18bp range survives rolling grace confirmation, while 0bp corrupt history fails closed.
+    // 4. P2 plan, grace plan, and rolling continuation enforce >20bp floor (reject 0/15/18/20bp) and admit real CALM ranges (55.3bp -> CALM).
+    const withUniformRange = (
+      history: NonNullable<ReturnType<typeof makeScaleFixture>['observation']['payload']['xenonHistory']>,
+      rangeBps: number,
+    ) =>
+      history.map((day) => ({
+        ...day,
+        symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps }])),
+      }))
+    const p2PlanFixture = makeObservedEntryFixture({
+      minute: 60,
+      retFor: (sym) => (sym === 'AMD' || sym === 'QQQ' ? 20 : 15),
+    })
     const p2GraceFixture = makeObservedEntryFixture({
       minute: 61,
       retFor: (sym) => (sym === 'AMD' || sym === 'QQQ' ? 20 : 15),
     })
-    const calmHistory = p2GraceFixture.observation.payload.xenonHistory!.map((day) => ({
-      ...day,
-      symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps: 18 }])),
-    }))
-    const zeroHistory = zeroLatestFor((sym) => sym === 'AMD')(calmHistory)
     const graceInput = {
       symbol: 'AMD',
       side: 'LONG' as const,
@@ -2171,7 +2178,47 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       minute: 61,
       originatingMinute: 60,
     }
-    expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: calmHistory })).toBeUndefined()
+    for (const rejectedRange of [0, 15, 18, 20]) {
+      const rejectedHistory = withUniformRange(p2GraceFixture.observation.payload.xenonHistory!, rejectedRange)
+      expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: rejectedHistory })).toContain(
+        'volatility',
+      )
+      const rejectedPlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { ...p2PlanFixture.owned.verified, xenonHistory: rejectedHistory },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      )
+      expect(rejectedPlan.orders).toEqual([])
+      const rejectedGrace = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { ...p2GraceFixture.owned.verified, xenonHistory: rejectedHistory },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      )
+      expect(rejectedGrace.orders).toEqual([])
+    }
+    const realCalmHistory = withUniformRange(p2GraceFixture.observation.payload.xenonHistory!, 55.3)
+    const zeroHistory = zeroLatestFor((sym) => sym === 'AMD')(realCalmHistory)
+    expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: realCalmHistory })).toBeUndefined()
     expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: zeroHistory })).toContain('volatility')
+    const calmP2PlanObs = { ...p2PlanFixture.owned.verified, xenonHistory: realCalmHistory }
+    const calmP2Plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(calmP2PlanObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(calmP2Plan.orders.length).toBeGreaterThan(0)
+    for (const ctx of calmP2Plan.featureContexts) {
+      expect(ctx.atr10Bps).toBe(55.3)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(calmP2PlanObs, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.jevRequest.state.candidate.volatilityRegime).toBe('CALM')
+    }
+    const calmP2Grace = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        { ...p2GraceFixture.owned.verified, xenonHistory: realCalmHistory },
+        { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    expect(calmP2Grace.orders.length).toBeGreaterThan(0)
   })
 })

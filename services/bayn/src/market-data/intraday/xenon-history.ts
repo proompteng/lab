@@ -119,14 +119,15 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
             }
             const { value } = yield* marketCalendar(query)
-            const sessions = regularEquitySessions(value).slice(-lookback)
+            const allSessions = regularEquitySessions(value)
+            const sessions = allSessions.slice(-lookback)
             if (
               !marketHoursAreCanonical(value) ||
               value.requestedRange.start !== query.start ||
               value.requestedRange.end !== query.end ||
               sessions.length !== lookback ||
-              sessions.some(
-                (s, i) => s.date < query.start || s.date >= date || (i > 0 && sessions[i - 1]!.date >= s.date),
+              allSessions.some(
+                (s, i) => s.date < query.start || s.date >= date || (i > 0 && allSessions[i - 1]!.date >= s.date),
               )
             )
               return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
