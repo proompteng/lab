@@ -358,14 +358,25 @@ const mergeWaitHoldTiming = (
   earliestWake: CycleWaitingDetails | undefined,
 ): CycleWaitingDetails => {
   if (earliestWake === undefined || winner === earliestWake) return winner
+  const earliestCancelDueAt =
+    winner.closeCancelDueAt === undefined
+      ? earliestWake.closeCancelDueAt
+      : earliestWake.closeCancelDueAt === undefined
+        ? winner.closeCancelDueAt
+        : earliestWake.closeCancelDueAt < winner.closeCancelDueAt
+          ? earliestWake.closeCancelDueAt
+          : winner.closeCancelDueAt
   const earliestWakeAt = maximumHoldWakeAt(earliestWake)
   const winnerWakeAt = maximumHoldWakeAt(winner)
   if (earliestWakeAt === undefined || (winnerWakeAt !== undefined && winnerWakeAt <= earliestWakeAt)) {
-    return winner
+    return earliestCancelDueAt === winner.closeCancelDueAt
+      ? winner
+      : { ...winner, ...(earliestCancelDueAt === undefined ? {} : { closeCancelDueAt: earliestCancelDueAt }) }
   }
   const { maximumHoldExitAt: _previousExitAt, ...rest } = winner
   return {
     ...rest,
+    ...(earliestCancelDueAt === undefined ? {} : { closeCancelDueAt: earliestCancelDueAt }),
     ...(earliestWake.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: earliestWake.maximumHoldDueAt }),
     ...(earliestWake.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: earliestWake.maximumHoldExitAt }),
     ...(earliestWake.maximumHoldEvaluatedAt === undefined
@@ -444,6 +455,7 @@ export const advancePositionProtection = (request: {
   readonly capability: ExecutionCapability
   readonly closeDue: boolean
   readonly closeExpiresAt: string
+  readonly closeSubmitCutoffAt?: string
   readonly minimumProtectionQuantityAtoms?: bigint
   readonly fractionalProtectionSupported?: boolean
   readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
@@ -730,6 +742,7 @@ export const advancePositionProtection = (request: {
           observedAt,
           maxAgeMs: policy.maxBrokerStateAgeMs,
           canCancel: capability._tag !== 'RecoveryOnly',
+          ...(request.closeSubmitCutoffAt === undefined ? {} : { closeSubmitCutoffAt: request.closeSubmitCutoffAt }),
         })
         if (step._tag === 'Execute') {
           envelopes.push({
@@ -740,7 +753,12 @@ export const advancePositionProtection = (request: {
         } else if (step._tag === 'Wait') {
           pushWait(
             symbol,
-            step.readiness === undefined ? { waitReason: step.waitReason } : { readiness: step.readiness },
+            step.readiness === undefined
+              ? {
+                  waitReason: step.waitReason,
+                  ...(step.closeCancelDueAt === undefined ? {} : { closeCancelDueAt: step.closeCancelDueAt }),
+                }
+              : { readiness: step.readiness },
           )
         } else {
           envelopes.push({
@@ -1665,8 +1683,12 @@ export const advancePositionProtection = (request: {
       !reconciliation.report.metrics.accountingExact ||
       reconciliation.riskContext.unknownMutationCount !== 0 ||
       state.unknownOrderCount !== 0
-    )
+    ) {
+      if (request.closeDue && request.committedClosure !== undefined) {
+        return { _tag: 'Ready' } as const
+      }
       return wait('PROTECTION_AWAITING_RECONCILIATION')
+    }
     return { _tag: 'Step', step: { _tag: 'Complete', observedAt } } as const
   }).pipe(
     Effect.mapError((cause) =>

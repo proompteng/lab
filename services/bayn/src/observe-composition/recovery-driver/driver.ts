@@ -1,7 +1,7 @@
 import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
 
 import type { AutonomousCycleStartupInput } from '../../app'
-import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
+import { BrokerRead, mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import {
   CycleDecisionBuildError,
@@ -124,6 +124,8 @@ export const makeRecoveryFirstCycleDriverEffect = (
     const postExitCloseAt = yield* Ref.make<string | undefined>(undefined)
     // This hint only accelerates lookup-only confirmation. A restart retains normal durable recovery.
     const cancellationContinuation = yield* Ref.make<PostMutationReconciliation | undefined>(undefined)
+    // Remember confirmed terminal expired entry orders (orderKey -> cycleId) to avoid repeated isolated lookups while pending.
+    const confirmedTerminalExpiredEntries = yield* Ref.make<ReadonlyMap<string, string>>(new Map())
     const timedExitTracker = yield* makeTimedExitTracker
     // Track whether the current pass was interrupted specifically inside reconciliation preflight.
     const preflightInterrupt = yield* Ref.make<'Idle' | 'Preflight' | 'InterruptedInPreflight'>('Idle')
@@ -470,6 +472,19 @@ export const makeRecoveryFirstCycleDriverEffect = (
       const unfinished = capability._tag === 'RecoveryOnly' ? undefined : { cycles: lookup.success }
       if (unfinished !== undefined) {
         yield* timedExitTracker.pruneToCycles(unfinished.cycles)
+        const activeCycleIds = new Set(unfinished.cycles.map((candidate) => candidate.identity.cycleId))
+        yield* Ref.update(confirmedTerminalExpiredEntries, (current) => {
+          let changed = false
+          const next = new Map<string, string>()
+          for (const [orderKey, cycleId] of current) {
+            if (activeCycleIds.has(cycleId)) {
+              next.set(orderKey, cycleId)
+            } else {
+              changed = true
+            }
+          }
+          return changed ? next : current
+        })
       }
       const release = yield* ExecutionProtectionRelease
       if (release !== undefined) {
@@ -501,12 +516,34 @@ export const makeRecoveryFirstCycleDriverEffect = (
             : yield* checkAdvancedMarketProjection(advanced, input.intradayMarketData.check, observeCycleFailure)
         }
       }
-      for (const candidate of unfinished?.cycles ?? []) {
-        const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(
-          Effect.result,
-        )
-        if (Result.isFailure(containment)) return yield* observeCycleFailure(containment.failure)
-        if (containment.success !== undefined) return yield* completeCycleAdvance(containment.success)
+      const unfinishedCycles = unfinished?.cycles ?? []
+      if (unfinishedCycles.length > 0) {
+        const broker = yield* BrokerRead
+        const projectionReady =
+          broker.projection?.healthSnapshot !== undefined &&
+          Result.isSuccess(yield* Effect.result(broker.projection.healthSnapshot))
+        if (!projectionReady) {
+          const skipOrderIds = new Set((yield* Ref.get(confirmedTerminalExpiredEntries)).keys())
+          const newlyConfirmed = new Map<string, string>()
+          for (const candidate of unfinishedCycles) {
+            const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability, {
+              skipOrderIds,
+              onConfirmedTerminal: (orderKey) => {
+                newlyConfirmed.set(orderKey, candidate.identity.cycleId)
+              },
+            }).pipe(Effect.result)
+            if (newlyConfirmed.size > 0) {
+              yield* Ref.update(confirmedTerminalExpiredEntries, (current) => {
+                const next = new Map(current)
+                for (const [orderKey, cycleId] of newlyConfirmed) next.set(orderKey, cycleId)
+                return next
+              })
+              newlyConfirmed.clear()
+            }
+            if (Result.isFailure(containment)) return yield* observeCycleFailure(containment.failure)
+            if (containment.success !== undefined) return yield* completeCycleAdvance(containment.success)
+          }
+        }
       }
       return yield* reconcileAndAdvance(unfinished)
     }).pipe(
