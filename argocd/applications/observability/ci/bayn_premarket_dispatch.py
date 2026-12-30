@@ -403,6 +403,15 @@ def run_dispatch(
                 )
                 return 0
             attempt_started_at = clock().astimezone(dt.UTC)
+            if attempt_started_at >= cutoff_utc:
+                emit(
+                    "bayn_premarket_dispatch_failed",
+                    reason="cutoff_reached",
+                    slot=slot_iso,
+                    now=attempt_started_at.isoformat().replace("+00:00", "Z"),
+                    attempts=attempt,
+                )
+                return 1
             client.dispatch_preopen()
             run_id = _confirm_run_id(client, slot_utc, attempt_started_at, sleep_fn)
             emit(

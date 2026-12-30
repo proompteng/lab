@@ -219,6 +219,25 @@ class TimezoneAndWindowTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(buf.getvalue())["run_id"], 202)
 
+    def test_slow_lookup_crossing_cutoff_aborts_before_dispatch(self) -> None:
+        fallback = dispatch._UsEasternTz()
+        clock = _FakeClock(_utc(2026, 12, 31, 14, 14, 59))
+        client = mock.Mock(spec=dispatch.GitHubDispatcher)
+
+        def slow_list() -> list[dict[str, object]]:
+            clock.current += dt.timedelta(seconds=2)
+            return []
+
+        client.list_workflow_runs.side_effect = slow_list
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = dispatch.run_dispatch(
+                client, now_fn=clock.now, sleep_fn=clock.sleep, tz=fallback
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(buf.getvalue())["reason"], "cutoff_reached")
+        client.dispatch_preopen.assert_not_called()
+
 
 class IdempotencyTest(unittest.TestCase):
     def test_find_existing_run_rules(self) -> None:

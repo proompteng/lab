@@ -79,12 +79,7 @@ const preflight = workflow.jobs.preflight
 const replaySession = workflow.jobs['replay-session']
 const replay = workflow.jobs.replay
 const diagnosticReplay = workflow.jobs['diagnostic-replay']
-if (
-  preflight === undefined ||
-  replaySession === undefined ||
-  replay === undefined ||
-  diagnosticReplay === undefined
-) {
+if (preflight === undefined || replaySession === undefined || replay === undefined || diagnosticReplay === undefined) {
   throw new Error('Missing expected jobs in bayn-premarket.yml')
 }
 
