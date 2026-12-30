@@ -366,13 +366,18 @@ describe('V60 order-flow technical evidence grounding', () => {
     )
 
     // Missing path in inspect array when question/focus cites it.
-    const missingInspect = structuredClone(built.request)
-    const favQ = missingInspect.questions[names.favorableExcursion]!
-    missingInspect.questions[names.favorableExcursion] = {
-      ...favQ,
-      instructions: {
-        ...favQ.instructions,
-        inspect: ['`chart`'],
+    const favQ = built.request.questions[names.favorableExcursion]!
+    const missingInspect = {
+      ...built.request,
+      questions: {
+        ...built.request.questions,
+        [names.favorableExcursion]: {
+          ...favQ,
+          instructions: {
+            ...favQ.instructions,
+            inspect: ['`chart`'],
+          },
+        },
       },
     }
     expect(
@@ -382,13 +387,18 @@ describe('V60 order-flow technical evidence grounding', () => {
     ).toBe(true)
 
     // Ungrounded v60_order_flow owner (dropped observedMarket from tapeRegime).
-    const ungroundedOwner = structuredClone(built.request)
-    const regimeQ = ungroundedOwner.questions[names.tapeRegime]!
-    ungroundedOwner.questions[names.tapeRegime] = {
-      ...regimeQ,
-      instructions: {
-        question: 'Which tape regime best fits the latest completed candles in `chart`?',
-        inspect: ['`chart`'],
+    const regimeQ = built.request.questions[names.tapeRegime]!
+    const ungroundedOwner = {
+      ...built.request,
+      questions: {
+        ...built.request.questions,
+        [names.tapeRegime]: {
+          ...regimeQ,
+          instructions: {
+            question: 'Which tape regime best fits the latest completed candles in `chart`?',
+            inspect: ['`chart`'],
+          },
+        },
       },
     }
     expect(
@@ -398,14 +408,19 @@ describe('V60 order-flow technical evidence grounding', () => {
     ).toBe(true)
 
     // Non-owner overlap (corridorClarity referencing candidate.observedMarket).
-    const overlappingNonOwner = structuredClone(built.request)
-    const corridorQ = overlappingNonOwner.questions[names.corridorClarity]!
-    overlappingNonOwner.questions[names.corridorClarity] = {
-      ...corridorQ,
-      instructions: {
-        ...corridorQ.instructions,
-        inspect: ['`chart`', OBSERVED_PATH],
-        focus: `Check ${OBSERVED_PATH} for extra votes.`,
+    const corridorQ = built.request.questions[names.corridorClarity]!
+    const overlappingNonOwner = {
+      ...built.request,
+      questions: {
+        ...built.request.questions,
+        [names.corridorClarity]: {
+          ...corridorQ,
+          instructions: {
+            ...corridorQ.instructions,
+            inspect: ['`chart`', OBSERVED_PATH],
+            focus: `Check ${OBSERVED_PATH} for extra votes.`,
+          },
+        },
       },
     }
     expect(
