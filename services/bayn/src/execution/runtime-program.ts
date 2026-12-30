@@ -75,7 +75,7 @@ export interface ExecutionProgramDependencies {
   readonly riskPolicy: Policy
   readonly readFinalExecutionRiskContext: (
     observedAt: string,
-    committedTripleRiskIntentId?: string,
+    committedEntryIntentId?: string,
   ) => Effect.Effect<FinalExecutionRiskContext, FinalSubmitAuthorizationFailure>
   readonly currentUtcInstant: Effect.Effect<string, FinalSubmitAuthorizationFailure>
   /** The reviewed entry lease, checked at the final writer fence. */
@@ -172,17 +172,14 @@ const finalBrokerAuthorization = (
   FinalSubmitAuthorizationFailure
 > => {
   return Effect.gen(function* () {
-    const shouldReadCommittedTripleRisk =
+    const shouldReadCommittedEntry =
       !closeOnly &&
       protectionProofId === undefined &&
       isV60Paper(authority) &&
       dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8'
     const readRiskContext = dependencies.currentUtcInstant.pipe(
       Effect.flatMap((observedAt) =>
-        dependencies.readFinalExecutionRiskContext(
-          observedAt,
-          shouldReadCommittedTripleRisk ? intent.intentId : undefined,
-        ),
+        dependencies.readFinalExecutionRiskContext(observedAt, shouldReadCommittedEntry ? intent.intentId : undefined),
       ),
     )
     const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
@@ -227,6 +224,13 @@ const finalBrokerAuthorization = (
       }
     }
     const riskContext = protectedRiskContext ?? (yield* readRiskContext)
+    const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
+    const reference = riskContext.committedEntryReferencePriceMicros
+    if (openingShort && reference === undefined)
+      return yield* Effect.fail({
+        _tag: 'EntryProtectionUnverified' as const,
+        symbol: intent.symbol,
+      })
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -252,7 +256,8 @@ const finalBrokerAuthorization = (
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
         ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
         riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
-        committedXenonTripleRisk: shouldReadCommittedTripleRisk && riskContext.committedXenonTripleRisk === true,
+        committedXenonTripleRisk: shouldReadCommittedEntry && riskContext.committedXenonTripleRisk === true,
+        ...(openingShort && reference !== undefined ? { committedShortBidMicros: BigInt(reference) } : {}),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)

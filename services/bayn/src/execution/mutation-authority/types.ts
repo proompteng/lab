@@ -243,6 +243,7 @@ export interface ExecutionCapitalLimitContext {
   readonly regularEquityCloseAt?: string
   readonly riskPolicySchemaVersion?: Policy['schemaVersion']
   readonly committedXenonTripleRisk?: boolean
+  readonly committedShortBidMicros?: bigint
 }
 
 export type PersistedCapitalGrantRefreshFailure =

@@ -115,10 +115,14 @@ export const validateBracketRisk = (
   intent: Entry,
   protection: Bracket,
   budgets: Record<'open' | 'daily' | 'drawdown', bigint>,
-  v60?: { readonly maxOrderRiskMicros: bigint; readonly openingFundingMicros: bigint },
+  v60?: {
+    readonly maxOrderRiskMicros: bigint
+    readonly openingFundingMicros: bigint
+    readonly referencePriceMicros: bigint | undefined
+  },
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
   const feeAt = v60 === undefined ? undefined : snapshot.account.observedAt
-  const entry = priceBracketEntry(intent, protection, feeAt)
+  const entry = priceBracketEntry(intent, protection, feeAt, v60?.referencePriceMicros)
   if (Result.isFailure(entry)) return Result.fail(entry.failure)
   const { lossMicros, requiredBuyingPowerMicros } = entry.success
   if (v60 !== undefined && requiredBuyingPowerMicros !== undefined) {

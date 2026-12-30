@@ -426,6 +426,7 @@ const makeRuntimeSetup = (input: {
   readonly openOrders?: readonly Order[]
   readonly peakEquityMicros?: string
   readonly committedXenonTripleRisk?: boolean
+  readonly committedEntryReferencePriceMicros?: string
   readonly allowShortBrokerReads?: boolean
   readonly isCloseOnlyIntent?: ExecutionProgramDependencies['isCloseOnlyIntent']
   readonly lockGrant?: () => Effect.Effect<ReturnType<typeof grantedCapitalAuthority>>
@@ -546,6 +547,9 @@ const makeRuntimeSetup = (input: {
         ...(input.committedXenonTripleRisk === undefined
           ? {}
           : { committedXenonTripleRisk: input.committedXenonTripleRisk }),
+        ...(input.committedEntryReferencePriceMicros === undefined
+          ? {}
+          : { committedEntryReferencePriceMicros: input.committedEntryReferencePriceMicros }),
       })
     },
     persistedCapitalGrants: {
@@ -1226,6 +1230,7 @@ describe('v60 triple-risk final broker submit fence', () => {
               account: afterLoss,
               peakEquityMicros: '100080975000',
               committedXenonTripleRisk: enabled,
+              committedEntryReferencePriceMicros: '100000000',
             })
             return runFinalSubmit(defaultSandboxAuth, intent, deps)
           }
@@ -1294,6 +1299,7 @@ describe('v60 triple-risk final broker submit fence', () => {
             intent,
             account: { ...afterLoss, buyingPowerMicros: power.toString() },
             committedXenonTripleRisk: true,
+            committedEntryReferencePriceMicros: '100000000',
           })
           return runFinalSubmit(defaultSandboxAuth, intent, deps)
         }
@@ -1301,6 +1307,56 @@ describe('v60 triple-risk final broker submit fence', () => {
         const over = await submit(required - 1n)
         expect(over.posts).toBe(0)
         expect(failureTag(over.exit)).toBe('BuyingPowerExceeded')
+      }
+    })
+
+    test('keeps the approved bid for short collateral and caps when buying power moves after approval', async () => {
+      const intent = {
+        ...entry(1000n, true),
+        limitPriceMicros: '99900000',
+        notionalLimitMicros: '99900000000',
+      }
+      const required = 150_002_070_000n
+      const submit = (power: bigint) => {
+        const { deps } = makeEntryRuntimeSetup({
+          intent,
+          account: { ...afterLoss, buyingPowerMicros: power.toString() },
+          committedXenonTripleRisk: true,
+          committedEntryReferencePriceMicros: '100000000',
+        })
+        return runFinalSubmit(defaultSandboxAuth, intent, deps)
+      }
+      expect((await submit(required)).posts).toBe(1)
+      const reduced = await submit(required - 10_000n)
+      expect(reduced.posts).toBe(0)
+      expect(failureTag(reduced.exit)).toBe('BuyingPowerExceeded')
+
+      const unverified = makeEntryRuntimeSetup({
+        intent,
+        account: afterLoss,
+        committedXenonTripleRisk: true,
+      })
+      const missing = await runFinalSubmit(defaultSandboxAuth, intent, unverified.deps)
+      expect(missing.posts).toBe(0)
+      expect(failureTag(missing.exit)).toBe('EntryProtectionUnverified')
+
+      const cap = '99999999999'
+      for (const [limits, context, expected] of [
+        [{ maxOrderNotionalMicros: cap }, {}, 'OrderNotionalLimitExceeded'],
+        [{ maxPositionNotionalMicros: cap }, {}, 'PositionNotionalLimitExceeded'],
+        [{ maxGrossNotionalMicros: cap }, {}, 'GrossNotionalLimitExceeded'],
+        [{}, { maxNetExposureMicros: cap }, 'NetExposureLimitExceeded'],
+        [{}, { maxDailyTradedNotionalMicros: cap }, 'DailyTradedNotionalLimitExceeded'],
+      ] as const) {
+        const result = checkCapitalLimits({
+          intent,
+          limits: { ...v8Limits, ...limits },
+          ctx: baseContext({ ...context, committedShortBidMicros: 100_000_000n }),
+        })
+        expect(result).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: expected, limitMicros: cap },
+        })
       }
     })
 
@@ -1475,6 +1531,7 @@ describe('v60 triple-risk final broker submit fence', () => {
             decision,
             peakEquityMicros: '100080975000',
             committedXenonTripleRisk: committedTripleRisk(target),
+            committedEntryReferencePriceMicros: delta.facts!.state.referencePriceMicros,
             positions: fixture.portfolio.brokerState.positions.map((position) => makePosition(position)),
             openOrders: fixture.protectionGroups?.flatMap((group) => group.parent.value.legs ?? []) ?? [],
           })

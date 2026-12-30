@@ -7,6 +7,8 @@ import { MarketKind, instrumentMarket } from '../../instruments'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
+import { quantityScale } from '../../quantity'
+import { divideUp } from '../../risk/account-protection'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
 import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
@@ -65,8 +67,8 @@ export const validateExecutionCapitalLimits = (
   limits: ExecutionCapitalLimits,
   intent: Intent,
   snapshot: ExecutionCapitalSnapshot,
-  proposedExposureNotional: bigint,
-  proposedOrderNotional: bigint,
+  intentExposureNotional: bigint,
+  brokerOrderNotional: bigint,
   openOrderNotionals: ReadonlyMap<string, bigint>,
   context: ExecutionCapitalLimitContext,
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
@@ -120,6 +122,21 @@ export const validateExecutionCapitalLimits = (
   if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
   const envelope = quantityEnvelope.success
   const { currentQuantityAtoms, signedIntentQuantityAtoms } = envelope
+  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
+  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
+  const isV8PaperEntry =
+    !context.closeOnly &&
+    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
+    isJevV60 &&
+    isV8RiskPolicy
+  // A short can fill at the higher bid. Its lower sell limit still bounds proceeds
+  // for stop loss, but cannot buy room under the grant or collateral ceilings.
+  const bid =
+    isV8PaperEntry && intent.protection?._tag === 'EquityShortBracket' ? context.committedShortBidMicros : undefined
+  const bidNotional = bid === undefined ? 0n : divideUp(bid * BigInt(intent.quantityAtoms), quantityScale)
+  const proposedExposureNotional = bidNotional > intentExposureNotional ? bidNotional : intentExposureNotional
+  const proposedOrderNotional = bidNotional > brokerOrderNotional ? bidNotional : brokerOrderNotional
   const symbolValue = currentBySymbol.get(intent.symbol) ?? 0n
   const pendingForIntent = pendingBySymbol.get(intent.symbol) ?? emptyPendingSymbolExposure
   const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
@@ -188,15 +205,7 @@ export const validateExecutionCapitalLimits = (
     })
   }
 
-  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
-  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
-  const tripleRiskActive =
-    !context.closeOnly &&
-    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
-    isJevV60 &&
-    isV8RiskPolicy &&
-    context.committedXenonTripleRisk === true
+  const tripleRiskActive = isV8PaperEntry && context.committedXenonTripleRisk === true
   const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
   const paperLimits = enforceV60Fence
     ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive)
@@ -354,7 +363,11 @@ export const validateExecutionCapitalLimits = (
           peakEquityMicros: BigInt(context.peakEquityMicros),
         }),
         v60PaperEntry
-          ? { maxOrderRiskMicros: paperLimits.maxOrderRiskMicros, openingFundingMicros: existingOpeningFunding }
+          ? {
+              maxOrderRiskMicros: paperLimits.maxOrderRiskMicros,
+              openingFundingMicros: existingOpeningFunding,
+              referencePriceMicros: bid,
+            }
           : undefined,
       )
     }
