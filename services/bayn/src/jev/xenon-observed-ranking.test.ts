@@ -1,15 +1,61 @@
+import { zstdDecompressSync } from 'node:zlib'
 import { describe, expect, test } from 'bun:test'
-import { Effect, Option, Result } from 'effect'
+import { Clock, Effect, Layer, Logger, Option, Redacted, Result, Schema } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
+import {
+  AccountStatus,
+  AssetClass,
+  AssetExchange,
+  AssetStatus,
+  BrokerRead,
+  MarketCalendarObservationSchema,
+  type BrokerReadShape,
+} from '../broker/alpaca/model'
+import { normalizeAccountConfigurationResult, normalizeAssetResult } from '../broker/alpaca/normalizers'
+import { BrokerEnvironment } from '../broker/identity'
+import { CycleState } from '../cycle/model'
+import { makeInitialCycle } from '../cycle/store/decisions'
+import { DecisionConstruction } from '../decision-construction'
+import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { BaynFeatureFlagsStatic } from '../feature-flags/service'
+import { canonicalHashV1Result } from '../hash'
+import { XenonHistorySource } from '../market-data/intraday/xenon-history'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
+import {
+  compileObserveStrategyDecision,
+  prepareExecutionSessionBinding,
+  prepareObserveDecisionReads,
+  readObserveDecisionFacts,
+} from '../observe-composition/decision-builder/entry-observation'
+import { buildCompiledCycleDecision } from '../observe-composition/decision-builder/planning'
+import { observeNativeEntry } from '../observe-composition/entry-observation'
+import type { ReconciliationPassResult } from '../reconciler'
+import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
+import { decodeRegisteredJevExecutionDecisionDocument } from '../shadow-decision-contract'
+import { makeJevStrategyRuntime } from '../strategy'
+import { TargetPlanStatus } from '../target-planner/model'
+import { provenance } from '../testing/runtime-fixtures'
+import {
+  JevBatchStore,
+  retainJevBatchPreparation,
+  retainedJevBatchPreparation,
+  type JevBatchEvidence,
+} from './batch-evaluation'
+import { JevClientLive } from './client'
+import { entryInferenceFixtureLayer } from './entry-inference.test-support'
+import { JevEvaluationStore, makeJevDispatch } from './evaluation'
+import { JevInferenceWorkStore } from './inference-work'
 import { compileJevEntry, JevAwaitingEvidence, jevPricingQuery, loadNativeEntryObservation } from './runtime'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { rollingEntryRejection } from './rolling-entry-confirmation'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
+import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
 
-import { OrderSide, type Fill } from '../execution/contracts'
-import { legacyFillSchemaVersion } from '../execution/legacy-wire'
+import { Authority, KillState, OrderSide, type Fill } from '../execution/contracts'
+import { legacyAuthorityStateSchemaVersion, legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { TechnicalReadiness } from '../market-data/features/technical-contract'
 import type { IntradayBar } from '../market-data/intraday/model'
@@ -2775,4 +2821,494 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
     expect(plan.orders.map((order) => order.symbol)).not.toContain('QQQ')
     expect(plan.orders.map((order) => order.symbol)).not.toContain('AMD')
   })
+
+  const runLiveObserveDecisionPipeline = async (input: {
+    readonly fixture: ReturnType<typeof makeObservedEntryFixture>
+    readonly shortingEnabled?: boolean
+    readonly noShorting?: boolean
+    readonly assetOverrides?: Readonly<Record<string, { readonly borrowStatus: 'easy_to_borrow' | 'hard_to_borrow' }>>
+    readonly sessionStoppedSides?: ReconciliationPassResult['sessionStoppedSides']
+    readonly sessionClosedRoundTrips?: ReconciliationPassResult['sessionClosedRoundTrips']
+    readonly onBeforeConfirm?: (state: {
+      noShorting: boolean
+      assetOverrides: Record<string, { readonly borrowStatus: 'easy_to_borrow' | 'hard_to_borrow' }>
+    }) => void
+    readonly mutatePricingQuote?: (quote: RawFixtureQuote) => RawFixtureQuote
+  }) => {
+    const { fixture } = input
+    const strategy = makeJevStrategyRuntime(fixture.protocol, provenance)
+    const policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(fixture.accountId, strategy, BrokerEnvironment.Sandbox),
+    )
+    const draft = nativeJevCycleDraft(fixture.protocol, fixture.query.calendar, fixture.accountId, 'a'.repeat(64))
+    const cycle = { ...makeInitialCycle(draft, fixture.observedAt), state: CycleState.Active }
+    const calendarObs = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(fixture.query.calendar)
+    const observedAtMs = Date.parse(fixture.observedAt)
+    const brokerMut = {
+      noShorting: input.noShorting ?? false,
+      assetOverrides: { ...input.assetOverrides } as Record<
+        string,
+        { readonly borrowStatus: 'easy_to_borrow' | 'hard_to_borrow' }
+      >,
+    }
+    const assetReads: { readonly symbol: string; readonly postPricing: boolean }[] = []
+    const jevCalled: string[] = []
+    const storedBatches = new Map<string, JevBatchEvidence>()
+    let pricingEntered = false
+    let beforeConfirmCalled = false
+
+    const makeReconciliation = (at: string): ReconciliationPassResult => {
+      const base = {
+        ...fixture.portfolio.brokerState,
+        account: { ...fixture.portfolio.brokerState.account, observedAt: at },
+        positionsObservedAt: at,
+        ordersObservedAt: at,
+      }
+      const stateHash = Result.getOrThrow(reconciledStateHash(base))
+      const brokerState = {
+        ...base,
+        reconciliation: {
+          ...base.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: at,
+        },
+      }
+      return {
+        brokerState,
+        report: {
+          reconciliation: brokerState.reconciliation,
+          metrics: {
+            brokerPollAgeMs: 0,
+            oldestUnknownMutationAgeMs: 0,
+            cashDifferenceMicros: '0',
+            positionDifferenceMicros: '0',
+            equityDifferenceMicros: '0',
+            accountingExact: true,
+            discrepancyCount: 0,
+          },
+        },
+        riskContext: {
+          tradingDate: sessionDate,
+          authority: {
+            schemaVersion: legacyAuthorityStateSchemaVersion,
+            generationHash: 'b'.repeat(64),
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: at,
+          },
+          authorityObservedAt: at,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: brokerState.account.equityMicros,
+          peakEquityMicros: brokerState.account.equityMicros,
+        },
+        ...(input.sessionStoppedSides === undefined ? {} : { sessionStoppedSides: input.sessionStoppedSides }),
+        ...(input.sessionClosedRoundTrips === undefined
+          ? {}
+          : { sessionClosedRoundTrips: input.sessionClosedRoundTrips }),
+      }
+    }
+
+    const nowIso = Effect.map(Clock.currentTimeMillis, (ms) => new Date(ms).toISOString())
+    const wrapEvidence = (value: unknown, at: string) => ({
+      requestId: 'observed-ranking-live-fixture',
+      status: 200,
+      contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+      observedAt: at,
+    })
+    const accountBase = fixture.portfolio.brokerState.account
+    const brokerRead = {
+      account: nowIso.pipe(
+        Effect.map((at) => {
+          const value = {
+            id: fixture.accountId,
+            status: AccountStatus.Active,
+            currency: 'USD' as const,
+            cashMicros: accountBase.cashMicros,
+            cashReportingQuantumMicros: '1' as const,
+            equityMicros: accountBase.equityMicros,
+            lastEquityMicros: accountBase.equityMicros,
+            cryptoStatus: null,
+            cryptoFeeTier: null,
+            nonMarginableBuyingPowerMicros: null,
+            buyingPowerMicros: accountBase.buyingPowerMicros,
+            accountBlocked: false,
+            tradingBlocked: false,
+            tradeSuspendedByUser: false,
+            shortingEnabled: input.shortingEnabled ?? true,
+            observedAt: at,
+          }
+          return { value, evidence: wrapEvidence(value, at) }
+        }),
+      ),
+      accountConfiguration: nowIso.pipe(
+        Effect.map((at) => {
+          const value = Result.getOrThrow(
+            normalizeAccountConfigurationResult({ fractional_trading: true, no_shorting: brokerMut.noShorting }, at),
+          )
+          return { value, evidence: wrapEvidence(value, at) }
+        }),
+      ),
+      assetBySymbol: (symbol: string) =>
+        nowIso.pipe(
+          Effect.map((at) => {
+            assetReads.push({ symbol, postPricing: pricingEntered })
+            const borrowStatus = brokerMut.assetOverrides[symbol]?.borrowStatus ?? 'easy_to_borrow'
+            const value = Result.getOrThrow(
+              normalizeAssetResult(
+                {
+                  id: '12345678-1234-4234-8234-123456789abc',
+                  symbol,
+                  class: AssetClass.UsEquity,
+                  exchange: AssetExchange.Nasdaq,
+                  status: AssetStatus.Active,
+                  tradable: true,
+                  fractionable: true,
+                  marginable: true,
+                  shortable: true,
+                  borrow_status: borrowStatus,
+                },
+                symbol,
+                at,
+              ),
+            )
+            return { value, evidence: wrapEvidence(value, at) }
+          }),
+        ),
+      marketCalendar: (query: Parameters<BrokerReadShape['marketCalendar']>[0]) =>
+        nowIso.pipe(
+          Effect.map((at) => ({
+            value: calendarObs,
+            evidence: { ...wrapEvidence(calendarObs, at), query },
+          })),
+        ),
+    } as unknown as BrokerReadShape
+
+    const jevHttpClient = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        if (request.body._tag !== 'Uint8Array') throw new Error('Expected Uint8Array body')
+        const raw =
+          request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(request.body.body) : request.body.body
+        const parsed = JSON.parse(Buffer.from(raw).toString('utf8')) as V59XenonJevRequest
+        jevCalled.push(parsed.state.symbol)
+        yield* TestClock.adjust('10 millis')
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(makeV59Response(parsed)), { status: 200 }),
+        )
+      }),
+    )
+
+    const batchStore: JevBatchStore['Service'] = {
+      read: (batchId) => Effect.succeed(storedBatches.get(batchId) ?? null),
+      pending: () => Effect.succeed([]),
+      begin: (batch) =>
+        Effect.gen(function* () {
+          const claimedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+          const dispatches = batch.plan.candidates
+            .filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
+            .map((candidate) => Result.getOrThrow(makeJevDispatch({ request: candidate.request, claimedAt })))
+          const evidence = retainJevBatchPreparation({ plan: batch.plan, result: null }, batch)
+          storedBatches.set(batch.plan.batchId, evidence)
+          return { ...evidence, dispatches, admissionKind: 'ClaimedForLocalEvaluation' as const }
+        }),
+      finish: () => Effect.die('unexpected finish'),
+      complete: (plan, _obs, result) =>
+        Effect.sync(() => {
+          const started = storedBatches.get(plan.batchId)
+          const prepared = started && retainedJevBatchPreparation(started)
+          if (!prepared) throw new Error('Expected admitted batch')
+          const evidence = retainJevBatchPreparation({ plan, result }, prepared)
+          storedBatches.set(plan.batchId, evidence)
+          return evidence
+        }),
+    }
+
+    const observeInput = {
+      authorityGenerationHash: 'b'.repeat(64),
+      cycle,
+      executionModel: fixture.protocol.executionModel,
+      policy,
+      strategy,
+      reconcile: Effect.succeed(makeReconciliation(fixture.observedAt)),
+      reconcileForPricing: () =>
+        Effect.gen(function* () {
+          if (!beforeConfirmCalled) {
+            beforeConfirmCalled = true
+            input.onBeforeConfirm?.(brokerMut)
+          }
+          yield* TestClock.adjust('10 millis')
+          const nowMs = yield* Clock.currentTimeMillis
+          return {
+            reconciliation: makeReconciliation(new Date(nowMs).toISOString()),
+            freshUntil: nowMs + 30_000,
+          }
+        }),
+      intradayMarketData: {
+        check: Effect.void,
+        loadSnapshot: (query: IntradaySnapshotQuery) =>
+          Clock.currentTimeMillis.pipe(
+            Effect.map((nowMs) => {
+              const observedAt = new Date(nowMs).toISOString()
+              if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
+                pricingEntered = true
+                const targetSet = new Set(query.symbols ?? query.universe)
+                return streamingFixtureFromRaw(
+                  {
+                    ...fixture.raw,
+                    bars: fixture.bars,
+                    quotes: fixture.quotes
+                      .filter((q) => targetSet.has(q.symbol))
+                      .map((q) => {
+                        const updated = { ...q, eventAt: observedAt, ingestedAt: observedAt }
+                        return input.mutatePricingQuote === undefined ? updated : input.mutatePricingQuote(updated)
+                      }),
+                    trades: fixture.trades
+                      .filter((tr) => targetSet.has(tr.symbol))
+                      .map((tr) => ({ ...tr, eventAt: observedAt, ingestedAt: observedAt })),
+                  },
+                  { ...query, observedAt },
+                ).snapshot
+              }
+              if (query.observedAt === fixture.snapshot.manifest.observedAt) return fixture.snapshot
+              return streamingFixtureFromRaw(
+                { ...fixture.raw, bars: fixture.bars, quotes: fixture.quotes, trades: fixture.trades },
+                query,
+              ).snapshot
+            }),
+          ),
+        verifyReference: () => Effect.die('unused'),
+      },
+    }
+
+    const layers = Layer.mergeAll(
+      Logger.layer([]),
+      entryInferenceFixtureLayer,
+      BaynFeatureFlagsStatic(OBSERVED_ON_FLAGS),
+      Layer.succeed(BrokerRead, brokerRead),
+      Layer.succeed(XenonHistorySource, { load: () => Effect.succeed(fixture.observation.payload.xenonHistory!) }),
+      Layer.succeed(CandidateObservationStore, {
+        record: () => Effect.void,
+        latestJevWindowEnd: () => Effect.succeed(Option.none()),
+      }),
+      Layer.succeed(JevEvaluationStore, {
+        read: () => Effect.succeed(null),
+        abandon: () => Effect.die('unused'),
+        recordAll: () => Effect.succeed(new Map()),
+      }),
+      Layer.succeed(JevBatchStore, batchStore),
+      Layer.succeed(JevInferenceWorkStore, {
+        pending: () => Effect.succeed([]),
+        settleExpired: () => Effect.succeed({ sealed: 0, failed: 0, remaining: false }),
+        read: () => Effect.succeed(null),
+        claim: () => Effect.die('unexpected claim'),
+        resume: () => Effect.succeed(null),
+      }),
+      JevClientLive(Redacted.make('test-key-never-logged'), 10_000).pipe(
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, jevHttpClient)),
+      ),
+      Layer.succeed(DecisionConstruction, {
+        observe: constructObserveShadowDecision,
+        execution: constructExecutionDecision,
+      }),
+    )
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(observedAtMs)
+        const prep = yield* Effect.fromResult(prepareObserveDecisionReads(observeInput))
+        const read = yield* readObserveDecisionFacts(observeInput, prep, Authority.Execution)
+        const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(observeInput, read.facts))
+        const { compiled, facts } = yield* compileObserveStrategyDecision(
+          observeInput,
+          read.facts,
+          sessionBinding,
+          Authority.Execution,
+          read.portfolio,
+          observeNativeEntry,
+        )
+        const document = yield* buildCompiledCycleDecision(
+          observeInput,
+          { authorityRequirement: Authority.Execution, documentMode: Authority.Execution },
+          compiled,
+          facts,
+        )
+        if (document.schemaVersion !== 'bayn.paper-cycle-decision.v2') {
+          throw new Error(`Expected execution decision document, got ${document.schemaVersion}`)
+        }
+        return { compiled, facts, document }
+      }).pipe(Effect.result, Effect.provide(layers), Effect.provide(TestClock.layer())),
+    )
+
+    return {
+      outcome,
+      assetReads,
+      postPricingAssetReads: assetReads.filter((read) => read.postPricing).map((read) => read.symbol),
+      jevCalled,
+      protocol: fixture.protocol,
+    }
+  }
+
+  test('live compileObserveStrategyDecision keeps weak benchmark veto invariant across own-trading states while honoring market-data exclusions', async () => {
+    const retFor = (symbol: string) =>
+      symbol === 'QQQ' ? -5 : symbol === 'IWM' ? -25 : symbol === 'AMD' ? -110 : symbol === 'MSFT' ? -95 : -15
+    const tighterQqq = (quote: RawFixtureQuote, close: number) => {
+      const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+      return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+    }
+
+    const vetoVariants = [
+      { label: 'clean flat account' },
+      { label: 'QQQ hard_to_borrow', assetOverrides: { QQQ: { borrowStatus: 'hard_to_borrow' as const } } },
+      {
+        label: 'QQQ SHORT post-stop cooldown',
+        sessionStoppedSides: [{ symbol: 'QQQ', side: 'SHORT' as const, stoppedAt: at(170) }],
+      },
+      {
+        label: 'QQQ SHORT reentry block',
+        sessionClosedRoundTrips: [
+          { symbol: 'QQQ', side: 'SHORT' as const, netPnlMicros: '-25000000', closedAt: at(120) },
+        ],
+      },
+    ] as const
+
+    for (const variant of vetoVariants) {
+      const fixture = makeObservedEntryFixture({
+        minute: 180,
+        retFor,
+        shortAllowed: true,
+        transformQuote: tighterQqq,
+        ...('sessionStoppedSides' in variant ? { sessionStoppedSides: variant.sessionStoppedSides } : {}),
+      })
+      const run = await runLiveObserveDecisionPipeline({
+        fixture,
+        ...('assetOverrides' in variant ? { assetOverrides: variant.assetOverrides } : {}),
+        ...('sessionStoppedSides' in variant ? { sessionStoppedSides: variant.sessionStoppedSides } : {}),
+        ...('sessionClosedRoundTrips' in variant ? { sessionClosedRoundTrips: variant.sessionClosedRoundTrips } : {}),
+      })
+      expect(run.assetReads, variant.label).toEqual([])
+      expect(run.jevCalled, variant.label).toEqual([])
+      if (Result.isFailure(run.outcome)) {
+        expect(run.outcome.failure, variant.label).toMatchObject({
+          _tag: 'ObserveDecisionAwaitingSignal',
+          readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+        })
+      } else {
+        expect(run.outcome.success.document.targetPlan.intentTargets, variant.label).toEqual([])
+        expect(run.outcome.success.document.targetPlan.status, variant.label).toBe(TargetPlanStatus.NoTrade)
+        const wire = JSON.parse(JSON.stringify(run.outcome.success.document)) as unknown
+        expect(Result.isSuccess(decodeRegisteredJevExecutionDecisionDocument(wire, run.protocol)), variant.label).toBe(
+          true,
+        )
+      }
+    }
+
+    // Upstream market-data failure (thin QQQ quote < $5,000) disqualifies QQQ identically for clean and cooldown accounts.
+    const thinQqq = (quote: RawFixtureQuote, close: number) =>
+      quote.symbol === 'QQQ'
+        ? { ...quote, bidPrice: close - 0.01, askPrice: close + 0.01, bidSize: 10, askSize: 10 }
+        : tighterQqq(quote, close)
+    const thinClean = await runLiveObserveDecisionPipeline({
+      fixture: makeObservedEntryFixture({ minute: 180, retFor, shortAllowed: true, transformQuote: thinQqq }),
+    })
+    const cooldown = [{ symbol: 'QQQ', side: 'SHORT' as const, stoppedAt: at(170) }]
+    const thinCooldown = await runLiveObserveDecisionPipeline({
+      fixture: makeObservedEntryFixture({
+        minute: 180,
+        retFor,
+        shortAllowed: true,
+        transformQuote: thinQqq,
+        sessionStoppedSides: cooldown,
+      }),
+      sessionStoppedSides: cooldown,
+    })
+    const selectedSymbols: string[] = []
+    for (const run of [thinClean, thinCooldown]) {
+      expect(Result.isSuccess(run.outcome)).toBe(true)
+      const { document } = Result.getOrThrow(run.outcome)
+      expect(document.dispatchable).toBe(true)
+      const target = document.targetPlan.intentTargets[0]!
+      expect(target.side).toBe(OrderSide.Sell)
+      selectedSymbols.push(target.symbol)
+      const wire = JSON.parse(JSON.stringify(document)) as unknown
+      expect(Result.isSuccess(decodeRegisteredJevExecutionDecisionDocument(wire, run.protocol))).toBe(true)
+    }
+    expect(selectedSymbols[0]).toBe(selectedSymbols[1])
+  }, 30_000)
+
+  test('live compileObserveStrategyDecision preserves SHORT direction across borrow substitution, repricing deterioration, and live borrow revocation', async () => {
+    const retFor = (symbol: string) =>
+      symbol === 'QQQ' ? -35 : symbol === 'IWM' ? -25 : symbol === 'AMD' ? -110 : symbol === 'MSFT' ? -95 : -15
+    const tighterQqq = (quote: RawFixtureQuote, close: number) => {
+      const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+      return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+    }
+    const baseOverrides = { QQQ: { borrowStatus: 'hard_to_borrow' as const } }
+
+    const healthy = await runLiveObserveDecisionPipeline({
+      fixture: makeObservedEntryFixture({ minute: 180, retFor, shortAllowed: true, transformQuote: tighterQqq }),
+      assetOverrides: baseOverrides,
+    })
+    expect(Result.isSuccess(healthy.outcome)).toBe(true)
+    const { document } = Result.getOrThrow(healthy.outcome)
+    expect(document.dispatchable).toBe(true)
+    expect(healthy.jevCalled).not.toContain('QQQ')
+    const target = document.targetPlan.intentTargets[0]!
+    expect(target.side).toBe(OrderSide.Sell)
+    expect(healthy.postPricingAssetReads).toContain(target.symbol)
+    const wire = JSON.parse(JSON.stringify(document)) as unknown
+    expect(Result.isSuccess(decodeRegisteredJevExecutionDecisionDocument(wire, healthy.protocol))).toBe(true)
+
+    for (const [label, mutatePricingQuote] of [
+      [
+        'wide spread > 25bp',
+        (q: RawFixtureQuote) => ({ ...q, bidPrice: q.bidPrice - 0.2, askPrice: q.askPrice + 0.2 }),
+      ],
+      [
+        'adverse reversal > 10bp against SHORT',
+        (q: RawFixtureQuote) => ({ ...q, bidPrice: q.bidPrice + 0.2, askPrice: q.askPrice + 0.2 }),
+      ],
+    ] as const) {
+      const deteriorated = await runLiveObserveDecisionPipeline({
+        fixture: makeObservedEntryFixture({ minute: 180, retFor, shortAllowed: true, transformQuote: tighterQqq }),
+        assetOverrides: baseOverrides,
+        mutatePricingQuote,
+      })
+      expect(deteriorated.postPricingAssetReads, label).toEqual([])
+      expect(Result.isFailure(deteriorated.outcome), label).toBe(true)
+      if (Result.isFailure(deteriorated.outcome)) {
+        expect(deteriorated.outcome.failure, label).toMatchObject({
+          _tag: 'ObserveDecisionAwaitingSignal',
+          readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+        })
+      }
+    }
+
+    const revokedFixture = makeObservedEntryFixture({
+      minute: 180,
+      retFor,
+      shortAllowed: true,
+      transformQuote: tighterQqq,
+    })
+    const revoked = await runLiveObserveDecisionPipeline({
+      fixture: revokedFixture,
+      assetOverrides: baseOverrides,
+      onBeforeConfirm: (state) => {
+        for (const symbol of revokedFixture.query.candidateSymbols ?? []) {
+          state.assetOverrides[symbol] = { borrowStatus: 'hard_to_borrow' }
+        }
+      },
+    })
+    expect(revoked.postPricingAssetReads.length).toBeGreaterThanOrEqual(1)
+    expect(Result.isFailure(revoked.outcome)).toBe(true)
+    if (Result.isFailure(revoked.outcome)) {
+      expect(revoked.outcome.failure).toMatchObject({
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    }
+  }, 30_000)
 })
