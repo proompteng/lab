@@ -837,6 +837,61 @@ describe('scorePaperDay', () => {
     expect(scaledResult.intraday.tradedNotionalMicros).toBe(baseResult.intraday.tradedNotionalMicros)
   })
 
+  test('accepts legitimately shortened V60 holdclock horizon for both V60 protocol hashes in scorePaperDay', async () => {
+    const v60Hash = jevPrograms.JEV_V60.strategyProtocol
+    const flowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+    for (const protocolHash of [v60Hash, flowHash] as const) {
+      const base = makeRebuyDay()
+      const session = base.input.sessions[0]!
+      const input = Result.getOrThrow(
+        decodeAuditInput({
+          ...base.input,
+          sessions: [
+            {
+              ...session,
+              strategyProtocolHashes: [protocolHash],
+              entries: session.entries.map((entry) =>
+                entry.id === 'entry-2'
+                  ? {
+                      ...entry,
+                      xenonTag: 'P2_MID_SEMI' as const,
+                      holdMinutes: 89,
+                      barCloseAt: `${sessionDate}T18:31:00.000Z`,
+                      originatingMinute: 240,
+                      xenonPolicy: {
+                        strategyProtocol: protocolHash,
+                        admissionMode: 'CONVICTION' as const,
+                        riskMultiplier: 3 as const,
+                        observedRanking: false,
+                      },
+                    }
+                  : {
+                      ...entry,
+                      xenonPolicy: {
+                        strategyProtocol: protocolHash,
+                        admissionMode: 'VETO_ONLY' as const,
+                        riskMultiplier: 1 as const,
+                        observedRanking: false,
+                      },
+                    },
+              ),
+            },
+          ],
+        }),
+      )
+      const { intraday, scorecard } = await scoreWithoutBroker({
+        ...base,
+        input,
+        daily: { ...base.daily, strategyProtocol: protocolHash },
+        clocks: undefined,
+      })
+      expect(scorecard.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+      expect(scorecard.sessions[0]?.critical).toEqual([])
+      expect(intraday.netRealizedMicros).toBe('-225000')
+      expect(paperSettlementFailure(intraday)).toBeNull()
+    }
+  })
+
   test('fails closed on mismatched session date', async () => {
     const failure = await Effect.runPromise(
       scorePaperDay({ sessionDate: '2026-12-29' }, makeV59Day(), {
