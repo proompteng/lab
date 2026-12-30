@@ -1,10 +1,13 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  deriveObservedBenchmarkVwapDirection,
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
+  type XenonObservedBenchmarkSessionVwap,
+  type XenonObservedBenchmarkVwapDirection,
   type XenonObservedP2Input,
   type XenonObservedP2Selection,
   type XenonObservedQuote,
@@ -19,7 +22,14 @@ import {
   type XenonRiskMultiplier,
 } from './policy'
 
-export type { XenonObservedBarWindowStats, XenonObservedP2Input, XenonObservedQuote }
+export { deriveObservedBenchmarkVwapDirection }
+export type {
+  XenonObservedBarWindowStats,
+  XenonObservedBenchmarkSessionVwap,
+  XenonObservedBenchmarkVwapDirection,
+  XenonObservedP2Input,
+  XenonObservedQuote,
+}
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -1537,7 +1547,11 @@ export class XenonIntradayCorePlanner {
           val150,
           atr,
           dvol: dv,
-          observed: { quotes: obsQuotes, windowStats: obsStats },
+          observed: {
+            quotes: obsQuotes,
+            windowStats: obsStats,
+            benchmarkSessionVwap: input.observedRanking.benchmarkSessionVwap,
+          },
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })

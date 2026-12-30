@@ -1,7 +1,14 @@
 import type { XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
+export const OBSERVED_BENCHMARK_ANCHOR_SYMBOLS = Object.freeze(['IWM', 'QQQ', 'SPY'] as const)
+export type ObservedBenchmarkAnchorSymbol = (typeof OBSERVED_BENCHMARK_ANCHOR_SYMBOLS)[number]
+const observedBenchmarkAnchorSet: ReadonlySet<string> = new Set(OBSERVED_BENCHMARK_ANCHOR_SYMBOLS)
+export const isObservedBenchmarkAnchorSymbol = (symbol: string): symbol is ObservedBenchmarkAnchorSymbol =>
+  observedBenchmarkAnchorSet.has(symbol)
+
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
+  directionAnchor: 'benchmark_session_vwap_slope_and_acceptance',
   minValidUniverseSymbols: 4,
   minBenchmarkReturnBps: 10,
   maxObservedSpreadBps: 25,
@@ -18,6 +25,31 @@ export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   maxEtfLegs: 1,
   liqRefMultiple: 15,
 } as const)
+
+export interface XenonObservedBenchmarkSessionVwap {
+  readonly symbol: string
+  readonly sessionDollarVolumeUsd: number
+  readonly startSessionVwap: number
+  readonly endSessionVwap: number
+  readonly endClose: number
+  readonly windowVwapAcceptance: number
+}
+
+export interface XenonObservedBenchmarkVwapDirection {
+  readonly side: 1 | -1 | null
+  readonly aggVwapSlopeBps: number | null
+  readonly aggPriceVsVwapBps: number | null
+  readonly aggAcceptance: number | null
+  readonly benchmarkCount: number
+}
+
+const EMPTY_BENCHMARK_VWAP_DIRECTION: XenonObservedBenchmarkVwapDirection = Object.freeze({
+  side: null,
+  aggVwapSlopeBps: null,
+  aggPriceVsVwapBps: null,
+  aggAcceptance: null,
+  benchmarkCount: 0,
+})
 
 export interface XenonObservedQuote {
   readonly bidPrice: number
@@ -38,6 +70,7 @@ export interface XenonObservedBarWindowStats {
 export interface XenonObservedP2Input {
   readonly quotes: readonly (XenonObservedQuote | null)[]
   readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+  readonly benchmarkSessionVwap: readonly XenonObservedBenchmarkSessionVwap[]
 }
 
 interface ObservedLeg {
@@ -77,6 +110,7 @@ export interface XenonObservedP2Selection {
   readonly etfLegs: readonly XenonObservedRankedCandidate[]
   readonly shortEligibilitySymbols: readonly string[]
   readonly netSignalBpsBySymbol: ReadonlyMap<string, number>
+  readonly benchmarkVwapDirection: XenonObservedBenchmarkVwapDirection
 }
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
@@ -168,6 +202,7 @@ const emptySelection = (
   rqBps: number | null,
   rqBenchmarkAtr10Bps: number | null,
   shortEligibilitySymbols: readonly string[] = [],
+  benchmarkVwapDirection: XenonObservedBenchmarkVwapDirection = EMPTY_BENCHMARK_VWAP_DIRECTION,
 ): XenonObservedP2Selection => ({
   rqBps,
   rqBenchmarkAtr10Bps,
@@ -176,9 +211,73 @@ const emptySelection = (
   etfLegs: [],
   shortEligibilitySymbols,
   netSignalBpsBySymbol: new Map(),
+  benchmarkVwapDirection,
 })
 
 const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
+
+/**
+ * Derives a single directionally symmetric anchor from dollar-volume-weighted
+ * session-to-date aggregate VWAP slope, terminal price vs VWAP, and completed-bar
+ * acceptance across distinct `BROAD_INDEX` benchmark ETFs (`IWM`, `QQQ`, `SPY`).
+ * Fails closed (`side: null`) on empty, duplicate, non-benchmark, or malformed input.
+ */
+export const deriveObservedBenchmarkVwapDirection = (
+  anchors: readonly XenonObservedBenchmarkSessionVwap[],
+): XenonObservedBenchmarkVwapDirection => {
+  if (!Array.isArray(anchors) || anchors.length === 0) return EMPTY_BENCHMARK_VWAP_DIRECTION
+  const seen = new Set<string>()
+  let totalDollarVolumeUsd = 0
+  for (const row of anchors) {
+    if (
+      row === null ||
+      row === undefined ||
+      !isObservedBenchmarkAnchorSymbol(row.symbol) ||
+      seen.has(row.symbol) ||
+      !Number.isFinite(row.sessionDollarVolumeUsd) ||
+      row.sessionDollarVolumeUsd <= 0 ||
+      !Number.isFinite(row.startSessionVwap) ||
+      row.startSessionVwap <= 0 ||
+      !Number.isFinite(row.endSessionVwap) ||
+      row.endSessionVwap <= 0 ||
+      !Number.isFinite(row.endClose) ||
+      row.endClose <= 0 ||
+      !Number.isFinite(row.windowVwapAcceptance) ||
+      Math.abs(row.windowVwapAcceptance) > 1
+    ) {
+      return EMPTY_BENCHMARK_VWAP_DIRECTION
+    }
+    seen.add(row.symbol)
+    totalDollarVolumeUsd += row.sessionDollarVolumeUsd
+  }
+  if (!Number.isFinite(totalDollarVolumeUsd) || totalDollarVolumeUsd <= 0) return EMPTY_BENCHMARK_VWAP_DIRECTION
+
+  let aggVwapSlopeBps = 0
+  let aggPriceVsVwapBps = 0
+  let aggAcceptance = 0
+  for (const row of anchors) {
+    const weight = row.sessionDollarVolumeUsd / totalDollarVolumeUsd
+    aggVwapSlopeBps += weight * relativeBps(row.endSessionVwap, row.startSessionVwap)
+    aggPriceVsVwapBps += weight * relativeBps(row.endClose, row.endSessionVwap)
+    aggAcceptance += weight * row.windowVwapAcceptance
+  }
+  if (!Number.isFinite(aggVwapSlopeBps) || !Number.isFinite(aggPriceVsVwapBps) || !Number.isFinite(aggAcceptance)) {
+    return EMPTY_BENCHMARK_VWAP_DIRECTION
+  }
+  const side: 1 | -1 | null =
+    aggVwapSlopeBps > 0 && aggPriceVsVwapBps > 0 && aggAcceptance > 0
+      ? 1
+      : aggVwapSlopeBps < 0 && aggPriceVsVwapBps < 0 && aggAcceptance < 0
+        ? -1
+        : null
+  return {
+    side,
+    aggVwapSlopeBps,
+    aggPriceVsVwapBps,
+    aggAcceptance,
+    benchmarkCount: anchors.length,
+  }
+}
 
 export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
   if (!Number.isInteger(lookback) || lookback <= 0 || ranges.length < lookback) return undefined
@@ -371,8 +470,9 @@ export const selectObservedP2Candidates = (input: {
   }
 
   if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
+  const benchmarkVwapDirection = deriveObservedBenchmarkVwapDirection(observed.benchmarkSessionVwap)
   const universeMedianRetBps = medianFinite(validReturns)
-  if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null)
+  if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null, [], benchmarkVwapDirection)
   const benchmark = benchmarks.sort(compareBenchmarks)[0]
   const rqBps = benchmark?.retBps ?? universeMedianRetBps
   const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
@@ -386,13 +486,15 @@ export const selectObservedP2Candidates = (input: {
       if (row.needsBorrow) shortEligibilitySymbols.push(row.sym)
     }
   }
-  const admitted = Math.abs(rqBps) >= minBenchBps && universeMedianRetBps * side >= 0
+  const admitted =
+    benchmarkVwapDirection.side === side && Math.abs(rqBps) >= minBenchBps && universeMedianRetBps * side >= 0
   const possibleShortFallback =
+    benchmarkVwapDirection.side === -1 &&
     shortEligibilitySymbols.length > 0 &&
     universeMedianRetBps <= 0 &&
     (universeMedianRetBps <= -minBenchBps || benchmarks.some((row) => row.retBps <= -minBenchBps))
   if (!admitted && !possibleShortFallback) {
-    return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
+    return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols, benchmarkVwapDirection)
   }
 
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
@@ -417,7 +519,7 @@ export const selectObservedP2Candidates = (input: {
     pool.push({ si, sym, cluster, px, score, netRet30Bps, spreadBps, sideTobUsd, pinned: false })
   }
 
-  if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
+  if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols, benchmarkVwapDirection)
   const coreLegs: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
   for (const candidate of corePool.sort(compareRankedCandidates)) {
@@ -433,5 +535,14 @@ export const selectObservedP2Candidates = (input: {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 
-  return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, shortEligibilitySymbols, netSignalBpsBySymbol }
+  return {
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    side,
+    coreLegs,
+    etfLegs,
+    shortEligibilitySymbols,
+    netSignalBpsBySymbol,
+    benchmarkVwapDirection,
+  }
 }

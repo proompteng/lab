@@ -13,7 +13,9 @@ import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   computeObservedAtr10Bps,
+  OBSERVED_BENCHMARK_ANCHOR_SYMBOLS,
   observedP2ContinuationRejection,
+  type XenonObservedBenchmarkSessionVwap,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
   defaultXenonFrozenRankingInputs,
@@ -419,6 +421,146 @@ const extractObservedWindowStats = (
   }
 }
 
+/**
+ * Computes strictly causal session-to-date VWAP snapshot and completed-bar price acceptance
+ * over `(startMinute, endMinute]` for a single broad benchmark using genuine reported `bar.vwap * bar.volume`.
+ * Never substitutes `close` for missing `bar.vwap`.
+ */
+export const extractObservedBenchmarkSessionVwap = (
+  symbol: string,
+  byMinute: ReadonlyMap<number, Bar>,
+  startMinute: number,
+  endMinute: number,
+): XenonObservedBenchmarkSessionVwap | null => {
+  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || startMinute < 0 || endMinute <= startMinute) {
+    return null
+  }
+  const endBar = byMinute.get(endMinute)
+  if (endBar === undefined || !Number.isFinite(endBar.volume) || endBar.volume <= 0) return null
+
+  let cumulativeDollarVolumeUsd = 0
+  let cumulativeVolume = 0
+  let startSessionVwap: number | null = null
+  let endSessionVwap: number | null = null
+  let acceptanceSum = 0
+  let acceptanceBars = 0
+
+  for (let t = 0; t <= endMinute; t++) {
+    const bar = byMinute.get(t)
+    if (bar === undefined) continue
+    if (
+      !Number.isFinite(bar.open) ||
+      bar.open <= 0 ||
+      !Number.isFinite(bar.close) ||
+      bar.close <= 0 ||
+      !Number.isFinite(bar.volume) ||
+      bar.volume < 0
+    ) {
+      return null
+    }
+    if (
+      bar.low !== undefined &&
+      (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))
+    ) {
+      return null
+    }
+    if (
+      bar.high !== undefined &&
+      (!Number.isFinite(bar.high) ||
+        bar.high <= 0 ||
+        bar.high < Math.max(bar.open, bar.close) ||
+        (bar.low !== undefined && bar.high < bar.low))
+    ) {
+      return null
+    }
+    if (
+      bar.vwap !== undefined &&
+      bar.vwap !== null &&
+      (!Number.isFinite(bar.vwap) ||
+        bar.vwap <= 0 ||
+        (bar.low !== undefined && bar.vwap < bar.low) ||
+        (bar.high !== undefined && bar.vwap > bar.high))
+    ) {
+      return null
+    }
+    if (bar.volume > 0) {
+      if (bar.vwap === undefined || bar.vwap === null) return null
+      cumulativeDollarVolumeUsd += bar.vwap * bar.volume
+      cumulativeVolume += bar.volume
+      if (
+        !Number.isFinite(cumulativeDollarVolumeUsd) ||
+        !Number.isFinite(cumulativeVolume) ||
+        cumulativeVolume <= 0
+      ) {
+        return null
+      }
+      const runningVwap = cumulativeDollarVolumeUsd / cumulativeVolume
+      if (!Number.isFinite(runningVwap) || runningVwap <= 0) return null
+      if (t > startMinute) {
+        acceptanceSum += bar.close > runningVwap ? 1 : bar.close < runningVwap ? -1 : 0
+        acceptanceBars += 1
+      }
+      if (t === endMinute) endSessionVwap = runningVwap
+    }
+    if (t === startMinute && cumulativeVolume > 0) {
+      const snap = cumulativeDollarVolumeUsd / cumulativeVolume
+      if (Number.isFinite(snap) && snap > 0) startSessionVwap = snap
+    }
+  }
+
+  const minAcceptanceBars = Math.max(1, Math.ceil((endMinute - startMinute) / 2))
+  if (
+    startSessionVwap === null ||
+    endSessionVwap === null ||
+    !Number.isFinite(endBar.close) ||
+    endBar.close <= 0 ||
+    !Number.isFinite(cumulativeDollarVolumeUsd) ||
+    cumulativeDollarVolumeUsd <= 0 ||
+    acceptanceBars < minAcceptanceBars
+  ) {
+    return null
+  }
+
+  return {
+    symbol,
+    sessionDollarVolumeUsd: cumulativeDollarVolumeUsd,
+    startSessionVwap,
+    endSessionVwap,
+    endClose: endBar.close,
+    windowVwapAcceptance: acceptanceSum / acceptanceBars,
+  }
+}
+
+const indexObservedSpyBars = (
+  bars: readonly Bar[],
+  open: number,
+  openNanos: bigint,
+  minute: number,
+  cutoffNanos: bigint,
+): ReadonlyMap<number, Bar> | null => {
+  const byMinute = new Map<number, Bar>()
+  for (const bar of bars) {
+    if (bar.symbol !== 'SPY' || !bar.final) continue
+    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
+    if (
+      !Number.isInteger(parsedIndex) ||
+      parsedIndex < 0 ||
+      parsedIndex > minute ||
+      parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n
+    ) {
+      continue
+    }
+    if (bar.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > cutoffNanos) continue
+    }
+    if (byMinute.has(parsedIndex)) return null
+    byMinute.set(parsedIndex, bar)
+  }
+  return byMinute
+}
+
 export const xenonDecisionWindow = (
   manifest: XenonObservation['snapshot']['manifest'],
   protocol: XenonObservation['protocol'],
@@ -750,16 +892,34 @@ export const evaluateXenonPlanWithFullBasket = (
       | {
           readonly quotes: readonly (XenonObservedQuote | null)[]
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+          readonly benchmarkSessionVwap: readonly XenonObservedBenchmarkSessionVwap[]
         }
       | undefined
-    if (observedP2Active && observedQuotes !== undefined) {
+    if (observedP2Active && observedQuotes !== undefined && cutoffNanos !== null) {
       const windowStats = symbols.map(({ symbol }) => {
         const symbolBars = bySymbol.get(symbol)
         return symbolBars === undefined
           ? null
           : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
       })
-      observedRankingInput = { quotes: observedQuotes, windowStats }
+      const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+      const spyBars = excludedSymbols.has('SPY')
+        ? null
+        : indexObservedSpyBars(snapshot.bars, open, openNanos, originatingMinute, cutoffNanos)
+      const benchmarkSessionVwap: XenonObservedBenchmarkSessionVwap[] = []
+      for (const benchmarkSymbol of OBSERVED_BENCHMARK_ANCHOR_SYMBOLS) {
+        if (excludedSymbols.has(benchmarkSymbol)) continue
+        const benchmarkBars = benchmarkSymbol === 'SPY' ? spyBars : (bySymbol.get(benchmarkSymbol) ?? null)
+        if (benchmarkBars === null) continue
+        const snapshotVwap = extractObservedBenchmarkSessionVwap(
+          benchmarkSymbol,
+          benchmarkBars,
+          signalLookbackStartMinute,
+          originatingMinute,
+        )
+        if (snapshotVwap !== null) benchmarkSessionVwap.push(snapshotVwap)
+      }
+      observedRankingInput = { quotes: observedQuotes, windowStats, benchmarkSessionVwap }
     }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)

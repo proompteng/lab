@@ -194,7 +194,7 @@ const makeObservation = (options: {
           ...(ov?.low === undefined ? {} : { low: ov.low }),
           close,
           volume: volOv?.volume ?? ov?.volume ?? 1_000,
-          ...(ov?.vwap === undefined ? {} : { vwap: ov.vwap }),
+          vwap: ov !== undefined && ov.vwap !== undefined ? ov.vwap : close,
           ...(ov?.ingestedAt === undefined ? {} : { ingestedAt: ov.ingestedAt }),
           ...(ov?.marketSession === undefined ? {} : { marketSession: ov.marketSession }),
         }
@@ -1949,5 +1949,137 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       }
       expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(injected))).toBe(true)
     }
+  })
+
+  test('rejects recovery-day P2 shorts when broad benchmarks stay above rising session VWAP and admits sustained down days', () => {
+    const buildSessionBars = (
+      mode: 'recovery_pullback' | 'sustained_down' | 'dead_cat_bounce',
+      includeSpy = true,
+      spyVwapOverride?: number | null,
+    ) => {
+      const m = 180
+      const isPullback = mode === 'recovery_pullback'
+      const isBounce = mode === 'dead_cat_bounce'
+      const syms = includeSpy ? [...v52CandidateSymbols, 'SPY'] : [...v52CandidateSymbols]
+      const bars = syms.flatMap((symbol) => {
+        const isBench = symbol === 'SPY' || symbol === 'QQQ' || symbol === 'IWM'
+        const isCoreDown = isPullback || mode === 'sustained_down'
+        const target30Bps =
+          symbol === 'AMD'
+            ? isCoreDown
+              ? -90
+              : 90
+            : symbol === 'MSFT'
+              ? isCoreDown
+                ? -80
+                : 80
+              : isBench
+                ? isBounce
+                  ? 25
+                  : -25
+                : isCoreDown
+                  ? -20
+                  : 20
+        const basePx = symbol === 'SPY' ? 600 : symbol === 'QQQ' ? 500 : symbol === 'IWM' ? 220 : 100
+        return Array.from({ length: m + 1 }, (_, t) => {
+          let close: number
+          if (isPullback) {
+            // Early rally (+200bp over 0..150), then 30m pullback (-25bp for benchmarks, -90/-80bp for leaders)
+            const earlyFrac = Math.min(1, t / 150)
+            const p150 = basePx * (1 + 0.02 * earlyFrac)
+            close = t <= 150 ? p150 : basePx * 1.02 * (1 + (target30Bps * ((t - 150) / 30)) / 10_000)
+          } else if (isBounce) {
+            // Early selloff (-200bp over 0..150), then 30m bounce (+25bp for benchmarks, +90/+80bp for leaders)
+            const earlyFrac = Math.min(1, t / 150)
+            const p150 = basePx * (1 - 0.02 * earlyFrac)
+            close = t <= 150 ? p150 : basePx * 0.98 * (1 + (target30Bps * ((t - 150) / 30)) / 10_000)
+          } else {
+            // Sustained down day (-200bp over 0..150), continuing down (-25bp/-90bp over 150..180)
+            const earlyFrac = Math.min(1, t / 150)
+            const p150 = basePx * (1 - 0.02 * earlyFrac)
+            close = t <= 150 ? p150 : basePx * 0.98 * (1 + (target30Bps * ((t - 150) / 30)) / 10_000)
+          }
+          const vwap = symbol === 'SPY' && spyVwapOverride !== undefined && t === 165 ? spyVwapOverride : close
+          return {
+            symbol,
+            final: true,
+            eventAt: at(t),
+            open: close * 0.9999,
+            high: close * 1.001,
+            low: close * 0.999,
+            close,
+            volume: 2_000,
+            vwap,
+            ingestedAt: at(t + 1),
+            marketSession: 'regular' as const,
+          }
+        })
+      })
+      const latestQuotes = Object.fromEntries(
+        v52CandidateSymbols.map((symbol) => {
+          const lastBar = bars.find((b) => b.symbol === symbol && b.eventAt === at(m))!
+          return [symbol, makeQuote(symbol, lastBar.close, 2, 1_000, 1_000, at(m + 1, 500))]
+        }),
+      )
+      return {
+        protocol: candidateJevProtocolV60Document,
+        xenonHistory: priorDates.map((date, index) => ({
+          sessionDate: date,
+          symbols: Object.fromEntries(
+            v52CandidateSymbols.map((symbol) => [
+              symbol,
+              { close: 91 + index, rangeBps: 200, volume: 1_000_000 },
+            ]),
+          ),
+        })),
+        portfolio: {
+          brokerState: {
+            account: { equityMicros: '93005280000' },
+            positions: [],
+          },
+        },
+        snapshot: {
+          manifest: {
+            calendar,
+            sessionDate,
+            rangeStartAt: open,
+            rangeEndAt: at(m + 1),
+            observedAt: at(m + 1, 1_000),
+          },
+          bars,
+          latestQuotes,
+        },
+      }
+    }
+
+    const recoveryOrders = Result.getOrThrow(
+      xenonOrders(buildSessionBars('recovery_pullback'), { featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(recoveryOrders).toEqual([])
+
+    const bounceOrders = Result.getOrThrow(
+      xenonOrders(buildSessionBars('dead_cat_bounce'), { featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(bounceOrders).toEqual([])
+
+    const sustainedDownOrders = Result.getOrThrow(
+      xenonOrders(buildSessionBars('sustained_down'), { featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(sustainedDownOrders.filter((o) => o.action === 'ENTER').map((o) => [o.symbol, o.side])).toEqual([
+      ['AMD', 'SHORT'],
+      ['MSFT', 'SHORT'],
+      ['QQQ', 'SHORT'],
+    ])
+
+    // Missing bar.vwap on a positive-volume SPY bar must not crash or substitute close;
+    // when SPY fails closed, QQQ + IWM still anchor sustained downside cleanly.
+    const spyNullVwapOrders = Result.getOrThrow(
+      xenonOrders(buildSessionBars('sustained_down', true, null), { featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(spyNullVwapOrders.filter((o) => o.action === 'ENTER').map((o) => [o.symbol, o.side])).toEqual([
+      ['AMD', 'SHORT'],
+      ['MSFT', 'SHORT'],
+      ['QQQ', 'SHORT'],
+    ])
   })
 })

@@ -10,10 +10,12 @@ import {
 } from './policy'
 import {
   computeObservedAtr10Bps,
+  deriveObservedBenchmarkVwapDirection,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
+  type XenonObservedBenchmarkSessionVwap,
   type XenonObservedQuote,
 } from './observed-ranking'
 import { XenonIntradayCorePlanner, type XenonSymbolMeta } from './signals'
@@ -53,10 +55,34 @@ const makeStats = (overrides?: Partial<XenonObservedBarWindowStats>): XenonObser
   ...overrides,
 })
 
+const makeBenchmarkVwap = (
+  dir: 1 | -1,
+  overrides?: readonly XenonObservedBenchmarkSessionVwap[],
+): readonly XenonObservedBenchmarkSessionVwap[] =>
+  overrides ?? [
+    {
+      symbol: 'QQQ',
+      sessionDollarVolumeUsd: 500_000_000,
+      startSessionVwap: 500,
+      endSessionVwap: 500 * (1 + dir * 0.002),
+      endClose: 500 * (1 + dir * 0.005),
+      windowVwapAcceptance: dir * 0.8,
+    },
+    {
+      symbol: 'IWM',
+      sessionDollarVolumeUsd: 300_000_000,
+      startSessionVwap: 220,
+      endSessionVwap: 220 * (1 + dir * 0.002),
+      endClose: 220 * (1 + dir * 0.005),
+      windowVwapAcceptance: dir * 0.8,
+    },
+  ]
+
 const baseScenario = (options?: {
   readonly ret30Bps?: Readonly<Record<string, number>>
   readonly quotes?: Readonly<Record<string, XenonObservedQuote | null>>
   readonly stats?: Readonly<Record<string, XenonObservedBarWindowStats | null>>
+  readonly benchmarkSessionVwap?: readonly XenonObservedBenchmarkSessionVwap[]
   readonly atrBps?: number
   readonly equityUsd?: number
   readonly riskMultiplier?: typeof XENON_BASE_RISK_MULTIPLIER | typeof XENON_TRIPLE_RISK_MULTIPLIER
@@ -67,6 +93,7 @@ const baseScenario = (options?: {
   const defaultRet = options?.defaultRet30Bps ?? 15
   const defaultSpread = options?.defaultSpreadBps ?? 2
   const defaultNotional = options?.defaultSideNotionalUsd ?? 60_000
+  const benchmarkSessionVwap = makeBenchmarkVwap(defaultRet < 0 ? -1 : 1, options?.benchmarkSessionVwap)
   const c150 = symbols.map(() => 100)
   const cm = symbols.map((s) => 100 * (1 + (options?.ret30Bps?.[s.symbol] ?? defaultRet) / 10_000))
   const vm = symbols.map(() => 1_000)
@@ -117,7 +144,7 @@ const baseScenario = (options?: {
     return planner
   }
 
-  return { c150, cm, vm, val150, valM, quotes, windowStats, atr, dvol, makePlanner }
+  return { c150, cm, vm, val150, valM, quotes, windowStats, benchmarkSessionVwap, atr, dvol, makePlanner }
 }
 
 describe('Xenon V60 observed adaptive P2 ranking', () => {
@@ -163,7 +190,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       c150: scenario.c150,
       valM: scenario.valM,
       val150: scenario.val150,
-      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
     const enters = obsOrders.filter((o) => o.action === 'ENTER')
     expect(enters.map((o) => [o.tag, o.symbol, o.side])).toEqual([
@@ -203,7 +230,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       c150: scenario.c150,
       valM: scenario.valM,
       val150: scenario.val150,
-      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
     const enters = obsOrders.filter((o) => o.action === 'ENTER')
     expect(enters.map((o) => o.symbol)).toEqual(['AVGO', 'AAPL', 'QQQ'])
@@ -237,7 +264,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       c150: scenario.c150,
       valM: scenario.valM,
       val150: scenario.val150,
-      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
     expect(obsOrders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['MSFT', 'INTC', 'QQQ'])
   })
@@ -257,7 +284,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         c150: weakBench.c150,
         valM: weakBench.valM,
         val150: weakBench.val150,
-        observedRanking: { quotes: weakBench.quotes, windowStats: weakBench.windowStats },
+        observedRanking: { quotes: weakBench.quotes, windowStats: weakBench.windowStats, benchmarkSessionVwap: weakBench.benchmarkSessionVwap },
       }),
     ).toEqual([])
 
@@ -275,7 +302,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         c150: breadthDiv.c150,
         valM: breadthDiv.valM,
         val150: breadthDiv.val150,
-        observedRanking: { quotes: breadthDiv.quotes, windowStats: breadthDiv.windowStats },
+        observedRanking: { quotes: breadthDiv.quotes, windowStats: breadthDiv.windowStats, benchmarkSessionVwap: breadthDiv.benchmarkSessionVwap },
       }),
     ).toEqual([])
 
@@ -293,7 +320,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         c150: allWide.c150,
         valM: allWide.valM,
         val150: allWide.val150,
-        observedRanking: { quotes: allWide.quotes, windowStats: allWide.windowStats },
+        observedRanking: { quotes: allWide.quotes, windowStats: allWide.windowStats, benchmarkSessionVwap: allWide.benchmarkSessionVwap },
       }),
     ).toEqual([])
 
@@ -313,7 +340,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       c150: oneCluster.c150,
       valM: oneCluster.valM,
       val150: oneCluster.val150,
-      observedRanking: { quotes: oneCluster.quotes, windowStats: oneCluster.windowStats },
+      observedRanking: { quotes: oneCluster.quotes, windowStats: oneCluster.windowStats, benchmarkSessionVwap: oneCluster.benchmarkSessionVwap },
     })
     expect(singleOrders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['NVDA'])
   })
@@ -338,7 +365,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: scenario.val150,
       atr: scenario.atr,
       dvol: scenario.dvol,
-      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
     expect(selection.coreLegs.map((c) => [c.sym, c.cluster])).toEqual([
       ['NVDA', 'SEMICONDUCTORS'],
@@ -370,7 +397,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       c150: scenario.c150,
       valM: scenario.valM,
       val150: scenario.val150,
-      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
     const enters = orders.filter((o) => o.action === 'ENTER')
     expect(enters.map((o) => [o.symbol, o.side])).toEqual([
@@ -409,7 +436,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         valM: scenario1x.valM,
         val150: scenario1x.val150,
         pinnedSymbols: new Set(['AMD']),
-        observedRanking: { quotes: scenario1x.quotes, windowStats: scenario1x.windowStats },
+        observedRanking: { quotes: scenario1x.quotes, windowStats: scenario1x.windowStats, benchmarkSessionVwap: scenario1x.benchmarkSessionVwap },
       })
       .filter((o) => o.action === 'ENTER')
     expect(orders1x.map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
@@ -424,7 +451,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         c150: scenario3x.c150,
         valM: scenario3x.valM,
         val150: scenario3x.val150,
-        observedRanking: { quotes: scenario3x.quotes, windowStats: scenario3x.windowStats },
+        observedRanking: { quotes: scenario3x.quotes, windowStats: scenario3x.windowStats, benchmarkSessionVwap: scenario3x.benchmarkSessionVwap },
       })
       .filter((o) => o.action === 'ENTER')
     const base3x = scenario3x
@@ -437,7 +464,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         c150: scenario3x.c150,
         valM: scenario3x.valM,
         val150: scenario3x.val150,
-        observedRanking: { quotes: scenario3x.quotes, windowStats: scenario3x.windowStats },
+        observedRanking: { quotes: scenario3x.quotes, windowStats: scenario3x.windowStats, benchmarkSessionVwap: scenario3x.benchmarkSessionVwap },
       })
       .filter((o) => o.action === 'ENTER')
 
@@ -502,7 +529,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: medNeg.val150,
       atr: medNeg.atr,
       dvol: medNeg.dvol,
-      observed: { quotes: medNeg.quotes, windowStats: medNeg.windowStats },
+      observed: { quotes: medNeg.quotes, windowStats: medNeg.windowStats, benchmarkSessionVwap: medNeg.benchmarkSessionVwap },
     })
     expect(selection.rqBps).toBeCloseTo(-20, 6)
     expect(selection.side).toBe(-1)
@@ -519,7 +546,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: scenario.val150,
       atr: scenario.atr,
       dvol: scenario.dvol,
-      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
     expect(candOnly.coreLegs.map((c) => c.sym)).not.toContain('AMD')
     expect(candOnly.coreLegs.map((c) => c.sym)).not.toContain('NVDA')
@@ -542,7 +569,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: unpricedQqq.val150,
       atr: unpricedQqq.atr,
       dvol: unpricedQqq.dvol,
-      observed: { quotes: unpricedQqq.quotes, windowStats: unpricedQqq.windowStats },
+      observed: { quotes: unpricedQqq.quotes, windowStats: unpricedQqq.windowStats, benchmarkSessionVwap: unpricedQqq.benchmarkSessionVwap },
     })
     expect(sel1.rqBps).toBeCloseTo(-20, 6)
     expect(sel1.side).toBe(-1)
@@ -563,7 +590,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: bothUnpriced.val150,
       atr: bothUnpriced.atr,
       dvol: bothUnpriced.dvol,
-      observed: { quotes: bothUnpriced.quotes, windowStats: bothUnpriced.windowStats },
+      observed: { quotes: bothUnpriced.quotes, windowStats: bothUnpriced.windowStats, benchmarkSessionVwap: bothUnpriced.benchmarkSessionVwap },
     })
     expect(sel2.rqBps).toBeCloseTo(5, 6)
     expect(sel2.side).toBeNull()
@@ -605,7 +632,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         val150: s.val150,
         atr: s.atr,
         dvol: s.dvol,
-        observed: { quotes: s.quotes, windowStats: s.windowStats },
+        observed: { quotes: s.quotes, windowStats: s.windowStats, benchmarkSessionVwap: s.benchmarkSessionVwap },
       })
       expect(sel.rqBps).toBeCloseTo(-20, 6)
       expect(sel.side).toBe(-1)
@@ -633,7 +660,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         val150: s.val150,
         atr: s.atr,
         dvol: s.dvol,
-        observed: { quotes: s.quotes, windowStats: s.windowStats },
+        observed: { quotes: s.quotes, windowStats: s.windowStats, benchmarkSessionVwap: s.benchmarkSessionVwap },
       })
       expect(sel.rqBps).toBeCloseTo(-20, 6)
       expect(sel.side).toBe(-1)
@@ -685,7 +712,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: scenario.val150,
       atr: badAtr,
       dvol: badDvol,
-      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      observed: { quotes: scenario.quotes, windowStats: scenario.windowStats, benchmarkSessionVwap: scenario.benchmarkSessionVwap },
     })
 
     expect(sel.rqBps).toBeCloseTo(25, 6)
@@ -833,6 +860,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         observed: {
           quotes: s.quotes,
           windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
+          benchmarkSessionVwap: s.benchmarkSessionVwap,
         },
       })
       for (const override of [
@@ -964,7 +992,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: longScenario.val150,
       atr: longScenario.atr,
       dvol: longScenario.dvol,
-      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats },
+      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats, benchmarkSessionVwap: longScenario.benchmarkSessionVwap },
       eligibleCandidate: (symbol, side) => {
         longCalls.push([symbol, side])
         return !(symbol === 'AMD' && side === 'LONG')
@@ -994,7 +1022,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: shortScenario.val150,
       atr: shortScenario.atr,
       dvol: shortScenario.dvol,
-      observed: { quotes: shortScenario.quotes, windowStats: shortScenario.windowStats },
+      observed: { quotes: shortScenario.quotes, windowStats: shortScenario.windowStats, benchmarkSessionVwap: shortScenario.benchmarkSessionVwap },
       eligibleCandidate: (symbol, side) => !(symbol === 'AMD' && side === 'LONG'),
     })
     expect(shortOppBlock.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
@@ -1009,7 +1037,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: shortScenario.val150,
       atr: shortScenario.atr,
       dvol: shortScenario.dvol,
-      observed: { quotes: shortScenario.quotes, windowStats: shortScenario.windowStats },
+      observed: { quotes: shortScenario.quotes, windowStats: shortScenario.windowStats, benchmarkSessionVwap: shortScenario.benchmarkSessionVwap },
       eligibleCandidate: (symbol, side) => {
         shortSameBlockCalls.push([symbol, side])
         return !(symbol === 'AMD' && side === 'SHORT')
@@ -1029,7 +1057,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: longScenario.val150,
       atr: longScenario.atr,
       dvol: longScenario.dvol,
-      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats },
+      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats, benchmarkSessionVwap: longScenario.benchmarkSessionVwap },
       pinnedSymbols: new Set(['AMD']),
       eligibleCandidate: (symbol, side) => !(symbol === 'AMD' && side === 'LONG'),
     })
@@ -1046,7 +1074,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       val150: longScenario.val150,
       atr: longScenario.atr,
       dvol: longScenario.dvol,
-      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats },
+      observed: { quotes: longScenario.quotes, windowStats: longScenario.windowStats, benchmarkSessionVwap: longScenario.benchmarkSessionVwap },
       eligibleCandidate: (symbol) => portfolioRiskClusterForSymbol(symbol) !== 'SEMICONDUCTORS',
     })
     expect(clusterExhausted.coreLegs.map((c) => c.sym)).toEqual(['MSFT'])
@@ -1447,5 +1475,129 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 180,
       }),
     ).toContain('VWAP')
+  })
+})
+
+describe('benchmark session-to-date VWAP direction anchor (TDD)', () => {
+  const anchor = (
+    symbol: string,
+    sessionDollarVolumeUsd: number,
+    startSessionVwap: number,
+    endSessionVwap: number,
+    endClose: number,
+    windowVwapAcceptance: number,
+  ) => ({
+    symbol,
+    sessionDollarVolumeUsd,
+    startSessionVwap,
+    endSessionVwap,
+    endClose,
+    windowVwapAcceptance,
+  })
+
+  test('rejects recovery-day short when 30m pullback stays above rising benchmark session VWAP', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -20,
+      ret30Bps: { QQQ: -25, IWM: -20, AMD: -90, MSFT: -80 },
+    })
+    const benchmarkSessionVwap = [
+      anchor('SPY', 900_000_000, 600.0, 601.2, 603.0, 0.8),
+      anchor('QQQ', 600_000_000, 500.0, 501.0, 502.5, 0.7),
+      anchor('IWM', 300_000_000, 220.0, 220.4, 221.0, 0.6),
+    ]
+    const sel = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: s.cm,
+      c150: s.c150,
+      valM: s.valM,
+      val150: s.val150,
+      atr: s.atr,
+      dvol: s.dvol,
+      observed: { quotes: s.quotes, windowStats: s.windowStats, benchmarkSessionVwap },
+    })
+    expect(sel.side).toBeNull()
+    expect(sel.coreLegs).toEqual([])
+    expect(sel.etfLegs).toEqual([])
+    expect(sel.rqBps).toBeCloseTo(-25, 6)
+  })
+
+  test('admits sustained down-day shorts when below falling benchmark session VWAP', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -20,
+      ret30Bps: { QQQ: -25, IWM: -20, AMD: -90, MSFT: -80 },
+    })
+    const benchmarkSessionVwap = [
+      anchor('SPY', 900_000_000, 600.0, 598.8, 597.0, -0.8),
+      anchor('QQQ', 600_000_000, 500.0, 499.0, 497.5, -0.7),
+      anchor('IWM', 300_000_000, 220.0, 219.6, 219.0, -0.6),
+    ]
+    const sel = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: s.cm,
+      c150: s.c150,
+      valM: s.valM,
+      val150: s.val150,
+      atr: s.atr,
+      dvol: s.dvol,
+      observed: { quotes: s.quotes, windowStats: s.windowStats, benchmarkSessionVwap },
+      eligibleCandidate: (sym, side) => !(sym === 'AMD' && side === 'SHORT'),
+    })
+    expect(sel.side).toBe(-1)
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
+    expect(sel.coreLegs.map((c) => c.sym)).toContain('MSFT')
+  })
+
+  test('rejects dead-cat-bounce long symmetrically when below falling benchmark session VWAP', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 20,
+      ret30Bps: { QQQ: 25, IWM: 20, AMD: 90, MSFT: 80 },
+    })
+    const benchmarkSessionVwap = [
+      anchor('SPY', 900_000_000, 600.0, 598.8, 597.0, -0.8),
+      anchor('QQQ', 600_000_000, 500.0, 499.0, 497.5, -0.7),
+      anchor('IWM', 300_000_000, 220.0, 219.6, 219.0, -0.6),
+    ]
+    const sel = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: s.cm,
+      c150: s.c150,
+      valM: s.valM,
+      val150: s.val150,
+      atr: s.atr,
+      dvol: s.dvol,
+      observed: { quotes: s.quotes, windowStats: s.windowStats, benchmarkSessionVwap },
+    })
+    expect(sel.side).toBeNull()
+    expect(sel.coreLegs).toEqual([])
+    expect(sel.etfLegs).toEqual([])
+    expect(sel.rqBps).toBeCloseTo(25, 6)
+    expect(sel.benchmarkVwapDirection.side).toBe(-1)
+  })
+
+  test('weights broad benchmarks by genuine dollar volume and preserves price-level invariance', () => {
+    const dir = deriveObservedBenchmarkVwapDirection([
+      anchor('SPY', 1_200_000_000, 600, 601.2, 603, 0.8), // +20bp slope, +29.94bp vs vwap, +0.8 acc
+      anchor('QQQ', 600_000_000, 500, 499.5, 499, -0.4), // -10bp slope, -10.01bp vs vwap, -0.4 acc
+      anchor('IWM', 200_000_000, 220, 219.56, 219.12, -0.5), // -20bp slope, -20.04bp vs vwap, -0.5 acc
+    ])
+    // Dollar-volume weights: SPY=0.6, QQQ=0.3, IWM=0.1 -> net slope = 0.6*20 - 0.3*10 - 0.1*20 = +7bp
+    expect(dir.side).toBe(1)
+    expect(dir.benchmarkCount).toBe(3)
+    expect(dir.aggVwapSlopeBps).toBeCloseTo(7, 3)
+    expect(dir.aggPriceVsVwapBps).toBeGreaterThan(0)
+    expect(dir.aggAcceptance).toBeCloseTo(0.6 * 0.8 - 0.3 * 0.4 - 0.1 * 0.5, 6)
+  })
+
+  test('fails closed on empty, duplicate, non-benchmark, or malformed anchor inputs', () => {
+    const valid = anchor('SPY', 1_000_000_000, 600, 601, 602, 0.5)
+    expect(deriveObservedBenchmarkVwapDirection([]).side).toBeNull()
+    expect(deriveObservedBenchmarkVwapDirection([valid, valid]).side).toBeNull()
+    expect(deriveObservedBenchmarkVwapDirection([anchor('NVDA', 1_000_000_000, 100, 101, 102, 0.5)]).side).toBeNull()
+    expect(deriveObservedBenchmarkVwapDirection([anchor('SPY', 0, 600, 601, 602, 0.5)]).side).toBeNull()
+    expect(deriveObservedBenchmarkVwapDirection([anchor('SPY', 1_000_000_000, Number.NaN, 601, 602, 0.5)]).side).toBeNull()
+    expect(deriveObservedBenchmarkVwapDirection([anchor('SPY', 1_000_000_000, 600, 601, 602, 1.01)]).side).toBeNull()
   })
 })
