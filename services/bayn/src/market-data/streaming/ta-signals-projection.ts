@@ -14,7 +14,7 @@ import { newYorkDateFromEpochMillis } from '../../time'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
 import type { IntradaySnapshotQuery } from '../intraday/model'
 import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
-import { topicPartitionKey, type StreamingProjection } from './projection'
+import type { StreamingProjection } from './projection'
 import { canonicalRawTimestamp, marketSourceKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import { decodeTaSignal, type TaSignal } from './ta-signal'
 
@@ -240,7 +240,7 @@ export const incorporateTaSignalRecord = (
   if (marketSourceKind(universe) !== MarketKind.Equity) {
     return rejectTaSignal(previous, record, availableAtMs, 'ta-signal-equity-only')
   }
-  const key = topicPartitionKey(record.topic, record.partition)
+  const key = `${record.topic}:${record.partition}`
   const recordHash = sha256(record.value)
   const priorOffset = previous.offsets.get(key)
   if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {

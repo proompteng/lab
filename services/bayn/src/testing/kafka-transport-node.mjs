@@ -142,7 +142,9 @@ if (mode === 'closed') {
                             lastOffsetDelta: 0,
                             attributes: 0,
                             partitionLeaderEpoch: 1,
-                            records: [{ value: binaryTaFrame, offsetDelta: 0, timestampDelta: 0n, key: null, headers: [] }],
+                            records: [
+                              { value: binaryTaFrame, offsetDelta: 0, timestampDelta: 0n, key: null, headers: [] },
+                            ],
                           },
                         ],
                       },
@@ -160,7 +162,9 @@ if (mode === 'closed') {
                             lastOffsetDelta: 0,
                             attributes: 0,
                             partitionLeaderEpoch: 1,
-                            records: [{ value: binaryTaFrame, offsetDelta: 0, timestampDelta: 0n, key: null, headers: [] }],
+                            records: [
+                              { value: binaryTaFrame, offsetDelta: 0, timestampDelta: 0n, key: null, headers: [] },
+                            ],
                           },
                         ],
                       },

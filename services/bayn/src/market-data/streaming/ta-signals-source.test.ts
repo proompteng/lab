@@ -28,7 +28,12 @@ import {
   type KafkaProjectionStream,
   type KafkaProjectionTransport,
 } from './kafka'
-import { decodeNativeArrivalChunk, makeNativeArrivalChunk, nativeArrival, nativeArrivalCaptureId } from './native-arrival'
+import {
+  decodeNativeArrivalChunk,
+  makeNativeArrivalChunk,
+  nativeArrival,
+  nativeArrivalCaptureId,
+} from './native-arrival'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
 import {
@@ -45,7 +50,10 @@ import { exportNativeArrivalPrefix } from '../../intraday-replay/native-arrival-
 const taSignalsTopic = 'torghut.ta.signals.v1'
 
 // Confluent wire header (magic 0x00 + schema id 9 BE) + invalid UTF-8 bytes + embedded NUL.
-const avroFrame = (schemaId = 9, suffix: readonly number[] = [0x80, 0x81, 0xfe, 0xff, 0xc0, 0xaf, 0x00, 0x01, 0x7f, 0x99]) => {
+const avroFrame = (
+  schemaId = 9,
+  suffix: readonly number[] = [0x80, 0x81, 0xfe, 0xff, 0xc0, 0xaf, 0x00, 0x01, 0x7f, 0x99],
+) => {
   const header = Buffer.alloc(5)
   header.writeUInt8(0x00, 0)
   header.writeUInt32BE(schemaId, 1)
@@ -190,9 +198,12 @@ describe('TA signals Kafka transport and schema helpers', () => {
     expect(expectedKafkaRecordValue(raw, undefined, taSignalsTopic)).toBe(raw.toString('utf8'))
 
     expect(isLiveMarketRoster([equitySource, cryptoSource])).toBe(true)
-    expect(isLiveMarketRoster([equitySource, { ...cryptoSource, topics: { ...cryptoSource.topics, taSignals: 'bad.crypto.ta' } }])).toBe(
-      false,
-    )
+    expect(
+      isLiveMarketRoster([
+        equitySource,
+        { ...cryptoSource, topics: { ...cryptoSource.topics, taSignals: 'bad.crypto.ta' } },
+      ]),
+    ).toBe(false)
   })
 
   test('composition and diagnostics attach taSignals only to equity when configured', () => {
@@ -249,9 +260,7 @@ describe('TA signals Kafka bootstrap, isolation, and non-blocking projection sea
         yield* TestClock.setTime(Date.parse('2026-10-29T01:00:03.000Z'))
         yield* makeKafkaMarketProjection(baseConfig, [equitySource], () => diagTransport, 123_000)
         yield* TestClock.adjust('1 second')
-        expect(diagTransport.seeks).toEqual([
-          { topics: Object.values(equitySource.topics), timestamp: 123_000n },
-        ])
+        expect(diagTransport.seeks).toEqual([{ topics: Object.values(equitySource.topics), timestamp: 123_000n }])
       }),
     )
   })
@@ -393,7 +402,12 @@ describe('TA signals Kafka bootstrap, isolation, and non-blocking projection sea
           () => transport,
           undefined,
           undefined,
-          { changed: (reason) => Effect.sync(() => { reasons.push(reason) }) },
+          {
+            changed: (reason) =>
+              Effect.sync(() => {
+                reasons.push(reason)
+              }),
+          },
         )
         yield* TestClock.adjust('1 second')
         expect((yield* projection.status).ready).toBe(true)
@@ -499,7 +513,8 @@ describe('TA signals native arrival capture and historical replay round-trip', (
   }
 
   test('chunk decode, export verification, and replay preserve exact raw bytes and canonical base64', async () => {
-    const { epoch, marketSources, rawTa, rawQuote, taArrival, quoteArrival, finalProjection } = buildInterleavedFixture()
+    const { epoch, marketSources, rawTa, rawQuote, taArrival, quoteArrival, finalProjection } =
+      buildInterleavedFixture()
     const chunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [taArrival, quoteArrival]))
     const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))
     expect(decoded[0]?.record.value).toBe(rawTa.toString('base64'))
@@ -509,11 +524,25 @@ describe('TA signals native arrival capture and historical replay round-trip', (
 
     // Reject UTF-8 corruption on taSignals in chunk decode.
     const corruptedTa = { ...taArrival, record: { ...taArrival.record, value: rawTa.toString('utf8') } }
-    expect(Result.isFailure(decodeNativeArrivalChunk(Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [corruptedTa, quoteArrival])), epoch))).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeNativeArrivalChunk(
+          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [corruptedTa, quoteArrival])),
+          epoch,
+        ),
+      ),
+    ).toBe(true)
 
     // Reject base64-encoded payload on non-taSignals topic (quotes).
     const base64Quote = { ...quoteArrival, record: { ...quoteArrival.record, value: rawQuote.toString('base64') } }
-    expect(Result.isFailure(decodeNativeArrivalChunk(Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [taArrival, base64Quote])), epoch))).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeNativeArrivalChunk(
+          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [taArrival, base64Quote])),
+          epoch,
+        ),
+      ),
+    ).toBe(true)
 
     // Historical cursor replay reproduces exact state and rejects corrupted encodings.
     const source = {
@@ -571,9 +600,7 @@ describe('execution-controller GitOps manifest', () => {
     const envBlock = /\n {10}env:\n([\s\S]*?)\n {10}startupProbe:/.exec(manifestText)?.[1]
     if (envBlock === undefined) throw new Error('Expected container env block in execution-controller.yaml')
     const envNames = [...envBlock.matchAll(/^ {12}- name: (\S+)$/gm)].map((match) => match[1])
-    expect(manifestText).toMatch(
-      / {12}- name: BAYN_KAFKA_TA_SIGNALS_TOPIC\n {14}value: torghut\.ta\.signals\.v1\n/,
-    )
+    expect(manifestText).toMatch(/ {12}- name: BAYN_KAFKA_TA_SIGNALS_TOPIC\n {14}value: torghut\.ta\.signals\.v1\n/)
     expect(envNames.indexOf('BAYN_CODE_REVISION')).toBe(1)
     expect(envNames.indexOf('BAYN_IMAGE_DIGEST')).toBe(4)
     expect(envNames.indexOf('BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')).toBe(10)
