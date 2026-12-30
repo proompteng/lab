@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV60Identity,
+  candidateJevProtocolV60OrderFlowIdentity,
   jevBehaviorHash,
   retainedMorningV59Document,
   retainedRollingV59Document,
@@ -20,6 +22,8 @@ import {
   retainedRollingV59EquityPolicyHash,
   retainedVetoV59EquityPolicyHash,
   v59EquityPolicyHash,
+  v60EquityPolicyHash,
+  v60OrderFlowEquityPolicyHash,
 } from '@/src/jev/protocol-schema'
 import {
   buildV59XenonJevRequest,
@@ -40,6 +44,7 @@ import {
   renderJevReceiptObservabilityTsv,
   runJevReceiptObservabilityExport,
 } from '@/tools/jev/receipt-observability-export'
+import { resolveProtocolIdentity } from '@/tools/jev/receipt-observability-pairing'
 
 const proposalId = 'a'.repeat(64)
 const shortProposalId = 'b'.repeat(64)
@@ -1779,5 +1784,53 @@ describe('Jev receipt observability exporter', () => {
     expect(mismatch.coverage.executionCoverageComplete).toBe(false)
     expect(mismatch.rows.every((row) => row.entryIntentId === null)).toBe(true)
     expect(mismatch.rows.find((row) => row.symbol === 'NVDA')?.pairingOutcome).toBe('UNBOUND_SNAPSHOT')
+  })
+
+  test('resolveProtocolIdentity accepts both v60 equity policy hashes with or without strategyProtocolHash', () => {
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: v60OrderFlowEquityPolicyHash,
+        strategyProtocolHash: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      }).policyIdentityKnown,
+    ).toBe(true)
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: v60EquityPolicyHash,
+        strategyProtocolHash: candidateJevProtocolV60Identity.protocolHash,
+      }).policyIdentityKnown,
+    ).toBe(true)
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: v60OrderFlowEquityPolicyHash,
+      }).policyIdentityKnown,
+    ).toBe(true)
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: v60EquityPolicyHash,
+      }).policyIdentityKnown,
+    ).toBe(true)
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: v59EquityPolicyHash,
+      }).policyIdentityKnown,
+    ).toBe(false)
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: 'f'.repeat(64),
+      }).policyIdentityKnown,
+    ).toBe(false)
+    expect(
+      resolveProtocolIdentity({
+        protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        equityPolicyHash: v60EquityPolicyHash,
+        strategyProtocolHash: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      }).policyIdentityKnown,
+    ).toBe(false)
   })
 })

@@ -12,6 +12,8 @@ import { SqlClient } from 'effect/sql'
 import riskValuationIndexes from '../../migrations/0117_risk_valuation_indexes'
 import {
   AccountStatus,
+  accountConfigurationObservationSchemaVersion,
+  accountConfigurationObservationSource,
   AssetClass,
   AssetExchange,
   OrderClass,
@@ -36,7 +38,7 @@ import { IntentState, OrderSide, OrderType, RiskOutcome, TimeInForce, type Inten
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '../execution/runtime-program'
 import { canonicalHashV1Result } from '../hash'
-import { v60EquityPolicyHash } from '../jev/protocol-schema'
+import { v59EquityPolicyHash, v60EquityPolicyHash, v60OrderFlowEquityPolicyHash } from '../jev/protocol-schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { postedOpeningCashFees } from './fee-posting'
 import { readFinalExecutionRiskContext } from './reconciliation/risk-context'
@@ -860,6 +862,230 @@ describePostgres('native risk valuation index coverage', () => {
               expect(squashed).toMatchObject({ _tag: 'ProjectedEntryRiskExceeded', budget: 'open' })
             }
             expect(offPosts).toBe(0)
+
+            // V60 order-flow successor hash must preserve both 3x risk binding and exact-leg short bid reference.
+            const orderFlowDoc = (featureFlags?: Record<string, unknown>, referencePriceMicros = '100000000') => {
+              const doc = validDocument()
+              doc.strategyDecision.evidence.observation.protocol.equityPolicyHash = v60OrderFlowEquityPolicyHash
+              doc.deltaRisk[0]!.facts.state.referencePriceMicros = referencePriceMicros
+              if (featureFlags === undefined) delete doc.strategyDecision.featureFlags
+              else doc.strategyDecision.featureFlags = featureFlags
+              return doc
+            }
+
+            // LONG 3x with xenonObservedRanking=false and true both read true and pass 500bp final submit fence.
+            for (const observedRanking of [false, true]) {
+              const flags = formatRecordedEntryFeatureFlags(
+                resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: observedRanking }),
+              )
+              yield* setDocument(orderFlowDoc(flags, '100000000'))
+              expect(yield* readFlag()).toEqual({
+                dayStartEquityMicros: '100000000000',
+                peakEquityMicros: '100000000000',
+                dailyTradedNotionalMicros: '0',
+                committedXenonTripleRisk: true,
+                committedEntryReferencePriceMicros: '100000000',
+              })
+              let flowPosts = 0
+              const flowExit = yield* authorizeFinalBrokerSubmit(
+                authority,
+                intent,
+                Effect.sync(() => {
+                  flowPosts += 1
+                }),
+                deps,
+              ).pipe(Effect.exit)
+              expect(Exit.isSuccess(flowExit), `v60_order_flow LONG 3x observedRanking=${observedRanking}`).toBe(true)
+              expect(flowPosts).toBe(1)
+            }
+
+            // SHORT 1x and 3x EquityShortBracket must recover committed bid reference under v60_order_flow.
+            const shortIntent: Intent = {
+              ...intent,
+              clientOrderId: 'v60-flow-short-e2e',
+              side: OrderSide.Sell,
+              limitPriceMicros: '99500000',
+              notionalLimitMicros: '99500000',
+              protection: {
+                _tag: 'EquityShortBracket',
+                profitLimitPriceMicros: '95000000',
+                stopPriceMicros: '100500000',
+                stopLimitPriceMicros: '101000000',
+              },
+            }
+            const shortDeps: ExecutionProgramDependencies = {
+              ...deps,
+              brokerRead: submissionProjectionFixture({
+                account: Effect.succeed({ value: account, evidence: readEvidence }),
+                accountConfiguration: Effect.succeed({
+                  value: {
+                    schemaVersion: accountConfigurationObservationSchemaVersion,
+                    source: accountConfigurationObservationSource,
+                    requestHash: 'b'.repeat(64),
+                    fractionalTrading: true,
+                    noShorting: false,
+                    observedAt,
+                    normalizedResponseHash: 'c'.repeat(64),
+                  },
+                  evidence: readEvidence,
+                }),
+                assetBySymbol: (symbol) =>
+                  Effect.succeed({
+                    value: {
+                      ...brokerAssetFixture(symbol, observedAt),
+                      equityShort: { marginable: true, shortable: true, easyToBorrow: true },
+                    },
+                    evidence: readEvidence,
+                  }),
+                positions: Effect.succeed({ value: [heldPosition], evidence: readEvidence }),
+                orders: () => Effect.succeed({ value: heldOrders, evidence: readEvidence }),
+                orderById: () => Effect.die('unused'),
+                orderByClientId: () => Effect.die('unused'),
+                feeActivities: () => Effect.die('unused'),
+                fillActivities: () => Effect.die('unused'),
+                marketCalendar: () => Effect.die('unused'),
+              }),
+              intentStore: {
+                read: () =>
+                  Effect.succeed(
+                    Option.some({
+                      intent: { ...shortIntent, state: IntentState.IoStarted },
+                      decision: {
+                        schemaVersion: 'bayn.paper-risk-decision.v1',
+                        decisionId: '6'.repeat(64),
+                        inputHash: '7'.repeat(64),
+                        intentId,
+                        policyHash: v8PolicyHash,
+                        outcome: RiskOutcome.Approved,
+                        reasonCodes: [],
+                        decidedAt: observedAt,
+                        expiresAt: '2026-12-29T18:00:00.000Z',
+                      },
+                      stateVersion: 1,
+                      updatedAt: observedAt,
+                    }),
+                  ),
+              } as unknown as ExecutionProgramDependencies['intentStore'],
+            }
+            const regularEquityCloseAt = '2026-12-29T21:00:00.000Z'
+            const shortCases: readonly [string, Record<string, unknown> | undefined, boolean][] = [
+              ['SHORT 1x', undefined, false],
+              [
+                'SHORT 3x',
+                formatRecordedEntryFeatureFlags(
+                  resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true }),
+                ),
+                true,
+              ],
+            ]
+            for (const [label, flags, expectSuccess] of shortCases) {
+              yield* setDocument(orderFlowDoc(flags, '100000000'))
+              expect(yield* readFlag(), label).toEqual({
+                dayStartEquityMicros: '100000000000',
+                peakEquityMicros: '100000000000',
+                dailyTradedNotionalMicros: '0',
+                committedXenonTripleRisk: expectSuccess,
+                committedEntryReferencePriceMicros: '100000000',
+              })
+              let shortPosts = 0
+              const shortExit = yield* authorizeFinalBrokerSubmit(
+                authority,
+                shortIntent,
+                Effect.sync(() => {
+                  shortPosts += 1
+                }),
+                shortDeps,
+                undefined,
+                undefined,
+                regularEquityCloseAt,
+              ).pipe(Effect.exit)
+              if (expectSuccess) {
+                expect(Exit.isSuccess(shortExit), label).toBe(true)
+                expect(shortPosts).toBe(1)
+              } else {
+                expect(Exit.isFailure(shortExit), label).toBe(true)
+                if (Exit.isFailure(shortExit)) {
+                  expect(Cause.squash(shortExit.cause)).toMatchObject({
+                    _tag: 'ProjectedEntryRiskExceeded',
+                    budget: 'open',
+                  })
+                }
+                expect(shortPosts).toBe(0)
+              }
+            }
+
+            // Adverse checks: v59 hash on v60 or v59, unknown hash, and swapped deltaRisk order all fail closed.
+            const adverseFlowDocs: readonly [string, () => TestDecisionDocument][] = [
+              [
+                'v59 equityPolicyHash under v60',
+                () => {
+                  const doc = orderFlowDoc(
+                    formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })),
+                  )
+                  doc.strategyDecision.evidence.observation.protocol.equityPolicyHash = v59EquityPolicyHash
+                  return doc
+                },
+              ],
+              [
+                'v59 equityPolicyHash under v59',
+                () => {
+                  const doc = orderFlowDoc(
+                    formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })),
+                  )
+                  doc.strategyDecision.evidence.observation.protocol.schemaVersion = 'bayn.jev.protocol.v59'
+                  doc.strategyDecision.evidence.observation.protocol.equityPolicyHash = v59EquityPolicyHash
+                  return doc
+                },
+              ],
+              [
+                'unknown equityPolicyHash under v60',
+                () => {
+                  const doc = orderFlowDoc(
+                    formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })),
+                  )
+                  doc.strategyDecision.evidence.observation.protocol.equityPolicyHash = 'e'.repeat(64)
+                  return doc
+                },
+              ],
+              [
+                'swapped deltaRisk order under v60_order_flow',
+                () => {
+                  const doc = orderFlowDoc(
+                    formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })),
+                  )
+                  doc.orderedIntentIds.unshift('9'.repeat(64))
+                  doc.deltaRisk.unshift({
+                    evaluation: { decision: { intentId: '9'.repeat(64), outcome: RiskOutcome.Approved } },
+                    facts: { state: { referencePriceMicros: '50000000' } },
+                  })
+                  doc.deltaRisk.reverse()
+                  return doc
+                },
+              ],
+            ]
+            for (const [label, makeDoc] of adverseFlowDocs) {
+              yield* setDocument(makeDoc())
+              const ctx = yield* readFlag()
+              expect(ctx.committedXenonTripleRisk, label).toBe(false)
+              expect(ctx.committedEntryReferencePriceMicros, label).toBeUndefined()
+              let posts = 0
+              const exit = yield* authorizeFinalBrokerSubmit(
+                authority,
+                shortIntent,
+                Effect.sync(() => {
+                  posts += 1
+                }),
+                shortDeps,
+                undefined,
+                undefined,
+                regularEquityCloseAt,
+              ).pipe(Effect.exit)
+              expect(Exit.isFailure(exit), label).toBe(true)
+              if (Exit.isFailure(exit)) {
+                expect(Cause.squash(exit.cause)).toMatchObject({ _tag: 'EntryProtectionUnverified' })
+              }
+              expect(posts).toBe(0)
+            }
           }),
         )
       }),
