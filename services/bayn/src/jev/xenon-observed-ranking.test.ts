@@ -40,11 +40,17 @@ import {
 } from './xenon-observed.test-support'
 import {
   buildBatchResultForFixture,
+  makeScaleFixture,
   OBSERVED_OFF_FLAGS,
   OBSERVED_ON_FLAGS,
   OBSERVED_TRIPLE_RISK_FLAGS,
 } from './xenon-risk.test-support'
-import { xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
+import {
+  evaluateXenonPlanWithFullBasket,
+  observedRollingContinuationRejection,
+  xenonEntryOrdersWithFeatures,
+  xenonOrders,
+} from './xenon-signals'
 
 const { calendar, sessionDate, openAt: open, openMs, at } = xenonTestSession
 
@@ -1958,5 +1964,270 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       }
       expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(injected))).toBe(true)
     }
+  })
+
+  test('observed opening preserves valid low range (18bp -> CALM) and fails closed on corrupt range/volume history', () => {
+    const lowRangeFixture = makeObservedEntryFixture({
+      minute: 1,
+      retFor: (sym) => (sym === 'META' ? -15 : 20),
+    })
+    const lowRangeHistory = lowRangeFixture.observation.payload.xenonHistory!.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps: 18 }])),
+    }))
+    const lowRangeObs = { ...lowRangeFixture.owned.verified, xenonHistory: lowRangeHistory }
+    const lowOn = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(lowRangeObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(lowOn.length).toBeGreaterThan(0)
+    for (const ctx of lowOn) {
+      expect(ctx.atr10Bps).toBe(18)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(lowRangeObs, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.jevRequest.state.candidate.volatilityRegime).toBe('CALM')
+    }
+    const lowOff = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(lowRangeObs, { graceMinutes: 2, featureFlags: OBSERVED_OFF_FLAGS }),
+    )
+    expect(lowOff.length).toBeGreaterThan(0)
+    expect(lowOff[0]!.atr10Bps).toBe(240)
+
+    // Corrupt latest session rangeBps=0 on AAPL/AMD/QQQ and volume=0 on META must exclude corrupt range names and zero dvol10Usd.
+    const corruptHistory = lowRangeFixture.observation.payload.xenonHistory!.map((day, i) =>
+      i !== 9
+        ? day
+        : {
+            ...day,
+            symbols: Object.fromEntries(
+              Object.entries(day.symbols).map(([sym, stats]) => [
+                sym,
+                {
+                  ...stats,
+                  rangeBps: ['AAPL', 'AMD', 'QQQ'].includes(sym) ? 0 : 200,
+                  volume: sym === 'META' ? 0 : stats.volume,
+                },
+              ]),
+            ),
+          },
+    )
+    const corruptObs = { ...lowRangeFixture.owned.verified, xenonHistory: corruptHistory }
+    const corruptOn = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(corruptObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const syms = corruptOn.map((c) => c.order.symbol)
+    expect(syms).not.toContain('AAPL')
+    expect(syms).not.toContain('AMD')
+    expect(syms).not.toContain('QQQ')
+    expect(syms).toContain('IWM')
+    for (const ctx of corruptOn) {
+      expect(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0).toBe(true)
+      if (ctx.order.symbol === 'META') {
+        expect(ctx.dvol10Usd).toBe(0)
+        const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(corruptObs, ctx))
+        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+        expect(built.jevRequest.state.candidate.observedMarket?.sessionVsHistoricalDollarVolume).toBe('UNAVAILABLE')
+      }
+    }
+  })
+
+  test('proven fills never become phantom pending orders on corrupt history and P2 enforces >20bp floor while admitting CALM', () => {
+    const metaShort = {
+      symbol: 'META',
+      quantityAtoms: (-100n * quantityScale).toString(),
+      marketPriceMicros: '100200000',
+      stopPriceMicros: '101700000',
+      stopLimitPriceMicros: '101900000',
+      profitLimitPriceMicros: '97200000',
+    } as const
+    const nvdaLong = {
+      symbol: 'NVDA',
+      quantityAtoms: (100n * quantityScale).toString(),
+      marketPriceMicros: '100200000',
+      stopPriceMicros: '98700000',
+      stopLimitPriceMicros: '98500000',
+      profitLimitPriceMicros: '103200000',
+    } as const
+    const zeroLatestFor =
+      (predicate: (sym: string) => boolean) =>
+      (history: NonNullable<ReturnType<typeof makeScaleFixture>['observation']['payload']['xenonHistory']>) =>
+        history.map((day, idx) =>
+          idx !== history.length - 1
+            ? day
+            : {
+                ...day,
+                symbols: Object.fromEntries(
+                  Object.entries(day.symbols).map(([sym, stats]) => [
+                    sym,
+                    { ...stats, rangeBps: predicate(sym) ? 0 : 200 },
+                  ]),
+                ),
+              },
+        )
+
+    // 1. Proven already-filled F1 pair on all-corrupt range history preserves exact held lineage with zero pending orders.
+    const pairFixture = makeScaleFixture({
+      minute: 2,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      heldPositions: [metaShort, nvdaLong],
+      xenonFilledSymbols: ['META', 'NVDA'],
+    })
+    const pairObs = {
+      ...pairFixture.owned.verified,
+      xenonHistory: zeroLatestFor(() => true)(pairFixture.observation.payload.xenonHistory!),
+    }
+    const pairPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(pairObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(
+      pairPlan.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag)),
+    ).toEqual(['F1_MEGA_HEDGE:SHORT:META', 'F1_DIR_SEMI:LONG:NVDA'])
+    expect(pairPlan.orders).toEqual([])
+    expect(pairPlan.featureContexts).toEqual([])
+
+    // 2. Partial proven fill (META SHORT with corrupt range, healthy unpinned peers) keeps META pinned and never re-emits it as pending.
+    const partialFixture = makeScaleFixture({
+      minute: 2,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      heldPositions: [metaShort],
+      xenonFilledSymbols: ['META'],
+    })
+    const partialObs = {
+      ...partialFixture.owned.verified,
+      xenonHistory: zeroLatestFor((sym) => sym === 'META')(partialFixture.observation.payload.xenonHistory!),
+    }
+    const partialPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(partialObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(
+      partialPlan.fullOriginatingOrders.some(
+        (o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE' && o.side === 'SHORT' && o.symbol === 'META',
+      ),
+    ).toBe(true)
+    expect(partialPlan.orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).not.toContain('META')
+    expect(partialPlan.orders.length).toBeGreaterThan(0)
+    expect(partialPlan.featureContexts.map((c) => c.order.symbol)).not.toContain('META')
+    for (const ctx of partialPlan.featureContexts) {
+      expect(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0).toBe(true)
+    }
+
+    // 3. Lone held directional on all-corrupt history emits zero fresh/phantom orders and zero unpinned additions
+    // (compatible with #17892 preserving held lineage without creating new orphan exposure).
+    const loneFixture = makeScaleFixture({
+      minute: 2,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      heldPositions: [nvdaLong],
+      xenonFilledSymbols: ['NVDA'],
+    })
+    const loneObs = {
+      ...loneFixture.owned.verified,
+      xenonHistory: zeroLatestFor(() => true)(loneFixture.observation.payload.xenonHistory!),
+    }
+    const lonePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(loneObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(lonePlan.orders).toEqual([])
+    expect(lonePlan.featureContexts).toEqual([])
+    expect(
+      lonePlan.fullOriginatingOrders.every((o) => o.action === 'ENTER' && o.symbol === 'NVDA' && o.side === 'LONG'),
+    ).toBe(true)
+
+    // 3b. Unpinned opening with only megacaps corrupt or only directional names corrupt emits zero orphan orders.
+    const unpinnedFixture = makeScaleFixture({
+      minute: 1,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+    })
+    for (const corruptPred of [
+      (sym: string) => portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH',
+      (sym: string) => {
+        const cluster = portfolioRiskClusterForSymbol(sym)
+        return cluster === 'SEMICONDUCTORS' || cluster === 'BROAD_INDEX'
+      },
+    ]) {
+      const obs = {
+        ...unpinnedFixture.owned.verified,
+        xenonHistory: zeroLatestFor(corruptPred)(unpinnedFixture.observation.payload.xenonHistory!),
+      }
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(obs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(plan.fullOriginatingOrders).toEqual([])
+      expect(plan.orders).toEqual([])
+      expect(plan.featureContexts).toEqual([])
+    }
+
+    // 4. P2 plan, grace plan, and rolling continuation enforce >20bp floor (reject 0/15/18/20bp) and admit real CALM ranges (55.3bp -> CALM).
+    const withUniformRange = (
+      history: NonNullable<ReturnType<typeof makeScaleFixture>['observation']['payload']['xenonHistory']>,
+      rangeBps: number,
+    ) =>
+      history.map((day) => ({
+        ...day,
+        symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps }])),
+      }))
+    const p2PlanFixture = makeObservedEntryFixture({
+      minute: 60,
+      retFor: (sym) => (sym === 'AMD' || sym === 'QQQ' ? 20 : 15),
+    })
+    const p2GraceFixture = makeObservedEntryFixture({
+      minute: 61,
+      retFor: (sym) => (sym === 'AMD' || sym === 'QQQ' ? 20 : 15),
+    })
+    const graceInput = {
+      symbol: 'AMD',
+      side: 'LONG' as const,
+      protocol: p2GraceFixture.protocol,
+      manifest: p2GraceFixture.snapshot.manifest,
+      bars: p2GraceFixture.snapshot.bars,
+      latestQuotes: p2GraceFixture.snapshot.latestQuotes,
+      open: openMs,
+      minute: 61,
+      originatingMinute: 60,
+    }
+    for (const rejectedRange of [0, 15, 18, 20]) {
+      const rejectedHistory = withUniformRange(p2GraceFixture.observation.payload.xenonHistory!, rejectedRange)
+      expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: rejectedHistory })).toContain(
+        'volatility',
+      )
+      const rejectedPlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { ...p2PlanFixture.owned.verified, xenonHistory: rejectedHistory },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      )
+      expect(rejectedPlan.orders).toEqual([])
+      const rejectedGrace = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { ...p2GraceFixture.owned.verified, xenonHistory: rejectedHistory },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      )
+      expect(rejectedGrace.orders).toEqual([])
+    }
+    const realCalmHistory = withUniformRange(p2GraceFixture.observation.payload.xenonHistory!, 55.3)
+    const zeroHistory = zeroLatestFor((sym) => sym === 'AMD')(realCalmHistory)
+    expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: realCalmHistory })).toBeUndefined()
+    expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: zeroHistory })).toContain('volatility')
+    const calmP2PlanObs = { ...p2PlanFixture.owned.verified, xenonHistory: realCalmHistory }
+    const calmP2Plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(calmP2PlanObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(calmP2Plan.orders.length).toBeGreaterThan(0)
+    for (const ctx of calmP2Plan.featureContexts) {
+      expect(ctx.atr10Bps).toBe(55.3)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(calmP2PlanObs, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.jevRequest.state.candidate.volatilityRegime).toBe('CALM')
+    }
+    const calmP2Grace = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        { ...p2GraceFixture.owned.verified, xenonHistory: realCalmHistory },
+        { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    expect(calmP2Grace.orders.length).toBeGreaterThan(0)
   })
 })
