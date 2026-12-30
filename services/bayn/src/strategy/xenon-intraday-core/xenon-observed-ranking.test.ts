@@ -10,6 +10,7 @@ import {
 } from './policy'
 import {
   computeObservedAtr10Bps,
+  computeObservedRemainingRangeFraction,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
   selectObservedP2Candidates,
@@ -50,6 +51,9 @@ const makeStats = (overrides?: Partial<XenonObservedBarWindowStats>): XenonObser
   windowVwap: 100,
   windowDollarVolumeUsd: 2_000_000,
   pathEfficiency: 0.8,
+  sessionOpen: 100,
+  sessionHigh: 101.5,
+  sessionLow: 98.5,
   ...overrides,
 })
 
@@ -90,6 +94,9 @@ const baseScenario = (options?: {
       windowVwap: px * (1 - dir * 0.001),
       windowDollarVolumeUsd: 2_000_000,
       pathEfficiency: 0.75,
+      sessionOpen: 100,
+      sessionHigh: Math.max(100, px),
+      sessionLow: Math.min(100, px),
     })
   })
   const atr = symbols.map(() => options?.atrBps ?? 200)
@@ -341,7 +348,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
     })
     expect(selection.coreLegs.map((c) => [c.sym, c.cluster])).toEqual([
-      ['NVDA', 'SEMICONDUCTORS'],
+      ['AVGO', 'SEMICONDUCTORS'],
       ['TSLA', 'MEGACAP_TECH'],
     ])
     expect(selection.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
@@ -658,7 +665,14 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         NVDA: makeStats({ retRecentBps: 10, windowVwap: 100.7, pathEfficiency: Number.NaN }),
         AVGO: makeStats({ retRecentBps: 10, windowVwap: 100.6, pathEfficiency: Number.POSITIVE_INFINITY }),
         // Tiny float overshoot 1 + 1e-12 clips cleanly to 1
-        MSFT: makeStats({ retRecentBps: 10, windowVwap: 100.6, pathEfficiency: 1 + 1e-12 }),
+        MSFT: makeStats({
+          retRecentBps: 10,
+          windowVwap: 100.6,
+          pathEfficiency: 1 + 1e-12,
+          sessionOpen: 100,
+          sessionHigh: 100.7,
+          sessionLow: 100,
+        }),
       },
     })
     const badAtr = [...scenario.atr]
@@ -1263,6 +1277,9 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
     windowVwap: 100.1,
     windowDollarVolumeUsd: 1_000_000,
     pathEfficiency: 0.7,
+    sessionOpen: 100,
+    sessionHigh: 100.6,
+    sessionLow: 99.8,
   }
 
   test('computeObservedAtr10Bps matches planner observed ATR rules', () => {
@@ -1365,7 +1382,13 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 23.85,
         endClose: 24,
         quote: exactSpreadQuote,
-        windowStats: { ...validStats, windowVwap: 24 },
+        windowStats: {
+          ...validStats,
+          windowVwap: 24,
+          sessionOpen: 24,
+          sessionHigh: 24.05,
+          sessionLow: 23.8,
+        },
         atrBps: 180,
       }),
     ).toBeUndefined()
@@ -1384,7 +1407,13 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 23.8,
         endClose: 24,
         quote: overSpreadQuote,
-        windowStats: { ...validStats, windowVwap: 24 },
+        windowStats: {
+          ...validStats,
+          windowVwap: 24,
+          sessionOpen: 24,
+          sessionHigh: 24.05,
+          sessionLow: 23.8,
+        },
         atrBps: 180,
       }),
     ).toContain('spread')
@@ -1447,5 +1476,254 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 180,
       }),
     ).toContain('VWAP')
+  })
+})
+
+describe('remaining normal session range weighting', () => {
+  test('computeObservedRemainingRangeFraction enforces exact side-conditional bounds and fails closed', () => {
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 101.95,
+        side: 1,
+        sessionOpen: 100,
+        sessionHigh: 102,
+        sessionLow: 100,
+        atrBps: 200,
+      }),
+    ).toBeCloseTo(0.025, 10)
+
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 101.7,
+        side: -1,
+        sessionOpen: 100,
+        sessionHigh: 102.2,
+        sessionLow: 100,
+        atrBps: 200,
+      }),
+    ).toBeCloseTo(0.75, 10)
+
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 102,
+        side: 1,
+        sessionOpen: 100,
+        sessionHigh: 102,
+        sessionLow: 100,
+        atrBps: 200,
+      }),
+    ).toBe(0)
+
+    // 50bp volatility floor applies when atrBps < 50.
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 100.25,
+        side: 1,
+        sessionOpen: 100,
+        sessionHigh: 100.25,
+        sessionLow: 100,
+        atrBps: 30,
+      }),
+    ).toBeCloseTo(0.5, 10)
+
+    // Invalid bounds fail closed to null.
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 99.9,
+        side: 1,
+        sessionOpen: 100,
+        sessionHigh: 102,
+        sessionLow: 100,
+        atrBps: 200,
+      }),
+    ).toBeNull()
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 102.1,
+        side: -1,
+        sessionOpen: 100,
+        sessionHigh: 102,
+        sessionLow: 100,
+        atrBps: 200,
+      }),
+    ).toBeNull()
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 101,
+        side: 1,
+        sessionOpen: 0,
+        sessionHigh: 102,
+        sessionLow: 100,
+        atrBps: 200,
+      }),
+    ).toBeNull()
+    expect(
+      computeObservedRemainingRangeFraction({
+        price: 101,
+        side: 1,
+        sessionOpen: 100,
+        sessionHigh: 102,
+        sessionLow: 100,
+        atrBps: 0,
+      }),
+    ).toBeNull()
+  })
+
+  test('fresher same-cluster candidate outranks exhausted leader for both LONG and SHORT', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 15,
+        atrBps: 200,
+        ret30Bps: {
+          QQQ: dir * 30,
+          NVDA: dir * 110, // huge 30m return, but already moved 195bp from session extreme (2.5% left)
+          AMD: dir * 70, // smaller 30m return, only moved 70bp from session extreme (65% left)
+          MSFT: dir * 60,
+        },
+        stats: {
+          NVDA: makeStats({
+            retRecentBps: dir * 15,
+            windowVwap: dir > 0 ? 100.9 : 99.1,
+            pathEfficiency: 0.75,
+            sessionOpen: 100,
+            sessionHigh: dir > 0 ? 101.1 : 101.05,
+            sessionLow: dir > 0 ? 99.15 : 98.9,
+          }),
+          AMD: makeStats({
+            retRecentBps: dir * 15,
+            windowVwap: dir > 0 ? 100.5 : 99.5,
+            pathEfficiency: 0.75,
+            sessionOpen: 100,
+            sessionHigh: dir > 0 ? 100.7 : 100,
+            sessionLow: dir > 0 ? 100 : 99.3,
+          }),
+          MSFT: makeStats({
+            retRecentBps: dir * 15,
+            windowVwap: dir > 0 ? 100.4 : 99.6,
+            pathEfficiency: 0.75,
+            sessionOpen: 100,
+            sessionHigh: dir > 0 ? 100.6 : 100,
+            sessionLow: dir > 0 ? 100 : 99.4,
+          }),
+          QQQ: makeStats({
+            retRecentBps: dir * 10,
+            windowVwap: dir > 0 ? 100.2 : 99.8,
+            pathEfficiency: 0.75,
+            sessionOpen: 100,
+            sessionHigh: dir > 0 ? 100.3 : 100,
+            sessionLow: dir > 0 ? 100 : 99.7,
+          }),
+        },
+      })
+      const sel = selectObservedP2Candidates({
+        policy,
+        symbols,
+        cm: s.cm,
+        c150: s.c150,
+        valM: s.valM,
+        val150: s.val150,
+        atr: s.atr,
+        dvol: s.dvol,
+        observed: { quotes: s.quotes, windowStats: s.windowStats },
+      })
+      expect(sel.side).toBe(dir)
+      expect(sel.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+    }
+  })
+
+  test('excludes fully exhausted candidates causing rotation or clean abstention', () => {
+    const rotated = baseScenario({
+      defaultRet30Bps: 10,
+      atrBps: 200,
+      ret30Bps: { QQQ: 30, NVDA: 100, AMD: 60 },
+      stats: {
+        NVDA: makeStats({
+          retRecentBps: 15,
+          windowVwap: 100.8,
+          pathEfficiency: 0.8,
+          sessionOpen: 100,
+          sessionHigh: 101.0,
+          sessionLow: 99.0, // 200bp excursion == 200bp ATR -> remaining 0
+        }),
+        AMD: makeStats({
+          retRecentBps: 15,
+          windowVwap: 100.4,
+          pathEfficiency: 0.8,
+          sessionOpen: 100,
+          sessionHigh: 100.6,
+          sessionLow: 100.0,
+        }),
+      },
+    })
+    const rotatedSel = selectObservedP2Candidates({
+      ...rotated,
+      policy,
+      symbols,
+      observed: { quotes: rotated.quotes, windowStats: rotated.windowStats },
+    })
+    expect(rotatedSel.coreLegs.map((c) => c.sym)).toEqual(['AMD'])
+
+    // All candidates exhausted -> natural abstention (zero orders)
+    const allExhausted = baseScenario({
+      defaultRet30Bps: 30,
+      atrBps: 200,
+      stats: Object.fromEntries(
+        symbols.map((meta) => [
+          meta.symbol,
+          makeStats({
+            retRecentBps: 10,
+            windowVwap: 100.2,
+            pathEfficiency: 0.75,
+            sessionOpen: 100,
+            sessionHigh: 100.3,
+            sessionLow: 98.2, // 210bp excursion > 200bp ATR
+          }),
+        ]),
+      ),
+    })
+    const emptySel = selectObservedP2Candidates({
+      ...allExhausted,
+      policy,
+      symbols,
+      observed: { quotes: allExhausted.quotes, windowStats: allExhausted.windowStats },
+    })
+    expect(emptySel.coreLegs).toEqual([])
+    expect(emptySel.etfLegs).toEqual([])
+  })
+
+  test('observedP2ContinuationRejection rejects exhausted grace move and inconsistent session bounds', () => {
+    const baseStats: XenonObservedBarWindowStats = {
+      retRecentBps: 5,
+      windowVwap: 101.0,
+      windowDollarVolumeUsd: 1_000_000,
+      pathEfficiency: 0.7,
+      sessionOpen: 100,
+      sessionHigh: 101.2,
+      sessionLow: 99.2,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100.5,
+        endClose: 101.2,
+        quote: makeQuote(101.2, 2, 10_000, 10_000),
+        windowStats: baseStats,
+        atrBps: 200, // 200bp excursion == 200bp ATR -> exhausted
+      }),
+    ).toContain('range')
+
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100.5,
+        endClose: 101.2,
+        quote: makeQuote(101.2, 2, 10_000, 10_000),
+        windowStats: { ...baseStats, sessionHigh: 101.1 }, // inconsistent: endClose > sessionHigh
+        atrBps: 200,
+      }),
+    ).toContain('window')
   })
 })

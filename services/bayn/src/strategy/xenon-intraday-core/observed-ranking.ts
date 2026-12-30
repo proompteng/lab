@@ -33,6 +33,9 @@ export interface XenonObservedBarWindowStats {
   readonly windowVwap: number | null
   readonly windowDollarVolumeUsd: number
   readonly pathEfficiency: number | null
+  readonly sessionOpen: number
+  readonly sessionHigh: number
+  readonly sessionLow: number
 }
 
 export interface XenonObservedP2Input {
@@ -53,6 +56,9 @@ interface ObservedOpportunity extends ObservedLeg {
   readonly dvolUsd: number
   readonly windowDollarVolumeUsd: number
   readonly pathEfficiency: number
+  readonly sessionOpen: number
+  readonly sessionHigh: number
+  readonly sessionLow: number
   readonly spreadBps: number
   readonly sideTobUsd: number
 }
@@ -111,7 +117,51 @@ const isValidObservedWindowStats = (
   ) {
     return false
   }
+  if (
+    !Number.isFinite(stats.sessionOpen) ||
+    stats.sessionOpen <= 0 ||
+    !Number.isFinite(stats.sessionHigh) ||
+    stats.sessionHigh <= 0 ||
+    !Number.isFinite(stats.sessionLow) ||
+    stats.sessionLow <= 0 ||
+    stats.sessionLow > stats.sessionHigh
+  ) {
+    return false
+  }
   return true
+}
+
+export const computeObservedRemainingRangeFraction = (input: {
+  readonly price: number
+  readonly side: 1 | -1
+  readonly sessionOpen: number
+  readonly sessionHigh: number
+  readonly sessionLow: number
+  readonly atrBps: number
+}): number | null => {
+  const { price, side, sessionOpen, sessionHigh, sessionLow, atrBps } = input
+  if (
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    !Number.isFinite(sessionOpen) ||
+    sessionOpen <= 0 ||
+    !Number.isFinite(sessionHigh) ||
+    sessionHigh <= 0 ||
+    !Number.isFinite(sessionLow) ||
+    sessionLow <= 0 ||
+    sessionLow > sessionHigh ||
+    price < sessionLow ||
+    price > sessionHigh ||
+    !Number.isFinite(atrBps) ||
+    atrBps <= 0
+  ) {
+    return null
+  }
+  const volBps = Math.max(atrBps, 50)
+  const excursionBps =
+    side > 0 ? ((price - sessionLow) / sessionOpen) * 10_000 : ((sessionHigh - price) / sessionOpen) * 10_000
+  if (!Number.isFinite(excursionBps)) return null
+  return Math.max(0, 1 - excursionBps / volBps)
 }
 
 export const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefined): quote is XenonObservedQuote => {
@@ -248,6 +298,20 @@ export const observedP2ContinuationRejection = (input: {
   if (!isValidObservedWindowStats(windowStats)) {
     return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
   }
+  const remainingRangeFraction = computeObservedRemainingRangeFraction({
+    price: endClose,
+    side: sideSign,
+    sessionOpen: windowStats.sessionOpen,
+    sessionHigh: windowStats.sessionHigh,
+    sessionLow: windowStats.sessionLow,
+    atrBps,
+  })
+  if (remainingRangeFraction === null) {
+    return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
+  }
+  if (remainingRangeFraction <= 0) {
+    return `Xenon target ${symbol} exhausted its prior normal session range during grace`
+  }
   const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
   if (windowStats.retRecentBps !== null && sideSign * windowStats.retRecentBps < -reversalLimit) {
     return `Xenon target ${symbol} exhibits adverse recent reversal during grace`
@@ -347,6 +411,7 @@ export const selectObservedP2Candidates = (input: {
     if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
     if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
       continue
+    if (px < stats.sessionLow || px > stats.sessionHigh) continue
     // A flat ETF can veto the basket. Prefer its LONG side when usable; otherwise its
     // evidence depends on confirming SHORT eligibility just like a falling benchmark.
     const eligible = (side: XenonOrderSide) =>
@@ -362,6 +427,9 @@ export const selectObservedP2Candidates = (input: {
       dvolUsd: dv !== undefined && Number.isFinite(dv) && dv > 0 ? dv : 0,
       windowDollarVolumeUsd: stats.windowDollarVolumeUsd,
       pathEfficiency: stats.pathEfficiency,
+      sessionOpen: stats.sessionOpen,
+      sessionHigh: stats.sessionHigh,
+      sessionLow: stats.sessionLow,
       spreadBps: quote.spreadBps,
       sideTobUsd: long ? quote.askNotionalUsd : quote.bidNotionalUsd,
     }
@@ -397,7 +465,20 @@ export const selectObservedP2Candidates = (input: {
 
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const logDenom = Math.log1p(config.liqRefMultiple)
-  for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+  for (const {
+    si,
+    sym,
+    cluster,
+    px,
+    retBps,
+    atrBps,
+    pathEfficiency,
+    sessionOpen,
+    sessionHigh,
+    sessionLow,
+    spreadBps,
+    sideTobUsd,
+  } of opportunities) {
     const netRet30Bps = side * retBps - 2 * spreadBps
     if (netRet30Bps < config.minNetSignalBps) continue
     const volBps = Math.max(atrBps, 50)
@@ -407,9 +488,19 @@ export const selectObservedP2Candidates = (input: {
     const etf = cluster === 'BROAD_INDEX'
     const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
     if (relativeStrength < 0) continue
+    const remainingRangeFraction = computeObservedRemainingRangeFraction({
+      price: px,
+      side,
+      sessionOpen,
+      sessionHigh,
+      sessionLow,
+      atrBps,
+    })
+    if (remainingRangeFraction === null || remainingRangeFraction <= 0) continue
     const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
     const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
-    const score = (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * effFactor * liqFactor
+    const score =
+      (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * remainingRangeFraction * effFactor * liqFactor
     if (!Number.isFinite(score) || score <= 0) continue
 
     if (side < 0 && !etf && !pinnedClusters.has(cluster)) shortEligibilitySymbols.push(sym)

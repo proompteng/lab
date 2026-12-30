@@ -334,14 +334,19 @@ const extractObservedWindowStats = (
   startMinute: number,
   endMinute: number,
 ): XenonObservedBarWindowStats | null => {
-  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || endMinute < startMinute) return null
+  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || startMinute < 0 || endMinute < startMinute) {
+    return null
+  }
   const volumeStartMinute = endMinute > startMinute ? startMinute + 1 : startMinute
   let dollarVolumeUsd = 0
   let vwapDollarVolumeUsd = 0
   let totalVolume = 0
   let vwapComplete = true
+  let sessionOpen: number | null = null
+  let sessionHigh = Number.NEGATIVE_INFINITY
+  let sessionLow = Number.POSITIVE_INFINITY
   const closesInWindow: number[] = []
-  for (let t = startMinute; t <= endMinute; t++) {
+  for (let t = 0; t <= endMinute; t++) {
     const bar = byMinute.get(t)
     if (bar === undefined) continue
     if (
@@ -383,6 +388,12 @@ const extractObservedWindowStats = (
       if (t === startMinute || t === endMinute) return null
       continue
     }
+    if (sessionOpen === null) sessionOpen = bar.open
+    const barHigh = bar.high ?? Math.max(bar.open, bar.close)
+    const barLow = bar.low ?? Math.min(bar.open, bar.close)
+    if (barHigh > sessionHigh) sessionHigh = barHigh
+    if (barLow < sessionLow) sessionLow = barLow
+    if (t < startMinute) continue
     if (t >= volumeStartMinute) {
       totalVolume += bar.volume
       if (bar.vwap !== undefined && bar.vwap !== null) {
@@ -397,6 +408,18 @@ const extractObservedWindowStats = (
       }
     }
     closesInWindow.push(bar.close)
+  }
+  if (
+    sessionOpen === null ||
+    !Number.isFinite(sessionOpen) ||
+    sessionOpen <= 0 ||
+    !Number.isFinite(sessionHigh) ||
+    sessionHigh <= 0 ||
+    !Number.isFinite(sessionLow) ||
+    sessionLow <= 0 ||
+    sessionLow > sessionHigh
+  ) {
+    return null
   }
   let retRecentBps: number | null = null
   if (endMinute - 5 >= startMinute) {
@@ -435,6 +458,9 @@ const extractObservedWindowStats = (
     windowVwap: windowVwap !== null && Number.isFinite(windowVwap) && windowVwap > 0 ? windowVwap : null,
     windowDollarVolumeUsd: dollarVolumeUsd,
     pathEfficiency,
+    sessionOpen,
+    sessionHigh,
+    sessionLow,
   }
 }
 
