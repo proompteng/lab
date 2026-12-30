@@ -452,7 +452,10 @@ const readProjectedAdvance = (
   statusStore: ExecutionControllerStatusStoreShape,
   planHash: string,
 ): Effect.Effect<ExecutionAdvanceStepResult | null, TransientExecutionFailure> =>
-  statusStore.read(command.controllerKey).pipe(
+  (statusStore.readForAdvance !== undefined
+    ? statusStore.readForAdvance(command.controllerKey, command.epoch, command.sequence)
+    : statusStore.read(command.controllerKey)
+  ).pipe(
     Effect.mapError(projectionFailure),
     Effect.flatMap((status) => Effect.fromResult(replayProjectedAdvance(command, status, planHash))),
   )

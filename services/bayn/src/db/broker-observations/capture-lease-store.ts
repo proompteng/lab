@@ -9,7 +9,7 @@ export const protectionReleaseDispatchGraceMs = 2_000
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import {
-  decodeObservedBrokerSnapshot,
+  decodeObservedBrokerSnapshotEffect,
   observationUnavailable,
   observedBrokerState,
   requireSettledCashFees,
@@ -23,7 +23,8 @@ import type { ProtectionReadAllowance } from '../../broker/alpaca/poll-budget'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import { IntentState } from '../../execution/contracts'
 import { acquireExecutionWriterFence } from '../../execution/writer-fence'
-import { canonicalJsonWithHashV1Result } from '../../hash'
+import { yieldToEventLoop } from '../../event-loop-yield'
+import { canonicalJsonWithHashV1Effect } from '../../hash'
 import { UtcInstantSchema, strictParseOptions } from '../../schemas'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant } from '../../time'
@@ -461,7 +462,7 @@ export const makeCaptureLeaseStore = (
   ) =>
     runBrokerObservationStore(
       Effect.gen(function* () {
-        const decoded = decodeObservedBrokerSnapshot(value)
+        const decoded = yield* decodeObservedBrokerSnapshotEffect(value)
         if (Result.isFailure(decoded))
           return yield* observationUnavailable(
             'Broker observation cannot be published because decoding failed',
@@ -470,15 +471,18 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const { body: snapshotJson, hash: snapshotHash } = yield* Effect.fromResult(
-          canonicalJsonWithHashV1Result(value),
-        )
+        const {
+          body: snapshotJson,
+          hash: snapshotHash,
+          byteLength: snapshotBytes,
+        } = yield* canonicalJsonWithHashV1Effect(value)
+        if (snapshotBytes >= 65_536) yield* yieldToEventLoop
         const state = { snapshotHash, state: observedBrokerState(value) }
-        const { body: stateJson, hash: stateHash } = yield* Effect.fromResult(canonicalJsonWithHashV1Result(state))
+        const { body: stateJson, hash: stateHash, byteLength: stateBytes } = yield* canonicalJsonWithHashV1Effect(state)
         const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
         yield* Effect.annotateCurrentSpan({
-          'bayn.broker.snapshot_bytes': Buffer.byteLength(snapshotJson),
-          'bayn.broker.state_bytes': Buffer.byteLength(stateJson),
+          'bayn.broker.snapshot_bytes': snapshotBytes,
+          'bayn.broker.state_bytes': stateBytes,
         })
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))

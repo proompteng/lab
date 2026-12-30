@@ -2,16 +2,28 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { Effect, Exit, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 
 import { marketCalendarSchemaVersion, marketCalendarSource } from '../broker/alpaca/model'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { OrderSide } from '../execution/contracts'
 import { ExecutionControllerOutcome, ExecutionControllerStatusStore } from '../execution/controller-status'
 import { decideExecutionControllerDeactivation, type ExecutionControllerState } from '../execution/controller'
 import { projectExecutionControllerState } from '../composition/native-execution-runtime'
+import { decideJevPositionHold } from '../jev/hold'
+import { nativeJevFixture } from '../jev/native.test-support'
+import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
+import { jevPricingQuery } from '../jev/runtime'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { persistIntradayRecordRows } from '../market-data/intraday/verification'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { isProtectedEntryTarget } from '../strategy/runtime-decision'
 import { readSystemControllerPasses } from '../system-assessment/capture-queries'
+import { persistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { config as fixtureConfig } from '../testing/runtime-fixtures'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { ExecutionControllerStatusStoreLive } from './execution-controller-status-postgres'
 import { PostgresClientLive } from './postgres-client'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
@@ -577,5 +589,200 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         outcome: 'RECOVERED',
       },
     })
+  })
+
+  test('deduplicates unchanged positionHold orders via verified references, supports readForAdvance, and rejects forged refs', async () => {
+    const entryDoc = await Effect.runPromise(persistenceDocumentFixture)
+    const entryStrategy = entryDoc.strategyDecision
+    if (!isProtectedEntryTarget(entryStrategy)) throw new Error('Expected protected entry target')
+    const symbol = entryStrategy.selectedSymbols[0]!
+    const plan = entryStrategy.exitPolicy.plans[symbol]!
+    const accountId = entryDoc.bindings.accountId
+    const entryObservedAt = entryStrategy.evidence.observation.observedAt
+    const holdObservedAt = new Date(Date.parse(entryObservedAt) + 60_000).toISOString()
+    const managed = nativeJevFixture(JevPurpose.Manage, holdObservedAt, accountId)
+    if (managed.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const entryPrice =
+      'maximumEntryPriceMicros' in plan.levels
+        ? BigInt(plan.levels.maximumEntryPriceMicros)
+        : BigInt(plan.levels.minimumEntryPriceMicros)
+    const safePrice = (BigInt(plan.levels.stopPriceMicros) + BigInt(plan.levels.profitLimitPriceMicros)) / 2n
+    const previous = managed.portfolio.brokerState
+    const state = {
+      ...previous,
+      positions: previous.positions.map((p) => ({
+        ...p,
+        symbol,
+        quantityAtoms: '5000000000',
+        averageEntryPriceMicros: entryPrice.toString(),
+        costBasisMicros: (entryPrice * 5n).toString(),
+        marketPriceMicros: safePrice.toString(),
+        marketValueMicros: (safePrice * 5n).toString(),
+        unrealizedPnlMicros: ((safePrice - entryPrice) * 5n).toString(),
+      })),
+      orders: previous.orders.map((o) => ({ ...o, symbol, side: OrderSide.Buy })),
+    }
+    const stateHash = Result.getOrThrow(reconciledStateHash(state))
+    const portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...managed.portfolio,
+        entryDecisionHash: entryDoc.contentHash,
+        exitPolicy: entryStrategy.exitPolicy,
+        entryFills: managed.portfolio.entryFills.map((f) => ({
+          ...f,
+          symbol,
+          side: OrderSide.Buy,
+          priceAtoms: (entryPrice * 1000n).toString(),
+          occurredAt: entryObservedAt,
+        })),
+        brokerState: {
+          ...state,
+          reconciliation: { ...previous.reconciliation, expectedHash: stateHash, observedHash: stateHash },
+        },
+      }),
+    )
+    const query = Result.getOrThrow(
+      jevPricingQuery(
+        managed.draft,
+        managed.protocol,
+        managed.snapshot.manifest.calendar,
+        holdObservedAt,
+        [symbol],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    )
+    const raw = makeIntradayMomentumTestSnapshot(managed.protocol, { ...query, archiveWatermarks: [] })
+    const bid = Number(safePrice) / 1e6
+    const snapshot = streamingFixtureFromRaw(
+      { ...raw, quotes: raw.quotes.map((q) => ({ ...q, bidPrice: bid, askPrice: bid + 0.01 })) },
+      query,
+    ).snapshot
+    const hold = Result.getOrThrow(
+      decideJevPositionHold({
+        cycleId: entryDoc.bindings.cycleId,
+        sessionDate: managed.snapshot.manifest.sessionDate,
+        protocol: managed.protocol,
+        portfolio,
+        observedAt: holdObservedAt,
+        authorityGenerationHash: entryDoc.bindings.authorityGenerationHash,
+        source: { manifest: snapshot.manifest, rows: Result.getOrThrow(persistIntradayRecordRows(snapshot)) },
+      }),
+    )
+    const makeCompletion = (seq: number, receiptChar: string, cloneHold = false) => ({
+      schemaVersion: 1 as const,
+      controllerKey: 'primary',
+      planHash: 'f'.repeat(64),
+      active: true,
+      epoch: 1,
+      nextSequence: seq + 1,
+      lastSequence: seq,
+      lastOutcome: ExecutionControllerOutcome.Waiting,
+      lastReceiptHash: receiptChar.repeat(64),
+      completedAt: new Date(Date.parse(holdObservedAt) + seq * 1_000).toISOString(),
+      nextDueAt: new Date(Date.parse(holdObservedAt) + (seq + 10) * 1_000).toISOString(),
+      lastPass: {
+        result: 'SUCCESS' as const,
+        outcome: 'RECOVERED' as const,
+        recoveryAction: 'WAITING' as const,
+        waitReason: 'JEV_POSITION_HELD' as const,
+        observedAt: new Date(Date.parse(holdObservedAt) + seq * 1_000).toISOString(),
+        positionHold: cloneHold ? structuredClone(hold) : hold,
+      },
+    })
+
+    const first = makeCompletion(1, 'a')
+    const second = makeCompletion(2, 'b')
+    const thirdCloned = makeCompletion(3, 'c', true)
+
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* ExecutionControllerStatusStore
+
+        // 1st projection stores inline orders and warms the per-controller orders reference cache.
+        expect((yield* store.project(first))._tag).toBe('Applied')
+        const [afterFirst] = yield* sql<{ has_inline: boolean; source_id: string | null }>`
+          SELECT
+            last_pass #> '{positionHold,evidence,portfolio,brokerState,orders}' IS NOT NULL AS has_inline,
+            last_pass_orders_source_id::text AS source_id
+          FROM execution_controller_status WHERE controller_key = 'primary'
+        `
+        expect(afterFirst).toEqual({ has_inline: true, source_id: null })
+
+        // 2nd projection (same orders reference) and 3rd (deep-cloned identical orders) both take the orders_ref fast path.
+        expect((yield* store.project(second))._tag).toBe('Applied')
+        const [afterSecond] = yield* sql<{ has_inline: boolean; source_id: string | null }>`
+          SELECT
+            last_pass #> '{positionHold,evidence,portfolio,brokerState,orders}' IS NOT NULL AS has_inline,
+            last_pass_orders_source_id::text AS source_id
+          FROM execution_controller_status WHERE controller_key = 'primary'
+        `
+        expect(afterSecond?.has_inline).toBe(false)
+        expect(afterSecond?.source_id).not.toBeNull()
+
+        expect((yield* store.project(thirdCloned))._tag).toBe('Applied')
+        expect(yield* store.read('primary')).toEqual(thirdCloned)
+        expect((yield* store.project(thirdCloned))._tag).toBe('Replayed')
+
+        // readForAdvance omits lastPass on a fresh advance and reconstructs full lastPass on an exact replay.
+        const freshAdvance = yield* store.readForAdvance!('primary', 1, 4)
+        expect(freshAdvance).not.toBeNull()
+        expect(freshAdvance).not.toHaveProperty('lastPass')
+        const exactReplay = yield* store.readForAdvance!('primary', 1, 3)
+        expect(exactReplay).toEqual(thirdCloned)
+
+        // All 3 retained observations replay byte-identically and only 1 source row retains inline orders.
+        const [obsStats] = yield* sql<{ total: number; reused: number; replayed_orders: number }>`
+          SELECT
+            count(*)::int AS total,
+            count(orders_source_id)::int AS reused,
+            count(*) FILTER (
+              WHERE replay_controller_status(o) #> '{last_pass,positionHold,evidence,portfolio,brokerState,orders}'
+                = ${sql.json(hold.evidence.portfolio.brokerState.orders)}
+            )::int AS replayed_orders
+          FROM execution_controller_observations o
+          WHERE controller_key = 'primary'
+        `
+        expect(obsStats).toEqual({ total: 3, reused: 2, replayed_orders: 3 })
+
+        // Forged, cross-controller, inline+ref, and direct observation ref inserts are all rejected by PostgreSQL.
+        const [sourceMeta] = yield* sql<{ observation_id: string; sha_hex: string }>`
+          SELECT observation_id::text, encode(orders_sha256, 'hex') AS sha_hex
+          FROM execution_controller_observations
+          WHERE controller_key = 'primary' AND orders_source_id IS NULL
+        `
+        for (const invalid of [
+          sql`INSERT INTO execution_controller_status (
+            controller_key, plan_hash, active, epoch, next_sequence, last_sequence, last_outcome,
+            last_receipt_hash, completed_at, last_pass, last_pass_orders_sha256, last_pass_orders_source_id
+          ) VALUES (
+            'other', ${'f'.repeat(64)}, true, 1, 2, 1, 'Waiting', ${'d'.repeat(64)},
+            '2026-08-13T17:00:00.000Z', '{"positionHold":{"evidence":{"portfolio":{"brokerState":{}}}}}'::jsonb,
+            decode(${sourceMeta!.sha_hex}, 'hex'), ${sourceMeta!.observation_id}::bigint
+          )`,
+          sql`INSERT INTO execution_controller_status (
+            controller_key, plan_hash, active, epoch, next_sequence, last_sequence, last_outcome,
+            last_receipt_hash, completed_at, last_pass, last_pass_orders_sha256, last_pass_orders_source_id
+          ) VALUES (
+            'bad-ref', ${'f'.repeat(64)}, true, 1, 2, 1, 'Waiting', ${'d'.repeat(64)},
+            '2026-08-13T17:00:00.000Z', '{"positionHold":{"evidence":{"portfolio":{"brokerState":{}}}}}'::jsonb,
+            decode(${'0'.repeat(64)}, 'hex'), 999999::bigint
+          )`,
+          sql`INSERT INTO execution_controller_observations (
+            controller_key, status, orders_sha256, orders_source_id
+          ) VALUES (
+            'primary', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{}}}}}}'::jsonb,
+            decode(${sourceMeta!.sha_hex}, 'hex'), ${sourceMeta!.observation_id}::bigint
+          )`,
+        ]) {
+          expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)
+        }
+
+        // Database reset while reusing the same store instance invalidates the cached source ID and falls back cleanly.
+        yield* resetDatabase
+        expect((yield* store.project(first))._tag).toBe('Applied')
+        expect(yield* store.read('primary')).toEqual(first)
+      }),
+    )
   })
 })

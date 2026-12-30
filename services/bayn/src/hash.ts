@@ -1,8 +1,9 @@
 import { createHash, hash } from 'node:crypto'
 import { types } from 'node:util'
 
-import { Result } from 'effect'
+import { Effect, Result } from 'effect'
 
+import { yieldToEventLoop } from './event-loop-yield'
 import { isFrozenEvidence } from './immutable-evidence'
 import {
   hasOnlyInternalNonEnumerableDataSymbols,
@@ -25,6 +26,9 @@ const LARGE_BYTES_DIRECT_THRESHOLD = 32_768
 const FROZEN_ARRAY_CACHE_MIN_LENGTH = 16
 const FROZEN_ARRAY_CACHE_MIN_BYTES = 1024
 const KEY_SHAPE_CACHE_SIZE = 8
+const ASYNC_ARRAY_YIELD_CHUNK = 256
+const ASYNC_SHA256_CHUNK_CHARS = 262_144
+const ASYNC_SHA256_CHUNK_BYTES = 524_288
 
 const BYTE_NULL = Buffer.from('null', 'ascii')
 const BYTE_TRUE = Buffer.from('true', 'ascii')
@@ -1070,6 +1074,406 @@ export const canonicalJsonWithHashV1Result = (
     throw cause
   }
 }
+
+const catchCanonicalFailure = <A>(evaluate: () => A): Effect.Effect<A, CanonicalHashFailure> =>
+  Effect.suspend(() => {
+    try {
+      return Effect.succeed(evaluate())
+    } catch (cause) {
+      if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Effect.fail(cause.failure)
+      return Effect.die(cause)
+    }
+  })
+
+const serializeCanonicalValueEffect = (
+  value: unknown,
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.suspend(() => {
+    if (typeof value !== 'object' || value === null || types.isProxy(value)) {
+      return catchCanonicalFailure(() => serializeCanonicalValue(value, context, writer))
+    }
+    if (verifiedFrozenCanonical.has(value)) {
+      if (Array.isArray(value)) {
+        if (value.length < ASYNC_ARRAY_YIELD_CHUNK || frozenCanonicalBytes.has(value)) {
+          return catchCanonicalFailure(() => serializeVerifiedFrozenArray(value, context, writer))
+        }
+        return serializeVerifiedFrozenArrayEffect(value, context, writer)
+      }
+      if (frozenCanonicalBytes.has(value)) {
+        return catchCanonicalFailure(() => serializeVerifiedFrozenObject(value, context, writer))
+      }
+      return serializeVerifiedFrozenObjectEffect(value, context, writer)
+    }
+    if (isFrozenEvidence(value)) {
+      if (Array.isArray(value)) {
+        if (value.length < ASYNC_ARRAY_YIELD_CHUNK || frozenCanonicalBytes.has(value)) {
+          return catchCanonicalFailure(() => serializeFrozenEvidenceArray(value, context, writer))
+        }
+        return serializeFrozenEvidenceArrayEffect(value, context, writer)
+      }
+      if (frozenCanonicalBytes.has(value)) {
+        return catchCanonicalFailure(() => serializeFrozenEvidenceObject(value, context, writer))
+      }
+      return serializeFrozenEvidenceObjectEffect(value, context, writer)
+    }
+    if (Array.isArray(value)) {
+      if (value.length < ASYNC_ARRAY_YIELD_CHUNK) {
+        return catchCanonicalFailure(() => serializeNonProxyArray(value, context, writer))
+      }
+      return serializeNonProxyArrayEffect(value, context, writer)
+    }
+    return serializeNonProxyObjectEffect(value, context, writer)
+  })
+
+const serializeVerifiedFrozenArrayEffect = (
+  value: readonly unknown[],
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const builder = makeUtf8BufferBuilder()
+    builder.writer.writeByte(BYTE_OPEN_BRACKET)
+    for (let start = 0; start < value.length; start += ASYNC_ARRAY_YIELD_CHUNK) {
+      const end = Math.min(start + ASYNC_ARRAY_YIELD_CHUNK, value.length)
+      yield* catchCanonicalFailure(() => {
+        for (let index = start; index < end; index++) {
+          if (index > 0) builder.writer.writeByte(BYTE_COMMA)
+          serializeCanonicalValue(value[index], context, builder.writer)
+        }
+      })
+      if (end < value.length) yield* yieldToEventLoop
+    }
+    yield* catchCanonicalFailure(() => {
+      builder.writer.writeByte(BYTE_CLOSE_BRACKET)
+      const captured = builder.finish()
+      if (captured.byteLength >= FROZEN_ARRAY_CACHE_MIN_BYTES) {
+        frozenCanonicalBytes.set(value, captured)
+      }
+      writer.writeBytes(captured)
+    })
+  })
+
+const serializeFrozenEvidenceArrayEffect = (
+  value: readonly unknown[],
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const { ancestors, path } = context
+    const length = yield* catchCanonicalFailure(() => {
+      if (ancestors.has(value)) validationFailure(path, 'cycle', 'array')
+      const resolved = assertDenseNonProxyArray(value, path)
+      ancestors.add(value)
+      return resolved
+    })
+    const builder = makeUtf8BufferBuilder()
+    builder.writer.writeByte(BYTE_OPEN_BRACKET)
+    return yield* Effect.gen(function* () {
+      for (let start = 0; start < length; start += ASYNC_ARRAY_YIELD_CHUNK) {
+        const end = Math.min(start + ASYNC_ARRAY_YIELD_CHUNK, length)
+        yield* catchCanonicalFailure(() => {
+          for (let index = start; index < end; index++) {
+            if (index > 0) builder.writer.writeByte(BYTE_COMMA)
+            path.push(index)
+            serializeCanonicalValue(value[index], context, builder.writer)
+            path.pop()
+          }
+        })
+        if (end < length) yield* yieldToEventLoop
+      }
+      yield* catchCanonicalFailure(() => {
+        builder.writer.writeByte(BYTE_CLOSE_BRACKET)
+        verifiedFrozenCanonical.add(value)
+        const captured = builder.finish()
+        if (captured.byteLength >= FROZEN_ARRAY_CACHE_MIN_BYTES) {
+          frozenCanonicalBytes.set(value, captured)
+        }
+        writer.writeBytes(captured)
+      })
+    }).pipe(Effect.ensuring(Effect.sync(() => ancestors.delete(value))))
+  })
+
+const serializeNonProxyArrayEffect = (
+  value: readonly unknown[],
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const { ancestors, path } = context
+    const length = yield* catchCanonicalFailure(() => {
+      if (ancestors.has(value)) validationFailure(path, 'cycle', 'array')
+      const resolved = assertDenseNonProxyArray(value, path)
+      ancestors.add(value)
+      writer.writeByte(BYTE_OPEN_BRACKET)
+      return resolved
+    })
+    return yield* Effect.gen(function* () {
+      for (let start = 0; start < length; start += ASYNC_ARRAY_YIELD_CHUNK) {
+        const end = Math.min(start + ASYNC_ARRAY_YIELD_CHUNK, length)
+        yield* catchCanonicalFailure(() => {
+          for (let index = start; index < end; index++) {
+            if (index > 0) writer.writeByte(BYTE_COMMA)
+            path.push(index)
+            const descriptor = Object.getOwnPropertyDescriptor(value, index)
+            if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
+              return validationFailure(path, 'non-data-property', 'array-property')
+            }
+            serializeCanonicalValue(descriptor.value, context, writer)
+            path.pop()
+          }
+        })
+        if (end < length) yield* yieldToEventLoop
+      }
+      yield* catchCanonicalFailure(() => {
+        writer.writeByte(BYTE_CLOSE_BRACKET)
+        if (isFrozenEvidence(value)) verifiedFrozenCanonical.add(value)
+      })
+    }).pipe(Effect.ensuring(Effect.sync(() => ancestors.delete(value))))
+  })
+
+const serializeVerifiedFrozenObjectEffect = (
+  value: object,
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const record = value as Record<string, unknown>
+    const entries = yield* catchCanonicalFailure(() => {
+      const keys = Object.keys(value)
+      const shape = findKeyShape(context.shapeCache, keys)
+      writer.writeByte(BYTE_OPEN_BRACE)
+      if (shape !== undefined) return shape.entries
+      const cacheable = keys.length > 0 && keys.length <= 64
+      const rawKeys = cacheable ? keys.slice() : undefined
+      if (keys.length > 1 && !isSortedStrings(keys)) keys.sort()
+      const built: QuotedKeyEntry[] = []
+      for (let index = 0; index < keys.length; index++) {
+        const key = keys[index]
+        if (key === undefined) continue
+        built.push({ key, quotedBytes: encodeQuotedKey(context, key) })
+      }
+      if (rawKeys !== undefined) recordKeyShape(context, rawKeys, built)
+      return built
+    })
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!
+      const prop = record[entry.key]
+      if (typeof prop === 'object' && prop !== null) {
+        yield* catchCanonicalFailure(() => {
+          if (index > 0) writer.writeByte(BYTE_COMMA)
+          writer.writeBytes(entry.quotedBytes)
+        })
+        yield* serializeCanonicalValueEffect(prop, context, writer)
+      } else {
+        yield* catchCanonicalFailure(() => {
+          if (index > 0) writer.writeByte(BYTE_COMMA)
+          writer.writeBytes(entry.quotedBytes)
+          serializeCanonicalValue(prop, context, writer)
+        })
+      }
+    }
+    yield* catchCanonicalFailure(() => {
+      writer.writeByte(BYTE_CLOSE_BRACE)
+    })
+  })
+
+const serializeFrozenEvidenceObjectEffect = (
+  value: object,
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const { ancestors, path } = context
+    const prep = yield* catchCanonicalFailure(() => {
+      if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
+      const prototype: unknown = Object.getPrototypeOf(value)
+      if (prototype !== Object.prototype && prototype !== null)
+        return validationFailure(path, 'non-plain-object', 'object')
+      if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return validationFailure(path, 'symbol-key', 'object')
+      const keys = Object.keys(value)
+      if (Object.getOwnPropertyNames(value).length !== keys.length) {
+        serializeNonProxyObject(value, context, writer)
+        return undefined
+      }
+      const shape = findKeyShape(context.shapeCache, keys)
+      ancestors.add(value)
+      writer.writeByte(BYTE_OPEN_BRACE)
+      if (shape !== undefined) return shape.entries
+      const cacheable = keys.length > 0 && keys.length <= 64
+      const rawKeys = cacheable ? keys.slice() : undefined
+      if (keys.length > 1 && !isSortedStrings(keys)) keys.sort()
+      const built: QuotedKeyEntry[] = []
+      for (let index = 0; index < keys.length; index++) {
+        const key = keys[index]
+        if (key === undefined) continue
+        built.push({ key, quotedBytes: encodeQuotedKey(context, key) })
+      }
+      if (rawKeys !== undefined) recordKeyShape(context, rawKeys, built)
+      return built
+    })
+    if (prep === undefined) return
+    const record = value as Record<string, unknown>
+    return yield* Effect.gen(function* () {
+      for (let index = 0; index < prep.length; index++) {
+        const entry = prep[index]!
+        const prop = record[entry.key]
+        if (typeof prop === 'object' && prop !== null) {
+          yield* catchCanonicalFailure(() => {
+            if (index > 0) writer.writeByte(BYTE_COMMA)
+            path.push(entry.key)
+            writer.writeBytes(entry.quotedBytes)
+          })
+          yield* serializeCanonicalValueEffect(prop, context, writer).pipe(
+            Effect.ensuring(Effect.sync(() => path.pop())),
+          )
+        } else {
+          yield* catchCanonicalFailure(() => {
+            if (index > 0) writer.writeByte(BYTE_COMMA)
+            path.push(entry.key)
+            writer.writeBytes(entry.quotedBytes)
+            serializeCanonicalValue(prop, context, writer)
+            path.pop()
+          })
+        }
+      }
+      yield* catchCanonicalFailure(() => {
+        writer.writeByte(BYTE_CLOSE_BRACE)
+        verifiedFrozenCanonical.add(value)
+      })
+    }).pipe(Effect.ensuring(Effect.sync(() => ancestors.delete(value))))
+  })
+
+const serializeNonProxyObjectEffect = (
+  value: object,
+  context: CanonicalContext,
+  writer: CanonicalWriter,
+): Effect.Effect<void, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const { ancestors, path } = context
+    const entries = yield* catchCanonicalFailure(() => {
+      if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
+      const prototype: unknown = Object.getPrototypeOf(value)
+      if (prototype !== Object.prototype && prototype !== null)
+        return validationFailure(path, 'non-plain-object', 'object')
+      if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return validationFailure(path, 'symbol-key', 'object')
+      const keys = Object.getOwnPropertyNames(value)
+      const shape = findKeyShape(context.shapeCache, keys)
+      ancestors.add(value)
+      writer.writeByte(BYTE_OPEN_BRACE)
+      if (shape !== undefined) return shape.entries
+      const cacheable = keys.length > 0 && keys.length <= 64
+      const rawKeys = cacheable ? keys.slice() : undefined
+      if (keys.length > 1 && !isSortedStrings(keys)) keys.sort()
+      const built: QuotedKeyEntry[] = []
+      for (let index = 0; index < keys.length; index++) {
+        const key = keys[index]
+        if (key === undefined) continue
+        built.push({ key, quotedBytes: encodeQuotedKey(context, key) })
+      }
+      if (rawKeys !== undefined) recordKeyShape(context, rawKeys, built)
+      return built
+    })
+    return yield* Effect.gen(function* () {
+      for (let index = 0; index < entries.length; index++) {
+        const entry = entries[index]!
+        const prop = yield* catchCanonicalFailure(() => {
+          if (index > 0) writer.writeByte(BYTE_COMMA)
+          path.push(entry.key)
+          const descriptor = Object.getOwnPropertyDescriptor(value, entry.key)
+          if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
+            return validationFailure(path, 'non-data-property', 'object-property')
+          }
+          writer.writeBytes(entry.quotedBytes)
+          return descriptor.value
+        })
+        if (typeof prop === 'object' && prop !== null) {
+          yield* serializeCanonicalValueEffect(prop, context, writer).pipe(
+            Effect.ensuring(Effect.sync(() => path.pop())),
+          )
+        } else {
+          yield* catchCanonicalFailure(() => {
+            serializeCanonicalValue(prop, context, writer)
+          }).pipe(Effect.ensuring(Effect.sync(() => path.pop())))
+        }
+      }
+      yield* catchCanonicalFailure(() => {
+        writer.writeByte(BYTE_CLOSE_BRACE)
+        if (isFrozenEvidence(value)) verifiedFrozenCanonical.add(value)
+      })
+    }).pipe(Effect.ensuring(Effect.sync(() => ancestors.delete(value))))
+  })
+
+export const sha256Effect = (value: string): Effect.Effect<string> =>
+  Effect.gen(function* () {
+    if (value.length < ASYNC_SHA256_CHUNK_CHARS) return sha256(value)
+    const hasher = createHash('sha256')
+    let offset = 0
+    while (offset < value.length) {
+      let end = Math.min(offset + ASYNC_SHA256_CHUNK_CHARS, value.length)
+      // Never split a UTF-16 surrogate pair across chunk boundaries.
+      if (end < value.length) {
+        const lastCode = value.charCodeAt(end - 1)
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) end++
+      }
+      hasher.update(value.slice(offset, end), 'utf8')
+      offset = end
+      if (offset < value.length) yield* yieldToEventLoop
+    }
+    return hasher.digest('hex')
+  })
+
+export const canonicalHashV1Effect = (value: unknown): Effect.Effect<string, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+    if (immutable) {
+      const cached = frozenCanonicalHashes.get(value)
+      if (cached !== undefined) return cached
+      const cachedBytes = frozenCanonicalBytes.get(value)
+      if (cachedBytes !== undefined) {
+        const digest = yield* catchCanonicalFailure(() => hashStep(() => sha256(cachedBytes)))
+        frozenCanonicalHashes.set(value, digest)
+        return digest
+      }
+    }
+    const hasher = yield* catchCanonicalFailure(() => hashStep(() => createHash('sha256')))
+    const stream = makeUtf8StreamingWriter((chunk) => {
+      hashStep(() => hasher.update(chunk))
+    })
+    yield* serializeCanonicalValueEffect(value, makeCanonicalContext(), stream.writer)
+    const digest = yield* catchCanonicalFailure(() => {
+      stream.flush()
+      return hashStep(() => hasher.digest('hex'))
+    })
+    if (immutable) frozenCanonicalHashes.set(value, digest)
+    return digest
+  })
+
+export const canonicalJsonWithHashV1Effect = (
+  value: unknown,
+): Effect.Effect<{ readonly body: string; readonly hash: string; readonly byteLength: number }, CanonicalHashFailure> =>
+  Effect.gen(function* () {
+    const builder = makeUtf8BufferBuilder()
+    yield* serializeCanonicalValueEffect(value, makeCanonicalContext(), builder.writer)
+    const buffer = yield* catchCanonicalFailure(() => builder.finish())
+    const hasher = yield* catchCanonicalFailure(() => hashStep(() => createHash('sha256')))
+    if (buffer.byteLength < ASYNC_SHA256_CHUNK_BYTES) {
+      yield* catchCanonicalFailure(() => hashStep(() => hasher.update(buffer)))
+    } else {
+      for (let offset = 0; offset < buffer.byteLength; offset += ASYNC_SHA256_CHUNK_BYTES) {
+        const end = Math.min(offset + ASYNC_SHA256_CHUNK_BYTES, buffer.byteLength)
+        yield* catchCanonicalFailure(() => hashStep(() => hasher.update(buffer.subarray(offset, end))))
+        if (end < buffer.byteLength) yield* yieldToEventLoop
+      }
+    }
+    const digest = yield* catchCanonicalFailure(() => hashStep(() => hasher.digest('hex')))
+    const body = buffer.toString('utf8')
+    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+      frozenCanonicalHashes.set(value, digest)
+    }
+    return { body, hash: digest, byteLength: buffer.byteLength }
+  })
 
 export const canonicalCollectionHashesV1Result = <T extends object>(
   records: readonly T[],
