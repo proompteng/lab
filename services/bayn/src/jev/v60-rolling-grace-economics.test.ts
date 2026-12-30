@@ -71,7 +71,7 @@ const makeGraceBarClose = (input: {
   readonly defaultRetBps?: number
   readonly plateauFromOffset?: number
 }) => {
-  const { sign, origin, minute, originRetBySymbol, graceRetBySymbol = {}, defaultRetBps = 5 } = input
+  const { sign, origin, minute, originRetBySymbol, graceRetBySymbol = {}, defaultRetBps = 13 } = input
   const startMin = origin - LOOKBACK
   const plateauStart = input.plateauFromOffset === undefined ? undefined : origin - input.plateauFromOffset
   return (symbol: string, t: number): number => {

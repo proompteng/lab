@@ -9,6 +9,7 @@ import {
   XENON_TRIPLE_RISK_MULTIPLIER,
 } from './policy'
 import {
+  computeClusterNormalizedDirection,
   computeObservedAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
@@ -504,7 +505,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       dvol: medNeg.dvol,
       observed: { quotes: medNeg.quotes, windowStats: medNeg.windowStats },
     })
-    expect(selection.rqBps).toBeCloseTo(-20, 6)
+    expect(selection.rqBps).toBeCloseTo(-15, 6)
     expect(selection.side).toBe(-1)
     expect(selection.coreLegs.map((c) => c.sym)).toEqual(['INTC', 'MSFT'])
     expect(selection.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
@@ -529,7 +530,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
   test('never lets an unpriced, drifted, wide-spread, thin-depth, or zero-volume preferred ETF force direction', () => {
     // 1. Unpriced QQQ (+40bp) must rotate benchmark to freshly priced IWM (-20bp)
     const unpricedQqq = baseScenario({
-      defaultRet30Bps: -15,
+      defaultRet30Bps: -18,
       ret30Bps: { QQQ: 40, IWM: -20, AMD: -80, MSFT: -70 },
       quotes: { QQQ: null, IWM: makeQuote(99.8, 2, 80_000, 80_000) },
     })
@@ -544,11 +545,11 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       dvol: unpricedQqq.dvol,
       observed: { quotes: unpricedQqq.quotes, windowStats: unpricedQqq.windowStats },
     })
-    expect(sel1.rqBps).toBeCloseTo(-20, 6)
+    expect(sel1.rqBps).toBeCloseTo(-12, 6)
     expect(sel1.side).toBe(-1)
     expect(sel1.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
 
-    // 2. Both ETFs unpriced: fall back to universe median (+5bp < 10bp) -> flat
+    // 2. Both ETFs unpriced: cluster direction stays +5bp (< 10bp) -> flat
     const bothUnpriced = baseScenario({
       defaultRet30Bps: 5,
       ret30Bps: { QQQ: 40, IWM: 35, AMD: 80, MSFT: 70 },
@@ -570,9 +571,9 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(sel2.coreLegs).toEqual([])
     expect(sel2.etfLegs).toEqual([])
 
-    // 3. Adverse quote-to-bar drift, wide spread, thin depth disqualify QQQ as benchmark
+    // 3. Adverse 15bp quote drift (< 35bp integrity limit), wide spread & thin depth keep QQQ in breadth (-12bp) while excluding it as ETF leg
     const driftedQqq = baseScenario({
-      defaultRet30Bps: -15,
+      defaultRet30Bps: -18,
       ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
       quotes: {
         QQQ: makeQuote(100.35 * (1 - 15 / 10_000), 2, 80_000, 80_000),
@@ -580,7 +581,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       },
     })
     const wideQqq = baseScenario({
-      defaultRet30Bps: -15,
+      defaultRet30Bps: -18,
       ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
       quotes: {
         QQQ: makeQuote(100.35, 40, 80_000, 80_000),
@@ -588,14 +589,18 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       },
     })
     const thinQqq = baseScenario({
-      defaultRet30Bps: -15,
+      defaultRet30Bps: -18,
       ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
       quotes: {
         QQQ: makeQuote(100.35, 2, 80_000, 4_000), // thin ask for +35bp QQQ
         IWM: makeQuote(99.8, 2, 80_000, 80_000),
       },
     })
-    for (const s of [driftedQqq, wideQqq, thinQqq]) {
+    for (const [s, expectedRq] of [
+      [driftedQqq, -12],
+      [wideQqq, -12],
+      [thinQqq, -12],
+    ] as const) {
       const sel = selectObservedP2Candidates({
         policy,
         symbols,
@@ -607,19 +612,19 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         dvol: s.dvol,
         observed: { quotes: s.quotes, windowStats: s.windowStats },
       })
-      expect(sel.rqBps).toBeCloseTo(-20, 6)
+      expect(sel.rqBps).toBeCloseTo(expectedRq, 6)
       expect(sel.side).toBe(-1)
       expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     }
 
-    // 4. Zero-volume or null windowStats QQQ cannot enter validReturns or benchCands
+    // 4. Zero-volume or null windowStats QQQ cannot enter breadth or ETF legs
     const zeroVolQqq = baseScenario({
-      defaultRet30Bps: -15,
+      defaultRet30Bps: -18,
       ret30Bps: { QQQ: 40, IWM: -20, AMD: -80, MSFT: -70 },
       stats: { QQQ: makeStats({ windowDollarVolumeUsd: 0 }) },
     })
     const nullStatsQqq = baseScenario({
-      defaultRet30Bps: -15,
+      defaultRet30Bps: -18,
       ret30Bps: { QQQ: 40, IWM: -20, AMD: -80, MSFT: -70 },
       stats: { QQQ: null },
     })
@@ -635,7 +640,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         dvol: s.dvol,
         observed: { quotes: s.quotes, windowStats: s.windowStats },
       })
-      expect(sel.rqBps).toBeCloseTo(-20, 6)
+      expect(sel.rqBps).toBeCloseTo(-18, 6)
       expect(sel.side).toBe(-1)
       expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     }
@@ -688,7 +693,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
     })
 
-    expect(sel.rqBps).toBeCloseTo(25, 6)
+    expect(sel.rqBps).toBeCloseTo(15, 6)
     expect(sel.rqBenchmarkAtr10Bps).toBe(200)
     expect(sel.side).toBe(1)
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
@@ -802,7 +807,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(select().coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
   })
 
-  test('keeps 10-day and 30-minute volume separate when breaking benchmark spread ties', () => {
+  test('uses cluster-normalized direction independent of ETF volume tie-breaks', () => {
     const s = baseScenario({
       ret30Bps: { QQQ: 30, IWM: 40 },
       stats: { IWM: makeStats({ windowDollarVolumeUsd: 50_000_000 }) },
@@ -811,51 +816,52 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     dvol[v52CandidateSymbols.indexOf('QQQ')] = 10_000_000
     dvol[v52CandidateSymbols.indexOf('IWM')] = Number.NaN
     const sel = selectObservedP2Candidates({ ...s, policy, symbols, observed: s, dvol })
-    expect(sel.rqBps).toBeCloseTo(30, 6)
+    expect(sel.rqBps).toBeCloseTo(15, 6)
   })
 
-  test('checks a benchmark on its own side before it can veto the rest of the universe', () => {
+  test('separates cluster direction from benchmark eligibility and invalid member stats', () => {
     for (const dir of [1, -1] as const) {
       const s = baseScenario({
-        defaultRet30Bps: dir * 5,
+        defaultRet30Bps: dir * 18,
         ret30Bps: { QQQ: -dir * 35, IWM: dir * 25, MU: dir * 80, TSLA: dir * 75 },
         quotes: { QQQ: makeQuote(100 - dir * 0.35, 1) },
       })
       const input = { ...s, policy, symbols, observed: s }
-      const blocked = dir === 1 ? 'SHORT' : 'LONG'
-      const unblocked = selectObservedP2Candidates({
+      const baseline = selectObservedP2Candidates(input)
+      // BROAD_INDEX has [-35, +25] -> b=0; SEMIS & MEGA -> b=1 -> directionBps = (2/3)*18 = 12
+      expect(baseline.rqBps).toBeCloseTo(dir * 12, 6)
+      expect(baseline.side).toBe(dir)
+
+      // Blocking QQQ on either side cannot change direction or veto eligible members.
+      const blockedSide = dir === 1 ? 'SHORT' : 'LONG'
+      const blocked = selectObservedP2Candidates({
         ...input,
-        eligibleCandidate: (sym, side) => sym !== 'QQQ' || side === blocked,
+        eligibleCandidate: (sym, side) => sym !== 'QQQ' || side !== blockedSide,
       })
-      expect(unblocked.side).toBeNull()
+      expect(blocked.rqBps).toBeCloseTo(baseline.rqBps!, 6)
+      expect(blocked.side).toBe(dir)
+      expect(blocked.coreLegs.map((c) => c.sym)).toEqual(['MU', 'TSLA'])
+      expect(blocked.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+
+      // Invalid QQQ windowStats drops QQQ from breadth (raising breadth to 1.0 -> 18bp) and excludes it as a leg.
       const qqq = v52CandidateSymbols.indexOf('QQQ')
-      const invalidStats = (stats: Partial<XenonObservedBarWindowStats>) => ({
+      const invalidStats = selectObservedP2Candidates({
+        ...input,
         observed: {
           quotes: s.quotes,
-          windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
+          windowStats: s.windowStats.with(qqq, makeStats({ pathEfficiency: null })),
         },
       })
-      for (const override of [
-        { eligibleCandidate: (sym: string, side: string) => sym !== 'QQQ' || side !== blocked },
-        { atr: s.atr.with(qqq, 0) },
-        invalidStats({ pathEfficiency: null }),
-        invalidStats({ retRecentBps: dir * 25 }),
-        invalidStats({ windowVwap: 100 - dir * 0.7 }),
-      ]) {
-        const result = selectObservedP2Candidates({ ...input, ...override })
-        expect(result.rqBps).toBeCloseTo(dir * 25, 6)
-        expect(result.side).toBe(dir)
-        expect(result.coreLegs.map((c) => c.sym)).toEqual(['MU', 'TSLA'])
-        expect(result.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
-        expect(result.netSignalBpsBySymbol.get('MU')).toBeCloseTo(dir * 76, 6)
-      }
+      expect(invalidStats.rqBps).toBeCloseTo(dir * 18, 6)
+      expect(invalidStats.side).toBe(dir)
+      expect(invalidStats.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     }
   })
 
-  test('a filled ETF can still supply validated benchmark evidence but not a new signal or borrow request', () => {
+  test('a filled ETF retains its observed return in breadth without generating a second signal or ETF borrow request', () => {
     for (const sign of [1, -1] as const) {
       const s = baseScenario({
-        defaultRet30Bps: sign * 5,
+        defaultRet30Bps: sign * 18,
         ret30Bps: { QQQ: sign * 35, IWM: -sign * 30, AMD: sign * 110, MSFT: sign * 80 },
       })
       const input = { ...s, policy, symbols, observed: s }
@@ -868,7 +874,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         eligibleCandidate: (symbol: string) => symbol !== 'QQQ',
       }
       const continued = selectObservedP2Candidates(held)
-      expect(continued.rqBps).toBe(initial.rqBps)
+      expect(continued.rqBps).toBeCloseTo(initial.rqBps!, 6)
       expect(continued.rqBenchmarkAtr10Bps).toBe(initial.rqBenchmarkAtr10Bps)
       expect(continued.side).toBe(sign)
       expect(continued.coreLegs).toEqual(initial.coreLegs)
@@ -876,59 +882,71 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       expect(continued.netSignalBpsBySymbol.has('QQQ')).toBe(false)
       expect(continued.shortEligibilitySymbols).not.toContain('QQQ')
 
+      // Missing quote on pinned QQQ still preserves its observed bar return in breadth and keeps it pinned.
       const missing = selectObservedP2Candidates({
         ...held,
         observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('QQQ'), null) },
       })
-      expect(missing.rqBps).toBeCloseTo(-sign * 30, 6)
-      expect(missing.side).toBeNull()
+      expect(missing.rqBps).toBeCloseTo(initial.rqBps!, 6)
+      expect(missing.side).toBe(sign)
+      expect(missing.etfLegs).toMatchObject([{ sym: 'QQQ', pinned: true }])
     }
   })
 
-  test('only preflights ETF borrow that can still affect a basket with a filled SHORT benchmark', () => {
+  test('only preflights ETF borrow when no ETF leg is already pinned', () => {
     const s = baseScenario({
-      defaultRet30Bps: -5,
-      ret30Bps: { QQQ: -35, IWM: -5, AMD: -110, MSFT: -80 },
+      defaultRet30Bps: -13,
+      ret30Bps: { QQQ: -35, IWM: -20, AMD: -110, MSFT: -80 },
     })
-    const input = { ...s, policy, symbols, pinnedSymbols: new Set(['QQQ']) }
-    const heldFirst = selectObservedP2Candidates({ ...input, observed: s })
-    expect(heldFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'MSFT'])
-    const weakFirst = selectObservedP2Candidates({
-      ...input,
-      observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('IWM'), makeQuote(99.95, 1)) },
-    })
-    expect(weakFirst.side).toBeNull()
-    expect(weakFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
+    const pinned = selectObservedP2Candidates({ ...s, policy, symbols, observed: s, pinnedSymbols: new Set(['QQQ']) })
+    expect(pinned.side).toBe(-1)
+    expect(pinned.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'MSFT'])
+
+    const unpinned = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+    expect(unpinned.side).toBe(-1)
+    expect(unpinned.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT', 'QQQ'])
   })
 
-  test('a flat ETF needs depth and permission on the same side to count as evidence', () => {
+  test('a flat ETF contributes zero sign to its cluster breadth regardless of quote permission', () => {
     for (const side of ['LONG', 'SHORT'] as const) {
       const quote = side === 'LONG' ? makeQuote(100, 1, 500, 50_000) : makeQuote(100, 1, 50_000, 500)
       const s = baseScenario({ ret30Bps: { QQQ: 0, IWM: 30 }, quotes: { QQQ: quote } })
       const input = { ...s, policy, symbols, observed: s }
       const flat = selectObservedP2Candidates(input)
-      expect(flat.rqBps).toBe(0)
-      expect(flat.side).toBeNull()
-      expect(flat.shortEligibilitySymbols).toEqual(side === 'SHORT' ? ['QQQ'] : [])
+      // BROAD_INDEX: [0, +30] -> b=0.5; SEMIS/MEGA: b=1 -> breadth=2.5/3 -> directionBps=12.5
+      expect(flat.rqBps).toBeCloseTo(12.5, 6)
+      expect(flat.side).toBe(1)
+      expect(flat.shortEligibilitySymbols).toEqual([])
       const blocked = selectObservedP2Candidates({
         ...input,
         eligibleCandidate: (sym, proposed) => sym !== 'QQQ' || proposed !== side,
       })
-      expect(blocked.rqBps).toBeCloseTo(30, 6)
+      expect(blocked.rqBps).toBeCloseTo(12.5, 6)
+      expect(blocked.side).toBe(1)
     }
   })
 
-  test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
+  test('accepts the exact signed cluster direction and net thresholds but not a tick below', () => {
     for (const dir of [1, -1] as const) {
-      const s = baseScenario({
-        defaultRet30Bps: dir * 5,
-        ret30Bps: { QQQ: dir * 10, IWM: dir * 8, AMD: dir * 14, AAPL: dir * 13.99 },
+      const exact = baseScenario({
+        defaultRet30Bps: dir * 10,
+        ret30Bps: { QQQ: dir * 10, IWM: dir * 10, AMD: dir * 14, AAPL: dir * 13.99 },
       })
-      const result = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+      const result = selectObservedP2Candidates({ ...exact, policy, symbols, observed: exact })
       expect(result.side).toBe(dir)
+      expect(result.rqBps).toBeCloseTo(dir * 10, 6)
       expect(result.coreLegs.map((c) => c.sym)).toEqual(['AMD'])
       expect(result.netSignalBpsBySymbol.get('AMD')).toBeCloseTo(dir * 10, 6)
       expect(result.etfLegs).toEqual([])
+
+      const below = baseScenario({
+        defaultRet30Bps: dir * 9.99,
+        ret30Bps: { QQQ: dir * 9.99, IWM: dir * 9.99, AMD: dir * 14 },
+      })
+      const rejected = selectObservedP2Candidates({ ...below, policy, symbols, observed: below })
+      expect(rejected.side).toBeNull()
+      expect(rejected.coreLegs).toEqual([])
+      expect(rejected.etfLegs).toEqual([])
     }
   })
 
@@ -1254,6 +1272,171 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // Both ETF quotes missing -> no ETF order emitted (zero frozen fallback).
     const missing = runW1b(openingQuotes({ QQQ: null, IWM: null }))
     expect(missing).toEqual([])
+  })
+
+  test('rejects Semi+SMH+QQQ overlap shock when MEGACAP_TECH and IWM disagree on BOTH LONG and SHORT', () => {
+    for (const dir of [1, -1] as const) {
+      const ret30Bps: Record<string, number> = {}
+      for (const meta of symbols) {
+        if (meta.cluster === 'SEMICONDUCTORS') ret30Bps[meta.symbol] = dir * 50
+        else if (meta.symbol === 'QQQ') ret30Bps[meta.symbol] = dir * 35
+        else if (meta.cluster === 'MEGACAP_TECH') ret30Bps[meta.symbol] = -dir * 5
+        else ret30Bps[meta.symbol] = -dir * 5 // IWM
+      }
+      const s = baseScenario({ ret30Bps })
+      const sel = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+      expect(sel.rqBps).toBe(0)
+      expect(sel.side).toBeNull()
+      expect(sel.coreLegs).toEqual([])
+      expect(sel.etfLegs).toEqual([])
+      expect(sel.shortEligibilitySymbols).toEqual([])
+    }
+  })
+
+  test('keeps direction and rqBps invariant to borrow, eligibility, cooldown, pinned, wide spread, and thin depth', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 20,
+        ret30Bps: { QQQ: dir * 35, IWM: dir * 25, AMD: dir * 90, MSFT: dir * 80 },
+      })
+      const baseSel = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+      expect(baseSel.side).toBe(dir)
+      expect(baseSel.rqBps).not.toBeNull()
+
+      const cases: readonly {
+        readonly label: string
+        readonly override: Parameters<typeof selectObservedP2Candidates>[0]
+        readonly excludedSym?: string
+      }[] = [
+        {
+          label: 'block QQQ SHORT borrow',
+          override: {
+            ...s,
+            policy,
+            symbols,
+            observed: s,
+            eligibleCandidate: (sym, side) => !(sym === 'QQQ' && side === 'SHORT'),
+          },
+          ...(dir === -1 ? { excludedSym: 'QQQ' } : {}),
+        },
+        {
+          label: 'block IWM LONG',
+          override: {
+            ...s,
+            policy,
+            symbols,
+            observed: s,
+            eligibleCandidate: (sym, side) => !(sym === 'IWM' && side === 'LONG'),
+          },
+        },
+        {
+          label: 'block all SEMICONDUCTORS',
+          override: {
+            ...s,
+            policy,
+            symbols,
+            observed: s,
+            eligibleCandidate: (sym) => portfolioRiskClusterForSymbol(sym) !== 'SEMICONDUCTORS',
+          },
+          excludedSym: 'AMD',
+        },
+        {
+          label: 'pin QQQ',
+          override: {
+            ...s,
+            policy,
+            symbols,
+            observed: s,
+            pinnedSymbols: new Set(['QQQ']),
+          },
+        },
+        {
+          label: 'QQQ wide spread 40bp',
+          override: {
+            ...s,
+            policy,
+            symbols,
+            observed: {
+              ...s,
+              quotes: s.quotes.with(v52CandidateSymbols.indexOf('QQQ'), makeQuote(100 + dir * 0.35, 40)),
+            },
+          },
+          excludedSym: 'QQQ',
+        },
+        {
+          label: 'QQQ thin depth $4k',
+          override: {
+            ...s,
+            policy,
+            symbols,
+            observed: {
+              ...s,
+              quotes: s.quotes.with(v52CandidateSymbols.indexOf('QQQ'), makeQuote(100 + dir * 0.35, 2, 4_000, 4_000)),
+            },
+          },
+          excludedSym: 'QQQ',
+        },
+      ]
+
+      for (const tc of cases) {
+        const sel = selectObservedP2Candidates(tc.override)
+        expect(sel.rqBps, tc.label).toBe(baseSel.rqBps)
+        expect(sel.side, tc.label).toBe(baseSel.side)
+        if (tc.excludedSym !== undefined) {
+          const allSyms = [...sel.coreLegs, ...sel.etfLegs].map((leg) => leg.sym)
+          expect(allSyms, tc.label).not.toContain(tc.excludedSym)
+        }
+      }
+    }
+  })
+
+  test('rejects single-cluster breadth when only SEMICONDUCTORS are observed', () => {
+    const s = baseScenario({ defaultRet30Bps: 50 })
+    const sel = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      valM: symbols.map((meta) => meta.cluster === 'SEMICONDUCTORS'),
+      observed: s,
+    })
+    expect(sel.side).toBeNull()
+    expect(sel.rqBps).toBeNull()
+    expect(sel.coreLegs).toEqual([])
+    expect(sel.etfLegs).toEqual([])
+  })
+
+  test('computeClusterNormalizedDirection is invariant to input order and admits broad non-semi leadership', () => {
+    const samples = [
+      { cluster: 'SEMICONDUCTORS' as const, retBps: -2, atrBps: 250 },
+      { cluster: 'SEMICONDUCTORS' as const, retBps: -1, atrBps: 250 },
+      { cluster: 'MEGACAP_TECH' as const, retBps: 30, atrBps: 180 },
+      { cluster: 'MEGACAP_TECH' as const, retBps: 25, atrBps: 180 },
+      { cluster: 'BROAD_INDEX' as const, retBps: 20, atrBps: 140 },
+    ]
+    const forward = computeClusterNormalizedDirection(samples)
+    const reversed = computeClusterNormalizedDirection([...samples].reverse())
+    expect(forward).toEqual(reversed)
+    expect(forward).not.toBeNull()
+    expect(forward!.observedSymbols).toBe(5)
+    expect(forward!.observedClusters).toBe(3)
+    expect(forward!.clusterMedianRetBps).toBeCloseTo(20, 6)
+    expect(forward!.clusterBreadth).toBeCloseTo(1 / 3, 6)
+    expect(forward!.directionBps).toBeCloseTo(20 / 3, 6)
+    expect(forward!.clusterMedianAtr10Bps).toBeCloseTo(180, 6)
+
+    // Positive control: broad multi-cluster rally with lagging SEMIS still admits non-semi leadership (MEGACAP_TECH + BROAD_INDEX)
+    const ret30Bps: Record<string, number> = {}
+    for (const meta of symbols) {
+      if (meta.cluster === 'SEMICONDUCTORS') ret30Bps[meta.symbol] = 5
+      else if (meta.cluster === 'MEGACAP_TECH') ret30Bps[meta.symbol] = meta.symbol === 'MSFT' ? 60 : 25
+      else ret30Bps[meta.symbol] = meta.symbol === 'IWM' ? 40 : 25
+    }
+    const nonSemi = baseScenario({ ret30Bps })
+    const sel = selectObservedP2Candidates({ ...nonSemi, policy, symbols, observed: nonSemi })
+    expect(sel.side).toBe(1)
+    expect(sel.rqBps).toBeCloseTo(25, 6)
+    expect(sel.coreLegs.map((c) => c.sym)).toEqual(['MSFT'])
+    expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
   })
 })
 

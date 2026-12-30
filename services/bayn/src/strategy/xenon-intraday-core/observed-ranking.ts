@@ -2,7 +2,9 @@ import type { XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
+  directionPolicy: 'CLUSTER_NORMALIZED_BREADTH_V1' as const,
   minValidUniverseSymbols: 4,
+  minBreadthClusters: 2,
   minBenchmarkReturnBps: 10,
   maxObservedSpreadBps: 25,
   minObservedSideTobUsd: 5_000,
@@ -18,6 +20,21 @@ export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   maxEtfLegs: 1,
   liqRefMultiple: 15,
 } as const)
+
+export interface ObservedClusterDirectionSample {
+  readonly cluster: XenonCluster
+  readonly retBps: number
+  readonly atrBps?: number | null
+}
+
+export interface ObservedClusterDirectionSummary {
+  readonly observedSymbols: number
+  readonly observedClusters: number
+  readonly clusterMedianRetBps: number
+  readonly clusterBreadth: number
+  readonly directionBps: number
+  readonly clusterMedianAtr10Bps: number | null
+}
 
 export interface XenonObservedQuote {
   readonly bidPrice: number
@@ -47,14 +64,12 @@ interface ObservedLeg {
   readonly px: number
 }
 
-interface ObservedOpportunity extends ObservedLeg {
+interface ObservedMember extends ObservedLeg {
   readonly retBps: number
-  readonly atrBps: number
-  readonly dvolUsd: number
-  readonly windowDollarVolumeUsd: number
-  readonly pathEfficiency: number
-  readonly spreadBps: number
-  readonly sideTobUsd: number
+  readonly atrBps: number | undefined
+  readonly quote: XenonObservedQuote | null
+  readonly driftBps: number | null
+  readonly stats: XenonObservedBarWindowStats & { readonly pathEfficiency: number }
 }
 
 export type XenonObservedRankedCandidate = ObservedLeg &
@@ -77,6 +92,7 @@ export interface XenonObservedP2Selection {
   readonly etfLegs: readonly XenonObservedRankedCandidate[]
   readonly shortEligibilitySymbols: readonly string[]
   readonly netSignalBpsBySymbol: ReadonlyMap<string, number>
+  readonly clusterDirection: ObservedClusterDirectionSummary | null
 }
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
@@ -168,6 +184,7 @@ const emptySelection = (
   rqBps: number | null,
   rqBenchmarkAtr10Bps: number | null,
   shortEligibilitySymbols: readonly string[] = [],
+  clusterDirection: ObservedClusterDirectionSummary | null = null,
 ): XenonObservedP2Selection => ({
   rqBps,
   rqBenchmarkAtr10Bps,
@@ -176,7 +193,72 @@ const emptySelection = (
   etfLegs: [],
   shortEligibilitySymbols,
   netSignalBpsBySymbol: new Map(),
+  clusterDirection,
 })
+
+/**
+ * Pure, deterministic, symbol-order-independent cluster-normalized market direction measure.
+ * Gives each observed risk cluster equal weight regardless of constituent count so overlapping
+ * sector members (e.g. semis + SMH) cannot outvote other clusters.
+ */
+export const computeClusterNormalizedDirection = (
+  samples: readonly ObservedClusterDirectionSample[],
+  config: Pick<
+    typeof OBSERVED_P2_RANKING_CONFIG,
+    'minValidUniverseSymbols' | 'minBreadthClusters'
+  > = OBSERVED_P2_RANKING_CONFIG,
+): ObservedClusterDirectionSummary | null => {
+  const byCluster = new Map<XenonCluster, { readonly rets: number[]; readonly atrs: number[] }>()
+  let observedSymbols = 0
+  for (const sample of samples) {
+    if (!Number.isFinite(sample.retBps)) continue
+    let bucket = byCluster.get(sample.cluster)
+    if (bucket === undefined) {
+      bucket = { rets: [], atrs: [] }
+      byCluster.set(sample.cluster, bucket)
+    }
+    bucket.rets.push(sample.retBps)
+    if (sample.atrBps !== undefined && sample.atrBps !== null && Number.isFinite(sample.atrBps) && sample.atrBps > 0) {
+      bucket.atrs.push(sample.atrBps)
+    }
+    observedSymbols += 1
+  }
+  const clusters = [...byCluster.keys()].sort()
+  const observedClusters = clusters.length
+  if (observedSymbols < config.minValidUniverseSymbols || observedClusters < config.minBreadthClusters) {
+    return null
+  }
+  const clusterMedians: number[] = []
+  const clusterAtrMedians: number[] = []
+  let breadthSum = 0
+  for (const cluster of clusters) {
+    const bucket = byCluster.get(cluster)!
+    const medRet = medianFinite(bucket.rets)
+    if (!Number.isFinite(medRet)) return null
+    clusterMedians.push(medRet)
+    let signSum = 0
+    for (const r of bucket.rets) signSum += Math.sign(r)
+    breadthSum += signSum / bucket.rets.length
+    if (bucket.atrs.length > 0) {
+      const medAtr = medianFinite(bucket.atrs)
+      if (Number.isFinite(medAtr) && medAtr > 0) clusterAtrMedians.push(medAtr)
+    }
+  }
+  const clusterMedianRetBps = medianFinite(clusterMedians)
+  const clusterBreadth = breadthSum / observedClusters
+  if (!Number.isFinite(clusterMedianRetBps) || !Number.isFinite(clusterBreadth)) return null
+  const directionBps = clusterMedianRetBps * clusterBreadth > 0 ? Math.abs(clusterBreadth) * clusterMedianRetBps : 0
+  const clusterMedianAtr10Bps = clusterAtrMedians.length > 0 ? medianFinite(clusterAtrMedians) : null
+  return {
+    observedSymbols,
+    observedClusters,
+    clusterMedianRetBps,
+    clusterBreadth,
+    directionBps,
+    clusterMedianAtr10Bps:
+      clusterMedianAtr10Bps !== null && Number.isFinite(clusterMedianAtr10Bps) ? clusterMedianAtr10Bps : null,
+  }
+}
 
 const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
 
@@ -261,9 +343,6 @@ export const observedP2ContinuationRejection = (input: {
   return undefined
 }
 
-const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
-  a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
-
 export const selectObservedP2Candidates = (input: {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
@@ -297,12 +376,12 @@ export const selectObservedP2Candidates = (input: {
   const config = OBSERVED_P2_RANKING_CONFIG
   const approved = new Set(policy.candidateSymbols)
   const seen = new Set<string>()
-  const validReturns: number[] = []
-  const benchmarks: (ObservedOpportunity & { readonly needsBorrow: boolean })[] = []
-  const opportunities: ObservedOpportunity[] = []
+  const directionSamples: ObservedClusterDirectionSample[] = []
+  const observedMembers: ObservedMember[] = []
   const corePool: XenonObservedRankedCandidate[] = []
   const etfPool: XenonObservedRankedCandidate[] = []
 
+  // Pass 1: Collect observed returns and pinned legs independently of eligibility, borrow, spread, and depth.
   for (const [si, meta] of symbols.entries()) {
     if (meta.candidateSymbol === false || !approved.has(meta.symbol)) continue
     if (seen.has(meta.symbol)) return emptySelection(null, null)
@@ -324,13 +403,38 @@ export const selectObservedP2Candidates = (input: {
     const retBps = relativeBps(px, prevPx)
     if (!Number.isFinite(retBps)) continue
 
-    const quote = observed.quotes[si]
+    const quote = observed.quotes[si] ?? null
     if (quote !== null && !isValidPositiveQuote(quote)) continue
     const driftBps = quote === null ? null : relativeBps(quote.midPrice, px)
     if (driftBps !== null && (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)) continue
 
-    // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
-    validReturns.push(retBps)
+    const rawAtr = atr[si]
+    const atrBps = rawAtr !== undefined && Number.isFinite(rawAtr) && rawAtr > 0 ? rawAtr : undefined
+    directionSamples.push({ cluster: meta.cluster, retBps, atrBps: atrBps ?? null })
+    if (!pinned) {
+      observedMembers.push({ ...leg, retBps, atrBps, quote, driftBps, stats })
+    }
+  }
+
+  const direction = computeClusterNormalizedDirection(directionSamples, config)
+  if (direction === null) return emptySelection(null, null)
+  const rqBps = direction.directionBps
+  const rqBenchmarkAtr10Bps = direction.clusterMedianAtr10Bps
+  const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
+  if (Math.abs(rqBps) < minBenchBps) {
+    return emptySelection(rqBps, rqBenchmarkAtr10Bps, [], direction)
+  }
+
+  const side: 1 | -1 = rqBps > 0 ? 1 : -1
+  const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
+
+  // Pass 2: Evaluate member eligibility, liquidity, reversal/VWAP guards, and scoring for actual entries.
+  const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
+  const pinnedEtf = etfPool.length > 0
+  const shortEligibilitySymbols: string[] = []
+  const logDenom = Math.log1p(config.liqRefMultiple)
+  for (const member of observedMembers) {
+    const { si, sym, cluster, px, retBps, atrBps, quote, driftBps, stats } = member
     if (quote === null || driftBps === null) continue
     // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
     if (
@@ -338,86 +442,36 @@ export const selectObservedP2Candidates = (input: {
       quote.bidPrice * (20_000 + config.maxObservedSpreadBps)
     )
       continue
-    const atrBps = atr[si]
-    if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
-
-    const direction = Math.sign(retBps)
-    if (direction * driftBps < -config.maxAdverseQuoteDriftBps) continue
+    if (atrBps === undefined) continue
+    const sideTobUsd = side > 0 ? quote.askNotionalUsd : quote.bidNotionalUsd
+    if (sideTobUsd < config.minObservedSideTobUsd) continue
+    if (side * driftBps < -config.maxAdverseQuoteDriftBps) continue
     const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
-    if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
-    if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
+    if (stats.retRecentBps !== null && side * stats.retRecentBps < -reversalLimit) continue
+    if (stats.windowVwap !== null && side * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
       continue
-    // A flat ETF can veto the basket. Prefer its LONG side when usable; otherwise its
-    // evidence depends on confirming SHORT eligibility just like a falling benchmark.
-    const eligible = (side: XenonOrderSide) =>
-      pinned || eligibleCandidate === undefined || eligibleCandidate(meta.symbol, side) === true
-    const long = direction >= 0 && quote.askNotionalUsd >= config.minObservedSideTobUsd && eligible('LONG')
-    const short = !long && direction <= 0 && quote.bidNotionalUsd >= config.minObservedSideTobUsd && eligible('SHORT')
-    if (!long && !short) continue
-    const dv = dvol[si]
-    const opportunity = {
-      ...leg,
-      retBps,
-      atrBps,
-      dvolUsd: dv !== undefined && Number.isFinite(dv) && dv > 0 ? dv : 0,
-      windowDollarVolumeUsd: stats.windowDollarVolumeUsd,
-      pathEfficiency: stats.pathEfficiency,
-      spreadBps: quote.spreadBps,
-      sideTobUsd: long ? quote.askNotionalUsd : quote.bidNotionalUsd,
-    }
-    // A filled ETF retains its measured benchmark return, not a second entry or a new borrow requirement.
-    if (meta.cluster === 'BROAD_INDEX') benchmarks.push({ ...opportunity, needsBorrow: short && !pinned })
-    if (!pinned) opportunities.push(opportunity)
-  }
 
-  if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
-  const universeMedianRetBps = medianFinite(validReturns)
-  if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null)
-  const benchmark = benchmarks.sort(compareBenchmarks)[0]
-  const rqBps = benchmark?.retBps ?? universeMedianRetBps
-  const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
-  const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
-  const side = rqBps > 0 ? 1 : -1
-  // Resolve the provisional benchmark and possible substitutes before trusting a veto or fallback.
-  const shortEligibilitySymbols: string[] = []
-  if (benchmark?.needsBorrow === true) {
-    for (const row of benchmarks) {
-      if (pinnedSymbols?.has(row.sym) === true) break
-      if (row.needsBorrow) shortEligibilitySymbols.push(row.sym)
-    }
-  }
-  const admitted = Math.abs(rqBps) >= minBenchBps && universeMedianRetBps * side >= 0
-  const possibleShortFallback =
-    shortEligibilitySymbols.length > 0 &&
-    universeMedianRetBps <= 0 &&
-    (universeMedianRetBps <= -minBenchBps || benchmarks.some((row) => row.retBps <= -minBenchBps))
-  if (!admitted && !possibleShortFallback) {
-    return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
-  }
-
-  const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
-  const logDenom = Math.log1p(config.liqRefMultiple)
-  for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
-    const netRet30Bps = side * retBps - 2 * spreadBps
+    const netRet30Bps = side * retBps - 2 * quote.spreadBps
     if (netRet30Bps < config.minNetSignalBps) continue
     const volBps = Math.max(atrBps, 50)
     const volNormNetSignal = netRet30Bps / volBps
     if (volNormNetSignal < config.minVolNormNetSignal) continue
 
     const etf = cluster === 'BROAD_INDEX'
-    const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
+    const relativeStrength = etf ? 0 : side * (retBps - direction.clusterMedianRetBps)
     if (relativeStrength < 0) continue
-    const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
+    if (eligibleCandidate !== undefined && eligibleCandidate(sym, orderSide) !== true) continue
+
+    const effFactor = 0.5 + 0.5 * clip(stats.pathEfficiency, 0, 1)
     const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
     const score = (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * effFactor * liqFactor
     if (!Number.isFinite(score) || score <= 0) continue
 
-    if (side < 0 && !etf && !pinnedClusters.has(cluster)) shortEligibilitySymbols.push(sym)
+    if (side < 0 && (etf ? !pinnedEtf : !pinnedClusters.has(cluster))) shortEligibilitySymbols.push(sym)
     const pool = etf ? etfPool : corePool
-    pool.push({ si, sym, cluster, px, score, netRet30Bps, spreadBps, sideTobUsd, pinned: false })
+    pool.push({ si, sym, cluster, px, score, netRet30Bps, spreadBps: quote.spreadBps, sideTobUsd, pinned: false })
   }
 
-  if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
   const coreLegs: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
   for (const candidate of corePool.sort(compareRankedCandidates)) {
@@ -433,5 +487,14 @@ export const selectObservedP2Candidates = (input: {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 
-  return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, shortEligibilitySymbols, netSignalBpsBySymbol }
+  return {
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    side,
+    coreLegs,
+    etfLegs,
+    shortEligibilitySymbols,
+    netSignalBpsBySymbol,
+    clusterDirection: direction,
+  }
 }
