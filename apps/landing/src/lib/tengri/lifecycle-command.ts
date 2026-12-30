@@ -17,7 +17,7 @@ type LifecycleCommand = MessageInitShape<typeof ExecuteCommandRequestSchema>['co
 
 export type LifecycleIntent =
   | { operationId: string; action: 'create'; displayName: string }
-  | { operationId: string; action: 'sleep' | 'resume' | 'delete'; agentId: string; workspaceUid: string }
+  | { operationId: string; action: 'start' | 'delete'; agentId: string; workspaceUid: string }
 
 function requestHash(intent: LifecycleIntent) {
   const request =

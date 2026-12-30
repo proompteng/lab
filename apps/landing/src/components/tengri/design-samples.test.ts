@@ -6,7 +6,7 @@ const examples: DesignSamples = {
   results: {
     'list-threads': { threads: [{ id: 'sample' }], nextCursor: null },
     'list-files': { entries: [], path: '/workspace' },
-    'sleep-agent': { unexpected: true },
+    'start-agent': { unexpected: true },
   },
   histories: { sample: '{"type":"complete"}\n' },
 }
@@ -40,5 +40,5 @@ test('returns fresh streams, only matches known sample threads and leaves mutati
   expect(sampleResponse({ ...history, threadId: 'unknown' })).toBeUndefined()
   expect(sampleResponse({ action: 'list-files', agentId, path: '/workspace' })).toBeDefined()
   expect(sampleResponse({ action: 'list-files', agentId, path: '/workspace/app' })).toBeUndefined()
-  expect(sampleResponse({ action: 'sleep-agent', agentId, workspaceUid: 'demo' })).toBeUndefined()
+  expect(sampleResponse({ action: 'start-agent', agentId, workspaceUid: 'demo' })).toBeUndefined()
 })

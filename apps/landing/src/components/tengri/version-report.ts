@@ -39,9 +39,7 @@ export function versionSummary(check: VersionCheck) {
     notes.push('The server and controller differ. A rollout may be in progress. Check again later.')
   if (tab === 'different') notes.push('Save your work, then reload this tab to load the served desktop.')
   if (guest === 'different')
-    notes.push(
-      'Sleep and wake keep the same guest. An operator can switch images during a planned restart and retain your files and chats.',
-    )
+    notes.push('An operator can switch images during a planned restart and retain your files and chats.')
   if (incomplete) {
     if (check.guestReady === false) notes.push('The controller has not confirmed a running guest.')
     if (check.guestReady === null || [tab, controller, guest].includes('unknown'))

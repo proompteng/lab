@@ -185,6 +185,12 @@ async function postTengriAction<Result>(
   }
 }
 
+export class PendingWorkspaceDeletion extends Error {
+  constructor() {
+    super('You asked to delete this workspace. Check its status before trying again.')
+  }
+}
+
 const pendingLifecycleSchema = z
   .array(
     z.strictObject({
@@ -196,7 +202,7 @@ const pendingLifecycleSchema = z
   .max(16)
 
 async function prepareLifecycleRequest(action: TengriAction, principalId?: string) {
-  if (!['create-agent', 'sleep-agent', 'resume-agent', 'delete-agent'].includes(action.action)) {
+  if (!['create-agent', 'start-agent', 'delete-agent'].includes(action.action)) {
     return { action, complete: (_outcome: 'committed' | 'superseded') => {} }
   }
   const principal = z.string().min(1).max(200).safeParse(principalId)
@@ -212,9 +218,20 @@ async function prepareLifecycleRequest(action: TengriAction, principalId?: strin
       ? action.action
       : `${action.action}/${'workspaceUid' in action ? action.workspaceUid : ''}`
   const payload = JSON.stringify(action)
-  const read = () => pendingLifecycleSchema.parse(JSON.parse(localStorage.getItem(pendingLifecycleKey) ?? '[]'))
+  const read = () =>
+    pendingLifecycleSchema
+      .parse(JSON.parse(localStorage.getItem(pendingLifecycleKey) ?? '[]'))
+      .filter((entry) => !entry.key.startsWith('sleep-agent/') && !entry.key.startsWith('resume-agent/'))
   const pending = await navigator.locks.request(pendingLifecycleKey, () => {
     const entries = read()
+    // A deletion stops the guest before removal. A reload or second tab
+    // must not start it between those steps, even if the response was lost.
+    if (
+      action.action === 'start-agent' &&
+      entries.some((entry) => entry.key === `delete-agent/${action.workspaceUid}`)
+    ) {
+      throw new PendingWorkspaceDeletion()
+    }
     const existing = entries.find((entry) => entry.key === key)
     if (existing && existing.payload !== payload && action.action !== 'create-agent') {
       throw new Error('A workspace change is already recorded. Refresh the desktop or retry it with the same name.')
@@ -244,8 +261,11 @@ async function prepareLifecycleRequest(action: TengriAction, principalId?: strin
           const agentId = `agent-${(await sha256Hex(`ofz.workspace.v1\n${owner}\n${creation.operationId}`)).slice(0, 32)}`
           if (agentId === action.agentId) removedCreationId = creation.operationId
         }
+        const retiredStart =
+          outcome === 'committed' && action.action === 'delete-agent' ? `start-agent/${action.workspaceUid}` : undefined
         const current = entries.filter(
           (entry) =>
+            entry.key !== retiredStart &&
             (entry.key !== key || entry.operationId !== pending.operationId) &&
             (entry.key !== 'create-agent' || entry.operationId !== removedCreationId),
         )
@@ -266,11 +286,9 @@ function guestActionAgentId(action: TengriAction) {
     case 'unpublish-app':
     case 'create-agent':
     case 'delete-agent':
-    case 'resume-agent':
+    case 'start-agent':
     case 'revoke-editor-sessions':
     case 'revoke-preview-session':
-    case 'sleep-agent':
-    case 'update-power-settings':
     case 'workspace-versions':
       return null
     default:

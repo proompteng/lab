@@ -97,9 +97,7 @@ async fn controller_metadata_roundtrip(
             image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
             architecture: MicroVMArchitecture::Amd64,
             resources: MicroVMResources::default(),
-            power: Default::default(),
             created_at: chrono::Utc::now().to_rfc3339(),
-            idle_deadline: chrono::Utc::now().to_rfc3339(),
             slot: None,
         },
     );
