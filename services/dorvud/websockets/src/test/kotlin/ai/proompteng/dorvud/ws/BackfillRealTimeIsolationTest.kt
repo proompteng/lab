@@ -19,6 +19,7 @@ import io.ktor.websocket.readText
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -234,14 +235,14 @@ class BackfillRealTimeIsolationTest {
         BoundedBufferKafkaProducer(
           clientId = "shared-stall-repro",
           capacityBytes = 120_000L,
-          drainIntervalNanos = TimeUnit.MICROSECONDS.toNanos(1_000L),
+          drainIntervalNanos = TimeUnit.MICROSECONDS.toNanos(4_500L),
         )
       try {
         val quoteLatenciesMs = ConcurrentLinkedQueue<Long>()
         val burstStarted = CompletableDeferred<Unit>()
         val payloadPadding = "x".repeat(400)
         val liveQuotes =
-          launch {
+          launch(Dispatchers.IO) {
             burstStarted.await()
             repeat(20) { idx ->
               val sentAt = System.nanoTime()
@@ -254,9 +255,9 @@ class BackfillRealTimeIsolationTest {
             }
           }
         val tradeBurst =
-          launch {
+          launch(Dispatchers.IO) {
             burstStarted.complete(Unit)
-            repeat(1_500) { idx ->
+            repeat(600) { idx ->
               shared.mock.send(ProducerRecord("torghut.trades.v1", "NVDA", """{"id":$idx,"pad":"$payloadPadding"}""")) { _, _ -> }
             }
           }

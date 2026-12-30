@@ -1,6 +1,10 @@
 package ai.proompteng.dorvud.ws
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -147,8 +151,13 @@ internal class BarRecovery(
     publish: suspend (AlpacaBar) -> Unit,
   ): BarRecoveryResult =
     reconcileBatch(now, symbols, fetch, seed) { batch ->
-      for (bar in batch) {
-        publish(bar)
+      coroutineScope {
+        batch
+          .map { bar ->
+            async(start = CoroutineStart.UNDISPATCHED) {
+              publish(bar)
+            }
+          }.awaitAll()
       }
     }
 
