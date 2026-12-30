@@ -58,7 +58,6 @@ import {
 } from './v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
 import {
-  conservativeXenonEntryEconomics,
   conservativeXenonExposurePriceMicros,
   maxExecutableV60Shares,
   type ConservativeXenonEntryEconomics,
