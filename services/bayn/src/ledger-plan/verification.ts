@@ -49,9 +49,18 @@ const verifyUniqueExact = <Record extends { readonly id: bigint }>(
   expected: readonly Record[],
   matches: (actualValue: Record, expectedValue: Record) => boolean,
 ): Result.Result<void, LedgerValidationError> => {
-  const actualDuplicateId = duplicateRecordId(actual)
-  const expectedDuplicateId = duplicateRecordId(expected)
-  if (actual.length !== expected.length || actualDuplicateId !== undefined || expectedDuplicateId !== undefined) {
+  const expectedById = new Map<bigint, Record>()
+  let expectedDuplicateId: bigint | undefined
+  for (let index = 0; index < expected.length; index += 1) {
+    const value = expected[index]!
+    if (expectedById.has(value.id)) {
+      if (expectedDuplicateId === undefined) expectedDuplicateId = value.id
+    } else {
+      expectedById.set(value.id, value)
+    }
+  }
+  if (actual.length !== expected.length || expectedDuplicateId !== undefined) {
+    const actualDuplicateId = duplicateRecordId(actual)
     return failLedgerValidation({
       operation,
       reason: 'record-set-mismatch',
@@ -66,22 +75,43 @@ const verifyUniqueExact = <Record extends { readonly id: bigint }>(
     })
   }
 
-  const expectedById = new Map(expected.map((value) => [value.id, value]))
-  for (const value of actual) {
-    const expectedValue = expectedById.get(value.id)
-    if (expectedValue === undefined || !matches(value, expectedValue)) {
+  const seen = new Set<bigint>()
+  let firstMismatch: { readonly actual: Record; readonly expected: Record | undefined } | undefined
+  for (let index = 0; index < actual.length; index += 1) {
+    const value = actual[index]!
+    if (seen.has(value.id)) {
       return failLedgerValidation({
         operation,
-        reason: 'record-mismatch',
-        detail: `${kind} ${value.id} does not match its plan`,
+        reason: 'record-set-mismatch',
+        detail: `${kind} set mismatch: expected ${expected.length}, received ${actual.length}`,
         material: {
           kind,
-          id: value.id,
-          actual: value,
-          expected: expectedValue,
+          expectedCount: expected.length,
+          actualCount: actual.length,
+          duplicateId: value.id,
         },
       })
     }
+    seen.add(value.id)
+    if (firstMismatch === undefined) {
+      const expectedValue = expectedById.get(value.id)
+      if (expectedValue === undefined || !matches(value, expectedValue)) {
+        firstMismatch = { actual: value, expected: expectedValue }
+      }
+    }
+  }
+  if (firstMismatch !== undefined) {
+    return failLedgerValidation({
+      operation,
+      reason: 'record-mismatch',
+      detail: `${kind} ${firstMismatch.actual.id} does not match its plan`,
+      material: {
+        kind,
+        id: firstMismatch.actual.id,
+        actual: firstMismatch.actual,
+        expected: firstMismatch.expected,
+      },
+    })
   }
   return Result.succeed(undefined)
 }
@@ -162,71 +192,19 @@ export interface LedgerBalances {
   readonly transfersById: ReadonlyMap<bigint, LedgerTransferRecord>
 }
 
-export const reconcileBalances = (
+interface MutableBalance {
+  debits: bigint
+  credits: bigint
+}
+
+const verifyAccountBalances = (
   operation: 'check-run' | 'reconcile' | 'verify-account',
   accounts: readonly LedgerAccountRecord[],
-  transfers: readonly LedgerTransferRecord[],
+  balances: ReadonlyMap<bigint, MutableBalance>,
   runId?: string,
-): Result.Result<LedgerBalances, LedgerValidationError> => {
-  const accountDuplicateId = duplicateRecordId(accounts)
-  if (accountDuplicateId !== undefined) {
-    return failLedgerValidation({
-      operation,
-      reason: 'duplicate-account',
-      detail:
-        runId === undefined
-          ? `ledger contains duplicate account ${accountDuplicateId}`
-          : `run ${runId} contains duplicate account ${accountDuplicateId}`,
-      material: { ...(runId === undefined ? {} : { runId }), accountId: accountDuplicateId },
-    })
-  }
-  const transferDuplicateId = duplicateRecordId(transfers)
-  if (transferDuplicateId !== undefined) {
-    return failLedgerValidation({
-      operation,
-      reason: 'duplicate-transfer',
-      detail:
-        runId === undefined
-          ? `ledger contains duplicate transfer ${transferDuplicateId}`
-          : `run ${runId} contains duplicate transfer ${transferDuplicateId}`,
-      material: { ...(runId === undefined ? {} : { runId }), transferId: transferDuplicateId },
-    })
-  }
-
-  const accountsById = new Map(accounts.map((account) => [account.id, account]))
-  const transfersById = new Map(transfers.map((transfer) => [transfer.id, transfer]))
-  const balances = new Map(accounts.map((account) => [account.id, { debits: 0n, credits: 0n }]))
-  for (const transfer of transfers) {
-    const debit = balances.get(transfer.debit_account_id)
-    const credit = balances.get(transfer.credit_account_id)
-    if (debit === undefined || credit === undefined) {
-      return failLedgerValidation({
-        operation,
-        reason: 'unknown-account-reference',
-        detail:
-          runId === undefined
-            ? `transfer ${transfer.id} references an unknown account`
-            : `run ${runId} transfer ${transfer.id} references an account outside the run`,
-        material: {
-          ...(runId === undefined ? {} : { runId }),
-          transferId: transfer.id,
-          debitAccountId: transfer.debit_account_id,
-          creditAccountId: transfer.credit_account_id,
-        },
-      })
-    }
-    if (transfer.debit_account_id === transfer.credit_account_id) {
-      balances.set(transfer.debit_account_id, {
-        debits: debit.debits + transfer.amount,
-        credits: debit.credits + transfer.amount,
-      })
-    } else {
-      balances.set(transfer.debit_account_id, { debits: debit.debits + transfer.amount, credits: debit.credits })
-      balances.set(transfer.credit_account_id, { debits: credit.debits, credits: credit.credits + transfer.amount })
-    }
-  }
-
-  for (const account of accounts) {
+): Result.Result<void, LedgerValidationError> => {
+  for (let index = 0; index < accounts.length; index += 1) {
+    const account = accounts[index]!
     const balance = balances.get(account.id)
     if (balance === undefined) {
       return failLedgerValidation({
@@ -256,7 +234,178 @@ export const reconcileBalances = (
       })
     }
   }
+  return Result.succeed(undefined)
+}
+
+export const reconcileBalances = (
+  operation: 'check-run' | 'reconcile' | 'verify-account',
+  accounts: readonly LedgerAccountRecord[],
+  transfers: readonly LedgerTransferRecord[],
+  runId?: string,
+): Result.Result<LedgerBalances, LedgerValidationError> => {
+  const accountsById = new Map<bigint, LedgerAccountRecord>()
+  const balances = new Map<bigint, MutableBalance>()
+  for (let index = 0; index < accounts.length; index += 1) {
+    const account = accounts[index]!
+    if (accountsById.has(account.id)) {
+      return failLedgerValidation({
+        operation,
+        reason: 'duplicate-account',
+        detail:
+          runId === undefined
+            ? `ledger contains duplicate account ${account.id}`
+            : `run ${runId} contains duplicate account ${account.id}`,
+        material: { ...(runId === undefined ? {} : { runId }), accountId: account.id },
+      })
+    }
+    accountsById.set(account.id, account)
+    balances.set(account.id, { debits: 0n, credits: 0n })
+  }
+
+  const transfersById = new Map<bigint, LedgerTransferRecord>()
+  let unknownTransfer: LedgerTransferRecord | undefined
+  for (let index = 0; index < transfers.length; index += 1) {
+    const transfer = transfers[index]!
+    if (transfersById.has(transfer.id)) {
+      return failLedgerValidation({
+        operation,
+        reason: 'duplicate-transfer',
+        detail:
+          runId === undefined
+            ? `ledger contains duplicate transfer ${transfer.id}`
+            : `run ${runId} contains duplicate transfer ${transfer.id}`,
+        material: { ...(runId === undefined ? {} : { runId }), transferId: transfer.id },
+      })
+    }
+    transfersById.set(transfer.id, transfer)
+    const debit = balances.get(transfer.debit_account_id)
+    const credit = balances.get(transfer.credit_account_id)
+    if (debit === undefined || credit === undefined) {
+      if (unknownTransfer === undefined) unknownTransfer = transfer
+      continue
+    }
+    debit.debits += transfer.amount
+    credit.credits += transfer.amount
+  }
+
+  if (unknownTransfer !== undefined) {
+    return failLedgerValidation({
+      operation,
+      reason: 'unknown-account-reference',
+      detail:
+        runId === undefined
+          ? `transfer ${unknownTransfer.id} references an unknown account`
+          : `run ${runId} transfer ${unknownTransfer.id} references an account outside the run`,
+      material: {
+        ...(runId === undefined ? {} : { runId }),
+        transferId: unknownTransfer.id,
+        debitAccountId: unknownTransfer.debit_account_id,
+        creditAccountId: unknownTransfer.credit_account_id,
+      },
+    })
+  }
+
+  const balanceCheck = verifyAccountBalances(operation, accounts, balances, runId)
+  if (Result.isFailure(balanceCheck)) return Result.fail(balanceCheck.failure)
   return Result.succeed({ accountsById, transfersById })
+}
+
+/**
+ * Verifies exact account/transfer sets, metadata, and posted balances in a single pass.
+ * Consumes the caller-owned expected maps to avoid duplicate index allocations.
+ */
+export const reconcileOwnedAccountIndex = (
+  expectedAccountsById: Map<bigint, LedgerAccountRecord>,
+  expectedTransfersById: Map<bigint, LedgerTransferRecord>,
+  actualAccounts: readonly LedgerAccountRecord[],
+  actualTransfers: readonly LedgerTransferRecord[],
+  operation: 'reconcile' | 'verify-account' = 'verify-account',
+): Result.Result<void, LedgerValidationError> => {
+  if (actualAccounts.length !== expectedAccountsById.size) {
+    return failLedgerValidation({
+      operation,
+      reason: 'record-set-mismatch',
+      detail: `account set mismatch: expected ${expectedAccountsById.size}, received ${actualAccounts.length}`,
+      material: {
+        kind: 'account',
+        expectedCount: expectedAccountsById.size,
+        actualCount: actualAccounts.length,
+      },
+    })
+  }
+  const balances = new Map<bigint, MutableBalance>()
+  for (let index = 0; index < actualAccounts.length; index += 1) {
+    const account = actualAccounts[index]!
+    const expected = expectedAccountsById.get(account.id)
+    if (expected === undefined) {
+      return failLedgerValidation({
+        operation,
+        reason: 'record-mismatch',
+        detail: `account ${account.id} does not match its plan`,
+        material: { kind: 'account', id: account.id, actual: account, expected },
+      })
+    }
+    expectedAccountsById.delete(account.id)
+    if (!accountMetadataMatches(account, expected)) {
+      return failLedgerValidation({
+        operation,
+        reason: 'record-mismatch',
+        detail: `account ${account.id} does not match its plan`,
+        material: { kind: 'account', id: account.id, actual: account, expected },
+      })
+    }
+    balances.set(account.id, { debits: 0n, credits: 0n })
+  }
+
+  if (actualTransfers.length !== expectedTransfersById.size) {
+    return failLedgerValidation({
+      operation,
+      reason: 'record-set-mismatch',
+      detail: `transfer set mismatch: expected ${expectedTransfersById.size}, received ${actualTransfers.length}`,
+      material: {
+        kind: 'transfer',
+        expectedCount: expectedTransfersById.size,
+        actualCount: actualTransfers.length,
+      },
+    })
+  }
+  let unknownAccountTransfer: LedgerTransferRecord | undefined
+  for (let index = 0; index < actualTransfers.length; index += 1) {
+    const transfer = actualTransfers[index]!
+    const expected = expectedTransfersById.get(transfer.id)
+    if (expected === undefined || !transferMetadataMatches(transfer, expected)) {
+      return failLedgerValidation({
+        operation,
+        reason: 'record-mismatch',
+        detail: `transfer ${transfer.id} does not match its plan`,
+        material: { kind: 'transfer', id: transfer.id, actual: transfer, expected },
+      })
+    }
+    expectedTransfersById.delete(transfer.id)
+    const debit = balances.get(transfer.debit_account_id)
+    const credit = balances.get(transfer.credit_account_id)
+    if (debit === undefined || credit === undefined) {
+      if (unknownAccountTransfer === undefined) unknownAccountTransfer = transfer
+      continue
+    }
+    debit.debits += transfer.amount
+    credit.credits += transfer.amount
+  }
+
+  if (unknownAccountTransfer !== undefined) {
+    return failLedgerValidation({
+      operation,
+      reason: 'unknown-account-reference',
+      detail: `transfer ${unknownAccountTransfer.id} references an unknown account`,
+      material: {
+        transferId: unknownAccountTransfer.id,
+        debitAccountId: unknownAccountTransfer.debit_account_id,
+        creditAccountId: unknownAccountTransfer.credit_account_id,
+      },
+    })
+  }
+
+  return verifyAccountBalances(operation, actualAccounts, balances)
 }
 
 export const reconcileLedgerPlan = (
@@ -264,8 +413,72 @@ export const reconcileLedgerPlan = (
   actualAccounts: readonly LedgerAccountRecord[],
   actualTransfers: readonly LedgerTransferRecord[],
   operation: 'reconcile' | 'verify-account' = 'reconcile',
-): Result.Result<void, LedgerValidationError> =>
-  Result.gen(function* () {
-    yield* verifyLedgerPlanRecords(operation, 'account', 'transfer', plan, actualAccounts, actualTransfers)
-    yield* reconcileBalances(operation, actualAccounts, actualTransfers)
-  })
+): Result.Result<void, LedgerValidationError> => {
+  if (actualAccounts.length !== plan.accounts.length) {
+    return verifyExactAccounts(operation, 'account', actualAccounts, plan.accounts)
+  }
+  const expectedAccountsById = new Map<bigint, LedgerAccountRecord>()
+  for (let index = 0; index < plan.accounts.length; index += 1) {
+    const account = plan.accounts[index]!
+    if (expectedAccountsById.has(account.id)) {
+      return verifyExactAccounts(operation, 'account', actualAccounts, plan.accounts)
+    }
+    expectedAccountsById.set(account.id, account)
+  }
+
+  const balances = new Map<bigint, MutableBalance>()
+  for (let index = 0; index < actualAccounts.length; index += 1) {
+    const account = actualAccounts[index]!
+    const expected = expectedAccountsById.get(account.id)
+    if (expected === undefined || !accountMetadataMatches(account, expected)) {
+      return verifyExactAccounts(operation, 'account', actualAccounts, plan.accounts)
+    }
+    expectedAccountsById.delete(account.id)
+    balances.set(account.id, { debits: 0n, credits: 0n })
+  }
+
+  if (actualTransfers.length !== plan.transfers.length) {
+    return verifyExactTransfers(operation, 'transfer', actualTransfers, plan.transfers)
+  }
+  const expectedTransfersById = new Map<bigint, LedgerTransferRecord>()
+  for (let index = 0; index < plan.transfers.length; index += 1) {
+    const transfer = plan.transfers[index]!
+    if (expectedTransfersById.has(transfer.id)) {
+      return verifyExactTransfers(operation, 'transfer', actualTransfers, plan.transfers)
+    }
+    expectedTransfersById.set(transfer.id, transfer)
+  }
+
+  let unknownAccountTransfer: LedgerTransferRecord | undefined
+  for (let index = 0; index < actualTransfers.length; index += 1) {
+    const transfer = actualTransfers[index]!
+    const expected = expectedTransfersById.get(transfer.id)
+    if (expected === undefined || !transferMetadataMatches(transfer, expected)) {
+      return verifyExactTransfers(operation, 'transfer', actualTransfers, plan.transfers)
+    }
+    expectedTransfersById.delete(transfer.id)
+    const debit = balances.get(transfer.debit_account_id)
+    const credit = balances.get(transfer.credit_account_id)
+    if (debit === undefined || credit === undefined) {
+      if (unknownAccountTransfer === undefined) unknownAccountTransfer = transfer
+      continue
+    }
+    debit.debits += transfer.amount
+    credit.credits += transfer.amount
+  }
+
+  if (unknownAccountTransfer !== undefined) {
+    return failLedgerValidation({
+      operation,
+      reason: 'unknown-account-reference',
+      detail: `transfer ${unknownAccountTransfer.id} references an unknown account`,
+      material: {
+        transferId: unknownAccountTransfer.id,
+        debitAccountId: unknownAccountTransfer.debit_account_id,
+        creditAccountId: unknownAccountTransfer.credit_account_id,
+      },
+    })
+  }
+
+  return verifyAccountBalances(operation, actualAccounts, balances)
+}

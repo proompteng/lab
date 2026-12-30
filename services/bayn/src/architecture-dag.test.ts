@@ -275,6 +275,9 @@ describe('architecture DAG and layering invariants', () => {
       'jev/intraday-regime-policy.ts',
       'jev/probability-calibration.ts',
       'jev/risk-parity-sizing.ts',
+      // Only complete frozen fill projections and their exact prior/current split.
+      // Order, position and fee checks run again for every reentry decision.
+      'jev/session-reentry-policy.ts',
       'jev/short-liquidity-gate.ts',
       'jev/trade-anchored-entry.ts',
       'jev/trading-signals.ts',

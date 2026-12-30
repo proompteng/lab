@@ -28,6 +28,7 @@ import {
   ValuationStore,
 } from '../db/execution-store/contract'
 import type { ExecutionCycleClosure, ExecutionCycleClosureStoreShape } from '../db/execution-cycle-closure'
+import { advanceExecutionOnce } from '../execution/advance'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
 import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { bindCycleExecutionSession } from '../execution-session'
@@ -49,6 +50,7 @@ import {
 } from '../execution/contracts'
 import {
   completeExecutionControllerTick,
+  decodeExecutionAdvanceStepResult,
   decideExecutionControllerActivation,
   executionControllerSuccessorSchedule,
 } from '../execution/controller'
@@ -79,7 +81,7 @@ import { makeJevStrategyRuntime } from '../strategy'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
-import { utcInstantFromEpochMillis } from '../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { CandidateObservationStore } from './candidate-observation'
 import { DecisionConstruction } from '../decision-construction'
 import { JevBatchStore } from '../jev/batch-evaluation'
@@ -659,6 +661,37 @@ const makeCycleStore = (cycles: () => readonly AutonomousCycle[]): CycleStoreSha
   finish: () => Effect.die(new Error('unexpected finish')),
   block: () => Effect.die(new Error('unexpected block')),
 })
+
+const concurrentV59Fixture = (baseCycle: AutonomousCycle, digits: readonly string[], recordPass = Effect.void) => {
+  const protocol = candidateJevProtocolV59Document
+  const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  const cycles = digits.map((digit) => ({
+    ...baseCycle,
+    identity: { ...baseCycle.identity, executionPolicy, cycleId: digit.repeat(64) },
+  }))
+  const store: CycleStoreShape = {
+    ...makeCycleStore(() => cycles),
+    readDecisionDocument: () =>
+      Effect.succeed(
+        Option.some({
+          mode: Authority.Execution,
+          bindings: { policyHash: Result.getOrThrow(canonicalHashV1Result(policy)) },
+        } as never),
+      ),
+  }
+  const driver = Effect.fromResult(
+    makeRecoveryFirstCycleDriver(
+      { ...makeDriverInput(noMarketData), strategy: makeJevStrategyRuntime(protocol, strategy.provenance) },
+      { cycleBindingId: generationHash, recordPass: () => recordPass },
+      { ...makePreparation(), executionModel: protocol.executionModel, executionPolicy },
+      policy,
+      { _tag: 'Mutation', executionProgram: makeTestProgram() },
+      () => Effect.die(new Error('unexpected buildDecision')),
+      'mutation autonomous cycle loop',
+    ),
+  ).pipe(Effect.flatten)
+  return { cycles, store, driver, protocol }
+}
 
 describe('Jev timed-exit outage recovery and signaling', () => {
   test('emits first missed-window signal once during 30s NO_ADMISSIBLE_CUT outage and recovers before deadline', async () => {
@@ -2567,6 +2600,91 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     })
   })
 
+  test.each([
+    { elapsedMs: 0, recordingMs: 0, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION', expectedDelayMs: 1_250 },
+    { elapsedMs: 0, recordingMs: 500, waitReason: 'MUTATION_RECOVERY_BACKOFF', expectedDelayMs: 750 },
+    { elapsedMs: 0, recordingMs: 1_250, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION', expectedDelayMs: 1 },
+    { elapsedMs: 1_250, recordingMs: 0, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION', expectedDelayMs: 5_000 },
+    { elapsedMs: 1_250, recordingMs: 0, waitReason: 'MUTATION_RECOVERY_BACKOFF', expectedDelayMs: 5_000 },
+  ] as const)(
+    'v59 keeps the next hold or evidence wake during $waitReason ($elapsedMs ms into the first window, $recordingMs ms recording)',
+    async ({ elapsedMs, recordingMs, waitReason, expectedDelayMs }) => {
+      const { baseCycle, plan } = makeHeldFixture(entryFillAt)
+      if (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4') throw new Error('Expected a funded long plan')
+      const held = { ...plan, levels: { ...plan.levels, maximumHoldingMinutes: 149 } }
+      const observedAt = utcInstantFromEpochMillis(Date.parse('2026-09-04T19:00:10.000Z') + elapsedMs)
+      const digits = waitReason === 'MUTATION_RECOVERY_BACKOFF' ? ['2', '1', '3'] : ['1', '2']
+      const { store, driver, protocol } = concurrentV59Fixture(baseCycle, digits, TestClock.adjust(recordingMs))
+      const scan = spyOn(boundExecution, 'executeBoundExecutionCycle').mockImplementation(
+        (_input, _preparation, _policy, cycle) => {
+          if (cycle.identity.cycleId === '3'.repeat(64))
+            return Effect.succeed({ _tag: 'Wait', waitReason: 'MUTATION_RECOVERY_BACKOFF', observedAt })
+          const fill =
+            cycle.identity.cycleId === '1'.repeat(64) ? '2026-09-04T16:31:40.000Z' : '2026-09-04T16:31:41.250Z'
+          const schedule = jevMaximumHoldSchedule(fill, held, protocol)
+          const due = observedAt >= (schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt)
+          return Effect.succeed({
+            _tag: 'Wait',
+            waitReason: due ? 'JEV_POSITION_AWAITING_RECONCILIATION' : 'JEV_POSITION_HELD',
+            observedAt,
+            maximumHoldEvaluatedAt: observedAt,
+            ...schedule,
+          })
+        },
+      )
+      try {
+        const step = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(observedAt))
+            const command = { controllerKey, epoch: 1, sequence: 0, issuedAt: observedAt, sourceRevision }
+            const { observation, _tag, receiptHash, nextDelayMs, nextWakeAt } = yield* advanceExecutionOnce(
+              command,
+              yield* driver,
+            )
+            return yield* Effect.fromResult(
+              decodeExecutionAdvanceStepResult({
+                completedAt: yield* currentUtcInstant,
+                observation,
+                outcome: { _tag, receiptHash, nextDelayMs, nextWakeAt },
+              }),
+            )
+          }).pipe(
+            Effect.provideService(
+              BrokerRead,
+              makeBrokerReadFor(
+                () => observedAt,
+                (at) =>
+                  Effect.succeed({
+                    value: makeBrokerAccount(at),
+                    evidence: { requestId: 'acct', status: 200, contentHash: '1'.repeat(64), observedAt: at },
+                  }),
+              ),
+            ),
+            Effect.provideService(CycleStore, store),
+            Effect.provide(
+              makeExecutionStores(
+                (at) => Effect.succeed(makeReconciliationAt(at)),
+                () => undefined,
+              )(() => observedAt),
+            ),
+            Effect.provide(makeUnusedJevServices()),
+            withFixtureIntentStore({}),
+            withFixtureMutationStore({}),
+            Effect.provideService(JevPositionStore, { read: () => Effect.die(new Error('unexpected position read')) }),
+            Effect.provide(TestClock.layer()),
+          ),
+        )
+        const expectedWake = utcInstantFromEpochMillis(Date.parse(observedAt) + recordingMs + expectedDelayMs)
+        expect(step.observation).toMatchObject({ result: 'SUCCESS', waitReason })
+        expect(step.outcome.nextWakeAt).toBe(expectedWake)
+        expect(step.outcome.nextDelayMs).toBe(expectedDelayMs)
+        expect(Result.getOrThrow(executionControllerSuccessorSchedule({}, step)).nextDueAt).toBe(expectedWake)
+      } finally {
+        scan.mockRestore()
+      }
+    },
+  )
+
   const unresolvedWaits = [
     'JEV_POSITION_AWAITING_RECONCILIATION',
     'PROTECTION_AWAITING_RECONCILIATION',
@@ -2581,12 +2699,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       const exitWindowMs = Date.parse(f.maximumHoldExitAt)
       const logs = makeLogCapture()
       const restrictions: string[] = []
-      const protocol = candidateJevProtocolV59Document
-      const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
-      const cycles = ['1', '2', '3', '4'].map((digit) => ({
-        ...f.baseCycle,
-        identity: { ...f.baseCycle.identity, executionPolicy, cycleId: digit.repeat(64) },
-      }))
+      const { cycles, store, driver: makeDriver, protocol } = concurrentV59Fixture(f.baseCycle, ['1', '2', '3', '4'])
       const ids = cycles.map((cycle) => cycle.identity.cycleId)
       let unavailable = false
       const dueMs = Date.parse(f.maximumHoldDueAt)
@@ -2678,17 +2791,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
         await Effect.runPromise(
           Effect.gen(function* () {
             yield* TestClock.setTime(Date.parse(currentAt))
-            const driver = yield* Effect.fromResult(
-              makeRecoveryFirstCycleDriver(
-                { ...makeDriverInput(noMarketData), strategy: makeJevStrategyRuntime(protocol, strategy.provenance) },
-                { cycleBindingId: generationHash, recordPass: () => Effect.void },
-                { ...makePreparation(), executionModel: protocol.executionModel, executionPolicy },
-                policy,
-                { _tag: 'Mutation', executionProgram: makeTestProgram() },
-                () => Effect.die(new Error('unexpected buildDecision')),
-                'mutation autonomous cycle loop',
-              ),
-            ).pipe(Effect.flatten)
+            const driver = yield* makeDriver
 
             // Both healthy scans return the earlier deadline.
             const first = yield* driver.advance
@@ -2799,16 +2902,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
                       }),
               ),
             ),
-            Effect.provideService(CycleStore, {
-              ...makeCycleStore(() => cycles),
-              readDecisionDocument: () =>
-                Effect.succeed(
-                  Option.some({
-                    mode: Authority.Execution,
-                    bindings: { policyHash: Result.getOrThrow(canonicalHashV1Result(policy)) },
-                  } as never),
-                ),
-            }),
+            Effect.provideService(CycleStore, store),
             Effect.provide(
               makeExecutionStores(
                 (at) => Effect.succeed(makeReconciliationAt(at)),
