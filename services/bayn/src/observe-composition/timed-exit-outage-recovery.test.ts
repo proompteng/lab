@@ -71,6 +71,7 @@ import {
   type JevManagedPortfolio,
 } from '../jev/portfolio'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
+import type { ReconciliationWriteResult } from '../db/reconciliation'
 import type { ReconciliationPassResult } from '../reconciler'
 import { strictParseOptions } from '../schemas'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -314,7 +315,9 @@ const makeExecutionStores = (
           Effect.gen(function* () {
             const snap = yield* snapshot
             const recon = yield* reconcileFn(getObservedAt())
-            const persisted = {
+            const persisted: ReconciliationWriteResult = {
+              reentryFills: [],
+              equityFees: [],
               reconciliation: recon.report.reconciliation,
               metrics: recon.report.metrics,
               accountingHash: recon.brokerState.accountingHash,

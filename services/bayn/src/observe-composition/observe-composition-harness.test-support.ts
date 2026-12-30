@@ -524,6 +524,8 @@ export const makeExactReconciliationServices = (maximum: Authority = Authority.O
     marketCalendar: () => unusedRead,
   }
   const persisted: ReconciliationWriteResult = {
+    equityFees: [],
+    reentryFills: [],
     reconciliation: exact.report.reconciliation,
     metrics: exact.report.metrics,
     accountingHash: exact.brokerState.accountingHash,
