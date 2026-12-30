@@ -1,4 +1,6 @@
-import { Effect } from 'effect'
+import { types } from 'node:util'
+
+import { Effect, Result } from 'effect'
 
 import { stableU128, stableU64 } from './hash'
 import { InferenceCostError, inferenceStageKey } from './inference-costs'
@@ -8,6 +10,7 @@ import {
   inferenceExpenseLedger,
   inferenceExpenseScope,
   type InferenceExpensePlan,
+  type InferenceExpenseQuote,
   type InferenceExpenseRecord,
   type InferenceExpenseSnapshot,
 } from './inference-expense'
@@ -44,6 +47,123 @@ export const postInferenceExpenses = (client: TigerBeetleRequestClient, plan: In
     }
   })
 
+const emptyExpensePlan: InferenceExpensePlan = { accounts: [], transfers: [] }
+
+type PlainObjectSnapshot = {
+  readonly kind: 'object'
+  readonly entries: readonly (readonly [string, PlainSnapshot])[]
+}
+type PlainArraySnapshot = {
+  readonly kind: 'array'
+  readonly items: readonly PlainSnapshot[]
+}
+type PlainSnapshot = null | string | boolean | number | PlainObjectSnapshot | PlainArraySnapshot
+
+const UNCLONEABLE = Symbol('uncloneable')
+
+const snapshotPlainData = (value: unknown): PlainSnapshot | typeof UNCLONEABLE => {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') {
+    return value
+  }
+  if (typeof value !== 'object' || types.isProxy(value)) return UNCLONEABLE
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return UNCLONEABLE
+    if (Object.getOwnPropertySymbols(value).length !== 0) return UNCLONEABLE
+    const length = value.length
+    if (Object.getOwnPropertyNames(value).length !== length + 1) return UNCLONEABLE
+    const items: PlainSnapshot[] = []
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, index)
+      if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return UNCLONEABLE
+      const item = snapshotPlainData(descriptor.value)
+      if (item === UNCLONEABLE) return UNCLONEABLE
+      items.push(item)
+    }
+    return { kind: 'array', items }
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype) return UNCLONEABLE
+  if (Object.getOwnPropertySymbols(value).length !== 0) return UNCLONEABLE
+  const keys = Object.getOwnPropertyNames(value)
+  const entries: (readonly [string, PlainSnapshot])[] = []
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return UNCLONEABLE
+    const entryValue = snapshotPlainData(descriptor.value)
+    if (entryValue === UNCLONEABLE) return UNCLONEABLE
+    entries.push([key, entryValue])
+  }
+  return { kind: 'object', entries }
+}
+
+const snapshotPlainQuotes = (quotes: readonly InferenceExpenseQuote[]): readonly PlainSnapshot[] | null => {
+  const snapshots: PlainSnapshot[] = []
+  for (let index = 0; index < quotes.length; index += 1) {
+    const captured = snapshotPlainData(quotes[index])
+    if (captured === UNCLONEABLE) return null
+    snapshots.push(captured)
+  }
+  return snapshots
+}
+
+const matchesPlainSnapshot = (actual: unknown, expected: PlainSnapshot): boolean => {
+  if (expected === null || typeof expected !== 'object') return Object.is(actual, expected)
+  if (actual === null || typeof actual !== 'object' || types.isProxy(actual)) return false
+  if (expected.kind === 'array') {
+    if (!Array.isArray(actual)) return false
+    if (Object.getPrototypeOf(actual) !== Array.prototype) return false
+    if (Object.getOwnPropertySymbols(actual).length !== 0) return false
+    const length = expected.items.length
+    if (actual.length !== length || Object.getOwnPropertyNames(actual).length !== length + 1) return false
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(actual, index)
+      if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return false
+      if (!matchesPlainSnapshot(descriptor.value, expected.items[index]!)) return false
+    }
+    return true
+  }
+  if (Array.isArray(actual)) return false
+  if (Object.getPrototypeOf(actual) !== Object.prototype) return false
+  if (Object.getOwnPropertySymbols(actual).length !== 0) return false
+  if (Object.getOwnPropertyNames(actual).length !== expected.entries.length) return false
+  for (let index = 0; index < expected.entries.length; index += 1) {
+    const entry = expected.entries[index]!
+    const descriptor = Object.getOwnPropertyDescriptor(actual, entry[0])
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return false
+    if (!matchesPlainSnapshot(descriptor.value, entry[1])) return false
+  }
+  return true
+}
+
+const matchesCapturedQuotes = (
+  current: readonly InferenceExpenseQuote[],
+  captured: readonly PlainSnapshot[] | null,
+): boolean => {
+  if (captured === null || current.length !== captured.length) return false
+  for (let index = 0; index < captured.length; index += 1) {
+    if (!matchesPlainSnapshot(current[index], captured[index]!)) return false
+  }
+  return true
+}
+
+const buildExpensePlanPair = (
+  quotes: readonly InferenceExpenseQuote[],
+  verifiedQuotes: readonly InferenceExpenseQuote[],
+): Result.Result<
+  { readonly full: InferenceExpensePlan; readonly verified: InferenceExpensePlan },
+  InferenceCostError
+> =>
+  Result.gen(function* () {
+    const full = yield* buildInferenceExpensePlan(quotes)
+    const verified =
+      verifiedQuotes.length === quotes.length
+        ? full
+        : verifiedQuotes.length === 0
+          ? emptyExpensePlan
+          : yield* buildInferenceExpensePlan(verifiedQuotes)
+    return { full, verified }
+  })
+
 /** Verify a complete native ledger prefix, then attribute only the captured source quotes. */
 export const readInferenceExpenseLedger = <E, R>(
   client: TigerBeetleRequestClient,
@@ -52,10 +172,33 @@ export const readInferenceExpenseLedger = <E, R>(
 ) =>
   Effect.gen(function* () {
     const { accountBindingHash, sessionDate, asOf } = snapshot.evidence
-    const quotes = snapshot.quotes.map((row) => row.quote)
-    if (quotes.some((quote) => quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate))
-      return yield* new InferenceCostError({ message: 'Inference expense read mixes account or session scopes' })
-    const sourcePlan = yield* Effect.fromResult(buildInferenceExpensePlan(quotes))
+    const sourceQuotes: InferenceExpenseQuote[] = []
+    const sourceVerifiedFlags: boolean[] = []
+    const sourceVerifiedQuotes: InferenceExpenseQuote[] = []
+    for (const row of snapshot.quotes) {
+      const { quote, verifiedAt } = row
+      if (quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate)
+        return yield* new InferenceCostError({ message: 'Inference expense read mixes account or session scopes' })
+      const isVerified = verifiedAt !== null
+      sourceQuotes.push(quote)
+      sourceVerifiedFlags.push(isVerified)
+      if (isVerified) sourceVerifiedQuotes.push(quote)
+    }
+    const { full: sourcePlan, verified: sourceAcknowledged } = yield* Effect.fromResult(
+      buildExpensePlanPair(sourceQuotes, sourceVerifiedQuotes),
+    )
+    const sourceQuoteHashes: string[] = []
+    const quotedStages = new Set<string>()
+    const claimedRequestIds = new Set<string>()
+    const pricedStages = new Set<string>()
+    for (const quote of sourceQuotes) {
+      sourceQuoteHashes.push(quote.quoteHash)
+      const key = inferenceStageKey(quote.line)
+      quotedStages.add(key)
+      claimedRequestIds.add(quote.line.requestId)
+      if (quote.line.estimatedCostPicoUsd !== null) pricedStages.add(key)
+    }
+    const capturedSourceQuotes = snapshotPlainQuotes(sourceQuotes)
     const scope = inferenceExpenseScope(accountBindingHash, sessionDate)
     const base = {
       user_data_128: 0n,
@@ -103,17 +246,35 @@ export const readInferenceExpenseLedger = <E, R>(
     }
     // Quotes commit before posting. A later read can identify every owner at the pinned native cut.
     const current = yield* readCurrentQuotes
-    if (
-      current.some(({ quote }) => quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate)
-    )
-      return yield* new InferenceCostError({ message: 'Inference expense owners mix account or session scopes' })
-    const currentHashes = new Set(current.map(({ quote }) => quote.quoteHash))
-    if (quotes.some((quote) => !currentHashes.has(quote.quoteHash)))
+    const currentQuotes: InferenceExpenseQuote[] = []
+    const currentVerifiedQuotes: InferenceExpenseQuote[] = []
+    const currentHashes = new Set<string>()
+    let sameVerifiedFlags = current.length === sourceVerifiedFlags.length
+    for (let index = 0; index < current.length; index += 1) {
+      const { quote, verifiedAt } = current[index]!
+      if (quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate)
+        return yield* new InferenceCostError({ message: 'Inference expense owners mix account or session scopes' })
+      const isVerified = verifiedAt !== null
+      currentQuotes.push(quote)
+      currentHashes.add(quote.quoteHash)
+      if (isVerified) currentVerifiedQuotes.push(quote)
+      if (sameVerifiedFlags && isVerified !== sourceVerifiedFlags[index]) sameVerifiedFlags = false
+    }
+    if (sourceQuoteHashes.some((hash) => !currentHashes.has(hash)))
       return yield* new InferenceCostError({ message: 'Captured inference expense quote is no longer present' })
-    const plan = yield* Effect.fromResult(buildInferenceExpensePlan(current.map(({ quote }) => quote)))
-    const acknowledged = yield* Effect.fromResult(
-      buildInferenceExpensePlan(current.filter((row) => row.verifiedAt !== null).map((row) => row.quote)),
-    )
+    const { full: plan, verified: acknowledged } = matchesCapturedQuotes(currentQuotes, capturedSourceQuotes)
+      ? {
+          full: sourcePlan,
+          verified:
+            currentVerifiedQuotes.length === currentQuotes.length
+              ? sourcePlan
+              : currentVerifiedQuotes.length === 0
+                ? emptyExpensePlan
+                : sameVerifiedFlags
+                  ? sourceAcknowledged
+                  : yield* Effect.fromResult(buildInferenceExpensePlan(currentVerifiedQuotes)),
+        }
+      : yield* Effect.fromResult(buildExpensePlanPair(currentQuotes, currentVerifiedQuotes))
     const transfers = yield* readLedgerRecords(
       { ...base, timestamp_max: timestampMax },
       plan.transfers.length,
@@ -237,9 +398,6 @@ export const readInferenceExpenseLedger = <E, R>(
         })
     }
     const byId = new Map(transfers.map((row) => [row.id, row]))
-    const sourceAcknowledged = yield* Effect.fromResult(
-      buildInferenceExpensePlan(snapshot.quotes.filter((row) => row.verifiedAt !== null).map((row) => row.quote)),
-    )
     const sourceAcknowledgedIds = new Set(sourceAcknowledged.transfers.map((row) => row.id))
     const sourceAcknowledgedAccountIds = new Set(sourceAcknowledged.accounts.map((row) => row.id))
     yield* Effect.fromResult(
@@ -262,13 +420,6 @@ export const readInferenceExpenseLedger = <E, R>(
       const actual = byId.get(row.id)
       return actual === undefined ? [] : [actual]
     })
-    const quotedStages = new Set<string>()
-    const pricedStages = new Set<string>()
-    for (const quote of quotes) {
-      const key = inferenceStageKey(quote.line)
-      quotedStages.add(key)
-      if (quote.line.estimatedCostPicoUsd !== null) pricedStages.add(key)
-    }
     return {
       schemaVersion: 'bayn.inference-expense-ledger-report.v2' as const,
       accountBindingHash,
@@ -281,7 +432,7 @@ export const readInferenceExpenseLedger = <E, R>(
       invoiceReconciled: false as const,
       exactLedgerPrefix: true as const,
       quotedRequestCount: quotedStages.size,
-      claimedRequestCount: new Set(quotes.map((quote) => quote.line.requestId)).size,
+      claimedRequestCount: claimedRequestIds.size,
       pricedRequestCount: pricedStages.size,
       gapRequestCount: quotedStages.size - pricedStages.size,
       transferCount: sourceTransfers.length,
