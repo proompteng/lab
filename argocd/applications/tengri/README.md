@@ -20,7 +20,9 @@ verifying the projected public bundle. The BFF reloads its connection pool when 
 Existing workspaces and homes were deleted with explicit authorization. There is no retained-data importer or old
 authorization implementation. Keep `tengri-ofz-cutover` until the reviewed identity, Ofz activation, controller and guest
 images are installed. Remove its policy and binding only after the exact contracts are verified, then create fresh
-workspaces through the authenticated app. Verify files, terminal, Codex and sleep/resume before declaring rollout complete.
+workspaces through the authenticated app. Verify files, Terminal and Codex. Reopen the desktop and confirm the
+same workspace, files and chats are available. See the
+[workspace lifecycle](../../../services/tengri/README.md#lifecycle-and-delivery).
 
 Validate the active contracts with:
 
