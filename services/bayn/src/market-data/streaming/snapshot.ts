@@ -8,6 +8,7 @@ import {
   type TechnicalSnapshotEvidenceSchema,
 } from './evidence-schema'
 import { strictParseOptions } from '../../schemas'
+import type { TaSignalsSnapshotEvidence } from './ta-signals-projection'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
@@ -78,6 +79,7 @@ export interface StreamingSnapshotEvidence {
   readonly features: readonly StreamingFeatureReceipt[]
   readonly barPublications?: (typeof StreamingSnapshotEvidenceSchema.Type)['barPublications']
   readonly webull?: WebullSnapshotEvidence
+  readonly taSignals?: TaSignalsSnapshotEvidence
   readonly technical?: typeof TechnicalSnapshotEvidenceSchema.Type
 }
 export interface StreamingSnapshotManifest extends Omit<
@@ -371,6 +373,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       featureReceipts,
       barPublications,
       technical,
+      taSignals,
       webull,
       bars,
       quotes,
@@ -426,6 +429,15 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       })),
       ...featureReceipts,
       ...(technical?.features ?? []),
+      ...(taSignals === undefined
+        ? []
+        : taSignals.records.map((record) => ({
+            topic: taSignals.topic,
+            partition: record.partition,
+            offset: record.offset,
+            sequence: record.sequence,
+            availableAtMs: record.availableAtMs,
+          }))),
       ...(webull?.captures ?? []).map(({ record, sequence, availableAtMs }) => ({
         ...record,
         sequence,
@@ -507,6 +519,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
         ...streaming,
         barPublicationPolicy: BarPublicationPolicy.ObservedHistory,
         ...(technical === undefined ? {} : { technical: structuredClone(technical) }),
+        ...(taSignals === undefined ? {} : { taSignals: structuredClone(taSignals) }),
         ...(webull === undefined ? {} : { webull: structuredClone(webull) }),
         ...(barPublications.length === 0
           ? {}

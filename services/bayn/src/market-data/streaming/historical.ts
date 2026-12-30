@@ -223,6 +223,7 @@ export const createHistoricalMarketCursor = (
           `historical-${runId}`,
           technicalTopics[0],
           marketSources.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
+          marketSources.find((source) => source.topics.taSignals !== undefined)?.topics.taSignals,
         ),
         availabilityMode: 'simulated',
       },

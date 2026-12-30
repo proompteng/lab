@@ -46,6 +46,7 @@ export const MarketSourceSchema = Schema.Struct({
     features: StrictNonEmptyStringSchema,
     technicalFeatures: Schema.optionalKey(StrictNonEmptyStringSchema),
     webullBars: Schema.optionalKey(StrictNonEmptyStringSchema),
+    taSignals: Schema.optionalKey(StrictNonEmptyStringSchema),
   }),
 })
 export type MarketSource = typeof MarketSourceSchema.Type
