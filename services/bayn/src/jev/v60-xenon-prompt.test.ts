@@ -528,6 +528,6 @@ describe('V60 Xenon System One question set', () => {
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
-    expect(v60EquityPolicyHash).toBe('0101e9bf7e1b7a4ff3988583498666922c3e815fd3d1f15c79a3690fd6f1ccf0')
+    expect(v60EquityPolicyHash).toBe('5637d4b4042cdae74976d01e01e764bed9e6229f42e47109b3f981b33e526a07')
   })
 })

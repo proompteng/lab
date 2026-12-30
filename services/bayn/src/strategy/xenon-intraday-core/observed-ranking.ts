@@ -12,14 +12,14 @@ import {
 } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
-export const OBSERVED_P2_EXPECTANCY_SCHEMA_VERSION = 'bayn.xenon-observed-p2-expectancy.v1' as const
+export const OBSERVED_P2_EXPECTANCY_SCHEMA_VERSION = 'bayn.xenon-observed-p2-expectancy.v2' as const
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   schemaVersion: OBSERVED_P2_EXPECTANCY_SCHEMA_VERSION,
   minValidUniverseSymbols: 4,
   minPriorSessions: 10,
-  maxPriorSessions: 20,
-  minComponentSessions: 6,
+  maxPriorSessions: 10,
+  minComponentSessions: 10,
   minSessionObservations: 16,
   minHoldMinutes: 15,
   referenceHoldMinutes: 149,
@@ -28,8 +28,8 @@ export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   maxAbsNormalizedTarget: 4,
   maxAbsDaySlope: 1,
   minDayFeatureMeanSquare: 1e-4,
-  priorSlopeStd: 0.12,
-  uncertaintyPenaltyZ: 1.0,
+  priorSlopeStd: 0.08,
+  uncertaintyPenaltyZ: 0,
   minNetExpectedMoveBps: 1.0,
   shortBorrowFeeBps: 1.0,
   quantizationTicksRoundTrip: 2,
@@ -37,6 +37,7 @@ export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   minObservedSideTobUsd: 5_000,
   maxQuoteToBarDriftBps: 35,
   maxAdverseQuoteDriftBps: 10,
+  maxGraceCloseDriftBps: 25,
   maxCoreLegs: 2,
   maxCoreLegsPerCluster: 1,
   maxEtfLegs: 1,
@@ -61,9 +62,12 @@ export interface XenonObservedBarWindowStats {
 export interface XenonObservedP2PriorSessionSummary {
   readonly checkpointCount: number
   readonly observationCount: number
-  readonly benchSlope: number | null
-  readonly breadthSlope: number | null
-  readonly relativeSlope: number | null
+  readonly benchCov: number
+  readonly benchVar: number
+  readonly breadthCov: number
+  readonly breadthVar: number
+  readonly relativeCov: number
+  readonly relativeVar: number
 }
 
 export interface XenonObservedP2ShrinkageComponent {
@@ -99,6 +103,7 @@ export interface XenonObservedP2Input {
   readonly feeAt?: string
   readonly executionModelFees?: ExecutionModel['fees']
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
+  readonly graceReevaluation?: boolean
 }
 
 interface ObservedLeg {
@@ -221,11 +226,11 @@ export const observedSideLiquidity = (
   return { halfSpreadBps, sideTobUsd }
 }
 
-const isValidPriorSlope = (value: number | null | undefined): value is number | null => {
-  if (value === null) return true
-  if (value === undefined || !Number.isFinite(value)) return false
-  return Math.abs(value) <= OBSERVED_P2_RANKING_CONFIG.maxAbsDaySlope
-}
+const isValidCov = (value: number | undefined): value is number =>
+  value !== undefined && Number.isFinite(value) && Math.abs(value) <= 12
+
+const isValidVar = (value: number | undefined): value is number =>
+  value !== undefined && Number.isFinite(value) && value >= 0 && value <= 9
 
 const isValidPriorSessionSummary = (
   summary: XenonObservedP2PriorSessionSummary | null | undefined,
@@ -234,9 +239,12 @@ const isValidPriorSessionSummary = (
   if (!Number.isInteger(summary.checkpointCount) || summary.checkpointCount < 1) return false
   if (!Number.isInteger(summary.observationCount) || summary.observationCount < 1) return false
   return (
-    isValidPriorSlope(summary.benchSlope) &&
-    isValidPriorSlope(summary.breadthSlope) &&
-    isValidPriorSlope(summary.relativeSlope)
+    isValidCov(summary.benchCov) &&
+    isValidVar(summary.benchVar) &&
+    isValidCov(summary.breadthCov) &&
+    isValidVar(summary.breadthVar) &&
+    isValidCov(summary.relativeCov) &&
+    isValidVar(summary.relativeVar)
   )
 }
 
@@ -405,41 +413,71 @@ export const summarizePriorSessionExpectancy = (input: {
 
   if (checkpointCount === 0 || observationCount < config.minSessionObservations) return null
 
-  const slopeFor = (sumXX: number, sumXY: number): number | null => {
-    const meanXX = sumXX / observationCount
-    if (!Number.isFinite(meanXX) || meanXX < config.minDayFeatureMeanSquare) return null
-    const raw = sumXY / observationCount / meanXX
-    if (!Number.isFinite(raw)) return null
-    return clip(raw, -config.maxAbsDaySlope, config.maxAbsDaySlope)
+  const benchCov = sumXYBench / observationCount
+  const benchVar = sumXXBench / observationCount
+  const breadthCov = sumXYBreadth / observationCount
+  const breadthVar = sumXXBreadth / observationCount
+  const relativeCov = sumXYRel / observationCount
+  const relativeVar = sumXXRel / observationCount
+
+  if (
+    !isValidCov(benchCov) ||
+    !isValidVar(benchVar) ||
+    !isValidCov(breadthCov) ||
+    !isValidVar(breadthVar) ||
+    !isValidCov(relativeCov) ||
+    !isValidVar(relativeVar)
+  ) {
+    return null
+  }
+  if (
+    benchVar < config.minDayFeatureMeanSquare &&
+    breadthVar < config.minDayFeatureMeanSquare &&
+    relativeVar < config.minDayFeatureMeanSquare
+  ) {
+    return null
   }
 
-  const benchSlope = slopeFor(sumXXBench, sumXYBench)
-  const breadthSlope = slopeFor(sumXXBreadth, sumXYBreadth)
-  const relativeSlope = slopeFor(sumXXRel, sumXYRel)
-  if (benchSlope === null && breadthSlope === null && relativeSlope === null) return null
-
-  return { checkpointCount, observationCount, benchSlope, breadthSlope, relativeSlope }
+  return { checkpointCount, observationCount, benchCov, benchVar, breadthCov, breadthVar, relativeCov, relativeVar }
 }
 
-const fitShrinkageComponent = (rawValues: readonly (number | null)[]): XenonObservedP2ShrinkageComponent => {
+const fitShrinkageComponent = (
+  covValues: readonly number[],
+  varValues: readonly number[],
+): XenonObservedP2ShrinkageComponent => {
   const config = OBSERVED_P2_RANKING_CONFIG
-  const vals: number[] = []
-  for (const v of rawValues) {
-    if (v !== null && Number.isFinite(v)) vals.push(v)
+  const k = covValues.length
+  if (k < config.minComponentSessions || varValues.length !== k) return emptyComponent(k)
+
+  let sumCov = 0
+  let sumVar = 0
+  for (let i = 0; i < k; i++) {
+    sumCov += covValues[i]!
+    sumVar += varValues[i]!
   }
-  const k = vals.length
-  if (k < config.minComponentSessions) return emptyComponent(k)
+  const meanCov = sumCov / k
+  const meanVar = sumVar / k
+  if (!Number.isFinite(meanCov) || !Number.isFinite(meanVar) || meanVar < config.minDayFeatureMeanSquare) {
+    return emptyComponent(0)
+  }
 
-  let sum = 0
-  for (const v of vals) sum += v
-  const meanSlope = sum / k
-
+  // Equal-day-weighted pooled slope (each independent day has weight 1) with cluster-robust sandwich SE.
+  const meanSlope = clip(meanCov / meanVar, -config.maxAbsDaySlope, config.maxAbsDaySlope)
+  const residuals: number[] = []
+  let resSum = 0
+  for (let i = 0; i < k; i++) {
+    const r = covValues[i]! - meanSlope * varValues[i]!
+    residuals.push(r)
+    resSum += r
+  }
+  const resMean = resSum / k
   let ss = 0
-  for (const v of vals) {
-    const d = v - meanSlope
+  for (const r of residuals) {
+    const d = r - resMean
     ss += d * d
   }
-  const dayVariance = ss / (k - 1)
+  const dayResidualVar = ss / (k - 1)
+  const dayVariance = dayResidualVar / (meanVar * meanVar)
   const seSquared = dayVariance / k
   const priorVar = config.priorSlopeStd * config.priorSlopeStd
   const denom = priorVar + seSquared
@@ -472,9 +510,18 @@ export const fitObservedP2ExpectancyModel = (
   }
   if (validDays.length < config.minPriorSessions) return null
 
-  const bench = fitShrinkageComponent(validDays.map((d) => d.benchSlope))
-  const breadth = fitShrinkageComponent(validDays.map((d) => d.breadthSlope))
-  const relative = fitShrinkageComponent(validDays.map((d) => d.relativeSlope))
+  const bench = fitShrinkageComponent(
+    validDays.map((d) => d.benchCov),
+    validDays.map((d) => d.benchVar),
+  )
+  const breadth = fitShrinkageComponent(
+    validDays.map((d) => d.breadthCov),
+    validDays.map((d) => d.breadthVar),
+  )
+  const relative = fitShrinkageComponent(
+    validDays.map((d) => d.relativeCov),
+    validDays.map((d) => d.relativeVar),
+  )
   if (
     bench.sessionCount < config.minComponentSessions &&
     breadth.sessionCount < config.minComponentSessions &&
@@ -618,6 +665,72 @@ const buildBasketForSide = (
   }
 }
 
+export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
+  if (!Number.isInteger(lookback) || lookback <= 0 || ranges.length < lookback) return undefined
+  const tail = ranges.slice(-lookback)
+  const latest = tail.at(-1)
+  if (latest === undefined || !Number.isFinite(latest) || latest <= 0) return undefined
+  const positive = tail.filter((range) => Number.isFinite(range) && range > 0)
+  if (positive.length < Math.ceil(lookback / 2)) return undefined
+  const med = medianFinite(positive)
+  return Number.isFinite(med) && med > 20 ? med : undefined
+}
+
+export const observedP2ContinuationRejection = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly originatingClose: number | undefined
+  readonly endClose: number | undefined
+  readonly quote: XenonObservedQuote | null | undefined
+  readonly windowStats: XenonObservedBarWindowStats | null | undefined
+  readonly atrBps: number | undefined
+}): string | undefined => {
+  const { symbol, side, originatingClose, endClose, quote, windowStats, atrBps } = input
+  if (originatingClose === undefined || endClose === undefined) {
+    return `Xenon target ${symbol} lacks completed rolling evidence`
+  }
+  if (!Number.isFinite(originatingClose) || originatingClose <= 0 || !Number.isFinite(endClose) || endClose <= 0) {
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  }
+  const config = OBSERVED_P2_RANKING_CONFIG
+  if (!isValidPositiveQuote(quote)) {
+    return `Xenon target ${symbol} lacks a valid observed quote during grace`
+  }
+  // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
+  if (
+    quote.askPrice * (20_000 - config.maxObservedSpreadBps) >
+    quote.bidPrice * (20_000 + config.maxObservedSpreadBps)
+  ) {
+    return `Xenon target ${symbol} exceeds the ${config.maxObservedSpreadBps}bp observed spread limit during grace`
+  }
+  const sideSign = side === 'SHORT' ? -1 : 1
+  const sideTobUsd = sideSign > 0 ? quote.askNotionalUsd : quote.bidNotionalUsd
+  if (sideTobUsd < config.minObservedSideTobUsd) {
+    return `Xenon target ${symbol} lacks required execution-side liquidity during grace`
+  }
+  const driftBps = relativeBps(quote.midPrice, endClose)
+  if (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps) {
+    return `Xenon target ${symbol} quote-to-bar drift exceeds ${config.maxQuoteToBarDriftBps}bp during grace`
+  }
+  if (sideSign * driftBps < -config.maxAdverseQuoteDriftBps) {
+    return `Xenon target ${symbol} adverse quote drift exceeds ${config.maxAdverseQuoteDriftBps}bp during grace`
+  }
+  if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
+    return `Xenon target ${symbol} lacks valid volatility evidence during grace`
+  }
+  if (!isValidObservedWindowStats(windowStats)) {
+    return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
+  }
+  // Symmetric close-drift check supports both continuation and reversal legs without momentum coupling.
+  if (
+    Math.abs(endClose - originatingClose) * 10_000 >
+    originatingClose * config.maxGraceCloseDriftBps + originatingClose * 1e-6
+  ) {
+    return `Xenon target ${symbol} drifted more than ${config.maxGraceCloseDriftBps}bp during grace (${side})`
+  }
+  return undefined
+}
+
 export const selectObservedP2Candidates = (input: {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
@@ -663,6 +776,7 @@ export const selectObservedP2Candidates = (input: {
   }
 
   const config = OBSERVED_P2_RANKING_CONFIG
+  const graceReevaluation = observed.graceReevaluation === true
   const holdMinutes = observed.holdMinutes ?? policy.p2MidHoldMinutes
   if (!Number.isFinite(holdMinutes) || holdMinutes < config.minHoldMinutes) {
     return emptySelection(null, null)
@@ -713,7 +827,13 @@ export const selectObservedP2Candidates = (input: {
     const quote = observed.quotes[si]
     if (quote !== null && !isValidPositiveQuote(quote)) continue
     const driftBps = quote === null ? null : relativeBps(quote.midPrice, px)
-    if (driftBps !== null && (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)) continue
+    if (
+      !graceReevaluation &&
+      driftBps !== null &&
+      (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)
+    ) {
+      continue
+    }
 
     validReturns.push(retBps)
     const atrBps = atr[si]
@@ -795,7 +915,7 @@ export const selectObservedP2Candidates = (input: {
 
     const candidateSide: 1 | -1 = expectedMoveBps > 0 ? 1 : -1
     if (pinnedSide !== undefined && candidateSide !== pinnedSide) continue
-    if (Math.abs(driftBps) > config.maxAdverseQuoteDriftBps) continue
+    if (!graceReevaluation && candidateSide * driftBps < -config.maxAdverseQuoteDriftBps) continue
 
     const sideTobUsd = candidateSide > 0 ? quote.askNotionalUsd : quote.bidNotionalUsd
     if (sideTobUsd < config.minObservedSideTobUsd) continue
@@ -803,7 +923,7 @@ export const selectObservedP2Candidates = (input: {
     const costBreakdown = estimateObservedP2RoundTripCostBps({
       symbol: sym,
       side: candidateSide,
-      barClosePrice: px,
+      barClosePrice: graceReevaluation ? quote.midPrice : px,
       quote,
       ...(observed.feeAt === undefined ? {} : { feeAt: observed.feeAt }),
       ...(observed.executionModelFees === undefined ? {} : { executionModelFees: observed.executionModelFees }),

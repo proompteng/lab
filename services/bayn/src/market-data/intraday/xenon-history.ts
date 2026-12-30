@@ -20,9 +20,7 @@ import { withObservedStage } from '../../telemetry'
 import { utcInstantFromEpochMillis } from '../../time'
 import { pureEtfFullSessionMinimumBars } from './trailing-baseline'
 
-const historyLookback = 20
-const atrWarmupSessions = 10
-const totalQuerySessions = historyLookback + atrWarmupSessions
+const lookback = 10
 const minimumSessionBoundarySymbols = Math.ceil(market.candidateSymbols.length / 2)
 const maxSymbolOpenGapSeconds = 5 * 60
 const candidateSymbolMetas: readonly {
@@ -144,45 +142,27 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
           return yield* Effect.gen(function* () {
             const startedAt = yield* Clock.currentTimeMillis
             const date = yield* Schema.decodeUnknownEffect(IsoDateSchema)(sessionDate)
-            const recentQuery = {
+            const query = {
               start: utcInstantFromEpochMillis(Date.parse(date) - 30 * 86_400_000).slice(0, 10),
               end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
             }
-            const earlierQuery = {
-              start: utcInstantFromEpochMillis(Date.parse(date) - 60 * 86_400_000).slice(0, 10),
-              end: utcInstantFromEpochMillis(Date.parse(date) - 31 * 86_400_000).slice(0, 10),
-            }
-            const [earlierCalendar, recentCalendar] = yield* Effect.all([
-              marketCalendar(earlierQuery),
-              marketCalendar(recentQuery),
-            ])
-            const earlierValue = earlierCalendar.value
-            const recentValue = recentCalendar.value
+            const calendar = yield* marketCalendar(query)
+            const calendarValue = calendar.value
             if (
-              !marketHoursAreCanonical(earlierValue) ||
-              !marketHoursAreCanonical(recentValue) ||
-              earlierValue.requestedRange.start !== earlierQuery.start ||
-              earlierValue.requestedRange.end !== earlierQuery.end ||
-              recentValue.requestedRange.start !== recentQuery.start ||
-              recentValue.requestedRange.end !== recentQuery.end
+              !marketHoursAreCanonical(calendarValue) ||
+              calendarValue.requestedRange.start !== query.start ||
+              calendarValue.requestedRange.end !== query.end
             )
-              return yield* unavailable('Xenon requires canonical broker calendar windows for thirty prior sessions')
-            const sessionByDate = new Map(
-              [...regularEquitySessions(earlierValue), ...regularEquitySessions(recentValue)].map((s) => [s.date, s]),
-            )
-            const sessions = [...sessionByDate.values()]
+              return yield* unavailable('Xenon requires a canonical broker calendar window for ten prior sessions')
+            const sessions = [...regularEquitySessions(calendarValue)]
               .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
-              .slice(-totalQuerySessions)
-            if (
-              sessions.length !== totalQuerySessions ||
-              sessions.some((s) => s.date < earlierQuery.start || s.date >= date)
-            )
-              return yield* unavailable('Xenon requires thirty prior regular sessions from the broker calendar')
+              .slice(-lookback)
+            if (sessions.length !== lookback || sessions.some((s) => s.date < query.start || s.date >= date))
+              return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
             const calendarDoneAt = yield* Clock.currentTimeMillis
 
             const opens = sessions.map((s) => Date.parse(s.openAt) / 1000)
             const closes = sessions.map((s) => Date.parse(s.closeAt) / 1000)
-            const firstHistoryOpen = opens[atrWarmupSessions]!
             const lastClose = Math.max(...closes)
             const windows = sql`arrayZip(${sql.param('Array(UInt32)', opens)}, ${sql.param('Array(UInt32)', closes)})`
             const raw = yield* sql`
@@ -218,8 +198,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   ts >= toDateTime(${sql.param('UInt32', lastClose - openingContextMinutes * 60)}))) AS closing_bars,
                 arraySort(p -> p.1, groupArrayIf(
                   tuple(toInt32((toUnixTimestamp(ts) - win.1) / 60), toFloat64(bar.4)),
-                  ts >= toDateTime(${sql.param('UInt32', firstHistoryOpen)})
-                    AND toInt32((toUnixTimestamp(ts) - win.1) / 60) >= 15
+                  toInt32((toUnixTimestamp(ts) - win.1) / 60) >= 15
                     AND (
                       toInt32((toUnixTimestamp(ts) - win.1) / 60) % 15 = 0
                       OR toInt32((toUnixTimestamp(ts) - win.1) / 60) % 15 = 14
@@ -232,16 +211,16 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
             const queryDoneAt = yield* Clock.currentTimeMillis
             const rows = yield* Schema.decodeUnknownEffect(Schema.Array(rowSchema), strictParseOptions)(raw)
             const daily = new Map(rows.map((r) => [`${r.session_date}/${r.symbol}`, r]))
-            if (daily.size !== rows.length || rows.length !== totalQuerySessions * market.candidateSymbols.length)
+            if (daily.size !== rows.length || rows.length !== lookback * market.candidateSymbols.length)
               return yield* unavailable('Incomplete or duplicated Xenon symbol-day history')
             const days = []
+            const minValidRanges = Math.ceil((lookback - 1) / 2)
             for (let sessionIndex = 0; sessionIndex < sessions.length; sessionIndex++) {
               const session = sessions[sessionIndex]!
               const openSec = Date.parse(session.openAt) / 1000
               const closeSec = Date.parse(session.closeAt) / 1000
               const durationSec = closeSec - openSec
               const totalMinutes = Math.round(durationSec / 60)
-              const isHistorySession = sessionIndex >= atrWarmupSessions
               const isLatestSession = sessionIndex === sessions.length - 1
               let openBoundaryHits = 0
               const symbols: Record<string, XenonHistory[number]['symbols'][string]> = {}
@@ -259,57 +238,53 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                 if (row.first_bar_ts - openSec > maxSymbolOpenGapSeconds)
                   return yield* unavailable(`Incomplete Xenon opening boundary for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
-                if (isHistorySession) {
-                  const closesMap = new Map<number, number>()
-                  let prevMinute = -1
-                  for (const [minuteIdx, closePx] of row.checkpoint_closes) {
-                    if (minuteIdx <= prevMinute || minuteIdx >= totalMinutes)
-                      return yield* unavailable(`Invalid Xenon checkpoint closes for ${symbol} on ${session.date}`)
-                    prevMinute = minuteIdx
-                    closesMap.set(minuteIdx, closePx)
-                  }
-                  checkpointClosesBySymbol[symbol] = closesMap
-                  symbols[symbol] = {
-                    close: row.close,
-                    rangeBps: row.range_bps,
-                    volume: row.volume,
-                    ...(isLatestSession ? { closingBars: row.closing_bars } : {}),
-                  }
+                const closesMap = new Map<number, number>()
+                let prevMinute = -1
+                for (const [minuteIdx, closePx] of row.checkpoint_closes) {
+                  if (minuteIdx <= prevMinute || minuteIdx >= totalMinutes)
+                    return yield* unavailable(`Invalid Xenon checkpoint closes for ${symbol} on ${session.date}`)
+                  prevMinute = minuteIdx
+                  closesMap.set(minuteIdx, closePx)
+                }
+                checkpointClosesBySymbol[symbol] = closesMap
+                symbols[symbol] = {
+                  close: row.close,
+                  rangeBps: row.range_bps,
+                  volume: row.volume,
+                  ...(isLatestSession ? { closingBars: row.closing_bars } : {}),
                 }
               }
               if (openBoundaryHits < minimumSessionBoundarySymbols)
                 return yield* unavailable(`Incomplete archive opening boundary coverage on ${session.date}`)
-              if (isHistorySession) {
-                const priorWindow = sessions.slice(sessionIndex - atrWarmupSessions, sessionIndex)
-                const minValidRanges = Math.ceil(atrWarmupSessions / 2)
-                const priorAtr10BpsBySymbol: Record<string, number | null> = {}
-                const priorDvol10UsdBySymbol: Record<string, number | null> = {}
-                for (const symbol of market.candidateSymbols) {
-                  const ranges: number[] = []
-                  const dvols: number[] = []
-                  for (const priorSession of priorWindow) {
-                    const priorRow = daily.get(`${priorSession.date}/${symbol}`)
-                    if (priorRow === undefined) continue
-                    if (Number.isFinite(priorRow.range_bps) && priorRow.range_bps > 20) ranges.push(priorRow.range_bps)
-                    const dv = priorRow.volume * priorRow.close
-                    if (Number.isFinite(dv) && dv > 0) dvols.push(dv)
-                  }
-                  priorAtr10BpsBySymbol[symbol] = ranges.length >= minValidRanges ? medianFinite(ranges) : null
-                  priorDvol10UsdBySymbol[symbol] = medianFinite(dvols)
+              // Leave-one-day-out vol normalization within the fixed 10-session window (zero own-day denominator bias, zero extra CH days).
+              const priorAtrBpsBySymbol: Record<string, number | null> = {}
+              const priorDvolUsdBySymbol: Record<string, number | null> = {}
+              for (const symbol of market.candidateSymbols) {
+                const ranges: number[] = []
+                const dvols: number[] = []
+                for (let otherIndex = 0; otherIndex < sessions.length; otherIndex++) {
+                  if (otherIndex === sessionIndex) continue
+                  const otherRow = daily.get(`${sessions[otherIndex]!.date}/${symbol}`)
+                  if (otherRow === undefined) continue
+                  if (Number.isFinite(otherRow.range_bps) && otherRow.range_bps > 20) ranges.push(otherRow.range_bps)
+                  const dv = otherRow.volume * otherRow.close
+                  if (Number.isFinite(dv) && dv > 0) dvols.push(dv)
                 }
-                const p2Expectancy = summarizePriorSessionExpectancy({
-                  totalMinutes,
-                  symbols: candidateSymbolMetas,
-                  checkpointClosesBySymbol,
-                  priorAtr10BpsBySymbol,
-                  priorDvol10UsdBySymbol,
-                })
-                days.push({
-                  sessionDate: session.date,
-                  symbols,
-                  ...(p2Expectancy === null ? {} : { p2Expectancy }),
-                })
+                priorAtrBpsBySymbol[symbol] = ranges.length >= minValidRanges ? medianFinite(ranges) : null
+                priorDvolUsdBySymbol[symbol] = medianFinite(dvols)
               }
+              const p2Expectancy = summarizePriorSessionExpectancy({
+                totalMinutes,
+                symbols: candidateSymbolMetas,
+                checkpointClosesBySymbol,
+                priorAtr10BpsBySymbol: priorAtrBpsBySymbol,
+                priorDvol10UsdBySymbol: priorDvolUsdBySymbol,
+              })
+              days.push({
+                sessionDate: session.date,
+                symbols,
+                ...(p2Expectancy === null ? {} : { p2Expectancy }),
+              })
             }
             const history = freezeEvidence(
               yield* Schema.decodeUnknownEffect(XenonHistorySchema, strictParseOptions)(days),

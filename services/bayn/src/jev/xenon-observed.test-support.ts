@@ -285,20 +285,26 @@ export const makePriorP2ExpectancyDay = (
     readonly breadthSlope?: number
     readonly relativeSlope?: number
     readonly spread?: number
+    readonly featureVar?: number
+    readonly observationCount?: number
   },
 ) => {
   const baseBench = options?.benchSlope ?? 0.35
   const baseBreadth = options?.breadthSlope ?? 0.0
   const baseRel = options?.relativeSlope ?? 0.2
   const spread = options?.spread ?? 0.01
+  const featureVar = options?.featureVar ?? 0.25
   const sign = index % 2 === 0 ? 1 : -1
   const clamp = (v: number) => Math.max(-1, Math.min(1, v))
   return {
     checkpointCount: 19,
-    observationCount: 300,
-    benchSlope: clamp(baseBench + sign * spread),
-    breadthSlope: clamp(baseBreadth + sign * spread),
-    relativeSlope: clamp(baseRel + sign * spread),
+    observationCount: options?.observationCount ?? 300,
+    benchCov: clamp(baseBench + sign * spread) * featureVar,
+    benchVar: featureVar,
+    breadthCov: clamp(baseBreadth + sign * spread) * featureVar,
+    breadthVar: featureVar,
+    relativeCov: clamp(baseRel + sign * spread) * featureVar,
+    relativeVar: featureVar,
   }
 }
 

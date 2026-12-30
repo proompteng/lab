@@ -27,7 +27,7 @@ const makeTradingDates = (count: number, endDate = '2026-12-09'): string[] => {
   return out.reverse()
 }
 
-const dates = makeTradingDates(31, '2026-12-09')
+const dates = makeTradingDates(15, '2026-12-09')
 const halfDayDate = '2026-11-27'
 
 const makeCheckpointCloses = (
@@ -80,7 +80,7 @@ const sessionUtcBounds = (sessionDate: string): readonly [number, number] => {
 }
 
 const fixture = () => {
-  const rows = dates.slice(-30).flatMap((session_date, sessionIdx) => {
+  const rows = dates.slice(-10).flatMap((session_date, sessionIdx) => {
     const [openSec, closeSec] = sessionUtcBounds(session_date)
     const durationMin = Math.round((closeSec - openSec) / 60)
     return v52EquityMarketProfile.candidateSymbols.map((symbol, symIdx) => ({
@@ -96,7 +96,7 @@ const fixture = () => {
         [2, 345, 346, 344, 345, 250],
         [1, 345, 346, 344, 345.25, 500],
       ] as readonly (readonly [number, number, number, number, number, number])[],
-      checkpoint_closes: sessionIdx >= 10 ? makeCheckpointCloses(durationMin, symIdx, sessionIdx) : [],
+      checkpoint_closes: makeCheckpointCloses(durationMin, symIdx, sessionIdx),
     }))
   })
   const windows: number[][] = []
@@ -118,27 +118,27 @@ const fixture = () => {
   return { source, rows, windows, reads: () => reads }
 }
 
-test('Xenon uses thirty prior sessions to emit twenty history days with causal p2Expectancy and early closes', async () => {
+test('Xenon loads fixed ten prior sessions in one calendar call with leave-one-out p2Expectancy and early closes', async () => {
   const f = fixture()
   const read = f.source.load('2026-12-10', calendar())
   const [first, second] = await Effect.runPromise(Effect.all([read, read] as const, { concurrency: 2 }))
   expect(f.reads()).toBe(1)
   expect(first).toBe(second)
-  expect(first.map((row) => String(row.sessionDate))).toEqual(dates.slice(-20))
+  expect(first.map((row) => String(row.sessionDate))).toEqual(dates.slice(-10))
   expect(Object.keys(first[0]?.symbols ?? {})).toHaveLength(17)
   expect(first[0]?.symbols['NVDA']).toEqual({ close: 345.25, rangeBps: 154, volume: 345000 })
   expect(first.at(-1)?.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
   expect(first.every((day) => day.p2Expectancy !== undefined && day.p2Expectancy.observationCount >= 16)).toBe(true)
-  expect(first[0]?.p2Expectancy?.benchSlope).not.toBeNull()
-  expect(first[0]?.p2Expectancy?.benchSlope!).toBeGreaterThan(0)
-  const halfDayIdx = dates.slice(-30).indexOf(halfDayDate)
+  expect(first[0]?.p2Expectancy?.benchVar).toBeGreaterThan(0)
+  expect(first[0]?.p2Expectancy?.benchCov).toBeGreaterThan(0)
+  const halfDayIdx = dates.slice(-10).indexOf(halfDayDate)
   expect(f.windows[0]?.[halfDayIdx]).toBe(Date.parse(`${halfDayDate}T14:30:00Z`) / 1000)
   expect(f.windows[1]?.[halfDayIdx]).toBe(Date.parse(`${halfDayDate}T18:00:00Z`) / 1000)
   await Effect.runPromise(f.source.load('2026-12-11', calendar()))
   expect(f.reads()).toBe(2)
 })
 
-test('Xenon normalizes p2Expectancy strictly from earlier sessions and never leaks own-day range_bps', async () => {
+test('Xenon normalizes p2Expectancy via leave-one-day-out range_bps and never leaks own-day range_bps', async () => {
   const base = fixture()
   const baseHistory = await Effect.runPromise(base.source.load('2026-12-10', calendar()))
   const targetDate = dates.at(-1)!
@@ -163,7 +163,7 @@ test('Xenon omits p2Expectancy without fabricating zeros when checkpoint closes 
     }
   }
   const history = await Effect.runPromise(f.source.load('2026-12-10', calendar()))
-  expect(history).toHaveLength(20)
+  expect(history).toHaveLength(10)
   expect(history.at(-1)?.p2Expectancy).toBeUndefined()
   expect(history.at(-2)?.p2Expectancy).toBeDefined()
 })
@@ -174,7 +174,7 @@ test('Xenon refuses a short calendar, missing or repeated symbol-days, invalid c
     const error = await Effect.runPromise(Effect.flip(f.source.load('2026-12-10', calendar(days))))
     expect(error.operation).toBe('xenon-history')
   }
-  await fail(dates.slice(-29))
+  await fail(dates.slice(-9))
   expect(f.reads()).toBe(0)
   const removed = f.rows.pop()
   if (removed === undefined) throw new Error('No test rows')
@@ -195,7 +195,7 @@ test('Xenon refuses a short calendar, missing or repeated symbol-days, invalid c
   await fail()
   f.rows.pop()
   f.rows.push(removed)
-  expect(await Effect.runPromise(f.source.load('2026-12-10', calendar()))).toHaveLength(20)
+  expect(await Effect.runPromise(f.source.load('2026-12-10', calendar()))).toHaveLength(10)
   expect(f.reads()).toBe(5)
 })
 
@@ -218,27 +218,27 @@ test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, 
     ),
   )
   expect(f.reads()).toBe(1)
-  expect(calendarCalls).toBe(2)
+  expect(calendarCalls).toBe(1)
   expect(f.source.cachedSessionDate?.()).toBe('2026-12-10')
   expect(prewarmed.status).toBe('warmed')
   expect(prewarmed.sessionDate).toBe('2026-12-10')
-  expect(prewarmed.firstPriorSessionDate).toBe(dates[11]!)
-  expect(prewarmed.lastPriorSessionDate).toBe(dates[30]!)
-  expect(prewarmed.sessionCount).toBe(20)
+  expect(prewarmed.firstPriorSessionDate).toBe(dates[5]!)
+  expect(prewarmed.lastPriorSessionDate).toBe(dates[14]!)
+  expect(prewarmed.sessionCount).toBe(10)
   expect(prewarmed.symbolCount).toBe(17)
   expect(prewarmed.calendarMs).toBeGreaterThanOrEqual(0)
   expect(prewarmed.queryMs).toBeGreaterThanOrEqual(0)
   expect(prewarmed.decodeMs).toBeGreaterThanOrEqual(0)
   expect(prewarmed.totalMs).toBeGreaterThanOrEqual(0)
-  expect(concurrentLoad).toHaveLength(20)
+  expect(concurrentLoad).toHaveLength(10)
 
   const repeat = await Effect.runPromise(f.source.prewarm!('2026-12-10', trackedCalendar))
   expect(repeat).toEqual({
     sessionDate: '2026-12-10',
     status: 'already-warm',
-    firstPriorSessionDate: dates[11]!,
-    lastPriorSessionDate: dates[30]!,
-    sessionCount: 20,
+    firstPriorSessionDate: dates[5]!,
+    lastPriorSessionDate: dates[14]!,
+    sessionCount: 10,
     symbolCount: 17,
     calendarMs: 0,
     queryMs: 0,
@@ -246,20 +246,20 @@ test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, 
     totalMs: 0,
   })
   expect(f.reads()).toBe(1)
-  expect(calendarCalls).toBe(2)
+  expect(calendarCalls).toBe(1)
 
   const hit = await Effect.runPromise(f.source.load('2026-12-10', trackedCalendar))
   expect(hit).toBe(concurrentLoad)
   expect(f.reads()).toBe(1)
-  expect(calendarCalls).toBe(2)
+  expect(calendarCalls).toBe(1)
 
-  const failed = await Effect.runPromise(Effect.flip(f.source.prewarm!('2026-12-11', calendar(dates.slice(-29)))))
+  const failed = await Effect.runPromise(Effect.flip(f.source.prewarm!('2026-12-11', calendar(dates.slice(-9)))))
   expect(failed.operation).toBe('xenon-history')
   expect(f.source.cachedSessionDate?.()).toBe('2026-12-10')
   expect(f.reads()).toBe(1)
 
   const rolled = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
-  expect(rolled).toHaveLength(20)
+  expect(rolled).toHaveLength(10)
   expect(f.source.cachedSessionDate?.()).toBe('2026-12-11')
   expect(f.reads()).toBe(2)
 
@@ -268,7 +268,7 @@ test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, 
   expect(f.reads()).toBe(3)
   const afterRefresh = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
   expect(afterRefresh).not.toBe(rolled)
-  expect(afterRefresh).toHaveLength(20)
+  expect(afterRefresh).toHaveLength(10)
 
   const removed = f.rows.pop()
   if (removed === undefined) throw new Error('No test rows')
@@ -309,8 +309,8 @@ test('loadXenonHistory prefers brokerRead.projection.fresh.marketCalendar to avo
       ),
     ),
   )
-  expect(history).toHaveLength(20)
-  expect(freshCalls).toBe(2)
+  expect(history).toHaveLength(10)
+  expect(freshCalls).toBe(1)
   expect(cachedSlotCalls).toBe(0)
 })
 
@@ -325,7 +325,7 @@ test('Xenon accepts sparse single-symbol opening prints while keeping closing bo
     bar_count: 349,
   }
   const history = await Effect.runPromise(f.source.load('2026-12-10', calendar()))
-  expect(history).toHaveLength(20)
+  expect(history).toHaveLength(10)
   const latest = history.at(-1)!
   expect(latest.symbols['COHR']?.close).toBe(original.close)
   expect(latest.symbols['COHR']?.closingBars).toEqual(original.closing_bars)

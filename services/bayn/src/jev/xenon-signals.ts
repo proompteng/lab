@@ -12,6 +12,10 @@ import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
+  computeObservedAtr10Bps,
+  observedP2ContinuationRejection,
+} from '../strategy/xenon-intraday-core/observed-ranking'
+import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
   rollingXenonSchedule,
@@ -454,24 +458,87 @@ export const rollingCloseRejection = (
   return undefined
 }
 
-const observedP2MaxGraceCloseDriftBps = 10n
-
-export const observedP2GraceCloseRejection = (
-  symbol: string,
-  side: XenonOrderSide,
-  originatingClose: number | undefined,
-  currentClose: number | undefined,
-): string | undefined => {
-  if (originatingClose === undefined || currentClose === undefined)
-    return `Xenon target ${symbol} lacks completed rolling evidence`
-  const origin = scaledNumber(originatingClose, 'observed P2 originating close', 1_000_000_000)
-  const current = scaledNumber(currentClose, 'observed P2 current close', 1_000_000_000)
-  if (Result.isFailure(origin) || Result.isFailure(current) || origin.success <= 0n || current.success <= 0n)
-    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
-  const diff = current.success >= origin.success ? current.success - origin.success : origin.success - current.success
-  if (diff * 10_000n > origin.success * observedP2MaxGraceCloseDriftBps)
-    return `Xenon target ${symbol} drifted more than ${observedP2MaxGraceCloseDriftBps.toString()}bp during grace (${side})`
-  return undefined
+export const observedRollingContinuationRejection = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly protocol: XenonObservation['protocol']
+  readonly manifest: XenonObservation['snapshot']['manifest']
+  readonly bars: readonly Bar[]
+  readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
+  readonly xenonHistory?: XenonHistory
+  readonly open: number
+  readonly minute: number
+  readonly originatingMinute: number
+}): string | undefined => {
+  const { symbol, side, protocol, manifest, bars, latestQuotes, xenonHistory, open, minute, originatingMinute } = input
+  const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+  const cutoffNanos = parseUtcNanos(cutoffAt)
+  const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
+  if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
+    return `Xenon target ${symbol} lacks a valid observed cutoff timestamp during grace`
+  }
+  const openNanos = BigInt(open) * 1_000_000n
+  const byMinute = new Map<number, Bar>()
+  for (const bar of bars) {
+    if (bar.symbol !== symbol || !bar.final) continue
+    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
+    if (
+      !Number.isInteger(parsedIndex) ||
+      parsedIndex < 0 ||
+      parsedIndex > minute ||
+      parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n
+    ) {
+      continue
+    }
+    if (bar.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > cutoffNanos) continue
+    }
+    if (byMinute.has(parsedIndex)) {
+      return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+    }
+    byMinute.set(parsedIndex, bar)
+  }
+  const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
+  const excluded = (manifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)
+  const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+  const quote = extractObservedQuote(
+    symbol,
+    latestQuotes?.[symbol],
+    cutoffNanos,
+    openNanos,
+    effectiveMaxQuoteAgeMs,
+    excluded,
+  )
+  const windowStats = extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
+  let atrBps: number | undefined
+  if (validHistory(xenonHistory)) {
+    const ranges: number[] = []
+    let valid = true
+    for (const day of xenonHistory) {
+      if (day.sessionDate >= manifest.sessionDate) {
+        valid = false
+        break
+      }
+      const stats = day.symbols[symbol]
+      if (stats === undefined) {
+        valid = false
+        break
+      }
+      ranges.push(stats.rangeBps)
+    }
+    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+  }
+  return observedP2ContinuationRejection({
+    symbol,
+    side,
+    originatingClose: byMinute.get(originatingMinute)?.close,
+    endClose: byMinute.get(minute)?.close,
+    quote,
+    windowStats,
+    atrBps,
+  })
 }
 
 export const evaluateXenonPlanWithFullBasket = (
@@ -696,6 +763,7 @@ export const evaluateXenonPlanWithFullBasket = (
               : never
             : never
           readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
+          readonly graceReevaluation?: boolean
         }
       | undefined
     if (observedP2Active && observedQuotes !== undefined) {
@@ -712,6 +780,7 @@ export const evaluateXenonPlanWithFullBasket = (
         feeAt: sessionDate,
         ...(executionModelFees === undefined ? {} : { executionModelFees }),
         ...(pinnedSides === undefined ? {} : { pinnedSides }),
+        ...(minute > originatingMinute ? { graceReevaluation: true } : {}),
       }
     }
     const p2Current = current(originatingMinute)
@@ -731,25 +800,39 @@ export const evaluateXenonPlanWithFullBasket = (
     if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
-      orders = orders.filter((order) => {
-        if (order.action !== 'ENTER') return true
-        const bars = bySymbol.get(order.symbol)
-        return (
-          (observedP2Active
-            ? observedP2GraceCloseRejection(
-                order.symbol,
-                order.side,
-                bars?.get(originatingMinute)?.close,
-                bars?.get(minute)?.close,
-              )
-            : rollingCloseRejection(
-                order.symbol,
-                order.side,
-                bars?.get(signalLookbackStartMinute)?.close,
-                bars?.get(minute)?.close,
-              )) === undefined
-        )
-      })
+      if (observedP2Active) {
+        const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
+        orders = orders.filter((order) => {
+          if (order.action !== 'ENTER') return true
+          const bars = bySymbol.get(order.symbol)
+          const symbolIndex = symbolIndexByName.get(order.symbol)
+          return (
+            observedP2ContinuationRejection({
+              symbol: order.symbol,
+              side: order.side,
+              originatingClose: bars?.get(originatingMinute)?.close,
+              endClose: bars?.get(minute)?.close,
+              quote: symbolIndex === undefined ? null : observedQuotes?.[symbolIndex],
+              windowStats:
+                bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
+              atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+            }) === undefined
+          )
+        })
+      } else {
+        orders = orders.filter((order) => {
+          if (order.action !== 'ENTER') return true
+          const bars = bySymbol.get(order.symbol)
+          return (
+            rollingCloseRejection(
+              order.symbol,
+              order.side,
+              bars?.get(signalLookbackStartMinute)?.close,
+              bars?.get(minute)?.close,
+            ) === undefined
+          )
+        })
+      }
     }
   } else {
     const opening = {

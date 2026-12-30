@@ -1990,7 +1990,7 @@ describe('V60 observed P2 prospective expectancy decision and replay', () => {
     expect(prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS }).requestedSymbols).toEqual([])
   })
 
-  test('reversal regime selects SHORT, replays identically from cold JSON, and enforces 10bp grace drift', async () => {
+  test('reversal regime selects SHORT, replays identically from cold JSON, and enforces 25bp grace drift', async () => {
     const fixture = makeObservedEntryFixture({
       minute: 180,
       shortAllowed: true,
@@ -2016,34 +2016,49 @@ describe('V60 observed P2 prospective expectancy decision and replay', () => {
     expect(replayed.plan.batchId).toBe(batch.plan.batchId)
 
     const makeGraceSnapshot = (driftBps: number) => {
-      const originClose = fixture.snapshot.bars.find(
+      const originBar = fixture.snapshot.bars.find(
         (b) => b.symbol === 'AMD' && Date.parse(b.eventAt) === openMs + 180 * 60_000,
-      )!.close
+      )!
+      const originClose = originBar.close
       const graceClose = originClose * (1 + driftBps / 10_000)
+      const amdQuote = fixture.snapshot.latestQuotes['AMD']!
       return {
         manifest: {
           ...fixture.snapshot.manifest,
           rangeEndAt: at(182),
           observedAt: at(182, 1_000),
         },
+        latestQuotes: {
+          ...fixture.snapshot.latestQuotes,
+          AMD: {
+            ...amdQuote,
+            eventAt: at(182),
+            ingestedAt: at(182),
+            bidPrice: graceClose * (1 - 1 / 10_000),
+            askPrice: graceClose * (1 + 1 / 10_000),
+            bidSize: 800,
+            askSize: 800,
+          },
+        },
         bars: [
           ...fixture.snapshot.bars,
           {
-            ...fixture.snapshot.bars.find((b) => b.symbol === 'AMD' && Date.parse(b.eventAt) === openMs + 180 * 60_000)!,
+            ...originBar,
             eventAt: at(181),
             open: graceClose,
             high: graceClose,
             low: graceClose,
             close: graceClose,
+            vwap: graceClose,
           },
         ],
       }
     }
 
     expect(rollingEntryRejection(decision, makeGraceSnapshot(0))).toBeUndefined()
-    expect(rollingEntryRejection(decision, makeGraceSnapshot(9))).toBeUndefined()
-    expect(rollingEntryRejection(decision, makeGraceSnapshot(-9))).toBeUndefined()
-    expect(rollingEntryRejection(decision, makeGraceSnapshot(15))).toContain('drifted more than 10bp during grace')
-    expect(rollingEntryRejection(decision, makeGraceSnapshot(-15))).toContain('drifted more than 10bp during grace')
+    expect(rollingEntryRejection(decision, makeGraceSnapshot(20))).toBeUndefined()
+    expect(rollingEntryRejection(decision, makeGraceSnapshot(-20))).toBeUndefined()
+    expect(rollingEntryRejection(decision, makeGraceSnapshot(28))).toContain('drifted more than 25bp during grace')
+    expect(rollingEntryRejection(decision, makeGraceSnapshot(-28))).toContain('drifted more than 25bp during grace')
   })
 })

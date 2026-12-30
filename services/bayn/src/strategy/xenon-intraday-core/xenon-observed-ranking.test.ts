@@ -9,10 +9,12 @@ import {
   XENON_TRIPLE_RISK_MULTIPLIER,
 } from './policy'
 import {
+  computeObservedAtr10Bps,
   estimateObservedP2RoundTripCostBps,
   fitObservedP2ExpectancyModel,
   OBSERVED_P2_EXPECTANCY_SCHEMA_VERSION,
   OBSERVED_P2_RANKING_CONFIG,
+  observedP2ContinuationRejection,
   selectObservedP2Candidates,
   summarizePriorSessionExpectancy,
   type XenonObservedBarWindowStats,
@@ -59,32 +61,37 @@ const makeStats = (overrides?: Partial<XenonObservedBarWindowStats>): XenonObser
 const makePriorDays = (
   count: number,
   options?: {
-    readonly benchSlope?: number | null
-    readonly breadthSlope?: number | null
-    readonly relativeSlope?: number | null
+    readonly benchSlope?: number
+    readonly breadthSlope?: number
+    readonly relativeSlope?: number
     readonly spread?: number
+    readonly featureVar?: number
     readonly observationCount?: number
   },
 ): XenonObservedP2PriorSessionSummary[] => {
-  const baseBench = options?.benchSlope === undefined ? 0.35 : options.benchSlope
-  const baseBreadth = options?.breadthSlope === undefined ? 0.0 : options.breadthSlope
-  const baseRel = options?.relativeSlope === undefined ? 0.2 : options.relativeSlope
+  const baseBench = options?.benchSlope ?? 0.35
+  const baseBreadth = options?.breadthSlope ?? 0.0
+  const baseRel = options?.relativeSlope ?? 0.2
   const spread = options?.spread ?? 0.01
+  const featureVar = options?.featureVar ?? 0.25
   const clamp = (v: number) => Math.max(-1, Math.min(1, v))
   return Array.from({ length: count }, (_, i) => {
     const sign = i % 2 === 0 ? 1 : -1
     return {
       checkpointCount: 19,
       observationCount: options?.observationCount ?? 300,
-      benchSlope: baseBench === null ? null : clamp(baseBench + sign * spread),
-      breadthSlope: baseBreadth === null ? null : clamp(baseBreadth + sign * spread),
-      relativeSlope: baseRel === null ? null : clamp(baseRel + sign * spread),
+      benchCov: clamp(baseBench + sign * spread) * featureVar,
+      benchVar: featureVar,
+      breadthCov: clamp(baseBreadth + sign * spread) * featureVar,
+      breadthVar: featureVar,
+      relativeCov: clamp(baseRel + sign * spread) * featureVar,
+      relativeVar: featureVar,
     }
   })
 }
 
-const continuationPriorDays = makePriorDays(20)
-const reversalPriorDays = makePriorDays(20, { benchSlope: -0.35, breadthSlope: 0.0, relativeSlope: -0.2 })
+const continuationPriorDays = makePriorDays(10)
+const reversalPriorDays = makePriorDays(10, { benchSlope: -0.35, breadthSlope: 0.0, relativeSlope: -0.2 })
 
 const baseScenario = (options?: {
   readonly ret30Bps?: Readonly<Record<string, number>>
@@ -208,7 +215,7 @@ describe('Xenon V60 observed adaptive P2 expectancy ranking', () => {
       ['P2_MID_ETF', 'IWM', 'LONG'],
     ])
     const selected = obsPlanner.exportObservedP2()!
-    expect(selected.expectancyModel?.priorSessionCount).toBe(20)
+    expect(selected.expectancyModel?.priorSessionCount).toBe(10)
     expect(selected.netSignalBpsBySymbol.get('AMD')).toBeGreaterThan(selected.netSignalBpsBySymbol.get('MSFT')!)
     expect(selected.netSignalBpsBySymbol.get('MSFT')).toBeGreaterThan(selected.netSignalBpsBySymbol.get('IWM')!)
   })
@@ -858,12 +865,44 @@ describe('Xenon observed P2 prospective expectancy challenger (TDD, causality, a
     const skewedDays = uniformDays.map((d, i) => ({
       ...d,
       observationCount: i === 0 ? 5_000 : 16,
-      benchSlope: i === 0 ? 0.9 : 0.2,
+      benchCov: (i === 0 ? 0.9 : 0.2) * d.benchVar,
     }))
     const equalDayWeighted = makePriorDays(10, { benchSlope: 0.27, breadthSlope: 0, relativeSlope: 0, spread: 0 })
     const mSkew = fitObservedP2ExpectancyModel(skewedDays)!
     const mEqual = fitObservedP2ExpectancyModel(equalDayWeighted)!
     expect(mSkew.bench.meanSlope).toBeCloseTo(mEqual.bench.meanSlope, 10)
+  })
+
+  test('no Cauchy-Schwarz abstention cliff: admits cost-clearing opportunities even when ||shrunkSlope / posteriorSD|| < 1', () => {
+    // 10 days with mean slope ~ +0.16 and alternating spread 0.45 -> |shrunkSlope| / posteriorSD < 1.0.
+    // Under v1 (uncertaintyPenaltyZ = 1.0), Cauchy-Schwarz proved expected - SE <= 0 before cost for every stock.
+    // Under v2 (uncertaintyPenaltyZ = 0, shrinkage already discounts noisy slopes), a strong low-cost candidate clears cost + 1bp.
+    const days = makePriorDays(10, { benchSlope: 0.16, breadthSlope: 0, relativeSlope: 0.16, spread: 0.45 })
+    const model = fitObservedP2ExpectancyModel(days)!
+    expect(model.priorSessionCount).toBe(10)
+    const tNorm = Math.hypot(
+      model.bench.posteriorVariance > 0 ? model.bench.shrunkSlope / Math.sqrt(model.bench.posteriorVariance) : 0,
+      model.breadth.posteriorVariance > 0 ? model.breadth.shrunkSlope / Math.sqrt(model.breadth.posteriorVariance) : 0,
+      model.relative.posteriorVariance > 0
+        ? model.relative.shrunkSlope / Math.sqrt(model.relative.posteriorVariance)
+        : 0,
+    )
+    expect(tNorm).toBeLessThan(1.0)
+    expect(OBSERVED_P2_RANKING_CONFIG.uncertaintyPenaltyZ).toBe(0)
+
+    const s = baseScenario({
+      defaultRet30Bps: 0,
+      ret30Bps: { QQQ: 80, IWM: 70, AMD: 240, MSFT: 200 },
+      priorSessions: days,
+    })
+    const sel = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { quotes: s.quotes, windowStats: s.windowStats, feeAt: s.feeAt },
+    })
+    expect(sel.side).toBe(1)
+    expect(sel.coreLegs.map((c) => c.sym)).toContain('AMD')
   })
 
   test('exact cost netting accounts for spread, tick quantization, date-effective fees, borrow, and chase drift', () => {
@@ -1009,7 +1048,8 @@ describe('Xenon observed P2 prospective expectancy challenger (TDD, causality, a
     })
     expect(halfDay).not.toBeNull()
     expect(halfDay!.checkpointCount).toBeGreaterThan(0)
-    expect(halfDay!.benchSlope).toBeGreaterThan(0)
+    expect(halfDay!.benchVar).toBeGreaterThan(0)
+    expect(halfDay!.benchCov).toBeGreaterThan(0)
 
     // Flat prices -> zero variance -> null slopes -> null summary (no fake zero slope)
     const flatCloses: Record<string, Map<number, number>> = {}
@@ -1026,5 +1066,187 @@ describe('Xenon observed P2 prospective expectancy challenger (TDD, causality, a
         priorAtr10BpsBySymbol: priorAtr,
       }),
     ).toBeNull()
+  })
+})
+
+describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries', () => {
+  const validStats: XenonObservedBarWindowStats = {
+    retRecentBps: 0,
+    windowVwap: 100.1,
+    windowDollarVolumeUsd: 1_000_000,
+    pathEfficiency: 0.7,
+  }
+
+  test('computeObservedAtr10Bps matches planner observed ATR rules', () => {
+    expect(computeObservedAtr10Bps([180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], 10)).toBe(180)
+    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([100, 120, 140, 160, 180, 200, 220, 240, 260, 280], 10)).toBe(190)
+  })
+
+  test('enforces exact LONG and SHORT grace boundaries from OBSERVED_P2_RANKING_CONFIG', () => {
+    // Symmetric 25bp grace close-drift boundary supports both continuation and reversal legs.
+    const exactLongQuote = makeQuote(100.25, 2, 10_000, 5_000)
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100,
+        endClose: 100.25,
+        quote: exactLongQuote,
+        windowStats: { ...validStats, windowVwap: 100.25 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100,
+        endClose: 100.26,
+        quote: makeQuote(100.26, 2, 10_000, 5_000),
+        windowStats: { ...validStats, windowVwap: 100.26 },
+        atrBps: 180,
+      }),
+    ).toContain('drifted more than 25bp')
+
+    // SHORT symmetric drift boundary and bid-side depth check.
+    const exactShortQuote = makeQuote(99.75, 2, 5_000, 10_000)
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        originatingClose: 100,
+        endClose: 99.75,
+        quote: exactShortQuote,
+        windowStats: { ...validStats, windowVwap: 99.75 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        originatingClose: 100,
+        endClose: 100.26,
+        quote: makeQuote(100.26, 2, 5_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.26 },
+        atrBps: 180,
+      }),
+    ).toContain('drifted more than 25bp')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        originatingClose: 100,
+        endClose: 99.75,
+        quote: makeQuote(99.75, 2, 4_999.99, 100_000),
+        windowStats: { ...validStats, windowVwap: 99.75 },
+        atrBps: 180,
+      }),
+    ).toContain('liquidity')
+
+    // Missing or invalid ATR fails closed.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100,
+        endClose: 100.02,
+        quote: makeQuote(100.02, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.02 },
+        atrBps: undefined,
+      }),
+    ).toContain('volatility')
+
+    // Cross-multiplied exact 25bp spread: 23.97 / 24.03 is exactly 25bp (passes spread check).
+    const exactSpreadQuote: XenonObservedQuote = {
+      bidPrice: 23.97,
+      askPrice: 24.03,
+      midPrice: 24,
+      spreadBps: 25,
+      bidNotionalUsd: 20_000,
+      askNotionalUsd: 20_000,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 24,
+        endClose: 24,
+        quote: exactSpreadQuote,
+        windowStats: { ...validStats, windowVwap: 24 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    const overSpreadQuote: XenonObservedQuote = {
+      bidPrice: 23.96,
+      askPrice: 24.04,
+      midPrice: 24,
+      spreadBps: (0.08 / 24) * 10_000,
+      bidNotionalUsd: 20_000,
+      askNotionalUsd: 20_000,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 24,
+        endClose: 24,
+        quote: overSpreadQuote,
+        windowStats: { ...validStats, windowVwap: 24 },
+        atrBps: 180,
+      }),
+    ).toContain('spread')
+
+    // Drift bounds: 35bp abs and -10bp adverse quote-to-bar drift.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100.2,
+        endClose: 100.2,
+        quote: makeQuote(100.5507, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100.2,
+        endClose: 100.2,
+        quote: makeQuote(100.56, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('drift')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100.2,
+        endClose: 100.2,
+        quote: makeQuote(100.09, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('drift')
+
+    // Reversal legs are not rejected by recent 5m pullback or VWAP offset as long as grace close drift stays <= 10bp.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        originatingClose: 100.2,
+        endClose: 100.2,
+        quote: makeQuote(100.2, 2, 10_000, 10_000),
+        windowStats: { ...validStats, retRecentBps: -8.01, windowVwap: 100.26 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
   })
 })

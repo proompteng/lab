@@ -24,16 +24,25 @@ export const ClosingBarsSchema = Schema.Array(ClosingMinuteSchema).check(
   ),
 )
 
-export const XenonP2ExpectancySlopeSchema = Schema.NullOr(
-  Schema.Finite.check(Schema.isGreaterThanOrEqualTo(-1), Schema.isLessThanOrEqualTo(1)),
+export const XenonP2ExpectancyCovSchema = Schema.Finite.check(
+  Schema.isGreaterThanOrEqualTo(-12),
+  Schema.isLessThanOrEqualTo(12),
+)
+
+export const XenonP2ExpectancyVarSchema = Schema.Finite.check(
+  Schema.isGreaterThanOrEqualTo(0),
+  Schema.isLessThanOrEqualTo(9),
 )
 
 export const XenonP2ExpectancyDaySchema = Schema.Struct({
   checkpointCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   observationCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  benchSlope: XenonP2ExpectancySlopeSchema,
-  breadthSlope: XenonP2ExpectancySlopeSchema,
-  relativeSlope: XenonP2ExpectancySlopeSchema,
+  benchCov: XenonP2ExpectancyCovSchema,
+  benchVar: XenonP2ExpectancyVarSchema,
+  breadthCov: XenonP2ExpectancyCovSchema,
+  breadthVar: XenonP2ExpectancyVarSchema,
+  relativeCov: XenonP2ExpectancyCovSchema,
+  relativeVar: XenonP2ExpectancyVarSchema,
 })
 export type XenonP2ExpectancyDay = typeof XenonP2ExpectancyDaySchema.Type
 
