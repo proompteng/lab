@@ -3,6 +3,11 @@ import { Result } from 'effect'
 import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
 import { OrderSide, OrderType } from '../execution/contracts'
+import {
+  bindingAggregateRiskBudget,
+  evaluateSessionDrawdownState,
+  jevBracketRiskBudgets,
+} from '../execution/mutation-authority/bracket-risk'
 import { normalizedProtectionActivity } from '../execution/reconciled-protection-orders'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { heldStopRisk } from './held-stop-risk'
@@ -134,7 +139,33 @@ export const entryCapacity = (
     }
   }
   const weightLimit = (bps: number) => (equityMicros > 0n ? (equityMicros * BigInt(bps)) / 10_000n : 0n)
-  const maxAggregateOpenRiskMicros = weightLimit(portfolioRiskPolicy.maxAggregateOpenRiskBps)
+  let maxAggregateOpenRiskMicros = weightLimit(portfolioRiskPolicy.maxAggregateOpenRiskBps)
+  if (isV60 && equityMicros > 0n && portfolio?.entryRiskBudget !== undefined) {
+    const entryRiskBudget = portfolio.entryRiskBudget
+    const evaluatedSession = evaluateSessionDrawdownState({
+      equityMicros: equityMicros.toString(),
+      recorded: entryRiskBudget.sessionDrawdown,
+      hardHaltDrawdownBps: portfolioRiskPolicy.hardHaltDrawdownBps,
+      symbol: 'ACCOUNT',
+    })
+    if (Result.isFailure(evaluatedSession) || evaluatedSession.success.halted) {
+      return null
+    }
+    const dayStartEquityMicros = BigInt(entryRiskBudget.dayStartEquityMicros)
+    const lastEquityMicros =
+      entryRiskBudget.lastEquityMicros === undefined ? dayStartEquityMicros : BigInt(entryRiskBudget.lastEquityMicros)
+    const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
+    const budgets = jevBracketRiskBudgets({
+      equityMicros,
+      maxAggregateOpenRiskBps: portfolioRiskPolicy.maxAggregateOpenRiskBps,
+      maxDailyLossMicros: cappedMicros(BigInt(entryRiskBudget.maxDailyLossMicros), paperLimits.maxDailyLossMicros),
+      dailyAnchorEquityMicros,
+      maxDrawdownMicros: cappedMicros(BigInt(entryRiskBudget.maxDrawdownMicros), paperLimits.maxDrawdownMicros),
+      peakEquityMicros: BigInt(entryRiskBudget.peakEquityMicros),
+      sessionHeadroomMicros: evaluatedSession.success.remainingHeadroomMicros,
+    })
+    maxAggregateOpenRiskMicros = bindingAggregateRiskBudget(budgets).limitMicros
+  }
   const remainingOpenRiskMicros =
     maxAggregateOpenRiskMicros > heldOpenRiskMicros ? maxAggregateOpenRiskMicros - heldOpenRiskMicros : 0n
   if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {

@@ -21,6 +21,7 @@ import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { WriterFence } from '../execution/writer-fence'
+import { formatRecordedEntryFeatureFlags, hasEnabledBaynFeatureFlag } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { nativeJevCycleDraft, nativeJevMarketInputs } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
@@ -755,8 +756,13 @@ describe('V60 Xenon abstention next-checkpoint arithmetic and early-close safe n
               binding,
               Authority.Execution,
               portfolio,
-              () =>
-                Effect.succeed({
+              (ctx) => {
+                expect(ctx.featureFlags?.xenonTripleRisk).toBe(true)
+                const recordedFlags =
+                  ctx.featureFlags !== undefined && hasEnabledBaynFeatureFlag(ctx.featureFlags)
+                    ? formatRecordedEntryFeatureFlags(ctx.featureFlags)
+                    : undefined
+                return Effect.succeed({
                   snapshot: snapshot as never,
                   decision: {
                     schemaVersion: 'bayn.jev-entry-target.v7',
@@ -767,12 +773,14 @@ describe('V60 Xenon abstention next-checkpoint arithmetic and early-close safe n
                     targetWeights: {},
                     exitPolicy: { plans: {} },
                     entryPlanRejections: {},
+                    ...(recordedFlags === undefined ? {} : { featureFlags: recordedFlags }),
                     evidence: {
                       observation: { ...x.observation.payload, protocol: candidateJevProtocolV60Document },
                       batchPlan: { expiresAt: utcInstantFromEpochMillis(decidedAtMs + 10_000) },
                     } as never,
                   } as never,
-                }),
+                })
+              },
             )
           }),
         ),
@@ -808,6 +816,7 @@ describe('V60 Xenon abstention next-checkpoint arithmetic and early-close safe n
       cycleCreatedAtOffsetFromCloseMs: 20_000,
     })
     if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
+    expect(exit.value.compiled.featureFlags?.xenonTripleRisk).toBe(true)
     expect(exit.value.compiled.decision.schemaVersion).toBe('bayn.jev-entry-target.v7')
     if (exit.value.compiled.decision.schemaVersion === 'bayn.jev-entry-target.v7') {
       expect(exit.value.compiled.decision.selectedSymbols).toEqual([])
@@ -823,6 +832,7 @@ describe('V60 Xenon abstention next-checkpoint arithmetic and early-close safe n
         cycleCreatedAtOffsetFromCloseMs: 20_000,
       })
       if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
+      expect(exit.value.compiled.featureFlags?.xenonTripleRisk).toBe(true)
       if (exit.value.compiled.decision.schemaVersion === 'bayn.jev-entry-target.v7') {
         expect(exit.value.compiled.decision.selectedSymbols).toEqual([])
       }
