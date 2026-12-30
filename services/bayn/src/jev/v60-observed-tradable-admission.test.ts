@@ -501,8 +501,9 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     expect(doc.targetPlan.intentTargets.map((t) => t.symbol)).toEqual(['AAPL'])
   })
 
-  test('sizes partial sparse COHR SHORT to displayed bid depth and promotes NVDA when COHR has zero whole shares', async () => {
-    // Under #17887, partial sparse P2 SHORT depth (bidSize=100) is capped and funded at 100 whole shares.
+  test('excludes thin sparse COHR SHORT without clipping and promotes adequately displayed NVDA when COHR has zero whole shares', async () => {
+    // Under observed P2 touch-size enforcement, sparse P2 SHORT depth (bidSize=100 < intended shares)
+    // is excluded instead of being clipped to 100 shares.
     const partial = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
@@ -514,17 +515,16 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     const partialBatch = await buildBatchResultForFixture(partial, OBSERVED_TRIPLE_RISK_FLAGS, {
       responseFor: (sym, req) => makeV59Response(req, sym === 'COHR' ? HIGH_QUALITY : BASE_QUALITY),
     })
-    expect(partialBatch.calledSymbols).toContain('COHR')
-    const { doc: partialDoc } = await assertReplayCompileAndExec(partial, partialBatch, 'COHR', 'SHORT')
-    expect(BigInt(partialDoc.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale).toBe(100n)
+    expect(partialBatch.calledSymbols).not.toContain('COHR')
+    expect(partialBatch.calledSymbols).not.toContain('NVDA')
 
     // With bidSize=0.5 (passes quote bidSize>0 check, floors to 0 whole shares), COHR is excluded pre-Jev
-    // even in preflight and liquid NVDA SHORT is promoted.
+    // even in preflight and adequately displayed NVDA SHORT (bidSize=5_000) is promoted.
     const fixture = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
       retFor: (s) => -(s === 'COHR' ? 120 : s === 'NVDA' ? 95 : s === 'QQQ' ? 35 : 15),
-      bidSizeFor: (s) => (s === 'COHR' ? 0.5 : s === 'NVDA' ? 100 : 5_000),
+      bidSizeFor: (s) => (s === 'COHR' ? 0.5 : 5_000),
       askSizeFor: () => 5_000,
       volumeFor: () => 50_000,
     })

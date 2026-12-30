@@ -1251,7 +1251,8 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
           },
           transformQuote: (quote, close) => {
             const half = quote.symbol === 'AMD' ? halfSpread : 0.01
-            return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 800, askSize: 900 }
+            const size = quote.symbol === 'AMD' ? 1_500 : 800
+            return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: size, askSize: size + 100 }
           },
         })
         expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([

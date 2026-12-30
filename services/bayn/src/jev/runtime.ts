@@ -27,7 +27,11 @@ import {
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonEntryWindow } from './xenon-window'
-import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
+import {
+  evaluateShortLiquidityGateV2,
+  isMegaCapShortLiquidityTierSymbol,
+  isStaleShortLiquidityRejection,
+} from './short-liquidity-gate'
 import { quantityFromNumber } from '../quantity'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
@@ -1720,15 +1724,34 @@ export const compileJevEntry = (
           quote === undefined
             ? pricingSnapshot.manifest.maximumQuoteAgeMs
             : jevEntryQuoteMaximumAgeMs(decision, quote.eventAt, pricingSnapshot.manifest.maximumQuoteAgeMs)
+        const short = isShortExitPlan(plan)
+        let requiredQuantityAtoms: bigint
+        if (!short) {
+          requiredQuantityAtoms = BigInt(maximumBuyQuantityAtoms[symbol] ?? '0')
+        } else if (
+          shortLiquidityGatePolicy !== undefined &&
+          isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)
+        ) {
+          requiredQuantityAtoms = BigInt(maximumSellQuantityAtoms[symbol] ?? '0')
+        } else {
+          const unclipped = yield* maximumFundedSellQuantities({
+            ...sellSizingInput,
+            plans: { [symbol]: plan },
+            targetWeights: { [symbol]: planningTargetWeights[symbol] ?? 0 },
+            ignoreDisplayedBidSize: true,
+          })
+          requiredQuantityAtoms = BigInt(unclipped[symbol] ?? '0')
+        }
         const submitEconomics = evaluateObservedP2SubmitEconomics({
           symbol,
-          side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+          side: short ? 'SHORT' : 'LONG',
           protocol,
           decisionManifest: decisionSnapshot.manifest,
           decisionBars: decisionSnapshot.bars,
           pricingManifest: pricingSnapshot.manifest,
           pricingQuote: quote,
           maximumQuoteAgeMs: maximumAgeMs,
+          requiredQuantityAtoms,
           ...(decision.evidence.observation.xenonHistory === undefined
             ? {}
             : { xenonHistory: decision.evidence.observation.xenonHistory }),

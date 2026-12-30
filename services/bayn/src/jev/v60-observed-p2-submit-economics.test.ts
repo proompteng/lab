@@ -598,7 +598,7 @@ describe('V60 observed P2 submit-snapshot economics preservation', () => {
             endClose,
             obsBid: Number((endClose - 0.01).toFixed(2)),
             obsAsk: Number((endClose + 0.01).toFixed(2)),
-            buyingPowerMicros: short ? '160000000' : '110000000',
+            buyingPowerMicros: short ? '4500000000' : '3000000000',
           })
           const { target } = await decideSingleLeg(fixture, flags)
           const pricing = fixture.makePricingSnapshot(target.selectedSymbols, target.decidedAt, {

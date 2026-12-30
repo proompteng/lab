@@ -28,7 +28,12 @@ import {
 } from './xenon-signals'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
-import { canFundV60ObservedOrder, priceXenonEntry, type PricedXenonEntry } from './xenon-orders'
+import {
+  canFundV60ObservedOrder,
+  filterObservedP2OrdersSupportedByQuote,
+  priceXenonEntry,
+  type PricedXenonEntry,
+} from './xenon-orders'
 import { entryCapacity } from './entry-capacity'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
@@ -1303,7 +1308,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean =>
       marketEligible.get(symbol)?.has(side) === true && isSymbolSidePolicyEligible(symbol, side, true)
 
-    const observedP2OrderEligibility = (() => {
+    const observedP2Funding = (() => {
       if (!observedP2) return undefined
       const fundingObservation = {
         protocol,
@@ -1317,6 +1322,12 @@ export const resolveXenonV59LiveSignalOptions = (
         fundingObservation,
         options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
       )
+      return { fundingObservation, capacity }
+    })()
+
+    const observedP2OrderEligibility = (() => {
+      if (observedP2Funding === undefined) return undefined
+      const { fundingObservation, capacity } = observedP2Funding
       if (capacity === null) return () => Result.succeed(false)
       return (
         order: Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0],
@@ -1332,8 +1343,25 @@ export const resolveXenonV59LiveSignalOptions = (
           ...(pinnedOrders === undefined ? {} : { pinnedOrders }),
           stage,
           ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+          deferObservedP2TouchSizeCheck: true,
         })
       }
+    })()
+
+    const observedP2TouchSizeFilter: XenonSignalOptions['filterObservedP2OrdersByTouchSize'] = (() => {
+      if (observedP2Funding === undefined) return undefined
+      const { fundingObservation, capacity } = observedP2Funding
+      if (capacity === null) return () => Result.succeed([])
+      return ({ pendingOrders, pinnedOrders }) =>
+        filterObservedP2OrdersSupportedByQuote({
+          observation: fundingObservation,
+          capacity,
+          pricedFor: (symbol, side) => marketEligible.get(symbol)?.get(side),
+          pendingOrders,
+          pinnedOrders,
+          stage,
+          ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        })
     })()
 
     return {
@@ -1355,6 +1383,9 @@ export const resolveXenonV59LiveSignalOptions = (
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
       ...(observedP2OrderEligibility === undefined ? {} : { eligibleObservedP2Order: observedP2OrderEligibility }),
+      ...(observedP2TouchSizeFilter === undefined
+        ? {}
+        : { filterObservedP2OrdersByTouchSize: observedP2TouchSizeFilter }),
       structuralEligibleCandidate: (symbol, side) =>
         filledSet.has(symbol)
           ? true

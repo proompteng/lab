@@ -14,6 +14,7 @@ import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { effectiveXenonHoldMinutes } from '../strategy/xenon-intraday-core/policy'
 import {
+  CENT_MICROS,
   notionalMicrosToUsd,
   type XenonPlannedEnterOrder,
   planXenonProtectiveBracket,
@@ -65,7 +66,7 @@ import {
   maxExecutableV60Shares,
   type ConservativeXenonEntryEconomics,
 } from './xenon-economics'
-import { originatingXenonDecisionMinute } from './xenon-signals'
+import { displayedExecutableTouchQuantityAtoms, originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
 
@@ -104,6 +105,7 @@ export interface XenonFundingOptions {
   readonly featureFlags?: BaynFeatureFlags
   readonly remainingOpenRiskMicros?: bigint
   readonly buyingPowerMicros?: bigint
+  readonly deferObservedP2TouchSizeCheck?: boolean
 }
 
 export type XenonFundingObservation = {
@@ -570,6 +572,10 @@ const sizeAndValidateV60XenonEntry = (input: {
       return null
 
     let displayedBidQuantityAtoms: bigint | undefined
+    const isObservedP2 =
+      isV60PaperXenonProtocol(protocol) &&
+      options?.featureFlags?.xenonObservedRanking === true &&
+      order.tag.startsWith('P2_MID')
     const isF3W1aShort = short && order.tag === 'F3_W1A_S'
     const effectiveMaxSymbolWeightShares = isF3W1aShort
       ? exposurePriceMicros > 0n
@@ -579,19 +585,19 @@ const sizeAndValidateV60XenonEntry = (input: {
     let perOrderUpperShares =
       requestedShares < effectiveMaxSymbolWeightShares ? requestedShares : effectiveMaxSymbolWeightShares
     if (short && order.tag.startsWith('P2_MID')) {
-      let shortLiquidityMaxShares: bigint
       if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
-        shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({
+        const shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({
           symbol,
           entryPriceMicros: entry,
           prior1mVolumeShares,
           policy: shortLiquidityGatePolicy,
         })
-      } else {
+        if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
+      } else if (!isObservedP2) {
         displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
-        shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
+        const shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
+        if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
       }
-      if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
     } else if (isF3W1aShort) {
       let shortLiquidityMaxShares: bigint
       if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
@@ -664,6 +670,11 @@ const sizeAndValidateV60XenonEntry = (input: {
     }
 
     const quantityAtoms = finalizedEconomics.quantityAtoms
+    if (isObservedP2 && options?.deferObservedP2TouchSizeCheck !== true) {
+      const displayedTouchAtoms = yield* displayedExecutableTouchQuantityAtoms(side, quote)
+      if (short) displayedBidQuantityAtoms = displayedTouchAtoms
+      if (displayedTouchAtoms < quantityAtoms) return null
+    }
     let shortLiquidityGateDecision: ShortLiquidityGateDecision | undefined
     if (short) {
       if (equityClockSession(observedAt, regularCloseAt) !== 'regular') return null
@@ -743,9 +754,11 @@ export const canFundV60ObservedOrder = (input: {
   readonly pinnedOrders?: readonly XenonPlannedEnterOrder[]
   readonly stage: 'preflight' | 'verified'
   readonly featureFlags?: BaynFeatureFlags
+  readonly deferObservedP2TouchSizeCheck?: boolean
 }): Result.Result<boolean, JevContractError> =>
   Result.gen(function* () {
-    const { observation, order, priced, capacity, pinnedOrders, stage, featureFlags } = input
+    const { observation, order, priced, capacity, pinnedOrders, stage, featureFlags, deferObservedP2TouchSizeCheck } =
+      input
     const { symbol, side, bracketMicros, maxHoldMinutes } = order
     const { protocol, snapshot, portfolio } = observation
     if (
@@ -809,6 +822,7 @@ export const canFundV60ObservedOrder = (input: {
         ...(featureFlags === undefined ? {} : { featureFlags }),
         remainingOpenRiskMicros,
         buyingPowerMicros,
+        ...(deferObservedP2TouchSizeCheck === undefined ? {} : { deferObservedP2TouchSizeCheck }),
       },
     })
     if (sized === null) return false
@@ -830,6 +844,284 @@ export const canFundV60ObservedOrder = (input: {
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Could not evaluate V60 observed order funding', cause }),
+    ),
+  )
+
+const clampNonNegativeBigInt = (value: bigint): bigint => (value > 0n ? value : 0n)
+
+export const filterObservedP2OrdersSupportedByQuote = (input: {
+  readonly observation: XenonFundingObservation
+  readonly capacity: NonNullable<ReturnType<typeof entryCapacity>>
+  readonly pricedFor: (symbol: string, side: XenonPlannedEnterOrder['side']) => PricedXenonEntry | null | undefined
+  readonly pendingOrders: readonly XenonPlannedEnterOrder[]
+  readonly pinnedOrders: readonly XenonPlannedEnterOrder[]
+  readonly stage: 'preflight' | 'verified'
+  readonly featureFlags?: BaynFeatureFlags
+}): Result.Result<readonly XenonPlannedEnterOrder[], JevContractError> =>
+  Result.gen(function* () {
+    const { observation, capacity, pricedFor, pendingOrders, pinnedOrders, stage, featureFlags } = input
+    if (pendingOrders.length === 0) return []
+    const { protocol, snapshot, portfolio } = observation
+    if (portfolio?.purpose !== JevPurpose.Entry) return []
+
+    const {
+      equityMicros,
+      buyingPowerMicros,
+      heldSymbols,
+      heldNetMicros,
+      maxPortfolioNetMicros,
+      remainingGrossMicros,
+      remainingOpenRiskMicros,
+      perOrderRiskBudgetMicros,
+      availableSharesFor,
+    } = capacity
+    const maxSymbolMicros = capacity.maxSymbolExposureMicros ?? capacity.maxPortfolioGrossMicros
+    const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
+
+    const heldCapPpb =
+      pinnedOrders.length > 0
+        ? yield* v60HeldP2ScaleCapPpb({
+            protocol,
+            feeAt: snapshot.manifest.rangeEndAt,
+            equityMicros,
+            maxSymbolExposureMicros: maxSymbolMicros,
+            perOrderRiskBudgetMicros,
+            positions: portfolio.brokerState.positions,
+            heldOrders: pinnedOrders,
+            useExecutableRiskCap: true,
+          })
+        : BASKET_SCALE_DENOM
+    if (heldCapPpb <= 0n) return []
+
+    const solveSubsetShares = (subset: readonly XenonPlannedEnterOrder[]) =>
+      Result.gen(function* () {
+        if (subset.length === 0) return undefined
+        if (heldSymbols.size + subset.length > protocol.maximumPositions) return undefined
+        const clusterCounts = new Map(capacity.heldClusterDirectionCounts)
+        for (const order of subset) {
+          const cluster = portfolioRiskClusterForSymbol(order.symbol)
+          if (cluster === undefined) continue
+          const key = `${cluster}:${order.side}`
+          const nextCount = (clusterCounts.get(key) ?? 0) + 1
+          if (nextCount > capacity.portfolioRiskPolicy.maxSameDirectionPerCluster) return undefined
+          clusterCounts.set(key, nextCount)
+        }
+
+        let rawGross = 0n
+        let rawBp = 0n
+        let rawNet = 0n
+        let rawMaxLeg = 0n
+        for (const order of subset) {
+          rawGross += order.notionalMicros
+          rawBp += order.side === 'SHORT' ? (order.notionalMicros * 3n + 1n) / 2n : order.notionalMicros
+          rawNet += order.side === 'SHORT' ? -order.notionalMicros : order.notionalMicros
+          if (order.notionalMicros > rawMaxLeg) rawMaxLeg = order.notionalMicros
+        }
+        let probePpb = heldCapPpb
+        if (rawGross > 0n) {
+          probePpb = minBigInt(probePpb, (remainingGrossMicros * BASKET_SCALE_DENOM) / rawGross)
+        }
+        if (rawBp > 0n) {
+          probePpb = minBigInt(probePpb, (clampNonNegativeBigInt(buyingPowerMicros) * BASKET_SCALE_DENOM) / rawBp)
+        }
+        if (rawNet > 0n) {
+          probePpb = minBigInt(
+            probePpb,
+            (clampNonNegativeBigInt(maxPortfolioNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet,
+          )
+        } else if (rawNet < 0n) {
+          probePpb = minBigInt(
+            probePpb,
+            (clampNonNegativeBigInt(maxPortfolioNetMicros + heldNetMicros) * BASKET_SCALE_DENOM) / -rawNet,
+          )
+        } else if (absBigInt(heldNetMicros) > maxPortfolioNetMicros) {
+          probePpb = 0n
+        }
+        if (rawMaxLeg > 0n) {
+          probePpb = minBigInt(probePpb, (maxSymbolMicros * BASKET_SCALE_DENOM) / rawMaxLeg)
+        }
+        if (probePpb <= 0n) return undefined
+
+        const evaluateSubset = (scalePpb: bigint) =>
+          Result.gen(function* () {
+            const entries: {
+              readonly order: XenonPlannedEnterOrder
+              readonly quantityAtoms: bigint
+              readonly entryPriceMicros: bigint
+            }[] = []
+            let sumExposure = 0n
+            let sumBp = 0n
+            let sumOpenRisk = 0n
+            let minNet = heldNetMicros
+            let maxNet = heldNetMicros
+            let fitsPrefixNet = true
+            let fitsPerSymbol = true
+            let anyDisproportionatelyClipped = false
+
+            for (const order of subset) {
+              const scaledNotionalMicros =
+                scalePpb === BASKET_SCALE_DENOM
+                  ? order.notionalMicros
+                  : scaleNotionalMicrosFloorToCents(order.notionalMicros, scalePpb, BASKET_SCALE_DENOM)
+              if (scaledNotionalMicros <= 0n) continue
+              const priced = pricedFor(order.symbol, order.side)
+              if (
+                priced === null ||
+                priced === undefined ||
+                order.maxHoldMinutes > protocol.maximumHoldingMinutes ||
+                priced.stopPriceMicros !== order.bracketMicros.stopPriceMicros ||
+                priced.stopLimitPriceMicros !== order.bracketMicros.stopLimitPriceMicros
+              )
+                continue
+              const scaledOrder: XenonPlannedEnterOrder =
+                scaledNotionalMicros === order.notionalMicros
+                  ? order
+                  : {
+                      ...order,
+                      notionalMicros: scaledNotionalMicros,
+                      notionalUsd: notionalMicrosToUsd(scaledNotionalMicros),
+                    }
+              const sized = yield* sizeAndValidateV60XenonEntry({
+                observation,
+                order: scaledOrder,
+                priced,
+                availableSharesFor,
+                equity: equityMicros,
+                checkShortBorrow: stage === 'verified',
+                options: {
+                  ...(featureFlags === undefined ? {} : { featureFlags }),
+                  remainingOpenRiskMicros,
+                  buyingPowerMicros,
+                  deferObservedP2TouchSizeCheck: true,
+                },
+              })
+              if (sized === null) continue
+              if (subset.length > 1 && sized.shares < sized.perOrderMaxShares) {
+                anyDisproportionatelyClipped = true
+              }
+              const { notionalMicros, exposureNotionalMicros, requiredBuyingPowerMicros, conservativeStopLossMicros } =
+                sized.finalizedEconomics
+              if (exposureNotionalMicros > maxSymbolMicros || conservativeStopLossMicros > perOrderRiskBudgetMicros) {
+                fitsPerSymbol = false
+              }
+              sumExposure += exposureNotionalMicros
+              sumBp += requiredBuyingPowerMicros
+              sumOpenRisk += conservativeStopLossMicros
+              minNet += order.side === 'SHORT' ? -exposureNotionalMicros : notionalMicros
+              maxNet += order.side === 'SHORT' ? -notionalMicros : exposureNotionalMicros
+              if (minNet < -maxPortfolioNetMicros || maxNet > maxPortfolioNetMicros) {
+                fitsPrefixNet = false
+              }
+              entries.push({ order, quantityAtoms: sized.quantityAtoms, entryPriceMicros: priced.entry })
+            }
+
+            const complete = entries.length === subset.length
+            const fitsAggregate =
+              complete &&
+              !anyDisproportionatelyClipped &&
+              fitsPerSymbol &&
+              fitsPrefixNet &&
+              sumExposure <= remainingGrossMicros &&
+              sumBp <= buyingPowerMicros &&
+              sumOpenRisk <= remainingOpenRiskMicros
+            return { complete, entries, fitsAggregate }
+          })
+
+        const minOneSharePpbFor = (
+          entries: readonly { readonly order: XenonPlannedEnterOrder; readonly entryPriceMicros: bigint }[],
+        ): bigint => {
+          let minPpb = 1n
+          for (const { order, entryPriceMicros } of entries) {
+            if (order.notionalMicros <= 0n || entryPriceMicros <= 0n) continue
+            const minFloor =
+              order.side === 'SHORT' ? entryPriceMicros : maxBigInt(entryPriceMicros, minimumBuyNotionalMicros)
+            const neededNotional = ((minFloor + CENT_MICROS - 1n) / CENT_MICROS) * CENT_MICROS
+            const legMinPpb = (neededNotional * BASKET_SCALE_DENOM + order.notionalMicros - 1n) / order.notionalMicros
+            if (legMinPpb > minPpb) minPpb = legMinPpb
+          }
+          return minPpb
+        }
+
+        const maxScalePpb = heldCapPpb
+        const probe = yield* evaluateSubset(probePpb)
+        let low: bigint
+        let high: bigint
+        let bestEval: typeof probe
+        if (probe.fitsAggregate) {
+          if (probePpb >= maxScalePpb) return probe.entries
+          const full = yield* evaluateSubset(maxScalePpb)
+          if (full.fitsAggregate) return full.entries
+          low = probePpb
+          high = maxScalePpb - 1n
+          bestEval = probe
+        } else {
+          const boundEval = probe.complete || probePpb >= maxScalePpb ? probe : yield* evaluateSubset(maxScalePpb)
+          if (!boundEval.complete) return undefined
+          if (boundEval.fitsAggregate) return boundEval.entries
+          low = minOneSharePpbFor(boundEval.entries)
+          high = (boundEval === probe ? probePpb : maxScalePpb) - 1n
+          if (low > high) return undefined
+          bestEval = yield* evaluateSubset(low)
+          if (!bestEval.fitsAggregate) return undefined
+        }
+        while (low < high) {
+          const mid = (low + high + 1n) / 2n
+          const candidate = yield* evaluateSubset(mid)
+          if (candidate.fitsAggregate) {
+            low = mid
+            bestEval = candidate
+          } else {
+            high = mid - 1n
+          }
+        }
+        return bestEval.entries
+      })
+
+    const failingSymbolsFor = (
+      entries: readonly { readonly order: XenonPlannedEnterOrder; readonly quantityAtoms: bigint }[],
+    ) =>
+      Result.gen(function* () {
+        const failing = new Set<string>()
+        for (const { order, quantityAtoms } of entries) {
+          const quote = snapshot.latestQuotes[order.symbol]
+          if (quote === undefined || quantityAtoms <= 0n) {
+            failing.add(order.symbol)
+            continue
+          }
+          const displayedTouchAtoms = yield* displayedExecutableTouchQuantityAtoms(order.side, quote)
+          if (displayedTouchAtoms < quantityAtoms) failing.add(order.symbol)
+        }
+        return failing
+      })
+
+    let current: readonly XenonPlannedEnterOrder[] = pendingOrders
+    for (let iter = 0; iter < pendingOrders.length && current.length > 0; iter++) {
+      const solved = yield* solveSubsetShares(current)
+      if (solved !== undefined) {
+        const failing = yield* failingSymbolsFor(solved)
+        if (failing.size === 0) return current
+        current = current.filter((order) => !failing.has(order.symbol))
+        continue
+      }
+      const supportedSymbols = new Set<string>()
+      const totalMasks = 1 << current.length
+      for (let mask = 1; mask < totalMasks - 1; mask++) {
+        const subset = current.filter((_, idx) => (mask & (1 << idx)) !== 0)
+        const subsetSolved = yield* solveSubsetShares(subset)
+        if (subsetSolved === undefined) continue
+        const failing = yield* failingSymbolsFor(subsetSolved)
+        if (failing.size === 0) {
+          for (const order of subset) supportedSymbols.add(order.symbol)
+        }
+      }
+      const next = current.filter((order) => supportedSymbols.has(order.symbol))
+      if (next.length === current.length) return current
+      current = next
+    }
+    return current
+  }).pipe(
+    Result.mapError(
+      (cause) => new JevContractError({ message: 'Could not filter observed P2 orders by displayed touch size', cause }),
     ),
   )
 

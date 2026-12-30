@@ -8,7 +8,7 @@ import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
-import { quantityScale } from '../quantity'
+import { quantityFromNumber, quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
@@ -157,6 +157,10 @@ export interface XenonSignalOptions extends SessionReentrySourceOptions {
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
   ) => Result.Result<boolean, JevContractError>
+  readonly filterObservedP2OrdersByTouchSize?: (input: {
+    readonly pendingOrders: readonly XenonPlannedEnterOrder[]
+    readonly pinnedOrders: readonly XenonPlannedEnterOrder[]
+  }) => Result.Result<readonly XenonPlannedEnterOrder[], JevContractError>
   readonly peerIndexFor?: (signalLookbackStartMinute: number) => PeerContextIndex | null
   readonly structuralEligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
   readonly assumeOpeningQuotesLiquid?: boolean
@@ -1145,6 +1149,23 @@ export const evaluateXenonPlanWithFullBasket = (
     orders = clampOrderHold(orders)
   }
 
+  if (observedP2Active && options?.filterObservedP2OrdersByTouchSize !== undefined) {
+    const pendingEnterOrders = orders.filter((order): order is XenonPlannedEnterOrder => order.action === 'ENTER')
+    if (pendingEnterOrders.length > 0) {
+      const pinnedOrders = fullOriginatingOrders.filter(
+        (order): order is XenonPlannedEnterOrder =>
+          order.action === 'ENTER' && xenonFilledSymbols.includes(order.symbol),
+      )
+      const supported = options.filterObservedP2OrdersByTouchSize({
+        pendingOrders: pendingEnterOrders,
+        pinnedOrders,
+      })
+      if (Result.isFailure(supported)) return Result.fail(supported.failure)
+      const supportedSymbols = new Set(supported.success.map((order) => order.symbol))
+      orders = orders.filter((order) => order.action !== 'ENTER' || supportedSymbols.has(order.symbol))
+    }
+  }
+
   const signalMetrics = planner.exportSignalMetrics()
   const observedP2 = planner.exportObservedP2()
   const featureContexts: XenonCandidateFeatureContext[] = []
@@ -1229,6 +1250,11 @@ export const xenonEntryOrdersWithFeatures = (
 ): Result.Result<readonly XenonCandidateFeatureContext[], JevContractError> =>
   evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))
 
+export const displayedExecutableTouchQuantityAtoms = (
+  side: XenonOrderSide,
+  quote: Pick<ObservedSnapshotQuote, 'bidSize' | 'askSize'>,
+) => quantityFromNumber(side === 'SHORT' ? quote.bidSize : quote.askSize)
+
 export type ObservedP2SubmitEconomicsOutcome =
   | { readonly admitted: true }
   | {
@@ -1241,6 +1267,7 @@ export type ObservedP2SubmitEconomicsOutcome =
         | 'EXCLUDED_CANDIDATE'
         | 'STALE_OR_NON_CAUSAL_QUOTE'
         | 'DUPLICATE_ORIGINATING_BAR'
+        | 'TOUCH_SIZE_BELOW_REQUIRED'
       readonly message: string
     }
 
@@ -1256,6 +1283,7 @@ export const evaluateObservedP2SubmitEconomics = (input: {
   >
   readonly pricingQuote: ObservedSnapshotQuote | undefined
   readonly maximumQuoteAgeMs?: number
+  readonly requiredQuantityAtoms?: bigint
   readonly xenonHistory?: XenonHistory
 }): ObservedP2SubmitEconomicsOutcome => {
   const { symbol, side, protocol, decisionManifest, decisionBars, pricingManifest, pricingQuote, xenonHistory } = input
@@ -1455,6 +1483,33 @@ export const evaluateObservedP2SubmitEconomics = (input: {
       category: 'ineligible',
       kind: evaluation.kind,
       message: evaluation.reason,
+    }
+  }
+  if (input.requiredQuantityAtoms !== undefined) {
+    if (input.requiredQuantityAtoms <= 0n) {
+      return {
+        admitted: false,
+        category: 'ineligible',
+        kind: 'TOUCH_SIZE_BELOW_REQUIRED',
+        message: `Xenon target ${symbol} has no executable shares for observed submit check`,
+      }
+    }
+    const displayed = displayedExecutableTouchQuantityAtoms(side, pricingQuote)
+    if (Result.isFailure(displayed)) {
+      return {
+        admitted: false,
+        category: 'contract',
+        kind: 'INVALID_QUOTE',
+        message: `Xenon target ${symbol} submit quote displayed size is invalid`,
+      }
+    }
+    if (displayed.success < input.requiredQuantityAtoms) {
+      return {
+        admitted: false,
+        category: 'ineligible',
+        kind: 'TOUCH_SIZE_BELOW_REQUIRED',
+        message: `Xenon target ${symbol} lacks displayed execution-side liquidity for executable shares`,
+      }
     }
   }
   return { admitted: true }

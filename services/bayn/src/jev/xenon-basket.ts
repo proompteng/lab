@@ -21,7 +21,11 @@ import {
   type V59XenonJevRequest,
 } from './v59-xenon-jev-questions'
 import type { entryCapacity } from './entry-capacity'
-import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } from './xenon-signals'
+import {
+  displayedExecutableTouchQuantityAtoms,
+  type evaluateXenonPlanWithFullBasket,
+  type XenonCandidateFeatureContext,
+} from './xenon-signals'
 import {
   isExactF3W1aOrder,
   planF3W1aBalancedPairShares,
@@ -79,7 +83,7 @@ export const fundV59Order = (
   capacity: Capacity,
   order: XenonCandidateFeatureContext['order'],
   ctx?: XenonCandidateFeatureContext,
-  options?: { readonly featureFlags?: BaynFeatureFlags },
+  options?: { readonly featureFlags?: BaynFeatureFlags; readonly deferObservedP2TouchSizeCheck?: boolean },
 ) => {
   const cluster = portfolioRiskClusterForSymbol(order.symbol)
   if (
@@ -103,6 +107,9 @@ export const fundV59Order = (
     ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
     ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy } : {}),
     ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...(options?.deferObservedP2TouchSizeCheck === undefined
+      ? {}
+      : { deferObservedP2TouchSizeCheck: options.deferObservedP2TouchSizeCheck }),
     ...(isV60
       ? {
           remainingOpenRiskMicros: capacity.remainingOpenRiskMicros,
@@ -488,6 +495,10 @@ export const selectFundedXenonBasket = (
       // Derive held-fill scale ceiling so subsequent legs match already-filled notional ratios
       // instead of re-enlarging when equity or buying power changes between fills.
       const isP2Plan = admittedOrders.every((order) => order.tag.startsWith('P2_MID'))
+      const isObservedP2Plan = isP2Plan && isV60 && options?.featureFlags?.xenonObservedRanking === true
+      const scaledFundOptions = isObservedP2Plan
+        ? { ...featureFlagOption, deferObservedP2TouchSizeCheck: true as const }
+        : featureFlagOption
       let heldCapPpb = BASKET_SCALE_DENOM
       let heldHedgeExposureMicros = 0n
       let heldDirExposureMicros = 0n
@@ -654,7 +665,7 @@ export const selectFundedXenonBasket = (
                   }
             const ctx = contextBySymbol.get(order.symbol)
             const funded =
-              ctx === undefined ? null : yield* fundV59Order(observation, capacity, scaledOrder, ctx, featureFlagOption)
+              ctx === undefined ? null : yield* fundV59Order(observation, capacity, scaledOrder, ctx, scaledFundOptions)
             if (funded === null) continue
             const entryPriceMicros = fundedEntryPriceMicros(funded)
             const shares = BigInt(funded.exitPlan.maximumQuantityAtoms) / quantityScale
@@ -744,6 +755,22 @@ export const selectFundedXenonBasket = (
         return minPpb
       }
 
+      const observedP2BasketSupportedByQuote = (
+        entries: readonly { readonly order: XenonPlannedEnterOrder; readonly funded: FundedXenonEntry }[],
+      ) =>
+        Result.gen(function* () {
+          if (!isObservedP2Plan) return true
+          for (const { order, funded } of entries) {
+            const quote = observation.snapshot.latestQuotes[order.symbol]
+            if (quote === undefined) return false
+            const requiredAtoms = BigInt(funded.exitPlan.maximumQuantityAtoms)
+            if (requiredAtoms <= 0n) return false
+            const displayedAtoms = yield* displayedExecutableTouchQuantityAtoms(order.side, quote)
+            if (displayedAtoms < requiredAtoms) return false
+          }
+          return true
+        })
+
       // The first F1 order is the hedge. Unused directional dollars must not increase its
       // post-veto share of the portfolio. Later orders are bounded by the actual hedge fill.
       const openingHedge = unfilledBasketOrders.some((order) => order.tag === 'F1_MEGA_HEDGE')
@@ -754,11 +781,15 @@ export const selectFundedXenonBasket = (
       let bestEval: typeof probe
       if (probe.fitsAggregate) {
         if (probePpb >= maxScalePpb) {
-          return f1PairAdmitted(probe) ? probe.entries[0]?.funded : undefined
+          return f1PairAdmitted(probe) && (yield* observedP2BasketSupportedByQuote(probe.entries))
+            ? probe.entries[0]?.funded
+            : undefined
         }
         const full = yield* evaluateScaledBasket(maxScalePpb)
         if (full.fitsAggregate) {
-          return f1PairAdmitted(full) ? full.entries[0]?.funded : undefined
+          return f1PairAdmitted(full) && (yield* observedP2BasketSupportedByQuote(full.entries))
+            ? full.entries[0]?.funded
+            : undefined
         }
         low = probePpb
         high = maxScalePpb - 1n
@@ -767,7 +798,9 @@ export const selectFundedXenonBasket = (
         const boundEval = probe.complete || probePpb >= maxScalePpb ? probe : yield* evaluateScaledBasket(maxScalePpb)
         if (!boundEval.complete) return undefined
         if (boundEval.fitsAggregate) {
-          return f1PairAdmitted(boundEval) ? boundEval.entries[0]?.funded : undefined
+          return f1PairAdmitted(boundEval) && (yield* observedP2BasketSupportedByQuote(boundEval.entries))
+            ? boundEval.entries[0]?.funded
+            : undefined
         }
         low = minOneSharePpbFor(boundEval.entries)
         high = (boundEval === probe ? probePpb : maxScalePpb) - 1n
@@ -785,7 +818,9 @@ export const selectFundedXenonBasket = (
           high = mid - 1n
         }
       }
-      return f1PairAdmitted(bestEval) ? bestEval.entries[0]?.funded : undefined
+      return f1PairAdmitted(bestEval) && (yield* observedP2BasketSupportedByQuote(bestEval.entries))
+        ? bestEval.entries[0]?.funded
+        : undefined
     }
 
     let funded: FundedXenonEntry | undefined
