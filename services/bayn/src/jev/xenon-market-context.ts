@@ -1,15 +1,25 @@
 import { BigDecimal, Option, Result, Schema } from 'effect'
 
-import { compareIntradayInstants, millisecondsAsNanos } from '../market-data/intraday/time'
+import {
+  decodeTechnicalMarketFeature,
+  technicalFeatureMatchesBars,
+  TechnicalReadiness,
+  type TechnicalMarketFeature,
+} from '../market-data/features/technical-contract'
+import type { IntradayBar } from '../market-data/intraday/model'
+import { compareIntradayInstants, intradayEquityClockSession, millisecondsAsNanos } from '../market-data/intraday/time'
 import { WebullSession } from '../market-data/webull-contract'
+import { strictParseOptions, UtcInstantSchema } from '../schemas'
 import { parseUtcMillis } from '../time'
 import { neutralFallbackCrossAssetLeadLagPolicy } from './cross-asset-alpha-signal'
 import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
 import { equityMacroContext, MacroContextSchema, type MacroContext } from './v47-equity-policy'
 import { WebullEntryContextSchema, verifyWebullEntryContext } from './webull-entry-context'
-import { parseUtcNanos } from './xenon-observed-market'
+import { parseUtcNanos, type ObservedMarket } from './xenon-observed-market'
 
 export const WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS = 5n
+export const BENCHMARK_SESSION_VWAP_NEUTRAL_BAND_BPS = 5n
+export const XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION = 'bayn.xenon-benchmark-technical-evidence.v1' as const
 
 const BPS_SCALE_BD = BigDecimal.make(10_000n, 0)
 const ALIGNED_MAX_BPS_BD = BigDecimal.make(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS, 0)
@@ -35,6 +45,71 @@ export const MarketContextSchema = Schema.Struct({
 })
 
 export type XenonMarketContext = typeof MarketContextSchema.Type
+
+export const UNAVAILABLE_MARKET_CONTEXT: XenonMarketContext = Object.freeze({
+  webullBarDirection: 'UNAVAILABLE',
+  webullCloseVsIex: 'UNAVAILABLE',
+  webullBarAgreement: 'UNAVAILABLE',
+  benchmarkRegime: 'UNAVAILABLE',
+})
+
+const positiveIntString = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
+
+export const BenchmarkTechnicalEvidenceSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION),
+  symbol: Schema.Literal('SPY'),
+  windowStartAt: UtcInstantSchema,
+  windowEndAt: UtcInstantSchema,
+  availability: Schema.Literals(['RECORDED', 'UNAVAILABLE']),
+  lastCloseMicros: Schema.NullOr(positiveIntString),
+  vwapSessionPriceMicros: Schema.NullOr(positiveIntString),
+  vwapSessionStatus: Schema.NullOr(Schema.Enum(TechnicalReadiness)),
+})
+
+export type BenchmarkTechnicalEvidence = typeof BenchmarkTechnicalEvidenceSchema.Type
+
+const decodeBenchmarkTechnicalEvidence = Schema.decodeUnknownResult(
+  BenchmarkTechnicalEvidenceSchema,
+  strictParseOptions,
+)
+
+export const BenchmarkSessionVwapDirectionSchema = Schema.Literals(['FAVORABLE', 'AT_VWAP', 'ADVERSE', 'UNAVAILABLE'])
+export const CandidateVsBenchmarkVwapAlignmentSchema = Schema.Literals([
+  'BOTH_FAVORABLE',
+  'CANDIDATE_FAVORABLE_BENCHMARK_ADVERSE',
+  'CANDIDATE_ADVERSE_BENCHMARK_FAVORABLE',
+  'BOTH_ADVERSE',
+  'MIXED_AT_VWAP',
+  'UNAVAILABLE',
+])
+
+export const MarketContextWithBenchmarkTechnicalSchema = Schema.Struct({
+  webullBarDirection: WebullBarDirectionSchema,
+  webullCloseVsIex: WebullCloseVsIexSchema,
+  webullBarAgreement: WebullBarAgreementSchema,
+  benchmarkRegime: BenchmarkRegimeSchema,
+  benchmarkSessionVwapDirection: BenchmarkSessionVwapDirectionSchema,
+  candidateVsBenchmarkVwapAlignment: CandidateVsBenchmarkVwapAlignmentSchema,
+})
+
+export type XenonMarketContextWithBenchmarkTechnical = typeof MarketContextWithBenchmarkTechnicalSchema.Type
+
+export const XenonMarketContextAnySchema = Schema.Union([
+  MarketContextWithBenchmarkTechnicalSchema,
+  MarketContextSchema,
+])
+export type XenonMarketContextAny = typeof XenonMarketContextAnySchema.Type
+
+export const UNAVAILABLE_MARKET_CONTEXT_WITH_BENCHMARK_TECHNICAL: XenonMarketContextWithBenchmarkTechnical =
+  Object.freeze({
+    ...UNAVAILABLE_MARKET_CONTEXT,
+    benchmarkSessionVwapDirection: 'UNAVAILABLE',
+    candidateVsBenchmarkVwapAlignment: 'UNAVAILABLE',
+  })
+
+export const isMarketContextWithBenchmarkTechnical = (
+  context: XenonMarketContextAny,
+): context is XenonMarketContextWithBenchmarkTechnical => 'benchmarkSessionVwapDirection' in context
 
 export interface XenonMarketContextInput {
   readonly side: 'LONG' | 'SHORT'
@@ -265,5 +340,266 @@ export const marketContextForCandidate = (input: XenonMarketContextInput): Xenon
     webullCloseVsIex,
     webullBarAgreement,
     benchmarkRegime,
+  }
+}
+
+export const verifyBenchmarkTechnicalEvidence = (
+  raw: unknown,
+  expected: { readonly windowStartAt: string; readonly windowEndAt: string },
+): BenchmarkTechnicalEvidence | undefined => {
+  const decoded = decodeBenchmarkTechnicalEvidence(raw)
+  if (Result.isFailure(decoded)) return undefined
+  const evidence = decoded.success
+  if (evidence.windowStartAt !== expected.windowStartAt || evidence.windowEndAt !== expected.windowEndAt) {
+    return undefined
+  }
+  if (evidence.availability === 'UNAVAILABLE') {
+    return evidence.lastCloseMicros === null &&
+      evidence.vwapSessionPriceMicros === null &&
+      evidence.vwapSessionStatus === null
+      ? evidence
+      : undefined
+  }
+  if (evidence.lastCloseMicros === null || evidence.vwapSessionStatus === null) return undefined
+  const isReady = evidence.vwapSessionStatus === TechnicalReadiness.Ready
+  if (isReady !== (evidence.vwapSessionPriceMicros !== null)) return undefined
+  return evidence
+}
+
+export interface ObservedBenchmarkTechnicalEvidenceInput {
+  readonly bars: readonly IntradayBar[]
+  readonly source: IexSource
+  readonly eligibleSymbols: ReadonlySet<string>
+  readonly excludedSymbols: ReadonlySet<string>
+  readonly sessionDate: string
+  readonly sessionOpenAt: string
+  readonly sessionCloseAt: string
+  readonly rangeEndAt: string
+  readonly observedAt: string
+  readonly technical: TechnicalMarketFeature | undefined
+  readonly technicalAvailableAtMs: number | undefined
+}
+
+const unavailableBenchmarkTechnical = (windowStartAt: string, windowEndAt: string): BenchmarkTechnicalEvidence => ({
+  schemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
+  symbol: 'SPY',
+  windowStartAt,
+  windowEndAt,
+  availability: 'UNAVAILABLE',
+  lastCloseMicros: null,
+  vwapSessionPriceMicros: null,
+  vwapSessionStatus: null,
+})
+
+/**
+ * Extracts verified, exact-window optional SPY session-VWAP technical evidence.
+ * Fails closed to `UNAVAILABLE` on any missing, late, gapped, mismatched, foreign-universe,
+ * duplicate, or corrupt SPY input without affecting candidate eligibility.
+ */
+export const extractObservedBenchmarkTechnicalEvidence = (
+  input: ObservedBenchmarkTechnicalEvidenceInput,
+): BenchmarkTechnicalEvidence => {
+  const unavailable = () => unavailableBenchmarkTechnical(input.sessionOpenAt, input.rangeEndAt)
+  const { benchmarkSymbol, barDurationMs } = neutralFallbackCrossAssetLeadLagPolicy
+  if (
+    !input.eligibleSymbols.has(benchmarkSymbol) ||
+    input.excludedSymbols.has(benchmarkSymbol) ||
+    input.technical === undefined
+  ) {
+    return unavailable()
+  }
+  const openNanos = parseUtcNanos(input.sessionOpenAt)
+  const closeNanos = parseUtcNanos(input.sessionCloseAt)
+  const rangeEndNanos = parseUtcNanos(input.rangeEndAt)
+  const observedNanos = parseUtcNanos(input.observedAt)
+  const barDurationNanos = millisecondsAsNanos(barDurationMs)
+  if (
+    openNanos === null ||
+    closeNanos === null ||
+    rangeEndNanos === null ||
+    observedNanos === null ||
+    rangeEndNanos % barDurationNanos !== 0n ||
+    openNanos % barDurationNanos !== 0n ||
+    rangeEndNanos <= openNanos ||
+    rangeEndNanos > closeNanos ||
+    observedNanos < rangeEndNanos
+  ) {
+    return unavailable()
+  }
+  const openMs = Number(openNanos / 1_000_000n)
+  const rangeEndMs = Number(rangeEndNanos / 1_000_000n)
+  const observedMs = Number(observedNanos / 1_000_000n)
+  if (
+    input.technicalAvailableAtMs !== undefined &&
+    (!Number.isSafeInteger(input.technicalAvailableAtMs) || input.technicalAvailableAtMs > observedMs)
+  ) {
+    return unavailable()
+  }
+  const decoded = decodeTechnicalMarketFeature(input.technical)
+  if (Result.isFailure(decoded)) return unavailable()
+  const verified = decoded.success
+  if (
+    verified.material.symbol !== benchmarkSymbol ||
+    verified.material.sessionDate !== input.sessionDate ||
+    verified.material.windowStartMs !== openMs ||
+    verified.material.windowEndMs !== rangeEndMs ||
+    verified.material.universeId !== input.source.universeId ||
+    verified.material.universeSymbolHash !== input.source.universeSymbolHash ||
+    verified.material.feed !== input.source.feed ||
+    verified.material.delayClass !== input.source.delayClass ||
+    verified.computedAtMs > observedMs ||
+    verified.material.inputs.some((ref) => BigInt(ref.ingestionTimeNanos) > observedNanos)
+  ) {
+    return unavailable()
+  }
+  const spyBarsByMinute = new Map<bigint, IntradayBar>()
+  for (const bar of input.bars) {
+    if (
+      bar.symbol !== benchmarkSymbol ||
+      !bar.final ||
+      bar.marketSession !== 'regular' ||
+      !matchesObservedIexSource(bar, input.source)
+    ) {
+      continue
+    }
+    const eventNanos = parseUtcNanos(bar.eventAt)
+    const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+    if (
+      eventNanos === null ||
+      ingestedNanos === null ||
+      ingestedNanos > observedNanos ||
+      eventNanos < openNanos ||
+      eventNanos >= rangeEndNanos ||
+      eventNanos % barDurationNanos !== 0n ||
+      bar.marketSession !== intradayEquityClockSession(bar.eventAt)
+    ) {
+      continue
+    }
+    if (spyBarsByMinute.has(eventNanos)) return unavailable()
+    spyBarsByMinute.set(eventNanos, bar)
+  }
+  const orderedSpyBars = [...spyBarsByMinute.entries()]
+    .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([, bar]) => bar)
+  const lastBar = spyBarsByMinute.get(rangeEndNanos - barDurationNanos)
+  if (orderedSpyBars.length === 0 || lastBar === undefined) return unavailable()
+  const matched = technicalFeatureMatchesBars(verified, orderedSpyBars, openMs)
+  if (Result.isFailure(matched) || !matched.success) return unavailable()
+  const lastClose = signalPriceMicros(lastBar.close, 'SPY close')
+  if (Result.isFailure(lastClose) || lastClose.success <= 0n) return unavailable()
+  const expectedMinutes = Number((rangeEndNanos - openNanos) / barDurationNanos)
+  const spyHasGaps = orderedSpyBars.length !== expectedMinutes
+  const vwapSession = verified.material.values.vwapSessionPriceMicros
+  if (
+    !spyHasGaps &&
+    vwapSession.status === TechnicalReadiness.Ready &&
+    vwapSession.value !== null &&
+    /^[1-9][0-9]*$/.test(vwapSession.value)
+  ) {
+    return {
+      schemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
+      symbol: 'SPY',
+      windowStartAt: input.sessionOpenAt,
+      windowEndAt: input.rangeEndAt,
+      availability: 'RECORDED',
+      lastCloseMicros: lastClose.success.toString(),
+      vwapSessionPriceMicros: vwapSession.value,
+      vwapSessionStatus: TechnicalReadiness.Ready,
+    }
+  }
+  return {
+    schemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
+    symbol: 'SPY',
+    windowStartAt: input.sessionOpenAt,
+    windowEndAt: input.rangeEndAt,
+    availability: 'RECORDED',
+    lastCloseMicros: lastClose.success.toString(),
+    vwapSessionPriceMicros: null,
+    vwapSessionStatus: spyHasGaps ? TechnicalReadiness.Gap : vwapSession.status,
+  }
+}
+
+const directionalUnitFor = (sign: -1 | 0 | 1, side: 'LONG' | 'SHORT'): -1 | 0 | 1 => {
+  if (sign === 0) return 0
+  return side === 'LONG' ? sign : (-sign as -1 | 1)
+}
+
+const candidateVwapSign = (value: ObservedMarket['closeVsSessionVwap'] | undefined): -1 | 0 | 1 | undefined => {
+  switch (value) {
+    case 'SLIGHTLY_ABOVE':
+    case 'ABOVE':
+    case 'FAR_ABOVE':
+      return 1
+    case 'SLIGHTLY_BELOW':
+    case 'BELOW':
+    case 'FAR_BELOW':
+      return -1
+    case 'AT':
+      return 0
+    default:
+      return undefined
+  }
+}
+
+export const marketContextWithBenchmarkTechnicalForCandidate = (
+  input: XenonMarketContextInput & {
+    readonly candidateCloseVsSessionVwap?: ObservedMarket['closeVsSessionVwap'] | undefined
+    readonly benchmarkTechnical?: BenchmarkTechnicalEvidence | undefined
+  },
+): XenonMarketContextWithBenchmarkTechnical => {
+  const base = marketContextForCandidate(input)
+  const tech = input.benchmarkTechnical
+  if (
+    tech === undefined ||
+    tech.availability !== 'RECORDED' ||
+    tech.lastCloseMicros === null ||
+    tech.vwapSessionPriceMicros === null ||
+    tech.vwapSessionStatus !== TechnicalReadiness.Ready
+  ) {
+    return {
+      ...base,
+      benchmarkSessionVwapDirection: 'UNAVAILABLE',
+      candidateVsBenchmarkVwapAlignment: 'UNAVAILABLE',
+    }
+  }
+  const spyClose = BigInt(tech.lastCloseMicros)
+  const spyVwap = BigInt(tech.vwapSessionPriceMicros)
+  if (spyClose <= 0n || spyVwap <= 0n) {
+    return {
+      ...base,
+      benchmarkSessionVwapDirection: 'UNAVAILABLE',
+      candidateVsBenchmarkVwapAlignment: 'UNAVAILABLE',
+    }
+  }
+  const delta = spyClose - spyVwap
+  const absDelta = delta < 0n ? -delta : delta
+  const spyRawSign: -1 | 0 | 1 =
+    absDelta * 10_000n <= BENCHMARK_SESSION_VWAP_NEUTRAL_BAND_BPS * spyVwap ? 0 : delta > 0n ? 1 : -1
+  const spyDir = directionalUnitFor(spyRawSign, input.side)
+  const benchmarkSessionVwapDirection: XenonMarketContextWithBenchmarkTechnical['benchmarkSessionVwapDirection'] =
+    spyDir === 0 ? 'AT_VWAP' : spyDir > 0 ? 'FAVORABLE' : 'ADVERSE'
+  const candRaw = candidateVwapSign(input.candidateCloseVsSessionVwap)
+  if (candRaw === undefined) {
+    return {
+      ...base,
+      benchmarkSessionVwapDirection,
+      candidateVsBenchmarkVwapAlignment: 'UNAVAILABLE',
+    }
+  }
+  const candDir = directionalUnitFor(candRaw, input.side)
+  const candidateVsBenchmarkVwapAlignment: XenonMarketContextWithBenchmarkTechnical['candidateVsBenchmarkVwapAlignment'] =
+    candDir === 0 || spyDir === 0
+      ? 'MIXED_AT_VWAP'
+      : candDir === 1 && spyDir === 1
+        ? 'BOTH_FAVORABLE'
+        : candDir === 1 && spyDir === -1
+          ? 'CANDIDATE_FAVORABLE_BENCHMARK_ADVERSE'
+          : candDir === -1 && spyDir === 1
+            ? 'CANDIDATE_ADVERSE_BENCHMARK_FAVORABLE'
+            : 'BOTH_ADVERSE'
+  return {
+    ...base,
+    benchmarkSessionVwapDirection,
+    candidateVsBenchmarkVwapAlignment,
   }
 }

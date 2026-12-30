@@ -23,7 +23,12 @@ import { jevSignalWindowEndMs } from './observation-query'
 import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
+import {
+  isObservedWebullContext,
+  marketContextForCandidate,
+  marketContextWithBenchmarkTechnicalForCandidate,
+  verifyBenchmarkTechnicalEvidence,
+} from './xenon-market-context'
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
@@ -74,6 +79,7 @@ const observedState = Schema.Struct({
     completedOrderFlow: Schema.optionalKey(Schema.Unknown),
   }),
   macro: MacroContextSchema,
+  benchmarkTechnical: Schema.optionalKey(Schema.Unknown),
   webullContext: Schema.Unknown,
   task: Schema.Struct({
     horizonMinutes: positive,
@@ -288,27 +294,35 @@ export const matchesObservedXenonEvidence = (
     )
   )
     return false
-  const market = marketContextForCandidate({
-    side,
-    symbol,
-    windowEndAt,
-    observedAt,
-    iexLastBarAtMs,
-    iexLastOpenMicros: open.success,
-    iexLastCloseMicros: close.success,
-    iexLastVolume: last.volume,
-    webullContext,
-    macro,
-  })
   if (usesXenonCompletedOrderFlow(input.protocol)) {
     const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
     if (!Number.isInteger(totalSessionMinutes) || totalSessionMinutes <= 0 || totalSessionMinutes > 390) return false
     const sessionCloseMs = sessionStartMs + totalSessionMinutes * 60_000
+    const sessionOpenAt = new Date(sessionStartMs).toISOString()
+    const benchmarkTechnical = verifyBenchmarkTechnicalEvidence(state.benchmarkTechnical, {
+      windowStartAt: sessionOpenAt,
+      windowEndAt,
+    })
+    if (benchmarkTechnical === undefined) return false
+    const market = marketContextWithBenchmarkTechnicalForCandidate({
+      side,
+      symbol,
+      windowEndAt,
+      observedAt,
+      iexLastBarAtMs,
+      iexLastOpenMicros: open.success,
+      iexLastCloseMicros: close.success,
+      iexLastVolume: last.volume,
+      webullContext,
+      macro,
+      candidateCloseVsSessionVwap: featureInputs.observedMarket.closeVsSessionVwap,
+      benchmarkTechnical,
+    })
     const completedOrderFlow = verifyCompleted5sOrderFlowEvidence(candidate.completedOrderFlow, {
       symbol,
       feed: session.feed,
       observedAt,
-      sessionOpenAt: new Date(sessionStartMs).toISOString(),
+      sessionOpenAt,
       sessionCloseAt: new Date(sessionCloseMs).toISOString(),
     })
     if (completedOrderFlow === undefined) return false
@@ -325,7 +339,19 @@ export const matchesObservedXenonEvidence = (
     })
     return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)
   }
-  if (candidate.completedOrderFlow !== undefined) return false
+  if (candidate.completedOrderFlow !== undefined || state.benchmarkTechnical !== undefined) return false
+  const market = marketContextForCandidate({
+    side,
+    symbol,
+    windowEndAt,
+    observedAt,
+    iexLastBarAtMs,
+    iexLastOpenMicros: open.success,
+    iexLastCloseMicros: close.success,
+    iexLastVolume: last.volume,
+    webullContext,
+    macro,
+  })
   const tape = tapeContextForCandidate({
     symbol,
     windowEndAt,

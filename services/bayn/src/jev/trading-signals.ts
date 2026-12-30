@@ -34,7 +34,12 @@ import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-re
 import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from './xenon-tape-context'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { buildCompleted5sOrderFlowEvidence } from './xenon-order-flow'
-import { marketContextForCandidate, observedEquityMacroContext } from './xenon-market-context'
+import {
+  extractObservedBenchmarkTechnicalEvidence,
+  marketContextForCandidate,
+  marketContextWithBenchmarkTechnicalForCandidate,
+  observedEquityMacroContext,
+} from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
   observedMarketForCandidate,
@@ -1327,22 +1332,53 @@ const indexedXenonRequest = (
             buckets: observation.hftOfiBuckets?.[symbol],
           })
         : undefined
+    const benchmarkTechnical =
+      orderFlowEnabled && regularSession !== undefined
+        ? extractObservedBenchmarkTechnicalEvidence({
+            bars: indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? [],
+            source: snapshot.manifest,
+            eligibleSymbols: index.symbols,
+            excludedSymbols: index.excludedSymbolSet,
+            sessionDate: snapshot.manifest.sessionDate,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            rangeEndAt: snapshot.manifest.rangeEndAt,
+            observedAt: snapshot.manifest.observedAt,
+            technical: index.technicalBySymbol.get('SPY')?.value,
+            technicalAvailableAtMs: index.technicalBySymbol.get('SPY')?.availableAtMs,
+          })
+        : undefined
     const supplemental =
       latestIexBar === undefined
         ? {}
         : {
-            marketContext: marketContextForCandidate({
-              side: ctx.order.side,
-              symbol,
-              windowEndAt: snapshot.manifest.rangeEndAt,
-              observedAt: snapshot.manifest.observedAt,
-              iexLastBarAtMs: latestIexBar.barAtMs,
-              iexLastOpenMicros: latestIexBar.openMicros,
-              iexLastCloseMicros: latestIexBar.closeMicros,
-              iexLastVolume: latestIexBar.volume,
-              webullContext: material.numericalState.webullContext,
-              macro: material.numericalState.macro,
-            }),
+            marketContext: orderFlowEnabled
+              ? marketContextWithBenchmarkTechnicalForCandidate({
+                  side: ctx.order.side,
+                  symbol,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  observedAt: snapshot.manifest.observedAt,
+                  iexLastBarAtMs: latestIexBar.barAtMs,
+                  iexLastOpenMicros: latestIexBar.openMicros,
+                  iexLastCloseMicros: latestIexBar.closeMicros,
+                  iexLastVolume: latestIexBar.volume,
+                  webullContext: material.numericalState.webullContext,
+                  macro: material.numericalState.macro,
+                  candidateCloseVsSessionVwap: built.context.featureInputs.observedMarket?.closeVsSessionVwap,
+                  benchmarkTechnical,
+                })
+              : marketContextForCandidate({
+                  side: ctx.order.side,
+                  symbol,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  observedAt: snapshot.manifest.observedAt,
+                  iexLastBarAtMs: latestIexBar.barAtMs,
+                  iexLastOpenMicros: latestIexBar.openMicros,
+                  iexLastCloseMicros: latestIexBar.closeMicros,
+                  iexLastVolume: latestIexBar.volume,
+                  webullContext: material.numericalState.webullContext,
+                  macro: material.numericalState.macro,
+                }),
             tapeContext: orderFlowEnabled
               ? tapeContextWithOrderFlowForCandidate({
                   symbol,
@@ -1380,6 +1416,7 @@ const indexedXenonRequest = (
       chartSource: { ...material.chartSource, bars: built.bars },
       numericalState: {
         ...material.numericalState,
+        ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
         ...(v60HoldMinutes === undefined
           ? {}
           : {

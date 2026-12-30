@@ -36,6 +36,7 @@ import {
   type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { isTapeContextWithOrderFlow } from './xenon-tape-context'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
@@ -169,6 +170,9 @@ export const evaluateV59XenonJevFilter = (input: {
     const candidate = input.request.state?.candidate
     const expectedQuestionSet: XenonQuestionSetVersion = orderFlow ? 'v60_order_flow' : 'v60'
     const isOpeningPair = input.tag === 'F3_W1A_L' || input.tag === 'F3_W1A_S'
+    const hasCompatibleMarket =
+      candidate?.marketContext === undefined ||
+      isMarketContextWithBenchmarkTechnical(candidate.marketContext) === orderFlow
     const hasCompatibleTape =
       candidate?.tapeContext === undefined || isTapeContextWithOrderFlow(candidate.tapeContext) === orderFlow
     const hasCompatibleSleeve = orderFlow
@@ -178,6 +182,7 @@ export const evaluateV59XenonJevFilter = (input: {
     if (
       input.request.state?.symbol !== input.symbol ||
       candidate?.direction !== input.side ||
+      !hasCompatibleMarket ||
       !hasCompatibleTape ||
       !hasCompatibleSleeve ||
       !matchesXenonQuestionsForDirection(input.request, input.side, expectedQuestionSet)

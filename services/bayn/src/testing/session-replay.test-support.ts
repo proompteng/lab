@@ -155,7 +155,10 @@ const replay = Effect.gen(function* () {
     assert.equal(manifest.tradeCount, screened, 'trade coverage')
     assert.equal(manifest.quoteCount, screened, 'quote coverage')
     assert.equal(manifest.streaming.features.length, screened, 'rolling feature coverage')
-    if (manifest.streaming.technical?.features.length !== screened) {
+    const candidateTechnicalFeatures = (manifest.streaming.technical?.features ?? []).filter((entry) =>
+      protocol.candidateSymbols.includes(entry.value.material.symbol),
+    )
+    if (candidateTechnicalFeatures.length !== screened) {
       const { technicalFeatures, technicalRejections } = cut.projection
       console.error('Technical replay at decision cut', {
         scenario,
@@ -169,7 +172,7 @@ const replay = Effect.gen(function* () {
         lastRejection: technicalRejections.at(-1)?.reason,
       })
     }
-    assert.equal(manifest.streaming.technical?.features.length, screened, 'technical feature coverage')
+    assert.equal(candidateTechnicalFeatures.length, screened, 'technical feature coverage')
     const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
     const observation = Result.getOrThrow(
       makeOwnedJevObservation({
