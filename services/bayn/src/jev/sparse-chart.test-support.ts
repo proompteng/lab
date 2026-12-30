@@ -27,6 +27,9 @@ const chartInput = {
 
 export const renderSparseChart = () => Result.getOrThrow(renderXenonCandidateChart(bars, chartInput))
 
+export const renderFocusedSparseChart = () =>
+  Result.getOrThrow(renderXenonCandidateChart(bars, { ...chartInput, geometry: 'v60_focused' }))
+
 // Shared and bundled zlib may produce distinct deflate streams for identical indexed pixels.
 export const sparseChartPixelsHash = (png: Uint8Array) => {
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)

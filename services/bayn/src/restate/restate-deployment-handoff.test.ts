@@ -132,14 +132,18 @@ const handoff = (
       status: (ctx: ObjectSharedContext, input: unknown) => Promise<BrokerState>
     }
   }
+  const brokerOtherState = new Map<string, unknown>()
   const brokerContext = {
     key: controllerKey,
     date: { now: async () => clock.currentTimeMillisUnsafe() },
-    get: async (key: string) => (key === 'observation' ? brokerState : null),
-    set: (_key: string, next: BrokerState) => {
-      brokerState = next
+    get: async (key: string) => (key === 'observation' ? brokerState : (brokerOtherState.get(key) ?? null)),
+    set: (key: string, next: unknown) => {
+      if (key === 'observation') brokerState = next as BrokerState
+      else brokerOtherState.set(key, next)
     },
-    clear: () => undefined,
+    clear: (key: string) => {
+      if (key !== 'observation') brokerOtherState.delete(key)
+    },
     run: async <A>(_name: string, action: () => Promise<A>) => action(),
     request: () => ({ id: `broker-capture-${captures}`, attemptCompletedSignal: signal }),
     genericSend: send,
@@ -458,14 +462,18 @@ test('delayed handoff recovery with verified available cut avoids double capture
       status: (ctx: ObjectSharedContext, input: unknown) => Promise<BrokerState>
     }
   }
+  const brokerOtherState = new Map<string, unknown>()
   const brokerCtx = {
     key: controllerKey,
     date: { now: async () => clock.currentTimeMillisUnsafe() },
-    get: async (k: string) => (k === 'observation' ? brokerState : null),
-    set: (_k: string, next: BrokerState) => {
-      brokerState = next
+    get: async (k: string) => (k === 'observation' ? brokerState : (brokerOtherState.get(k) ?? null)),
+    set: (k: string, next: unknown) => {
+      if (k === 'observation') brokerState = next as BrokerState
+      else brokerOtherState.set(k, next)
     },
-    clear: () => undefined,
+    clear: (k: string) => {
+      if (k !== 'observation') brokerOtherState.delete(k)
+    },
     run: async <A>(_n: string, fn: () => Promise<A>) => fn(),
     request: () => ({ id: `capture-${captures}`, attemptCompletedSignal: signal }),
     genericSend: send,

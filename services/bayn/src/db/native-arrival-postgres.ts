@@ -103,6 +103,7 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
       }
       yield* sql.withTransaction(
         Effect.gen(function* () {
+          // Separate statement so READ COMMITTED takes a fresh MVCC snapshot after acquiring the lock.
           yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${first.header.captureId},49181))`
           const ordinals = material.map(({ chunk }) => BigInt(chunk.header.ordinal))
           const prior = yield* Schema.decodeUnknownEffect(

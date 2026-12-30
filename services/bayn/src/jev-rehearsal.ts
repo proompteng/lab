@@ -64,7 +64,7 @@ const openingInference = Effect.gen(function* () {
       stopBps,
       lookbackStartIndex: prior.length,
       lookbackEndIndex: prior.length + bars.length - 1,
-      geometry: 'v60',
+      geometry: 'v60_focused',
       windowMinutes: prior[0]!.minuteBeforeWindowEnd,
       lookbackStartMinuteBeforeWindowEnd: bars.length,
       lookbackEndMinuteBeforeWindowEnd: 1,
