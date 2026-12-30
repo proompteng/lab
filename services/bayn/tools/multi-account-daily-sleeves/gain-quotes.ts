@@ -101,7 +101,7 @@ export const readGainQuotes = (
       if (
         seen.has(entry.id) ||
         !market.universe.includes(entry.symbol) ||
-        entry.sleeve !== 'JEV_V59' ||
+        (entry.sleeve !== 'JEV_V59' && entry.sleeve !== 'JEV_V60') ||
         entered.length === 0 ||
         exited.length === 0 ||
         [...entered, ...exited].some(

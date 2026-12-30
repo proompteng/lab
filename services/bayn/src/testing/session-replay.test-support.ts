@@ -155,7 +155,13 @@ const replay = Effect.gen(function* () {
     assert.equal(manifest.tradeCount, screened, 'trade coverage')
     assert.equal(manifest.quoteCount, screened, 'quote coverage')
     assert.equal(manifest.streaming.features.length, screened, 'rolling feature coverage')
-    if (manifest.streaming.technical?.features.length !== screened) {
+    // The feed publishes a completed SPY bar for the benchmark as well as every candidate.
+    const expectedTechnical = [...(manifest.candidateSymbols ?? []), 'SPY'].sort()
+    assert.equal(expectedTechnical.length, screened + 1)
+    const observedTechnical = manifest.streaming.technical?.features
+      .map((receipt) => receipt.value.material.symbol)
+      .sort()
+    if (observedTechnical?.length !== expectedTechnical.length) {
       const { technicalFeatures, technicalRejections } = cut.projection
       console.error('Technical replay at decision cut', {
         scenario,
@@ -169,7 +175,7 @@ const replay = Effect.gen(function* () {
         lastRejection: technicalRejections.at(-1)?.reason,
       })
     }
-    assert.equal(manifest.streaming.technical?.features.length, screened, 'technical feature coverage')
+    assert.deepEqual(observedTechnical, expectedTechnical, 'candidate and benchmark technical feature coverage')
     const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
     const observation = Result.getOrThrow(
       makeOwnedJevObservation({

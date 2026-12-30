@@ -24,11 +24,18 @@ export const ClosingBarsSchema = Schema.Array(ClosingMinuteSchema).check(
   ),
 )
 
+export const PriorSessionPricesSchema = Schema.Struct({
+  sessionDate: IsoDateSchema,
+  open: PositiveFiniteSchema,
+  close: PositiveFiniteSchema,
+})
+
 const session = Schema.Struct({
   sessionDate: IsoDateSchema,
   symbols: Schema.Record(
     SymbolSchema,
     Schema.Struct({
+      open: Schema.optionalKey(PositiveFiniteSchema),
       close: Schema.Finite.check(Schema.isGreaterThan(0)),
       rangeBps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
       volume: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),

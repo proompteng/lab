@@ -9,7 +9,7 @@ import {
   JevProtocolSchema,
   RetainedJevProtocolV37Schema,
   RetainedVisualJevProtocolSchema,
-  jevDocumentsByVersion,
+  sourceJevProtocolDocument,
   retainedJevProtocolV37ParameterHash,
   jevBehaviorHash,
 } from '../jev/protocol'
@@ -82,7 +82,7 @@ export const verifyStoredOperationalRegistration = (input: unknown) =>
     const expectedParameterHash =
       runtime.protocol.schemaVersion === 'bayn.jev.protocol.v37'
         ? retainedJevProtocolV37ParameterHash
-        : yield* canonicalHashV1Result(jevDocumentsByVersion[runtime.protocol.schemaVersion])
+        : yield* canonicalHashV1Result(sourceJevProtocolDocument(runtime.protocol))
     const protocolHash = yield* makeStrategyProtocolHashResult({
       name: 'jev',
       behaviorHash: jevBehaviorHash,

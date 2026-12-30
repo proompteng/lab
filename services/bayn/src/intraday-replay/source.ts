@@ -274,7 +274,8 @@ const nativeCryptoSource = (source: MarketSource) =>
   source.topics.quotes === cryptoMarketProfile.sourceTopics.quotes &&
   source.topics.trades === cryptoMarketProfile.sourceTopics.trades &&
   source.topics.features === cryptoMarketProfile.streamingInput.featureTopic &&
-  source.topics.technicalFeatures === undefined
+  source.topics.technicalFeatures === undefined &&
+  source.topics.taSignals === undefined
 
 /** The current Torghut capture profile matches the committed KafkaTopic topology, not observed records. */
 export const backtestSourcePartitions = (manifest: BacktestSourceManifest) =>

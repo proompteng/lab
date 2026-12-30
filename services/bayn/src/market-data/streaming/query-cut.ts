@@ -3,9 +3,44 @@ import { Result } from 'effect'
 import type { IntradayQuote, IntradaySnapshotQuery, IntradayTrade } from '../intraday/model'
 import type { KafkaProjectionCut } from './kafka'
 import { selectStreamingInputs } from './inputs'
-import type { ObservedBar, ObservedFeature, ObservedMarketValue } from './projection'
+import { topicPartitionKey, type ObservedBar, type ObservedFeature, type ObservedMarketValue } from './projection'
 import { prepareStreamingSnapshotCut, type StreamingFeatureReceipt } from './snapshot'
+import {
+  emptyTaSignalsProjection,
+  type ObservedTaSignal,
+  type SymbolTaSignalWindows,
+  type TaSignalsProjection,
+  type TaSignalsSnapshotEvidence,
+} from './ta-signals-projection'
 import { selectWebullBars } from './webull-projection'
+
+const compactTaSignals = (
+  state: TaSignalsProjection,
+  evidence: TaSignalsSnapshotEvidence | undefined,
+): TaSignalsProjection => {
+  // The worker rebuilds the same cut. Only the consumer needs ingestion hashes and rejection diagnostics.
+  const compact = emptyTaSignalsProjection(evidence?.topic)
+  if (evidence === undefined || evidence.records.length === 0) return compact
+  const partitions = new Set(evidence.records.map((record) => topicPartitionKey(evidence.topic, record.partition)))
+  const selected = new Map(evidence.records.map((record) => [record.sequence, record]))
+  const keep = (entry: ObservedTaSignal) => {
+    const record = selected.get(entry.sequence)
+    return (
+      record?.partition === entry.partition && record.offset === entry.offset && record.symbol === entry.value.symbol
+    )
+  }
+  const symbols = new Map<string, SymbolTaSignalWindows>()
+  for (const [symbol, windows] of state.symbols) {
+    const pt1s = windows.pt1s.filter(keep)
+    const pt1m = windows.pt1m.filter(keep)
+    if (pt1s.length > 0 || pt1m.length > 0) symbols.set(symbol, { pt1s, pt1m })
+  }
+  return {
+    ...compact,
+    symbols,
+    conflictsByPartition: new Map([...state.conflictsByPartition].filter(([key]) => partitions.has(key))),
+  }
+}
 
 const selectedFeatures = <A>(
   histories: ReadonlyMap<string, readonly ObservedFeature<A>[]>,
@@ -45,6 +80,8 @@ export const compactStreamingProjection = (cut: KafkaProjectionCut, query: Intra
       technicalFeatures: selectedFeatures(state.technicalFeatures, selected.technical?.features ?? []),
       featureArrival: null,
       technicalFeatureArrival: null,
+      duplicateRecordHashes: new Map(),
+      taSignals: compactTaSignals(state.taSignals, selected.taSignals),
       webull: {
         ...state.webull,
         bars: Map.groupBy(
