@@ -687,6 +687,17 @@ const buildV60OrderFlowQuestionsUncached = (
     }
   }
   if (evidenceMode === 'CHART_WITH_OBSERVED_MARKET') {
+    const reversal = questions[names.adverseReversal]
+    if (reversal?.type === 'noul') {
+      questions[names.adverseReversal] = {
+        ...reversal,
+        instructions: {
+          ...reversal.instructions,
+          focus:
+            'Corroborate visible reversals with Webull, treating overnight versus prior intraday returns as opening context only.',
+        },
+      }
+    }
     const regimeQ = questions[names.tapeRegime]
     if (regimeQ?.type === 'choice') {
       questions[names.tapeRegime] = {

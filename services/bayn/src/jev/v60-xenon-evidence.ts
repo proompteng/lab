@@ -23,7 +23,7 @@ import { jevSignalWindowEndMs } from './observation-query'
 import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
+import { sessionMarketContext, isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
@@ -324,7 +324,17 @@ export const matchesObservedXenonEvidence = (
       latestTrade: candidate.latestTrade,
       completedOrderFlow,
     })
-    return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)
+    const sessionMarket = sessionMarketContext(
+      market,
+      context.priorSessionPrices,
+      bars[0],
+      signalMinute,
+      windowEndAt.slice(0, 10),
+    )
+    return (
+      isDeepStrictEqual(featureInputs.marketContext, sessionMarket) &&
+      isDeepStrictEqual(featureInputs.tapeContext, tape)
+    )
   }
   if (candidate.completedOrderFlow !== undefined) return false
   const tape = tapeContextForCandidate({

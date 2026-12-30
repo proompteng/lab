@@ -7,6 +7,7 @@ import { neutralFallbackCrossAssetLeadLagPolicy } from './cross-asset-alpha-sign
 import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
 import { equityMacroContext, MacroContextSchema, type MacroContext } from './v47-equity-policy'
 import { WebullEntryContextSchema, verifyWebullEntryContext } from './webull-entry-context'
+import { maximumUnverifiedGap, type PriorSessionPricesSchema } from './xenon-history'
 import { parseUtcNanos } from './xenon-observed-market'
 
 export const WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS = 5n
@@ -36,7 +37,47 @@ export const MarketContextSchema = Schema.Struct({
   benchmarkRegime: BenchmarkRegimeSchema,
 })
 
-export type XenonMarketContext = typeof MarketContextSchema.Type
+export const SessionMarketContextSchema = Schema.Struct({
+  ...MarketContextSchema.fields,
+  overnightVsPriorIntraday: Schema.optionalKey(Schema.Literals(['HIGHER', 'LOWER', 'EQUAL'])),
+})
+export type XenonMarketContext = typeof SessionMarketContextSchema.Type
+
+// Compare today's gap with the prior session's open-to-close return. Cross
+// multiplication preserves the sign without a floating-point threshold. Both
+// returns have the same positive range normalizer, which cancels.
+export const sessionMarketContext = (
+  market: XenonMarketContext,
+  prior: typeof PriorSessionPricesSchema.Type | undefined,
+  opening: { readonly open: number; readonly volume: number; readonly minuteBeforeWindowEnd: number } | undefined,
+  signalMinute: number,
+  sessionDate: string,
+): XenonMarketContext => {
+  if (
+    prior === undefined ||
+    prior.sessionDate >= sessionDate ||
+    opening === undefined ||
+    opening.minuteBeforeWindowEnd !== signalMinute + 1 ||
+    opening.volume <= 0 ||
+    Math.abs(opening.open - prior.close) >= prior.close * maximumUnverifiedGap ||
+    Math.abs(prior.close - prior.open) >= prior.open * maximumUnverifiedGap
+  )
+    return market
+  const current = signalPriceMicros(opening.open, 'observed session open')
+  const open = signalPriceMicros(prior.open, 'prior regular open')
+  const close = signalPriceMicros(prior.close, 'prior regular close')
+  if (
+    Result.isFailure(current) ||
+    Result.isFailure(open) ||
+    Result.isFailure(close) ||
+    current.success <= 0n ||
+    open.success <= 0n ||
+    close.success <= 0n
+  )
+    return market
+  const delta = current.success * open.success - close.success * close.success
+  return { ...market, overnightVsPriorIntraday: delta > 0n ? 'HIGHER' : delta < 0n ? 'LOWER' : 'EQUAL' }
+}
 
 export interface XenonMarketContextInput {
   readonly side: 'LONG' | 'SHORT'
