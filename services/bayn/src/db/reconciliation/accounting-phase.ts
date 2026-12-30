@@ -23,6 +23,7 @@ import type { JournalService } from '../../ledger'
 import {
   AccountingReceiptRowSchema,
   AccountingTransactionRowSchema,
+  type DecodedAccountingHistoryFlatRow,
   accountingReceiptFromRow,
   accountingTransactionFromRow,
   tryDecodeAccountingHistoryFlatRow,
@@ -49,6 +50,7 @@ import {
   Sha256Schema as Sha256,
   StrictNonEmptyStringSchema as NonEmptyString,
   UtcInstantSchema as UtcInstant,
+  UtcOrderTimestampSchema,
   strictParseOptions,
 } from '../../schemas'
 import type { IntentExpectation } from '../../reconciliation/broker-model'
@@ -61,7 +63,6 @@ import {
   runStore,
   storeError,
   type AccountReconciliationCache,
-  type AccountingHistoryBaseEntry,
   type AccountingReadPhase,
   type BrokerSnapshot,
   type ReconciliationStoreError,
@@ -107,6 +108,8 @@ const decodeAccountingHistoryRows = Schema.decodeUnknownEffect(
     Schema.Struct({
       ...AccountingTransactionRowSchema.fields,
       fill: FillSchema,
+      fill_source_timestamp: UtcOrderTimestampSchema,
+      event_observed_at: UtcInstant,
       prior_quantity_atoms: Schema.String,
       prior_cost_micros: Schema.String,
     }),
@@ -231,6 +234,8 @@ const reshapeFlatAccountingHistoryRow = (row: Record<string, unknown>): Record<s
     content_hash: row['content_hash'],
     occurred_at: row['occurred_at'],
     fill,
+    fill_source_timestamp: row['fill_source_timestamp'],
+    event_observed_at: row['event_observed_at'],
     prior_quantity_atoms: row['prior_quantity_atoms'],
     prior_cost_micros: row['prior_cost_micros'],
   }
@@ -270,6 +275,8 @@ const readAccountingHistoryBase = (sql: PgClient.PgClient, accountId: string) =>
           historical_fill.schema_version AS fill_schema_version,
           historical_fill.account_id AS fill_account_id,
           historical_fill.fill_id,
+          historical_fill.source_timestamp AS fill_source_timestamp,
+          to_char(event.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS event_observed_at,
           historical_fill.broker_order_id AS fill_broker_order_id,
           historical_fill.client_order_id AS fill_client_order_id,
           historical_fill.intent_id AS fill_intent_id,
@@ -304,9 +311,9 @@ const readAccountingHistoryBase = (sql: PgClient.PgClient, accountId: string) =>
       )
       SELECT * FROM ranked ORDER BY occurred_at, transaction_id COLLATE "C"
     `
-    if (rawRows.length === 0) return [] as readonly AccountingHistoryBaseEntry[]
+    if (rawRows.length === 0) return [] as readonly DecodedAccountingHistoryFlatRow[]
 
-    const entries: AccountingHistoryBaseEntry[] = []
+    const entries: DecodedAccountingHistoryFlatRow[] = []
     for (const rawRow of rawRows) {
       const parsed = tryDecodeAccountingHistoryFlatRow(rawRow)
       if (parsed === null) {
@@ -314,12 +321,14 @@ const readAccountingHistoryBase = (sql: PgClient.PgClient, accountId: string) =>
         return decoded.map((row) => ({
           transaction: accountingTransactionFromRow(row),
           fill: row.fill,
+          sourceTimestamp: row.fill_source_timestamp,
+          availableAt: row.event_observed_at,
           prior: { quantityAtoms: row.prior_quantity_atoms, costMicros: row.prior_cost_micros },
-        })) as readonly AccountingHistoryBaseEntry[]
+        })) as readonly DecodedAccountingHistoryFlatRow[]
       }
       entries.push(parsed)
     }
-    return entries as readonly AccountingHistoryBaseEntry[]
+    return entries as readonly DecodedAccountingHistoryFlatRow[]
   })
 
 export const readAccountingHistory = (
@@ -582,7 +591,7 @@ export const makeAccountingPhaseReader = (
         const intents: readonly IntentExpectation[] = [...projectedIntents, ...childExpectations]
 
         const historyKey = `${fingerprints.txFp}|${fingerprints.fillsFp}|${fingerprints.fillEventsFp}|${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}`
-        const prepared = yield* Effect.gen(function* () {
+        const { prepared, reentryFills } = yield* Effect.gen(function* () {
           const observed = new Map<string, Fill>()
           for (const fill of snapshot.fills) observed.set(fill.fillId, fill)
           const cachedHistory = cache.accountingHistory
@@ -595,20 +604,13 @@ export const makeAccountingPhaseReader = (
                 break
               }
             }
-            if (observedMatchesCached) return cachedHistory.prepared
-            return yield* fromDecision(
-              'reconcile',
-              verifyAccountingHistory(
-                cachedHistory.baseRows.map((row) => ({
-                  transaction: row.transaction,
-                  fill: observed.get(row.fill.fillId) ?? row.fill,
-                  prior: row.prior,
-                })),
-              ),
-            )
+            if (observedMatchesCached) return cachedHistory
           }
 
-          const baseRows = yield* readAccountingHistoryBase(sql, accountId)
+          const baseRows =
+            cachedHistory?.key === historyKey
+              ? cachedHistory.baseRows
+              : yield* readAccountingHistoryBase(sql, accountId)
           let allObservedMatched = true
           const historyInputs = baseRows.map((row) => {
             const observedFill = observed.get(row.fill.fillId)
@@ -622,6 +624,12 @@ export const makeAccountingPhaseReader = (
             }
           })
           const verified = yield* fromDecision('reconcile', verifyAccountingHistory(historyInputs))
+          // Accounting hashes bind the millisecond fill. Only the decision projection uses the broker's full clock.
+          const reentryFills = Object.freeze(
+            baseRows.map(({ fill, sourceTimestamp, availableAt }) =>
+              Object.freeze({ ...fill, occurredAt: sourceTimestamp, availableAt }),
+            ),
+          )
           if (allObservedMatched) {
             const fillsByFillId = new Map<string, Fill>()
             for (const row of baseRows) {
@@ -631,12 +639,13 @@ export const makeAccountingPhaseReader = (
             cache.accountingHistory = {
               key: historyKey,
               baseRows,
+              reentryFills,
               fillsByFillId,
               prepared: Object.freeze([...verified]),
             }
-            return cache.accountingHistory.prepared
+            return cache.accountingHistory
           }
-          return verified
+          return { prepared: verified, reentryFills }
         }).pipe(withObservedStage('bayn.reconciliation.accounting-history'))
 
         const transactions = prepared.map(({ transaction }) => transaction)
@@ -743,6 +752,7 @@ export const makeAccountingPhaseReader = (
         return {
           intents,
           unknownMutationCount,
+          reentryFills,
           transactions,
           receipts,
           exactReceipts,

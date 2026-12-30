@@ -155,12 +155,18 @@ describe('reconciliation-cache primitives and fast validators', () => {
       fill_price_atoms: '100000000000',
       fill_fee_micros: '0',
       event_occurred_at: '2026-12-11T15:30:00.000Z',
+      fill_source_timestamp: '2026-12-11T15:30:00.000900123Z',
+      event_observed_at: '2026-12-11T15:30:00.050Z',
       prior_quantity_atoms: '0',
       prior_cost_micros: '0',
     }
     const decoded = tryDecodeAccountingHistoryFlatRow(validRow)
     expect(decoded).not.toBeNull()
     expect(decoded?.fill.fillId).toBe('fill-1')
+    expect(decoded?.sourceTimestamp).toBe('2026-12-11T15:30:00.000900123Z')
+    expect(decoded?.availableAt).toBe('2026-12-11T15:30:00.050Z')
+    expect(tryDecodeAccountingHistoryFlatRow({ ...validRow, fill_source_timestamp: 'bad' })).toBeNull()
+    expect(tryDecodeAccountingHistoryFlatRow({ ...validRow, event_observed_at: 'bad' })).toBeNull()
     expect(decoded?.transaction.intentId).toBeUndefined()
     expect(decoded?.prior).toEqual({ quantityAtoms: '0', costMicros: '0' })
 

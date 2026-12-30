@@ -43,14 +43,13 @@ import { buildPeerContextIndex, peerContextFromIndex, type PeerContextIndex } fr
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
-import type { Fill } from '../execution/contracts'
 import {
   defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
-  resolveCausalSessionClosedRoundTrips,
-  type SessionClosedRoundTrip,
-  type SessionReentryError,
+  resolveCausalSessionReentry,
+  pickSessionReentrySourceOptions,
+  type SessionReentrySourceOptions,
 } from './session-reentry-policy'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -999,14 +998,6 @@ const hasOpeningHistoryForSymbol = (
   )
 }
 
-const withResolvedSessionRoundTrips = (
-  options: JevTradingSignalOptions | undefined,
-  closedRoundTrips: readonly SessionClosedRoundTrip[],
-): JevTradingSignalOptions => ({
-  ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-  sessionClosedRoundTrips: closedRoundTrips,
-})
-
 export const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
   if (!isV60PaperXenonProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
     return false
@@ -1091,20 +1082,15 @@ export const resolveXenonV59LiveSignalOptions = (
     const signalMinute = (Date.parse(manifest.rangeEndAt) - openMs) / 60_000 - 1
     const reentryGateActive = isXenonSessionReentryGateProtocol(protocol)
     const accountId = portfolio.brokerState.account.accountId
-    const resolvedRoundTrips = reentryGateActive
-      ? yield* resolveCausalSessionClosedRoundTrips({
+    const history = reentryGateActive
+      ? yield* resolveCausalSessionReentry({
+          ...pickSessionReentrySourceOptions(options),
+          brokerOrders: portfolio.brokerState.orders,
           sessionDate: manifest.sessionDate,
           accountId,
           cutoffAt: manifest.observedAt,
           cutoffMinute: signalMinute,
           feeModel: protocol.executionModel,
-          ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-          ...(options?.sessionClosedRoundTrips === undefined
-            ? {}
-            : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-          ...(options?.sessionClosedRoundTripsError === undefined
-            ? {}
-            : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
         }).pipe(
           Result.mapError(
             (cause) =>
@@ -1119,7 +1105,8 @@ export const resolveXenonV59LiveSignalOptions = (
     if (originatingMinute === null) {
       return {
         graceMinutes: 2 as const,
-        ...(resolvedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: resolvedRoundTrips }),
+        ...history,
+        ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
       }
     }
 
@@ -1182,10 +1169,9 @@ export const resolveXenonV59LiveSignalOptions = (
           return false
         }
         if (
-          resolvedRoundTrips !== undefined &&
-          resolvedRoundTrips.length > 0 &&
+          history !== undefined &&
           !evaluateResolvedSessionReentryGate({
-            closedRoundTrips: resolvedRoundTrips,
+            history,
             symbol,
             side,
             evaluatedAt: manifest.observedAt,
@@ -1210,7 +1196,8 @@ export const resolveXenonV59LiveSignalOptions = (
 
     return {
       graceMinutes: 2 as const,
-      ...(resolvedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: resolvedRoundTrips }),
+      ...history,
+      ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
       eligibleCandidate: (symbol, side) =>
         filledSet.has(symbol)
           ? true
@@ -1584,20 +1571,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((xenonOptions) =>
       xenonEntryOrdersWithFeatures(
         observation,
-        mode === 'legacy'
-          ? {
-              ...xenonOptions,
-              ...pickJevTradingSignalOptions(options),
-            }
-          : xenonOptions.sessionClosedRoundTrips !== undefined
-            ? {
-                ...xenonOptions,
-                ...withResolvedSessionRoundTrips(options, xenonOptions.sessionClosedRoundTrips),
-              }
-            : {
-                ...xenonOptions,
-                ...pickJevTradingSignalOptions(options),
-              },
+        mode === 'legacy' ? { ...xenonOptions, ...pickJevTradingSignalOptions(options) } : xenonOptions,
       ),
     ),
     Result.flatMap((contexts) => {
@@ -1666,31 +1640,18 @@ export const reproduceJevRequestFromVerifiedObservation = (
     return prepared
   })
 
-export interface JevTradingSignalOptions {
+export interface JevTradingSignalOptions extends SessionReentrySourceOptions {
   readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
 }
 
 export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
-  if (
-    options?.featureFlags === undefined &&
-    options?.sessionClosedRoundTrips === undefined &&
-    options?.sessionClosedRoundTripsError === undefined &&
-    options?.sessionFills === undefined
-  ) {
+  const reentry = pickSessionReentrySourceOptions(options)
+  if (options?.featureFlags === undefined && Object.keys(reentry).length === 0) {
     return undefined
   }
   return {
-    ...(options.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-    ...(options.sessionClosedRoundTrips === undefined
-      ? {}
-      : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-    ...(options.sessionClosedRoundTripsError === undefined
-      ? {}
-      : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-    ...(options.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+    ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...reentry,
   }
 }
 
@@ -1735,20 +1696,7 @@ const batchFromObservation = (
       ? new Map(
           (yield* xenonEntryOrdersWithFeatures(
             observation,
-            resolvedLiveOptions === undefined
-              ? {
-                  graceMinutes: 2 as const,
-                  ...pickJevTradingSignalOptions(options),
-                }
-              : resolvedLiveOptions.sessionClosedRoundTrips !== undefined
-                ? {
-                    ...resolvedLiveOptions,
-                    ...withResolvedSessionRoundTrips(options, resolvedLiveOptions.sessionClosedRoundTrips),
-                  }
-                : {
-                    ...resolvedLiveOptions,
-                    ...pickJevTradingSignalOptions(options),
-                  },
+            resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(options) },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined
@@ -1938,8 +1886,12 @@ const batchFromObservation = (
       )
       candidates.push({ symbol, status: JevCandidatePlanStatus.Requested, request })
     }
+    const { sessionClosedRoundTrips = [], sessionIncompleteSymbols = [] } = resolvedLiveOptions ?? {}
     return yield* prepareJevBatchPlan(
       {
+        ...(sessionClosedRoundTrips.length > 0 || sessionIncompleteSymbols.length > 0
+          ? { sessionReentry: { sessionClosedRoundTrips, sessionIncompleteSymbols } }
+          : {}),
         schemaVersion: planVersion,
         cycleId: observation.cycleId,
         authorityGenerationHash: observation.authorityGenerationHash,
@@ -2005,7 +1957,14 @@ export const prepareJevTradingSignalBatch = (
     }
     const bindInputs =
       isV60PaperXenonProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
-    preparedBatchInputs.attach(batch, bindInputs ? yield* signalInputsHash(options) : null)
+    // Warm decisions resume from the admitted cut, not the account's entire fill ledger.
+    const admittedInputs = bindInputs
+      ? yield* signalInputsHash({
+          ...batch.plan.sessionReentry,
+          ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        })
+      : null
+    preparedBatchInputs.attach(batch, admittedInputs)
     return Object.freeze(batch)
   })
 
@@ -2014,13 +1973,17 @@ export const isLegacyXenonBatchPlan = (plan: PreparedJevBatchPlan) => legacyXeno
 
 const reproduceXenonCompatibleBatch = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
-  expiresAt: string,
-  schemaVersion: JevBatchPlanVersion,
-  expectedBatchId: string,
+  plan: JevBatchPlan,
   options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
-    const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live', options)
+    const { expiresAt, schemaVersion, batchId: expectedBatchId, sessionReentry } = plan
+    // Journal and study readers have only the saved cut. Explicit admission inputs
+    // must still prove their closes rather than borrowing them from a different cut.
+    const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live', {
+      ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
+      ...(options ?? sessionReentry),
+    })
     if (live.plan.batchId === expectedBatchId) return live
     if (isJevProtocolV59(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
       const legacy = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'legacy', options)
@@ -2046,7 +2009,7 @@ export const reproducePreparedJevTradingSignalBatchEvidence = (
     const preparedPlan =
       original === null || original === (yield* signalInputsHash(options))
         ? batch.preparedPlan
-        : yield* reproduceXenonCompatibleBatch(observation, plan.expiresAt, plan.schemaVersion, plan.batchId, options)
+        : yield* reproduceXenonCompatibleBatch(observation, plan, options)
     return { observation, plan, preparedPlan }
   })
 
@@ -2060,13 +2023,7 @@ export const reproduceDecodedJevTradingSignalBatchEvidence = (
     if ((yield* canonicalHashV1Result(material)) !== batchId)
       return yield* unavailable('Stored Jev batch identity differs')
     const observation = yield* reproduceDecodedJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* reproduceXenonCompatibleBatch(
-      observation,
-      plan.expiresAt,
-      plan.schemaVersion,
-      batchId,
-      options,
-    )
+    const preparedPlan = yield* reproduceXenonCompatibleBatch(observation, plan, options)
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
@@ -2087,13 +2044,7 @@ export const reproduceJevTradingSignalBatchEvidence = (
         })
     // The matching rebuilt plan verifies the supplied requests through the original observation.
     const observation = yield* reproduceJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* reproduceXenonCompatibleBatch(
-      observation,
-      plan.expiresAt,
-      plan.schemaVersion,
-      plan.batchId,
-      options,
-    )
+    const preparedPlan = yield* reproduceXenonCompatibleBatch(observation, plan, options)
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 

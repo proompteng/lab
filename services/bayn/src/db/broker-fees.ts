@@ -1,3 +1,4 @@
+import type { SessionEquityFee } from '../jev/session-reentry-fees'
 import { ObservedFeeActivitySchema } from '../broker/fee-activity'
 import { acknowledgeFeePosting, FeePostingKind, readAcknowledgedFeePostings } from './fee-posting'
 import { PgClient } from '@effect/sql-pg'
@@ -172,6 +173,7 @@ const fromResult = <A, E>(result: Result.Result<A, E>) =>
   Effect.fromResult(result).pipe(Effect.mapError((cause) => invariant('broker fee evidence is invalid', cause)))
 
 export interface BrokerFeeAccounting {
+  readonly equityFees: readonly SessionEquityFee[]
   readonly accruals: FeeAccrualRecords
   readonly fees: readonly FeeActivity[]
   readonly plans: readonly LedgerPlan[]
@@ -565,6 +567,7 @@ export const postBrokerFeePlans = (
         return {
           accruals: [...cached.result.accruals],
           fees: [...cached.result.fees],
+          equityFees: cached.result.equityFees,
           plans: [...cached.result.plans],
           cashDeltaMicros: cached.result.cashDeltaMicros,
         }
@@ -587,6 +590,7 @@ export const postBrokerFeePlans = (
     )
     const acknowledged = yield* readAcknowledgedFeePostings(sql, accountId, FeePostingKind.Activity)
     const fees: FeeActivity[] = []
+    const equityFees: SessionEquityFee[] = []
     const plans: LedgerPlan[] = []
     let cashDelta = 0n
     let postedAny = false
@@ -634,16 +638,25 @@ export const postBrokerFeePlans = (
         plans.push(correction.plan)
       }
       fees.push(row.data)
+      if (row.data.coinDebit === undefined && row.data.cryptoCashFee !== true)
+        equityFees.push(Object.freeze({ ...row.data, availableAt: row.read_evidence.observedAt }))
       plans.push(plan)
       cashDelta += BigInt(verified.cashDeltaMicros)
     }
-    const result: BrokerFeeAccounting = { accruals, fees, plans, cashDeltaMicros: cashDelta.toString() }
+    const result: BrokerFeeAccounting = {
+      accruals,
+      fees,
+      equityFees: Object.freeze(equityFees),
+      plans,
+      cashDeltaMicros: cashDelta.toString(),
+    }
     if (clientCache !== undefined && cacheKey !== undefined && !postedAny && !accrualsMutated) {
       clientCache.postedFees.set(accountId, {
         key: cacheKey,
         result: {
           accruals: Object.freeze([...result.accruals]),
           fees: Object.freeze([...result.fees]),
+          equityFees: result.equityFees,
           plans: Object.freeze([...result.plans]),
           cashDeltaMicros: result.cashDeltaMicros,
         },
