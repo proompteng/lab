@@ -2092,6 +2092,7 @@ class ForwarderApp(
         onCompletion?.invoke(exception)
       }
     } catch (e: Exception) {
+      if (e is InterruptedException) Thread.currentThread().interrupt()
       val elapsed = Duration.ofNanos(System.nanoTime() - start)
       metrics.recordKafkaLatency(elapsed)
       val errorClass = ReadinessClassifier.classifyKafkaFailure(e, KafkaFailureContext.Produce)
