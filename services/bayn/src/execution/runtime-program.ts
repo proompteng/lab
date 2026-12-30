@@ -231,11 +231,6 @@ const finalBrokerAuthorization = (
     const riskContext = protectedRiskContext ?? (yield* readRiskContext)
     const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
     const reference = riskContext.committedEntryReferencePriceMicros
-    if (openingShort && reference === undefined)
-      return yield* Effect.fail({
-        _tag: 'EntryProtectionUnverified' as const,
-        symbol: intent.symbol,
-      })
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -261,6 +256,7 @@ const finalBrokerAuthorization = (
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
         ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
         riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
+        ...(riskContext.sessionDrawdown === undefined ? {} : { sessionDrawdown: riskContext.sessionDrawdown }),
         committedXenonTripleRisk: shouldReadCommittedEntry && riskContext.committedXenonTripleRisk === true,
         ...(openingShort && reference !== undefined ? { committedShortBidMicros: BigInt(reference) } : {}),
       },

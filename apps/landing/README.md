@@ -170,7 +170,8 @@ no horizontal divider. Sidebar rows share one trailing position for response pro
 hover or keyboard focus reveals the archive action, which remains disabled during a response. Consecutive tool and
 command activity appears under a collapsed **Ran commands** disclosure, including a single command. Expanding it
 shows an indented list whose individual rows can disclose their full output. Messages, approvals, images, and AgentRun
-cards stay visible in the transcript.
+cards stay visible in the transcript. **New chat** starts with an empty transcript. Late commands and turn updates
+cannot start a response in the new draft. Reopen the original conversation to see its saved command output.
 The composer uses a soft rounded surface with model/reasoning controls beside a circular
 send/stop button. The composer has one action button: a draft uses Send/Steer, and an empty input uses Stop during a
 response. During run recovery or cancellation, a draft keeps the composer action in place and Stop appears beside the

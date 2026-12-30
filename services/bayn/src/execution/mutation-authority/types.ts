@@ -9,6 +9,7 @@ import type {
 } from '../../broker/alpaca/model'
 import type { BrokerMutationShape } from '../../broker/alpaca-mutations/model'
 import type { InstrumentError } from '../../instruments'
+import type { SessionDrawdown } from '../../risk/account-protection'
 import type { Policy } from '../../risk'
 import type {
   ExecutionAuthorityConstructionFailure,
@@ -145,6 +146,11 @@ export type ExecutionCapitalLimitFailure =
       readonly observedMicros: string
     }
   | {
+      readonly _tag: 'SessionDrawdownHalted'
+      readonly limitBps: number
+      readonly observedBpsFloor: number | null
+    }
+  | {
       readonly _tag: 'EntryProtectionUnverified'
       readonly symbol: string
     }
@@ -242,6 +248,7 @@ export interface ExecutionCapitalLimitContext {
   readonly hardCloseLimits?: Pick<ExecutionCapitalLimits, 'maxOrderNotionalMicros' | 'maxDailyLossMicros'>
   readonly regularEquityCloseAt?: string
   readonly riskPolicySchemaVersion?: Policy['schemaVersion']
+  readonly sessionDrawdown?: SessionDrawdown
   readonly committedXenonTripleRisk?: boolean
   readonly committedShortBidMicros?: bigint
 }

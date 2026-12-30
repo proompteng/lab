@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { WebullSession } from '../market-data/webull-contract'
 import { JevCandidatePlanStatus } from './batch'
 import { decideJevEntry } from './decision'
@@ -21,11 +23,13 @@ import {
 } from './xenon-market-context'
 import {
   DEFAULT_OBSERVED_RET_FOR,
+  attachStreamingTopicToCut,
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
   prepareObservedBatchRequests,
   withObservedWebullBar,
   xenonTestSession,
+  type ObservedEntryFixtureOptions,
   type RawFixtureBar,
 } from './xenon-observed.test-support'
 import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
@@ -750,5 +754,227 @@ describe('end-to-end Jev wire orientation matrix', () => {
     })
     const v60OffBuilt = buildObservedCandidateRequest(v60Off.owned.verified, OBSERVED_OFF_FLAGS).built
     expect(v60OffBuilt.jevRequest.state.candidate).not.toHaveProperty('marketContext')
+  })
+
+  test('withholds NTP-skewed Webull receipts without dropping valid V60 LONG or SHORT candidates', async () => {
+    const webullTopic = 'dorvud.webull.raw.v1'
+    const withSkewedWebull =
+      (bar: {
+        readonly symbol: string
+        readonly open: string
+        readonly high: string
+        readonly low: string
+        readonly close: string
+        readonly volume: string
+        readonly receivedAtMsOffset: number
+        readonly availableAtMsOffset: number
+        readonly receivedAtSubMs?: string
+      }): NonNullable<ObservedEntryFixtureOptions['patchCut']> =>
+      (cut, { query, endMs }) => {
+        const receivedAtMs = endMs + bar.receivedAtMsOffset
+        const receivedAt =
+          bar.receivedAtSubMs === undefined
+            ? new Date(receivedAtMs).toISOString()
+            : new Date(receivedAtMs).toISOString().replace(/\.(\d{3})Z$/, `.$1${bar.receivedAtSubMs}Z`)
+        const bytes = Buffer.from(
+          JSON.stringify({
+            result: [
+              {
+                symbol: bar.symbol,
+                delay_minutes: '0',
+                result: [
+                  {
+                    time: new Date(endMs - 60_000).toISOString().replace('Z', '+0000'),
+                    trading_session: WebullSession.Regular,
+                    open: bar.open,
+                    high: bar.high,
+                    low: bar.low,
+                    close: bar.close,
+                    volume: bar.volume,
+                  },
+                ],
+              },
+            ],
+          }),
+        )
+        const rec = {
+          topic: webullTopic,
+          partition: 0,
+          offset: '0',
+          timestampMs: receivedAtMs,
+          value: JSON.stringify({
+            version: 1,
+            provider: 'webull',
+            feed: 'nasdaq_basic',
+            captureId: '9e8cfeb4-538f-42bd-b2bf-000000000099',
+            receivedAt,
+            source: {
+              type: 'http',
+              endpoint: '/market-data/stocks/bars/list',
+              requestedSymbols: [bar.symbol],
+              requestBody: JSON.stringify({
+                symbols: [bar.symbol],
+                category: 'US_STOCK',
+                timespan: 'M1',
+                count: '5',
+                real_time_required: true,
+                trading_sessions: 'PRE,RTH,ATH',
+                start_time: endMs - 300_000,
+                end_time: endMs - 1,
+              }),
+            },
+            payloadBase64: bytes.toString('base64'),
+            payloadSha256: createHash('sha256').update(bytes).digest('hex'),
+          }),
+        }
+        const source = cut.projection.sources.get(query.universeId)!
+        const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
+        const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
+        const projection = incorporateMarketRecord(baseProjection, rec, universe, endMs + bar.availableAtMsOffset)
+        return attachStreamingTopicToCut(cut, webullTopic, projection)
+      }
+
+    // NTP-skewed LONG: availableAt (end+900) <= observedAt (end+1000) < receivedAt (end+1100)
+    const longFixture = makeObservedEntryFixture({
+      minute: 180,
+      patchCut: withSkewedWebull({
+        symbol: 'AMD',
+        open: '100.00',
+        high: '102.00',
+        low: '99.50',
+        close: '101.50',
+        volume: '25000',
+        receivedAtMsOffset: 1_100,
+        availableAtMsOffset: 900,
+      }),
+    })
+    const longWire = await admitObservedWire(longFixture)
+    expect(longWire.target.selectedSymbols).toContain('AMD')
+    const amdLong = longWire.prepared.plan.candidates.find((c) => c.symbol === 'AMD')!
+    expect(amdLong.status).toBe(JevCandidatePlanStatus.Requested)
+    if (amdLong.status === JevCandidatePlanStatus.Requested) {
+      expect(amdLong.request.request.numericalState['webullContext']).toBeNull()
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdLong.request.request))
+      expect(built.jevRequest.state.candidate.marketContext).toMatchObject({
+        webullBarDirection: 'UNAVAILABLE',
+        webullCloseVsIex: 'UNAVAILABLE',
+        webullBarAgreement: 'UNAVAILABLE',
+      })
+    }
+
+    // Sub-ms skewed SHORT: availableAt (end+1000) === observedAt (end+1000) < receivedAt (end+1000.000001)
+    const shortFixture = makeObservedEntryFixture({
+      minute: 180,
+      closeAtMinute: (symbol, t) => {
+        const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+        return 100 * (1 + (-DEFAULT_OBSERVED_RET_FOR(symbol) * frac) / 10_000)
+      },
+      patchCut: withSkewedWebull({
+        symbol: 'AMD',
+        open: '100.00',
+        high: '100.10',
+        low: '98.50',
+        close: '98.80',
+        volume: '25000',
+        receivedAtMsOffset: 1_000,
+        availableAtMsOffset: 1_000,
+        receivedAtSubMs: '000001',
+      }),
+    })
+    const shortWire = await admitObservedWire(shortFixture)
+    expect(shortWire.target.selectedSymbols).toContain('AMD')
+    const amdShort = shortWire.prepared.plan.candidates.find((c) => c.symbol === 'AMD')!
+    expect(amdShort.status).toBe(JevCandidatePlanStatus.Requested)
+    if (amdShort.status === JevCandidatePlanStatus.Requested) {
+      expect(amdShort.request.request.numericalState['webullContext']).toBeNull()
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdShort.request.request))
+      expect(built.jevRequest.state.candidate.marketContext).toMatchObject({
+        webullBarDirection: 'UNAVAILABLE',
+        webullCloseVsIex: 'UNAVAILABLE',
+        webullBarAgreement: 'UNAVAILABLE',
+      })
+    }
+  })
+
+  test('fails split-mismatched Webull bars closed to UNAVAILABLE on V60 wire and rejects forged claims', async () => {
+    // Adverse LONG: 1:2 reverse split (Webull 200.10 vs IEX ~100.95) would previously emit FAVORABLE_DIVERGENCE.
+    const longSplit = makeObservedEntryFixture({
+      minute: 180,
+      closeAtMinute: (symbol, t) => {
+        if (symbol === 'SPY') {
+          const frac = t <= 175 ? 0 : Math.min(1, (t - 175) / 5)
+          return 100 * (1 + (20 * frac) / 10_000)
+        }
+        const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+        return 100 * (1 + (DEFAULT_OBSERVED_RET_FOR(symbol) * frac) / 10_000)
+      },
+      patchCut: withObservedWebullBar({
+        symbol: 'AMD',
+        open: '200.00',
+        high: '200.20',
+        low: '199.80',
+        close: '200.10',
+        volume: '25000',
+      }),
+    })
+    const longWire = await admitObservedWire(longSplit)
+    expect(longWire.target.selectedSymbols).toContain('AMD')
+    const amdLong = longWire.prepared.plan.candidates.find((c) => c.symbol === 'AMD')!
+    if (amdLong.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected AMD LONG request')
+    const longBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdLong.request.request))
+    expect(lintV59XenonJevRequest(longBuilt.jevRequest)).toEqual([])
+    expect(longBuilt.jevRequest.state.candidate.marketContext).toEqual({
+      webullBarDirection: 'UNAVAILABLE',
+      webullCloseVsIex: 'UNAVAILABLE',
+      webullBarAgreement: 'UNAVAILABLE',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    })
+
+    // Detached tampered V60 input claiming FAVORABLE_DIVERGENCE on the split-mismatched Webull bar fails closed.
+    const forged = structuredClone(amdLong.request.request)
+    const forgedXc = forged.numericalState['xenonCandidate'] as {
+      featureInputs: { marketContext: XenonMarketContext }
+    }
+    forgedXc.featureInputs.marketContext = {
+      webullBarDirection: 'FAVORABLE',
+      webullCloseVsIex: 'FAVORABLE_DIVERGENCE',
+      webullBarAgreement: 'AGREES',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    }
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(forged))).toBe(true)
+    expect(Result.isFailure(prepareEntryInferenceInput(forged))).toBe(true)
+
+    // Adverse SHORT: 2:1 forward split (Webull 50.05 vs IEX ~99.05) would previously emit FAVORABLE_DIVERGENCE.
+    const shortSplit = makeObservedEntryFixture({
+      minute: 180,
+      closeAtMinute: (symbol, t) => {
+        if (symbol === 'SPY') {
+          const frac = t <= 175 ? 0 : Math.min(1, (t - 175) / 5)
+          return 100 * (1 + (-20 * frac) / 10_000)
+        }
+        const frac = t <= 150 ? 0 : Math.min(1, (t - 150) / 30)
+        return 100 * (1 + (-DEFAULT_OBSERVED_RET_FOR(symbol) * frac) / 10_000)
+      },
+      patchCut: withObservedWebullBar({
+        symbol: 'AMD',
+        open: '50.00',
+        high: '50.10',
+        low: '49.90',
+        close: '50.05',
+        volume: '25000',
+      }),
+    })
+    const shortWire = await admitObservedWire(shortSplit)
+    expect(shortWire.target.selectedSymbols).toContain('AMD')
+    const amdShort = shortWire.prepared.plan.candidates.find((c) => c.symbol === 'AMD')!
+    if (amdShort.status !== JevCandidatePlanStatus.Requested) throw new Error('Expected AMD SHORT request')
+    const shortBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdShort.request.request))
+    expect(lintV59XenonJevRequest(shortBuilt.jevRequest)).toEqual([])
+    expect(shortBuilt.jevRequest.state.candidate.marketContext).toEqual({
+      webullBarDirection: 'UNAVAILABLE',
+      webullCloseVsIex: 'UNAVAILABLE',
+      webullBarAgreement: 'UNAVAILABLE',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    })
   })
 })
