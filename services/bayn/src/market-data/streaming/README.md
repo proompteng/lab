@@ -179,6 +179,15 @@ arrival times; use retained original capture evidence for historical availabilit
 check loads this command with `--help` and runs `--codecs` to round-trip gzip, Snappy, LZ4 and Zstd from the
 finished image without network access.
 
+Each symbol's `completed5sOrderFlow` lists quote and trade bucket starts separately. A bucket must have closed,
+and all ticks used by its deltas (including the previous quote or trade) must have been ingested and delivered by
+the observation. The projection retains at most 12 nonempty buckets per side, including any open bucket. Missing
+intervals stay missing. These timestamps show coverage of observed updates, not a complete exchange feed.
+
+The live candidate snapshot carries this flow outside its manifest. Jev v59 (Xenon) records the trailing trade
+range for entry pricing when available, but does not automatically record `hftOfiBuckets`. A missing field alone
+does not establish a stream outage. The compacted latest rows cannot reconstruct the original order flow.
+
 Historical probes may need to consume a large retained backfill whose Kafka timestamps reflect recent publication.
 Use `--bootstrap-timeout-seconds 7200` with `--query` to allow two hours for that read-only bootstrap. The default
 is 300 seconds, and the accepted range is 1–14400 seconds (four hours). Estimate the budget from retained record

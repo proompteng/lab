@@ -35,6 +35,7 @@ import {
   readHftOfiSymbolBuckets,
   selectCompletedHftOfiQuoteBuckets,
   selectCompletedHftOfiTradeBuckets,
+  selectTrailingCompleted5sTradeRange,
   sizeNumberToExactAtoms,
 } from './hft-ofi-buckets'
 import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
@@ -471,6 +472,64 @@ describe('hft-ofi-buckets', () => {
     expect(staleDec.admitted).toBe(true)
     expect(staleDec.neutralPassthrough).toBe(true)
     expect(staleDec.rejectionReasons).toEqual([HftOfiRejectionReason.StaleQuoteBuckets])
+  })
+
+  test('a late tick cannot enter an earlier evaluation, even when the caller supplies a later cut', () => {
+    const late = { availableAtMs: BASE_MS + 5_001 }
+    let state = emptyHftOfiProjection()
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 4_999, 100n, 101n, 10n, 10n, late))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 4_999, 100n, 10n, late))
+    for (const options of [undefined, { observedAtMs: late.availableAtMs }]) {
+      expect(readHftOfiSymbolBuckets(state, 'NVDA', isoAt(5_000), options)).toEqual({
+        quoteBuckets: [],
+        tradeBuckets: [],
+      })
+      expect(selectTrailingCompleted5sTradeRange(state, 'NVDA', isoAt(5_000), options)).toBeUndefined()
+    }
+    expect(selectTrailingCompleted5sTradeRange(state, 'NVDA', isoAt(5_001))?.tradeCount).toBe(1)
+    expect(selectCompletedHftOfiQuoteBuckets(state, 'NVDA', isoAt(5_001))).toHaveLength(1)
+    expect(selectCompletedHftOfiTradeBuckets(state, 'NVDA', isoAt(5_001))).toHaveLength(1)
+  })
+
+  test('a cut before the bucket end does not finalize partial flow or a trailing range', () => {
+    let state = emptyHftOfiProjection()
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 0, 100n, 101n, 10n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 0, 100n, 10n))
+    const cut = { observedAtMs: BASE_MS + 4_999 }
+    expect(readHftOfiSymbolBuckets(state, 'NVDA', isoAt(5_000), cut)).toEqual({ quoteBuckets: [], tradeBuckets: [] })
+    expect(selectTrailingCompleted5sTradeRange(state, 'NVDA', isoAt(5_000), cut)).toBeUndefined()
+  })
+
+  test('an evicted baseline still bounds the availability of signed flow, not the independent price range', () => {
+    let state = emptyHftOfiProjection({ bucketDurationMs: 5_000, maxBucketsPerSymbol: 1 })
+    const late = { availableAtMs: BASE_MS + 10_001 }
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 4_999, 100n, 101n, 10n, 10n, late))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 4_999, 100n, 10n, late))
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 5_000, 100n, 101n, 14n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 5_000, 101n, 12n))
+    const cut = { observedAtMs: BASE_MS + 10_000 }
+    expect(readHftOfiSymbolBuckets(state, 'NVDA', isoAt(10_001), cut)).toEqual({ quoteBuckets: [], tradeBuckets: [] })
+    expect(selectTrailingCompleted5sTradeRange(state, 'NVDA', isoAt(10_001), cut)?.closePriceMicros).toBe('101')
+    const flow = readHftOfiSymbolBuckets(state, 'NVDA', isoAt(10_001))
+    expect(flow.quoteBuckets.map((q) => q.cksOfiAtoms)).toEqual(['4'])
+    expect(flow.tradeBuckets.map((t) => t.uptickVolumeAtoms)).toEqual(['12'])
+  })
+
+  test('a late non-final tick blocks its own bucket but not the next independent delta across a gap', () => {
+    const late = { availableAtMs: BASE_MS + 15_001 }
+    let state = emptyHftOfiProjection()
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 0, 100n, 101n, 10n, 10n, late))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 0, 102n, 10n, late))
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 1_000, 100n, 101n, 12n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 1_000, 100n, 7n))
+    state = incorporateHftOfiQuoteTick(state, makeQuoteTick('NVDA', 10_000, 100n, 101n, 15n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('NVDA', 10_000, 101n, 3n))
+    const flow = readHftOfiSymbolBuckets(state, 'NVDA', isoAt(15_000))
+    expect(flow.quoteBuckets.map((q) => [q.bucketStartAt, q.cksOfiAtoms])).toEqual([[isoAt(10_000), '3']])
+    expect(flow.tradeBuckets.map((t) => [t.bucketStartAt, t.uptickVolumeAtoms])).toEqual([[isoAt(10_000), '3']])
+    const later = readHftOfiSymbolBuckets(state, 'NVDA', isoAt(15_001))
+    expect(later.quoteBuckets.map((q) => q.cksOfiAtoms)).toEqual(['2', '3'])
+    expect(later.tradeBuckets.map((t) => t.downtickVolumeAtoms)).toEqual(['7', '0'])
   })
 
   test('reproduces #17488 NVDA unanimous-adverse veto end-to-end from raw ticks with exact scale invariance', () => {
