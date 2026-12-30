@@ -674,6 +674,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
             { signal },
           ),
+        isSnapshotAvailable: (signal, snapshotHash) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isSnapshotAvailable(snapshotHash)),
+            { signal },
+          ),
         isMutationRefreshCovered: (signal, snapshotHash) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.isMutationRefreshCovered(snapshotHash)),
@@ -838,7 +843,7 @@ export const acquireBrokerObservationRuntime = (
                 const deadline = started + (status === 'AwaitReconnect' ? 2 * heartbeatMs : heartbeatMs)
                 const remaining = deadline - now
                 if (remaining <= 0) break
-                yield* Effect.sleep(Math.min(1_000, remaining))
+                yield* Effect.sleep(Math.min(250, remaining))
                 status = yield* persistence.activityHandoffStatus
               }
               yield* Effect.annotateCurrentSpan({

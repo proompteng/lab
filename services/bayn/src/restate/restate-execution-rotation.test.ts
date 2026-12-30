@@ -173,3 +173,17 @@ test.each(['before-projection', 'after-projection', 'before-watch', 'before-stat
     expect([...deliveries.values()]).toEqual(['watch', 'tick'])
   },
 )
+
+test('rotation carries brokerSnapshotHash into rotated state and replays idempotently', () => {
+  const brokerSnapshotHash = 'e'.repeat(64)
+  const withHash: ExecutionControllerRotation = { ...rotation, brokerSnapshotHash }
+  const first = Result.getOrThrow(decideExecutionControllerRotation(original, withHash))
+  expect(first).toMatchObject({
+    _tag: 'Activated',
+    state: { active: true, epoch: 5, sourceRevision, lastBrokerSnapshotHash: brokerSnapshotHash },
+  })
+  expect(Result.getOrThrow(decideExecutionControllerRotation(first.state, withHash))).toEqual({
+    _tag: 'Replayed',
+    state: first.state,
+  })
+})

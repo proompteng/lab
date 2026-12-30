@@ -2292,4 +2292,110 @@ describe('event-driven Restate broker observation owner', () => {
     await h.handlers.freshness(retryContext, { sourceRevision, rejectedSnapshotHash })
     expect(h.deliveries.filter((d) => d.method === 'wake')).toHaveLength(beforeWakes)
   })
+
+  test('same-revision activate reuses a verified available cut without polling, replays journaled check, and fails closed otherwise', async () => {
+    const previousRevision = 'b'.repeat(40)
+    const snapshotHash = 'c'.repeat(64)
+    const runResults = new Map<string, unknown>()
+    let availabilityChecks = 0
+    let polls = 0
+    const reusedState = active({ lastSnapshotHash: snapshotHash, captureScheduled: false })
+    const initial = harness({
+      state: reusedState,
+      runResults,
+      runtime: {
+        isSnapshotAvailable: async (_signal, candidateHash) => {
+          availabilityChecks += 1
+          expect(candidateHash).toBe(snapshotHash)
+          return true
+        },
+        poll: async () => {
+          polls += 1
+          return pollResult(publishedPoll('d'.repeat(64)))
+        },
+      },
+    })
+    initial.durable.set('polling', { sourceRevision: previousRevision, epoch: 1, sequence: 1 })
+    expect(await initial.handlers.activate(initial.context, { sourceRevision })).toEqual(reusedState)
+    expect({ availabilityChecks, polls, previousCleared: !initial.durable.has('polling') }).toEqual({
+      availabilityChecks: 1,
+      polls: 0,
+      previousCleared: true,
+    })
+
+    const replay = harness({
+      state: reusedState,
+      runResults,
+      runtime: {
+        isSnapshotAvailable: async () => {
+          throw new Error('must replay journaled cut verification')
+        },
+        poll: async () => {
+          throw new Error('must not poll when journaled cut is available')
+        },
+      },
+    })
+    expect(await replay.handlers.activate(replay.context, { sourceRevision })).toEqual(reusedState)
+
+    // Unavailable cut, handoff from previous revision, and captureScheduled all fall through to poll().
+    for (const scenario of [
+      {
+        name: 'unavailable',
+        state: active({ lastSnapshotHash: snapshotHash, captureScheduled: false }),
+        isSnapshotAvailable: async () => false,
+        expectCheck: true,
+      },
+      {
+        name: 'handoff',
+        state: active({ sourceRevision: previousRevision, lastSnapshotHash: snapshotHash, captureScheduled: false }),
+        isSnapshotAvailable: async () => true,
+        expectCheck: false,
+      },
+      {
+        name: 'scheduled',
+        state: active({ lastSnapshotHash: snapshotHash, captureScheduled: true }),
+        isSnapshotAvailable: async () => true,
+        expectCheck: false,
+      },
+    ] as const) {
+      let checked = 0
+      let polled = 0
+      const fallback = harness({
+        state: scenario.state,
+        runtime: {
+          isSnapshotAvailable: async () => {
+            checked += 1
+            return scenario.isSnapshotAvailable()
+          },
+          poll: async () => {
+            polled += 1
+            return pollResult(publishedPoll('d'.repeat(64)))
+          },
+        },
+      })
+      const next = await fallback.handlers.activate(fallback.context, { sourceRevision })
+      expect({ name: scenario.name, checked, polled, hash: next.lastSnapshotHash }).toEqual({
+        name: scenario.name,
+        checked: scenario.expectCheck ? 1 : 0,
+        polled: 1,
+        hash: 'd'.repeat(64),
+      })
+    }
+
+    // Transient DB error retries without accepting or invalidating.
+    const outage = harness({
+      state: reusedState,
+      runtime: {
+        isSnapshotAvailable: async () => {
+          throw new Error('database unavailable')
+        },
+        poll: async () => {
+          throw new Error('must not poll on availability check outage')
+        },
+      },
+    })
+    const failure = await outage.handlers.activate(outage.context, { sourceRevision }).catch((cause: unknown) => cause)
+    expect(String(failure)).toContain('database unavailable')
+    expect(outage.invalidations()).toBe(0)
+  })
 })

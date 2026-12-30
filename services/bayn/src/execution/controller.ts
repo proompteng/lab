@@ -73,6 +73,7 @@ export const ExecutionControllerRotationSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.execution-controller-rotation.v1'),
   deployment: ExecutionDeploymentActivationSchema,
   predecessor: ExecutionControllerDeactivationSchema,
+  brokerSnapshotHash: Schema.optionalKey(Sha256Schema),
 })
 export type ExecutionControllerRotation = typeof ExecutionControllerRotationSchema.Type
 
@@ -526,15 +527,27 @@ export const decideExecutionControllerRotation = (
   if (state === null || !snapshot.matches('Active'))
     return conflict('activate', 'execution controller rotation cannot resume a deactivated predecessor')
   // Derive the existing fenced transition without ever persisting its inactive intermediate state.
-  return Result.flatMap(decideExecutionControllerDeactivation(state, request.predecessor), ({ state: inactive }) =>
-    decideExecutionControllerActivation(inactive, {
-      schemaVersion: 'bayn.execution-controller-activation.v1',
-      controllerKey: request.deployment.controllerKey,
-      epoch: inactive.epoch,
-      firstSequence: inactive.nextSequence,
-      planHash: request.deployment.planHash,
-      sourceRevision: request.deployment.sourceRevision,
-    }),
+  return Result.map(
+    Result.flatMap(decideExecutionControllerDeactivation(state, request.predecessor), ({ state: inactive }) =>
+      decideExecutionControllerActivation(inactive, {
+        schemaVersion: 'bayn.execution-controller-activation.v1',
+        controllerKey: request.deployment.controllerKey,
+        epoch: inactive.epoch,
+        firstSequence: inactive.nextSequence,
+        planHash: request.deployment.planHash,
+        sourceRevision: request.deployment.sourceRevision,
+      }),
+    ),
+    (decision) =>
+      decision._tag === 'Activated' && request.brokerSnapshotHash !== undefined
+        ? {
+            ...decision,
+            state: {
+              ...decision.state,
+              lastBrokerSnapshotHash: request.brokerSnapshotHash,
+            },
+          }
+        : decision,
   )
 }
 
