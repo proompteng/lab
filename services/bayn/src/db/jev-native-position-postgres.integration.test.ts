@@ -4849,4 +4849,29 @@ describeNativeJevPostgres((postgres) => {
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })
+
+  test('readPendingProtectionReleaseCycleId returns undefined after a partial protective fill', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { sql, basis, readMs, levels, revision, stopBrokerOrderId } = yield* seedProtectionReleaseReadback({
+          cancelDelayMs: 5_022,
+          earlyCancellation: true,
+        })
+        expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBe(nativeInput.cycleId)
+        const fillTime = utcInstantFromEpochMillis(readMs + 50)
+        const partialEventId = 'a'.repeat(63) + 'b'
+        const notification = makeBracketNotification({ basis, readAt: fillTime, revision })(
+          partialEventId,
+          'partial_fill',
+          stopBrokerOrderId,
+          { status: 'partially_filled', filled_qty: '1', updated_at: fillTime },
+          { qty: '1', price: String(Number(levels.stopLimitPriceMicros) / 1_000_000) },
+        )
+        yield* sql`INSERT INTO broker_source_events (account_id, event_id, source_revision, received_at, recorded_at, event_kind, session_id, notification)
+          VALUES (${replayAccountId}, ${partialEventId}, ${revision}, ${fillTime}::timestamptz, ${fillTime}::timestamptz,
+            'TradeUpdate', 'session-pending-fill', ${JSON.stringify(notification)}::jsonb)`
+        expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBeUndefined()
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
 }, true)
