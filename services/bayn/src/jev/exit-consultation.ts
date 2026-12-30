@@ -2,6 +2,7 @@ import { Duration, Effect, Option, Redacted, Result, Schema } from 'effect'
 import type { AutonomousCycle } from '../cycle/model'
 import { canonicalHashV1Result } from '../hash'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
+import { intradayAgeNanos } from '../market-data/intraday/time'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import type { MarketHours } from '../market-hours'
@@ -209,7 +210,24 @@ export const consultJevPositionExit = (input: {
         return
       }
       contextSnapshot = loaded.success.value
-      if (contextSnapshot.manifest.rangeEndAt !== checkpointMinuteEndAt) {
+      const heldSymbolNotReady =
+        'candidateExclusions' in contextSnapshot.manifest &&
+        Array.isArray(contextSnapshot.manifest.candidateExclusions) &&
+        contextSnapshot.manifest.candidateExclusions.some(
+          (entry) => entry.symbol === symbol && entry.reason === 'not-ready',
+        )
+      const hasLatestCompletedBar = contextSnapshot.bars.some(
+        (bar) =>
+          bar.symbol === symbol &&
+          bar.final &&
+          Date.parse(bar.eventAt) + 60_000 === checkpointMinuteEndMs &&
+          intradayAgeNanos(observedAt, bar.ingestedAt) >= 0n,
+      )
+      if (
+        contextSnapshot.manifest.rangeEndAt !== checkpointMinuteEndAt ||
+        heldSymbolNotReady ||
+        !hasLatestCompletedBar
+      ) {
         state.evidenceGap = {
           checkpointMinuteEndAt,
           retryAfterMs: observedMs + JEV_EXIT_ADVICE_EVIDENCE_GAP_RETRY_MS,
