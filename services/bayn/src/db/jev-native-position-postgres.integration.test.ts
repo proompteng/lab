@@ -73,6 +73,7 @@ import {
   withReleaseProviders,
   releaseDispatcher,
 } from './protection-release-dispatch.test-support'
+import { createUnprojectedCloseMetadata } from './close-metadata.test-support'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
 import { probePendingProtectionRelease } from '../composition/broker-observation-runtime'
 import { makeBaynBrokerObservations } from '../restate/restate-broker-observations'
@@ -594,7 +595,7 @@ describeNativeJevPostgres((postgres) => {
             yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_closures
               (cycle_id text PRIMARY KEY, document jsonb NOT NULL) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans
-              (cycle_id text NOT NULL, document jsonb NOT NULL) ON COMMIT DROP`
+              (cycle_id text NOT NULL, document jsonb NOT NULL, content_hash text) ON COMMIT DROP`
             yield* sql`INSERT INTO intents (intent_id, cycle_id) VALUES
               ('entry', 'active'), ('close', 'active'), ('replan', 'active'), ('unrelated', 'other')`
             yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document) VALUES
@@ -928,6 +929,7 @@ describeNativeJevPostgres((postgres) => {
         const { portfolio } = yield* seedManagedPosition()
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP
               AS SELECT * FROM public.autonomous_cycle_shadow_decisions`
             yield* sql`UPDATE autonomous_cycle_shadow_decisions
