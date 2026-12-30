@@ -1229,6 +1229,39 @@ describe('v60 triple-risk final broker submit fence', () => {
       }
     })
 
+    test('latches a zero or negative PAPER balance only against a valid session high', async () => {
+      const intent = makeBracketIntent()
+      for (const committedXenonTripleRisk of [false, true]) {
+        for (const equityMicros of ['0', '-1']) {
+          const setup = makeEntryRuntimeSetup({
+            intent,
+            account: makeAccount({ equityMicros }),
+            committedXenonTripleRisk,
+          })
+          const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+          expect(result.posts).toBe(0)
+          expect(failureTag(result.exit)).toBe('SessionDrawdownHalted')
+          if (Exit.isFailure(result.exit))
+            expect(Cause.squash(result.exit.cause)).toMatchObject({ limitBps: 400, observedBpsFloor: 10_000 })
+        }
+      }
+      for (const [equityMicros, highWaterEquityMicros] of [
+        ['-1', '0'],
+        ['0', '-1'],
+        ['-0', '100000000000'],
+        ['-1.25', '100000000000'],
+        [(1n << 127n).toString(), '100000000000'],
+        [(-(1n << 127n) - 1n).toString(), '100000000000'],
+      ] as const) {
+        const result = checkCapitalLimits({
+          intent,
+          account: makeAccount({ equityMicros }),
+          ctx: baseContext({ sessionDrawdown: { highWaterEquityMicros, priorDenial: false, maxDrawdownBpsFloor: 0 } }),
+        })
+        expect(result).toMatchObject({ _tag: 'Failure', failure: { _tag: 'EntryProtectionUnverified' } })
+      }
+    })
+
     test('prioritizes the session denial even when a 3x entry would also exceed the daily dollar limit', async () => {
       const intent = makeBracketIntent()
       const setup = makeEntryRuntimeSetup({

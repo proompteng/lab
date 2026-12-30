@@ -1,4 +1,4 @@
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import type { Position } from '../../broker/alpaca/model'
@@ -9,7 +9,14 @@ import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-fe
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
-import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
+import {
+  OrderSide as IntentOrderSide,
+  PositiveMicrosSchema,
+  SignedMicrosSchema,
+  isBracketProtection,
+  submittedBrokerOrderCount,
+  type Intent,
+} from '../contracts'
 import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
 import { validateIntentAuthorityBinding, validateSnapshotBindings } from './binding'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
@@ -206,9 +213,19 @@ export const validateExecutionCapitalLimits = (
     const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
     const limitBps = policy.hardHaltDrawdownBps
     if (recorded.priorDenial) return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: null })
+    // The allocator requires positive equity. Mirror the valuation query's
+    // 100% cap so a transient nonpositive broker balance also latches the halt.
+    const equityMicros = snapshot.account.equityMicros
+    if (
+      !Schema.is(SignedMicrosSchema)(equityMicros) ||
+      !Schema.is(PositiveMicrosSchema)(recorded.highWaterEquityMicros)
+    )
+      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    if (BigInt(equityMicros) <= 0n)
+      return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: 10_000 })
     const throttle = evaluateIntradayDrawdownThrottle(
       { highWaterEquityMicros: recorded.highWaterEquityMicros, halted: recorded.maxDrawdownBpsFloor >= limitBps },
-      snapshot.account.equityMicros,
+      equityMicros,
       policy,
     )
     if (Result.isFailure(throttle)) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
