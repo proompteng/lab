@@ -119,7 +119,7 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
       s.settlements++
       return []
     }
-    if (query.includes('WITH published AS')) {
+    if (query.includes('UPDATE broker_observations SET available = true')) {
       s.publications++
       return [{ account_id: accountId }]
     }
