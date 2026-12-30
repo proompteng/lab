@@ -883,7 +883,11 @@ const renderProjectedScanlinesV60 = (
     const lastBar = bars.at(-1)
     if (lastBar !== undefined) {
       const closeColor =
-        lastBar.close > lastBar.open ? PaletteIndex.Up : lastBar.close < lastBar.open ? PaletteIndex.Down : PaletteIndex.Ink
+        lastBar.close > lastBar.open
+          ? PaletteIndex.Up
+          : lastBar.close < lastBar.open
+            ? PaletteIndex.Down
+            : PaletteIndex.Ink
       const closeY = clampY(bracketPanel.priceY(lastBar.close), bracketPanel.top, bracketPanel.bottom - 1)
       canvas.fillRect(centerX - 6, closeY, centerX + 6, closeY + 1, closeColor)
     }

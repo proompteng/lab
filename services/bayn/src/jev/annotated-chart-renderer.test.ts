@@ -897,7 +897,12 @@ const measureColoredPriceOccupancy = (
   }
 }
 
-const makeExactRangeBars = (count: number, base: number, rangeBps: number, direction: 'LONG' | 'SHORT'): VisualBar[] => {
+const makeExactRangeBars = (
+  count: number,
+  base: number,
+  rangeBps: number,
+  direction: 'LONG' | 'SHORT',
+): VisualBar[] => {
   const totalSpan = (base * rangeBps) / 10_000
   const half = totalSpan / 2
   const raw = Array.from({ length: count }, (_, i) => {
@@ -997,11 +1002,14 @@ test('v60_focused expands calm liquid QQQ regimes while preserving honest bracke
       countColorInRect(afterPixels, bp.left + 1, bp.top, bp.right, bp.bottom, [PaletteIndex.TargetEmerald]),
     ).toBeGreaterThan(0)
     expect(
-      countColorInRect(afterPixels, bp.left, after.projection.volumePlot.top, bp.right, after.projection.volumePlot.bottom, [
-        PaletteIndex.Up,
-        PaletteIndex.Down,
-        PaletteIndex.Ink,
-      ]),
+      countColorInRect(
+        afterPixels,
+        bp.left,
+        after.projection.volumePlot.top,
+        bp.right,
+        after.projection.volumePlot.bottom,
+        [PaletteIndex.Up, PaletteIndex.Down, PaletteIndex.Ink],
+      ),
     ).toBe(0)
     expect(after.byteLength).toBeLessThan(10_000)
   }
