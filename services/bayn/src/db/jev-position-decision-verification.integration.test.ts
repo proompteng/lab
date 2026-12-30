@@ -3,6 +3,11 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 
+import {
+  formatRecordedEntryFeatureFlags,
+  resolveBaynFeatureFlagsOverride,
+  type RecordedEntryFeatureFlags,
+} from '../feature-flags/catalog'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
@@ -18,9 +23,27 @@ const authorityGenerationHash = 'd'.repeat(64)
 const at = '2026-09-04T16:01:00.000Z'
 const pad10Mb = 'x'.repeat(10 * 1024 * 1024)
 
-const makeBaseDocument = (portfolio: ReturnType<typeof nativeJevFixture>['portfolio'], padded = false) => {
+const observedOnlyFlags = formatRecordedEntryFeatureFlags(
+  resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
+)
+const tripleOnlyFlags = formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }))
+const bothOnFlags = formatRecordedEntryFeatureFlags(
+  resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true }),
+)
+
+const makeBaseDocument = (
+  portfolio: ReturnType<typeof nativeJevFixture>['portfolio'],
+  options?: {
+    readonly padded?: boolean
+    readonly featureFlags?: unknown
+    readonly strategySchemaVersion?: string
+    readonly protocolSchemaVersion?: string
+  },
+) => {
   if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed Jev portfolio')
   const createdAt = portfolio.entryFills[0]?.occurredAt ?? portfolio.brokerState.reconciliation.reconciledAt
+  const hasFeatureFlagsOption = options !== undefined && 'featureFlags' in options
+  const strategyFeatureFlags = hasFeatureFlagsOption ? options.featureFlags : portfolio.entryFeatureFlags
   return {
     createdAt,
     orderedIntentIds: [...portfolio.entryIntentIds],
@@ -30,19 +53,22 @@ const makeBaseDocument = (portfolio: ReturnType<typeof nativeJevFixture>['portfo
       authorityGenerationHash,
     },
     strategyDecision: {
-      schemaVersion: 'bayn.jev-entry-target.v7',
+      schemaVersion: options?.strategySchemaVersion ?? 'bayn.jev-entry-target.v7',
       exitPolicy: portfolio.exitPolicy,
+      ...(hasFeatureFlagsOption || portfolio.entryFeatureFlags !== undefined
+        ? { featureFlags: strategyFeatureFlags }
+        : {}),
       evidence: {
         observation: {
           protocol: {
-            schemaVersion: 'bayn.jev-protocol.v47',
+            schemaVersion: options?.protocolSchemaVersion ?? 'bayn.jev-protocol.v47',
             equityPolicyHash: '0'.repeat(64),
           },
           ...(portfolio.xenonHistory === undefined ? {} : { xenonHistory: portfolio.xenonHistory }),
         },
       },
     },
-    ...(padded ? { diagnosticPadding: pad10Mb } : {}),
+    ...(options?.padded ? { diagnosticPadding: pad10Mb } : {}),
   }
 }
 
@@ -61,7 +87,13 @@ describePostgres('single-detoast Jev position decision verification', () => {
   afterAll(() => runtime.dispose())
 
   const withFixture = (
-    padded: boolean,
+    options: {
+      readonly padded?: boolean
+      readonly entryFeatureFlags?: RecordedEntryFeatureFlags
+      readonly documentFeatureFlags?: unknown
+      readonly strategySchemaVersion?: string
+      readonly protocolSchemaVersion?: string
+    },
     run: (
       sql: PgClient.PgClient,
       portfolio: Extract<ReturnType<typeof nativeJevFixture>['portfolio'], { readonly purpose: JevPurpose.Manage }>,
@@ -76,12 +108,22 @@ describePostgres('single-detoast Jev position decision verification', () => {
         const portfolio = {
           ...native.portfolio,
           entryDecisionHash,
+          ...(options.entryFeatureFlags === undefined ? {} : { entryFeatureFlags: options.entryFeatureFlags }),
         }
         const r = portfolio.brokerState.reconciliation
         const fill = portfolio.entryFills[0]
         const intentId = portfolio.entryIntentIds[0]
         if (fill === undefined || intentId === undefined) throw new Error('Expected fill and intent')
-        const baseDocument = makeBaseDocument(portfolio, padded)
+        const baseDocument = makeBaseDocument(portfolio, {
+          ...(options.padded === undefined ? {} : { padded: options.padded }),
+          ...('documentFeatureFlags' in options ? { featureFlags: options.documentFeatureFlags } : {}),
+          ...(options.strategySchemaVersion === undefined
+            ? {}
+            : { strategySchemaVersion: options.strategySchemaVersion }),
+          ...(options.protocolSchemaVersion === undefined
+            ? {}
+            : { protocolSchemaVersion: options.protocolSchemaVersion }),
+        })
         yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`CREATE TEMP TABLE reconciliations (
@@ -179,7 +221,7 @@ describePostgres('single-detoast Jev position decision verification', () => {
     )
 
   test('verifyJevPortfolioSources and makeJevPositionStore().read pass on a 10MB TOASTed decision document', async () => {
-    await withFixture(true, (sql, portfolio) =>
+    await withFixture({ padded: true, entryFeatureFlags: observedOnlyFlags }, (sql, portfolio) =>
       Effect.gen(function* () {
         yield* verifyJevPortfolioSources(sql, cycleId, portfolio)
         const store = yield* makeJevPositionStore
@@ -192,13 +234,119 @@ describePostgres('single-detoast Jev position decision verification', () => {
         expect(readPortfolio.entryIntentIds).toEqual(portfolio.entryIntentIds)
         expect(readPortfolio.entryFills).toEqual(portfolio.entryFills)
         expect(readPortfolio.entryInventoryDebit).toEqual(portfolio.entryInventoryDebit)
+        expect(readPortfolio.entryFeatureFlags).toEqual(observedOnlyFlags)
       }),
     )
   })
 
   test.each([
+    ['observed-only', observedOnlyFlags],
+    ['triple-only', tripleOnlyFlags],
+    ['both-on', bothOnFlags],
+  ] as const)(
+    'makeJevPositionStore().read loads stored %s featureFlags and verifyJevPortfolioSources binds them',
+    async (_label, flags) => {
+      await withFixture(
+        {
+          entryFeatureFlags: flags,
+          protocolSchemaVersion: 'bayn.jev.protocol.v60',
+        },
+        (sql, portfolio) =>
+          Effect.gen(function* () {
+            const store = yield* makeJevPositionStore
+            const readPortfolio = yield* store.read({
+              cycleId,
+              entryDecisionHash,
+              brokerState: portfolio.brokerState,
+            })
+            expect(readPortfolio.entryFeatureFlags).toEqual(flags)
+            expect(Object.isFrozen(readPortfolio.entryFeatureFlags)).toBe(true)
+            yield* verifyJevPortfolioSources(sql, cycleId, readPortfolio)
+
+            // Missing entryFeatureFlags against a DB entry WITH featureFlags must fail closed.
+            const { entryFeatureFlags: _omitted, ...withoutFlags } = readPortfolio
+            const missingResult = yield* Effect.result(verifyJevPortfolioSources(sql, cycleId, withoutFlags))
+            expect(Result.isFailure(missingResult)).toBe(true)
+
+            // Swapped/flipped entryFeatureFlags against a DB entry WITH featureFlags must fail closed.
+            const swappedFlags = formatRecordedEntryFeatureFlags(
+              resolveBaynFeatureFlagsOverride({
+                xenonTripleRisk: !flags.xenonTripleRisk,
+                xenonObservedRanking: !flags.xenonObservedRanking,
+              }),
+            )
+            const swappedResult = yield* Effect.result(
+              verifyJevPortfolioSources(sql, cycleId, { ...readPortfolio, entryFeatureFlags: swappedFlags }),
+            )
+            expect(Result.isFailure(swappedResult)).toBe(true)
+          }),
+      )
+    },
+  )
+
+  test.each([
+    ['legacy v59', 'bayn.jev-entry-target.v7', 'bayn.jev.protocol.v59'],
+    ['v60 flags-off', 'bayn.jev-entry-target.v7', 'bayn.jev.protocol.v60'],
+    ['intraday-alpha', 'bayn.intraday-alpha-target.v4', 'bayn.jev.protocol.v60'],
+    ['repeated-momentum', 'bayn.repeated-momentum-target.v1', 'bayn.jev.protocol.v60'],
+    ['entry-ablation', 'bayn.entry-ablation-target.v1', 'bayn.jev.protocol.v60'],
+  ] as const)(
+    'absent strategyDecision.featureFlags stays undefined for %s and rejects fabricated flags',
+    async (_label, strategySchemaVersion, protocolSchemaVersion) => {
+      await withFixture({ strategySchemaVersion, protocolSchemaVersion }, (sql, portfolio) =>
+        Effect.gen(function* () {
+          const store = yield* makeJevPositionStore
+          const readPortfolio = yield* store.read({
+            cycleId,
+            entryDecisionHash,
+            brokerState: portfolio.brokerState,
+          })
+          expect('entryFeatureFlags' in readPortfolio).toBe(false)
+          expect(readPortfolio.entryFeatureFlags).toBeUndefined()
+          yield* verifyJevPortfolioSources(sql, cycleId, readPortfolio)
+
+          const fabricated = yield* Effect.result(
+            verifyJevPortfolioSources(sql, cycleId, { ...readPortfolio, entryFeatureFlags: observedOnlyFlags }),
+          )
+          expect(Result.isFailure(fabricated)).toBe(true)
+        }),
+      )
+    },
+  )
+
+  test.each([
+    ['jsonb null', null],
+    [
+      'v2 object',
+      { schemaVersion: 'bayn.jev-entry-feature-flags.v2', xenonTripleRisk: true, xenonObservedRanking: false },
+    ],
+    ['malformed v3', { schemaVersion: 'bayn.jev-entry-feature-flags.v3', xenonTripleRisk: true }],
+  ] as const)(
+    'makeJevPositionStore().read and verifyJevPortfolioSources reject tampered DB featureFlags (%s)',
+    async (_label, tamperedFlags) => {
+      await withFixture({ documentFeatureFlags: tamperedFlags }, (sql, portfolio) =>
+        Effect.gen(function* () {
+          const store = yield* makeJevPositionStore
+          const readResult = yield* Effect.result(
+            store.read({
+              cycleId,
+              entryDecisionHash,
+              brokerState: portfolio.brokerState,
+            }),
+          )
+          expect(Result.isFailure(readResult)).toBe(true)
+
+          const verifyResult = yield* Effect.result(verifyJevPortfolioSources(sql, cycleId, portfolio))
+          expect(Result.isFailure(verifyResult)).toBe(true)
+        }),
+      )
+    },
+  )
+
+  test.each([
     'accountId',
     'exitPolicy',
+    'featureFlags',
     'xenonHistory',
     'equityPolicyHash',
     'orderedIntentIds',
@@ -206,62 +354,71 @@ describePostgres('single-detoast Jev position decision verification', () => {
     'intent.decision_hash',
     'intent.authority_generation_hash',
   ] as const)('single-detoast verifyJevPortfolioSources fails closed on tampered %s', async (field) => {
-    await withFixture(false, (sql, portfolio, baseDocument) =>
-      Effect.gen(function* () {
-        // Prove the untampered row verifies before mutating one field so tamper assertions cannot pass vacuously.
-        yield* verifyJevPortfolioSources(sql, cycleId, portfolio)
-        const target = field === 'equityPolicyHash' ? { ...portfolio, xenonOpeningEntryOnly: true as const } : portfolio
-        if (field === 'accountId') {
-          const doc = { ...baseDocument, bindings: { ...baseDocument.bindings, accountId: 'other-account' } }
-          yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
-        } else if (field === 'exitPolicy') {
-          const doc = {
-            ...baseDocument,
-            strategyDecision: { ...baseDocument.strategyDecision, exitPolicy: { plans: {} } },
-          }
-          yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
-        } else if (field === 'xenonHistory') {
-          const doc = {
-            ...baseDocument,
-            strategyDecision: {
-              ...baseDocument.strategyDecision,
-              evidence: {
-                observation: {
-                  ...baseDocument.strategyDecision.evidence.observation,
-                  xenonHistory: { version: 'tampered' },
+    await withFixture(
+      field === 'featureFlags' ? { entryFeatureFlags: observedOnlyFlags } : {},
+      (sql, portfolio, baseDocument) =>
+        Effect.gen(function* () {
+          // Prove the untampered row verifies before mutating one field so tamper assertions cannot pass vacuously.
+          yield* verifyJevPortfolioSources(sql, cycleId, portfolio)
+          const target =
+            field === 'equityPolicyHash' ? { ...portfolio, xenonOpeningEntryOnly: true as const } : portfolio
+          if (field === 'accountId') {
+            const doc = { ...baseDocument, bindings: { ...baseDocument.bindings, accountId: 'other-account' } }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'exitPolicy') {
+            const doc = {
+              ...baseDocument,
+              strategyDecision: { ...baseDocument.strategyDecision, exitPolicy: { plans: {} } },
+            }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'featureFlags') {
+            const doc = {
+              ...baseDocument,
+              strategyDecision: { ...baseDocument.strategyDecision, featureFlags: tripleOnlyFlags },
+            }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'xenonHistory') {
+            const doc = {
+              ...baseDocument,
+              strategyDecision: {
+                ...baseDocument.strategyDecision,
+                evidence: {
+                  observation: {
+                    ...baseDocument.strategyDecision.evidence.observation,
+                    xenonHistory: { version: 'tampered' },
+                  },
                 },
               },
-            },
-          }
-          yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
-        } else if (field === 'equityPolicyHash') {
-          const doc = {
-            ...baseDocument,
-            strategyDecision: {
-              ...baseDocument.strategyDecision,
-              evidence: {
-                observation: {
-                  ...baseDocument.strategyDecision.evidence.observation,
-                  protocol: { schemaVersion: 'bayn.jev-protocol.v59', equityPolicyHash: '1'.repeat(64) },
+            }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'equityPolicyHash') {
+            const doc = {
+              ...baseDocument,
+              strategyDecision: {
+                ...baseDocument.strategyDecision,
+                evidence: {
+                  observation: {
+                    ...baseDocument.strategyDecision.evidence.observation,
+                    protocol: { schemaVersion: 'bayn.jev-protocol.v59', equityPolicyHash: '1'.repeat(64) },
+                  },
                 },
               },
-            },
+            }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'orderedIntentIds') {
+            const doc = { ...baseDocument, orderedIntentIds: ['f'.repeat(64)] }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'createdAt') {
+            const doc = { ...baseDocument, createdAt: '2026-09-04T16:05:00.000Z' }
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
+          } else if (field === 'intent.decision_hash') {
+            yield* sql`UPDATE intents SET decision_hash = ${'f'.repeat(64)}`
+          } else if (field === 'intent.authority_generation_hash') {
+            yield* sql`UPDATE intents SET authority_generation_hash = ${'f'.repeat(64)}`
           }
-          yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
-        } else if (field === 'orderedIntentIds') {
-          const doc = { ...baseDocument, orderedIntentIds: ['f'.repeat(64)] }
-          yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
-        } else if (field === 'createdAt') {
-          const doc = { ...baseDocument, createdAt: '2026-09-04T16:05:00.000Z' }
-          yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(doc)}::jsonb`
-        } else if (field === 'intent.decision_hash') {
-          yield* sql`UPDATE intents SET decision_hash = ${'f'.repeat(64)}`
-        } else if (field === 'intent.authority_generation_hash') {
-          yield* sql`UPDATE intents SET authority_generation_hash = ${'f'.repeat(64)}`
-        }
-        const checked = yield* Effect.result(verifyJevPortfolioSources(sql, cycleId, target))
-        expect(Result.isFailure(checked), field).toBe(true)
-      }),
+          const checked = yield* Effect.result(verifyJevPortfolioSources(sql, cycleId, target))
+          expect(Result.isFailure(checked), field).toBe(true)
+        }),
     )
   })
 })

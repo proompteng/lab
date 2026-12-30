@@ -62,10 +62,11 @@ test('checks the assigned guest on demand and drafts a redacted report without s
   await expect(settings).toBeVisible()
   expect(reads).toHaveLength(0)
   await exactButton(settings, 'Versions').click()
-  await expect(settings.getByText('Guest image differs')).toBeVisible()
+  await expect(settings.getByText('New workspaces use a different version')).toBeVisible()
   expect(reads).toEqual([{ action: 'workspace-versions', agentId: readyAgent.id, workspaceUid: readyAgent.uid }])
-  await expect(settings.getByText(/Wait for active work/)).toBeVisible()
-  await expect(settings.getByText(/unsent chat draft/)).toBeVisible()
+  await expect(settings.getByText('Before restarting')).toHaveCount(0)
+  await expect(settings.getByText(/A task is running/)).toBeVisible()
+  await expect(settings.getByText(/Unsent chat draft/)).toBeVisible()
   const violations = await new AxeBuilder({ page })
     .include('[aria-label="Workspace versions"]')
     .withTags(['wcag2a', 'wcag2aa'])
@@ -75,7 +76,7 @@ test('checks the assigned guest on demand and drafts a redacted report without s
   await expect(settings).toBeHidden()
   await expect(draft).toBeFocused()
   const text = await draft.inputValue()
-  expect(text).toMatch(/^Keep this thought\nInvestigate/)
+  expect(text).toMatch(/^Keep this thought\nCheck these Tengri versions/)
   expect(text).toContain(revision)
   expect(text).toContain(image)
   expect(text).toContain(digest)
@@ -98,15 +99,15 @@ test('rechecks the release after a rollout and removes stale results after a fai
   const search = settings.getByRole('searchbox')
   await search.fill('controller')
   await search.press('Enter')
-  await expect(settings.getByText(/server and controller differ/)).toBeVisible()
+  await expect(settings.getByText(/server may be updating/)).toBeVisible()
   await expect(settings.getByText(/reload this tab/)).toBeVisible()
   await exactButton(settings, 'Check again').click()
-  await expect(settings.getByText(/Couldn’t read workspace versions/)).toBeVisible()
+  await expect(settings.getByText(/Couldn’t check versions/)).toBeVisible()
   await expect(settings).not.toContainText('private details')
   await expect(settings.getByRole('table')).toHaveCount(0)
   await expect(exactButton(settings, 'Draft in chat')).toHaveCount(0)
   await exactButton(settings, 'Retry').click()
-  await expect(settings.getByText('Assigned guest', { exact: true })).toBeVisible()
+  await expect(settings.getByText('Assigned version', { exact: true })).toBeVisible()
   await expect(settings.getByText('Versions match')).toHaveCount(0)
   await exactButton(settings, 'Check again').click()
   await expect(settings.getByText('Versions match')).toBeVisible()
@@ -132,6 +133,10 @@ test('bounds stalled reads and cancels an in-flight version check on close', asy
     await draft.press('Control+,')
     await exactButton(settings, 'Versions').click()
     await first.started
+    const recheck = exactButton(settings, 'Check again')
+    await expect(recheck).toBeDisabled()
+    await recheck.evaluate((button: HTMLButtonElement) => button.click())
+    expect(count).toBe(1)
     const timeout = cancelled()
     await page.clock.fastForward(8500)
     await expect(settings.getByText(/version check timed out/)).toBeVisible()
@@ -148,6 +153,33 @@ test('bounds stalled reads and cancels an in-flight version check on close', asy
   }
 })
 
+test.describe('compact version details', () => {
+  test.use({ locale: 'ar-EG', viewport: { width: 320, height: 708 } })
+  test('keeps the time readable and actions reachable with missing build IDs', async ({ page }) => {
+    const { settings, draft } = await desktop(page)
+    await routeTengriAction(page, 'workspace-versions', (_, route) =>
+      replyWithResult(route, {
+        desktopRevision: null,
+        controllerRevision: null,
+        assignedGuestSha256: null,
+        defaultGuestSha256: null,
+        guestReady: null,
+        activeRunPin: null,
+      }),
+    )
+    await draft.press('Control+,')
+    await exactButton(settings, 'Versions').click()
+    await expect(settings.getByText('Some versions are unavailable')).toBeVisible()
+    await expect(settings.locator('time')).toHaveText(/[0-9]{1,2}:[0-9]{2}/)
+    await expect(settings.getByRole('cell', { name: 'Unknown' })).toHaveCount(5)
+    await expect(settings.getByText('Verified')).toHaveCount(0)
+    const panel = settings.getByRole('region', { name: 'Workspace versions' })
+    expect(await panel.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0)
+    await exactButton(settings, 'Draft in chat').click()
+    await expect(draft).toHaveValue(/Assigned guest  unknown/)
+  })
+})
+
 test('compact settings expose all sections and a selectable report if clipboard access fails', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 })
   await page.addInitScript(() => {
@@ -160,7 +192,7 @@ test('compact settings expose all sections and a selectable report if clipboard 
   const versions = exactButton(settings, 'Versions')
   await expect(versions).toBeInViewport({ ratio: 1 })
   await versions.click()
-  await expect(settings.getByText('Save your Markdown page.')).toBeVisible()
+  await expect(settings.getByText('Unsaved Markdown page.')).toBeVisible()
   const table = settings.getByRole('table')
   expect(await table.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await exactButton(settings, 'Copy report').click()
@@ -255,14 +287,16 @@ test('checks a saved chat only after a new session restores it on the planned gu
     return settings
   }
   const settings = await open()
-  const save = exactButton(settings, 'Save recovery check')
+  const save = exactButton(settings, 'Save check')
   const refresh = exactButton(settings, 'Check again')
-  const passed = settings.getByText('Recovery check passed', { exact: false })
+  const passed = settings.getByText('Verified', { exact: false })
+  await settings.getByText('Chat recovery', { exact: true }).click()
   await expect(save).toBeDisabled()
   check.activeRunPin = false
   await refresh.click()
+  await settings.getByText('Chat recovery', { exact: true }).click()
   await save.click()
-  await expect(settings.getByText(/Still on the previous guest/)).toBeVisible()
+  await expect(settings.getByText(/Waiting for the workspace update/)).toBeVisible()
   const read = () =>
     page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('tengri-recovery-v1:')))
   const stored = await read()
@@ -273,36 +307,36 @@ test('checks a saved chat only after a new session restores it on the planned gu
   // cannot stand in for a fresh chat read after a cold boot.
   check.assignedGuestSha256 = digest
   await refresh.click()
-  await expect(settings.getByText(/original session is still open/)).toBeVisible()
+  await expect(settings.getByText(/Save your work and reload this tab/)).toBeVisible()
   check.runtimeEpoch = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
   await refresh.click()
-  await expect(settings.getByText(/Open the same saved conversation/)).toBeVisible()
+  await expect(settings.getByText(/Reopen the saved chat/)).toBeVisible()
   await expect(passed).toHaveCount(0)
   mock.setAgent({ ...readyAgent, runtimeEpoch: check.runtimeEpoch })
   // Waking the same retained guest can also change the runtime epoch.
   check.assignedGuestSha256 = 'd'.repeat(64)
   await open()
-  await expect(settings.getByText(/Still on the previous guest/)).toBeVisible()
+  await expect(settings.getByText(/Waiting for the workspace update/)).toBeVisible()
   await expect(passed).toHaveCount(0)
   check.assignedGuestSha256 = digest
   options.resumeThreadRawJson = history(later)
   await open()
-  await expect(settings.getByText(/Open the same saved conversation/)).toBeVisible()
+  await expect(settings.getByText(/Reopen the saved chat/)).toBeVisible()
   await expect(passed).toHaveCount(0)
   options.resumeThreadRawJson = history(original, later)
   check.homeBindingSha256 = 'f'.repeat(64)
   await open()
-  await expect(settings.getByText(/home volume changed/)).toBeVisible()
-  await expect(settings.getByText('Recovery unconfirmed')).toBeVisible()
+  await expect(settings.getByText(/Storage changed/)).toBeVisible()
+  await expect(settings.getByText(/Pause work and contact your administrator/)).toBeVisible()
   await expect(passed).toHaveCount(0)
   check.homeBindingSha256 = ''
   await refresh.click()
-  await expect(settings.getByText(/confirm the guest and its home/)).toBeVisible()
+  await expect(settings.getByText(/Waiting for workspace and storage details/)).toBeVisible()
   await expect(passed).toHaveCount(0)
   check.homeBindingSha256 = 'e'.repeat(64)
   check.defaultGuestSha256 = 'c'.repeat(64)
   await refresh.click()
-  await expect(settings.getByText(/release target changed/)).toBeVisible()
+  await expect(settings.getByText(/planned update changed/)).toBeVisible()
   check.defaultGuestSha256 = digest
   await refresh.click()
   await expect(passed).toBeVisible()
@@ -326,8 +360,15 @@ test('unavailable storage and an empty chat cannot produce a recovery record', a
   )
   await exactButton(win, 'Tengri settings').click()
   await exactButton(settings, 'Versions').click()
-  await expect(exactButton(settings, 'Save recovery check')).toBeDisabled()
-  await expect(settings.getByText(/Reopen a conversation/)).toBeVisible()
+  await expect(settings.getByText('New workspaces use a different version')).toBeVisible()
+  await expect(settings.getByText('Before restarting')).toHaveCount(0)
+  await expect(settings.getByText(/Compare this workspace|Reports include build IDs|Sleep and wake/)).toHaveCount(0)
+  await expect(settings.getByText('Open a saved chat first.')).toBeHidden()
+  const disclosure = settings.getByText('Chat recovery', { exact: true })
+  await disclosure.focus()
+  await page.keyboard.press('Enter')
+  await expect(exactButton(settings, 'Save check')).toBeDisabled()
+  await expect(settings.getByText(/Open a saved chat first/)).toBeVisible()
   await page.evaluate(() => {
     Object.defineProperty(window, 'localStorage', {
       get() {
@@ -336,6 +377,6 @@ test('unavailable storage and an empty chat cannot produce a recovery record', a
     })
   })
   await exactButton(settings, 'Check again').click()
-  await expect(settings.getByText(/could not access the recovery check/)).toBeVisible()
-  await expect(exactButton(settings, 'Save recovery check')).toHaveCount(0)
+  await expect(settings.getByText(/Browser storage is unavailable/)).toBeVisible()
+  await expect(exactButton(settings, 'Save check')).toHaveCount(0)
 })

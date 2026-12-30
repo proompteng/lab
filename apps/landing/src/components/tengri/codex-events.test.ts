@@ -660,6 +660,23 @@ describe('Codex event replay', () => {
     expect(codexEventShouldRender(approval, 'thread-2', restoredItemIds)).toBe(false)
   })
 
+  test('keeps late tool activity out of a new draft while allowing runtime notices', () => {
+    for (const kind of ['tool-call', 'tool-output', 'file-diff'] as const) {
+      const activity = makeEvent({ kind })
+      expect(codexEventMatchesThread(activity, event.threadId)).toBe(true)
+      expect(codexEventMatchesThread(activity, 'other')).toBe(false)
+      expect(codexEventMatchesThread(activity, '')).toBe(false)
+      expect(codexEventMatchesThread({ ...activity, threadId: '', turnId: '' }, '')).toBe(false)
+    }
+    const start = makeEvent({ threadId: '', kind: 'thread-state', method: 'turn/started' })
+    expect(codexEventMatchesThread(start, '')).toBe(false)
+    const notice = makeEvent({ threadId: '', turnId: '', itemId: '', method: 'error', kind: 'error' })
+    expect(codexEventShouldRender(notice, '', new Set(), 0)).toBe(true)
+    for (const kind of ['thread-state', 'unknown'] as const) {
+      expect(codexEventShouldRender(makeEvent({ kind }), event.threadId, new Set(), 0)).toBe(false)
+    }
+  })
+
   test('keeps usage and developer deprecation notices out of the conversation during streaming and replay', () => {
     const tokenUsage = makeEvent({ kind: 'usage', method: 'thread/tokenUsage/updated', itemId: '' })
     const rateLimits = { ...tokenUsage, method: 'account/rateLimits/updated' }

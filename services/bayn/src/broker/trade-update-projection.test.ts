@@ -471,6 +471,50 @@ describe('broker trade-update projection', () => {
       { event_id: 'malformed' },
     ])
       expect(Result.isFailure(decode(cancel({}, data)))).toBe(true)
+
+    // SHORT equity bracket take-profit cancel with execution_id (buy / buy_to_close or omitted position_intent).
+    expect(Result.getOrThrow(decode(cancel({ side: 'buy', position_intent: 'buy_to_close' })))).toMatchObject({
+      brokerEvent: 'canceled',
+      bracketCancel: { groupId: childOrder.group_id, canceledAt, executionId },
+      order: { brokerOrderId: orderId, side: 'BUY', filledQuantityAtoms: '0', canceledAt },
+    })
+    expect(Result.getOrThrow(decode(cancel({ side: 'buy' })))).toMatchObject({
+      brokerEvent: 'canceled',
+      bracketCancel: { groupId: childOrder.group_id, canceledAt, executionId },
+      order: { brokerOrderId: orderId, side: 'BUY', filledQuantityAtoms: '0', canceledAt },
+    })
+    // SHORT equity bracket stop_loss cancel without execution_id.
+    expect(
+      Result.getOrThrow(
+        decodeFillFreeCancelTradeUpdate(
+          JSON.stringify(
+            childNotification(
+              'canceled',
+              {
+                side: 'buy',
+                position_intent: 'buy_to_close',
+                group_role: 'stop_loss',
+                canceled_at: canceledAt,
+                updated_at: '2026-11-11T17:37:18.786935789Z',
+              },
+              { event_id: '01JEEBQG3S45A1F64HHFTYWVNG', at: '2026-11-11T17:37:18.787009Z' },
+            ),
+          ),
+          accountId,
+        ),
+      ),
+    ).toMatchObject({
+      brokerEvent: 'canceled',
+      order: { brokerOrderId: orderId, side: 'BUY', orderType: 'STOP_LIMIT', filledQuantityAtoms: '0', canceledAt },
+    })
+    // Mismatched side / position_intent pairs must still fail closed.
+    for (const bad of [
+      { side: 'buy', position_intent: 'sell_to_close' },
+      { side: 'buy', position_intent: 'buy_to_open' },
+      { side: 'sell', position_intent: 'buy_to_close' },
+    ]) {
+      expect(Result.isFailure(decode(cancel(bad)))).toBe(true)
+    }
   })
 
   test('decodeFillFreeCancelTradeUpdate accepts only fill-free canceled/pending_cancel updates for the bound account', () => {

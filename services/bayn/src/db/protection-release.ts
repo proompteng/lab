@@ -421,6 +421,32 @@ const verifyPostReconciliationCancelEvents = (
       pendingOrderEventIds.add(row.eventId)
     }
 
+    const [fillViolation] = yield* sql`
+      SELECT 1 AS hit
+      FROM broker_events e
+      JOIN fills f ON f.event_id = e.event_id AND f.account_id = e.account_id
+      LEFT JOIN accounting_receipts r ON r.broker_event_id = f.event_id AND r.intent_id = f.intent_id
+      WHERE e.account_id = ${command.accountId}
+        AND e.observed_at >= ${state.reconciliation.reconciledAt}::timestamptz
+        AND (
+          e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
+          OR e.occurred_at > ${state.reconciliation.reconciledAt}::timestamptz
+          OR r.recorded_at IS NULL
+          OR r.recorded_at > ${command.requestedAt}::timestamptz
+          ${
+            input.readback === undefined
+              ? sql``
+              : sql`
+                OR e.occurred_at > ${input.readback.checkedAt}::timestamptz
+                OR e.observed_at > ${input.readback.checkedAt}::timestamptz
+                OR e.occurred_at > ${input.readback.root.evidence.observedAt}::timestamptz
+              `
+          }
+        )
+      LIMIT 1
+    `
+    if (fillViolation !== undefined) return brokerEvent('broker-fill')
+
     const notificationRows = yield* sql`
       SELECT s.event_kind AS "eventKind",
              s.notification::text AS notification,
@@ -554,14 +580,117 @@ const verifyPostReconciliationCancelEvents = (
     return Result.succeed(allowedLegs.every((leg) => canceledLegIds.has(leg.brokerOrderId)))
   })
 
+const PendingProtectionCycleRows = Schema.Array(Schema.Struct({ cycleId: Sha256Schema }))
+
+/** Return the active cycle waiting on an acknowledged, unproved cancel on the latest EXACT reconciliation. */
+export const readPendingProtectionReleaseCycleId = (accountId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const [row] = yield* sql`
+      WITH latest_reconciliation AS (
+        SELECT reconciliation_id
+        FROM reconciliations
+        WHERE account_id = ${accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+        LIMIT 1
+      ), latest_cancel AS (
+        SELECT c.intent_id, c.account_id, c.broker_order_id, c.requested_at, c.exit_target, i.cycle_id
+        FROM native_protection_cancel_commands c
+        JOIN intents i USING (intent_id, account_id)
+        JOIN autonomous_cycles ac ON ac.cycle_id = i.cycle_id AND ac.account_id = i.account_id AND ac.state = 'ACTIVE'
+        WHERE c.account_id = ${accountId} AND NOT c.reanchor
+        ORDER BY c.requested_at DESC, c.intent_id, c.broker_order_id
+        LIMIT 1
+      )
+      SELECT lc.cycle_id AS "cycleId"
+      FROM latest_cancel lc
+      JOIN native_protection_cancel_receipts r
+        USING (intent_id, account_id, broker_order_id, requested_at)
+      JOIN latest_reconciliation lr
+        ON lr.reconciliation_id = lc.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,reconciliationId}'
+      JOIN reconciliations e
+        ON e.account_id = lc.account_id
+        AND e.status = 'EXACT'
+        AND e.reconciliation_id = lr.reconciliation_id
+        AND e.content_hash = lc.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,contentHash}'
+      WHERE lc.exit_target IS NOT NULL
+        AND lc.requested_at < (lc.exit_target ->> 'commitDeadlineAt')::timestamptz
+        AND NOT EXISTS (
+          SELECT 1 FROM protection_release_proofs p
+          WHERE p.intent_id = lc.intent_id
+            AND p.broker_order_id = lc.broker_order_id
+            AND p.requested_at = lc.requested_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM autonomous_cycle_paper_closures closure
+          WHERE closure.cycle_id = lc.cycle_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_events be
+          WHERE be.account_id = lc.account_id
+            AND be.observed_at >= e.reconciled_at
+            AND (
+              (be.event_kind <> 'ORDER' AND (be.observed_at > e.reconciled_at OR be.occurred_at > e.reconciled_at))
+              OR EXISTS (
+                SELECT 1 FROM fills f
+                LEFT JOIN accounting_receipts ar ON ar.broker_event_id = f.event_id AND ar.intent_id = f.intent_id
+                WHERE f.event_id = be.event_id
+                  AND f.account_id = be.account_id
+                  AND (
+                    be.observed_at > e.reconciled_at
+                    OR be.occurred_at > e.reconciled_at
+                    OR ar.recorded_at IS NULL
+                    OR ar.recorded_at > lc.requested_at
+                  )
+              )
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_activity_events bae
+          WHERE bae.account_id = lc.account_id
+            AND bae.recorded_at > e.reconciled_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM mutation_events me
+          JOIN intents mi USING (intent_id)
+          WHERE mi.account_id = lc.account_id
+            AND me.occurred_at >= e.reconciled_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_source_events bse
+          LEFT JOIN broker_source_event_projections bsep USING (account_id, event_id)
+          WHERE bse.account_id = lc.account_id
+            AND bse.recorded_at >= e.reconciled_at
+            AND (
+              bse.event_kind <> 'TradeUpdate'
+              OR bsep.fill_event_id IS NOT NULL
+              OR (bsep.outcome IS NOT NULL AND bsep.outcome <> 'PROJECTED')
+              OR (
+                bsep.outcome IS NULL
+                AND COALESCE(bse.notification ->> 'frameJson', '') !~ '"event"[[:space:]]*:[[:space:]]*"(canceled|pending_cancel)"'
+              )
+            )
+        )
+    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PendingProtectionCycleRows, strictParseOptions)))
+    return row?.cycleId
+  })
+
 /** Read the latest accepted cancellation and the signed fill basis that was already posted at that command. */
 export const readProtectionReleaseBasis = (
   accountId: string,
   cycleId: string,
-  probe?: { readonly coalescingDelayMs: number; readonly maximumReadMs: number; readonly maximumAgeMs: number },
+  probe?: {
+    readonly coalescingDelayMs: number
+    readonly maximumReadMs: number
+    readonly maximumAgeMs: number
+    readonly onRejection?: (reason: string) => void
+  },
 ) =>
   Effect.gen(function* () {
-    const reject = (reason: string) => rejectProtectionProbe(reason, probe !== undefined)
+    const reject = (reason: string) => {
+      probe?.onRejection?.(reason)
+      return rejectProtectionProbe(reason, probe !== undefined)
+    }
     const sql = yield* PgClient.PgClient
     const [latch] = yield* sql`
       WITH latest AS (
@@ -704,18 +833,44 @@ export const readProtectionReleaseBasis = (
 
 type RetainedReleaseBasis = NonNullable<Effect.Success<ReturnType<typeof readProtectionReleaseBasis>>>
 
-export const readProtectionReleaseReference = (accountId: string, cycleId: string, claimId: string) =>
+/** Recover an already-committed release proof bound to this exact account and single-use read claim. */
+export const readProtectionReleaseReferenceByClaim = (accountId: string, claimId: string) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const [reference] = yield* sql`
-      SELECT proof_id AS "proofId", i.cycle_id AS "cycleId", evidence #>> '{readback,checkedAt}' AS "checkedAt"
-      FROM protection_release_proofs p JOIN intents i USING (intent_id)
-      WHERE i.account_id = ${accountId} AND i.cycle_id = ${cycleId} AND p.read_claim_id = ${claimId}
+      SELECT p.proof_id AS "proofId", i.cycle_id AS "cycleId", p.evidence #>> '{readback,checkedAt}' AS "checkedAt"
+      FROM protection_release_proofs p
+      JOIN protection_release_read_claims rc
+        ON rc.claim_id = p.read_claim_id
+        AND rc.intent_id = p.intent_id
+        AND rc.broker_order_id = p.broker_order_id
+        AND rc.requested_at = p.requested_at
+      JOIN native_protection_cancel_commands c
+        ON c.intent_id = p.intent_id
+        AND c.account_id = ${accountId}
+        AND c.broker_order_id = p.broker_order_id
+        AND c.requested_at = p.requested_at
+      JOIN intents i
+        ON i.intent_id = p.intent_id
+        AND i.account_id = c.account_id
+      JOIN autonomous_cycles ac
+        ON ac.cycle_id = i.cycle_id
+        AND ac.account_id = i.account_id
+      WHERE p.read_claim_id = ${claimId}
+        AND NOT c.reanchor
+        AND c.exit_target IS NOT NULL
+        AND p.evidence->>'cycleId' = i.cycle_id
+        AND p.evidence #>> '{readback,command,accountId}' = ${accountId}
     `.pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(ProtectionReleaseReferenceSchema), strictParseOptions)),
     )
     return reference
   })
+
+export const readProtectionReleaseReference = (accountId: string, cycleId: string, claimId: string) =>
+  readProtectionReleaseReferenceByClaim(accountId, claimId).pipe(
+    Effect.map((reference) => (reference?.cycleId === cycleId ? reference : undefined)),
+  )
 
 const withProtectionWriter = <A, E, R>(work: Effect.Effect<A, E, R>) =>
   Effect.flatMap(WriterFence, (fence) => protectionWrite(fence, work))

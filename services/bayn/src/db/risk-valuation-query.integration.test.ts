@@ -40,7 +40,7 @@ import { v60EquityPolicyHash } from '../jev/protocol-schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { postedOpeningCashFees } from './fee-posting'
 import { readFinalExecutionRiskContext } from './reconciliation/risk-context'
-import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query'
+import { firstSessionEquityQuery, peakEquityQuery, sessionDrawdownQuery } from './risk-valuation-query'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const Plan = Schema.Struct({
@@ -148,6 +148,16 @@ describePostgres('native risk valuation index coverage', () => {
             yield* riskValuationIndexes.pipe(Effect.provideService(SqlClient.SqlClient, sql))
             yield* sql`ANALYZE valuations`
             for (const query of [opening, peak]) expect(yield* explain(query)).toBeLessThan(32)
+            const session = sessionDrawdownQuery(sql, 'fixture-account', observedAt)
+            expect(yield* explain(session)).toBeLessThan(32)
+            // No prior-session, future or foreign marks. The two opening marks have
+            // identical instants and the lower mark sorts before the higher one.
+            expect(yield* session).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '700', maxDrawdownBpsFloor: 0 } },
+            ])
+            expect(yield* sessionDrawdownQuery(sql, 'missing-account', observedAt)).toEqual([
+              { session_drawdown: null },
+            ])
             expect(yield* opening).toEqual([{ equity_micros: '200' }])
             yield* sql`CREATE TEMP TABLE accounting_transactions (
               account_id text NOT NULL, occurred_at timestamptz NOT NULL, notional_micros numeric NOT NULL
@@ -213,6 +223,12 @@ describePostgres('native risk valuation index coverage', () => {
               ('fall-open', 'dst-account', '2026-11-01T04:00Z', 600),
               ('fall-next', 'dst-account', '2026-11-02T05:00Z', 800)`
             const first = { date: '2026-03-08', dayStartEquityMicros: '550' }
+            expect(yield* sessionDrawdownQuery(sql, 'dst-account', '2026-03-09T03:59:59Z', first)).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '550', maxDrawdownBpsFloor: 2727 } },
+            ])
+            expect(yield* sessionDrawdownQuery(sql, 'dst-account', '2026-03-09T04:00Z', first)).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '500', maxDrawdownBpsFloor: 0 } },
+            ])
             const anchor = (at: string, amount = first.dayStartEquityMicros) =>
               firstSessionEquityQuery(sql, 'dst-account', at, { ...first, dayStartEquityMicros: amount })
             expect(yield* anchor('2026-03-09T03:59:59Z')).toEqual([{ equity_micros: '550' }])
@@ -224,6 +240,55 @@ describePostgres('native risk valuation index coverage', () => {
             ])
             expect(yield* firstSessionEquityQuery(sql, 'dst-account', '2026-11-02T04:59:59Z')).toEqual([
               { equity_micros: '600' },
+            ])
+          }),
+        )
+      }),
+    )
+  })
+
+  test('retains the worst observed drawdown without rounding, using no later peak or cross-session history', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE valuations (
+          valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
+          equity_micros numeric NOT NULL
+        ) ON COMMIT DROP`
+            yield* sql`INSERT INTO valuations VALUES
+          ('prior', 'paper', '2026-12-29T04:59Z', 999999999999),
+          ('open', 'paper', '2026-12-29T14:30Z', 100000000000),
+          ('near', 'paper', '2026-12-29T14:31Z', 96000000001),
+          ('line', 'paper', '2026-12-29T14:32Z', 96000000000),
+          ('recovery', 'paper', '2026-12-29T14:33Z', 108000000000),
+          ('loss', 'paper', '2026-12-29T15:01Z', 0),
+          ('next', 'paper', '2026-12-30T05:00Z', 94000000000)`
+            const read = (at: string) => sessionDrawdownQuery(sql, 'paper', at)
+            expect(yield* read('2026-12-29T14:31Z')).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '100000000000', maxDrawdownBpsFloor: 399 } },
+            ])
+            expect(yield* read('2026-12-29T14:33Z')).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '108000000000', maxDrawdownBpsFloor: 400 } },
+            ])
+            expect(yield* read('2026-12-30T04:59Z')).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '108000000000', maxDrawdownBpsFloor: 10_000 } },
+            ])
+            expect(yield* read('2026-12-30T05:00Z')).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '94000000000', maxDrawdownBpsFloor: 0 } },
+            ])
+            // First mark after open on a fresh account session establishes a 0bp anchor.
+            yield* sql`INSERT INTO valuations VALUES ('first-open', 'fresh', '2026-12-30T14:30Z', 100000000000)`
+            // Missing evidence before the first mark returns null (fails closed as EntryProtectionUnverified).
+            expect(yield* sessionDrawdownQuery(sql, 'fresh', '2026-12-30T05:00:01Z')).toEqual([
+              { session_drawdown: null },
+            ])
+            expect(yield* sessionDrawdownQuery(sql, 'fresh', '2026-12-30T14:29:59Z')).toEqual([
+              { session_drawdown: null },
+            ])
+            expect(yield* sessionDrawdownQuery(sql, 'fresh', '2026-12-30T14:30:00Z')).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '100000000000', maxDrawdownBpsFloor: 0 } },
             ])
           }),
         )
@@ -247,10 +312,15 @@ describePostgres('native risk valuation index coverage', () => {
             yield* sql`CREATE TEMP TABLE intents (
               intent_id text PRIMARY KEY,
               account_id text NOT NULL,
+              symbol text NOT NULL DEFAULT 'NVDA',
               cycle_id text NOT NULL,
               authority_generation_hash text NOT NULL,
               decision_hash text NOT NULL,
               policy_hash text NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE mutation_events (
+              intent_id text NOT NULL, occurred_at timestamptz NOT NULL,
+              event_type text NOT NULL, denial_reason text
             ) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE autonomous_cycles (
               cycle_id text PRIMARY KEY,
@@ -278,7 +348,9 @@ describePostgres('native risk valuation index coverage', () => {
             const v8PolicyHash = Result.getOrThrow(canonicalHashV1Result(v8Policy))
 
             yield* sql`INSERT INTO valuations VALUES ('v1', ${accountId}, ${observedAt}::timestamptz, 100000000000)`
-            yield* sql`INSERT INTO intents VALUES (
+            yield* sql`INSERT INTO intents (
+              intent_id, account_id, cycle_id, authority_generation_hash, decision_hash, policy_hash
+            ) VALUES (
               ${intentId}, ${accountId}, ${cycleId}, ${authorityGenerationHash}, ${strategyDecisionHash}, ${v8PolicyHash}
             )`
             yield* sql`INSERT INTO autonomous_cycles VALUES (${cycleId}, ${accountId}, ${cycleDecisionHash})`
@@ -287,6 +359,10 @@ describePostgres('native risk valuation index coverage', () => {
               mode: string
               dispatchable: boolean
               orderedIntentIds: string[]
+              deltaRisk: {
+                evaluation: { decision: { intentId: string; outcome: string } }
+                facts: { state: { referencePriceMicros: string } }
+              }[]
               bindings: {
                 accountId: string
                 authorityGenerationHash: string
@@ -299,12 +375,16 @@ describePostgres('native risk valuation index coverage', () => {
               strategyDecision: {
                 schemaVersion: string
                 featureFlags?: Record<string, unknown>
+                exitPolicy?: {
+                  plans: Record<string, { levels: { source: { tag: string } } }>
+                }
                 evidence: {
                   observation: {
                     protocol: {
                       schemaVersion: string
                       equityPolicyHash: string
                     }
+                    xenonFilledSymbols?: string[]
                   }
                 }
               }
@@ -314,6 +394,12 @@ describePostgres('native risk valuation index coverage', () => {
               mode: 'PAPER',
               dispatchable: true,
               orderedIntentIds: [intentId],
+              deltaRisk: [
+                {
+                  evaluation: { decision: { intentId, outcome: RiskOutcome.Approved } },
+                  facts: { state: { referencePriceMicros: '100000000' } },
+                },
+              ],
               bindings: {
                 accountId,
                 authorityGenerationHash,
@@ -359,7 +445,9 @@ describePostgres('native risk valuation index coverage', () => {
               dayStartEquityMicros: '100000000000',
               peakEquityMicros: '100000000000',
               dailyTradedNotionalMicros: '0',
+              sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
               committedXenonTripleRisk: true,
+              committedEntryReferencePriceMicros: '100000000',
             })
 
             // Valid committed v3 (2-field) ON decision with observedRanking=true also returns true.
@@ -372,8 +460,27 @@ describePostgres('native risk valuation index coverage', () => {
               dayStartEquityMicros: '100000000000',
               peakEquityMicros: '100000000000',
               dailyTradedNotionalMicros: '0',
+              sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
               committedXenonTripleRisk: true,
+              committedEntryReferencePriceMicros: '100000000',
             })
+
+            // A discounted sell limit does not erase the approved bid, including at 1x.
+            const secondLeg = validDocument()
+            delete secondLeg.strategyDecision.featureFlags
+            secondLeg.orderedIntentIds.unshift('9'.repeat(64))
+            secondLeg.deltaRisk.unshift({
+              evaluation: { decision: { intentId: '9'.repeat(64), outcome: RiskOutcome.Approved } },
+              facts: { state: { referencePriceMicros: '50000000' } },
+            })
+            yield* setDocument(secondLeg)
+            expect(yield* readFlag()).toMatchObject({
+              committedXenonTripleRisk: false,
+              committedEntryReferencePriceMicros: '100000000',
+            })
+            secondLeg.deltaRisk.reverse()
+            yield* setDocument(secondLeg)
+            expect((yield* readFlag()).committedEntryReferencePriceMicros).toBeUndefined()
 
             // Omitting intentId omits committedXenonTripleRisk entirely.
             expect(yield* readFinalExecutionRiskContext(sql, accountId, observedAt, undefined, undefined)).toEqual({
@@ -382,11 +489,62 @@ describePostgres('native risk valuation index coverage', () => {
               dailyTradedNotionalMicros: '0',
             })
 
+            // Extract committedF1HedgeHeldDirSymbols only for F1_MEGA_HEDGE with non-empty xenonFilledSymbols.
+            const f1HedgeDoc = validDocument()
+            f1HedgeDoc.strategyDecision.exitPolicy = {
+              plans: {
+                AAPL: { levels: { source: { tag: 'F1_MEGA_HEDGE' } } },
+              },
+            }
+            f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = ['NVDA', 'AMD']
+            yield* sql`UPDATE intents SET symbol = 'AAPL' WHERE intent_id = ${intentId}`
+            yield* setDocument(f1HedgeDoc)
+            expect(yield* readFlag()).toEqual({
+              dayStartEquityMicros: '100000000000',
+              peakEquityMicros: '100000000000',
+              dailyTradedNotionalMicros: '0',
+              committedXenonTripleRisk: true,
+              committedEntryReferencePriceMicros: '100000000',
+              committedF1HedgeHeldDirSymbols: ['NVDA', 'AMD'],
+              sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
+            })
+            // Empty xenonFilledSymbols or non-F1_MEGA_HEDGE tag omits committedF1HedgeHeldDirSymbols.
+            f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = []
+            yield* setDocument(f1HedgeDoc)
+            expect((yield* readFlag()).committedF1HedgeHeldDirSymbols).toBeUndefined()
+            f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = ['NVDA']
+            f1HedgeDoc.strategyDecision.exitPolicy = {
+              plans: {
+                AAPL: { levels: { source: { tag: 'F1_DIR_SEMI' } } },
+              },
+            }
+            yield* setDocument(f1HedgeDoc)
+            expect((yield* readFlag()).committedF1HedgeHeldDirSymbols).toBeUndefined()
+            yield* sql`UPDATE intents SET symbol = 'NVDA' WHERE intent_id = ${intentId}`
+
             // Missing intents row returns false.
             expect((yield* readFlag('0'.repeat(64))).committedXenonTripleRisk).toBe(false)
 
             // Every negative predicate must fail closed to false.
             const mutations: readonly [string, (doc: TestDecisionDocument) => void][] = [
+              [
+                'no bound risk delta',
+                (doc) => {
+                  doc.deltaRisk = []
+                },
+              ],
+              [
+                'wrong delta identity',
+                (doc) => {
+                  doc.deltaRisk[0]!.evaluation.decision.intentId = '0'.repeat(64)
+                },
+              ],
+              [
+                'blocked delta',
+                (doc) => {
+                  doc.deltaRisk[0]!.evaluation.decision.outcome = RiskOutcome.Blocked
+                },
+              ],
               [
                 'featureFlags omitted',
                 (doc) => {
@@ -780,6 +938,17 @@ describePostgres('native risk valuation index coverage', () => {
               closeSubmitExpiresAt: '2026-12-29T18:00:00.000Z',
             }
 
+            // Only a session halt for this account on this New York day may latch.
+            yield* sql`INSERT INTO intents (
+              intent_id, account_id, symbol, cycle_id, authority_generation_hash, decision_hash, policy_hash
+            ) SELECT 'other-intent', 'other-account', symbol, cycle_id,
+              authority_generation_hash, decision_hash, policy_hash FROM intents WHERE intent_id = ${intentId}`
+            yield* sql`INSERT INTO mutation_events VALUES
+              ('other-intent', '2026-12-29T14:30Z', 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED'),
+              (${intentId}, '2026-12-29T04:59:59Z', 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED'),
+              (${intentId}, '2026-12-29T17:20:00.001Z', 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED'),
+              (${intentId}, '2026-12-29T15:30Z', 'SUBMIT_DENIED', 'DRAWDOWN_EXCEEDED')`
+
             // ON decision admits the 500bp entry.
             yield* setDocument(validDocument())
             let onPosts = 0
@@ -793,6 +962,29 @@ describePostgres('native risk valuation index coverage', () => {
             ).pipe(Effect.exit)
             expect(Exit.isSuccess(onExit)).toBe(true)
             expect(onPosts).toBe(1)
+
+            // In the same New York session, a 4% loss off the recovered account's
+            // prior high must still block this otherwise admissible PAPER order.
+            yield* sql`INSERT INTO valuations VALUES
+              ('high', ${accountId}, '2026-12-29T15:00:00Z', 102000000000),
+              ('dip', ${accountId}, '2026-12-29T15:01:00Z', 97920000000)`
+            const halted = yield* authorizeFinalBrokerSubmit(
+              authority,
+              intent,
+              Effect.sync(() => {
+                onPosts += 1
+              }),
+              deps,
+            ).pipe(Effect.exit)
+            expect(onPosts).toBe(1)
+            expect(Exit.isFailure(halted)).toBe(true)
+            if (Exit.isFailure(halted))
+              expect(Cause.squash(halted.cause)).toMatchObject({
+                _tag: 'SessionDrawdownHalted',
+                limitBps: 400,
+                observedBpsFloor: 400,
+              })
+            yield* sql`DELETE FROM valuations WHERE valuation_id IN ('high','dip')`
 
             // OFF decision rejects the exact same entry at 375bp baseline.
             const offDoc = validDocument()
@@ -813,6 +1005,28 @@ describePostgres('native risk valuation index coverage', () => {
               expect(squashed).toMatchObject({ _tag: 'ProjectedEntryRiskExceeded', budget: 'open' })
             }
             expect(offPosts).toBe(0)
+
+            // A breach seen only during a submit can recover before the next
+            // valuation. A new authorization must still honor its denial.
+            yield* sql`INSERT INTO intents (
+              intent_id, account_id, symbol, cycle_id, authority_generation_hash, decision_hash, policy_hash
+            ) SELECT 'previous', account_id, symbol, cycle_id,
+              authority_generation_hash, decision_hash, policy_hash FROM intents WHERE intent_id = ${intentId}`
+            yield* sql`INSERT INTO mutation_events VALUES
+              ('previous', ${observedAt}::timestamptz, 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED')`
+            yield* setDocument(validDocument())
+            const restart = yield* authorizeFinalBrokerSubmit(
+              authority,
+              intent,
+              Effect.sync(() => {
+                onPosts += 1
+              }),
+              deps,
+            ).pipe(Effect.exit)
+            expect(onPosts).toBe(1)
+            expect(Exit.isFailure(restart)).toBe(true)
+            if (Exit.isFailure(restart))
+              expect(Cause.squash(restart.cause)).toMatchObject({ _tag: 'SessionDrawdownHalted' })
           }),
         )
       }),

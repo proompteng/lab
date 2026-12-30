@@ -28,7 +28,7 @@ import {
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { rollingEntryRejection } from './rolling-entry-confirmation'
 import { compileJevEntry } from './runtime'
-import { resolveCausalSessionClosedRoundTrips } from './session-reentry-policy'
+import { resolveCausalSessionReentry } from './session-reentry-policy'
 import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
@@ -394,8 +394,8 @@ describe('V60 PAPER combined defaults (conviction + drift + reentry) and two-fla
         occurredAt: minuteIso(65),
       }),
     ]
-    const trips = Result.getOrThrow(
-      resolveCausalSessionClosedRoundTrips({
+    const { sessionClosedRoundTrips: trips } = Result.getOrThrow(
+      resolveCausalSessionReentry({
         sessionDate,
         cutoffAt: minuteIso(91),
         sessionFills: fills,

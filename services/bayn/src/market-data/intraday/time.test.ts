@@ -5,7 +5,9 @@ import {
   intradayAgeNanos,
   intradayEquityClockSession,
   intradayInstantNanos,
+  intradayInstantRelativeNanos,
   isCanonicalIntradaySecond,
+  parseCanonicalUtcMillis,
 } from './time'
 
 test('canonical timestamps retain exact nanoseconds across epoch, calendar and precision boundaries', () => {
@@ -85,4 +87,47 @@ test('fractional quote times share the UTC second without crossing session or of
   expect(intradayEquityClockSession('2026-03-09T13:29:59.123-04:00')).toBe('regular')
   expect(() => intradayEquityClockSession('2026-03-09T13:29:59.invalidZ')).toThrow()
   expect(intradayEquityClockSession('2026-03-09T13:29:59.123Z')).toBe('pre')
+})
+
+test('parseCanonicalUtcMillis and intradayInstantRelativeNanos preserve exact parity and range fallback', () => {
+  for (const year of ['0000', '0001', '0099', '0100', '1969', '1970', '2024', '2026', '9999']) {
+    const stamp = `${year}-01-02T03:04:05.678Z`
+    expect(parseCanonicalUtcMillis(stamp)).toBe(Date.parse(stamp))
+    expect(isCanonicalIntradaySecond(stamp.slice(0, 19))).toBe(true)
+  }
+  for (const invalid of [
+    '2026-02-29T12:00:00.000Z',
+    '2026-02-30T12:00:00.000Z',
+    '2026-09-04T12:00:00Z',
+    '2026-09-04T12:00:00.000000000Z',
+    '2026-09-04T24:00:00.000Z',
+    '2026-09-04T12:60:00.000Z',
+    '2026-09-04T12:00:00+00:00',
+    'bad',
+  ]) {
+    expect(Number.isNaN(parseCanonicalUtcMillis(invalid))).toBe(true)
+  }
+
+  const baseMs = Date.parse('2026-09-04T13:30:00.000Z')
+  const baseNanos = BigInt(baseMs) * 1_000_000n
+  for (const stamp of [
+    '2026-09-04T13:30:00Z',
+    '2026-09-04T13:30:00.1Z',
+    '2026-09-04T13:30:00.123Z',
+    '2026-09-04T13:30:00.123456789Z',
+    '2026-06-26T13:30:00.000000000Z', // exactly -70 days
+    '2026-11-13T13:30:00.999999999Z', // exactly +70 days
+  ]) {
+    const rel = intradayInstantRelativeNanos(stamp, baseMs)
+    expect(Number.isSafeInteger(rel)).toBe(true)
+    expect(BigInt(rel)).toBe(intradayInstantNanos(stamp) - baseNanos)
+  }
+  // Beyond ±70 days falls back to NaN so callers use exact BigInt nanoseconds.
+  expect(Number.isNaN(intradayInstantRelativeNanos('2026-06-25T13:29:59.999Z', baseMs))).toBe(true)
+  expect(Number.isNaN(intradayInstantRelativeNanos('2026-11-14T13:30:01.000Z', baseMs))).toBe(true)
+  // DST fall-back day (2026-11-01): 09:30 EST is 14:30 UTC, 16:00 EST is 21:00 UTC.
+  expect(intradayEquityClockSession('2026-11-02T14:29:59.999999999Z')).toBe('pre')
+  expect(intradayEquityClockSession('2026-11-02T14:30:00.000000000Z')).toBe('regular')
+  expect(intradayEquityClockSession('2026-11-02T20:59:59.999999999Z')).toBe('regular')
+  expect(intradayEquityClockSession('2026-11-02T21:00:00.000000000Z')).toBe('post')
 })

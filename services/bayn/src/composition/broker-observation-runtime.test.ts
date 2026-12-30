@@ -58,6 +58,13 @@ interface DisposalPayload {
   readonly acquisitions?: number
   readonly reservations?: number
   readonly probeNextPollNotBeforeMs?: number | null
+  readonly restoredAllowanceMs?: number | null
+  readonly pendingResult?: { readonly cycleId?: string; readonly nextPollNotBeforeMs?: number } | null
+  readonly firstProofId?: string | null
+  readonly secondProofId?: string | null
+  readonly wrongClaimProofId?: string | null
+  readonly pendingDiscoveryCallsAfterRetry?: number
+  readonly pendingDiscoveryCalls?: number
   readonly capturesBeforeBackoffEnds?: number
   readonly capturesAfterBackoff?: number
   readonly pollTag?: string
@@ -172,7 +179,19 @@ beforeAll(async () => {
     ),
     runSupportScript<Record<string, DisposalPayload>>(
       'broker-observation-disposal-and-probe.test-support.ts',
-      ['--batch', 'hung-disposal', 'probe-429', 'probe-slow-cancel', 'probe-stale-acceptance', 'probe-late-request'],
+      [
+        '--batch',
+        'hung-disposal',
+        'probe-429',
+        'probe-slow-cancel',
+        'probe-stale-acceptance',
+        'probe-late-request',
+        'invalidated-allowance',
+        'transport-no-allowance',
+        'pending-probe-retry',
+        'pending-permanent-reject',
+        'pending-cancel-pair',
+      ],
       'DISPOSAL_PROBE_BATCH=',
     ),
     runSupportScript<PublicationPayload>('broker-observation-publication.test-support.ts', [], 'PUBLICATION_RESULT='),
@@ -838,6 +857,36 @@ test('probeProtection accepts slow cancel past trigger deadline while rejecting 
   expect(staleAcceptance?.probeNextPollNotBeforeMs).toBeNull()
   expect(lateRequest?.reservations).toBe(0)
   expect(lateRequest?.probeNextPollNotBeforeMs).toBeNull()
+})
+
+test('invalidated capture restores attested protection allowance for immediate probe while transport failure clears it', () => {
+  const invalidated = disposalBatch['invalidated-allowance']
+  const transport = disposalBatch['transport-no-allowance']
+  expect(invalidated?.pollTag).toBe('Invalidated')
+  expect(invalidated?.restoredAllowanceMs).not.toBeNull()
+  expect(invalidated?.reservations).toBe(1)
+  expect(invalidated?.probeNextPollNotBeforeMs).not.toBeNull()
+  expect(transport?.pollTag).toBe('Unavailable')
+  expect(transport?.restoredAllowanceMs).toBeNull()
+})
+
+test('probePendingProtection recovers committed claim proof on retry without rediscovering pending cycle or leaking across claims', () => {
+  const retry = disposalBatch['pending-probe-retry']
+  expect(retry?.firstProofId).toBe('1'.repeat(64))
+  expect(retry?.secondProofId).toBe('1'.repeat(64))
+  expect(retry?.wrongClaimProofId).toBeNull()
+  expect(retry?.pendingDiscoveryCallsAfterRetry).toBe(1)
+  expect(retry?.pendingDiscoveryCalls).toBe(2)
+  expect(retry?.reservations).toBe(1)
+})
+
+test('probePendingProtection returns undefined on non-deferrable rejection and cycleId only on cancel-pair', () => {
+  const permanent = disposalBatch['pending-permanent-reject']
+  const cancelPair = disposalBatch['pending-cancel-pair']
+  expect(permanent?.reservations).toBe(0)
+  expect(permanent?.pendingResult).toBeNull()
+  expect(cancelPair?.reservations).toBe(0)
+  expect(cancelPair?.pendingResult).toEqual({ cycleId: 'cycle-1' })
 })
 
 test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {

@@ -66,9 +66,26 @@ describe('workspace release comparison', () => {
       controller: 'different',
       guest: 'different',
     })
-    expect(versionSummary(different).notes).toHaveLength(3)
+    expect(versionSummary(different).notes).toEqual([
+      'The server may be updating. Save your work and reload this tab later.',
+    ])
     expect(versionReport(different, work)).toContain(different.assignedGuestSha256)
     expect(versionReport(different, work)).toContain(image)
+  })
+
+  test('a different workspace image alone does not imply that it is older or require a restart', () => {
+    const otherImage = { ...check, assignedGuestSha256: 'c'.repeat(64) }
+    expect(versionSummary(otherImage)).toMatchObject({
+      title: 'New workspaces use a different version',
+      workspaceDiffers: true,
+      match: false,
+      notes: [],
+    })
+    expect(versionSummary({ ...otherImage, guestReady: false })).toMatchObject({
+      title: 'Some versions are unavailable',
+      workspaceDiffers: false,
+      match: false,
+    })
   })
 
   test('does not expose arbitrary revisions, registry paths, node names or draft text', () => {
@@ -88,8 +105,8 @@ describe('workspace release comparison', () => {
     expect(versionDraft(check, work)).not.toContain(String(check.homeBindingSha256))
     expect(report).toContain(image)
     expect(report).toContain('unknown')
-    expect(report).toContain('Wait for active work')
-    expect(report).toContain('unsent chat draft')
+    expect(report).toContain('A task is running.')
+    expect(report).toContain('Unsent chat draft.')
   })
 
   test('combines observed work with local changes without claiming it is safe to restart', () => {
@@ -100,6 +117,6 @@ describe('workspace release comparison', () => {
     expect(warnings).toHaveLength(5)
     expect(workWarnings(check, work)).toEqual([])
     expect(versionReport({ ...check, sample: true }, work)).toContain('local example')
-    expect(versionReport(check, work)).toContain('other sessions')
+    expect(versionReport(check, work)).not.toContain('restart')
   })
 })

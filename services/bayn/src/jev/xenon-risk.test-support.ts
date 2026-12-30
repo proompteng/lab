@@ -7,6 +7,7 @@ import { makeInitialCycle } from '../cycle/store/decisions'
 import { DecisionConstruction } from '../decision-construction'
 import { Authority, KillState } from '../execution/contracts'
 import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
+import { reconciledProtectionActivity } from '../execution/reconciled-protection-orders'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { defaultBaynFeatureFlags, resolveBaynFeatureFlagsOverride, type BaynFeatureFlags } from '../feature-flags'
 import { canonicalHashV1Result } from '../hash'
@@ -38,6 +39,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { originatingXenonDecisionMinute } from './xenon-signals'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
 export const PAPER_ACCOUNT_BP_MICROS = '372021120000' // 4x DTBP ($372,021.12)
@@ -54,9 +56,20 @@ export interface HeldPositionSpec {
   readonly stopPriceMicros: string
   readonly stopLimitPriceMicros: string
   readonly profitLimitPriceMicros: string
+  readonly stopStatus?: BrokerOrderStatus
+  readonly profitStatus?: BrokerOrderStatus
 }
 
-export interface ScaleFixtureOptions {
+interface ScalePortfolioOptions {
+  readonly equityMicros?: string
+  readonly cashMicros?: string
+  readonly buyingPowerMicros?: string
+  readonly heldPositions?: readonly HeldPositionSpec[]
+  readonly xenonFilledSymbols?: readonly string[]
+  readonly sessionStoppedSides?: readonly SessionStoppedSide[]
+}
+
+export interface ScaleFixtureOptions extends ScalePortfolioOptions {
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly trending?: boolean
@@ -64,38 +77,15 @@ export interface ScaleFixtureOptions {
   readonly decliningStart?: number
   readonly graceCloses?: Readonly<Record<string, number>>
   readonly flatWithDrift?: 'up' | 'down'
+  readonly priorClose?: (symbol: string, day: number, close: number) => number
+  readonly closeAtMinute?: (symbol: string, minute: number, close: number) => number | null
   readonly barVolume?: number
-  readonly equityMicros?: string
-  readonly cashMicros?: string
-  readonly buyingPowerMicros?: string
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
-  readonly heldPositions?: readonly HeldPositionSpec[]
-  readonly xenonFilledSymbols?: readonly string[]
-  readonly sessionStoppedSides?: readonly SessionStoppedSide[]
   readonly quotePriceUsd?: number
   readonly initialHalfSpreadUsd?: number
 }
 
-export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
-  const minute = options?.minute ?? 1
-  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
-  const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
-  const shortAllowed = options?.shortAllowed ?? true
-  const trending = options?.trending ?? true
-  const decliningP2 = options?.decliningP2 ?? false
-  const flatWithDrift = options?.flatWithDrift
-  const quotePriceUsd = options?.quotePriceUsd ?? (decliningP2 ? 100.0 : 100.2)
-  const { calendar, sessionDate } = streamingFixtureRequest()
-  const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
-  const openMs = Date.parse(open)
-  const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
-  const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = basePortfolio.brokerState.account.accountId
-  const equityMicros = options?.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
-  const cashMicros = options?.cashMicros ?? equityMicros
-  const buyingPowerMicros = options?.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
-
-  const held = options?.heldPositions ?? []
+export const normalizedXenonHoldings = (held: readonly HeldPositionSpec[], accountId: string, observedAt: string) => {
   const positions = held
     .map((p) => {
       const qty = BigInt(p.quantityAtoms)
@@ -153,7 +143,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
               symbol: p.symbol,
               side: exitSide,
               quantityAtoms: absQty,
-              status: j === 0 ? BrokerOrderStatus.Held : BrokerOrderStatus.New,
+              status: j === 0 ? (p.stopStatus ?? BrokerOrderStatus.Held) : (p.profitStatus ?? BrokerOrderStatus.New),
               limitPriceMicros: j === 0 ? p.stopLimitPriceMicros : p.profitLimitPriceMicros,
               ...(j === 0 ? { stopPriceMicros: p.stopPriceMicros } : {}),
               createdAt: observedAt,
@@ -204,7 +194,25 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
             left.brokerOrderId < right.brokerOrderId ? -1 : left.brokerOrderId > right.brokerOrderId ? 1 : 0,
           )
       : []
-  const protectionGroups = normalizedHeld?.protectionGroups
+  return { positions, orders, protectionGroups: normalizedHeld?.protectionGroups }
+}
+
+const scalePortfolio = (
+  basePortfolio: ReturnType<typeof xenonOpeningPortfolioAt>,
+  observedAt: string,
+  options: ScalePortfolioOptions,
+  protocol: { readonly schemaVersion: string },
+) => {
+  const accountId = basePortfolio.brokerState.account.accountId
+  const equityMicros = options.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
+  const cashMicros = options.cashMicros ?? equityMicros
+  const buyingPowerMicros = options.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
+
+  const { positions, orders, protectionGroups } = normalizedXenonHoldings(
+    options.heldPositions ?? [],
+    accountId,
+    observedAt,
+  )
   const brokerStateBase = {
     ...basePortfolio.brokerState,
     account: {
@@ -234,12 +242,34 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       brokerState,
+      ...(isV60PaperXenonProtocol(protocol) && protectionGroups !== undefined
+        ? reconciledProtectionActivity({ brokerState, protectionGroups })
+        : {}),
       concurrentDisjointPositions: true,
-      ...(options?.sessionStoppedSides === undefined || options.sessionStoppedSides.length === 0
+      ...(options.sessionStoppedSides === undefined || options.sessionStoppedSides.length === 0
         ? {}
         : { sessionStoppedSides: [...options.sessionStoppedSides] }),
     }),
   )
+  return { portfolio, protectionGroups }
+}
+
+// Every leg of one basket sees the same market cut but a freshly reconciled portfolio.
+export const prepareScaleWindow = (options: ScaleFixtureOptions = {}) => {
+  const minute = options.minute ?? 1
+  const document = options.protocolDocument ?? candidateJevProtocolV60Document
+  const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
+  const shortAllowed = options.shortAllowed ?? true
+  const trending = options.trending ?? true
+  const decliningP2 = options.decliningP2 ?? false
+  const flatWithDrift = options.flatWithDrift
+  const quotePriceUsd = options.quotePriceUsd ?? (decliningP2 ? 100.0 : 100.2)
+  const { calendar, sessionDate } = streamingFixtureRequest()
+  const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
+  const openMs = Date.parse(open)
+  const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+  const basePortfolio = xenonOpeningPortfolioAt(observedAt)
+  const accountId = basePortfolio.brokerState.account.accountId
   const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
@@ -250,12 +280,12 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     100,
     perSymbol(() => 10_000),
   )
-  const rawBars = raw.bars.map((bar) => {
+  const rawBars = raw.bars.flatMap((bar) => {
     const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
     let close = quotePriceUsd
     let openPx = bar.open
     if (decliningP2) {
-      close = barMinute <= origin - 30 ? (options?.decliningStart ?? 100.4) : 100.0
+      close = barMinute <= origin - 30 ? (options.decliningStart ?? 100.4) : 100.0
       openPx = close
     } else if (flatWithDrift !== undefined) {
       const sign = flatWithDrift === 'up' ? 1 : -1
@@ -267,7 +297,12 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     } else {
       close = Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2
     }
-    if (minute > origin && barMinute === minute) close = options?.graceCloses?.[bar.symbol] ?? close
+    if (options.closeAtMinute !== undefined) {
+      const adjusted = options.closeAtMinute(bar.symbol, barMinute, close)
+      if (adjusted === null) return []
+      close = adjusted
+    }
+    if (minute > origin && barMinute === minute) close = options.graceCloses?.[bar.symbol] ?? close
     const high = Math.max(openPx, close) + 0.05
     const low = Math.min(openPx, close) - 0.05
     return {
@@ -277,10 +312,10 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       high,
       low,
       vwap: Number(((high + low) / 2).toFixed(4)),
-      volume: options?.barVolume ?? 50_000,
+      volume: options.barVolume ?? 50_000,
     }
   })
-  const initialHalfSpreadUsd = options?.initialHalfSpreadUsd ?? 0.02
+  const initialHalfSpreadUsd = options.initialHalfSpreadUsd ?? 0.02
   const rawQuotes = raw.quotes.map((quote) => {
     const px =
       flatWithDrift !== undefined
@@ -351,36 +386,54 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     })
     return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
   }
-  const observation = Result.getOrThrow(
-    makeJevObservation({
-      cycleId: draft.identity.cycleId,
-      authorityGenerationHash: 'b'.repeat(64),
+
+  return (balances: ScalePortfolioOptions = {}) => {
+    const state = { ...options, ...balances }
+    const { portfolio, protectionGroups } = scalePortfolio(basePortfolio, observedAt, state, protocol)
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory:
+          options.priorClose === undefined
+            ? xenonHistory
+            : xenonHistory.map((day, i) => ({
+                ...day,
+                symbols: Object.fromEntries(
+                  Object.entries(day.symbols).map(([symbol, stats]) => [
+                    symbol,
+                    { ...stats, close: options.priorClose!(symbol, i, stats.close) },
+                  ]),
+                ),
+              })),
+        equityShortEligibility,
+        ...(state.xenonFilledSymbols === undefined || state.xenonFilledSymbols.length === 0
+          ? {}
+          : { xenonFilledSymbols: [...state.xenonFilledSymbols] }),
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    return {
+      snapshot,
+      makePricingSnapshot,
+      observation,
+      owned,
       portfolio,
       protocol,
-      snapshot,
-      xenonHistory,
-      equityShortEligibility,
-      ...(options?.xenonFilledSymbols === undefined || options.xenonFilledSymbols.length === 0
-        ? {}
-        : { xenonFilledSymbols: [...options.xenonFilledSymbols] }),
-    }),
-  )
-  const owned = Result.getOrThrow(ownJevObservation(observation.payload))
-  return {
-    snapshot,
-    makePricingSnapshot,
-    observation,
-    owned,
-    portfolio,
-    protocol,
-    draft,
-    observedAt,
-    openMs,
-    calendar,
-    sessionDate,
-    protectionGroups,
+      draft,
+      observedAt,
+      openMs,
+      calendar,
+      sessionDate,
+      protectionGroups,
+    }
   }
 }
+
+export const makeScaleFixture = (options?: ScaleFixtureOptions) => prepareScaleWindow(options)()
 
 export interface BuildBatchResultOptions {
   readonly vetoSymbols?: ReadonlySet<string>

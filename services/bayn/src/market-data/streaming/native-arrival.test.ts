@@ -1454,3 +1454,51 @@ test('store.end failure transitions monotonically from Ending to Incomplete with
   // After store.end failed, status transitions monotonically to INCOMPLETE (never STOPPED -> INCOMPLETE).
   expect(capture.status().status).toBe('INCOMPLETE')
 })
+
+test.each(['backpressure', 'fail-incomplete'] as const)(
+  'a non-transient append failure during %s shutdown drain still writes an INCOMPLETE end marker',
+  async (overflow) => {
+    const { ends, store } = memoryStore()
+    let appendCalls = 0
+    const capture = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const capture = yield* makeNativeArrivalJournal(
+            epoch,
+            {
+              ...store,
+              append: () =>
+                Effect.suspend(() => {
+                  appendCalls++
+                  return Effect.fail(new NativeArrivalCaptureError({ message: 'synthetic close-drain append failure' }))
+                }),
+            },
+            { chunkBytes: 1_024 * 1_024, queueBytes: 1_024 * 1_024, overflow },
+          )
+          // Observation stays below chunkBytes so append only executes during shutdown finalizer drain.
+          yield* capture.observe(observation(1))
+          expect(appendCalls).toBe(0)
+          return capture
+        }),
+      ),
+    )
+    expect(appendCalls).toBe(1)
+    expect(ends).toEqual([
+      {
+        captureId: epoch.captureId,
+        status: 'INCOMPLETE',
+        observedConsumerSequence: 1,
+        durableConsumerSequence: 0,
+        lastChunkHash: null,
+        reason: 'synthetic close-drain append failure',
+        consumerScopeCompleted: true,
+      },
+    ])
+    expect(capture.status()).toMatchObject({
+      status: 'INCOMPLETE',
+      observedConsumerSequence: 1,
+      durableConsumerSequence: 0,
+      failure: 'synthetic close-drain append failure',
+    })
+  },
+)

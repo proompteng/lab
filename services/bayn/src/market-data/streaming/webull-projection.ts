@@ -8,6 +8,7 @@ import {
 } from '../../schemas'
 import { WebullSymbolSchema } from '../webull-contract'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
+import { intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 import { parseUtcMillis } from '../../time'
 import {
   decodeWebullCapture,
@@ -20,6 +21,16 @@ import type { StreamingProjection } from './projection'
 import { compareCodePoint } from '../../compare'
 
 export const webullMaximumAvailabilityLagMs = 10_000
+
+const isCausalWebullReceipt = (receivedAt: string, rangeEndMs: number, observedAtMs: number): boolean => {
+  const receivedNanos = intradayInstantNanos(receivedAt)
+  const rangeEndNanos = millisecondsAsNanos(rangeEndMs)
+  const observedAtNanos = millisecondsAsNanos(observedAtMs)
+  const maxLagNanos = millisecondsAsNanos(webullMaximumAvailabilityLagMs)
+  return (
+    receivedNanos >= rangeEndNanos && receivedNanos <= observedAtNanos && receivedNanos - rangeEndNanos <= maxLagNanos
+  )
+}
 const Timestamp = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(253402300799999))
 const WebullDeliverySchema = Schema.Struct({
   record: Schema.Struct({
@@ -213,6 +224,7 @@ export const selectWebullBars = (
           candidate === undefined ||
           candidate.delivery.availableAtMs < rangeEndMs ||
           candidate.delivery.availableAtMs - rangeEndMs > webullMaximumAvailabilityLagMs ||
+          !isCausalWebullReceipt(candidate.receivedAt, rangeEndMs, observedAtMs) ||
           candidate.delivery.sequence <= state.discardedThroughSequence ||
           state.rejections.some(
             (rejection) =>
@@ -272,7 +284,8 @@ export const restoreWebullBars = (
         delivery.availableAtMs < rangeEndMs ||
         delivery.availableAtMs - rangeEndMs > webullMaximumAvailabilityLagMs ||
         receivedAtMs === undefined ||
-        receivedAtMs > delivery.availableAtMs + marketFeatureClockSkewAllowanceMs
+        receivedAtMs > delivery.availableAtMs + marketFeatureClockSkewAllowanceMs ||
+        !isCausalWebullReceipt(capture.receipt.receivedAt, rangeEndMs, observedAtMs)
       )
         return yield* Result.fail('Invalid recorded Webull availability or capture identity')
       sequences.add(delivery.sequence)

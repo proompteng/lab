@@ -160,6 +160,8 @@ const interpretBoundExecutionCycleOutcome = (
         observedAt: outcome.observedAt,
         cycle,
         ...(outcome.readiness === undefined ? { waitReason: outcome.waitReason } : { readiness: outcome.readiness }),
+        ...(outcome.entryExpiryDueAt === undefined ? {} : { entryExpiryDueAt: outcome.entryExpiryDueAt }),
+        ...(outcome.closeCancelDueAt === undefined ? {} : { closeCancelDueAt: outcome.closeCancelDueAt }),
         ...(outcome.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: outcome.maximumHoldDueAt }),
         ...(outcome.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: outcome.maximumHoldExitAt }),
         ...(outcome.positionHold === undefined ? {} : { positionHold: outcome.positionHold }),
@@ -338,7 +340,7 @@ const canAdmitConcurrentXenonCycle = (
         const entryWindow = xenonEntryWindow(session, protocol, entryRangeEndAt)
         if (entryWindow === null) return false
         const entryOriginMinute = (Date.parse(entryWindow.startAt) - openMs) / 60_000 - 1
-        if (entryOriginMinute !== 1 && entryOriginMinute !== 29) return false
+        if (entryOriginMinute !== 1) return false
       } else if (entryRangeEndAt < currentWindow.startAt || entryRangeEndAt > currentWindow.lastRangeEndAt) {
         return false
       }
@@ -397,6 +399,13 @@ export const runRecoveryFirstCyclePass = (
           (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
         ) {
           scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
+          if (
+            boundCycles.length > 1 &&
+            !isPostMutationReconciliation(boundResult) &&
+            boundResult.outcome === 'RECOVERED'
+          ) {
+            return { ...boundResult, hasRemainingActiveCycles: true as const }
+          }
           return boundResult
         }
         if (boundResult.outcome === 'RECOVERED' && boundResult.action === 'WAITING') {

@@ -30,7 +30,17 @@ import {
 import { ComposerInput, ComposerSubmit, createComposerText, WithDraft } from './composer-input'
 import { CodexModelPicker, composerSelectMenuClass, composerSelectItemClass } from './composer-model'
 import { ReplyDraft } from './replies/context'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useId,
+  type ReactNode,
+} from 'react'
 import {
   codexOptionsForSelection,
   isSelectableModel,
@@ -64,7 +74,7 @@ import { PreviewPane } from './preview-pane'
 import { latestChanges } from './workspace-change-model'
 import { WorkspaceTools } from './workspace-tools'
 import { ReviewLinkContext } from './review/navigation'
-import { AgentSessionList } from './agent-session-list'
+import { AgentSessionList, ChatAccessNotice } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
 import { codexQuestionRequest } from './codex-question-model'
 import type { QuestionRequest } from './codex-question-model'
@@ -167,7 +177,6 @@ function codexRunStatus(phase: TengriCodexRun['state']['phase']): string | null 
     case 'authorization_required':
       return 'Reconnect to continue'
     case 'needs_reconciliation':
-      return 'Response unconfirmed'
     case 'accepted':
     case 'running':
     case 'waiting_for_approval':
@@ -296,7 +305,8 @@ function AgentChatView({
   const [submitting, setSubmitting] = useState(false)
   const [replayRecovering, setReplayRecovering] = useState(false)
   const [threadResumeRevision, setThreadResumeRevision] = useState(0)
-  const [recoveryFailed, setRecoveryFailed] = useState(false)
+  const [historyFailure, setHistoryFailure] = useState<'denied' | 'other' | null>(null)
+  const historyDenied = historyFailure === 'denied'
   const [interrupting, setInterrupting] = useState(false)
   const [loginBusy, setLoginBusy] = useState(false)
   const [slowLoginCheck, setSlowLoginCheck] = useState(false)
@@ -391,8 +401,8 @@ function AgentChatView({
       !(runTurnId && completedTurns.current.has(runTurnId))),
   )
   const runPhase = runPending ? run?.state.phase : undefined
-  const sendBlocked =
-    runPhase === 'authorization_required' || runPhase === 'needs_reconciliation' || runPhase === 'cancelling'
+  const checkingReply = runPhase === 'needs_reconciliation'
+  const sendBlocked = runPhase === 'authorization_required' || checkingReply || runPhase === 'cancelling'
   const runStatus = runPhase ? codexRunStatus(runPhase) : null
   const responsePending = Boolean(activeTurnId || (submittingHere && !submittedTurnCompleted) || runPending)
   const responseStarted = Boolean(activeTurnId || runPhase === 'running')
@@ -412,7 +422,7 @@ function AgentChatView({
       !account?.authenticated ||
       !threadId ||
       !threadReady ||
-      recoveryFailed ||
+      historyFailure ||
       replayRecovering ||
       runtimeEpoch !== openedEpoch
     )
@@ -425,7 +435,7 @@ function AgentChatView({
     account?.authenticated,
     threadId,
     threadReady,
-    recoveryFailed,
+    historyFailure,
     replayRecovering,
     runtimeEpoch,
     openedEpoch,
@@ -928,7 +938,7 @@ function AgentChatView({
       olderCursors.current.clear()
       setOlderCursor(thread.olderCursor)
       setOlderState('idle')
-      setRecoveryFailed(false)
+      setHistoryFailure(null)
       lastScrollTop.current = 0
       setFollowingConversation(true)
       const sequence = thread.eventSequence
@@ -970,7 +980,7 @@ function AgentChatView({
       codexResumeCommitIsCurrent(generation, threadResumeGeneration.current, threadId, threadIdRef.current)
     const resume = async () => {
       if (!current()) return
-      setRecoveryFailed(false)
+      setHistoryFailure(null)
       const resumeSequence = lastEventSequence.current
       omissionDuringResume.current = 0
       try {
@@ -992,8 +1002,13 @@ function AgentChatView({
         setError('')
       } catch (cause: unknown) {
         if (current()) {
-          setRecoveryFailed(true)
-          setError(runRecoveryError(cause, 'This conversation could not be loaded.'))
+          const denied = cause instanceof TengriRequestError && cause.status === 403
+          setHistoryFailure(denied ? 'denied' : 'other')
+          if (denied) {
+            setError((current) => (current instanceof AgentConnectionError ? '' : current))
+          } else {
+            setError(runRecoveryError(cause, 'This conversation could not be loaded.'))
+          }
           if (retryableReadFailure(cause)) {
             timer = window.setTimeout(() => void resume(), retryDelay)
             retryDelay = Math.min(retryDelay * 2, 30_000)
@@ -1067,10 +1082,27 @@ function AgentChatView({
     replayRecoveryRef.current = true
     setThreadReady(false)
     setReplayRecovering(true)
-    setRecoveryFailed(false)
+    setHistoryFailure(null)
     setError('')
     setThreadResumeRevision((revision) => revision + 1)
   }, [])
+
+  // The sidebar and conversation share one recovery action. Never replay
+  // a message or interrupt a healthy conversation to refresh the sidebar.
+  const refreshChats = useCallback(() => {
+    setSessionRevision((revision) => revision + 1)
+    if (historyDenied) recoverThreadState()
+  }, [historyDenied, recoverThreadState])
+
+  useEffect(() => {
+    if (!account?.authenticated) return
+    window.addEventListener('focus', refreshChats)
+    window.addEventListener('online', refreshChats)
+    return () => {
+      window.removeEventListener('focus', refreshChats)
+      window.removeEventListener('online', refreshChats)
+    }
+  }, [account?.authenticated, refreshChats])
 
   useEffect(() => {
     if (!accountChecked) return
@@ -1114,6 +1146,11 @@ function AgentChatView({
       const currentThread = threadIdRef.current
       const event = codexEventWithThread(parsed, currentThread)
       lastEventSequence.current = Math.max(lastEventSequence.current, event.sequence)
+      // A replay gap requests a fresh snapshot. Keep it out of retained chat history.
+      if (event.method === 'tengri/replayWarning') {
+        if (codexEventMatchesThread(event, currentThread)) recoverThreadState()
+        return
+      }
       if (codexEventIsReplayOmission(event)) {
         if (codexEventMatchesThread(event, currentThread) && event.sequence > restoredHistorySequenceRef.current) {
           if (replayRecoveryRef.current) {
@@ -1166,8 +1203,6 @@ function AgentChatView({
           if (!next || next.authenticated || !mountedRef.current) return
           setError(completionError || 'Codex device login did not complete. Start a new login.')
         })
-      } else if (event.method === 'tengri/replayWarning') {
-        recoverThreadState()
       } else if (event.method === 'turn/started' && event.turnId && !completedTurns.current.has(event.turnId)) {
         lastTurnLifecycleSequence.current = Math.max(lastTurnLifecycleSequence.current, event.sequence)
         setCurrentActiveTurnId(event.turnId)
@@ -1986,7 +2021,7 @@ function AgentChatView({
     setEvents(retainedEvents.current.filter((event) => codexEventMatchesThread(event, nextThreadId)))
     setFollowingConversation(true)
     setReplayRecovering(false)
-    setRecoveryFailed(false)
+    setHistoryFailure(null)
     replayRecoveryRef.current = false
     setError('')
     completedTurns.current.clear()
@@ -2104,10 +2139,10 @@ function AgentChatView({
       ),
   )
   const conversationLoading = Boolean(
-    threadId && !threadReady && (!recoveryFailed || error instanceof AgentConnectionError),
+    threadId && !threadReady && (!historyFailure || error instanceof AgentConnectionError),
   )
   const runObservationUnavailable = Boolean(activeRunsRecoveryFailure.current || runRecoveryFailure.current)
-  const showRecoveryStop = canStopRun && Boolean(runStatus || runObservationUnavailable)
+  const showRecoveryStop = canStopRun && Boolean(runStatus || checkingReply || runObservationUnavailable)
   const threadPhases = new Map(
     workspaceRuns
       .filter((candidate) => !codexRunIsTerminal(candidate))
@@ -2125,14 +2160,18 @@ function AgentChatView({
           ? 'Input requested'
           : approvalPending
             ? 'Approval needed'
-            : (runStatus ??
-              (responsePending
-                ? responseStarted
-                  ? 'Working'
-                  : 'Sending'
-                : eventStreamState !== 'connected'
-                  ? 'Connecting'
-                  : 'Ready'))
+            : checkingReply
+              ? null
+              : (runStatus ??
+                (responsePending
+                  ? responseStarted
+                    ? 'Working'
+                    : 'Sending'
+                  : eventStreamState !== 'connected'
+                    ? 'Connecting'
+                    : historyFailure
+                      ? null
+                      : 'Ready'))
   const chat = (
     <div
       ref={rootRef}
@@ -2209,6 +2248,7 @@ function AgentChatView({
           selected={threadId ? { id: threadId, unavailable: conversationMissing } : null}
           threadPhases={threadPhases}
           canSelect={canChangeConversation}
+          historyDenied={historyDenied}
           revision={sessionRevision}
           onSelect={switchConversation}
           onArchived={setArchivedThread}
@@ -2248,9 +2288,11 @@ function AgentChatView({
             <PanelLeft className="size-3.5" aria-hidden="true" />
           </button>
           <span className="text-heading-14 text-zinc-100">Codex</span>
-          <span className="min-w-0 truncate text-label-12 text-zinc-400" aria-label="Agent status" role="status">
-            {agentStatus}
-          </span>
+          {agentStatus ? (
+            <span className="min-w-0 truncate text-label-12 text-zinc-400" aria-label="Agent status" role="status">
+              {agentStatus}
+            </span>
+          ) : null}
           {runPhase === 'authorization_required' ? (
             <Button
               type="button"
@@ -2380,6 +2422,7 @@ function AgentChatView({
                 <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
+                key={threadId}
                 ref={conversationContentRef}
                 className="mx-auto w-full max-w-3xl space-y-6"
                 role="log"
@@ -2393,8 +2436,10 @@ function AgentChatView({
                     group.subagents ? (
                       <SubagentGroup key={`agents-${threadId}-${group.id}`} events={group.subagents} names={names} />
                     ) : group.activity ? (
-                      <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
-                        {group.items.map((item) => item.card)}
+                      <ToolActivityGroup key={`activity-${group.items[0].rowKey}`}>
+                        {group.items.map((item) => (
+                          <Fragment key={item.rowKey}>{item.card}</Fragment>
+                        ))}
                       </ToolActivityGroup>
                     ) : group.items[0].appPreview ? (
                       <AppPreviewLink
@@ -2473,7 +2518,11 @@ function AgentChatView({
                   Recover unsent draft {index + 1}
                 </button>
               ))}
-              {threadId && !threadReady && recoveryFailed && !(error instanceof AgentConnectionError) ? (
+              {historyDenied ? (
+                <div className="mb-1">
+                  <ChatAccessNotice onReload={refreshChats} />
+                </div>
+              ) : threadId && !threadReady && historyFailure && !(error instanceof AgentConnectionError) ? (
                 <button
                   type="button"
                   className="mb-2 rounded px-1 text-label-12 text-zinc-400 outline-none hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400"
@@ -2481,6 +2530,13 @@ function AgentChatView({
                 >
                   Retry
                 </button>
+              ) : null}
+              {checkingReply && !error ? (
+                <WithDraft composer={composer} hasImages={images.length > 0}>
+                  <p role="status" className="mb-2 px-2 text-copy-13 text-zinc-400">
+                    You can send this message once Tengri finishes checking the last reply.
+                  </p>
+                </WithDraft>
               ) : null}
               <form
                 aria-label="Message composer"

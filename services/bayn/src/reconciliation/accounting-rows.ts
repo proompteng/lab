@@ -13,6 +13,7 @@ import {
   isSymbolName,
   isUnsignedMicros,
   isUtcInstant,
+  isUtcOrderTimestamp,
   isValidDateInstance,
 } from './cache'
 
@@ -180,6 +181,8 @@ export const tryDecodeAccountingReceiptRow = (row: Record<string, unknown>): Acc
 export interface DecodedAccountingHistoryFlatRow {
   readonly transaction: AccountingTransaction
   readonly fill: Fill
+  readonly sourceTimestamp: string
+  readonly availableAt: string
   readonly prior: { readonly quantityAtoms: string; readonly costMicros: string }
 }
 
@@ -192,7 +195,7 @@ const isOrderSide = (value: unknown): value is OrderSide => value === OrderSide.
 export const tryDecodeAccountingHistoryFlatRow = (
   row: Record<string, unknown>,
 ): DecodedAccountingHistoryFlatRow | null => {
-  if (Object.keys(row).length !== 33) return null
+  if (Object.keys(row).length !== 35) return null
   const schemaVersion = row['schema_version']
   const transactionId = row['transaction_id']
   const brokerEventId = row['broker_event_id']
@@ -225,6 +228,8 @@ export const tryDecodeAccountingHistoryFlatRow = (
   const fillPriceAtoms = row['fill_price_atoms']
   const fillFeeMicros = row['fill_fee_micros']
   const eventOccurredAt = row['event_occurred_at']
+  const sourceTimestamp = row['fill_source_timestamp']
+  const availableAt = row['event_observed_at']
   const priorQuantityAtoms = row['prior_quantity_atoms']
   const priorCostMicros = row['prior_cost_micros']
 
@@ -260,6 +265,8 @@ export const tryDecodeAccountingHistoryFlatRow = (
     !isDecimalId(fillPriceAtoms) ||
     !isUnsignedMicros(fillFeeMicros) ||
     !isUtcInstant(eventOccurredAt) ||
+    !isUtcOrderTimestamp(sourceTimestamp) ||
+    !isUtcInstant(availableAt) ||
     typeof priorQuantityAtoms !== 'string' ||
     typeof priorCostMicros !== 'string'
   )
@@ -302,5 +309,11 @@ export const tryDecodeAccountingHistoryFlatRow = (
     occurredAt: eventOccurredAt,
   }
 
-  return { transaction, fill, prior: { quantityAtoms: priorQuantityAtoms, costMicros: priorCostMicros } }
+  return {
+    transaction,
+    fill,
+    sourceTimestamp,
+    availableAt,
+    prior: { quantityAtoms: priorQuantityAtoms, costMicros: priorCostMicros },
+  }
 }

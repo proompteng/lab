@@ -1387,10 +1387,11 @@ for (const { status, close } of [
       await expect(chat.getByText('History recovery failed', { exact: true })).toHaveCount(0)
       await page.clock.runFor(1_000)
     } else {
-      await expect(chat.getByRole('alert')).toHaveText('History recovery failed')
+      await expect(chat.getByRole('alert')).toHaveText('Chats unavailable')
+      await expect(chat.getByText('History recovery failed')).toHaveCount(0)
       await page.clock.runFor(31_000)
       expect(attempts).toBe(2)
-      await exactButton(chat, 'Retry').click()
+      await exactButton(chat, 'Reload chats').click()
     }
     await expect(composer).toBeEditable()
     await expect(composer).toHaveValue('Keep my draft through recovery')
@@ -1398,6 +1399,79 @@ for (const { status, close } of [
     await expect(exactButton(chat, 'Retry')).toHaveCount(0)
     expect(attempts).toBe(3)
     expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
+  })
+}
+
+for (const recovery of ['button', 'focus', 'online'] as const) {
+  test(`recovers both chat reads with one notice via ${recovery} and keeps unsent text`, async ({ page }) => {
+    const mock = await mockTengri(page, {
+      threadStore: {
+        threads: [savedChat('thread-existing', 'Current chat', 2), savedChat('thread-other', 'Other chat', 1)],
+      },
+      resumeThreadRawJson:
+        recovery === 'online' ? codexHistory([runningTurn('turn-active')], { id: 'thread-existing' }) : undefined,
+    })
+    await selectSavedThread(page, 'thread-existing')
+    let blocked = false
+    const denial = 'Tengri request is not permitted'
+    const denied = new Set<string>()
+    for (const action of ['list-threads', 'resume-thread'] as const) {
+      await routeTengriAction(page, action, (_request, route) => {
+        if (!blocked) return route.fallback()
+        denied.add(action)
+        return replyWithError(route, 403, denial)
+      })
+    }
+    await page.goto('/')
+    const chat = desktopWindow(page, 'Tengri')
+    const sidebar = page.getByTestId('agent-conversation-sidebar')
+    const draft = composerInput(chat)
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
+    await draft.fill('Don’t send this yet')
+    await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
+    await expect(page.getByTestId('agent-event-stream')).toHaveAttribute('data-state', 'connected')
+    blocked = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(sidebar.getByRole('alert')).toHaveText('Chats unavailable')
+    await emitCodexEvent(page, {
+      kind: 'warning',
+      method: 'tengri/replayWarning',
+      threadId: 'thread-existing',
+      turnId: '',
+      text: 'Event replay needs a fresh snapshot',
+    })
+    await expect(sidebar.getByRole('alert')).toHaveCount(0)
+    await expect(chat.getByRole('alert')).toHaveText('Chats unavailable')
+    await expect(chat.getByText(denial)).toHaveCount(0)
+    await expect(chat.getByText('Ready', { exact: true })).toHaveCount(0)
+    await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    await expect(exactButton(chat, 'Retry chats')).toHaveCount(0)
+    await expect(exactButton(chat, 'Retry')).toHaveCount(0)
+    const reload = exactButton(chat, 'Reload chats')
+    await expect(reload).toBeVisible()
+    await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
+    await expect(draft).toBeDisabled()
+    expect(denied.size).toBe(2)
+    blocked = false
+    if (recovery === 'button') await reload.click()
+    else await page.evaluate((name) => window.dispatchEvent(new Event(name)), recovery)
+    await expect(draft).toBeEditable()
+    await expect(draft).toHaveValue('Don’t send this yet')
+    await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    await expect(chat.getByRole('alert')).toHaveCount(0)
+    await expect(reload).toHaveCount(0)
+    await expect.poll(() => mock.calls('list-threads')).toHaveLength(2)
+    expect(mock.calls('resume-thread')).toHaveLength(2)
+    if (recovery === 'button') {
+      await exactButton(sidebar, 'Other chat').click()
+      await expect(draft).toHaveValue('')
+      await exactButton(sidebar, 'Current chat').click()
+      await expect(draft).toHaveValue('Don’t send this yet')
+      await expect(draft).toBeEditable()
+      await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    }
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
+    expect(mock.calls('create-thread', 'send-turn', 'steer-turn')).toHaveLength(0)
   })
 }
 
@@ -1429,7 +1503,8 @@ for (const failure of [
       resumeThreadErrors: [failure],
     })
     const tengri = desktopWindow(page, 'Tengri')
-    await expect(tengri.getByText(failure.error, { exact: true })).toBeVisible()
+    const message = failure.status === 403 ? 'Chats unavailable' : failure.error
+    await expect(tengri.getByText(message, { exact: true })).toBeVisible()
     await page.clock.runFor(31_000)
     expect(mock.calls('resume-thread')).toHaveLength(1)
   })
@@ -2899,7 +2974,7 @@ test('uses the current session to recover the accepted run without another send'
 })
 
 for (const phase of ['cancelling', 'needs_reconciliation'] as const) {
-  test(`keeps ${phase} visible until the durable cleanup outcome is confirmed`, async ({ page }) => {
+  test(`keeps the composer safe during ${phase} until the run finishes`, async ({ page }) => {
     const run: TengriCodexRun = codexRun(
       '88888888-8888-4888-8888-888888888888',
       'thread-cleanup',
@@ -2920,11 +2995,26 @@ for (const phase of ['cancelling', 'needs_reconciliation'] as const) {
     await page.goto('/')
     const chat = desktopWindow(page, 'Tengri')
     const status = chat.getByLabel('Agent status', { exact: true })
-    await expect(status).toHaveText(phase === 'cancelling' ? 'Stopping' : 'Response unconfirmed')
+    await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+    if (phase === 'cancelling') await expect(status).toHaveText('Stopping')
+    else {
+      await expect(status).toHaveCount(0)
+      await expect(chat.getByText('Response unconfirmed')).toHaveCount(0)
+      await expect(chat.getByText(/once Tengri finishes checking/)).toHaveCount(0)
+      await composerInput(chat).fill('Keep my draft')
+      await expect(chat.getByText(/once Tengri finishes checking/)).toBeVisible()
+      await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+      await expect(chat.getByRole('button', { name: /^(Send message|Steer turn)$/ })).toBeDisabled()
+    }
     await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveCount(0)
     await expect(exactButton(chat, 'Check again')).toHaveCount(0)
     run.state = { phase: 'cancelled', turnId: 'turn-cleanup' }
     await expect(status).toHaveText('Ready')
+    if (phase === 'needs_reconciliation') {
+      await expect(chat.getByText(/once Tengri finishes checking/)).toHaveCount(0)
+      await expect(composerInput(chat)).toHaveValue('Keep my draft')
+      await expect(exactButton(chat, 'Send message')).toBeEnabled()
+    }
   })
 }
 
@@ -2936,7 +3026,8 @@ test('reopens the composer after an interrupted run without replaying the accept
   })
   const mock = await visitDesktop(page, { durableRun: run })
   const chat = desktopWindow(page, 'Tengri')
-  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Response unconfirmed')
+  await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveCount(0)
 
   run.state = {
     phase: 'unconfirmed',
@@ -2963,6 +3054,8 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
   await expect(thinking.locator('svg')).toHaveCount(0)
   await expect(tengri.getByText('Codex is working…', { exact: true })).toHaveCount(0)
   const label = thinking.getByText('Thinking', { exact: true })
+  // The label mounts before the animated style is applied. Sample the sweep only once it is running.
+  await expect(label).toHaveCSS('animation-duration', '1s')
   const sweep = await label.evaluate((element) => {
     const style = getComputedStyle(element)
     const frames = element
@@ -2973,7 +3066,6 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
       positions: frames.map((frame) => Number.parseFloat(String(frame.backgroundPositionX))),
     }
   })
-  await expect(label).toHaveCSS('animation-duration', '1s')
   expect(sweep.backgroundSize).toBeGreaterThan(100)
   expect(sweep.positions).toHaveLength(2)
   expect(sweep.positions[0]).toBeGreaterThan(sweep.positions[1])
@@ -5634,12 +5726,13 @@ for (const failure of [
     })
     await page.goto('/')
     const sidebar = page.getByTestId('agent-conversation-sidebar')
-    await expect(sidebar.getByRole('alert')).toHaveText(failure.body.error)
+    const blocked = failure.status === 403
+    await expect(sidebar.getByRole('alert')).toHaveText(blocked ? 'Chats unavailable' : failure.body.error)
     const deniedReads = reads
     await page.waitForTimeout(2500)
     expect(reads).toBe(deniedReads)
     denied = false
-    await exactButton(sidebar, 'Retry chats').click()
+    await exactButton(sidebar, blocked ? 'Reload chats' : 'Retry chats').click()
     await expect(exactButton(sidebar, 'Readable chat')).toBeVisible()
     await expect(sidebar.getByRole('alert')).toHaveCount(0)
   })
@@ -5958,6 +6051,65 @@ test('runs conversations concurrently while retaining each conversation draft an
   await expect(composer).toHaveValue('Second draft')
   await expect(tengri.getByRole('list', { name: 'Image attachments' })).toHaveCount(0)
   expect(mock.calls('interrupt-turn')).toHaveLength(0)
+})
+
+test('keeps command activity in its own chat when earlier history moves the groups', async ({ page }) => {
+  const mock = await visitDesktop(page, {
+    savedThread: 'thread-1',
+    threadStore: { threads: [savedChat('thread-1', 'Check the build', 1)] },
+    resumeThreadRawJson: codexHistory([
+      completedTurn('turn-0', [
+        { id: 'setup', type: 'commandExecution', aggregatedOutput: 'Installed dependencies.' },
+        agentMessage('intro', 'Ready to check.'),
+      ]),
+    ]),
+    earlierHistory: {
+      cursor: 'earlier',
+      rawJson: codexHistory([completedTurn('turn-0', [agentMessage('older', 'Workspace setup complete.')])]),
+    },
+  })
+  const chat = desktopWindow(page, 'Tengri')
+  const log = chat.getByRole('log', { name: 'Conversation' })
+  const commands = exactButton(log, 'Ran commands')
+  await expect(composerInput(chat)).toBeEditable()
+  const call = { itemId: 'build', method: 'item/started', kind: 'tool-call' as const, text: 'bun run build' }
+  const result = { itemId: 'build', kind: 'tool-output' as const, text: 'Build succeeded.' }
+  await emitCodexEvents(page, [
+    { ...call, sequence: 1 },
+    { sequence: 2, itemId: 'commentary', text: 'Checking the build.' },
+    { ...result, sequence: 3 },
+  ])
+  await expect(commands).toHaveCount(3)
+  await commands.nth(1).click()
+  await expect(log.getByText('Ran bun run build', { exact: true })).toBeVisible()
+  await exactButton(chat, 'Load earlier messages').click()
+  await expect(log.getByText('Workspace setup complete.')).toBeVisible()
+  await expect(commands).toHaveCount(3)
+  await expect(commands.nth(1)).toHaveAttribute('aria-expanded', 'true')
+  await commands.last().click()
+  await expect(log.getByRole('article', { name: 'Codex output' })).toBeVisible()
+
+  await exactButton(chat, 'New conversation').click()
+  await expect(chat.getByRole('heading', { name: 'What should we build?' })).toBeInViewport()
+  await expect(log).toBeEmpty()
+  await expect(composerInput(chat)).toBeFocused()
+  await emitCodexEvents(page, [
+    { ...result, sequence: 4, itemId: 'late' },
+    { sequence: 5, threadId: '', kind: 'thread-state', method: 'turn/started' },
+    { ...call, sequence: 6, threadId: '' },
+    { ...result, sequence: 7, threadId: '', turnId: '' },
+    { sequence: 8, threadId: '', turnId: '', kind: 'thread-state', method: 'thread/status/changed', text: 'idle' },
+  ])
+  await afterPaint(page)
+  await expect(log).toBeEmpty()
+  await expect(chat.getByRole('textbox', { name: 'Message your agent' })).toBeFocused()
+  await expect(chat.getByRole('heading', { name: 'What should we build?' })).toBeInViewport()
+  expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
+  await chat.locator('[data-conversation-id="thread-1"]').click()
+  await expect(log.getByText('Ready to check.')).toBeVisible()
+  await expect(commands).toHaveCount(1)
+  await commands.click()
+  await expect(log.getByRole('article', { name: 'Codex output' })).toContainText('Installed dependencies.')
 })
 
 test('retains draft conversation notices after assigning its first server thread identifier', async ({ page }) => {
@@ -7641,7 +7793,7 @@ test.describe('touch file previews', () => {
 })
 
 test('keeps image examples in command output as text without requesting missing previews', async ({ page }) => {
-  await mockTengri(page)
+  await mockTengri(page, { savedThread: 'thread-1' })
   const imageReads: string[] = []
   await page.route('**/api/tengri/attachments?*', (route) => {
     imageReads.push(route.request().url())
@@ -7791,7 +7943,7 @@ test('shows native image generation live and restores its inline preview and lin
 })
 
 test('renders workspace images sent by the agent inline and in file tabs', async ({ page }) => {
-  const mock = await mockTengri(page)
+  const mock = await mockTengri(page, { savedThread: 'thread-1' })
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
     'base64',

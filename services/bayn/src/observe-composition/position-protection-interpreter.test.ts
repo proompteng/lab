@@ -38,7 +38,7 @@ import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { BaynFeatureFlagsStatic } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { decideAccountProtection } from '../jev/account-protection'
-import { decideJevExit, JevExitReason } from '../jev/exit'
+import { decideJevExit, JevExitReason, type JevExitTarget } from '../jev/exit'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
@@ -787,7 +787,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
         maximumHoldingMinutes:
           options.xenonTag === undefined
             ? v60.maximumHoldingMinutes
-            : defaultXenonIntradayCorePolicy.preNoonHoldMinutes,
+            : options.xenonTag.startsWith('P2_')
+              ? defaultXenonIntradayCorePolicy.p2MidHoldMinutes
+              : defaultXenonIntradayCorePolicy.preNoonHoldMinutes,
         stopPriceMicros: stopPriceMicros.toString(),
         stopLimitPriceMicros: stopLimitPriceMicros.toString(),
         profitLimitPriceMicros: profitLimitPriceMicros.toString(),
@@ -1011,8 +1013,10 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     }
     readonly commits?: Intent[]
     readonly cancels?: string[]
+    readonly canceledTargets?: (JevExitTarget | undefined)[]
+    readonly onUnconfirmedStopLimitGap?: () => void
   }) => {
-    const { sc, at, recon, protective, commits, cancels } = params
+    const { sc, at, recon, protective, commits, cancels, canceledTargets } = params
     return Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(at))
@@ -1035,10 +1039,11 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
             _tag: 'Mutation',
             executionProgram: {
               ...sandboxExecutionProgram(sc.fx.generationHash),
-              cancelProtectionOrder: (intentId, brokerOrderId) =>
+              cancelProtectionOrder: (intentId, brokerOrderId, exitTarget) =>
                 Effect.sync(() => {
                   if (!cancels) throw new Error('unexpected protection cancel')
                   cancels.push(`${intentId}:${brokerOrderId}`)
+                  canceledTargets?.push(exitTarget)
                   return {
                     _tag: 'Accepted' as const,
                     phase: 'Fresh' as const,
@@ -1053,6 +1058,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
           },
           closeDue: params.closeDue ?? false,
           closeExpiresAt: params.closeExpiresAt ?? sc.fx.cycle.window.executionCloseAt,
+          ...(params.onUnconfirmedStopLimitGap === undefined
+            ? {}
+            : { onUnconfirmedStopLimitGap: params.onUnconfirmedStopLimitGap }),
         })
       }).pipe(
         withFixtureIntentStore({
@@ -1728,6 +1736,273 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     expect(fracRes).toEqual({ _tag: 'Ready', liquidationRequired: true })
   })
 
+  test.each([false, true])(
+    'signals onUnconfirmedStopLimitGap only on unconfirmed executable-side stop-limit breach (short=%s)',
+    async (short) => {
+      const sc = await buildV60Scenario({
+        symbol: short ? 'INTC' : 'NFLX',
+        short,
+        totalShares: 100,
+        filledShares: 100,
+        accountId: short ? 'v60-gap-cb-short' : 'v60-gap-cb-long',
+        entryPriceMicros: short ? 50_000_000n : 250_000_000n,
+      })
+      const { parent: entryOrder, profit, stop } = sc.makeBracketOrders(sc.fx.baseAt, 100)
+      const stopPx = Number(sc.stopPriceMicros) / 1_000_000
+      const limitPx = Number(sc.stopLimitPriceMicros) / 1_000_000
+      const safeMark = sc.entryMicros
+      const recon = sc.makeReconV8(
+        sc.fx.baseAt,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, safeMark, sc.fx.baseAt)],
+        [entryOrder, profit, stop],
+      )
+      const portfolio = sc.makePortfolioFor(recon, 100, [sc.entryIntent.intentId])
+      const protective: StoredIntent[] = [
+        {
+          intent: sc.entryIntent,
+          decision: { ...sc.fx.entryDecision, intentId: sc.entryIntent.intentId, policyHash: sc.v8PolicyHash },
+          stateVersion: 1,
+          updatedAt: sc.fx.entryAt,
+        },
+      ]
+
+      // 1. Executable side strictly past stopLimit while opposite side stays clear and broker mark is safe -> fires callback.
+      let gapSignals = 0
+      const gapRes = await runAdvance({
+        sc,
+        at: sc.fx.baseAt,
+        recon,
+        protective,
+        portfolio,
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 1.0 : limitPx - 0.5,
+          short ? limitPx + 0.5 : stopPx + 1.0,
+          sc.fx.baseAt,
+        ),
+        flags: { xenonTripleRisk: true },
+        onUnconfirmedStopLimitGap: () => {
+          gapSignals += 1
+        },
+      })
+      expect(gapSignals).toBe(1)
+      expect(gapRes).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+      // 2. Executable side between stopPrice and stopLimitPrice -> does not fire callback.
+      let betweenSignals = 0
+      const betweenRes = await runAdvance({
+        sc,
+        at: sc.fx.baseAt,
+        recon,
+        protective,
+        portfolio,
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 0.5 : stopPx - 0.05,
+          short ? stopPx + 0.05 : stopPx + 0.5,
+          sc.fx.baseAt,
+        ),
+        flags: { xenonTripleRisk: true },
+        onUnconfirmedStopLimitGap: () => {
+          betweenSignals += 1
+        },
+      })
+      expect(betweenSignals).toBe(0)
+      expect(betweenRes).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+      // 3. Confirmed dual-source gap (broker mark also past stopLimit) -> cancels without firing callback.
+      let confirmedSignals = 0
+      const cancels: string[] = []
+      const gappedMark = short ? sc.stopLimitPriceMicros + 500_000n : sc.stopLimitPriceMicros - 500_000n
+      const confirmedRecon = sc.makeReconV8(
+        sc.fx.baseAt,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, gappedMark, sc.fx.baseAt)],
+        [entryOrder, profit, stop],
+      )
+      const confirmedRes = await runAdvance({
+        sc,
+        at: sc.fx.baseAt,
+        recon: confirmedRecon,
+        protective,
+        portfolio: sc.makePortfolioFor(confirmedRecon, 100, [sc.entryIntent.intentId]),
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 1.0 : limitPx - 0.5,
+          short ? limitPx + 0.5 : stopPx + 1.0,
+          sc.fx.baseAt,
+        ),
+        flags: { xenonTripleRisk: true },
+        cancels,
+        onUnconfirmedStopLimitGap: () => {
+          confirmedSignals += 1
+        },
+      })
+      expect(confirmedSignals).toBe(0)
+      expect(cancels.length).toBe(1)
+      expect(confirmedRes).toMatchObject({ _tag: 'PostMutationReconciliation' })
+    },
+  )
+
+  test.each([false, true])(
+    'unconfirmed IEX stop crossing coinciding with P2_EXIT falls through and cancels with P2_EXIT (short=%s)',
+    async (short) => {
+      const entryPriceMicros = short ? 50_000_000n : 250_000_000n
+      const sc = await buildV60Scenario({
+        symbol: short ? 'INTC' : 'NFLX',
+        short,
+        totalShares: 100,
+        filledShares: 100,
+        accountId: short ? 'v60-iex-p2-priority-short' : 'v60-iex-p2-priority-long',
+        entryPriceMicros,
+        xenonTag: 'P2_MID_SEMI',
+      })
+      const calendar = sc.fx.native.snapshot.manifest.calendar
+      const session = regularEquitySessions(calendar).find(
+        (day) => day.date === sc.fx.cycle.identity.executionSessionDate,
+      )!
+      const p2At = utcInstantFromEpochMillis(Date.parse(session.openAt) + 330 * 60_000 + 32_000)
+      const entryAt = utcInstantFromEpochMillis(Date.parse(p2At) - 5 * 60_000)
+      const { parent: entryOrder, profit, stop } = sc.makeBracketOrders(p2At, 100)
+      const stopPx = Number(sc.stopPriceMicros) / 1_000_000
+      const limitPx = Number(sc.stopLimitPriceMicros) / 1_000_000
+      const recon = sc.makeReconV8(
+        p2At,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, sc.entryMicros, p2At)],
+        [entryOrder, profit, stop],
+      )
+      const basePortfolio = sc.makePortfolioFor(recon, 100, [sc.entryIntent.intentId])
+      const portfolio = {
+        ...basePortfolio,
+        entryFills: basePortfolio.entryFills.map((fill) => ({ ...fill, occurredAt: entryAt })),
+      }
+      const protective: StoredIntent[] = [
+        {
+          intent: sc.entryIntent,
+          decision: { ...sc.fx.entryDecision, intentId: sc.entryIntent.intentId, policyHash: sc.v8PolicyHash },
+          stateVersion: 1,
+          updatedAt: entryAt,
+        },
+      ]
+      const barClose = Number(entryPriceMicros) / 1_000_000
+
+      // Adverse negative control: before P2_EXIT and before MaximumHold due, unconfirmed IEX stop preserves armed protection.
+      const beforeDueAt = utcInstantFromEpochMillis(Date.parse(session.openAt) + 328 * 60_000 + 32_000)
+      const beforeOrders = sc.makeBracketOrders(beforeDueAt, 100)
+      const beforeRecon = sc.makeReconV8(
+        beforeDueAt,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, sc.entryMicros, beforeDueAt)],
+        [beforeOrders.parent, beforeOrders.profit, beforeOrders.stop],
+      )
+      const beforeBase = sc.makePortfolioFor(beforeRecon, 100, [sc.entryIntent.intentId])
+      const beforePortfolio = {
+        ...beforeBase,
+        entryFills: beforeBase.entryFills.map((fill) => ({ ...fill, occurredAt: entryAt })),
+      }
+      const beforeCancels: string[] = []
+      const beforeRes = await runAdvance({
+        sc,
+        at: beforeDueAt,
+        recon: beforeRecon,
+        protective,
+        portfolio: beforePortfolio,
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 0.5 : stopPx - 0.05,
+          short ? stopPx + 0.05 : stopPx + 0.5,
+          beforeDueAt,
+          { sessionOpenAt: session.openAt, barClose },
+        ),
+        flags: { xenonTripleRisk: true },
+        cancels: beforeCancels,
+      })
+      expect(beforeCancels, 'before-due').toEqual([])
+      expect(beforeRes, 'before-due').toMatchObject({
+        _tag: 'Step',
+        step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' },
+      })
+
+      // At P2_EXIT due: both between-stop-and-limit and past-stop-limit-no-refresh-callback cancel with P2_EXIT.
+      for (const [label, bidPrice, askPrice] of [
+        ['between-stop-and-limit', short ? stopPx - 0.5 : stopPx - 0.05, short ? stopPx + 0.05 : stopPx + 0.5],
+        [
+          'past-stop-limit-no-refresh-callback',
+          short ? stopPx - 1.0 : limitPx - 0.5,
+          short ? limitPx + 0.5 : stopPx + 1.0,
+        ],
+      ] as const) {
+        const cancels: string[] = []
+        const canceledTargets: (JevExitTarget | undefined)[] = []
+        const res = await runAdvance({
+          sc,
+          at: p2At,
+          recon,
+          protective,
+          portfolio,
+          marketData: makeMarketService(sc.symbol, bidPrice, askPrice, p2At, {
+            sessionOpenAt: session.openAt,
+            barClose,
+          }),
+          flags: { xenonTripleRisk: true },
+          cancels,
+          canceledTargets,
+        })
+        expect(cancels, label).toEqual([`${sc.entryIntent.intentId}:${profit.brokerOrderId}`])
+        expect(canceledTargets[0]?.reason, label).toBe(JevExitReason.XenonPhaseClose)
+        expect(res, label).toMatchObject({ _tag: 'PostMutationReconciliation' })
+      }
+    },
+  )
+
+  test.each([false, true])(
+    'unconfirmed IEX stop crossing when MaximumHold is already due never demotes to JEV_POSITION_HELD (short=%s)',
+    async (short) => {
+      const { evaluateJevPositionManagement } = await import('../jev/runtime')
+      const entryPriceMicros = short ? 50_000_000n : 250_000_000n
+      const sc = await buildV60Scenario({
+        symbol: short ? 'INTC' : 'NFLX',
+        short,
+        totalShares: 100,
+        filledShares: 100,
+        accountId: short ? 'v60-iex-maxhold-short' : 'v60-iex-maxhold-long',
+        entryPriceMicros,
+      })
+      const entryMs = Date.parse(sc.fx.entryAt)
+      const dueMs = entryMs + sc.plan.levels.maximumHoldingMinutes * 60_000
+      const maxHoldAt = utcInstantFromEpochMillis(dueMs - 29_000)
+      const { parent: entryOrder, profit, stop } = sc.makeBracketOrders(maxHoldAt, 100)
+      const recon = sc.makeReconV8(
+        maxHoldAt,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, sc.entryMicros, maxHoldAt)],
+        [entryOrder, profit, stop],
+      )
+      const portfolio = sc.makePortfolioFor(recon, 100, [sc.entryIntent.intentId])
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(maxHoldAt))
+          return yield* evaluateJevPositionManagement({
+            cycle: sc.fx.cycle,
+            entryDecisionHash: sc.document.contentHash,
+            authorityGenerationHash: sc.fx.generationHash,
+            protocol: v60,
+            calendar: sc.fx.native.snapshot.manifest.calendar,
+            brokerState: recon.brokerState,
+            marketData: {
+              check: Effect.void,
+              verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+              loadSnapshot: () => Effect.die(new Error('MaximumHold must bypass snapshot loading')),
+            },
+            symbol: sc.symbol,
+            suppressProtectiveStop: true,
+          })
+        }).pipe(
+          Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(result).toMatchObject({ _tag: 'Exit', target: { reason: JevExitReason.MaximumHold } })
+    },
+  )
+
   test('readProtectionRelease fails closed on conflicting partial fill, GTC bracket leg, and standalone GTC stop', async () => {
     const accountId = 'v60-release-guard'
     const cycleId = '1'.repeat(64)
@@ -1777,8 +2052,11 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
       ...(status === BrokerOrderStatus.Canceled ? { canceledAt: checkedAt } : {}),
       observedAt: opts?.observedAt ?? checkedAt,
     })
-    const makeBasisAndRead = (mode: 'gtc-leg' | 'racing-fill' | 'standalone-gtc') => {
+    const makeBasisAndRead = (
+      mode: 'gtc-leg' | 'racing-fill' | 'standalone-gtc' | 'late-filled-at' | 'valid-filled-at',
+    ) => {
       const intentId = 'a'.repeat(64)
+      const isPartial = mode === 'late-filled-at' || mode === 'valid-filled-at'
       const tp = makeBrokerOrder(
         'tp-1',
         'NFLX',
@@ -1786,13 +2064,16 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
         BrokerOrderType.Limit,
         BrokerOrderStatus.Canceled,
         sh(120).toString(),
-        mode === 'racing-fill' ? sh(10).toString() : '0',
+        mode === 'racing-fill' || isPartial ? sh(10).toString() : '0',
         {
           parent: 'p-1',
           tif: mode === 'gtc-leg' ? BrokerTimeInForce.GoodUntilCanceled : BrokerTimeInForce.Day,
           limitPriceMicros: '287500000',
         },
       )
+      if (isPartial) {
+        ;(tp as { filledAt?: string }).filledAt = mode === 'late-filled-at' ? '2026-09-04T15:00:00.001Z' : requestedAt
+      }
       const sl = makeBrokerOrder(
         'sl-1',
         'NFLX',
@@ -1843,19 +2124,27 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
         clientOrderId: 'cid-tp-1',
         parentBrokerOrderId: 'p-1',
         side: OrderSide.Sell,
-        filledQuantityAtoms: '0',
+        filledQuantityAtoms: mode === 'late-filled-at' || mode === 'valid-filled-at' ? sh(10).toString() : '0',
         limitPriceMicros: '287500000',
-        status: OrderStatus.New,
+        status: mode === 'late-filled-at' || mode === 'valid-filled-at' ? OrderStatus.PartiallyFilled : OrderStatus.New,
       }
       const priorSl = {
         ...priorTp,
         brokerOrderId: 'sl-1',
         clientOrderId: 'cid-sl-1',
         orderType: OrderType.StopLimit,
+        filledQuantityAtoms: '0',
+        status: OrderStatus.New,
         limitPriceMicros: '245750000',
         stopPriceMicros: '246250000',
       }
-      const position = makePositionRecord(accountId, 'NFLX', 120, 250_000_000n, requestedAt)
+      const position = makePositionRecord(
+        accountId,
+        'NFLX',
+        mode === 'late-filled-at' || mode === 'valid-filled-at' ? 110 : 120,
+        250_000_000n,
+        requestedAt,
+      )
       const basis: ProtectionReleaseBasis = {
         command: { accountId, intentId, brokerOrderId: 'tp-1', requestedAt },
         acceptedAt,
@@ -1889,9 +2178,13 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
           createdAt: requestedAt,
         },
         retainedIntents: [],
-        postedFills: [
-          { orderId: 'p-1', filledQuantityAtoms: sh(120).toString(), signedQuantityAtoms: sh(120).toString() },
-        ],
+        postedFills:
+          mode === 'late-filled-at' || mode === 'valid-filled-at'
+            ? [
+                { orderId: 'p-1', filledQuantityAtoms: sh(120).toString(), signedQuantityAtoms: sh(120).toString() },
+                { orderId: 'tp-1', filledQuantityAtoms: sh(10).toString(), signedQuantityAtoms: (-sh(10)).toString() },
+              ]
+            : [{ orderId: 'p-1', filledQuantityAtoms: sh(120).toString(), signedQuantityAtoms: sh(120).toString() }],
         trigger: {
           cycleId,
           symbols: ['NFLX'],
@@ -1913,12 +2206,13 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
                 positionsObservedAt: requestedAt,
                 orders: [priorOrder, priorTp, priorSl],
                 ordersObservedAt: requestedAt,
+                reconciliation: { reconciledAt: requestedAt },
               },
             },
           },
         } as unknown as ProtectionReleaseBasis['trigger'],
       }
-      const ev = (requestId: string) => ({ requestId, observedAt: checkedAt, contentHash: 'e'.repeat(64) })
+      const ev = (requestId: string) => ({ requestId, status: 200, observedAt: checkedAt, contentHash: 'e'.repeat(64) })
       const read = {
         orderByClientId: () => Effect.succeed({ value: parent, evidence: ev('client') }),
         orderById: () => Effect.die(new Error('unexpected orderById')),
@@ -1932,9 +2226,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
               assetClass: AssetClass.UsEquity,
               symbol: 'NFLX',
               side: PositionSide.Long,
-              quantityAtoms: sh(120).toString(),
-              marketValueMicros: (120n * 250_000_000n).toString(),
-              costBasisMicros: (120n * 250_000_000n).toString(),
+              quantityAtoms: sh(isPartial ? 110 : 120).toString(),
+              marketValueMicros: (BigInt(isPartial ? 110 : 120) * 250_000_000n).toString(),
+              costBasisMicros: (BigInt(isPartial ? 110 : 120) * 250_000_000n).toString(),
               unrealizedPnlMicros: '0',
               averageEntryPriceMicros: '250000000',
               marketPriceMicros: '250000000',
@@ -1949,6 +2243,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
             status: 'ACTIVE',
             currency: 'USD',
             cashMicros: '0',
+            cashReportingQuantumMicros: '10000',
+            cryptoStatus: null,
+            cryptoFeeTier: null,
             equityMicros: '93514660000',
             buyingPowerMicros: '0',
             lastEquityMicros: '93514660000',
@@ -1965,7 +2262,7 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
       return { basis, read }
     }
 
-    const runRelease = (mode: 'gtc-leg' | 'racing-fill' | 'standalone-gtc') => {
+    const runRelease = (mode: 'gtc-leg' | 'racing-fill' | 'standalone-gtc' | 'late-filled-at' | 'valid-filled-at') => {
       const { basis, read } = makeBasisAndRead(mode)
       return Effect.runPromise(
         Effect.gen(function* () {
@@ -1978,5 +2275,7 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     expect(await runRelease('gtc-leg')).toEqual({ _tag: 'Unproven', reason: 'broker-group' })
     expect(await runRelease('racing-fill')).toEqual({ _tag: 'Unproven', reason: 'changed-group' })
     expect(await runRelease('standalone-gtc')).toEqual({ _tag: 'Unproven', reason: 'cancel-binding' })
+    expect(await runRelease('late-filled-at')).toEqual({ _tag: 'Unproven', reason: 'changed-group' })
+    expect(await runRelease('valid-filled-at')).toMatchObject({ _tag: 'VerifiedProtectionRelease' })
   })
 })

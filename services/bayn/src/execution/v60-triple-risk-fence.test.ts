@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Cause, Effect, Exit, Option, Result } from 'effect'
+import { fixedCapitalPricing } from '../testing/execution-capital.test-support'
 
 import {
   AccountStatus,
@@ -17,8 +18,21 @@ import {
   type Position,
   type ReadEvidence,
 } from '../broker/alpaca/model'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity, type BrokerIdentity } from '../broker/identity'
+import { defaultBaynFeatureFlags } from '../feature-flags'
 import { canonicalHashV1Result } from '../hash'
+import { decideJevEntry } from '../jev/decision'
+import { candidateJevProtocolV60Document } from '../jev/protocol'
+import { compileJevEntry } from '../jev/runtime'
+import { committedTripleRisk } from '../jev/xenon-capital'
+import {
+  buildAndDecodeExecutionDoc,
+  buildBatchResultForFixture,
+  makeScaleFixture,
+  TRIPLE_RISK_FLAGS,
+  type HeldPositionSpec,
+} from '../jev/xenon-risk.test-support'
 import { v56PortfolioRiskPolicy, v60PortfolioRiskPolicy } from '../jev/v47-equity-policy'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { BrokerMode, evaluate, type State as RiskState } from '../risk'
@@ -44,15 +58,21 @@ import {
   ReconciliationStatus,
   RiskOutcome,
   TimeInForce,
+  intentPlanSchemaVersion,
   isBracketProtection,
   type Intent,
   type RiskDecision,
 } from './contracts'
-import type { StoredIntent } from './intents/domain'
-import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } from './mutation-authority'
+import { makeExecutionIntentFromDecodedPlan, type StoredIntent } from './intents/domain'
+import {
+  validateExecutionBrokerSubmitSnapshot,
+  validateExecutionCapitalLimits,
+  type ExecutionCapitalLimitContext,
+} from './mutation-authority'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from './risk-policy'
 import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from './runtime-authority'
+import { SubmissionDenialReason, submissionDenialReason } from './submission-denial'
 import { authorizeFinalBrokerSubmit, makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
@@ -68,9 +88,7 @@ const readEvidence = {
 } satisfies ReadEvidence
 const readResult = <A>(value: A) => ({ value, evidence: readEvidence })
 
-const v8Policy = Result.getOrThrow(
-  makeV8PaperExecutionRiskPolicy(accountId, ['AAPL', 'AMD', 'META', 'MU', 'NVDA', 'QQQ']),
-)
+const v8Policy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, candidateJevProtocolV60Document.universe))
 const v7Policy = Result.getOrThrow(
   makeV7PaperExecutionRiskPolicy(accountId, ['AAPL', 'AMD', 'META', 'MU', 'NVDA', 'QQQ']),
 )
@@ -92,13 +110,16 @@ const makeStrategy = (parameterSchemaVersion = 'bayn.jev.protocol.v60'): Executi
   parameterSchemaVersion,
 })
 
-const makeBrokerIdentityFor = (environment: BrokerEnvironment = BrokerEnvironment.Sandbox): BrokerIdentity =>
+const makeBrokerIdentityFor = (
+  environment: BrokerEnvironment = BrokerEnvironment.Sandbox,
+  id = accountId,
+): BrokerIdentity =>
   Result.getOrThrow(
     makeBrokerIdentity({
       schemaVersion: 'bayn.broker-identity.v2',
       provider: BrokerProvider.Alpaca,
       environment,
-      accountId,
+      accountId: id,
     }),
   )
 
@@ -281,6 +302,7 @@ const baseContext = (overrides: ContextOverrides = {}): ExecutionCapitalLimitCon
     maxDailyTradedNotionalMicros: null,
     dayStartEquityMicros: '100000000000',
     peakEquityMicros: '100000000000',
+    sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
     maxDrawdownMicros: v8Policy.maxDrawdownMicros,
     ...rest,
   }
@@ -387,9 +409,11 @@ const checkCapitalLimits = (input: CapitalCheckInput) => {
       positions: [...held.map((h) => h.position), ...(input.positions ?? [])],
       openOrders: [...held.flatMap((h) => h.openOrders), ...(input.openOrders ?? [])],
     },
-    notional,
-    notional,
-    new Map([...held.flatMap((h) => h.notionals), ...(input.openNotionals ?? [])]),
+    fixedCapitalPricing(
+      notional,
+      notional,
+      new Map([...held.flatMap((h) => h.notionals), ...(input.openNotionals ?? [])]),
+    ),
     input.ctx ?? baseContext(),
   )
 }
@@ -404,11 +428,14 @@ const makeRuntimeSetup = (input: {
   readonly policy?: typeof v8Policy | typeof v7Policy
   readonly intent: Intent
   readonly storedIntent?: Intent
+  readonly decision?: RiskDecision
   readonly account: Account
   readonly positions?: readonly Position[]
   readonly openOrders?: readonly Order[]
+  readonly sessionDrawdown?: ExecutionCapitalLimitContext['sessionDrawdown'] | null
   readonly peakEquityMicros?: string
   readonly committedXenonTripleRisk?: boolean
+  readonly committedEntryReferencePriceMicros?: string
   readonly allowShortBrokerReads?: boolean
   readonly isCloseOnlyIntent?: ExecutionProgramDependencies['isCloseOnlyIntent']
   readonly lockGrant?: () => Effect.Effect<ReturnType<typeof grantedCapitalAuthority>>
@@ -421,7 +448,7 @@ const makeRuntimeSetup = (input: {
   let grantLocks = 0
   let startedRequestHash = ''
   const storedIntent: Intent = { ...(input.storedIntent ?? input.intent), state: IntentState.IoStarted }
-  const decision: RiskDecision = {
+  const decision: RiskDecision = input.decision ?? {
     schemaVersion: 'bayn.paper-risk-decision.v1',
     decisionId: storedIntent.riskDecisionId ?? '6'.repeat(64),
     inputHash: '7'.repeat(64),
@@ -432,30 +459,32 @@ const makeRuntimeSetup = (input: {
     decidedAt: activeAt,
     expiresAt: '2026-12-29T18:00:00.000Z',
   }
+  const observedAt = decision.decidedAt
+  const observed = <A>(value: A) => ({ value, evidence: { ...readEvidence, observedAt } })
   const stored: StoredIntent = {
     intent: storedIntent,
     decision,
     stateVersion: 1,
-    updatedAt: activeAt,
+    updatedAt: observedAt,
   }
   const brokerRead: BrokerReadShape = submissionProjectionFixture({
-    account: Effect.succeed(readResult(input.account)),
+    account: Effect.succeed(observed(input.account)),
     accountConfiguration: input.allowShortBrokerReads
-      ? Effect.succeed(readResult({ noShorting: false, shortingEnabled: true, observedAt: activeAt } as never))
+      ? Effect.succeed(observed({ noShorting: false, shortingEnabled: true, observedAt } as never))
       : Effect.die('unused'),
     assetBySymbol: (symbol) =>
       Effect.succeed(
-        readResult(
+        observed(
           input.allowShortBrokerReads
             ? {
-                ...brokerAssetFixture(symbol, activeAt),
+                ...brokerAssetFixture(symbol, observedAt),
                 equityShort: { marginable: true, shortable: true, easyToBorrow: true },
               }
-            : brokerAssetFixture(symbol, activeAt),
+            : brokerAssetFixture(symbol, observedAt),
         ),
       ),
-    positions: Effect.succeed(readResult(positions)),
-    orders: () => Effect.succeed(readResult(openOrders)),
+    positions: Effect.succeed(observed(positions)),
+    orders: () => Effect.succeed(observed(openOrders)),
     orderById: () => Effect.die('unused'),
     orderByClientId: () => Effect.die('unused'),
     feeActivities: () => Effect.die('unused'),
@@ -510,7 +539,7 @@ const makeRuntimeSetup = (input: {
           consistencyDelayMs: 0,
           brokerOrderId: (order as { readonly brokerOrderId: string }).brokerOrderId,
           evidence,
-          occurredAt: activeAt,
+          occurredAt: observedAt,
         }),
       submitDenied: () => Effect.die('unexpected submitDenied'),
       submitRejected: () => Effect.die('unexpected submitRejected'),
@@ -524,9 +553,21 @@ const makeRuntimeSetup = (input: {
         dailyTradedNotionalMicros: '0',
         dayStartEquityMicros: input.account.lastEquityMicros,
         peakEquityMicros: input.peakEquityMicros ?? input.account.lastEquityMicros,
+        ...(input.sessionDrawdown === null
+          ? {}
+          : {
+              sessionDrawdown: input.sessionDrawdown ?? {
+                highWaterEquityMicros: input.account.lastEquityMicros,
+                priorDenial: false,
+                maxDrawdownBpsFloor: 0,
+              },
+            }),
         ...(input.committedXenonTripleRisk === undefined
           ? {}
           : { committedXenonTripleRisk: input.committedXenonTripleRisk }),
+        ...(input.committedEntryReferencePriceMicros === undefined
+          ? {}
+          : { committedEntryReferencePriceMicros: input.committedEntryReferencePriceMicros }),
       })
     },
     persistedCapitalGrants: {
@@ -539,9 +580,9 @@ const makeRuntimeSetup = (input: {
       },
       read: () => Effect.die('unused'),
     },
-    currentUtcInstant: Effect.succeed(activeAt),
-    entrySubmitExpiresAt: '2026-12-29T18:00:00.000Z',
-    closeSubmitExpiresAt: '2026-12-29T18:00:00.000Z',
+    currentUtcInstant: Effect.succeed(observedAt),
+    entrySubmitExpiresAt: decision.expiresAt,
+    closeSubmitExpiresAt: decision.expiresAt,
     ...(input.isCloseOnlyIntent === undefined ? {} : { isCloseOnlyIntent: input.isCloseOnlyIntent }),
     ...(input.protectionProof === undefined
       ? {}
@@ -584,11 +625,11 @@ describe('v60 triple-risk final broker submit fence', () => {
     const heldA = makeHeldBracketPair({ symbol: 'NVDA', shares: 1393n })
     const heldB = makeHeldBracketPair({ symbol: 'AMD', shares: 1393n })
     const exactGrossRemaining = 278_717_000_000n - 278_600_000_000n // $117
-    const unitUnprotectedIntent = makeBracketIntent({
+    // One share risks $1.032039 including entry and conservative stop-limit fees.
+    const unitIntent = makeBracketIntent({
       quantityAtoms: '1000000000',
       limitPriceMicros: '100000000',
       notionalLimitMicros: '100000000',
-      protection: undefined,
     })
 
     const boundaryPairs: readonly {
@@ -630,14 +671,14 @@ describe('v60 triple-risk final broker submit fence', () => {
       {
         label: 'daily loss $12,000',
         okInput: {
-          intent: unitUnprotectedIntent,
-          account: makeAccount({ lastEquityMicros: '112000000000' }),
-          ctx: baseContext({ dayStartEquityMicros: '112000000000', peakEquityMicros: '112000000000' }),
+          intent: unitIntent,
+          account: makeAccount({ lastEquityMicros: '111998967961' }),
+          ctx: baseContext({ dayStartEquityMicros: '111998967961', peakEquityMicros: '111998967961' }),
         },
         overInput: {
-          intent: unitUnprotectedIntent,
+          intent: unitIntent,
           account: makeAccount({ lastEquityMicros: '112000000001' }),
-          ctx: baseContext({ dayStartEquityMicros: '112000000001', peakEquityMicros: '112000000001' }),
+          ctx: baseContext({ peakEquityMicros: '112000000001' }),
         },
         expectedFailure: {
           _tag: 'DailyLossLimitExceeded',
@@ -648,11 +689,11 @@ describe('v60 triple-risk final broker submit fence', () => {
       {
         label: 'drawdown $16,867.37',
         okInput: {
-          intent: unitUnprotectedIntent,
-          ctx: baseContext({ peakEquityMicros: '116867370000' }),
+          intent: unitIntent,
+          ctx: baseContext({ peakEquityMicros: '116866337961' }),
         },
         overInput: {
-          intent: unitUnprotectedIntent,
+          intent: unitIntent,
           ctx: baseContext({ peakEquityMicros: '116867370001' }),
         },
         expectedFailure: {
@@ -668,6 +709,21 @@ describe('v60 triple-risk final broker submit fence', () => {
       expect(checkCapitalLimits(pair.overInput), `${pair.label} +1`).toMatchObject({
         _tag: 'Failure',
         failure: pair.expectedFailure,
+      })
+    }
+
+    for (const [budget, ctx] of [
+      ['daily', baseContext({ dayStartEquityMicros: '111998967962' })],
+      ['drawdown', baseContext({ peakEquityMicros: '116866337962' })],
+    ] as const) {
+      expect(checkCapitalLimits({ intent: unitIntent, ctx })).toMatchObject({
+        _tag: 'Failure',
+        failure: {
+          _tag: 'ProjectedEntryRiskExceeded',
+          budget,
+          remainingMicros: '1032038',
+          projectedMicros: '1032039',
+        },
       })
     }
 
@@ -863,12 +919,12 @@ describe('v60 triple-risk final broker submit fence', () => {
       lastEquityMicros: '80000000000',
       buyingPowerMicros: '400000000000',
     })
-    const ctx80kOn = baseContext({ dayStartEquityMicros: '80000000000', peakEquityMicros: '80000000000' })
-    const ctx80kOff = baseContext({
+    const ctx80kOn = baseContext({
       dayStartEquityMicros: '80000000000',
       peakEquityMicros: '80000000000',
-      committedXenonTripleRisk: false,
+      sessionDrawdown: { highWaterEquityMicros: '80000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
     })
+    const ctx80kOff = { ...ctx80kOn, committedXenonTripleRisk: false }
 
     // ON @ $80k equity: 150% symbol = $120,000 (< V8 $139,358).
     const symIntent = (micros: string) => makeSingleShareBracket(micros, '130000000000', '119500000000', '119400000000')
@@ -1023,12 +1079,13 @@ describe('v60 triple-risk final broker submit fence', () => {
         label: 'open buy $100k + short 1.5x collateral $150k',
         input: {
           intent: shortMu,
+          ctx: baseContext({ committedShortBidMicros: 100_000_000n }),
           account: makeAccount({ buyingPowerMicros: '249999999999' }),
           openOrders: [makeOrder({ brokerOrderId: 'open-buy-amd' })],
           openNotionals: [['open-buy-amd', 100_000_000_000n]],
         },
         availableMicros: '249999999999',
-        proposedMicros: '250000000000',
+        proposedMicros: '250002070000',
       },
       {
         label: 'uncovered open buy $120k + new buy $100k',
@@ -1039,7 +1096,7 @@ describe('v60 triple-risk final broker submit fence', () => {
           openNotionals: [['open-buy-amd-120', 120_000_000_000n]],
         },
         availableMicros: '219999999999',
-        proposedMicros: '220000000000',
+        proposedMicros: '220000010000',
       },
       {
         label: 'over-covering buy against 500 held short + new buy $100k',
@@ -1051,7 +1108,7 @@ describe('v60 triple-risk final broker submit fence', () => {
           openNotionals: [['over-cover-amd', 60_000_000_000n]],
         },
         availableMicros: '159999999999',
-        proposedMicros: '160000000000',
+        proposedMicros: '160000010000',
       },
     ]
 
@@ -1071,7 +1128,7 @@ describe('v60 triple-risk final broker submit fence', () => {
       Result.isSuccess(
         checkCapitalLimits({
           intent: buyMu,
-          account: makeAccount({ buyingPowerMicros: '100000000000' }),
+          account: makeAccount({ buyingPowerMicros: '100000010000' }),
           held: [heldLong, heldShort],
         }),
       ),
@@ -1153,6 +1210,191 @@ describe('v60 triple-risk final broker submit fence', () => {
       input: Omit<Parameters<typeof makeRuntimeSetup>[0], 'allowShortBrokerReads' | 'isCloseOnlyIntent'>,
     ) => makeRuntimeSetup({ ...input, allowShortBrokerReads: true })
 
+    const afterLoss = makeAccount({
+      cashMicros: '92547820000',
+      equityMicros: '92547820000',
+      lastEquityMicros: '93005280000',
+      buyingPowerMicros: '370191280000',
+    })
+    const entry = (shares: bigint, short = false) =>
+      makeBracketIntent({
+        side: short ? OrderSide.Sell : OrderSide.Buy,
+        quantityAtoms: (shares * 1_000_000_000n).toString(),
+        notionalLimitMicros: (shares * 100_000_000n).toString(),
+        protection: short
+          ? {
+              _tag: 'EquityShortBracket',
+              profitLimitPriceMicros: '85000000',
+              stopPriceMicros: '101500000',
+              stopLimitPriceMicros: '101700000',
+            }
+          : {
+              _tag: 'Bracket',
+              profitLimitPriceMicros: '115000000',
+              stopPriceMicros: '98500000',
+              stopLimitPriceMicros: '98300000',
+            },
+      })
+
+    for (const [enabled, shares, budget] of [
+      [false, 380n, '647834740'],
+      [true, 1141n, '1943504220'],
+    ] as const) {
+      test(`checks the ${enabled ? 210 : 70}bp order budget at the executable collar including both fees`, async () => {
+        for (const short of [false, true]) {
+          const submit = (quantity: bigint) => {
+            const intent = entry(quantity, short)
+            const { deps } = makeEntryRuntimeSetup({
+              intent,
+              account: afterLoss,
+              peakEquityMicros: '100080975000',
+              committedXenonTripleRisk: enabled,
+              committedEntryReferencePriceMicros: '100000000',
+            })
+            return runFinalSubmit(defaultSandboxAuth, intent, deps)
+          }
+          expect((await submit(shares)).posts).toBe(1)
+          expect((shares + 1n) * 1_700_000n).toBeLessThan(BigInt(budget))
+          const over = await submit(shares + 1n)
+          expect(over.posts).toBe(0)
+          expect(Exit.isFailure(over.exit) && Cause.squash(over.exit.cause)).toMatchObject({
+            _tag: 'ProjectedEntryRiskExceeded',
+            budget: 'order',
+            remainingMicros: budget,
+            projectedMicros: enabled ? (short ? '1943780000' : '1943742527') : short ? '648510000' : '648501517',
+          })
+        }
+      })
+    }
+
+    test('charges held long and short exits once against the shared 1,125bp budget', async () => {
+      const long = makeHeldBracketPair({ symbol: 'NVDA', shares: 700n, stopLimitMicros: 92_000_000n })
+      const short = makeHeldBracketPair({
+        symbol: 'AMD',
+        short: true,
+        shares: 600n,
+        stopLimitMicros: 104_980_000n,
+        profitLimitMicros: 85_000_000n,
+      })
+      const submit = (shares: bigint) => {
+        const intent = entry(shares)
+        const { deps } = makeEntryRuntimeSetup({
+          intent,
+          account: afterLoss,
+          positions: [long.position, short.position],
+          openOrders: [...long.openOrders, ...short.openOrders],
+          committedXenonTripleRisk: true,
+        })
+        return runFinalSubmit(defaultSandboxAuth, intent, deps)
+      }
+      const fits = await submit(1070n)
+      expect(fits.posts, failureTag(fits.exit)).toBe(1)
+      const over = await submit(1071n)
+      expect(over.posts).toBe(0)
+      expect(Exit.isFailure(over.exit) && Cause.squash(over.exit.cause)).toEqual({
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'open',
+        remainingMicros: '10411629750',
+        projectedMicros: '10412255393',
+      })
+    })
+
+    test('a V60 PAPER opening order cannot skip the stop budget by omitting its bracket', async () => {
+      const intent = makeBracketIntent({ protection: undefined })
+      const { deps } = makeEntryRuntimeSetup({ intent, account: afterLoss, committedXenonTripleRisk: true })
+      const result = await runFinalSubmit(defaultSandboxAuth, intent, deps)
+      expect(result.posts).toBe(0)
+      expect(failureTag(result.exit)).toBe('EntryProtectionUnverified')
+    })
+
+    test('uses the cash buying power cap for a V60 bracket when shorting is disabled', async () => {
+      const intent = entry(100n)
+      const submit = (cashMicros: string) => {
+        const { deps } = makeEntryRuntimeSetup({
+          intent,
+          account: { ...afterLoss, shortingEnabled: false, cashMicros },
+          committedXenonTripleRisk: true,
+        })
+        return runFinalSubmit(defaultSandboxAuth, intent, deps)
+      }
+      expect((await submit('10000010000')).posts).toBe(1)
+      const insufficient = await submit('10000009999')
+      expect(insufficient.posts).toBe(0)
+      expect(failureTag(insufficient.exit)).toBe('BuyingPowerExceeded')
+    })
+
+    test('reserves the entry fee on top of buy cash or short collateral at final submission', async () => {
+      for (const [short, required] of [
+        [false, 100_000_010_000n],
+        [true, 150_002_070_000n],
+      ] as const) {
+        const intent = entry(1000n, short)
+        const submit = (power: bigint) => {
+          const { deps } = makeEntryRuntimeSetup({
+            intent,
+            account: { ...afterLoss, buyingPowerMicros: power.toString() },
+            committedXenonTripleRisk: true,
+            committedEntryReferencePriceMicros: '100000000',
+          })
+          return runFinalSubmit(defaultSandboxAuth, intent, deps)
+        }
+        expect((await submit(required)).posts).toBe(1)
+        const over = await submit(required - 1n)
+        expect(over.posts).toBe(0)
+        expect(failureTag(over.exit)).toBe('BuyingPowerExceeded')
+      }
+    })
+
+    test('keeps the approved bid for short collateral and caps when buying power moves after approval', async () => {
+      const intent = {
+        ...entry(1000n, true),
+        limitPriceMicros: '99900000',
+        notionalLimitMicros: '99900000000',
+      }
+      const required = 150_002_070_000n
+      const submit = (power: bigint) => {
+        const { deps } = makeEntryRuntimeSetup({
+          intent,
+          account: { ...afterLoss, buyingPowerMicros: power.toString() },
+          committedXenonTripleRisk: true,
+          committedEntryReferencePriceMicros: '100000000',
+        })
+        return runFinalSubmit(defaultSandboxAuth, intent, deps)
+      }
+      expect((await submit(required)).posts).toBe(1)
+      const reduced = await submit(required - 10_000n)
+      expect(reduced.posts).toBe(0)
+      expect(failureTag(reduced.exit)).toBe('BuyingPowerExceeded')
+
+      const unverified = makeEntryRuntimeSetup({
+        intent,
+        account: afterLoss,
+        committedXenonTripleRisk: true,
+      })
+      const missing = await runFinalSubmit(defaultSandboxAuth, intent, unverified.deps)
+      expect(missing.posts).toBe(0)
+      expect(failureTag(missing.exit)).toBe('EntryProtectionUnverified')
+
+      const cap = '99999999999'
+      for (const [limits, context, expected] of [
+        [{ maxOrderNotionalMicros: cap }, {}, 'OrderNotionalLimitExceeded'],
+        [{ maxPositionNotionalMicros: cap }, {}, 'PositionNotionalLimitExceeded'],
+        [{ maxGrossNotionalMicros: cap }, {}, 'GrossNotionalLimitExceeded'],
+        [{}, { maxNetExposureMicros: cap }, 'NetExposureLimitExceeded'],
+        [{}, { maxDailyTradedNotionalMicros: cap }, 'DailyTradedNotionalLimitExceeded'],
+      ] as const) {
+        const result = checkCapitalLimits({
+          intent,
+          limits: { ...v8Limits, ...limits },
+          ctx: baseContext({ ...context, committedShortBidMicros: 100_000_000n }),
+        })
+        expect(result).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: expected, limitMicros: cap },
+        })
+      }
+    })
+
     test('Sandbox v60 + V8 admits elevated 3x submit only when committedXenonTripleRisk=true and passes intentId to DB reader', async () => {
       const held = makeHeldBracketPair({
         symbol: 'NVDA',
@@ -1191,6 +1433,233 @@ describe('v60 triple-risk final broker submit fence', () => {
       }
     })
 
+    test('checks the fresh PAPER account against the recorded session high at the exact 400bp boundary', async () => {
+      const intent = makeBracketIntent({
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '100000000',
+        notionalLimitMicros: '100000000',
+      })
+      for (const committedXenonTripleRisk of [true, false]) {
+        for (const [equityMicros, allowed] of [
+          ['96000000001', true],
+          ['96000000000', false],
+          ['95999999999', false],
+        ] as const) {
+          const setup = makeEntryRuntimeSetup({
+            intent,
+            account: makeAccount({ equityMicros, lastEquityMicros: '99000000000' }),
+            peakEquityMicros: '104000000000',
+            sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 399 },
+            committedXenonTripleRisk,
+          })
+          const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+          expect(result.posts).toBe(allowed ? 1 : 0)
+          expect(failureTag(result.exit)).toBe(allowed ? undefined : 'SessionDrawdownHalted')
+        }
+      }
+    })
+
+    test('latches a zero or negative PAPER balance only against a valid session high', async () => {
+      const intent = makeBracketIntent()
+      for (const committedXenonTripleRisk of [false, true]) {
+        for (const equityMicros of ['0', '-1']) {
+          const setup = makeEntryRuntimeSetup({
+            intent,
+            account: makeAccount({ equityMicros }),
+            committedXenonTripleRisk,
+          })
+          const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+          expect(result.posts).toBe(0)
+          expect(failureTag(result.exit)).toBe('SessionDrawdownHalted')
+          if (Exit.isFailure(result.exit))
+            expect(Cause.squash(result.exit.cause)).toMatchObject({ limitBps: 400, observedBpsFloor: 10_000 })
+        }
+      }
+      for (const [equityMicros, highWaterEquityMicros] of [
+        ['-1', '0'],
+        ['0', '-1'],
+        ['-0', '100000000000'],
+        ['-1.25', '100000000000'],
+        [(1n << 127n).toString(), '100000000000'],
+        [(-(1n << 127n) - 1n).toString(), '100000000000'],
+      ] as const) {
+        const result = checkCapitalLimits({
+          intent,
+          account: makeAccount({ equityMicros }),
+          ctx: baseContext({ sessionDrawdown: { highWaterEquityMicros, priorDenial: false, maxDrawdownBpsFloor: 0 } }),
+        })
+        expect(result).toMatchObject({ _tag: 'Failure', failure: { _tag: 'EntryProtectionUnverified' } })
+      }
+    })
+
+    const { limitPriceMicros: _limitPrice, ...marketBuy } = makeOrder({ orderType: BrokerOrderType.Market })
+    test.each([
+      {
+        otherFailure: 'OpenOrderLimitExceeded',
+        openOrders: Array.from({ length: v8Policy.maxOpenOrders }, (_, i) =>
+          makeOrder({ brokerOrderId: `pending-${i}`, clientOrderId: `request-${i}` }),
+        ),
+      },
+      { otherFailure: 'PendingSellUncovered', openOrders: [makeOrder({ side: BrokerOrderSide.Sell })] },
+      { otherFailure: 'OpenOrderMarketPriceUnbounded', openOrders: [marketBuy] },
+    ])('latches a verified session breach before $otherFailure', async ({ openOrders, otherFailure }) => {
+      const intent = makeBracketIntent()
+      for (const committedXenonTripleRisk of [false, true]) {
+        for (const [equityMicros, expected] of [
+          ['96000000001', otherFailure],
+          ['96000000000', 'SessionDrawdownHalted'],
+        ] as const) {
+          const setup = makeEntryRuntimeSetup({
+            intent,
+            openOrders,
+            account: makeAccount({ equityMicros }),
+            committedXenonTripleRisk,
+          })
+          const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+          expect(result.posts).toBe(0)
+          expect(failureTag(result.exit)).toBe(expected)
+        }
+      }
+    })
+
+    test('latches the drawdown before rejecting a short with a missing committed bid', async () => {
+      const short = entry(100n, true)
+      for (const committedXenonTripleRisk of [false, true]) {
+        for (const [equityMicros, expected] of [
+          ['96000000001', SubmissionDenialReason.EntryProtectionUnverified],
+          ['96000000000', SubmissionDenialReason.SessionDrawdownHalted],
+        ] as const) {
+          const first = makeEntryRuntimeSetup({
+            intent: short,
+            account: makeAccount({ equityMicros }),
+            committedXenonTripleRisk,
+          })
+          const denied = await runFinalSubmit(defaultSandboxAuth, short, first.deps)
+          expect(denied.posts).toBe(0)
+          if (!Exit.isFailure(denied.exit)) throw new Error('short submitted without a committed bid')
+          const reason = submissionDenialReason(Cause.squash(denied.exit.cause))
+          expect(reason).toBe(expected)
+
+          const intent = entry(1n)
+          const afterRecovery = makeEntryRuntimeSetup({
+            intent,
+            account: makeAccount(),
+            committedXenonTripleRisk,
+            sessionDrawdown: {
+              highWaterEquityMicros: '100000000000',
+              maxDrawdownBpsFloor: 0,
+              priorDenial: reason === SubmissionDenialReason.SessionDrawdownHalted,
+            },
+          })
+          const recovered = await runFinalSubmit(defaultSandboxAuth, intent, afterRecovery.deps)
+          expect(recovered.posts).toBe(expected === SubmissionDenialReason.SessionDrawdownHalted ? 0 : 1)
+        }
+      }
+    })
+
+    test('does not latch a session denial from a stale or unrelated account', async () => {
+      const intent = makeBracketIntent()
+      for (const [account, expected] of [
+        [makeAccount({ equityMicros: '0', id: 'unrelated-account' }), 'BrokerAccountMismatch'],
+        [makeAccount({ equityMicros: '0', observedAt: '2026-12-29T10:00:00.000Z' }), 'BrokerStateStale'],
+      ] as const) {
+        const setup = makeEntryRuntimeSetup({ intent, account, committedXenonTripleRisk: true })
+        const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+        expect(result.posts).toBe(0)
+        expect(failureTag(result.exit)).toBe(expected)
+      }
+    })
+
+    test('does not latch a session denial on an off-hours equity bracket attempt', () => {
+      for (const offHoursAt of [
+        '2026-12-29T13:00:00.000Z', // 08:00:00 ET pre-market
+        '2026-12-30T04:59:59.999Z', // 23:59:59.999 ET right before NY midnight
+        '2026-12-30T05:05:00.000Z', // 00:05:00 ET after NY midnight
+      ]) {
+        const intent = makeBracketIntent({ createdAt: offHoursAt })
+        const snapshot = {
+          account: makeAccount({ equityMicros: '96000000000', observedAt: offHoursAt }),
+          asset: brokerAssetFixture(intent.symbol, offHoursAt),
+          positions: [],
+          openOrders: [],
+          accountObservedAt: offHoursAt,
+          positionsObservedAt: offHoursAt,
+          ordersObservedAt: offHoursAt,
+          positionsConfirmedAt: offHoursAt,
+          ordersConfirmedAt: offHoursAt,
+        }
+        const ctx = {
+          ...baseContext({
+            sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
+          }),
+          maximumCryptoEntryTakerFeeBps: null,
+        }
+        const offHours = validateExecutionBrokerSubmitSnapshot(
+          defaultSandboxAuth,
+          v8Limits,
+          intent,
+          snapshot,
+          offHoursAt,
+          ctx,
+        )
+        expect(Result.isFailure(offHours)).toBe(true)
+        if (Result.isFailure(offHours)) {
+          expect(submissionDenialReason(offHours.failure)).toBe(SubmissionDenialReason.InstrumentError)
+        }
+        // Account mismatch still takes precedence over the session clock check.
+        const foreign = validateExecutionBrokerSubmitSnapshot(
+          defaultSandboxAuth,
+          v8Limits,
+          intent,
+          { ...snapshot, account: { ...snapshot.account, id: 'unrelated-account' } },
+          offHoursAt,
+          ctx,
+        )
+        expect(Result.isFailure(foreign)).toBe(true)
+        if (Result.isFailure(foreign)) {
+          expect(submissionDenialReason(foreign.failure)).toBe(SubmissionDenialReason.AccountMismatch)
+        }
+      }
+    })
+
+    test('prioritizes the session denial even when a 3x entry would also exceed the daily dollar limit', async () => {
+      const intent = makeBracketIntent()
+      const setup = makeEntryRuntimeSetup({
+        intent,
+        account: makeAccount({ equityMicros: '87000000000' }),
+        committedXenonTripleRisk: true,
+      })
+      const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+      expect(result.posts).toBe(0)
+      expect(failureTag(result.exit)).toBe('SessionDrawdownHalted')
+    })
+
+    test('requires verified session marks on V8 entry even when the broker account has recovered', async () => {
+      const intent = makeBracketIntent({
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '100000000',
+        notionalLimitMicros: '100000000',
+      })
+      for (const [sessionDrawdown, expected] of [
+        [null, 'EntryProtectionUnverified'],
+        [{ highWaterEquityMicros: '0', priorDenial: false, maxDrawdownBpsFloor: 0 }, 'EntryProtectionUnverified'],
+        [
+          { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 400 },
+          'SessionDrawdownHalted',
+        ],
+      ] as const) {
+        const setup = makeEntryRuntimeSetup({
+          intent,
+          account: makeAccount(),
+          committedXenonTripleRisk: true,
+          sessionDrawdown,
+        })
+        const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+        expect(result.posts).toBe(0)
+        expect(failureTag(result.exit)).toBe(expected)
+      }
+    })
+
     test('skips DB committed triple-risk lookup on closeOnly and non-v60 V7 submits', async () => {
       const closeIntent = makeBracketIntent({
         symbol: 'NVDA',
@@ -1202,6 +1671,7 @@ describe('v60 triple-risk final broker submit fence', () => {
       })
       const closeSetup = makeEntryRuntimeSetup({
         intent: closeIntent,
+        sessionDrawdown: { highWaterEquityMicros: '115000000000', priorDenial: false, maxDrawdownBpsFloor: 1500 },
         account: makeAccount({ lastEquityMicros: '115000000000', buyingPowerMicros: '0' }),
         positions: [makePosition()],
         committedXenonTripleRisk: false,
@@ -1246,29 +1716,189 @@ describe('v60 triple-risk final broker submit fence', () => {
       }
     })
 
-    test('does not read or admit 3x when in-memory intent disagrees with startedIntent', async () => {
-      const held = makeHeldBracketPair({
-        symbol: 'NVDA',
-        shares: 1000n,
-        stopLimitMicros: 95_000_000n, // $5,000 open risk = 500bp
+    for (const [flags, longShares, shortShares] of [
+      [defaultBaynFeatureFlags, 198, 198],
+      [TRIPLE_RISK_FLAGS, 598, 598],
+    ] as const) {
+      test(`releases the exact ${flags.xenonTripleRisk ? '3x' : '1x'} F3 pair after a loss, including the filled first leg`, async () => {
+        const heldPositions: HeldPositionSpec[] = []
+        let cash = BigInt(afterLoss.equityMicros)
+        let power = BigInt(afterLoss.buyingPowerMicros)
+        for (const [side, shares] of [
+          ['buy', longShares],
+          ['sell', shortShares],
+        ] as const) {
+          const fixture = makeScaleFixture({
+            minute: 1,
+            shortAllowed: true,
+            trending: false,
+            flatWithDrift: 'up',
+            barVolume: 50_000,
+            equityMicros: afterLoss.equityMicros,
+            buyingPowerMicros: power.toString(),
+            cashMicros: cash.toString(),
+            heldPositions,
+            xenonFilledSymbols: heldPositions.map(({ symbol }) => symbol),
+          })
+          const batch = await buildBatchResultForFixture(fixture, flags)
+          const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags }))
+          const pricing = fixture.makePricingSnapshot(
+            target.selectedSymbols,
+            new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
+          )
+          const compiled = Result.getOrThrow(
+            compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: flags }),
+          )
+          const doc = await buildAndDecodeExecutionDoc(fixture, compiled, '100080975000', afterLoss.lastEquityMicros)
+          expect(doc.dispatchable).toBe(true)
+          expect(doc.targetPlan.intentTargets).toHaveLength(1)
+          const delta = doc.deltaRisk[0]!
+          const decision = delta.evaluation.decision
+          expect(decision.outcome).toBe(RiskOutcome.Approved)
+          if (!isBracketProtection(delta.protection)) throw new Error('expected a protected opening order')
+          const planned = Result.getOrThrow(
+            makeExecutionIntentFromDecodedPlan(
+              {
+                schemaVersion: intentPlanSchemaVersion,
+                ...doc.targetPlan.intentTargets[0]!,
+                notionalLimitMicros: delta.notionalLimitMicros,
+                limitPriceMicros: delta.limitPriceMicros,
+                protection: delta.protection,
+              },
+              doc.bindings.authorityGenerationHash,
+            ),
+          )
+          expect(planned.intentId).toBe(decision.intentId)
+          const intent = { ...planned, riskDecisionId: decision.decisionId, state: IntentState.Approved }
+          const auth = Result.getOrThrow(
+            makeExecutionAuthority({
+              brokerIdentity: makeBrokerIdentityFor(BrokerEnvironment.Sandbox, intent.accountId),
+              brokerAccess: BrokerAccess.Mutation,
+              capitalAuthority: grantedCapitalAuthority(intent.authorityGenerationHash),
+              strategy: makeStrategy(),
+              observedAt: decision.decidedAt,
+            }),
+          )
+          if (auth.brokerAccess !== BrokerAccess.Mutation) throw new Error('expected test authority')
+          const account = {
+            ...afterLoss,
+            id: intent.accountId,
+            observedAt: decision.decidedAt,
+            cashMicros: cash.toString(),
+            buyingPowerMicros: power.toString(),
+          }
+          const { deps, riskContextCalls } = makeEntryRuntimeSetup({
+            policy: Result.getOrThrow(makeV8PaperExecutionRiskPolicy(intent.accountId, fixture.protocol.universe)),
+            account,
+            intent,
+            decision,
+            peakEquityMicros: '100080975000',
+            committedXenonTripleRisk: committedTripleRisk(target),
+            committedEntryReferencePriceMicros: delta.facts!.state.referencePriceMicros,
+            positions: fixture.portfolio.brokerState.positions.map((position) => makePosition(position)),
+            openOrders: fixture.protectionGroups?.flatMap((group) => group.parent.value.legs ?? []) ?? [],
+          })
+          const body = await Effect.runPromise(
+            authorizeFinalBrokerSubmit(
+              auth,
+              intent,
+              Effect.sync(() => Result.getOrThrow(orderRequestBody(intent))),
+              deps,
+            ),
+          )
+          expect(riskContextCalls).toEqual([planned.intentId])
+          expect(body).toMatchObject({
+            qty: shares.toString(),
+            side,
+            order_class: 'bracket',
+            limit_price: side === 'buy' ? '100.31' : '100.27',
+            stop_loss:
+              side === 'buy'
+                ? { stop_price: '97.28', limit_price: '97.08' }
+                : { stop_price: '103.3', limit_price: '103.51' },
+          })
+          if (side === 'buy') {
+            const cost = BigInt(intent.notionalLimitMicros) + 10_000n
+            cash -= cost
+            power -= cost
+            heldPositions.push({
+              symbol: intent.symbol,
+              quantityAtoms: intent.quantityAtoms,
+              marketPriceMicros: intent.limitPriceMicros,
+              stopPriceMicros: delta.protection.stopPriceMicros,
+              stopLimitPriceMicros: delta.protection.stopLimitPriceMicros,
+              profitLimitPriceMicros: delta.protection.profitLimitPriceMicros,
+              profitStatus: flags.xenonTripleRisk ? OrderStatus.Accepted : OrderStatus.New,
+            })
+          }
+        }
       })
+    }
+
+    test('a late cent of fees first invalidates the cash cut, then reduces the order budget on reconciliation', async () => {
+      // 938 shares at $95.96 cost $1,943.504217 to the $93.89 stop limit: just 3 micros of spare risk.
       const intent = makeBracketIntent({
-        quantityAtoms: '1000000000',
-        limitPriceMicros: '100000000',
-        notionalLimitMicros: '100000000',
+        quantityAtoms: '938000000000',
+        limitPriceMicros: '95960000',
+        notionalLimitMicros: '90010480000',
+        protection: {
+          _tag: 'Bracket',
+          profitLimitPriceMicros: '115000000',
+          stopPriceMicros: '94080000',
+          stopLimitPriceMicros: '93890000',
+        },
       })
-      const setup = makeEntryRuntimeSetup({
-        intent,
-        storedIntent: { ...intent, decisionHash: 'f'.repeat(64) },
-        account: makeAccount(),
-        positions: [held.position],
-        openOrders: held.openOrders,
-        committedXenonTripleRisk: true,
+      const setup = (account: Account) =>
+        makeEntryRuntimeSetup({
+          intent,
+          account,
+          peakEquityMicros: '100080975000',
+          committedXenonTripleRisk: true,
+        }).deps
+      const initial = setup(afterLoss)
+      const posted = setup({
+        ...afterLoss,
+        cashMicros: (BigInt(afterLoss.cashMicros) - 10_000n).toString(),
+        equityMicros: (BigInt(afterLoss.equityMicros) - 10_000n).toString(),
       })
-      const res = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
-      expect(failureTag(res.exit)).toBe('ProjectedEntryRiskExceeded')
-      expect(res.posts).toBe(0)
-      expect(setup.riskContextCalls).toEqual([undefined])
+      expect((await runFinalSubmit(defaultSandboxAuth, intent, initial)).posts).toBe(1)
+      const stale = await runFinalSubmit(defaultSandboxAuth, intent, { ...initial, brokerRead: posted.brokerRead })
+      expect(stale.posts).toBe(0)
+      expect(Exit.isFailure(stale.exit) && Cause.squash(stale.exit.cause)).toMatchObject({
+        _tag: 'BrokerMutationError',
+        denialReason: SubmissionDenialReason.BrokerAccountSnapshotChanged,
+      })
+      const current = await runFinalSubmit(defaultSandboxAuth, intent, posted)
+      expect(current.posts).toBe(0)
+      expect(Exit.isFailure(current.exit) && Cause.squash(current.exit.cause)).toEqual({
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'order',
+        remainingMicros: '1943504010',
+        projectedMicros: '1943504217',
+      })
+    })
+
+    test('never releases changed quantities, prices or brackets against the stored entry approval', async () => {
+      const storedIntent = entry(380n)
+      if (!isBracketProtection(storedIntent.protection)) throw new Error('expected bracket')
+      for (const intent of [
+        entry(381n),
+        { ...storedIntent, decisionHash: 'f'.repeat(64) },
+        entry(380n, true),
+        { ...storedIntent, limitPriceMicros: '100010000', notionalLimitMicros: '38003800000' },
+        { ...storedIntent, protection: { ...storedIntent.protection, stopLimitPriceMicros: '98290000' } },
+      ]) {
+        const setup = makeEntryRuntimeSetup({
+          intent,
+          storedIntent,
+          account: afterLoss,
+          committedXenonTripleRisk: true,
+        })
+        const res = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+        expect(res.posts).toBe(0)
+        expect(failureTag(res.exit)).toBe('InvalidRiskDecision')
+        expect(setup.riskContextCalls).toEqual([])
+      }
     })
   })
 })
