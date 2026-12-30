@@ -109,6 +109,10 @@ const makeSqlFixture = (options?: {
         last_bar_ts: closeSec - 60,
         bar_count: 390,
         closing_bars: session_date === prior.at(-1) ? [[1, 200, 201, 199, 200.5, 500]] : [],
+        session_bars: [
+          [46, 200, 200.1],
+          [194, 200.4, 200.5],
+        ],
       }))
     })
   }
@@ -119,6 +123,7 @@ const makeSqlFixture = (options?: {
       reads++
       const call = reads
       const sessionDate = lastRangeMax >= Date.parse('2026-12-21T21:00:00Z') / 1000 ? '2026-12-22' : '2026-12-21'
+      lastRangeMax = 0
       const delay = options?.delayMs?.(call) ?? 0
       const work = Effect.gen(function* () {
         if (delay > 0) yield* Effect.sleep(delay)
@@ -136,7 +141,7 @@ const makeSqlFixture = (options?: {
     {
       param: (type: string, value: unknown) => {
         if (type === 'Array(UInt32)' && Array.isArray(value)) {
-          lastRangeMax = Math.max(...value)
+          lastRangeMax = Math.max(lastRangeMax, ...value)
         }
         return { type, value }
       },
