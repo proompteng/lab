@@ -50,6 +50,7 @@ const assertNoLeakedStartupLocksOrSessions = (sql: PgClient.PgClient) =>
     const [locks] = yield* sql`
       SELECT count(*)::integer AS count FROM pg_locks
       WHERE locktype = 'advisory'
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
         AND objsubid = 2
         AND classid = (${MIGRATION_STARTUP_LOCK_NAMESPACE}::integer)::oid
         AND objid = (${MIGRATION_STARTUP_LOCK_KEY}::integer)::oid
