@@ -1,4 +1,5 @@
 import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
+import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
 import { Effect, Result } from 'effect'
 
 import type { BrokerRead } from '../../broker/alpaca/model'
@@ -299,6 +300,10 @@ export function buildCompiledCycleDecision<R>(
       key: 'maxOrderNotionalMicros' | 'maxSymbolExposureMicros' | 'maxGrossExposureMicros' | 'maxNetExposureMicros',
     ) =>
       entryLimits === undefined ? BigInt(input.policy[key]) : cappedMicros(BigInt(input.policy[key]), entryLimits[key])
+    const isV60XenonEntry =
+      isProtectedEntryTarget(entryDecision) &&
+      !isIntradayAlphaTarget(entryDecision) &&
+      isV60PaperXenonProtocol(entryDecision.evidence.observation.protocol)
     const allTradeAnchored =
       isProtectedEntryTarget(entryDecision) &&
       entryDecision.selectedSymbols.length > 0 &&
@@ -307,7 +312,7 @@ export function buildCompiledCycleDecision<R>(
       requirements.documentMode === Authority.Execution
         ? isIntradayAlphaTarget(entryDecision)
           ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : allTradeAnchored
+          : allTradeAnchored || isV60XenonEntry
             ? 0
             : isProtectedEntryTarget(entryDecision)
               ? Math.min(
