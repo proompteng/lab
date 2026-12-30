@@ -57,6 +57,7 @@ const fixture = () => {
       session_date,
       symbol,
       close: 345.25,
+      first_open: 345,
       range_bps: 154,
       volume: 345000,
       first_bar_ts: openSec,
@@ -96,6 +97,7 @@ test('Xenon uses the last ten regular sessions, including early closes, and reus
   expect(first.map((row) => String(row.sessionDate))).toEqual(dates.slice(-10))
   expect(Object.keys(first[0]?.symbols ?? {})).toHaveLength(17)
   expect(first[0]?.symbols['NVDA']).toEqual({ close: 345.25, rangeBps: 154, volume: 345000 })
+  expect(first.at(-1)?.symbols['NVDA']?.open).toBe(345)
   expect(first.at(-1)?.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
   expect(f.windows[0]?.[1]).toBe(Date.parse('2026-11-27T14:30:00Z') / 1000)
   expect(f.windows[1]?.[1]).toBe(Date.parse('2026-11-27T18:00:00Z') / 1000)
@@ -256,6 +258,8 @@ test('Xenon accepts sparse single-symbol opening prints while keeping closing bo
   const history = await Effect.runPromise(f.source.load('2026-12-10', calendar()))
   expect(history).toHaveLength(10)
   const latest = history.at(-1)!
+  expect(latest.symbols['COHR']?.open).toBeUndefined()
+  expect(latest.symbols['NVDA']?.open).toBe(345)
   expect(latest.symbols['COHR']?.close).toBe(original.close)
   expect(latest.symbols['COHR']?.closingBars).toEqual(original.closing_bars)
   expect(latest.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
@@ -328,6 +332,7 @@ test('Xenon validates early-close latest session proof, over-dense bar counts, v
         session_date,
         symbol,
         close: 345.25,
+        first_open: 100,
         range_bps: 15,
         volume: 345000,
         first_bar_ts: openSec,

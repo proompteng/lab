@@ -1,4 +1,4 @@
-import { Effect } from 'effect'
+import { Effect, Result } from 'effect'
 
 import { stableU128, stableU64 } from './hash'
 import { InferenceCostError, inferenceStageKey } from './inference-costs'
@@ -8,6 +8,7 @@ import {
   inferenceExpenseLedger,
   inferenceExpenseScope,
   type InferenceExpensePlan,
+  type InferenceExpenseQuote,
   type InferenceExpenseRecord,
   type InferenceExpenseSnapshot,
 } from './inference-expense'
@@ -44,6 +45,42 @@ export const postInferenceExpenses = (client: TigerBeetleRequestClient, plan: In
     }
   })
 
+// Validate each read independently. An entirely verified batch already has its
+// complete posting plan, so the same read can use it for both comparisons.
+const buildExpensePlanPair = (
+  rows: readonly InferenceExpenseRecord[],
+  accountBindingHash: string,
+  sessionDate: string,
+  capturedHashes?: readonly string[],
+) =>
+  Result.gen(function* () {
+    const quotes: InferenceExpenseQuote[] = []
+    const verifiedQuotes: InferenceExpenseQuote[] = []
+    for (const { quote, verifiedAt } of rows) {
+      if (quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate)
+        return yield* Result.fail(
+          new InferenceCostError({
+            message:
+              capturedHashes === undefined
+                ? 'Inference expense read mixes account or session scopes'
+                : 'Inference expense owners mix account or session scopes',
+          }),
+        )
+      quotes.push(quote)
+      if (verifiedAt !== null) verifiedQuotes.push(quote)
+    }
+    if (capturedHashes !== undefined) {
+      const currentHashes = new Set(quotes.map((quote) => quote.quoteHash))
+      if (capturedHashes.some((hash) => !currentHashes.has(hash)))
+        return yield* Result.fail(
+          new InferenceCostError({ message: 'Captured inference expense quote is no longer present' }),
+        )
+    }
+    const full = yield* buildInferenceExpensePlan(quotes)
+    const verified = verifiedQuotes.length === quotes.length ? full : yield* buildInferenceExpensePlan(verifiedQuotes)
+    return { quotes, full, verified }
+  })
+
 /** Verify a complete native ledger prefix, then attribute only the captured source quotes. */
 export const readInferenceExpenseLedger = <E, R>(
   client: TigerBeetleRequestClient,
@@ -52,10 +89,23 @@ export const readInferenceExpenseLedger = <E, R>(
 ) =>
   Effect.gen(function* () {
     const { accountBindingHash, sessionDate, asOf } = snapshot.evidence
-    const quotes = snapshot.quotes.map((row) => row.quote)
-    if (quotes.some((quote) => quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate))
-      return yield* new InferenceCostError({ message: 'Inference expense read mixes account or session scopes' })
-    const sourcePlan = yield* Effect.fromResult(buildInferenceExpensePlan(quotes))
+    const {
+      quotes: sourceQuotes,
+      full: sourcePlan,
+      verified: sourceAcknowledged,
+    } = yield* Effect.fromResult(buildExpensePlanPair(snapshot.quotes, accountBindingHash, sessionDate))
+    // Pin the source evidence before awaiting TigerBeetle or a newer database snapshot.
+    const sourceQuoteHashes: string[] = []
+    const quotedStages = new Set<string>()
+    const claimedRequestIds = new Set<string>()
+    const pricedStages = new Set<string>()
+    for (const quote of sourceQuotes) {
+      sourceQuoteHashes.push(quote.quoteHash)
+      const key = inferenceStageKey(quote.line)
+      quotedStages.add(key)
+      claimedRequestIds.add(quote.line.requestId)
+      if (quote.line.estimatedCostPicoUsd !== null) pricedStages.add(key)
+    }
     const scope = inferenceExpenseScope(accountBindingHash, sessionDate)
     const base = {
       user_data_128: 0n,
@@ -103,16 +153,8 @@ export const readInferenceExpenseLedger = <E, R>(
     }
     // Quotes commit before posting. A later read can identify every owner at the pinned native cut.
     const current = yield* readCurrentQuotes
-    if (
-      current.some(({ quote }) => quote.accountBindingHash !== accountBindingHash || quote.sessionDate !== sessionDate)
-    )
-      return yield* new InferenceCostError({ message: 'Inference expense owners mix account or session scopes' })
-    const currentHashes = new Set(current.map(({ quote }) => quote.quoteHash))
-    if (quotes.some((quote) => !currentHashes.has(quote.quoteHash)))
-      return yield* new InferenceCostError({ message: 'Captured inference expense quote is no longer present' })
-    const plan = yield* Effect.fromResult(buildInferenceExpensePlan(current.map(({ quote }) => quote)))
-    const acknowledged = yield* Effect.fromResult(
-      buildInferenceExpensePlan(current.filter((row) => row.verifiedAt !== null).map((row) => row.quote)),
+    const { full: plan, verified: acknowledged } = yield* Effect.fromResult(
+      buildExpensePlanPair(current, accountBindingHash, sessionDate, sourceQuoteHashes),
     )
     const transfers = yield* readLedgerRecords(
       { ...base, timestamp_max: timestampMax },
@@ -237,9 +279,6 @@ export const readInferenceExpenseLedger = <E, R>(
         })
     }
     const byId = new Map(transfers.map((row) => [row.id, row]))
-    const sourceAcknowledged = yield* Effect.fromResult(
-      buildInferenceExpensePlan(snapshot.quotes.filter((row) => row.verifiedAt !== null).map((row) => row.quote)),
-    )
     const sourceAcknowledgedIds = new Set(sourceAcknowledged.transfers.map((row) => row.id))
     const sourceAcknowledgedAccountIds = new Set(sourceAcknowledged.accounts.map((row) => row.id))
     yield* Effect.fromResult(
@@ -262,13 +301,6 @@ export const readInferenceExpenseLedger = <E, R>(
       const actual = byId.get(row.id)
       return actual === undefined ? [] : [actual]
     })
-    const quotedStages = new Set<string>()
-    const pricedStages = new Set<string>()
-    for (const quote of quotes) {
-      const key = inferenceStageKey(quote.line)
-      quotedStages.add(key)
-      if (quote.line.estimatedCostPicoUsd !== null) pricedStages.add(key)
-    }
     return {
       schemaVersion: 'bayn.inference-expense-ledger-report.v2' as const,
       accountBindingHash,
@@ -281,7 +313,7 @@ export const readInferenceExpenseLedger = <E, R>(
       invoiceReconciled: false as const,
       exactLedgerPrefix: true as const,
       quotedRequestCount: quotedStages.size,
-      claimedRequestCount: new Set(quotes.map((quote) => quote.line.requestId)).size,
+      claimedRequestCount: claimedRequestIds.size,
       pricedRequestCount: pricedStages.size,
       gapRequestCount: quotedStages.size - pricedStages.size,
       transferCount: sourceTransfers.length,
