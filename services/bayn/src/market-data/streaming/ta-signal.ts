@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
-import { realpathSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { Result, Schema } from 'effect'
 
+import taSignalAvroSchemaJson from '../../../../dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc' with { type: 'json' }
 import { instrumentMarket, MarketKind } from '../../instruments'
 import { isStrictNonEmptyString, SymbolSchema } from '../../schemas'
 import { newYorkDateFromEpochMillis, utcInstantFromEpochMillis } from '../../time'
@@ -16,6 +15,7 @@ export const taSignalSchemaId = 9 as const
 export const taSignalSchemaVersion = 1 as const
 export const taSignalSupportedEnvelopeVersion = 2 as const
 export const taSignalSupportedSource = 'ta' as const
+export const taSignalMaxPayloadBytes = 65_536 as const
 
 export type TaSignalWindowSize = 'PT1S' | 'PT1M'
 
@@ -132,178 +132,26 @@ export interface DecodedTaSignalRecord {
   readonly signal: TaSignal
 }
 
+const isRecordObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const deepFreeze = <T>(value: T): T => {
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item)
+    return Object.freeze(value)
+  }
+  if (isRecordObject(value)) {
+    for (const nested of Object.values(value)) deepFreeze(nested)
+    return Object.freeze(value)
+  }
+  return value
+}
+
 /**
- * Exact canonical schema matching `services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc`
+ * Exact canonical schema imported from `services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc`
  * (Schema Registry ID 9, version 1). Equality and SHA-256 fingerprint are verified in `ta-signal.test.ts`.
  */
-export const taSignalAvroSchema = Object.freeze({
-  type: 'record',
-  name: 'TaSignal',
-  namespace: 'torghut.ta',
-  fields: [
-    { name: 'ingest_ts', type: 'string' },
-    { name: 'event_ts', type: 'string' },
-    { name: 'symbol', type: 'string' },
-    { name: 'seq', type: 'long' },
-    { name: 'is_final', type: ['null', 'boolean'], default: null },
-    { name: 'source', type: ['null', 'string'], default: null },
-    {
-      name: 'window',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'WindowSignal',
-          fields: [
-            { name: 'size', type: 'string' },
-            { name: 'step', type: ['null', 'string'], default: null },
-            { name: 'start', type: ['null', 'string'], default: null },
-            { name: 'end', type: ['null', 'string'], default: null },
-          ],
-        },
-      ],
-      default: null,
-    },
-    {
-      name: 'macd',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'Macd',
-          fields: [
-            { name: 'macd', type: 'double' },
-            { name: 'signal', type: 'double' },
-            { name: 'hist', type: 'double' },
-          ],
-        },
-      ],
-      default: null,
-    },
-    {
-      name: 'ema',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'Ema',
-          fields: [
-            { name: 'ema12', type: 'double' },
-            { name: 'ema26', type: 'double' },
-          ],
-        },
-      ],
-      default: null,
-    },
-    { name: 'rsi14', type: ['null', 'double'], default: null },
-    {
-      name: 'boll',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'Bollinger',
-          fields: [
-            { name: 'mid', type: 'double' },
-            { name: 'upper', type: 'double' },
-            { name: 'lower', type: 'double' },
-          ],
-        },
-      ],
-      default: null,
-    },
-    {
-      name: 'vwap',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'Vwap',
-          fields: [
-            { name: 'session', type: 'double' },
-            { name: 'w5m', type: ['null', 'double'], default: null },
-          ],
-        },
-      ],
-      default: null,
-    },
-    {
-      name: 'imbalance',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'Imbalance',
-          fields: [
-            { name: 'spread', type: 'double' },
-            { name: 'bid_px', type: 'double' },
-            { name: 'ask_px', type: 'double' },
-            { name: 'bid_sz', type: 'double' },
-            { name: 'ask_sz', type: 'double' },
-          ],
-        },
-      ],
-      default: null,
-    },
-    {
-      name: 'vol_realized',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'RealizedVol',
-          fields: [{ name: 'w60s', type: 'double' }],
-        },
-      ],
-      default: null,
-    },
-    {
-      name: 'microstructure_signal_v1',
-      type: [
-        'null',
-        {
-          type: 'record',
-          name: 'MicrostructureSignalV1',
-          fields: [
-            { name: 'schema_version', type: 'string' },
-            { name: 'symbol', type: 'string' },
-            { name: 'horizon', type: 'string' },
-            {
-              name: 'direction_probabilities',
-              type: {
-                type: 'record',
-                name: 'DirectionProbabilities',
-                fields: [
-                  { name: 'up', type: 'double' },
-                  { name: 'flat', type: 'double' },
-                  { name: 'down', type: 'double' },
-                ],
-              },
-            },
-            { name: 'uncertainty_band', type: 'string' },
-            { name: 'expected_spread_impact_bps', type: 'double' },
-            { name: 'expected_slippage_bps', type: 'double' },
-            { name: 'feature_quality_status', type: 'string' },
-            {
-              name: 'artifact',
-              type: {
-                type: 'record',
-                name: 'MicrostructureSignalArtifact',
-                fields: [
-                  { name: 'model_id', type: 'string' },
-                  { name: 'feature_schema_version', type: 'string' },
-                  { name: 'training_run_id', type: 'string' },
-                ],
-              },
-            },
-          ],
-        },
-      ],
-      default: null,
-    },
-    { name: 'version', type: ['int', 'null'], default: 1 },
-  ],
-})
+export const taSignalAvroSchema: Readonly<Record<string, unknown>> = deepFreeze(structuredClone(taSignalAvroSchemaJson))
 
 interface RawWindowRecord {
   readonly size: string
@@ -385,40 +233,6 @@ interface RawTaSignalRecord {
   readonly version: number | null
 }
 
-interface AvscDecodedResult<A> {
-  readonly value: A
-  readonly offset: number
-}
-
-interface AvscType<A> {
-  decode(buffer: Buffer, offset: number): AvscDecodedResult<A>
-  fingerprint(algorithm: string): Buffer
-}
-
-interface AvscModule {
-  readonly Type: {
-    forSchema<A>(
-      schema: unknown,
-      options: {
-        readonly wrapUnions: boolean
-        readonly registry: Readonly<Record<string, unknown>>
-      },
-    ): AvscType<A>
-  }
-  readonly types: {
-    readonly LongType: {
-      __with(spec: {
-        fromBuffer(buf: Buffer): bigint
-        toBuffer(value: bigint): Buffer
-        fromJSON(value: string | number): bigint
-        toJSON(value: bigint): string
-        isValid(value: unknown): boolean
-        compare(left: bigint, right: bigint): number
-      }): unknown
-    }
-  }
-}
-
 const wireHeaderBytes = 5
 const maxKafkaPartition = 2_147_483_647
 const maxInt64 = 9_223_372_036_854_775_807n
@@ -429,48 +243,483 @@ const oneSecondNanos = 1_000_000_000n
 const oneMinuteNanos = 60_000_000_000n
 const canonicalOffsetPattern = /^(?:0|[1-9][0-9]*)$/
 const isEquitySymbol = Schema.is(SymbolSchema)
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 const fail = (reason: MarketFeatureFailure['reason'], message: string, cause?: unknown): MarketFeatureFailure =>
   new MarketFeatureFailure({ reason, message, ...(cause === undefined ? {} : { cause }) })
 
-let cachedType: AvscType<RawTaSignalRecord> | undefined
+interface AvroCursor {
+  readonly bytes: Uint8Array
+  readonly view: DataView
+  offset: number
+}
 
-const getAvroType = (): Result.Result<AvscType<RawTaSignalRecord>, MarketFeatureFailure> => {
-  if (cachedType !== undefined) return Result.succeed(cachedType)
+type AvroReader = (cursor: AvroCursor) => Result.Result<unknown, MarketFeatureFailure>
+
+interface CompiledRecordField {
+  readonly name: string
+  readonly read: AvroReader
+}
+
+const avroPrimitives = new Set(['null', 'boolean', 'int', 'long', 'float', 'double', 'bytes', 'string'])
+
+const resolveRecordName = (
+  rawName: unknown,
+  rawNamespace: unknown,
+  enclosingNamespace: string,
+): Result.Result<{ readonly fullname: string; readonly namespace: string }, MarketFeatureFailure> => {
+  if (typeof rawName !== 'string' || rawName.length === 0) {
+    return Result.fail(fail('schema', 'Avro record schema requires a non-empty string name'))
+  }
+  const dotIndex = rawName.lastIndexOf('.')
+  if (dotIndex >= 0) {
+    return Result.succeed({ fullname: rawName, namespace: rawName.slice(0, dotIndex) })
+  }
+  const namespace = typeof rawNamespace === 'string' ? rawNamespace : enclosingNamespace
+  const fullname = namespace.length > 0 ? `${namespace}.${rawName}` : rawName
+  return Result.succeed({ fullname, namespace })
+}
+
+const toAvroParsingCanonicalForm = (
+  schema: unknown,
+  enclosingNamespace: string,
+  knownNames: Set<string>,
+): Result.Result<string, MarketFeatureFailure> => {
+  if (typeof schema === 'string') {
+    if (avroPrimitives.has(schema)) return Result.succeed(JSON.stringify(schema))
+    const resolved =
+      schema.includes('.') || enclosingNamespace.length === 0 ? schema : `${enclosingNamespace}.${schema}`
+    if (!knownNames.has(resolved)) {
+      return Result.fail(fail('schema', `Unknown Avro schema type reference ${resolved}`))
+    }
+    return Result.succeed(JSON.stringify(resolved))
+  }
+  if (Array.isArray(schema)) {
+    const branches: string[] = []
+    for (const branch of schema) {
+      const rendered = toAvroParsingCanonicalForm(branch, enclosingNamespace, knownNames)
+      if (Result.isFailure(rendered)) return rendered
+      branches.push(rendered.success)
+    }
+    return Result.succeed(`[${branches.join(',')}]`)
+  }
+  if (!isRecordObject(schema)) {
+    return Result.fail(fail('schema', 'Invalid Avro schema node'))
+  }
+  const schemaType = schema['type']
+  if (typeof schemaType === 'string' && avroPrimitives.has(schemaType)) {
+    return Result.succeed(JSON.stringify(schemaType))
+  }
+  if (schemaType !== 'record') {
+    return Result.fail(fail('schema', `Unsupported Avro schema type ${String(schemaType)}`))
+  }
+  const nameResult = resolveRecordName(schema['name'], schema['namespace'], enclosingNamespace)
+  if (Result.isFailure(nameResult)) return Result.fail(nameResult.failure)
+  const { fullname, namespace } = nameResult.success
+  if (knownNames.has(fullname)) {
+    return Result.fail(fail('schema', `Duplicate Avro record name ${fullname}`))
+  }
+  knownNames.add(fullname)
+  const rawFields = schema['fields']
+  if (!Array.isArray(rawFields)) {
+    return Result.fail(fail('schema', `Avro record ${fullname} is missing fields array`))
+  }
+  const renderedFields: string[] = []
+  for (const field of rawFields) {
+    if (!isRecordObject(field) || typeof field['name'] !== 'string' || field['name'].length === 0) {
+      return Result.fail(fail('schema', `Avro record ${fullname} has an invalid field definition`))
+    }
+    const fieldType = toAvroParsingCanonicalForm(field['type'], namespace, knownNames)
+    if (Result.isFailure(fieldType)) return fieldType
+    renderedFields.push(`{"name":${JSON.stringify(field['name'])},"type":${fieldType.success}}`)
+  }
+  return Result.succeed(`{"name":${JSON.stringify(fullname)},"type":"record","fields":[${renderedFields.join(',')}]}`)
+}
+
+const readZigZagVarint = (
+  cursor: AvroCursor,
+  maxBytes: number,
+  lastByteMask: number,
+  label: 'int' | 'long',
+): Result.Result<bigint, MarketFeatureFailure> => {
+  let result = 0n
+  let shift = 0n
+  for (let index = 0; index < maxBytes; index += 1) {
+    const byte = cursor.bytes[cursor.offset]
+    if (byte === undefined) {
+      return Result.fail(fail('schema', `Truncated Avro ${label} varint`))
+    }
+    cursor.offset += 1
+    if (index === maxBytes - 1 && (byte & ~lastByteMask) !== 0) {
+      return Result.fail(
+        fail('schema', `Avro ${label} varint overflows ${maxBytes === 5 ? 32 : 64}-bit signed integer`),
+      )
+    }
+    result |= BigInt(byte & 0x7f) << shift
+    if ((byte & 0x80) === 0) {
+      return Result.succeed((result >> 1n) ^ -(result & 1n))
+    }
+    shift += 7n
+  }
+  return Result.fail(fail('schema', `Avro ${label} varint exceeds maximum byte length`))
+}
+
+const readAvroNull: AvroReader = () => Result.succeed(null)
+
+const readAvroBoolean: AvroReader = (cursor) => {
+  const byte = cursor.bytes[cursor.offset]
+  if (byte === undefined) {
+    return Result.fail(fail('schema', 'Truncated Avro boolean'))
+  }
+  cursor.offset += 1
+  if (byte !== 0 && byte !== 1) {
+    return Result.fail(fail('schema', `Invalid Avro boolean byte ${byte}`))
+  }
+  return Result.succeed(byte === 1)
+}
+
+const readAvroInt: AvroReader = (cursor) =>
+  readZigZagVarint(cursor, 5, 0x0f, 'int').pipe(Result.map((value) => Number(value)))
+
+const readAvroLong: AvroReader = (cursor) => readZigZagVarint(cursor, 10, 0x01, 'long')
+
+const readAvroDouble: AvroReader = (cursor) => {
+  if (cursor.offset + 8 > cursor.bytes.byteLength) {
+    return Result.fail(fail('schema', 'Truncated Avro double'))
+  }
+  const value = cursor.view.getFloat64(cursor.offset, true)
+  cursor.offset += 8
+  return Result.succeed(value)
+}
+
+const readAvroString: AvroReader = (cursor) => {
+  const lengthResult = readZigZagVarint(cursor, 10, 0x01, 'long')
+  if (Result.isFailure(lengthResult)) return lengthResult
+  const lengthBig = lengthResult.success
+  const remaining = cursor.bytes.byteLength - cursor.offset
+  if (lengthBig < 0n || lengthBig > BigInt(remaining)) {
+    return Result.fail(fail('schema', 'Avro string length is negative or exceeds remaining payload bytes'))
+  }
+  const length = Number(lengthBig)
+  const slice = cursor.bytes.subarray(cursor.offset, cursor.offset + length)
+  cursor.offset += length
   return Result.try({
-    try: () => {
-      const localRequire = createRequire(import.meta.url)
-      const kafkaEntry = realpathSync(localRequire.resolve('@platformatic/kafka'))
-      const kafkaRequire = createRequire(kafkaEntry)
-      const avsc = kafkaRequire('avsc') as AvscModule
-      const bigIntLongType = avsc.types.LongType.__with({
-        fromBuffer: (buf) => buf.readBigInt64LE(0),
-        toBuffer: (value) => {
-          const buf = Buffer.allocUnsafe(8)
-          buf.writeBigInt64LE(value, 0)
-          return buf
-        },
-        fromJSON: (value) => BigInt(value),
-        toJSON: (value) => value.toString(),
-        isValid: (value) => typeof value === 'bigint',
-        compare: (left, right) => (left < right ? -1 : left > right ? 1 : 0),
-      })
-      const compiled = avsc.Type.forSchema<RawTaSignalRecord>(taSignalAvroSchema, {
-        wrapUnions: false,
-        registry: { long: bigIntLongType },
-      })
-      cachedType = compiled
-      return compiled
-    },
-    catch: (cause) => fail('schema', 'Failed to initialize pinned avsc runtime for ta-signals schema', cause),
+    try: () => utf8Decoder.decode(slice),
+    catch: (cause) => fail('schema', 'Avro string contains invalid UTF-8 bytes', cause),
   })
 }
 
-export const getTaSignalAvroSchemaFingerprintSha256 = (): string => {
-  const compiled = getAvroType()
-  if (Result.isFailure(compiled)) throw compiled.failure
-  return compiled.success.fingerprint('SHA-256').toString('hex')
+const compileAvroReader = (
+  schema: unknown,
+  enclosingNamespace: string,
+  namedReaders: Map<string, AvroReader>,
+): Result.Result<AvroReader, MarketFeatureFailure> => {
+  if (typeof schema === 'string') {
+    switch (schema) {
+      case 'null':
+        return Result.succeed(readAvroNull)
+      case 'boolean':
+        return Result.succeed(readAvroBoolean)
+      case 'int':
+        return Result.succeed(readAvroInt)
+      case 'long':
+        return Result.succeed(readAvroLong)
+      case 'double':
+        return Result.succeed(readAvroDouble)
+      case 'string':
+        return Result.succeed(readAvroString)
+      default: {
+        const resolved =
+          schema.includes('.') || enclosingNamespace.length === 0 ? schema : `${enclosingNamespace}.${schema}`
+        const named = namedReaders.get(resolved)
+        if (named === undefined) {
+          return Result.fail(fail('schema', `Unsupported or unknown Avro schema type ${resolved}`))
+        }
+        return Result.succeed(named)
+      }
+    }
+  }
+  if (Array.isArray(schema)) {
+    if (schema.length === 0) {
+      return Result.fail(fail('schema', 'Avro union schema cannot be empty'))
+    }
+    const branchReaders: AvroReader[] = []
+    for (const branch of schema) {
+      const compiledBranch = compileAvroReader(branch, enclosingNamespace, namedReaders)
+      if (Result.isFailure(compiledBranch)) return compiledBranch
+      branchReaders.push(compiledBranch.success)
+    }
+    const maxBranchIndex = BigInt(branchReaders.length)
+    return Result.succeed((cursor) => {
+      const indexResult = readZigZagVarint(cursor, 10, 0x01, 'long')
+      if (Result.isFailure(indexResult)) return indexResult
+      const indexBig = indexResult.success
+      if (indexBig < 0n || indexBig >= maxBranchIndex) {
+        return Result.fail(fail('schema', 'Avro union branch index is out of range'))
+      }
+      const reader = branchReaders[Number(indexBig)]
+      if (reader === undefined) {
+        return Result.fail(fail('schema', 'Avro union branch reader is missing'))
+      }
+      return reader(cursor)
+    })
+  }
+  if (!isRecordObject(schema)) {
+    return Result.fail(fail('schema', 'Invalid Avro schema node'))
+  }
+  const schemaType = schema['type']
+  if (typeof schemaType === 'string' && avroPrimitives.has(schemaType)) {
+    return compileAvroReader(schemaType, enclosingNamespace, namedReaders)
+  }
+  if (schemaType !== 'record') {
+    return Result.fail(fail('schema', `Unsupported Avro schema type ${String(schemaType)}`))
+  }
+  const nameResult = resolveRecordName(schema['name'], schema['namespace'], enclosingNamespace)
+  if (Result.isFailure(nameResult)) return Result.fail(nameResult.failure)
+  const { fullname, namespace } = nameResult.success
+  if (namedReaders.has(fullname)) {
+    return Result.fail(fail('schema', `Duplicate Avro record name ${fullname}`))
+  }
+  const rawFields = schema['fields']
+  if (!Array.isArray(rawFields)) {
+    return Result.fail(fail('schema', `Avro record ${fullname} is missing fields array`))
+  }
+  const compiledFields: CompiledRecordField[] = []
+  const recordReader: AvroReader = (cursor) => {
+    const out: Record<string, unknown> = {}
+    for (const field of compiledFields) {
+      const fieldResult = field.read(cursor)
+      if (Result.isFailure(fieldResult)) return fieldResult
+      out[field.name] = fieldResult.success
+    }
+    return Result.succeed(out)
+  }
+  namedReaders.set(fullname, recordReader)
+  for (const field of rawFields) {
+    if (!isRecordObject(field) || typeof field['name'] !== 'string' || field['name'].length === 0) {
+      return Result.fail(fail('schema', `Avro record ${fullname} has an invalid field definition`))
+    }
+    const fieldReader = compileAvroReader(field['type'], namespace, namedReaders)
+    if (Result.isFailure(fieldReader)) return fieldReader
+    compiledFields.push({ name: field['name'], read: fieldReader.success })
+  }
+  return Result.succeed(recordReader)
 }
+
+interface CompiledTaSignalSchema {
+  readonly reader: AvroReader
+  readonly fingerprintSha256: string
+}
+
+const compileTaSignalSchema = (): Result.Result<CompiledTaSignalSchema, MarketFeatureFailure> => {
+  const canonicalForm = toAvroParsingCanonicalForm(taSignalAvroSchema, '', new Set<string>())
+  if (Result.isFailure(canonicalForm)) return Result.fail(canonicalForm.failure)
+  const reader = compileAvroReader(taSignalAvroSchema, '', new Map<string, AvroReader>())
+  if (Result.isFailure(reader)) return Result.fail(reader.failure)
+  const fingerprintSha256 = createHash('sha256').update(canonicalForm.success, 'utf8').digest('hex')
+  return Result.succeed({ reader: reader.success, fingerprintSha256 })
+}
+
+const compiledSchemaResult = compileTaSignalSchema()
+
+export const getTaSignalAvroSchemaFingerprintSha256 = (): string => {
+  if (Result.isFailure(compiledSchemaResult)) throw compiledSchemaResult.failure
+  return compiledSchemaResult.success.fingerprintSha256
+}
+
+const expectString = (value: unknown, label: string): Result.Result<string, MarketFeatureFailure> =>
+  typeof value === 'string'
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be a string`))
+
+const expectNullableString = (value: unknown, label: string): Result.Result<string | null, MarketFeatureFailure> =>
+  value === null || typeof value === 'string'
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be null or a string`))
+
+const expectNullableBoolean = (value: unknown, label: string): Result.Result<boolean | null, MarketFeatureFailure> =>
+  value === null || typeof value === 'boolean'
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be null or a boolean`))
+
+const expectNumber = (value: unknown, label: string): Result.Result<number, MarketFeatureFailure> =>
+  typeof value === 'number'
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be a number`))
+
+const expectNullableNumber = (value: unknown, label: string): Result.Result<number | null, MarketFeatureFailure> =>
+  value === null || typeof value === 'number'
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be null or a number`))
+
+const expectNullableInt = (value: unknown, label: string): Result.Result<number | null, MarketFeatureFailure> =>
+  value === null || (typeof value === 'number' && Number.isInteger(value))
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be null or an integer`))
+
+const expectBigInt = (value: unknown, label: string): Result.Result<bigint, MarketFeatureFailure> =>
+  typeof value === 'bigint'
+    ? Result.succeed(value)
+    : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be a 64-bit integer`))
+
+const expectNullableRecord = (
+  value: unknown,
+  label: string,
+): Result.Result<Readonly<Record<string, unknown>> | null, MarketFeatureFailure> =>
+  value === null
+    ? Result.succeed(null)
+    : isRecordObject(value)
+      ? Result.succeed(value)
+      : Result.fail(fail('schema', `Decoded ta-signals field ${label} must be null or a record`))
+
+const narrowRawWindow = (value: unknown): Result.Result<RawWindowRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'window')
+    if (record === null) return null
+    return {
+      size: yield* expectString(record['size'], 'window.size'),
+      step: yield* expectNullableString(record['step'], 'window.step'),
+      start: yield* expectNullableString(record['start'], 'window.start'),
+      end: yield* expectNullableString(record['end'], 'window.end'),
+    }
+  })
+
+const narrowRawMacd = (value: unknown): Result.Result<RawMacdRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'macd')
+    if (record === null) return null
+    return {
+      macd: yield* expectNumber(record['macd'], 'macd.macd'),
+      signal: yield* expectNumber(record['signal'], 'macd.signal'),
+      hist: yield* expectNumber(record['hist'], 'macd.hist'),
+    }
+  })
+
+const narrowRawEma = (value: unknown): Result.Result<RawEmaRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'ema')
+    if (record === null) return null
+    return {
+      ema12: yield* expectNumber(record['ema12'], 'ema.ema12'),
+      ema26: yield* expectNumber(record['ema26'], 'ema.ema26'),
+    }
+  })
+
+const narrowRawBollinger = (value: unknown): Result.Result<RawBollingerRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'boll')
+    if (record === null) return null
+    return {
+      mid: yield* expectNumber(record['mid'], 'boll.mid'),
+      upper: yield* expectNumber(record['upper'], 'boll.upper'),
+      lower: yield* expectNumber(record['lower'], 'boll.lower'),
+    }
+  })
+
+const narrowRawVwap = (value: unknown): Result.Result<RawVwapRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'vwap')
+    if (record === null) return null
+    return {
+      session: yield* expectNumber(record['session'], 'vwap.session'),
+      w5m: yield* expectNullableNumber(record['w5m'], 'vwap.w5m'),
+    }
+  })
+
+const narrowRawImbalance = (value: unknown): Result.Result<RawImbalanceRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'imbalance')
+    if (record === null) return null
+    return {
+      spread: yield* expectNumber(record['spread'], 'imbalance.spread'),
+      bid_px: yield* expectNumber(record['bid_px'], 'imbalance.bid_px'),
+      ask_px: yield* expectNumber(record['ask_px'], 'imbalance.ask_px'),
+      bid_sz: yield* expectNumber(record['bid_sz'], 'imbalance.bid_sz'),
+      ask_sz: yield* expectNumber(record['ask_sz'], 'imbalance.ask_sz'),
+    }
+  })
+
+const narrowRawRealizedVol = (value: unknown): Result.Result<RawRealizedVolRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'vol_realized')
+    if (record === null) return null
+    return {
+      w60s: yield* expectNumber(record['w60s'], 'vol_realized.w60s'),
+    }
+  })
+
+const narrowRawMicrostructure = (value: unknown): Result.Result<RawMicrostructureRecord | null, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const record = yield* expectNullableRecord(value, 'microstructure_signal_v1')
+    if (record === null) return null
+    const probs = yield* expectNullableRecord(
+      record['direction_probabilities'],
+      'microstructure_signal_v1.direction_probabilities',
+    )
+    const artifact = yield* expectNullableRecord(record['artifact'], 'microstructure_signal_v1.artifact')
+    if (probs === null || artifact === null) {
+      return yield* Result.fail(fail('schema', 'microstructure_signal_v1 nested records must be present'))
+    }
+    return {
+      schema_version: yield* expectString(record['schema_version'], 'microstructure_signal_v1.schema_version'),
+      symbol: yield* expectString(record['symbol'], 'microstructure_signal_v1.symbol'),
+      horizon: yield* expectString(record['horizon'], 'microstructure_signal_v1.horizon'),
+      direction_probabilities: {
+        up: yield* expectNumber(probs['up'], 'microstructure_signal_v1.direction_probabilities.up'),
+        flat: yield* expectNumber(probs['flat'], 'microstructure_signal_v1.direction_probabilities.flat'),
+        down: yield* expectNumber(probs['down'], 'microstructure_signal_v1.direction_probabilities.down'),
+      },
+      uncertainty_band: yield* expectString(record['uncertainty_band'], 'microstructure_signal_v1.uncertainty_band'),
+      expected_spread_impact_bps: yield* expectNumber(
+        record['expected_spread_impact_bps'],
+        'microstructure_signal_v1.expected_spread_impact_bps',
+      ),
+      expected_slippage_bps: yield* expectNumber(
+        record['expected_slippage_bps'],
+        'microstructure_signal_v1.expected_slippage_bps',
+      ),
+      feature_quality_status: yield* expectString(
+        record['feature_quality_status'],
+        'microstructure_signal_v1.feature_quality_status',
+      ),
+      artifact: {
+        model_id: yield* expectString(artifact['model_id'], 'microstructure_signal_v1.artifact.model_id'),
+        feature_schema_version: yield* expectString(
+          artifact['feature_schema_version'],
+          'microstructure_signal_v1.artifact.feature_schema_version',
+        ),
+        training_run_id: yield* expectString(
+          artifact['training_run_id'],
+          'microstructure_signal_v1.artifact.training_run_id',
+        ),
+      },
+    }
+  })
+
+const narrowRawTaSignal = (value: unknown): Result.Result<RawTaSignalRecord, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    if (!isRecordObject(value)) {
+      return yield* Result.fail(fail('schema', 'Decoded ta-signals payload must be a record'))
+    }
+    return {
+      ingest_ts: yield* expectString(value['ingest_ts'], 'ingest_ts'),
+      event_ts: yield* expectString(value['event_ts'], 'event_ts'),
+      symbol: yield* expectString(value['symbol'], 'symbol'),
+      seq: yield* expectBigInt(value['seq'], 'seq'),
+      is_final: yield* expectNullableBoolean(value['is_final'], 'is_final'),
+      source: yield* expectNullableString(value['source'], 'source'),
+      window: yield* narrowRawWindow(value['window']),
+      macd: yield* narrowRawMacd(value['macd']),
+      ema: yield* narrowRawEma(value['ema']),
+      rsi14: yield* expectNullableNumber(value['rsi14'], 'rsi14'),
+      boll: yield* narrowRawBollinger(value['boll']),
+      vwap: yield* narrowRawVwap(value['vwap']),
+      imbalance: yield* narrowRawImbalance(value['imbalance']),
+      vol_realized: yield* narrowRawRealizedVol(value['vol_realized']),
+      microstructure_signal_v1: yield* narrowRawMicrostructure(value['microstructure_signal_v1']),
+      version: yield* expectNullableInt(value['version'], 'version'),
+    }
+  })
 
 const normalizeZero = (value: number): number => (value === 0 ? 0 : value)
 
@@ -692,8 +941,12 @@ export const decodeTaSignal = (
 ): Result.Result<TaSignal, MarketFeatureFailure> =>
   Result.gen(function* () {
     const timing = yield* validateTimingOptions(options)
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength <= wireHeaderBytes) {
-      return yield* Result.fail(fail('schema', 'ta-signals payload must be a framed Avro byte array'))
+    if (
+      !(bytes instanceof Uint8Array) ||
+      bytes.byteLength <= wireHeaderBytes ||
+      bytes.byteLength > taSignalMaxPayloadBytes
+    ) {
+      return yield* Result.fail(fail('schema', 'ta-signals payload must be a bounded framed Avro byte array'))
     }
     const headerView = new DataView(bytes.buffer, bytes.byteOffset, wireHeaderBytes)
     if (headerView.getUint8(0) !== taSignalWireMagicByte) {
@@ -704,17 +957,19 @@ export const decodeTaSignal = (
       return yield* Result.fail(fail('schema', `Unsupported ta-signals schema ID ${schemaId}; expected 9`))
     }
 
-    const type = yield* getAvroType()
-    const body = Buffer.from(bytes.buffer, bytes.byteOffset + wireHeaderBytes, bytes.byteLength - wireHeaderBytes)
-    const decoded = yield* Result.try({
-      try: () => type.decode(body, 0),
-      catch: (cause) => fail('schema', 'Failed to decode ta-signals Avro binary payload', cause),
-    })
-    if (decoded.offset !== body.byteLength || decoded.value === undefined) {
+    const compiled = yield* compiledSchemaResult
+    const body = bytes.subarray(wireHeaderBytes)
+    const cursor: AvroCursor = {
+      bytes: body,
+      view: new DataView(body.buffer, body.byteOffset, body.byteLength),
+      offset: 0,
+    }
+    const decodedValue = yield* compiled.reader(cursor)
+    if (cursor.offset !== body.byteLength) {
       return yield* Result.fail(fail('schema', 'ta-signals Avro payload is truncated or has trailing bytes'))
     }
 
-    const raw = decoded.value
+    const raw = yield* narrowRawTaSignal(decodedValue)
     if (raw.version !== taSignalSupportedEnvelopeVersion) {
       return yield* Result.fail(fail('identity', 'Unsupported ta-signals envelope version; expected 2'))
     }
