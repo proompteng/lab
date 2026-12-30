@@ -44,6 +44,7 @@ import {
   v59XenonJevPolicy,
   v59XenonJevPolicyHash,
   v59XenonJevCompletePolicyHash,
+  type XenonChartScaleLayout,
   type XenonDirection,
   type XenonFeatureInputs,
 } from './v59-xenon-features'
@@ -1170,6 +1171,17 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
         detail: 'Asset key must match state.chart',
       })
     }
+    const rawLegend = stateObj['legend']
+    if (typeof rawLegend === 'object' && rawLegend !== null && !Array.isArray(rawLegend)) {
+      const legendObj = rawLegend as Record<string, unknown>
+      if ((legendObj['price_scale_layout'] === undefined) !== (legendObj['right_bracket_inset'] === undefined)) {
+        issues.push({
+          code: 'legend_scale',
+          path: '$.state.legend',
+          detail: 'Split-scale legend requires both price_scale_layout and right_bracket_inset together',
+        })
+      }
+    }
   }
 
   lintSingleStageQuestions(
@@ -1251,6 +1263,7 @@ const buildQuestionState = (
   assetKey: string,
   version: XenonQuestionSetVersion,
   signalMinute?: number,
+  chartScaleLayout?: XenonChartScaleLayout,
 ) => {
   if (features.tapeContext !== undefined) {
     const expectsOrderFlow = version === 'v60_order_flow'
@@ -1269,6 +1282,9 @@ const buildQuestionState = (
   if (features.taSignals !== undefined && version !== 'v60_order_flow') {
     return Result.fail(new JevContractError({ message: `Xenon ${version} rejects taSignals context` }))
   }
+  if (chartScaleLayout?.mode === 'split_bracket_inset' && version === 'v59') {
+    return Result.fail(new JevContractError({ message: 'Xenon v59 rejects split_bracket_inset chart scale layout' }))
+  }
   if (features.webullTape !== undefined && version !== 'v60_order_flow') {
     return Result.fail(new JevContractError({ message: `Xenon ${version} rejects webullTape context` }))
   }
@@ -1281,6 +1297,7 @@ const buildQuestionState = (
     openingMomentumPairLabel: version === 'v60_order_flow',
     v60HonestState,
     ...(signalMinute === undefined ? {} : { signalMinute }),
+    ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
   }
   if (version === 'v59' || features.observedMarket === undefined) {
     return buildXenonCandidateState(features, assetKey, stateOptions)
@@ -1389,6 +1406,7 @@ export const buildV59XenonJevRequestCompact = (input: {
   readonly pngHash?: string
   readonly questionSet?: XenonQuestionSetVersion
   readonly signalMinute?: number
+  readonly chartScaleLayout?: XenonChartScaleLayout
 }): Result.Result<
   {
     readonly request: V59XenonJevRequest
@@ -1401,7 +1419,13 @@ export const buildV59XenonJevRequestCompact = (input: {
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildQuestionState(input.features, assetKey, questionSet, input.signalMinute)
+    const state = yield* buildQuestionState(
+      input.features,
+      assetKey,
+      questionSet,
+      input.signalMinute,
+      input.chartScaleLayout,
+    )
     const stateIssues: SingleStageJaggednessLintIssue[] = []
     const stateStrings = new Set<string>()
     const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
@@ -1474,11 +1498,18 @@ export const buildV59XenonJevRequest = (input: {
   readonly reverseChoiceOptions?: boolean
   readonly questionSet?: XenonQuestionSetVersion
   readonly signalMinute?: number
+  readonly chartScaleLayout?: XenonChartScaleLayout
 }): Result.Result<PreparedV59XenonJevRequest, JevContractError> =>
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildQuestionState(input.features, assetKey, questionSet, input.signalMinute)
+    const state = yield* buildQuestionState(
+      input.features,
+      assetKey,
+      questionSet,
+      input.signalMinute,
+      input.chartScaleLayout,
+    )
     const questions = questionsForVersion(
       questionSet,
       input.features.side,

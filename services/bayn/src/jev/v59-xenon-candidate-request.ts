@@ -35,6 +35,7 @@ import {
   v60OrderFlowXenonJevPolicyHash,
   v60XenonJevPolicyHash,
   V59_XENON_ORDER_TAGS,
+  type XenonChartScaleLayout,
   type XenonFeatureInputs,
 } from './v59-xenon-jev-questions'
 import {
@@ -103,6 +104,7 @@ export interface BuiltV59XenonCandidateRequest {
 // Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 const frozenBuiltRetainedV60Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+const frozenBuiltRetainedV60FocusedLegacyLegendRequests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 
 type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState' | 'funding'>
 
@@ -416,6 +418,7 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
   input: XenonEvidenceInput,
   v60Geometry: 'v60_focused' | 'v60',
   cache: WeakMap<object, BuiltV59XenonCandidateRequest>,
+  includeSplitScaleLegend = true,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
   const frozen = isFrozenEvidence(input)
   if (frozen) {
@@ -426,12 +429,21 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
     const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, v60Geometry)
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
+    const chartScaleLayout: XenonChartScaleLayout | undefined =
+      includeSplitScaleLegend && rendered.projection.bracketPanel !== undefined
+        ? {
+            mode: 'split_bracket_inset',
+            stopInMainPane: rendered.projection.stopPriceY !== null,
+            targetInMainPane: rendered.projection.targetPriceY !== null,
+          }
+        : undefined
     const prepared = yield* buildV59XenonJevRequestCompact({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
       questionSet,
       signalMinute: context.signalMinute,
+      ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
     })
     const policyHash =
       questionSet === 'v60_order_flow'
@@ -469,11 +481,11 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
 export const buildV59XenonJevRequestFromEntryInput = (
   input: XenonEvidenceInput,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> =>
-  buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60_focused', frozenBuiltV59Requests)
+  buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60_focused', frozenBuiltV59Requests, true)
 
 /**
- * Verifies retained historical V60 PAPER handoffs signed with the original unified `v60` chart geometry.
- * Never used for new live V60 requests.
+ * Verifies retained historical V60 PAPER handoffs signed with the original unified `v60` chart geometry
+ * and legacy 6-key `V59_XENON_CHART_LEGEND`. Never used for new live V60 requests.
  */
 export const buildRetainedV60XenonJevRequestFromEntryInput = (
   input: XenonEvidenceInput,
@@ -483,5 +495,27 @@ export const buildRetainedV60XenonJevRequestFromEntryInput = (
       new JevContractError({ message: 'Retained v60 geometry verification requires bayn.jev.protocol.v60 PAPER' }),
     )
   }
-  return buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60', frozenBuiltRetainedV60Requests)
+  return buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60', frozenBuiltRetainedV60Requests, false)
+}
+
+/**
+ * Verifies retained V60 PAPER handoffs signed with `v60_focused` geometry and the legacy 6-key
+ * `V59_XENON_CHART_LEGEND` prior to split-scale legend documentation. Never used for new live V60 requests.
+ */
+export const buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput = (
+  input: XenonEvidenceInput,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  if (!isV60PaperXenonProtocol(input.protocol)) {
+    return Result.fail(
+      new JevContractError({
+        message: 'Retained v60_focused legacy legend verification requires bayn.jev.protocol.v60 PAPER',
+      }),
+    )
+  }
+  return buildXenonJevRequestFromEntryInputWithGeometry(
+    input,
+    'v60_focused',
+    frozenBuiltRetainedV60FocusedLegacyLegendRequests,
+    false,
+  )
 }
