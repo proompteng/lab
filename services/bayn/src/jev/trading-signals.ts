@@ -117,6 +117,7 @@ import {
   type RetainedVisualJevProtocolSchema,
 } from './protocol'
 import { jevEntryEconomics } from './entry-economics'
+import { jevEntryQuoteIsFresh } from './exit'
 import {
   isSideInPostStopCooldown,
   postStopCooldownWindowForProtocol,
@@ -440,6 +441,10 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return JevEntryExclusion.Spread
     if (quote.bidSize <= 0 || quote.askSize <= 0) return JevEntryExclusion.DisplayedSize
+    const maxQuoteAgeMs = policy?.maximumQuoteAgeMs ?? snapshot.manifest.maximumQuoteAgeMs
+    if (!jevEntryQuoteIsFresh(quote, snapshot.manifest.observedAt, maxQuoteAgeMs)) {
+      return JevEntryExclusion.Spread
+    }
     // Tight quotes within the normal flat spread cap pass natively without requiring a fresh trade print.
     if ((yield* jevEntryQuoteExclusion(quote, policy?.baselineFlatSpreadCapBps)) === null) return null
     const index = signalIndexFor(snapshot)
