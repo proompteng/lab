@@ -67,6 +67,20 @@ export const JevInventoryDebitSchema = Schema.Struct({
   costBasisMicros: UnsignedMicrosSchema,
 })
 
+export const JevEntryRiskBudgetSchema = Schema.Struct({
+  sessionDrawdown: Schema.Struct({
+    priorDenial: Schema.Boolean,
+    highWaterEquityMicros: UnsignedMicrosSchema,
+    maxDrawdownBpsFloor: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 })),
+  }),
+  dayStartEquityMicros: UnsignedMicrosSchema,
+  peakEquityMicros: UnsignedMicrosSchema,
+  maxDailyLossMicros: UnsignedMicrosSchema,
+  maxDrawdownMicros: UnsignedMicrosSchema,
+  lastEquityMicros: Schema.optionalKey(UnsignedMicrosSchema),
+})
+export type JevEntryRiskBudget = typeof JevEntryRiskBudgetSchema.Type
+
 const Base = Schema.Union([
   Schema.Struct({
     purpose: Schema.Literal(JevPurpose.Entry),
@@ -76,6 +90,7 @@ const Base = Schema.Union([
     ),
     concurrentDisjointPositions: Schema.optionalKey(Schema.Literal(true)),
     sessionStoppedSides: Schema.optionalKey(SessionStoppedSidesSchema),
+    entryRiskBudget: Schema.optionalKey(JevEntryRiskBudgetSchema),
   }),
   Schema.Struct({
     purpose: Schema.Literal(JevPurpose.Manage),

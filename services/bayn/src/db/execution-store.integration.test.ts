@@ -4007,6 +4007,86 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
+  test('completeHistory caches precision-equivalent REST orders across ACCOUNT appends and rejects payload tampering', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const accounting = yield* FillAccountingStore
+
+        const queriesSeen: string[] = []
+        const monitoredSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            queriesSeen.push(statement.compile()[0])
+            return statement
+          },
+        })
+        const interpreter = makeBrokerEventInterpreter(monitoredSql, fence)
+
+        const wsOrders = Array.from({ length: 20 }, (_, index) => {
+          const ts = `2026-08-28T14:30:${String(index).padStart(2, '0')}.123456789Z`
+          const observed = {
+            ...order(),
+            brokerOrderId: `ws-order-${index}`,
+            clientOrderId: `ws-client-${index}`,
+          }
+          return versionedOrderEvent(ts, observed)
+        })
+        const restOrders = wsOrders.map((wsOrder, index) =>
+          versionedOrderEvent(`2026-08-28T14:30:${String(index).padStart(2, '0')}.123456Z`, wsOrder.order),
+        )
+        const fills = Array.from({ length: 20 }, (_, index) =>
+          fillEvent(`ws-fill-${String(index).padStart(2, '0')}`, OrderSide.Buy, '1000000000', '100000000'),
+        )
+
+        for (const item of wsOrders) yield* interpreter.ingest(item)
+        for (const item of fills) {
+          yield* interpreter.ingest(item)
+          yield* accounting.accountMany([item])
+        }
+
+        const restBatch = [...restOrders, ...fills]
+        const expectedRestAll = new Set(restBatch.map((item) => item.sourceEventId))
+
+        // Cold batch with 100% REST microsecond orders populates MVCC cache after verifying equivalents.
+        queriesSeen.length = 0
+        const cold = yield* interpreter.completeHistory(restBatch)
+        expect(cold).toEqual(expectedRestAll)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+
+        // Normal ACCOUNT snapshot appends must not invalidate the history MVCC fingerprint.
+        yield* interpreter.ingest(accountEvent('account:steady-tick-1'))
+
+        // Warm batch hits MVCC fingerprint cache with zero full-history scans or ranked_orders lookups.
+        queriesSeen.length = 0
+        const warm = yield* interpreter.completeHistory(restBatch)
+        expect(warm).toEqual(expectedRestAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+
+        // Forged order payload keeping the cached sourceEventId/contentHash/sourceTimestamp must bypass cache and fail closed.
+        const firstRest = restOrders[0]!
+        const tamperedOrder: Extract<BrokerEventInput, { readonly _tag: 'Order' }> = {
+          ...firstRest,
+          order: { ...firstRest.order, filledQuantityAtoms: '500000000' },
+        }
+        const tamperedFailure = yield* interpreter
+          .completeHistory([tamperedOrder, ...restOrders.slice(1), ...fills])
+          .pipe(Effect.flip)
+        expect(tamperedFailure).toMatchObject({ failure: 'conflict' })
+
+        // Re-warm cache, then tamper with broker_events by inserting a conflicting ACCOUNT row under the REST sourceEventId.
+        expect(yield* interpreter.completeHistory(restBatch)).toEqual(expectedRestAll)
+        yield* interpreter.ingest(accountEvent(firstRest.sourceEventId))
+        const conflictFailure = yield* interpreter.completeHistory(restBatch).pipe(Effect.flip)
+        expect(conflictFailure).toMatchObject({ failure: 'conflict' })
+      }),
+    )
+  })
+
   const makeTrackedReconciliationRuntime = (
     runtimeConfig: RuntimeConfig,
     applicationName: string,

@@ -17,6 +17,7 @@ import {
 import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, type CanonicalHashFailure } from '../hash'
 import { freezeEvidence } from '../immutable-evidence'
 import { createBoundedLruMap } from '../lru'
+import type { SessionDrawdown } from '../risk/account-protection'
 import type { IsoDate } from '../schemas'
 
 export interface IntentExpectation {
@@ -90,6 +91,7 @@ interface ReconciliationRiskMaterial {
   readonly dailyTradedNotionalMicros: string
   readonly dayStartEquityMicros: string
   readonly peakEquityMicros: string
+  readonly sessionDrawdown?: SessionDrawdown
 }
 
 export type ReconciliationRiskContext = ReconciliationRiskMaterial &

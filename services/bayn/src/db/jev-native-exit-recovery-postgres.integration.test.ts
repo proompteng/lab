@@ -223,7 +223,7 @@ const makeClosureRowPayload = (input: {
 })
 
 describeNativeJevPostgres((postgres) => {
-  test('0276 close-binding metadata tables are append-only and hidden from bayn_audit_ro', async () => {
+  test('0279 close-binding metadata tables are append-only and hidden from bayn_audit_ro', async () => {
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
         const { portfolio } = yield* seedManagedPosition()
@@ -315,7 +315,7 @@ describeNativeJevPostgres((postgres) => {
     )
   })
 
-  test('0276 close-binding metadata paths perform zero TOAST reads on 4MB documents and preserve atomic commit & admission', async () => {
+  test('0279 close-binding metadata paths perform zero TOAST reads on 4MB documents and preserve atomic commit & admission', async () => {
     const pad4Mb = 'z'.repeat(4 * 1024 * 1024)
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
@@ -383,7 +383,7 @@ describeNativeJevPostgres((postgres) => {
                 created_at, updated_at, cycle_id, strategy_name, decision_hash, policy_hash,
                 authority_generation_hash
               ) VALUES (
-                ${closeIntentId}, 'bayn.execution-intent.v5', ${r.accountId}, 'close-client-0276', 'AAPL', 'SELL',
+                ${closeIntentId}, 'bayn.execution-intent.v5', ${r.accountId}, 'close-client-0279', 'AAPL', 'SELL',
                 'LIMIT', 'DAY', '1000000000', '100000000', '100000000', 'PLANNED',
                 ${createdAt}, ${createdAt}, ${closeCycleId}, 'jev', ${strategyDecisionHash}, ${policyHash},
                 ${authorityGenerationHash}

@@ -149,53 +149,54 @@ const verifyJevPortfolioSourcesWithOptions = (
     const sortedEntryIntentIdsJson = JSON.stringify([...portfolio.entryIntentIds].sort())
     yield* requireMatch(
       yield* sql`
-    WITH target_decision AS MATERIALIZED (
+    WITH target_meta AS MATERIALIZED (
       SELECT
         cycle.account_id,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.account_id ELSE fb.account_id END AS binding_account_id,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.authority_generation_hash ELSE fb.authority_generation_hash END AS authority_generation_hash,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_decision_hash ELSE fb.strategy_decision_hash END AS strategy_decision_hash,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_decision_schema_version ELSE fb.strategy_decision_schema_version END AS strategy_decision_schema_version,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_exit_policy ELSE fb.strategy_exit_policy END AS strategy_exit_policy,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.protocol_equity_policy_hash ELSE fb.protocol_equity_policy_hash END AS protocol_equity_policy_hash,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_xenon_history ELSE fb.strategy_xenon_history END AS strategy_xenon_history,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_feature_flags ELSE fb.strategy_feature_flags END AS strategy_feature_flags,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.created_at ELSE fb.created_at END AS created_at,
-        CASE WHEN meta.cycle_id IS NOT NULL THEN meta.ordered_intent_ids ELSE fb.ordered_intent_ids END AS ordered_intent_ids
-      FROM autonomous_cycles AS cycle
-      LEFT JOIN execution_shadow_decision_metadata AS meta
-        ON meta.cycle_id = cycle.cycle_id
+        meta.account_id AS binding_account_id,
+        meta.strategy_decision_hash,
+        meta.authority_generation_hash,
+        meta.strategy_decision_schema_version,
+        meta.strategy_exit_policy,
+        meta.strategy_observation_equity_policy_hash,
+        meta.strategy_observation_xenon_history,
+        meta.strategy_feature_flags,
+        meta.created_at,
+        meta.ordered_intent_ids
+      FROM execution_shadow_decision_metadata AS meta
+      JOIN autonomous_cycles AS cycle ON cycle.cycle_id = meta.cycle_id
+      WHERE meta.cycle_id = ${cycleId}
         AND meta.decision_hash = ${portfolio.entryDecisionHash}
-        AND meta.strategy_exit_policy IS NOT NULL
-      LEFT JOIN LATERAL (
-        SELECT
-          doc."bindings" ->> 'accountId' AS account_id,
-          doc."bindings" ->> 'authorityGenerationHash' AS authority_generation_hash,
-          doc."bindings" ->> 'strategyDecisionHash' AS strategy_decision_hash,
-          doc."strategyDecision" ->> 'schemaVersion' AS strategy_decision_schema_version,
-          doc."strategyDecision" -> 'exitPolicy' AS strategy_exit_policy,
-          doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS protocol_equity_policy_hash,
-          doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS strategy_xenon_history,
-          doc."strategyDecision" -> 'featureFlags' AS strategy_feature_flags,
-          (doc."createdAt")::timestamptz AS created_at,
-          doc."orderedIntentIds" AS ordered_intent_ids,
-          true AS matched
-        FROM autonomous_cycle_shadow_decisions AS decision
-        CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
-          "bindings" jsonb,
-          "strategyDecision" jsonb,
-          "createdAt" text,
-          "orderedIntentIds" jsonb
-        )
-        WHERE meta.cycle_id IS NULL
-          AND decision.cycle_id = cycle.cycle_id
-          AND decision.decision_hash = ${portfolio.entryDecisionHash}
-        OFFSET 0
-      ) AS fb ON meta.cycle_id IS NULL
-      WHERE cycle.cycle_id = ${cycleId}
+        AND meta.metadata_version >= 2
         AND cycle.strategy_name = 'jev'
         AND cycle.account_id = ${state.account.accountId}
-        AND (meta.cycle_id IS NOT NULL OR fb.matched IS TRUE)
+    ), target_decision AS MATERIALIZED (
+      SELECT * FROM target_meta
+      UNION ALL
+      SELECT
+        cycle.account_id,
+        doc."bindings" ->> 'accountId' AS binding_account_id,
+        doc."bindings" ->> 'strategyDecisionHash' AS strategy_decision_hash,
+        doc."bindings" ->> 'authorityGenerationHash' AS authority_generation_hash,
+        doc."strategyDecision" ->> 'schemaVersion' AS strategy_decision_schema_version,
+        doc."strategyDecision" -> 'exitPolicy' AS strategy_exit_policy,
+        doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS strategy_observation_equity_policy_hash,
+        doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS strategy_observation_xenon_history,
+        doc."strategyDecision" -> 'featureFlags' AS strategy_feature_flags,
+        (doc."createdAt")::timestamptz AS created_at,
+        doc."orderedIntentIds" AS ordered_intent_ids
+      FROM autonomous_cycle_shadow_decisions AS decision
+      JOIN autonomous_cycles AS cycle ON cycle.cycle_id = decision.cycle_id
+      CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+        "bindings" jsonb,
+        "strategyDecision" jsonb,
+        "createdAt" text,
+        "orderedIntentIds" jsonb
+      )
+      WHERE NOT EXISTS (SELECT 1 FROM target_meta)
+        AND decision.cycle_id = ${cycleId}
+        AND decision.decision_hash = ${portfolio.entryDecisionHash}
+        AND cycle.strategy_name = 'jev'
+        AND cycle.account_id = ${state.account.accountId}
     )
     SELECT EXISTS (
       SELECT 1 FROM target_decision AS td
@@ -203,8 +204,8 @@ const verifyJevPortfolioSourcesWithOptions = (
         AND td.strategy_decision_schema_version IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         AND td.strategy_exit_policy = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
         AND (${portfolio.xenonOpeningEntryOnly !== true} OR
-             td.protocol_equity_policy_hash = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
-        AND td.strategy_xenon_history
+             td.strategy_observation_equity_policy_hash = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+        AND td.strategy_observation_xenon_history
             IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
         AND td.strategy_feature_flags
             IS NOT DISTINCT FROM ${portfolio.entryFeatureFlags === undefined ? null : JSON.stringify(portfolio.entryFeatureFlags)}::jsonb
@@ -477,31 +478,23 @@ export const readProtectionEvidence = (
         to_char(c.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "requestedAt",
         (c.exit_target IS NULL OR (c.exit_target ->> 'cycleId' = i.cycle_id
           AND c.exit_target #>> '{evidence,portfolio,brokerState,account,accountId}' = c.account_id
-          AND EXISTS (
-            SELECT 1
-            FROM (SELECT 1) AS _shadow_anchor
-            LEFT JOIN execution_shadow_decision_metadata dm
-              ON dm.cycle_id = i.cycle_id
-              AND dm.decision_hash = c.exit_target ->> 'entryDecisionHash'
-              AND dm.strategy_exit_policy IS NOT NULL
-            LEFT JOIN LATERAL (
-              SELECT
-                ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} AS strategy_exit_policy,
-                ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} AS strategy_feature_flags,
-                true AS matched
-              FROM autonomous_cycle_shadow_decisions d
-              WHERE dm.cycle_id IS NULL
-                AND d.cycle_id = i.cycle_id
-                AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
-              OFFSET 0
-            ) fb ON dm.cycle_id IS NULL
-            WHERE (dm.cycle_id IS NOT NULL OR fb.matched IS TRUE)
-              AND (CASE WHEN dm.cycle_id IS NOT NULL THEN dm.strategy_exit_policy ELSE fb.strategy_exit_policy END)
-                = c.exit_target #> '{evidence,portfolio,exitPolicy}'
+          AND (
+            EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
+              AND m.decision_hash = c.exit_target ->> 'entryDecisionHash'
+              AND m.metadata_version >= 2
+              AND m.strategy_exit_policy = c.exit_target #> '{evidence,portfolio,exitPolicy}'
               AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
-                OR (CASE WHEN dm.cycle_id IS NOT NULL THEN dm.strategy_feature_flags ELSE fb.strategy_feature_flags END)
-                  = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}')
-          ))) AS bound
+                OR m.strategy_feature_flags = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
+            OR (
+              NOT EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
+                AND m.decision_hash = c.exit_target ->> 'entryDecisionHash'
+                AND m.metadata_version >= 2)
+              AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
+                AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
+                AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = c.exit_target #> '{evidence,portfolio,exitPolicy}'
+                AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
+                  OR ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
+            )))) AS bound
       FROM native_protection_cancel_commands c JOIN intents i USING (intent_id)
       WHERE i.cycle_id = ${cycleId} AND NOT c.reanchor
         AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
@@ -609,39 +602,35 @@ export const makeJevPositionStore = Effect.gen(function* () {
           strictParseOptions,
         )(
           yield* sql`
-          SELECT
-            CASE WHEN meta.cycle_id IS NOT NULL THEN meta.ordered_intent_ids ELSE fb.ordered_intent_ids END AS "orderedIntentIds",
-            CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_exit_policy ELSE fb.strategy_exit_policy END AS "exitPolicy",
-            CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_xenon_history ELSE fb.strategy_xenon_history END AS "xenonHistory",
-            CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_feature_flags ELSE fb.strategy_feature_flags END AS "entryFeatureFlags",
-            CASE WHEN meta.cycle_id IS NOT NULL THEN meta.protocol_schema_version ELSE fb.protocol_schema_version END AS "protocolVersion",
-            CASE WHEN meta.cycle_id IS NOT NULL THEN meta.protocol_equity_policy_hash ELSE fb.protocol_equity_policy_hash END AS "equityPolicyHash"
-          FROM autonomous_cycles AS cycle
-          LEFT JOIN execution_shadow_decision_metadata AS meta
-            ON meta.cycle_id = cycle.cycle_id
-            AND meta.decision_hash = ${entryDecisionHash}
-            AND meta.strategy_exit_policy IS NOT NULL
-          LEFT JOIN LATERAL (
+          WITH entry_meta AS MATERIALIZED (
             SELECT
-              doc."orderedIntentIds" AS ordered_intent_ids,
-              doc."strategyDecision" -> 'exitPolicy' AS strategy_exit_policy,
-              doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS strategy_xenon_history,
-              doc."strategyDecision" -> 'featureFlags' AS strategy_feature_flags,
-              doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS protocol_schema_version,
-              doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS protocol_equity_policy_hash,
-              true AS matched
-            FROM autonomous_cycle_shadow_decisions AS decision
-            CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
-              "orderedIntentIds" jsonb,
-              "strategyDecision" jsonb
-            )
-            WHERE meta.cycle_id IS NULL
-              AND decision.cycle_id = cycle.cycle_id
-              AND decision.decision_hash = ${entryDecisionHash}
-            OFFSET 0
-          ) AS fb ON meta.cycle_id IS NULL
-          WHERE cycle.cycle_id = ${cycleId}
-            AND (meta.cycle_id IS NOT NULL OR fb.matched IS TRUE)
+              meta.ordered_intent_ids AS "orderedIntentIds",
+              meta.strategy_exit_policy AS "exitPolicy",
+              meta.strategy_observation_xenon_history AS "xenonHistory",
+              meta.strategy_feature_flags AS "entryFeatureFlags",
+              meta.protocol_schema_version AS "protocolVersion",
+              meta.strategy_observation_equity_policy_hash AS "equityPolicyHash"
+            FROM execution_shadow_decision_metadata AS meta
+            WHERE meta.cycle_id = ${cycleId}
+              AND meta.decision_hash = ${entryDecisionHash}
+              AND meta.metadata_version >= 2
+          )
+          SELECT * FROM entry_meta
+          UNION ALL
+          SELECT
+            doc."orderedIntentIds" AS "orderedIntentIds",
+            doc."strategyDecision" -> 'exitPolicy' AS "exitPolicy",
+            doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS "xenonHistory",
+            doc."strategyDecision" -> 'featureFlags' AS "entryFeatureFlags",
+            doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS "protocolVersion",
+            doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash"
+          FROM autonomous_cycle_shadow_decisions AS decision
+          CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+            "orderedIntentIds" jsonb,
+            "strategyDecision" jsonb
+          )
+          WHERE NOT EXISTS (SELECT 1 FROM entry_meta)
+            AND decision.cycle_id = ${cycleId} AND decision.decision_hash = ${entryDecisionHash}
         `,
         )
         const intents = yield* Schema.decodeUnknownEffect(

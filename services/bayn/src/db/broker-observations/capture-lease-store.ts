@@ -393,54 +393,55 @@ export const makeCaptureLeaseStore = (
       ),
     )
 
+  const captureClaimCte = (ticket: BrokerObservationTicket) => sql`
+    capture_claim AS MATERIALIZED (
+      SELECT
+        claimed_at,
+        claimed_at - ${mutationConsistencyDelayMs} * interval '1 millisecond' AS mutation_cutoff_at
+      FROM broker_observation_captures
+      WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+    )`
+
   const ticketUnfencedConditions = (ticket: BrokerObservationTicket) => sql`
       account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
         AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
-        AND NOT EXISTS (
-          SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+        AND NOT COALESCE((
+          SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
           WHERE intent.account_id = ${accountId}
-            AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
+            AND mutation.occurred_at >= (SELECT mutation_cutoff_at FROM capture_claim)
             AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
-        )
+          ORDER BY mutation.occurred_at DESC LIMIT 1
+        ), false)
         AND NOT EXISTS (
           SELECT 1 FROM jev_be30_commands
           WHERE account_id = ${accountId}
-            AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
+            AND admitted_at >= (SELECT mutation_cutoff_at FROM capture_claim)
         )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_commands
+        AND NOT COALESCE((
+          SELECT max(requested_at) FROM native_protection_cancel_commands
           WHERE account_id = ${accountId}
-            AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_receipts
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM native_protection_cancel_receipts
           WHERE account_id = ${accountId}
-            AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
-          AND observed_at > ${ticket.startedAt}::timestamptz)
-        AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
-          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
-            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
-        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
-          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
-            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))`
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM broker_events
+          WHERE account_id = ${accountId}
+        ) > ${ticket.startedAt}::timestamptz, false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_source_events
+          WHERE account_id = ${accountId}
+        ) > (SELECT claimed_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_activity_events
+          WHERE account_id = ${accountId}
+        ) > (SELECT claimed_at FROM capture_claim), false)`
 
   const isTicketUnfenced = (ticket: BrokerObservationTicket): Effect.Effect<boolean, BrokerReadError> =>
     runBrokerObservationStore(
       sql`
+        WITH ${captureClaimCte(ticket)}
         SELECT EXISTS (
           SELECT 1 FROM broker_observations
           WHERE ${ticketUnfencedConditions(ticket)}
@@ -488,12 +489,11 @@ export const makeCaptureLeaseStore = (
           { key: stateKey, value: stateJson, ttlMs },
         ])
         const rows = yield* sql`
-      WITH published AS (
+      WITH ${captureClaimCte(ticket)}, published AS (
       UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,
         observed_at = ${value.observedAt}::timestamptz, completed_at = ${value.completedAt}::timestamptz,
         snapshot_hash = ${snapshotHash}, state_hash = ${stateHash},
-        notification_fence_at = (SELECT claimed_at FROM broker_observation_captures
-          WHERE account_id = ${accountId} AND generation = ${ticket.generation}),
+        notification_fence_at = (SELECT claimed_at FROM capture_claim),
         protection_read_expires_at = to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0),
         protection_read_cost_ms = ${protectionAllowance?.requestCostMs ?? null}::integer,
         next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
@@ -579,14 +579,14 @@ export const makeCaptureLeaseStore = (
                   SELECT 1 FROM jev_be30_commands
                   WHERE account_id = ${accountId} AND admitted_at >= poll_started_at
                 )
-                OR EXISTS (
-                  SELECT 1 FROM native_protection_cancel_commands
-                  WHERE account_id = ${accountId} AND requested_at >= poll_started_at
-                )
-                OR EXISTS (
-                  SELECT 1 FROM native_protection_cancel_receipts
-                  WHERE account_id = ${accountId} AND observed_at >= poll_started_at
-                )
+                OR COALESCE((
+                  SELECT max(requested_at) FROM native_protection_cancel_commands
+                  WHERE account_id = ${accountId}
+                ) >= poll_started_at, false)
+                OR COALESCE((
+                  SELECT max(observed_at) FROM native_protection_cancel_receipts
+                  WHERE account_id = ${accountId}
+                ) >= poll_started_at, false)
               ) AS "newerMutation",
               rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
                 WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",

@@ -180,6 +180,14 @@ const makeHeldReconciliation = (input: {
       ...base.riskContext,
       dayStartEquityMicros: input.dayStartEquityMicros,
       peakEquityMicros: input.peakEquityMicros,
+      sessionDrawdown: {
+        highWaterEquityMicros:
+          BigInt(input.dayStartEquityMicros) > BigInt(input.equityMicros)
+            ? input.dayStartEquityMicros
+            : input.equityMicros,
+        maxDrawdownBpsFloor: 0,
+        priorDenial: false,
+      },
     },
     protectionGroups: normalized.protectionGroups,
   }
@@ -801,17 +809,10 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
         projectedMicros: '112552430',
       },
     })
-    // At $20.052431 the held exit reserves $0.020413 and the new bracket reserves $0.032018.
+    // Entitled v60 + V8 binds on the tighter 400bp session high-water budget ($39.999999 on $1,000 equity)
+    // instead of the 1,125bp open cap.
     expect(
-      Result.isSuccess(
-        evalFence('bayn.jev.protocol.v60', '20052431', {
-          riskPolicySchemaVersion: 'bayn.execution-risk-policy.v8',
-          committedXenonTripleRisk: true,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      evalFence('bayn.jev.protocol.v60', '20052430', {
+      evalFence('bayn.jev.protocol.v60', '20052431', {
         riskPolicySchemaVersion: 'bayn.execution-risk-policy.v8',
         committedXenonTripleRisk: true,
       }),
@@ -819,9 +820,8 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       _tag: 'Failure',
       failure: {
         _tag: 'ProjectedEntryRiskExceeded',
-        budget: 'open',
-        remainingMicros: '112500000',
-        projectedMicros: '112500001',
+        budget: 'session',
+        remainingMicros: '39999999',
       },
     })
   })

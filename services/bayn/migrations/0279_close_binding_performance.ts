@@ -5,142 +5,12 @@ import { SqlClient } from 'effect/sql'
 // autonomous_cycle_paper_closures, autonomous_cycle_paper_close_replans, and
 // protection_release_close_plans during close binding, deferred commit deadline checks,
 // submit admission triggers, and protection submit revalidation.
-// Keeps full fallback to the base tables for pre-0276 rows and pg_temp integration fixtures.
+// Keeps full fallback to the base tables for pre-0279 rows.
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   yield* sql`SET LOCAL lock_timeout = '2s'`
 
-  // 1. Metadata-only extension of execution_shadow_decision_metadata (zero backfill).
-  yield* sql`ALTER TABLE public.execution_shadow_decision_metadata
-    ADD COLUMN IF NOT EXISTS strategy_exit_policy jsonb,
-    ADD COLUMN IF NOT EXISTS strategy_feature_flags jsonb,
-    ADD COLUMN IF NOT EXISTS strategy_xenon_history jsonb,
-    ADD COLUMN IF NOT EXISTS protocol_equity_policy_hash text`
-
-  yield* sql`CREATE OR REPLACE FUNCTION public.insert_execution_shadow_decision_metadata(
-    p_cycle_id text,
-    p_decision_hash text,
-    p_schema_version text,
-    p_created_at timestamptz,
-    p_doc jsonb
-  ) RETURNS void
-  LANGUAGE sql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, public
-  AS $fn$
-    INSERT INTO public.execution_shadow_decision_metadata (
-      cycle_id,
-      decision_hash,
-      schema_version,
-      mode,
-      dispatchable,
-      has_risk_block,
-      target_plan_status,
-      created_at,
-      account_id,
-      authority_generation_hash,
-      strategy_name,
-      strategy_decision_hash,
-      policy_hash,
-      ordered_intent_ids,
-      delta_risk_bindings,
-      strategy_decision_schema_version,
-      strategy_decision_phase,
-      protocol_schema_version,
-      protocol_position_policy,
-      strategy_exit_plans,
-      target_plan_targets,
-      strategy_exit_policy,
-      strategy_feature_flags,
-      strategy_xenon_history,
-      protocol_equity_policy_hash
-    )
-    SELECT
-      p_cycle_id,
-      p_decision_hash,
-      p_schema_version,
-      COALESCE(jt.mode, ''),
-      COALESCE(jt.dispatchable = 'true'::jsonb, false),
-      COALESCE(jt.has_risk_block, false),
-      jt.target_plan_status,
-      p_created_at,
-      jt.account_id,
-      jt.authority_generation_hash,
-      jt.strategy_name,
-      jt.strategy_decision_hash,
-      jt.policy_hash,
-      CASE
-        WHEN jsonb_typeof(jt.ordered_intent_ids) = 'array'
-          THEN jt.ordered_intent_ids
-        ELSE '[]'::jsonb
-      END,
-      COALESCE(
-        (
-          SELECT jsonb_agg(
-            jsonb_build_object(
-              'intentId', dr.entry #>> '{evaluation,input,intentId}',
-              'decisionId', dr.entry #>> '{evaluation,decision,decisionId}',
-              'outcome', dr.entry #>> '{evaluation,decision,outcome}'
-            )
-            ORDER BY dr.ordinal
-          )
-          FROM jsonb_array_elements(
-            CASE
-              WHEN jsonb_typeof(jt.delta_risk) = 'array'
-                THEN jt.delta_risk
-              ELSE '[]'::jsonb
-            END
-          ) WITH ORDINALITY AS dr(entry, ordinal)
-        ),
-        '[]'::jsonb
-      ),
-      jt.sd_schema_version,
-      jt.sd_phase,
-      jt.protocol_schema_version,
-      jt.protocol_position_policy,
-      jt.strategy_exit_plans,
-      CASE
-        WHEN jsonb_typeof(jt.target_plan_targets) = 'array'
-          THEN jt.target_plan_targets
-        ELSE '[]'::jsonb
-      END,
-      jt.strategy_exit_policy,
-      jt.strategy_feature_flags,
-      jt.strategy_xenon_history,
-      jt.protocol_equity_policy_hash
-    FROM JSON_TABLE(
-      p_doc,
-      '$'
-      COLUMNS (
-        mode text PATH '$.mode',
-        dispatchable jsonb PATH '$.dispatchable',
-        has_risk_block boolean EXISTS PATH '$.riskBlock',
-        target_plan_status text PATH '$.targetPlan.status',
-        account_id text PATH '$.bindings.accountId',
-        authority_generation_hash text PATH '$.bindings.authorityGenerationHash',
-        strategy_name text PATH '$.bindings.strategyName',
-        strategy_decision_hash text PATH '$.bindings.strategyDecisionHash',
-        policy_hash text PATH '$.bindings.policyHash',
-        ordered_intent_ids jsonb PATH '$.orderedIntentIds',
-        delta_risk jsonb PATH '$.deltaRisk',
-        target_plan_targets jsonb PATH '$.targetPlan.targets',
-        sd_schema_version text PATH '$.strategyDecision.schemaVersion',
-        sd_phase text PATH '$.strategyDecision.phase',
-        protocol_schema_version text PATH '$.strategyDecision.evidence.observation.protocol.schemaVersion',
-        protocol_position_policy text PATH '$.strategyDecision.evidence.observation.protocol.positionPolicy',
-        strategy_exit_plans jsonb PATH '$.strategyDecision.exitPolicy.plans',
-        strategy_exit_policy jsonb PATH '$.strategyDecision.exitPolicy',
-        strategy_feature_flags jsonb PATH '$.strategyDecision.featureFlags',
-        strategy_xenon_history jsonb PATH '$.strategyDecision.evidence.observation.xenonHistory',
-        protocol_equity_policy_hash text PATH '$.strategyDecision.evidence.observation.protocol.equityPolicyHash'
-      )
-    ) AS jt
-    ON CONFLICT (cycle_id, decision_hash) DO NOTHING
-  $fn$`
-
-  yield* sql`REVOKE ALL ON FUNCTION public.insert_execution_shadow_decision_metadata(text, text, text, timestamptz, jsonb) FROM PUBLIC`
-
-  // 2. Append-only metadata tables for close bindings, replans, and staged protection close plans.
+  // 1. Append-only metadata tables for close bindings, replans, and staged protection close plans.
   yield* sql`CREATE TABLE IF NOT EXISTS public.execution_cycle_closure_metadata (
     cycle_id text PRIMARY KEY
       REFERENCES public.autonomous_cycle_paper_closures (cycle_id)
@@ -244,7 +114,7 @@ export default Effect.gen(function* () {
     BEFORE TRUNCATE ON public.protection_release_close_plan_metadata
     FOR EACH STATEMENT EXECUTE FUNCTION reject_evidence_mutation()`
 
-  // 3. Single-pass JSON_TABLE projection helpers + AFTER INSERT triggers.
+  // 2. Single-pass JSON_TABLE projection helpers + AFTER INSERT triggers.
   // Trigger names start with `a_` so they fire alphabetically BEFORE
   // `autonomous_cycle_paper_closures_reference_targets` and `autonomous_cycle_paper_closures_system_evidence`.
   yield* sql`CREATE OR REPLACE FUNCTION public.insert_execution_cycle_closure_metadata(
@@ -573,7 +443,7 @@ export default Effect.gen(function* () {
     AFTER INSERT ON public.protection_release_close_plans
     FOR EACH ROW EXECUTE FUNCTION public.project_protection_release_close_plan_metadata()`
 
-  // 4. Update all 5 hot-path trigger functions to read metadata first with exact pre-0276 fallbacks.
+  // 3. Update all 5 hot-path trigger functions to read metadata first with exact pre-0279 fallbacks.
   yield* sql`CREATE OR REPLACE FUNCTION public.project_execution_decision_reference_targets()
   RETURNS trigger
   LANGUAGE plpgsql

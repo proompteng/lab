@@ -133,6 +133,11 @@ export interface RiskContextRow {
   readonly daily_traded_notional_micros: string
   readonly day_start_equity_micros: string
   readonly peak_equity_micros: string
+  readonly prior_session_halt?: boolean
+  readonly session_drawdown?: {
+    readonly highWaterEquityMicros: string
+    readonly maxDrawdownBpsFloor: number
+  } | null
 }
 
 type AccountingProjectionOperation = 'accounting-hash'
@@ -1018,6 +1023,15 @@ const riskMaterial = (row: RiskContextRow, unknownMutationCount: number) => ({
   dailyTradedNotionalMicros: row.daily_traded_notional_micros,
   dayStartEquityMicros: row.day_start_equity_micros,
   peakEquityMicros: row.peak_equity_micros,
+  ...(row.session_drawdown === undefined || row.session_drawdown === null
+    ? {}
+    : {
+        sessionDrawdown: {
+          highWaterEquityMicros: row.session_drawdown.highWaterEquityMicros,
+          maxDrawdownBpsFloor: row.session_drawdown.maxDrawdownBpsFloor,
+          priorDenial: row.prior_session_halt === true,
+        },
+      }),
 })
 
 export const riskContextFromRow = (

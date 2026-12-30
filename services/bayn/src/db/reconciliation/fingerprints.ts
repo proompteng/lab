@@ -44,7 +44,7 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
       (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM fills WHERE account_id = ${accountId}) AS fills_fp,
       (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(e.ctid, e.xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(e.ctid, e.cmin::text::bigint + 1)), 0)::text
        FROM broker_events e
-       WHERE e.event_id = ANY(ARRAY(SELECT broker_event_id FROM acct_tx))) AS fill_events_fp,
+       WHERE e.account_id = ${accountId} AND e.event_kind = 'FILL') AS fill_events_fp,
       (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(r.ctid, r.xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(r.ctid, r.cmin::text::bigint + 1)), 0)::text FROM accounting_receipts r JOIN acct_tx t ON t.broker_event_id = r.broker_event_id) AS receipts_fp,
       (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM acct_intents) AS intents_fp,
       (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(m.ctid, m.xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(m.ctid, m.cmin::text::bigint + 1)), 0)::text FROM mutation_events m JOIN acct_intents i ON i.intent_id = m.intent_id) AS mutations_fp,
