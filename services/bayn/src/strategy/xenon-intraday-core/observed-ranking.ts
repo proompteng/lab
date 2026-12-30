@@ -332,12 +332,7 @@ export const selectObservedP2Candidates = (input: {
     // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
     validReturns.push(retBps)
     if (quote === null || driftBps === null) continue
-    // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
-    if (
-      quote.askPrice * (20_000 - config.maxObservedSpreadBps) >
-      quote.bidPrice * (20_000 + config.maxObservedSpreadBps)
-    )
-      continue
+    if (exceedsObservedSpreadCap(quote)) continue
     const atrBps = atr[si]
     if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
 
@@ -398,10 +393,8 @@ export const selectObservedP2Candidates = (input: {
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const logDenom = Math.log1p(config.liqRefMultiple)
   for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
-    const netRet30Bps = side * retBps - 2 * spreadBps
+    const { netRet30Bps, volBps, volNormNetSignal } = computeObservedP2NetSignal(side, retBps, spreadBps, atrBps)
     if (netRet30Bps < config.minNetSignalBps) continue
-    const volBps = Math.max(atrBps, 50)
-    const volNormNetSignal = netRet30Bps / volBps
     if (volNormNetSignal < config.minVolNormNetSignal) continue
 
     const etf = cluster === 'BROAD_INDEX'
@@ -434,4 +427,146 @@ export const selectObservedP2Candidates = (input: {
   }
 
   return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, shortEligibilitySymbols, netSignalBpsBySymbol }
+}
+
+// Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
+export const exceedsObservedSpreadCap = (quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice'>): boolean =>
+  quote.askPrice * (20_000 - OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) >
+  quote.bidPrice * (20_000 + OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps)
+
+const computeObservedP2NetSignal = (sideSign: 1 | -1, retBps: number, spreadBps: number, atrBps: number) => {
+  const netRet30Bps = sideSign * retBps - 2 * spreadBps
+  const volBps = Math.max(atrBps, 50)
+  const volNormNetSignal = netRet30Bps / volBps
+  return { netRet30Bps, volBps, volNormNetSignal }
+}
+
+export type ObservedP2LegEconomicsRejectionKind =
+  | 'MISSING_ORIGINATING_BARS'
+  | 'INVALID_QUOTE'
+  | 'SPREAD_EXCEEDS_CAP'
+  | 'SIDE_TOB_BELOW_MIN'
+  | 'QUOTE_TO_BAR_DRIFT'
+  | 'ADVERSE_QUOTE_DRIFT'
+  | 'MISSING_VOLATILITY'
+  | 'NET_RETURN_BELOW_MIN'
+  | 'VOL_NORM_NET_BELOW_MIN'
+
+export type ObservedP2LegEconomicsResult =
+  | {
+      readonly admitted: true
+      readonly retBps: number
+      readonly spreadBps: number
+      readonly sideTobUsd: number
+      readonly driftBps: number
+      readonly netRet30Bps: number
+      readonly volNormNetSignal: number
+    }
+  | {
+      readonly admitted: false
+      readonly kind: ObservedP2LegEconomicsRejectionKind
+      readonly reason: string
+    }
+
+export const evaluateObservedP2LegEconomics = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly startClose: number | undefined
+  readonly endClose: number | undefined
+  readonly quote: XenonObservedQuote | null | undefined
+  readonly atrBps: number | undefined
+}): ObservedP2LegEconomicsResult => {
+  const { symbol, side, startClose, endClose, quote, atrBps } = input
+  if (
+    startClose === undefined ||
+    endClose === undefined ||
+    !Number.isFinite(startClose) ||
+    startClose <= 0 ||
+    !Number.isFinite(endClose) ||
+    endClose <= 0
+  ) {
+    return {
+      admitted: false,
+      kind: 'MISSING_ORIGINATING_BARS',
+      reason: `Xenon target ${symbol} lacks valid originating bar closes`,
+    }
+  }
+  const retBps = relativeBps(endClose, startClose)
+  if (!Number.isFinite(retBps)) {
+    return {
+      admitted: false,
+      kind: 'MISSING_ORIGINATING_BARS',
+      reason: `Xenon target ${symbol} has invalid originating return`,
+    }
+  }
+  const sideSign: 1 | -1 = side === 'SHORT' ? -1 : 1
+  const liq = observedSideLiquidity(quote, sideSign)
+  if (quote === null || quote === undefined || liq === null) {
+    return {
+      admitted: false,
+      kind: 'INVALID_QUOTE',
+      reason: `Xenon target ${symbol} lacks a valid observed submit quote`,
+    }
+  }
+  const config = OBSERVED_P2_RANKING_CONFIG
+  if (exceedsObservedSpreadCap(quote)) {
+    return {
+      admitted: false,
+      kind: 'SPREAD_EXCEEDS_CAP',
+      reason: `Xenon target ${symbol} exceeds the ${config.maxObservedSpreadBps}bp observed spread limit`,
+    }
+  }
+  if (liq.sideTobUsd < config.minObservedSideTobUsd) {
+    return {
+      admitted: false,
+      kind: 'SIDE_TOB_BELOW_MIN',
+      reason: `Xenon target ${symbol} lacks required execution-side liquidity`,
+    }
+  }
+  const driftBps = relativeBps(quote.midPrice, endClose)
+  if (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps) {
+    return {
+      admitted: false,
+      kind: 'QUOTE_TO_BAR_DRIFT',
+      reason: `Xenon target ${symbol} quote-to-bar drift exceeds ${config.maxQuoteToBarDriftBps}bp`,
+    }
+  }
+  if (sideSign * driftBps < -config.maxAdverseQuoteDriftBps) {
+    return {
+      admitted: false,
+      kind: 'ADVERSE_QUOTE_DRIFT',
+      reason: `Xenon target ${symbol} adverse quote drift exceeds ${config.maxAdverseQuoteDriftBps}bp`,
+    }
+  }
+  if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
+    return {
+      admitted: false,
+      kind: 'MISSING_VOLATILITY',
+      reason: `Xenon target ${symbol} lacks valid volatility evidence`,
+    }
+  }
+  const { netRet30Bps, volNormNetSignal } = computeObservedP2NetSignal(sideSign, retBps, quote.spreadBps, atrBps)
+  if (!Number.isFinite(netRet30Bps) || netRet30Bps < config.minNetSignalBps) {
+    return {
+      admitted: false,
+      kind: 'NET_RETURN_BELOW_MIN',
+      reason: `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal`,
+    }
+  }
+  if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
+    return {
+      admitted: false,
+      kind: 'VOL_NORM_NET_BELOW_MIN',
+      reason: `Xenon target ${symbol} net signal falls below volatility floor`,
+    }
+  }
+  return {
+    admitted: true,
+    retBps,
+    spreadBps: quote.spreadBps,
+    sideTobUsd: liq.sideTobUsd,
+    driftBps,
+    netRet30Bps,
+    volNormNetSignal,
+  }
 }
