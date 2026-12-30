@@ -3,6 +3,8 @@ import { Result } from 'effect'
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import {
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
   jevBehaviorHash,
   jevDocumentsByVersion,
   retainedMorningV59Document,
@@ -10,7 +12,8 @@ import {
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
 import { resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
-import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
+import { effectiveXenonHoldMinutes, xenonWaveBaseHoldMinutes } from '@/src/strategy/xenon-intraday-core/policy'
+import { XENON_ORDER_TAGS } from '@/src/strategy/xenon-intraday-core/signals'
 import {
   afterDirectFees,
   isJevAuditSleeve,
@@ -20,35 +23,42 @@ import {
 import { basketFamily, policyKey } from '@/tools/reports/live-profitability/fill-economics'
 import { auditFeesUnverified, type AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
-const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
-const xenonF3W1bHoldMinutes = Math.min(90, xenonPreNoonHoldMinutes - 28)
-const rollingXenonHoldMinutes = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
-
-export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: string): boolean => {
-  if (holdMinutes === null) return false
-  if (xenonTag !== undefined) {
-    switch (xenonTag) {
-      case 'P2_MID_MEGA':
-      case 'P2_MID_SEMI':
-      case 'P2_MID_ETF':
-        return holdMinutes === rollingXenonHoldMinutes
-      case 'F3_W1B_ETF':
-        return holdMinutes === xenonF3W1bHoldMinutes
-      case 'F1_MEGA_HEDGE':
-      case 'F1_DIR_ETF':
-      case 'F1_DIR_SEMI':
-      case 'F3_W1A_L':
-      case 'F3_W1A_S':
-        return holdMinutes === xenonPreNoonHoldMinutes
-      default:
-        return false
-    }
+const validXenonHoldMinutes = (
+  cohort: JevProgram['cohort'],
+  entry: Pick<AuditSession['entries'][number], 'holdMinutes' | 'xenonTag' | 'barCloseAt' | 'originatingMinute'>,
+  calendar: AuditSession['calendar'],
+): boolean => {
+  const { holdMinutes, xenonTag } = entry
+  if (holdMinutes === null || !Number.isInteger(holdMinutes) || holdMinutes <= 0) return false
+  // Older receipts without a tag can only attest a complete, registered holding period.
+  if (xenonTag === undefined) return XENON_ORDER_TAGS.some((tag) => xenonWaveBaseHoldMinutes(tag) === holdMinutes)
+  if (!XENON_ORDER_TAGS.includes(xenonTag)) return false
+  const baseHold = xenonWaveBaseHoldMinutes(xenonTag)
+  if (holdMinutes === baseHold) return true
+  if (cohort !== 'JEV_V60' || holdMinutes > baseHold || calendar === null || entry.barCloseAt === undefined)
+    return false
+  const openMs = Date.parse(calendar.openAt)
+  const closeMs = Date.parse(calendar.closeAt)
+  const barCloseMs = Date.parse(entry.barCloseAt)
+  const totalMinutes = (closeMs - openMs) / 60_000
+  const sourceMinute = (barCloseMs - openMs) / 60_000 - 1
+  if (
+    !Number.isInteger(totalMinutes) ||
+    totalMinutes <= 0 ||
+    totalMinutes > 390 ||
+    !Number.isInteger(sourceMinute) ||
+    sourceMinute < 0 ||
+    sourceMinute >= totalMinutes
+  ) {
+    return false
   }
-  return (
-    holdMinutes === xenonPreNoonHoldMinutes ||
-    holdMinutes === xenonF3W1bHoldMinutes ||
-    holdMinutes === rollingXenonHoldMinutes
-  )
+  if (
+    entry.originatingMinute !== undefined &&
+    (sourceMinute < entry.originatingMinute || sourceMinute > entry.originatingMinute + 2)
+  ) {
+    return false
+  }
+  return holdMinutes === effectiveXenonHoldMinutes({ tag: xenonTag, effectiveMinute: sourceMinute, totalMinutes })
 }
 
 const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60>(
@@ -81,7 +91,7 @@ export const jevPrograms = {
   JEV_V57: jevProgram(57),
   JEV_V58: jevProgram(58),
   JEV_V59: jevProgram(59),
-  JEV_V60: jevProgram(60),
+  JEV_V60: jevProgram(60, candidateJevProtocolV60Document),
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
@@ -92,11 +102,13 @@ const rollingV59Programs = [
   jevProgram(59, retainedVetoV59Document),
   jevPrograms.JEV_V59,
 ]
-const rollingPrograms = [...rollingV59Programs, jevPrograms.JEV_V60]
+export const orderFlowV60 = jevProgram(60, candidateJevProtocolV60OrderFlowDocument)
+const rollingV60Programs = [jevPrograms.JEV_V60, orderFlowV60]
+const rollingPrograms = [...rollingV59Programs, ...rollingV60Programs]
 export const rollingXenonProgram = (hash: string | null) =>
   rollingPrograms.find((program) => program.strategyProtocol === hash)
 export const xenonV59Protocols = [morningV59, ...rollingV59Programs].map((program) => program.strategyProtocol)
-export const xenonV60Protocols = [jevPrograms.JEV_V60.strategyProtocol]
+export const xenonV60Protocols = rollingV60Programs.map((program) => program.strategyProtocol)
 export const xenonSystemOneProtocols = [...xenonV59Protocols, ...xenonV60Protocols]
 export const xenonStrategyProtocols = [jevPrograms.JEV_V58.strategyProtocol, ...xenonSystemOneProtocols]
 
@@ -392,7 +404,7 @@ export const inJevScope = (audit: AuditSession, program: JevProgram) => {
         entry.sleeve === cohort &&
         candidate(entry.symbol) &&
         (isXenonAuditSleeve(cohort)
-          ? validXenonV58HoldMinutes(entry.holdMinutes, entry.xenonTag)
+          ? validXenonHoldMinutes(cohort, entry, audit.calendar)
           : entry.holdMinutes === protocol.maximumHoldingMinutes) &&
         BigInt(entry.filledQuantityAtoms) <= BigInt(entry.quantityAtoms),
     ) &&

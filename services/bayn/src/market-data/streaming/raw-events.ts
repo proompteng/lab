@@ -46,6 +46,7 @@ export const MarketSourceSchema = Schema.Struct({
     features: StrictNonEmptyStringSchema,
     technicalFeatures: Schema.optionalKey(StrictNonEmptyStringSchema),
     webullBars: Schema.optionalKey(StrictNonEmptyStringSchema),
+    taSignals: Schema.optionalKey(StrictNonEmptyStringSchema),
   }),
 })
 export type MarketSource = typeof MarketSourceSchema.Type
@@ -81,6 +82,7 @@ export const isLiveMarketRoster = Schema.is(
       for (const source of sources) {
         const market = marketSourceKind(source)
         if (source.symbols.some((symbol) => instrumentMarket(symbol) !== market)) return false
+        if (market === MarketKind.Crypto && source.topics.taSignals !== undefined) return false
         if (market === MarketKind.Equity) equities += source.symbols.length
       }
       return equities <= basicIexSymbolLimit
@@ -93,6 +95,15 @@ export type MarketSources = typeof MarketSourcesSchema.Type
 
 export const marketSourceForTopic = (universe: MarketSources, topic: string): MarketSource | undefined =>
   universe.find((source) => Object.values(source.topics).includes(topic))
+
+export const isBase64MarketTopic = (source: MarketSource, topic: string): boolean =>
+  source.topics.taSignals !== undefined && source.topics.taSignals === topic
+
+export const base64MarketTopics = (sources: MarketSources): ReadonlySet<string> =>
+  new Set(sources.flatMap((source) => (source.topics.taSignals === undefined ? [] : [source.topics.taSignals])))
+
+export const expectedKafkaRecordValue = (rawBytes: Buffer, source: MarketSource | undefined, topic: string): string =>
+  source !== undefined && isBase64MarketTopic(source, topic) ? rawBytes.toString('base64') : rawBytes.toString('utf8')
 
 const EnvelopeSchema = Schema.Struct({
   provider: Schema.Literal('alpaca'),

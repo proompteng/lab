@@ -8,7 +8,7 @@ import {
   makeV8PaperExecutionRiskPolicy,
 } from '../execution/risk-policy'
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
+import { candidateJevProtocolV59Document, activeJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
 import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
 import { validateBacktestSourceReceipt } from './source'
 import { prepareControlStudy } from './control-study'
@@ -361,7 +361,7 @@ test('mechanical control studies reject replay freshAnchorControl', () => {
 test('v60 control binding accepts only V8 Sandbox policy and rejects V7, v6, Live, and V8 on v59/v50', () => {
   const base = controlBindingFixture()
   const accountId = base.plan.candidate.broker.accountId
-  const universe = candidateJevProtocolV60Document.universe
+  const universe = activeJevProtocolDocument.universe
   const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
   const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
   const v6 = Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Sandbox))
@@ -369,7 +369,7 @@ test('v60 control binding accepts only V8 Sandbox policy and rejects V7, v6, Liv
   const v60Build = {
     ...base.plan.controlTemplate.backtest.build,
     strategyBehaviorHash: jevBehaviorHash,
-    strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document)),
+    strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(activeJevProtocolDocument)),
   }
   const v59Build = {
     ...base.plan.controlTemplate.backtest.build,

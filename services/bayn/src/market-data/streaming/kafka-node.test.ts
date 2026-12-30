@@ -74,7 +74,16 @@ test.each(['drain', 'invalidate', 'interrupt'])(
   10_000,
 )
 
-test.each(['late', 'construct', 'closed', 'shutdown', 'payloads', 'coordinator-close', 'coordinator-fatal-close'])(
+test.each([
+  'late',
+  'construct',
+  'closed',
+  'shutdown',
+  'payloads',
+  'ta-signals-base64',
+  'coordinator-close',
+  'coordinator-fatal-close',
+])(
   'Node owns real Kafka streams during %s',
   async (mode) => {
     const process = Bun.spawn(['node', getBuilt('transport'), mode], {
@@ -91,6 +100,20 @@ test.each(['late', 'construct', 'closed', 'shutdown', 'payloads', 'coordinator-c
   },
   10_000,
 )
+
+test('Node runs mixed IEX + optional SPY + crypto + TA native capture and restart without network calls', async () => {
+  const process = Bun.spawn(['node', getBuilt('transport'), 'ta-signals-mixed-restart'], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [exit, stdout, stderr] = await Promise.all([
+    process.exited,
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+  ])
+  expect({ exit, stderr }).toEqual({ exit: 0, stderr: '' })
+  expect(stdout).toContain('ta-signals-mixed-restart: Kafka stream owned and closed without an unhandled error')
+}, 15_000)
 
 test.each(['fin-apiversions', 'auth-fail-rst', 'handshake-fail-rst', 'connect-timeout'])(
   'Node rejects a Kafka socket closure during SASL setup without an unhandled error: %s',

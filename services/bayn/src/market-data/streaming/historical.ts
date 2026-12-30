@@ -19,7 +19,14 @@ import {
   topicPartitionKey,
   type ObservedMarketValue,
 } from './projection'
-import { MarketSourcesSchema, marketSourceForTopic, type MarketSources } from './raw-events'
+import { MarketKind } from '../../instruments'
+import {
+  expectedKafkaRecordValue,
+  marketSourceKind,
+  MarketSourcesSchema,
+  marketSourceForTopic,
+  type MarketSources,
+} from './raw-events'
 
 const ArrivalFields = {
   availableAtMs: NonNegativeIntegerSchema,
@@ -192,6 +199,30 @@ export const createHistoricalMarketCursor = (
           offset: '0',
         }),
       )
+    const cryptoTaSource = marketSources.find(
+      (source) => marketSourceKind(source) === MarketKind.Crypto && source.topics.taSignals !== undefined,
+    )
+    if (cryptoTaSource !== undefined)
+      return yield* Result.fail(
+        new HistoricalMarketArrivalFailure({
+          message: 'TA signals are restricted to equity market sources',
+          topic: cryptoTaSource.topics.taSignals ?? '',
+          partition: 0,
+          offset: '0',
+        }),
+      )
+    const taSignalsTopics = marketSources.flatMap((source) =>
+      source.topics.taSignals === undefined ? [] : [source.topics.taSignals],
+    )
+    if (taSignalsTopics.length > 1)
+      return yield* Result.fail(
+        new HistoricalMarketArrivalFailure({
+          message: 'A replay projection supports one native TA signal topic',
+          topic: taSignalsTopics.join(','),
+          partition: 0,
+          offset: '0',
+        }),
+      )
     const sourcesHash = yield* canonicalHashV1Result(marketSources)
     if (regeneratedFeaturesRecordedAtMs !== undefined)
       yield* Schema.decodeUnknownResult(NonNegativeIntegerSchema, strictParseOptions)(regeneratedFeaturesRecordedAtMs)
@@ -223,6 +254,7 @@ export const createHistoricalMarketCursor = (
           `historical-${runId}`,
           technicalTopics[0],
           marketSources.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
+          taSignalsTopics[0],
         ),
         availabilityMode: 'simulated',
       },
@@ -306,7 +338,7 @@ export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketC
             raw.toString('base64') !== original.rawValueBase64 ||
             sha256(raw) !== original.receipt.rawValueSha256 ||
             raw.byteLength !== original.receipt.rawByteLength ||
-            raw.toString('utf8') !== record.value)
+            expectedKafkaRecordValue(raw, universe, record.topic) !== record.value)
       )
         return yield* Result.fail(
           new HistoricalMarketArrivalFailure({

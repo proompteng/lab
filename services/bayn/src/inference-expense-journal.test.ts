@@ -610,4 +610,281 @@ describe('inference expense TigerBeetle posting and reconciliation', () => {
     expect(result.knownEstimatedCostPicoUsd).toBe('0')
     expect(result.invoiceReconciled).toBe(false)
   })
+
+  test('revalidates current quotes mutated in place after the pre-IO snapshot', async () => {
+    const ledger = memoryLedger()
+    const mutableQuote = structuredClone(quote)
+    await Effect.runPromise(postInferenceExpenses(ledger.client, plan))
+    const readCurrent = Effect.sync(() => {
+      Object.assign(mutableQuote.line, { estimatedCostPicoUsd: '999999' })
+      return [{ quote: mutableQuote, verifiedAt: '1970-01-01T00:01:00.000Z' }]
+    })
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, snapshot([mutableQuote]), readCurrent),
+      'Frozen inference expense quote hash differs',
+    )
+  })
+
+  test('preserves source acknowledged verification when snapshot rows are mutated during ledger read', async () => {
+    const ledger = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(ledger.client, plan))
+    const original = [...ledger.transfers.values()][0]
+    if (original === undefined) throw new Error('synthetic transfer is absent')
+    ledger.transfers.delete(original.id)
+    const capturedRows = [{ quote: structuredClone(quote), verifiedAt: '1970-01-01T00:01:00.000Z' as string | null }]
+    const capturedSnapshot = {
+      evidence: {
+        accountBindingHash: quote.accountBindingHash,
+        sessionDate: quote.sessionDate,
+        asOf: '1970-01-01T00:02:00.000Z',
+      },
+      quotes: capturedRows,
+    }
+    const queryAccounts = ledger.native.queryAccounts
+    Object.assign(ledger.native, {
+      queryAccounts: async (filter: LedgerQueryFilter) => {
+        capturedRows[0]!.verifiedAt = null
+        capturedRows.length = 0
+        return queryAccounts(filter)
+      },
+    })
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, capturedSnapshot, Effect.succeed(rows([quote]))),
+      'set mismatch',
+    )
+  })
+
+  test('rejects tampered, accessor, non-enumerable, and duplicate-tampered current quotes sharing quoteHash', async () => {
+    const ledger = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(ledger.client, plan))
+
+    const tamperCost = (target: InferenceExpenseQuote, estimatedCostPicoUsd: string): InferenceExpenseQuote => {
+      const copy = structuredClone(target)
+      Object.assign(copy.line, { estimatedCostPicoUsd })
+      return copy
+    }
+
+    const tampered = tamperCost(quote, '1')
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, snapshot([quote]), Effect.succeed(rows([tampered]))),
+      'Frozen inference expense quote hash differs',
+    )
+
+    let getterReads = 0
+    const withGetter = structuredClone(quote)
+    Object.defineProperty(withGetter.line, 'estimatedCostPicoUsd', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        getterReads += 1
+        return '999999'
+      },
+    })
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, snapshot([quote]), Effect.succeed(rows([withGetter]))),
+      'Frozen inference expense quote hash differs',
+    )
+    expect(getterReads).toBe(1)
+
+    const withNonEnumerable = structuredClone(quote)
+    Object.defineProperty(withNonEnumerable, 'extra', { value: 1, enumerable: false })
+    const nonEnumerableReport = await Effect.runPromise(
+      readInferenceExpenseLedger(ledger.client, snapshot([quote]), Effect.succeed(rows([withNonEnumerable]))),
+    )
+    expect(nonEnumerableReport.transferCount).toBe(1)
+    expect(nonEnumerableReport.knownEstimatedCostPicoUsd).toBe('42000')
+
+    const tamperedNonEnumerable = tamperCost(quote, '1')
+    Object.defineProperty(tamperedNonEnumerable, 'extra', { value: 1, enumerable: false })
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, snapshot([quote]), Effect.succeed(rows([tamperedNonEnumerable]))),
+      'Frozen inference expense quote hash differs',
+    )
+
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, snapshot([quote]), Effect.succeed(rows([quote, tampered]))),
+      'Frozen inference expense quote hash differs',
+    )
+  })
+
+  test('handles newly verified late transfers and rejects unposted newly verified quotes', async () => {
+    const second = Result.getOrThrow(makeInferenceExpenseQuote(expenseSourceFixture({ key: 'b' }), expenseRateFixture))
+    const secondPlan = Result.getOrThrow(buildInferenceExpensePlan([second]))
+    const sourceRows = [
+      { quote, verifiedAt: '1970-01-01T00:01:00.000Z' },
+      { quote: second, verifiedAt: null },
+    ]
+    const currentRows = rows([quote, second])
+    const captured = {
+      evidence: {
+        accountBindingHash: quote.accountBindingHash,
+        sessionDate: quote.sessionDate,
+        asOf: '1970-01-01T00:02:00.000Z',
+      },
+      quotes: sourceRows,
+    }
+
+    const unpostedLedger = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(unpostedLedger.client, plan))
+    await expectFailure(
+      readInferenceExpenseLedger(unpostedLedger.client, captured, Effect.succeed(currentRows)),
+      'set mismatch',
+    )
+
+    const racingLedger = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(racingLedger.client, plan))
+    const queryTransfers = racingLedger.native.queryTransfers
+    Object.assign(racingLedger.native, {
+      queryTransfers: async (filter: LedgerQueryFilter) => {
+        const page = await queryTransfers(filter)
+        await racingLedger.native.createTransfers(secondPlan.transfers)
+        return page
+      },
+    })
+    const report = await Effect.runPromise(
+      readInferenceExpenseLedger(racingLedger.client, captured, Effect.succeed(currentRows)),
+    )
+    expect(report.verifiedSessionTransferCount).toBe(1)
+    expect(report.transferCount).toBe(1)
+    expect(report.knownEstimatedCostPicoUsd).toBe('42000')
+  })
+
+  test('revalidates flipped verification masks across identical quotes', async () => {
+    const second = Result.getOrThrow(makeInferenceExpenseQuote(expenseSourceFixture({ key: 'b' }), expenseRateFixture))
+    const secondPlan = Result.getOrThrow(buildInferenceExpensePlan([second]))
+    const sourceRows = [
+      { quote, verifiedAt: '1970-01-01T00:01:00.000Z' },
+      { quote: second, verifiedAt: null },
+    ]
+    const flippedRows = [
+      { quote, verifiedAt: null },
+      { quote: second, verifiedAt: '1970-01-01T00:01:00.000Z' },
+    ]
+    const captured = {
+      evidence: {
+        accountBindingHash: quote.accountBindingHash,
+        sessionDate: quote.sessionDate,
+        asOf: '1970-01-01T00:02:00.000Z',
+      },
+      quotes: sourceRows,
+    }
+
+    const onlyFirst = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(onlyFirst.client, plan))
+    await expectFailure(
+      readInferenceExpenseLedger(onlyFirst.client, captured, Effect.succeed(flippedRows)),
+      'set mismatch',
+    )
+
+    const onlySecond = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(onlySecond.client, secondPlan))
+    await expectFailure(
+      readInferenceExpenseLedger(onlySecond.client, captured, Effect.succeed(flippedRows)),
+      'set mismatch',
+    )
+
+    const both = memoryLedger()
+    await Effect.runPromise(
+      postInferenceExpenses(both.client, Result.getOrThrow(buildInferenceExpensePlan([quote, second]))),
+    )
+    const report = await Effect.runPromise(
+      readInferenceExpenseLedger(both.client, captured, Effect.succeed(flippedRows)),
+    )
+    expect(report.verifiedSessionTransferCount).toBe(2)
+    expect(report.transferCount).toBe(2)
+    expect(report.knownEstimatedCostPicoUsd).toBe('84000')
+  })
+
+  test('rejects an unverified source quote promoted to verified while absent from the ledger', async () => {
+    const ledger = memoryLedger()
+    const captured = { ...snapshot([quote]), quotes: [{ quote, verifiedAt: null }] }
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, captured, Effect.succeed(rows([quote]))),
+      'set mismatch',
+    )
+  })
+
+  test('validates supplemented and reordered current rows without weakening checks', async () => {
+    const second = Result.getOrThrow(makeInferenceExpenseQuote(expenseSourceFixture({ key: 'b' }), expenseRateFixture))
+    const tamperedSecond = structuredClone(second)
+    Object.assign(tamperedSecond.line, { estimatedCostPicoUsd: '1' })
+
+    const ledger = memoryLedger()
+    await Effect.runPromise(postInferenceExpenses(ledger.client, plan))
+    await expectFailure(
+      readInferenceExpenseLedger(ledger.client, snapshot([quote]), Effect.succeed(rows([quote, tamperedSecond]))),
+      'Frozen inference expense quote hash differs',
+    )
+
+    const supplementedReport = await Effect.runPromise(
+      readInferenceExpenseLedger(
+        ledger.client,
+        snapshot([quote]),
+        Effect.succeed([
+          { quote, verifiedAt: '1970-01-01T00:01:00.000Z' },
+          { quote: second, verifiedAt: null },
+        ]),
+      ),
+    )
+    expect(supplementedReport.transferCount).toBe(1)
+    expect(supplementedReport.verifiedSessionTransferCount).toBe(1)
+    expect(supplementedReport.knownEstimatedCostPicoUsd).toBe('42000')
+
+    const bothLedger = memoryLedger()
+    await Effect.runPromise(
+      postInferenceExpenses(bothLedger.client, Result.getOrThrow(buildInferenceExpensePlan([quote, second]))),
+    )
+    const reorderedReport = await Effect.runPromise(
+      readInferenceExpenseLedger(bothLedger.client, snapshot([quote, second]), Effect.succeed(rows([second, quote]))),
+    )
+    expect(reorderedReport.transferCount).toBe(2)
+    expect(reorderedReport.verifiedSessionTransferCount).toBe(2)
+    expect(reorderedReport.knownEstimatedCostPicoUsd).toBe('84000')
+
+    await expectFailure(
+      readInferenceExpenseLedger(
+        bothLedger.client,
+        snapshot([quote, second]),
+        Effect.succeed(rows([tamperedSecond, quote])),
+      ),
+      'Frozen inference expense quote hash differs',
+    )
+  })
+
+  test('verifies a mixed zero-price acknowledged quote alongside a priced unverified quote', async () => {
+    const free = Result.getOrThrow(
+      makeInferenceExpenseQuote(expenseSourceFixture({ key: 'c', inputTokens: 0 }), expenseRateFixture),
+    )
+    const mixedRows = [
+      { quote: free, verifiedAt: '1970-01-01T00:01:00.000Z' },
+      { quote, verifiedAt: null },
+    ]
+    const captured = {
+      evidence: {
+        accountBindingHash: quote.accountBindingHash,
+        sessionDate: quote.sessionDate,
+        asOf: '1970-01-01T00:02:00.000Z',
+      },
+      quotes: mixedRows,
+    }
+
+    const emptyLedger = memoryLedger()
+    await expectFailure(
+      readInferenceExpenseLedger(emptyLedger.client, captured, Effect.succeed(mixedRows)),
+      'set mismatch',
+    )
+
+    const fundedLedger = memoryLedger()
+    await Effect.runPromise(
+      postInferenceExpenses(fundedLedger.client, Result.getOrThrow(buildInferenceExpensePlan([free]))),
+    )
+    const report = await Effect.runPromise(
+      readInferenceExpenseLedger(fundedLedger.client, captured, Effect.succeed(mixedRows)),
+    )
+    expect(report.quotedRequestCount).toBe(2)
+    expect(report.pricedRequestCount).toBe(2)
+    expect(report.transferCount).toBe(0)
+    expect(report.verifiedSessionTransferCount).toBe(0)
+    expect(report.knownEstimatedCostPicoUsd).toBe('0')
+  })
 })

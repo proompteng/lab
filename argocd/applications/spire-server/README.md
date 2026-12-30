@@ -130,10 +130,11 @@ The previous database and signing keys remain outside that mount for recovery. T
 the new deployment. Host agents re-attest after their configuration changes; there are no trust-domain aliases,
 federated old roots, or application allowlists accepting the previous domain.
 
-Merge and publish the reviewed application changes through CI and Kargo, reconcile the server, agents, Istio
-configuration and gateways, and use the owner Sleep/Resume action to replace retained guest Pods with the current
-guest image. Keep each MicroVM and home PVC. This is a hard cutover with interrupted sessions until all participants
-have re-attested. Verify the exact promoted application images, `proompteng.ai` SVIDs, SDS-issued proxy certificates,
+For current guest image changes, follow the
+[retained-home procedure](../../../docs/tengri/operations.md#replacing-a-claimed-guest-while-retaining-its-home).
+Keep each MicroVM and home PVC. Publish reviewed changes through CI and Kargo and reconcile the server, agents,
+Istio configuration and gateways. Sessions are interrupted until all participants have re-attested.
+Verify the exact promoted application images, `proompteng.ai` SVIDs, SDS-issued proxy certificates,
 renewal, both gRPC hops, and the authenticated desktop. A rollback must restore the complete previous configuration
 and use the previous data mount; changing only the trust-domain string is insufficient.
 
