@@ -1,6 +1,7 @@
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
+import { JevExitAdviceStore } from '../jev/exit-advice'
 import { JevClient } from '../jev/client'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { JevPositionStore } from '../jev/portfolio'
@@ -32,6 +33,7 @@ import { withTerminalJevEvidence } from './terminal-jev-evidence'
 export const autonomousRuntimeServices = Effect.all({
   jevBatchStore: JevBatchStore,
   jevEvaluationStore: JevEvaluationStore,
+  jevExitAdviceStore: JevExitAdviceStore,
   jevClient: JevClient,
   entryInferenceJournal: EntryInferenceJournal,
   jevPositionStore: JevPositionStore,
@@ -65,6 +67,7 @@ export const makeAutonomousCycleResources = (
   Layer.mergeAll(
     Layer.succeed(JevBatchStore, runtimeServices.jevBatchStore),
     Layer.succeed(JevEvaluationStore, runtimeServices.jevEvaluationStore),
+    Layer.succeed(JevExitAdviceStore, runtimeServices.jevExitAdviceStore),
     Layer.succeed(JevClient, runtimeServices.jevClient),
     Layer.succeed(EntryInferenceJournal, runtimeServices.entryInferenceJournal),
     Layer.succeed(JevPositionStore, runtimeServices.jevPositionStore),
