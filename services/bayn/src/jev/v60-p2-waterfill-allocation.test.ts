@@ -1607,6 +1607,35 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     }
   }, 20_000)
 
+  test('preflight preserves a full waterfill before checking whole-share affordability', async () => {
+    const requested = async (allocated: bigint) => {
+      const fix = makeWaterfillFixture({
+        minute: 181,
+        xenonFilledSymbols: ['QQQ'],
+        xenonFilledWaterfillQuantities: { QQQ: (allocated * quantityScale).toString() },
+        held: [
+          {
+            symbol: 'QQQ',
+            quantityAtoms: (-10n * quantityScale).toString(),
+            marketPriceMicros: '99650000',
+            averageEntryPriceMicros: '99650000',
+            stopPriceMicros: '104000000',
+            stopLimitPriceMicros: '104200000',
+            profitLimitPriceMicros: '85000000',
+          },
+        ],
+        priceFor: (symbol) => (symbol === 'AMD' ? 3_500 : 100),
+        retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 95 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      })
+      const batch = await buildBatchResultForFixture(fix, OBSERVED_TRIPLE_RISK_FLAGS, {
+        responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+      })
+      return batch.calledSymbols
+    }
+    expect(await requested(20n)).toEqual(['MSFT', 'NVDA'])
+    expect(await requested(10n)).toEqual(['AMD', 'MSFT'])
+  })
+
   test('v60HeldP2ScaleCapPpb still shrinks on genuine partial fill or absent persisted waterfill quantity', () => {
     const fix = makeWaterfillFixture({ minute: 180, shortAllowed: false, priceFor: () => 100, retFor: () => 95 })
     const plan = Result.getOrThrow(
