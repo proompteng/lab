@@ -185,7 +185,8 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
   if (
     next.rejections !== previous.rejections ||
     next.technicalRejections !== previous.technicalRejections ||
-    next.webull.rejections !== previous.webull.rejections
+    next.webull.rejections !== previous.webull.rejections ||
+    next.taSignals.rejections !== previous.taSignals.rejections
   )
     return CaptureDisposition.Rejected
   return next.lastUnretainedBarSequence !== previous.lastUnretainedBarSequence ||
@@ -194,7 +195,8 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
     next.trades !== previous.trades ||
     next.features !== previous.features ||
     next.technicalFeatures !== previous.technicalFeatures ||
-    next.webull.bars !== previous.webull.bars
+    next.webull.bars !== previous.webull.bars ||
+    next.taSignals.symbols !== previous.taSignals.symbols
     ? CaptureDisposition.Accepted
     : CaptureDisposition.Ignored
 }
@@ -729,11 +731,11 @@ export const makeKafkaMarketProjection = (
         }).pipe(Effect.forkIn(owner))
       }
     }
-    let projection = emptyStreamingProjection(
-      'starting',
-      universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics.technicalFeatures,
-      universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
-    )
+    const technicalTopic = universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics
+      .technicalFeatures
+    const webullTopic = universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars
+    const taSignalsTopic = universe.find((source) => source.topics.taSignals !== undefined)?.topics.taSignals
+    let projection = emptyStreamingProjection('starting', technicalTopic, webullTopic, taSignalsTopic)
     let projectionConsumerSequence = 0
     let deliveredPositions = new Map<string, KafkaPartitionPosition>()
     let bootstrap: KafkaBootstrapEvidence | undefined
@@ -781,11 +783,7 @@ export const makeKafkaMarketProjection = (
             arrivalEnvelope: arrivals.measurement(),
           }),
         )
-        projection = emptyStreamingProjection(
-          epoch,
-          universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics.technicalFeatures,
-          universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
-        )
+        projection = emptyStreamingProjection(epoch, technicalTopic, webullTopic, taSignalsTopic)
         projectionConsumerSequence = 0
         deliveredPositions = new Map()
         bootstrap = undefined
@@ -900,7 +898,12 @@ export const makeKafkaMarketProjection = (
           const unique = new Set(sourceTopics)
           if (
             (marketSourceKind(source) === MarketKind.Equity && unique.size !== sourceTopics.length) ||
-            (marketSourceKind(source) === MarketKind.Crypto && (new Set(raw).size !== 1 || unique.size !== 2))
+            (marketSourceKind(source) === MarketKind.Crypto &&
+              (new Set(raw).size !== 1 ||
+                unique.size !== 2 ||
+                source.topics.technicalFeatures !== undefined ||
+                source.topics.webullBars !== undefined ||
+                source.topics.taSignals !== undefined))
           )
             return yield* failure('bootstrap', 'Market source topics violate their channel contract')
           for (const topic of unique) {
@@ -912,6 +915,8 @@ export const makeKafkaMarketProjection = (
             else group.push(topic)
           }
         }
+        if (universe.filter((source) => source.topics.taSignals !== undefined).length > 1)
+          return yield* failure('bootstrap', 'Market source topics violate their channel contract')
         const lowerTimestampMs = Math.min(...seekGroups.keys())
         const topics = [...owners.keys()]
         const starts = yield* operation('bootstrap', () => transport.offsets(topics, -2n))
@@ -1081,6 +1086,7 @@ export const makeKafkaMarketProjection = (
               if (
                 disposition === CaptureDisposition.Accepted &&
                 projection.lastUnretainedBarSequence === previousProjection.lastUnretainedBarSequence &&
+                projection.taSignals.symbols === previousProjection.taSignals.symbols &&
                 notifications !== undefined
               )
                 yield* notifications.changed(MarketChangeReason.Data)
@@ -1136,6 +1142,14 @@ export const makeKafkaMarketProjection = (
                   partition: record.partition,
                   offset: record.offset,
                   rejection: projection.webull.rejections.at(-1),
+                })
+              if (projection.taSignals.rejections !== previousProjection.taSignals.rejections)
+                yield* Effect.logWarning('Kafka TA signal withheld', {
+                  epoch,
+                  topic: record.topic,
+                  partition: record.partition,
+                  offset: record.offset,
+                  rejection: projection.taSignals.rejections.at(-1),
                 })
               if (projection.webull.bars !== previousProjection.webull.bars) {
                 const arrivals = [...projection.webull.bars.values()].flatMap((bars) => {

@@ -106,6 +106,19 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
             })),
           },
         }),
+    ...(projection.taSignals.topic === undefined
+      ? {}
+      : {
+          taSignals: {
+            topic: projection.taSignals.topic,
+            retainedPt1s: (projection.taSignals.symbols.get(symbol)?.pt1s ?? []).filter(
+              (entry) => entry.availableAtMs <= observedAtMs,
+            ).length,
+            retainedPt1m: (projection.taSignals.symbols.get(symbol)?.pt1m ?? []).filter(
+              (entry) => entry.availableAtMs <= observedAtMs,
+            ).length,
+          },
+        }),
     retainedBars: allBars.length,
     retainedFeatures: features.length,
     latestQuoteAt:
@@ -272,6 +285,9 @@ const main = (args: ReturnType<typeof parseStreamingDiagnosticsArgs>) =>
             ...(cut.projection.technicalTopic === undefined
               ? {}
               : { technicalRejections: cut.projection.technicalRejections }),
+            ...(cut.projection.taSignals.topic === undefined
+              ? {}
+              : { taSignalRejections: cut.projection.taSignals.rejections }),
             symbols,
           }),
         ),
