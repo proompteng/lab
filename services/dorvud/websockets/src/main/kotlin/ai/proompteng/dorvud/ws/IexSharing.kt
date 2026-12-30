@@ -129,7 +129,8 @@ internal class IexSharing(
         "l", "c", "x" -> return false
         else -> return true
       }
-    return (event["S"] as? JsonPrimitive)?.content?.trim()?.uppercase() in plan[channel].orEmpty()
+    val symbol = (event["S"] as? JsonPrimitive)?.content?.trim()?.uppercase()
+    return symbol in plan[channel].orEmpty()
   }
 
   fun forSupplemental(element: JsonElement): Boolean {
@@ -140,7 +141,8 @@ internal class IexSharing(
         "q" -> "quotes"
         else -> return false
       }
-    return (event["S"] as? JsonPrimitive)?.content?.trim()?.uppercase() in admittedSupplemental[channel].orEmpty()
+    val symbol = (event["S"] as? JsonPrimitive)?.content?.trim()?.uppercase()
+    return symbol in admittedSupplemental[channel].orEmpty()
   }
 
   fun isPrimaryMessage(message: AlpacaMessage): Boolean {
@@ -156,5 +158,7 @@ internal class IexSharing(
   }
 
   private fun Collection<String>.normalizeSymbols(): Set<String> =
-    map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+    map { it.trim().uppercase() }
+      .filter { it.isNotEmpty() }
+      .toSet()
 }

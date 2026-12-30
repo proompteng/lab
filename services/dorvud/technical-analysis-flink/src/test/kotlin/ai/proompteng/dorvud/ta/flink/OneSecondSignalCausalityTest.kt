@@ -895,7 +895,11 @@ class OneSecondSignalCausalityTest {
           out: Collector<Envelope<TaSignalsPayload>>,
         ) {
           val ns = "canonical-v3-${signalStateNamespace(Duration.ofSeconds(1), SignalBarTimestampAnchor.END)}"
-          val date = value.eventTs.minusSeconds(1).toString().take(10)
+          val date =
+            value.eventTs
+              .minusSeconds(1)
+              .toString()
+              .take(10)
           runtimeContext.getState(ValueStateDescriptor("$ns-date", String::class.java)).update(date)
           val acc =
             IndicatorAccumulator(
