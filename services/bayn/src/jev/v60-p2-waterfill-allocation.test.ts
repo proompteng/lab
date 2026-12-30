@@ -1058,4 +1058,64 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     expect(allocated!.get('MSFT')?.shares).toBe(1n)
     expect(allocated!.get('INTC')?.shares).toBe(1n)
   })
+
+  test('phase-2 residual sweep expands previously risk-limited peer using released risk headroom', () => {
+    const fix = makeWaterfillFixture({ minute: 180, shortAllowed: false })
+    const feeAt = fix.snapshot.manifest.rangeEndAt
+    const minBuy = BigInt(fix.protocol.executionModel.precision.minimumBuyNotionalMicros)
+    const makeLeg = (symbol: string, pxDollars: bigint, stopLimitMicros: bigint, maxShares: bigint) => {
+      const entryPriceMicros = pxDollars * 1_000_000n
+      const fit = Result.getOrThrow(
+        maxExecutableV60Shares({
+          protocol: fix.protocol,
+          symbol,
+          side: 'LONG',
+          feeAt,
+          entryPriceMicros,
+          exposurePriceMicros: entryPriceMicros,
+          stopLimitPriceMicros: stopLimitMicros,
+          upperShares: maxShares,
+          maxSymbolExposureMicros: 100_000_000_000n,
+          riskBudgetMicros: 2_000_000_000n,
+          minimumBuyNotionalMicros: minBuy,
+        }),
+      )
+      return {
+        symbol,
+        entryPriceMicros,
+        exposurePriceMicros: entryPriceMicros,
+        stopLimitPriceMicros: stopLimitMicros,
+        maxShares: fit.shares,
+        standaloneEcon: fit.econ!,
+        maxSymbolExposureMicros: 100_000_000_000n,
+        perOrderRiskBudgetMicros: 2_000_000_000n,
+        minimumBuyNotionalMicros: minBuy,
+        weightMicros: 10_000n,
+      }
+    }
+    // $100 leg (~$1.70 risk/sh) and $500 leg (~$6.00 risk/sh), $200 risk budget, $12,050 BP.
+    // Phase 1 gives ~$100 risk each (58 sh @ $100 = $5,800, 16 sh @ $500 = $8,000, total $13,800 > $12,050 BP).
+    // Phase 2 cuts $500 leg to 12 sh ($6,000), releasing ~$24 of risk so the $100 leg expands past 58 sh!
+    const legs = [makeLeg('INTC', 100n, 98_300_000n, 200n), makeLeg('MSFT', 500n, 494_000_000n, 50n)]
+    const riskCap = 200_000_000n
+    const bpCap = 12_050_000_000n
+    const expCap = 100_000_000_000n
+    const allocated = Result.getOrThrow(
+      allocateV60P2WaterfillShares({
+        protocol: fix.protocol,
+        feeAt,
+        side: 'LONG',
+        legs,
+        riskBudgetMicros: riskCap,
+        buyingPowerMicros: bpCap,
+        exposureBudgetMicros: expCap,
+      }),
+    )
+    expect(allocated).not.toBeNull()
+    const intc = allocated!.get('INTC')!
+    const msft = allocated!.get('MSFT')!
+    expect(intc.shares).toBeGreaterThan(58n)
+    expect(intc.econ.conservativeStopLossMicros + msft.econ.conservativeStopLossMicros).toBeLessThanOrEqual(riskCap)
+    expect(intc.econ.requiredBuyingPowerMicros + msft.econ.requiredBuyingPowerMicros).toBeLessThanOrEqual(bpCap)
+  })
 })

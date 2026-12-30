@@ -455,14 +455,14 @@ export const allocateV60P2WaterfillShares = (input: {
     }
 
     // Residual risk sweep to avoid stranding whole shares after integer division.
-    yield* sweepResiduals(legs.map((l) => l.maxShares))
+    const standaloneCaps = legs.map((l) => l.maxShares)
+    yield* sweepResiduals(standaloneCaps)
 
     // Phase 2: Water-fill any violated exposure or buying-power aggregate constraint
     // with minimum viable floor reservation and without shrinking already-fitting legs.
     const metricOf = (econ: ConservativeXenonEntryEconomics, kind: 'exposure' | 'bp'): bigint =>
       kind === 'exposure' ? econ.exposureNotionalMicros : econ.requiredBuyingPowerMicros
 
-    const phase2Caps = results.map((r) => r?.shares ?? 0n)
     for (const kind of ['exposure', 'bp'] as const) {
       const limit = kind === 'exposure' ? exposureBudgetMicros : buyingPowerMicros
       const curTotals = totals()
@@ -517,7 +517,8 @@ export const allocateV60P2WaterfillShares = (input: {
         activeIdx = activeIdx.filter((i) => !saturatedSet.has(i))
       }
 
-      yield* sweepResiduals(phase2Caps)
+      // Sweep against standalone ceilings so risk released by a BP/exposure cut can expand uncapped peers.
+      yield* sweepResiduals(standaloneCaps)
     }
 
     // Final invariant verification and re-evaluation consistency check.
