@@ -1387,10 +1387,11 @@ for (const { status, close } of [
       await expect(chat.getByText('History recovery failed', { exact: true })).toHaveCount(0)
       await page.clock.runFor(1_000)
     } else {
-      await expect(chat.getByRole('alert')).toHaveText('History recovery failed')
+      await expect(chat.getByRole('alert')).toHaveText('Chats unavailable')
+      await expect(chat.getByText('History recovery failed')).toHaveCount(0)
       await page.clock.runFor(31_000)
       expect(attempts).toBe(2)
-      await exactButton(chat, 'Retry').click()
+      await exactButton(chat, 'Reload chats').click()
     }
     await expect(composer).toBeEditable()
     await expect(composer).toHaveValue('Keep my draft through recovery')
@@ -1398,6 +1399,79 @@ for (const { status, close } of [
     await expect(exactButton(chat, 'Retry')).toHaveCount(0)
     expect(attempts).toBe(3)
     expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
+  })
+}
+
+for (const recovery of ['button', 'focus', 'online'] as const) {
+  test(`recovers both chat reads with one notice via ${recovery} and keeps unsent text`, async ({ page }) => {
+    const mock = await mockTengri(page, {
+      threadStore: {
+        threads: [savedChat('thread-existing', 'Current chat', 2), savedChat('thread-other', 'Other chat', 1)],
+      },
+      resumeThreadRawJson:
+        recovery === 'online' ? codexHistory([runningTurn('turn-active')], { id: 'thread-existing' }) : undefined,
+    })
+    await selectSavedThread(page, 'thread-existing')
+    let blocked = false
+    const denial = 'Tengri request is not permitted'
+    const denied = new Set<string>()
+    for (const action of ['list-threads', 'resume-thread'] as const) {
+      await routeTengriAction(page, action, (_request, route) => {
+        if (!blocked) return route.fallback()
+        denied.add(action)
+        return replyWithError(route, 403, denial)
+      })
+    }
+    await page.goto('/')
+    const chat = desktopWindow(page, 'Tengri')
+    const sidebar = page.getByTestId('agent-conversation-sidebar')
+    const draft = composerInput(chat)
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
+    await draft.fill('Don’t send this yet')
+    await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
+    await expect(page.getByTestId('agent-event-stream')).toHaveAttribute('data-state', 'connected')
+    blocked = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(sidebar.getByRole('alert')).toHaveText('Chats unavailable')
+    await emitCodexEvent(page, {
+      kind: 'warning',
+      method: 'tengri/replayWarning',
+      threadId: 'thread-existing',
+      turnId: '',
+      text: 'Event replay needs a fresh snapshot',
+    })
+    await expect(sidebar.getByRole('alert')).toHaveCount(0)
+    await expect(chat.getByRole('alert')).toHaveText('Chats unavailable')
+    await expect(chat.getByText(denial)).toHaveCount(0)
+    await expect(chat.getByText('Ready', { exact: true })).toHaveCount(0)
+    await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    await expect(exactButton(chat, 'Retry chats')).toHaveCount(0)
+    await expect(exactButton(chat, 'Retry')).toHaveCount(0)
+    const reload = exactButton(chat, 'Reload chats')
+    await expect(reload).toBeVisible()
+    await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
+    await expect(draft).toBeDisabled()
+    expect(denied.size).toBe(2)
+    blocked = false
+    if (recovery === 'button') await reload.click()
+    else await page.evaluate((name) => window.dispatchEvent(new Event(name)), recovery)
+    await expect(draft).toBeEditable()
+    await expect(draft).toHaveValue('Don’t send this yet')
+    await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    await expect(chat.getByRole('alert')).toHaveCount(0)
+    await expect(reload).toHaveCount(0)
+    await expect.poll(() => mock.calls('list-threads')).toHaveLength(2)
+    expect(mock.calls('resume-thread')).toHaveLength(2)
+    if (recovery === 'button') {
+      await exactButton(sidebar, 'Other chat').click()
+      await expect(draft).toHaveValue('')
+      await exactButton(sidebar, 'Current chat').click()
+      await expect(draft).toHaveValue('Don’t send this yet')
+      await expect(draft).toBeEditable()
+      await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    }
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
+    expect(mock.calls('create-thread', 'send-turn', 'steer-turn')).toHaveLength(0)
   })
 }
 
@@ -1429,7 +1503,8 @@ for (const failure of [
       resumeThreadErrors: [failure],
     })
     const tengri = desktopWindow(page, 'Tengri')
-    await expect(tengri.getByText(failure.error, { exact: true })).toBeVisible()
+    const message = failure.status === 403 ? 'Chats unavailable' : failure.error
+    await expect(tengri.getByText(message, { exact: true })).toBeVisible()
     await page.clock.runFor(31_000)
     expect(mock.calls('resume-thread')).toHaveLength(1)
   })
@@ -5651,12 +5726,13 @@ for (const failure of [
     })
     await page.goto('/')
     const sidebar = page.getByTestId('agent-conversation-sidebar')
-    await expect(sidebar.getByRole('alert')).toHaveText(failure.body.error)
+    const blocked = failure.status === 403
+    await expect(sidebar.getByRole('alert')).toHaveText(blocked ? 'Chats unavailable' : failure.body.error)
     const deniedReads = reads
     await page.waitForTimeout(2500)
     expect(reads).toBe(deniedReads)
     denied = false
-    await exactButton(sidebar, 'Retry chats').click()
+    await exactButton(sidebar, blocked ? 'Reload chats' : 'Retry chats').click()
     await expect(exactButton(sidebar, 'Readable chat')).toBeVisible()
     await expect(sidebar.getByRole('alert')).toHaveCount(0)
   })

@@ -1,7 +1,7 @@
 'use client'
 
 import { Button, Skeleton } from '@proompteng/design/ui'
-import { Archive, ArrowLeft, LoaderCircle, RotateCcw } from 'lucide-react'
+import { Archive, ArrowLeft, LoaderCircle, RefreshCw, RotateCcw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TengriCodexThreadPage } from '@/lib/tengri/codex-threads'
 import type { TengriCodexRun } from '@/lib/tengri/codex-run'
@@ -10,9 +10,26 @@ import { runTengriAction, TengriRequestError } from './client'
 
 type SessionIndex = TengriCodexThreadPage & { archived: boolean } & (
     | { phase: 'loading' | 'ready' }
-    | { phase: 'retrying'; cursor?: string }
+    | { phase: 'retrying' | 'denied'; cursor?: string }
     | { phase: 'error'; error: string }
   )
+
+export function ChatAccessNotice({ onReload }: { onReload: () => void }) {
+  return (
+    <div className="flex items-center gap-1 text-label-12 text-zinc-400">
+      <span role="alert">Chats unavailable</span>
+      <button
+        type="button"
+        aria-label="Reload chats"
+        title="Reload chats"
+        onClick={onReload}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 [@media(pointer:coarse)]:size-11"
+      >
+        <RefreshCw aria-hidden="true" className="size-3.5" />
+      </button>
+    </div>
+  )
+}
 
 export function AgentSessionList({
   agentId,
@@ -20,6 +37,7 @@ export function AgentSessionList({
   selected,
   threadPhases,
   canSelect,
+  historyDenied,
   revision,
   onSelect,
   onArchived,
@@ -29,6 +47,7 @@ export function AgentSessionList({
   selected: { id: string; unavailable: boolean } | null
   threadPhases: ReadonlyMap<string, TengriCodexRun['state']['phase']>
   canSelect: boolean
+  historyDenied: boolean
   revision: number
   onSelect: (threadId: string) => void
   onArchived: (threadId: string) => void
@@ -62,6 +81,10 @@ export function AgentSessionList({
         }))
       } catch (cause) {
         if (controller.signal.aborted) return
+        if (cause instanceof TengriRequestError && cause.status === 403) {
+          setIndex((current) => ({ ...current, phase: 'denied', cursor }))
+          return
+        }
         const retryable =
           cause instanceof TypeError ||
           (cause instanceof DOMException && cause.name === 'AbortError') ||
@@ -100,12 +123,6 @@ export function AgentSessionList({
     const timer = window.setTimeout(() => void load(cursor), 2000)
     return () => window.clearTimeout(timer)
   }, [changing, enabled, index, load])
-  useEffect(() => {
-    const refresh = () => void load()
-    window.addEventListener('focus', refresh)
-    return () => window.removeEventListener('focus', refresh)
-  }, [load])
-
   async function setArchived(threadId: string, archived: boolean) {
     if (changing.has(threadId)) return
     request.current?.abort()
@@ -234,6 +251,11 @@ export function AgentSessionList({
             )
           })}
         </ul>
+        {index.phase === 'denied' && !historyDenied ? (
+          <div className="px-2 py-1">
+            <ChatAccessNotice onReload={() => void load(index.cursor)} />
+          </div>
+        ) : null}
         {index.phase === 'error' ? (
           <div className="px-2 py-2 text-label-12 text-zinc-400">
             <p role="alert">{index.error}</p>
@@ -246,7 +268,7 @@ export function AgentSessionList({
             </button>
           </div>
         ) : null}
-        {index.nextCursor ? (
+        {index.nextCursor && index.phase !== 'denied' ? (
           <button
             type="button"
             disabled={recovering}
