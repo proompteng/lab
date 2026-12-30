@@ -90,12 +90,12 @@ internal class IexSharing(
     lastAckStatuses = ack.statuses.normalizeSymbols()
     lastAckUnique =
       lastAckTrades +
-        lastAckQuotes +
-        ack.bars1m.normalizeSymbols() +
-        ack.updatedBars.normalizeSymbols() +
-        lastAckStatuses +
-        ack.dailyBars.normalizeSymbols() +
-        ack.orderbooks.normalizeSymbols()
+      lastAckQuotes +
+      ack.bars1m.normalizeSymbols() +
+      ack.updatedBars.normalizeSymbols() +
+      lastAckStatuses +
+      ack.dailyBars.normalizeSymbols() +
+      ack.orderbooks.normalizeSymbols()
     if (
       lastAckTrades.containsAll(IexRelay.symbols) &&
       lastAckQuotes.containsAll(IexRelay.symbols) &&
