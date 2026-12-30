@@ -9,6 +9,7 @@ import { ConfigProvider, Effect, Layer, Redacted, Result, Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
+import { candidateJevProtocolV60OrderFlowIdentity } from '@/src/jev/protocol'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
@@ -16,7 +17,9 @@ import { analyzeProfitability } from '@/tools/reports/live-profitability/live-pr
 import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import {
+  jevProgramForHash,
   jevPrograms,
+  rollingXenonProgram,
   xenonStrategyProtocols,
   xenonSystemOneProtocols,
   xenonV59Protocols,
@@ -2321,21 +2324,41 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
   const v58Hash = jevPrograms.JEV_V58.strategyProtocol
   const v59Hash = jevPrograms.JEV_V59.strategyProtocol
   const v60Hash = jevPrograms.JEV_V60.strategyProtocol
+  const v60OrderFlowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
 
+  expect(v60OrderFlowHash).not.toBe(v60Hash)
   expect(xenonV59Protocols).toHaveLength(4)
   expect(xenonV59Protocols).toContain(v59Hash)
   expect(xenonV59Protocols).not.toContain(v60Hash)
-  expect(xenonV60Protocols).toEqual([v60Hash])
-  expect(xenonSystemOneProtocols).toEqual([...xenonV59Protocols, v60Hash])
+  expect(xenonV59Protocols).not.toContain(v60OrderFlowHash)
+  expect(xenonV60Protocols).toEqual([v60Hash, v60OrderFlowHash])
+  expect(xenonSystemOneProtocols).toEqual([...xenonV59Protocols, ...xenonV60Protocols])
   expect(xenonStrategyProtocols).toEqual([v58Hash, ...xenonSystemOneProtocols])
+  expect(rollingXenonProgram(v60OrderFlowHash)?.strategyProtocol).toBe(v60OrderFlowHash)
+  expect(jevProgramForHash(v60OrderFlowHash)?.cohort).toBe('JEV_V60')
 
   const makeDate = (date: string) => ({
     date,
     openAt: at(date, '14:30:00.000000000'),
     closeAt: at(date, '21:00:00.000'),
   })
-  const makeSession = (date: string, cohort: 'JEV_V59' | 'JEV_V60', protocolHash: string, zeroEntry = false) => {
-    const base = report(makeDate(date), zeroEntry ? '0' : '14180000', cohort, 'NVDA', 119)
+  const makeSession = (
+    date: string,
+    cohort: 'JEV_V59' | 'JEV_V60',
+    protocolHash: string,
+    zeroEntry = false,
+    grossMicros = '14180000',
+    postedFeeDebitMicros = '0',
+    pendingFees = 0,
+  ) => {
+    const base = report(
+      makeDate(date),
+      zeroEntry ? '0' : grossMicros,
+      cohort,
+      'NVDA',
+      119,
+      zeroEntry ? undefined : { postedFeeDebitMicros, pendingFees },
+    )
     const s = base.sessions[0]!
     return {
       ...base,
@@ -2376,6 +2399,8 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
   for (const [cohort, protocolHash, zeroEntry] of [
     ['JEV_V60', v60Hash, false],
     ['JEV_V60', v60Hash, true],
+    ['JEV_V60', v60OrderFlowHash, false],
+    ['JEV_V60', v60OrderFlowHash, true],
     ['JEV_V59', v59Hash, false],
   ] as const) {
     const card = Result.getOrThrow(
@@ -2387,11 +2412,451 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
     expect(card.protocolCohorts?.[0]).toMatchObject({ cohort, strategyProtocol: protocolHash })
   }
 
+  // Uniform multi-day order-flow V60 sessions accumulate exact net after posted fees.
+  const flowDay1 = makeSession('2026-12-30', 'JEV_V60', v60OrderFlowHash, false, '20000000', '250000')
+  const flowDay2 = makeSession('2026-12-31', 'JEV_V60', v60OrderFlowHash, false, '-5000000', '150000')
+  const uniformFlow = Result.getOrThrow(buildScorecard({ intraday: [flowDay1, flowDay2] }))
+  expect(uniformFlow.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(uniformFlow.intraday.cumulativeNetMicros).toBe('14600000')
+  expect(uniformFlow.intraday.slippage).toMatchObject({
+    cohort: 'JEV_V60',
+    strategyProtocol: v60OrderFlowHash,
+    samples: 2,
+  })
+  expect(uniformFlow).toHaveProperty('xenonDiagnostics')
+  expect(uniformFlow.protocolCohorts).toHaveLength(1)
+  expect(uniformFlow.protocolCohorts?.[0]).toMatchObject({
+    cohort: 'JEV_V60',
+    strategyProtocol: v60OrderFlowHash,
+    sessions: 2,
+    zeroFillSessions: 0,
+    settledSessions: 2,
+    grossRealizedMicros: '15000000',
+    feesMicros: '400000',
+    netRealizedMicros: '14600000',
+  })
+
+  // Cutover mixing base V60 and order-flow V60 never merges distinct cohorts.
+  const baseV60Day = makeSession('2026-12-29', 'JEV_V60', v60Hash, false, '10000000', '100000')
+  const cutover = Result.getOrThrow(buildScorecard({ intraday: [baseV60Day, flowDay1] }))
+  expect(cutover.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(cutover.intraday.cumulativeNetMicros).toBeNull()
+  expect(cutover.intraday.rolling20NetMicros).toBeNull()
+  expect(cutover.intraday.slippage).toEqual({
+    samples: 0,
+    meanBps: null,
+    medianBps: null,
+    cohort: 'JEV_V60',
+    strategyProtocol: null,
+  })
+  expect('xenonDiagnostics' in cutover).toBe(false)
+  expect(cutover.blockingReasons.some((r) => r.includes('2 distinct hashes'))).toBe(true)
+  expect(cutover.protocolCohorts).toHaveLength(2)
+  expect(
+    cutover.protocolCohorts?.map((c) => [
+      c.cohort,
+      c.strategyProtocol,
+      c.sessions,
+      c.grossRealizedMicros,
+      c.feesMicros,
+      c.netRealizedMicros,
+    ]),
+  ).toEqual([
+    ['JEV_V60', v60Hash, 1, '10000000', '100000', '9900000'],
+    ['JEV_V60', v60OrderFlowHash, 1, '20000000', '250000', '19750000'],
+  ])
+
+  // Unverified / awaiting-posting / pending fees on order-flow V60 never count as zero or settled.
+  for (const [date, posted, pending, status, expected] of [
+    ['2026-12-30', '0', 0, 'AWAITING_POSTING', null],
+    ['2029-01-02', '0', 0, 'UNVERIFIED_FEES', null],
+    ['2026-12-30', '5000', 1, 'PENDING', null],
+    ['2026-12-30', '10000', 0, 'SETTLED_POSTED_FEES', '990000'],
+  ] as const) {
+    const feeDay = makeSession(date, 'JEV_V60', v60OrderFlowHash, false, '1000000', posted, pending)
+    expect(feeDay.sessions[0]!.evidence.feeSettlementStatus).toBe(status)
+    const feeCard = Result.getOrThrow(buildScorecard({ intraday: [feeDay] }))
+    expect(feeCard.sessions[0]?.netMicros).toBe(expected)
+    expect(feeCard.protocolCohorts?.[0]?.feesMicros).toBe(expected === null ? null : posted)
+    expect(feeCard.protocolCohorts?.[0]?.netRealizedMicros).toBe(expected)
+  }
+
+  // Daily scope mismatch and intra-session two-V60-hash cutover fail closed.
+  const mismatch = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [flowDay1] },
+      { date: '2026-12-30', intradayAccountId: 'paper', strategyProtocol: v60Hash },
+    ),
+  )
+  expect(mismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(mismatch.sessions[0]?.netMicros).toBeNull()
+
+  const reverseMismatch = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [baseV60Day] },
+      { date: '2026-12-29', intradayAccountId: 'paper', strategyProtocol: v60OrderFlowHash },
+    ),
+  )
+  expect(reverseMismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(reverseMismatch.sessions[0]?.netMicros).toBeNull()
+
+  const intraSessionCutover = {
+    ...flowDay1,
+    sessions: [{ ...flowDay1.sessions[0]!, strategyProtocolHashes: [v60Hash, v60OrderFlowHash] }],
+  }
+  const dailyIntra = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [intraSessionCutover] },
+      { date: '2026-12-30', intradayAccountId: 'paper', strategyProtocol: v60OrderFlowHash },
+    ),
+  )
+  expect(dailyIntra.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyIntra.sessions[0]?.netMicros).toBeNull()
+
+  const unknownHash = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [makeSession('2026-12-30', 'JEV_V60', 'f'.repeat(64), false, '1000000', '10000')] },
+      { date: '2026-12-30', intradayAccountId: 'paper', strategyProtocol: 'f'.repeat(64) },
+    ),
+  )
+  expect(unknownHash.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(unknownHash.sessions[0]?.netMicros).toBeNull()
+
   const mixed = buildScorecard({
     intraday: [makeSession('2026-12-28', 'JEV_V59', v59Hash), makeSession('2026-12-29', 'JEV_V60', v60Hash)],
   })
   expect(Result.isFailure(mixed)).toBe(true)
   if (Result.isFailure(mixed)) {
     expect(Redacted.value(mixed.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
+
+  const mixedFlow = buildScorecard({
+    intraday: [makeSession('2026-12-28', 'JEV_V59', v59Hash), flowDay1],
+  })
+  expect(Result.isFailure(mixedFlow)).toBe(true)
+  if (Result.isFailure(mixedFlow)) {
+    expect(Redacted.value(mixedFlow.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
+})
+
+test('accepts shortened V60 holds only when they match the recorded session cutoff', () => {
+  const v58Hash = jevPrograms.JEV_V58.strategyProtocol
+  const v59Hash = jevPrograms.JEV_V59.strategyProtocol
+  const v60Hash = jevPrograms.JEV_V60.strategyProtocol
+  const v60FlowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+  const date = '2026-12-30'
+
+  const makeEntryAudit = (options: {
+    readonly cohort: 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+    readonly protocolHash: string
+    readonly closeTime?: string
+    readonly omitCalendar?: boolean
+    readonly holdMinutes: number
+    readonly xenonTag?: AuditEntry['xenonTag']
+    readonly barCloseAt?: string
+    readonly originatingMinute?: number
+  }) => {
+    const cal = {
+      date,
+      openAt: at(date, '14:30:00.000000000'),
+      closeAt: at(date, options.closeTime ?? '21:00:00.000'),
+    }
+    const input = Result.getOrThrow(
+      decodeAuditInput({
+        schemaVersion: 'bayn.live-profitability-evidence.v3',
+        sessions: [
+          {
+            date,
+            asOf: at(date, '22:05:00.000'),
+            expectedSession: null,
+            dayStartAt: at(date, '05:00:00.000'),
+            calendar: options.omitCalendar === true ? null : { openAt: at(date, '14:30:00.000'), closeAt: cal.closeAt },
+            openingEquityMicros: '100000000000',
+            openingPositions: [],
+            positionMarks: [],
+            strategyProtocolHashes: [options.protocolHash],
+            entries: [
+              {
+                id: 'entry',
+                sleeve: options.cohort,
+                symbol: 'NVDA',
+                side: OrderSide.Buy,
+                quantityAtoms: '1000000000',
+                signalMicros: '100000000',
+                referenceMicros: '100000000',
+                holdMinutes: options.holdMinutes,
+                ...(options.xenonTag === undefined ? {} : { xenonTag: options.xenonTag }),
+                ...(options.barCloseAt === undefined ? {} : { barCloseAt: options.barCloseAt }),
+                ...(options.originatingMinute === undefined ? {} : { originatingMinute: options.originatingMinute }),
+              },
+            ],
+            orders: [
+              {
+                id: 'enter',
+                entryId: 'entry',
+                side: OrderSide.Buy,
+                openedAt: at(date, '15:00:00.000000001'),
+                terminalAt: at(date, '15:00:00.000000003'),
+              },
+              {
+                id: 'exit',
+                entryId: null,
+                side: OrderSide.Sell,
+                openedAt: at(date, '15:20:00.000000001'),
+                terminalAt: at(date, '15:20:00.000000003'),
+              },
+            ].map((order) => ({
+              ...order,
+              parentId: null,
+              symbol: 'NVDA',
+              type: OrderType.Limit,
+              status: OrderStatus.Filled,
+              quantityAtoms: '1000000000',
+              limitMicros: order.side === OrderSide.Buy ? '100010000' : '100000000',
+              exitReferenceMicros: order.side === OrderSide.Buy ? null : '100000000',
+              stopMicros: null,
+              protective: false,
+            })),
+            fills: [
+              {
+                id: 'a',
+                orderId: 'enter',
+                side: OrderSide.Buy,
+                at: at(date, '15:00:00.000000002'),
+                priceAtoms: '100010000000',
+                realizedMicros: '0',
+              },
+              {
+                id: 'b',
+                orderId: 'exit',
+                side: OrderSide.Sell,
+                at: at(date, '15:20:00.000000002'),
+                priceAtoms: '100000000000',
+                realizedMicros: '14180000',
+              },
+            ].map((fill) => ({ ...fill, symbol: 'NVDA', quantityAtoms: '1000000000', feeMicros: '0' })),
+            reconciliation: {
+              at: at(date, '22:01:00.000'),
+              positionsAt: at(date, '22:00:00.000'),
+              exact: true,
+              coversActivity: true,
+              positionCount: 0,
+              positions: [],
+            },
+            controller: [
+              {
+                id: 'pass',
+                at: at(date, '15:01:00.000'),
+                noAdmissibleCut: false,
+                closeMarketDataUnavailable: false,
+                closeWindowExpired: false,
+              },
+            ],
+            market: { bars: [], quotes: [] },
+            postedFeeDebitMicros: '10000',
+            pendingFees: 0,
+            missingFillEvents: 0,
+            unverifiedDecisions: 0,
+          },
+        ],
+      }),
+    )
+    return analyzeProfitability(input)
+  }
+
+  // Positive cases: both V60 identities accept exact effective session horizons and retained base holds.
+  for (const protocolHash of [v60Hash, v60FlowHash] as const) {
+    for (const spec of [
+      // Regular 390m day: P2 exit minute is 329.
+      {
+        closeTime: '21:00:00.000',
+        xenonTag: 'P2_MID_SEMI' as const,
+        barCloseAt: at(date, '18:31:00.000'),
+        originatingMinute: 240,
+        holdMinutes: 89,
+      },
+      // Regular 390m day with 2m grace: sourceMinute = 302, 329 - 302 = 27.
+      {
+        closeTime: '21:00:00.000',
+        xenonTag: 'P2_MID_MEGA' as const,
+        barCloseAt: at(date, '19:33:00.000'),
+        originatingMinute: 300,
+        holdMinutes: 27,
+      },
+      // Early-close 210m half day: P2 exit minute is min(329, 205 - 5) = 200.
+      {
+        closeTime: '18:00:00.000',
+        xenonTag: 'P2_MID_ETF' as const,
+        barCloseAt: at(date, '16:01:00.000'),
+        originatingMinute: 90,
+        holdMinutes: 110,
+      },
+      {
+        closeTime: '18:00:00.000',
+        xenonTag: 'P2_MID_SEMI' as const,
+        barCloseAt: at(date, '17:01:00.000'),
+        originatingMinute: 150,
+        holdMinutes: 50,
+      },
+      // Short 120m session: opening exit minute is (120 - 5) - 1 = 114.
+      {
+        closeTime: '16:30:00.000',
+        xenonTag: 'F1_DIR_SEMI' as const,
+        barCloseAt: at(date, '14:32:00.000'),
+        originatingMinute: 1,
+        holdMinutes: 113,
+      },
+      {
+        closeTime: '16:30:00.000',
+        xenonTag: 'F3_W1B_ETF' as const,
+        barCloseAt: at(date, '15:00:00.000'),
+        originatingMinute: 29,
+        holdMinutes: 85,
+      },
+      // Pre-#17883 V60 entries stamped with exact base hold remain accepted with or without barCloseAt.
+      { xenonTag: 'F1_MEGA_HEDGE' as const, holdMinutes: 119 },
+      { xenonTag: 'F3_W1B_ETF' as const, holdMinutes: 90 },
+      { xenonTag: 'P2_MID_SEMI' as const, holdMinutes: 149 },
+      { xenonTag: 'P2_MID_SEMI' as const, barCloseAt: at(date, '18:31:00.000'), holdMinutes: 149 },
+      { holdMinutes: 119 },
+    ]) {
+      const audit = makeEntryAudit({ cohort: 'JEV_V60', protocolHash, ...spec })
+      const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }))
+      expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+      expect(card.sessions[0]!.critical).toEqual([])
+      expect(card.sessions[0]!.netMicros).toBe('14170000')
+      expect(card.intraday.slippage).toMatchObject({ cohort: 'JEV_V60', strategyProtocol: protocolHash })
+    }
+  }
+
+  // Negative / malformed / ambiguous cases fail closed with Gate.Fail and netMicros: null.
+  for (const spec of [
+    // Wrong shortened hold (off by 1 in either direction).
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 88,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 90,
+    },
+    // Unnecessary shortening on early entry.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '16:01:00.000'),
+      originatingMinute: 90,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'F1_MEGA_HEDGE' as const,
+      barCloseAt: at(date, '14:32:00.000'),
+      originatingMinute: 1,
+      holdMinutes: 60,
+    },
+    // Exceeds base hold.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '16:01:00.000'),
+      holdMinutes: 150,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'F1_DIR_SEMI' as const,
+      barCloseAt: at(date, '14:32:00.000'),
+      holdMinutes: 120,
+    },
+    // Missing timing proof for shortened hold.
+    { cohort: 'JEV_V60' as const, protocolHash: v60Hash, xenonTag: 'P2_MID_SEMI' as const, holdMinutes: 89 },
+    { cohort: 'JEV_V60' as const, protocolHash: v60FlowHash, barCloseAt: at(date, '18:31:00.000'), holdMinutes: 89 },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      omitCalendar: true,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      holdMinutes: 89,
+    },
+    // Conflicting barCloseAt vs originatingMinute.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 210,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 241,
+      holdMinutes: 89,
+    },
+    // Non-minute-aligned barCloseAt and at/after exit cutoff.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:30.000'),
+      originatingMinute: 240,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '20:00:00.000'),
+      originatingMinute: 329,
+      holdMinutes: 1,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '20:01:00.000'),
+      originatingMinute: 330,
+      holdMinutes: 1,
+    },
+    // Shortened hold strictly rejected on JEV_V58 and JEV_V59 even with valid timing proof.
+    {
+      cohort: 'JEV_V58' as const,
+      protocolHash: v58Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V59' as const,
+      protocolHash: v59Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 89,
+    },
+    // Mismatched tag base hold.
+    { cohort: 'JEV_V60' as const, protocolHash: v60Hash, xenonTag: 'F1_MEGA_HEDGE' as const, holdMinutes: 149 },
+    { cohort: 'JEV_V60' as const, protocolHash: v60FlowHash, xenonTag: 'F3_W1B_ETF' as const, holdMinutes: 119 },
+  ]) {
+    const audit = makeEntryAudit(spec)
+    const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }))
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Fail)
+    expect(card.sessions[0]!.netMicros).toBeNull()
   }
 })

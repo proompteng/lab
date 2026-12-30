@@ -2530,3 +2530,325 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
     expect(variants[3]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
   })
 })
+
+describe('selectObservedP2Candidates technical completeness tie-breaking', () => {
+  test('real economics (score, netRet30Bps, spreadBps, sideTobUsd) strictly outrank technical completeness', () => {
+    // 1. Higher score / netRet30Bps wins over 14/14 completeness even for 13/14, 5/14, or unobserved leaders.
+    const untied = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90 },
+      quotes: {
+        AVGO: makeQuote(100.6, 8, 60_000, 60_000),
+        IWM: makeQuote(100.25, 8, 60_000, 60_000),
+      },
+    })
+    for (const leaderCompleteness of [
+      { readyCount: 13, expectedCount: 14 },
+      { readyCount: 5, expectedCount: 14 },
+      null,
+    ]) {
+      const technicalCompleteness = symbols.map(({ symbol }) => {
+        if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
+        if (symbol === 'AMD' || symbol === 'QQQ') return leaderCompleteness
+        return null
+      })
+      const result = selectObservedP2Candidates({
+        ...untied,
+        policy,
+        symbols,
+        observed: { ...untied, technicalCompleteness },
+      })
+      expect(result.rqBps).toBeCloseTo(35, 6)
+      expect(result.side).toBe(1)
+      expect(result.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+      expect(result.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+    }
+
+    // 2. When score, netRet30Bps, and spreadBps are identical, deeper sideTobUsd strictly beats 14/14 completeness.
+    // Both $200k and $50k exceed 15 * policy.minOrderNotionalUsd ($45k), so liqFactor === 1.0 for both.
+    const tobScenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 80, AVGO: 80, MSFT: 90 },
+      quotes: {
+        AMD: makeQuote(100.8, 2, 50_000, 50_000),
+        AVGO: makeQuote(100.8, 2, 200_000, 200_000),
+      },
+    })
+    const tobCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AMD') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AVGO') return { readyCount: 13, expectedCount: 14 }
+      return null
+    })
+    const tobResult = selectObservedP2Candidates({
+      ...tobScenario,
+      policy,
+      symbols,
+      observed: { ...tobScenario, technicalCompleteness: tobCompleteness },
+    })
+    const amdTob = tobResult.rankedCoreCandidates.find((l) => l.sym === 'AMD')!
+    const avgoTob = tobResult.rankedCoreCandidates.find((l) => l.sym === 'AVGO')!
+    expect(amdTob.pinned).toBe(false)
+    expect(avgoTob.pinned).toBe(false)
+    if (!amdTob.pinned && !avgoTob.pinned) {
+      expect(avgoTob.score).toBe(amdTob.score)
+      expect(avgoTob.netRet30Bps).toBe(amdTob.netRet30Bps)
+      expect(avgoTob.spreadBps).toBe(amdTob.spreadBps)
+      expect(avgoTob.sideTobUsd).toBeGreaterThan(amdTob.sideTobUsd)
+    }
+    expect(tobResult.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AVGO'])
+
+    // 3. Tighter spreadBps (with equal raw return) beats 14/14 completeness even with higher si.
+    const spreadScenario = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 60, AVGO: 60, MSFT: 90 },
+      quotes: {
+        AMD: makeQuote(100.6, 10, 60_000, 60_000),
+        AVGO: makeQuote(100.6, 2, 60_000, 60_000),
+      },
+    })
+    const spreadCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AMD') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AVGO') return { readyCount: 13, expectedCount: 14 }
+      return null
+    })
+    const spreadResult = selectObservedP2Candidates({
+      ...spreadScenario,
+      policy,
+      symbols,
+      observed: { ...spreadScenario, technicalCompleteness: spreadCompleteness },
+    })
+    expect(spreadResult.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AVGO'])
+  })
+
+  test('economically indistinguishable peers break ties by verified technical readiness without moving Pass 1 benchmark', () => {
+    // AMD (si=1) ties AVGO (si=3) in SEMICONDUCTORS; IWM (si=7) ties QQQ (si=14) in BROAD_INDEX.
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 35, AMD: 80, AVGO: 80, MSFT: 90 },
+    })
+    const baseline = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+    expect(baseline.rqBps).toBeCloseTo(35, 6)
+    expect(baseline.side).toBe(1)
+    expect(baseline.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AMD'])
+    expect(baseline.etfLegs.map((l) => l.sym)).toEqual(['IWM'])
+
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'QQQ') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 13, expectedCount: 14 }
+      if (symbol === 'IWM') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const treated = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    // Pass 1 benchmark/direction is strictly unchanged (still QQQ at +35bp via higher dvol).
+    expect(treated.rqBps).toBeCloseTo(baseline.rqBps!, 6)
+    expect(treated.rqBenchmarkAtr10Bps).toBe(baseline.rqBenchmarkAtr10Bps)
+    expect(treated.side).toBe(baseline.side)
+    // Pass 2 picks AVGO (14/14) over tied AMD (13/14) and QQQ (14/14) over tied IWM (2/14).
+    expect(treated.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AVGO'])
+    expect(treated.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+    // Gapped/unobserved peers are NOT vetoed.
+    expect(treated.rankedCoreCandidates.map((l) => l.sym)).toContain('AMD')
+    expect(treated.rankedEtfCandidates.map((l) => l.sym)).toEqual(['QQQ', 'IWM'])
+  })
+
+  test('orders partial completeness monotonically (14/14 > 6/14 > 5/14 > 2/14 > 0/14) on economically indistinguishable peers', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 30, NVDA: 80, AMD: 80, AVGO: 80, INTC: 80, MU: 80 },
+    })
+    const counts: Readonly<Record<string, { readonly readyCount: number; readonly expectedCount: number } | null>> = {
+      MU: { readyCount: 14, expectedCount: 14 },
+      INTC: { readyCount: 6, expectedCount: 14 },
+      AVGO: { readyCount: 5, expectedCount: 14 },
+      AMD: { readyCount: 2, expectedCount: 14 },
+      NVDA: null,
+    }
+    const technicalCompleteness = symbols.map(({ symbol }) => counts[symbol] ?? null)
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    const semiOrder = result.rankedCoreCandidates.filter((l) => l.cluster === 'SEMICONDUCTORS').map((l) => l.sym)
+    expect(semiOrder.slice(0, 5)).toEqual(['MU', 'INTC', 'AVGO', 'AMD', 'NVDA'])
+  })
+
+  test('protects early all-available warmup (13/13) over gapped (5/13) and unobserved (null) on ties while keeping economics first', () => {
+    const tied = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 80, AVGO: 80, INTC: 80 },
+    })
+    // At m=45, RV60 is legitimately WARMING so expectedCount is 13.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'INTC' || symbol === 'AVGO') return { readyCount: 13, expectedCount: 13 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 13 }
+      return null
+    })
+    const tiedResult = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness },
+    })
+    const tiedSemis = tiedResult.rankedCoreCandidates.filter((l) => l.cluster === 'SEMICONDUCTORS').map((l) => l.sym)
+    // Both AVGO (si=3) and INTC (si=6) are 13/13; true tie preserves si order, and both beat AMD (5/13).
+    expect(symbols.findIndex((m) => m.symbol === 'AVGO')).toBeLessThan(symbols.findIndex((m) => m.symbol === 'INTC'))
+    expect(tiedSemis.slice(0, 3)).toEqual(['AVGO', 'INTC', 'AMD'])
+    expect(tiedResult.coreLegs[0]?.sym).toBe('AVGO')
+
+    // Stronger economics on AMD (120bp vs 80bp) strictly outranks 13/13 warmup readiness on AVGO/INTC.
+    const untied = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 120, AVGO: 80, INTC: 80 },
+    })
+    const untiedResult = selectObservedP2Candidates({
+      ...untied,
+      policy,
+      symbols,
+      observed: { ...untied, technicalCompleteness },
+    })
+    expect(untiedResult.coreLegs[0]?.sym).toBe('AMD')
+  })
+
+  test('preserves SHORT direction, Pass 1 benchmark, and full shortEligibilitySymbols across tied and untied shorts', () => {
+    const tied = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -35, AMD: -80, AVGO: -80, MSFT: -95 },
+    })
+    const tiedCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'QQQ') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      if (symbol === 'IWM') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const tiedResult = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness: tiedCompleteness },
+    })
+    expect(tiedResult.rqBps).toBeCloseTo(-35, 6)
+    expect(tiedResult.side).toBe(-1)
+    expect(tiedResult.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AVGO'])
+    expect(tiedResult.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+    expect(tiedResult.shortEligibilitySymbols).toContain('AVGO')
+    expect(tiedResult.shortEligibilitySymbols).toContain('AMD')
+    expect(tiedResult.shortEligibilitySymbols).toContain('IWM')
+    expect(tiedResult.shortEligibilitySymbols).toContain('QQQ')
+
+    // Untied shorts: stronger AMD (-120bp, 13/14) and QQQ (-35bp, 2/14) beat weaker 14/14 peers.
+    const untied = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -120, AVGO: -70, MSFT: -95 },
+    })
+    const untiedCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 13, expectedCount: 14 }
+      if (symbol === 'QQQ') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const untiedResult = selectObservedP2Candidates({
+      ...untied,
+      policy,
+      symbols,
+      observed: { ...untied, technicalCompleteness: untiedCompleteness },
+    })
+    expect(untiedResult.rqBps).toBeCloseTo(-35, 6)
+    expect(untiedResult.side).toBe(-1)
+    expect(untiedResult.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(untiedResult.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+    expect(untiedResult.shortEligibilitySymbols).toContain('AMD')
+    expect(untiedResult.shortEligibilitySymbols).toContain('AVGO')
+    expect(untiedResult.shortEligibilitySymbols).toContain('QQQ')
+    expect(untiedResult.shortEligibilitySymbols).toContain('IWM')
+  })
+
+  test('preserves true ties, no vetoes, ineligible fallbacks, pinned continuations, and malformed/mismatched completeness', () => {
+    const tied = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 35, AMD: 80, AVGO: 80, MSFT: 90, INTC: 80, MU: 80, NVDA: 80 },
+    })
+    const baseline = selectObservedP2Candidates({ ...tied, policy, symbols, observed: tied })
+
+    // All null -> identical to baseline.
+    const allNull = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness: symbols.map(() => null) },
+    })
+    expect(allNull.coreLegs.map((l) => l.sym)).toEqual(baseline.coreLegs.map((l) => l.sym))
+    expect(allNull.etfLegs.map((l) => l.sym)).toEqual(baseline.etfLegs.map((l) => l.sym))
+
+    // Equal 14/14 on tied AMD (si=1) and AVGO (si=3) preserves si order behind MSFT (90bp).
+    const allComplete = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness: symbols.map(() => ({ readyCount: 14, expectedCount: 14 })) },
+    })
+    expect(allComplete.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AMD'])
+    expect(allComplete.etfLegs.map((l) => l.sym)).toEqual(['IWM'])
+
+    // Tied complete peer AVGO fails eligibleCandidate -> gapped AMD fills slot behind MSFT (90bp).
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      return null
+    })
+    const avgoIneligible = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness },
+      eligibleCandidate: (sym) => sym !== 'AVGO',
+    })
+    expect(avgoIneligible.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AMD'])
+
+    // Pinned gapped AMD is never displaced by tied complete AVGO.
+    const amdPinned = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness },
+      pinnedSymbols: new Set(['AMD']),
+    })
+    expect(amdPinned.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(amdPinned.rankedCoreCandidates[0]?.pinned).toBe(true)
+    expect(amdPinned.rankedCoreCandidates[0]?.sym).toBe('AMD')
+
+    // Malformed completeness normalizes to unobserved (0/14) so valid 1/14 AVGO beats malformed AMD on a tie.
+    const malformed = symbols.map(({ symbol }) => {
+      if (symbol === 'AMD') return { readyCount: 15, expectedCount: 14 } // ready > expected
+      if (symbol === 'AVGO') return { readyCount: 1, expectedCount: 14 }
+      if (symbol === 'INTC') return { readyCount: -1, expectedCount: 14 } // negative
+      if (symbol === 'MU') return { readyCount: Number.NaN, expectedCount: 14 } // NaN
+      if (symbol === 'NVDA') return { readyCount: 15, expectedCount: 15 } // expected > 14
+      return null
+    })
+    const malformedResult = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness: malformed },
+    })
+    expect(malformedResult.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AVGO'])
+
+    const mismatched = selectObservedP2Candidates({
+      ...tied,
+      policy,
+      symbols,
+      observed: { ...tied, technicalCompleteness: malformed.slice(0, -1) },
+    })
+    expect(mismatched.rqBps).toBeNull()
+    expect(mismatched.side).toBeNull()
+    expect(mismatched.coreLegs).toEqual([])
+    expect(mismatched.etfLegs).toEqual([])
+  })
+})

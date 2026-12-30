@@ -9,6 +9,7 @@ import {
   defaultJevProtocolDocument,
   jevBehaviorHash,
   jevDocumentsByVersion,
+  candidateJevProtocolV60Document,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
@@ -96,6 +97,7 @@ const sourceJevProtocolsByParameterHash = new Map<
 >()
 for (const protocol of [
   ...Object.values(jevDocumentsByVersion),
+  candidateJevProtocolV60Document,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
