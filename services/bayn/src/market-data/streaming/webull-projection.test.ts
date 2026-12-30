@@ -10,7 +10,7 @@ import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot } from './snapshot'
 import { WebullProducerClockDirection } from './webull-capture'
-import { selectWebullBars, webullSnapshotEvidence } from './webull-projection'
+import { restoreWebullBars, selectWebullBars, webullSnapshotEvidence } from './webull-projection'
 
 const topic = 'dorvud.webull.raw.v1'
 const fixture = streamingFixture()
@@ -36,6 +36,7 @@ const record = (
     readonly symbols?: readonly string[]
     readonly minute?: number
     readonly empty?: boolean
+    readonly receivedAt?: string
   } = {},
 ) => {
   const symbols = options.symbols ?? ['AAPL', 'SPY']
@@ -70,7 +71,7 @@ const record = (
       provider: 'webull',
       feed: 'nasdaq_basic',
       captureId: `8e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
-      receivedAt: new Date(receivedAtMs).toISOString(),
+      receivedAt: options.receivedAt ?? new Date(receivedAtMs).toISOString(),
       source:
         options.gap === undefined
           ? {
@@ -318,4 +319,71 @@ test('native evidence does not grow with recovery polls and never refreshes old 
   expect(state.webull.bars.get('AAPL')).toHaveLength(1)
   expect(webullSnapshotEvidence(state.webull, ['AAPL', 'SPY'], end, end + 3000)?.captures).toHaveLength(1)
   expect(select(state)[0]?.delivery.availableAtMs).toBe(end + 1500)
+})
+
+test('withholds skewed future-received and delayed-received Webull bars without harming IEX snapshots', () => {
+  const observedAtMs = end + 1_000
+  const subMsFuture = new Date(observedAtMs).toISOString().replace(/\.(\d{3})Z$/, '.$1000001Z')
+  const skewedCases = [
+    {
+      name: 'sub-millisecond receivedAt past observedAt',
+      rec: record('0', payloadBar.close, observedAtMs, { receivedAt: subMsFuture }),
+      availableAtMs: observedAtMs,
+      observedAtMs,
+    },
+    {
+      name: 'NTP-skewed receivedAt 500ms past observedAt',
+      rec: record('0', payloadBar.close, end + 1_500),
+      availableAtMs: end + 900,
+      observedAtMs,
+    },
+    {
+      name: 'collector receivedAt past 10s lag while consumer availableAt lags inside 10s',
+      rec: record('0', payloadBar.close, end + 10_001),
+      availableAtMs: end + 9_500,
+      observedAtMs: end + 15_000,
+    },
+  ] as const
+
+  for (const scenario of skewedCases) {
+    const state = incorporateMarketRecord(initial(), scenario.rec, universe, scenario.availableAtMs)
+    expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, scenario.observedAtMs), scenario.name).toEqual([])
+    const forgedEvidence = {
+      policy: 'bayn.webull-completed-m1-context.v1' as const,
+      topic,
+      captures: [{ record: scenario.rec, availableAtMs: scenario.availableAtMs, sequence: 1 }],
+      bars: [{ symbol: 'AAPL', captureId: '8e8cfeb4-538f-42bd-b2bf-000000000000' }],
+      unavailableSymbols: ['SPY'],
+    }
+    expect(Result.isFailure(restoreWebullBars(forgedEvidence, end, scenario.observedAtMs)), scenario.name).toBe(true)
+  }
+
+  // Live streaming snapshot with NTP-skewed Webull bar remains valid and simply omits the Webull bar.
+  const fixtureObservedAtMs = Date.parse(fixture.query.observedAt)
+  const skewedCutProjection = incorporateMarketRecord(
+    fixture.cut.projection,
+    record('0', payloadBar.close, fixtureObservedAtMs + 500),
+    universe,
+    fixtureObservedAtMs - 100,
+  )
+  const skewedCut = {
+    ...fixture.cut,
+    projection: skewedCutProjection,
+    positions: [...fixture.cut.positions, { topic, partition: 0, offset: '1' }].toSorted((a, b) =>
+      a.topic.localeCompare(b.topic),
+    ),
+    bootstrap: {
+      ...fixture.cut.bootstrap,
+      partitions: [
+        ...fixture.cut.bootstrap.partitions,
+        { topic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '1' },
+      ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
+    },
+  }
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(skewedCut, fixture.query))
+  expect(snapshot.bars).toEqual(fixture.snapshot.bars)
+  expect(snapshot.latestQuotes).toEqual(fixture.snapshot.latestQuotes)
+  expect(snapshot.manifest.streaming.webull?.bars).toEqual([])
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
 })
