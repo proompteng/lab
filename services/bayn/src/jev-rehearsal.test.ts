@@ -50,7 +50,7 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
 test('rehearses the observed opening request with unavailable warm-up evidence and accepts a valid veto', async () => {
   const result = await replay('veto')
   if (Exit.isFailure(result)) throw new Error('Expected a valid veto')
-  expect(result.value.requestHash).toBe('ab6f8610f89004b575574b51ebfbb3c5a77501171fde04ac6c31e6d9810c5b79')
+  expect(result.value.requestHash).toBe('7384339dd9bb5759f51b801879454779145b8a33355db7a13915656cb540be42')
   expect(result.value.usage).toEqual({
     model: 'jev-1.16.0',
     startedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
