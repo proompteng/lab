@@ -284,7 +284,7 @@ describe('V60 PAPER exact protocol scope and same-session fill persistence', () 
           }),
         completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
       },
-      accounting: { account: () => Effect.die(new Error('unexpected account call')) },
+      accounting: { accountMany: () => Effect.die(new Error('unexpected account call')) },
       valuation: {
         hasAccountBaseline: () => Effect.succeed(true),
         value: () => Effect.succeed(valuation),

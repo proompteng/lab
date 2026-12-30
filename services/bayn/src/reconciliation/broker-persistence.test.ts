@@ -135,7 +135,7 @@ const store: ReconciliationPersistence = {
       }),
   },
   accounting: {
-    account: () => Effect.die(new Error('empty successful reconciliation must not account a fill')),
+    accountMany: () => Effect.die(new Error('empty successful reconciliation must not account a fill')),
   },
   valuation: {
     value: () => Effect.succeed(valuation),
