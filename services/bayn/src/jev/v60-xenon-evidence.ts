@@ -7,7 +7,14 @@ import { TechnicalMarketValuesSchema, TechnicalReadiness } from '../market-data/
 import { marketHistoryMinutes } from '../market-data/history'
 import { UtcInstantSchema } from '../schemas'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
-import { rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
+import {
+  effectiveXenonHoldMinutes,
+  isRollingXenonMinute,
+  maxRollingXenonMinuteExclusive,
+  rollingXenonSchedule,
+  xenonFlattenMinute,
+  xenonP2ExitMinute,
+} from '../strategy/xenon-intraday-core/policy'
 import { usdToMicros } from '../strategy/xenon-intraday-core/signals'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
@@ -65,6 +72,14 @@ const observedState = Schema.Struct({
   }),
   macro: MacroContextSchema,
   webullContext: Schema.Unknown,
+  task: Schema.Struct({
+    horizonMinutes: positive,
+  }),
+  entryEconomics: Schema.NullOr(
+    Schema.Struct({
+      maximumHoldingMinutes: positive,
+    }),
+  ),
 })
 const isObservedState = Schema.is(observedState)
 
@@ -214,13 +229,36 @@ export const matchesObservedXenonEvidence = (
       : candidate.technicalAvailability !== 'RECORDED' || technical === undefined)
   )
     return false
+  const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
+  const expectedHoldMinutes = effectiveXenonHoldMinutes({
+    tag: context.tag,
+    effectiveMinute: signalMinute,
+    totalMinutes: totalSessionMinutes,
+  })
+  const flattenMin = xenonFlattenMinute(totalSessionMinutes)
+  const rollingLimit = Math.min(
+    maxRollingXenonMinuteExclusive(totalSessionMinutes),
+    xenonP2ExitMinute(totalSessionMinutes),
+  )
+  const isP2 = context.tag.startsWith('P2_')
+  if (
+    expectedHoldMinutes <= 0 ||
+    state.task.horizonMinutes !== expectedHoldMinutes ||
+    (state.entryEconomics !== null && state.entryEconomics.maximumHoldingMinutes !== expectedHoldMinutes) ||
+    (isP2
+      ? !isRollingXenonMinute(originatingMinute, totalSessionMinutes) || signalMinute >= rollingLimit
+      : signalMinute >= flattenMin - 1 ||
+        (originatingMinute === 1 && 1 >= Math.min(150, flattenMin - 10)) ||
+        (originatingMinute === 29 && flattenMin - 29 < 45))
+  )
+    return false
   const barsByMinute = new Map<number, VisualBar>()
   for (const bar of bars) barsByMinute.set(signalMinute + 1 - bar.minuteBeforeWindowEnd, bar)
   const barContext = computeObservedMarketBarContext({
     barsByMinute,
     signalMinute,
     lookbackStartMinute: context.lookbackStartMinute,
-    totalSessionMinutes: Math.round(session.minutesSinceOpen + session.minutesUntilClose),
+    totalSessionMinutes,
     dvol10Usd: featureInputs.dvol10Usd,
   })
   if (

@@ -325,4 +325,133 @@ describe('opening F1 pair invariants', () => {
       expect(enters.filter((o) => o.tag !== 'F1_MEGA_HEDGE').map((o) => o.symbol)).toEqual([soleSemi])
     }
   })
+
+  test('observed F1 preserves pinned directional fill when all quotes are missing without emitting fresh unhedged orders', () => {
+    const allNull = Object.fromEntries(symbols.map((meta) => [meta.symbol, null]))
+    const noMegas = Object.fromEntries(megacaps.map((symbol) => [symbol, null]))
+    const etfPin = etfs[0]!
+
+    for (const direction of [1, -1] as const) {
+      const dirSide = direction === 1 ? 'LONG' : 'SHORT'
+
+      // Unpinned with all quotes null emits nothing.
+      expect(runObservedF1({ direction, quoteOverrides: allNull })).toEqual([])
+
+      // Exact #17876 xenon-observed-ranking.test.ts reproduction: pinned NVDA with all quotes masked null.
+      for (const pinnedSides of [undefined, new Map([['NVDA', dirSide]] as const)] as const) {
+        const orders = runObservedF1({
+          direction,
+          quoteOverrides: allNull,
+          pinnedSymbols: new Set(['NVDA']),
+          ...(pinnedSides === undefined ? {} : { pinnedSides }),
+        })
+        expect(orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['NVDA'])
+      }
+
+      // Pinned directional semi with liquid unpinned semis/ETFs and missing/blocked megacaps preserves only the pin.
+      const semiPinOrders = runObservedF1({
+        direction,
+        quoteOverrides: noMegas,
+        pinnedSymbols: new Set(['NVDA']),
+        pinnedSides: new Map([['NVDA', dirSide]]),
+        eligibleF1Hedge: () => false,
+      })
+      expect(semiPinOrders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['NVDA'])
+
+      // Pinned directional ETF with liquid unpinned semis/ETFs and missing megacaps preserves only the ETF pin.
+      const etfPinOrders = runObservedF1({
+        direction,
+        quoteOverrides: noMegas,
+        pinnedSymbols: new Set([etfPin]),
+        pinnedSides: new Map([[etfPin, dirSide]]),
+      })
+      expect(etfPinOrders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual([etfPin])
+    }
+  })
+
+  test('observed F1 preserves pinned hedge fill when directional legs are missing or blocked, and drops unpinned orphan hedges', () => {
+    const [megaA] = megacaps as [string]
+    const unusableDirs = Object.fromEntries([...semis, ...etfs].map((symbol) => [symbol, null]))
+
+    for (const direction of [1, -1] as const) {
+      const hedgeSide = direction === 1 ? 'SHORT' : 'LONG'
+
+      // Pinned (already filled) hedge survives even when all directional legs are missing or blocked.
+      const pinnedMissing = runObservedF1({
+        direction,
+        quoteOverrides: unusableDirs,
+        pinnedSymbols: new Set([megaA]),
+        pinnedSides: new Map([[megaA, hedgeSide]]),
+      })
+      expect(pinnedMissing.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual([megaA])
+
+      const pinnedBlocked = runObservedF1({
+        direction,
+        pinnedSymbols: new Set([megaA]),
+        pinnedSides: new Map([[megaA, hedgeSide]]),
+        eligibleCandidate: (sym) => sym === megaA,
+      })
+      expect(pinnedBlocked.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual([megaA])
+
+      // Unpinned fresh opening with all directional legs blocked emits no standalone hedge.
+      const unpinnedBlocked = runObservedF1({
+        direction,
+        eligibleCandidate: (sym, side) => side === hedgeSide && megacaps.includes(sym),
+      })
+      expect(unpinnedBlocked).toEqual([])
+    }
+  })
+
+  test('observed F1 rejects wrong-side pins when megacaps are missing', () => {
+    const [megaA] = megacaps as [string]
+    const noMegas = Object.fromEntries(megacaps.map((symbol) => [symbol, null]))
+
+    for (const direction of [1, -1] as const) {
+      const hedgeSide = direction === 1 ? 'SHORT' : 'LONG'
+      const dirSide = direction === 1 ? 'LONG' : 'SHORT'
+
+      expect(
+        runObservedF1({
+          direction,
+          quoteOverrides: noMegas,
+          pinnedSymbols: new Set(['NVDA']),
+          pinnedSides: new Map([['NVDA', hedgeSide]]),
+        }),
+      ).toEqual([])
+
+      expect(
+        runObservedF1({
+          direction,
+          quoteOverrides: noMegas,
+          pinnedSymbols: new Set([megaA]),
+          pinnedSides: new Map([[megaA, dirSide]]),
+        }),
+      ).toEqual([])
+    }
+  })
+
+  test('observed F1 rotates reentry-blocked top megacap even when eligibleF1Hedge is provided', () => {
+    const [megaA, megaB] = megacaps as [string, string]
+    for (const direction of [1, -1] as const) {
+      const hedgeSide = direction === 1 ? 'SHORT' : 'LONG'
+      const rotated = runObservedF1({
+        direction,
+        obBpsOverrides: {
+          [megaA]: -direction * 25,
+          [megaB]: -direction * 15,
+        },
+        eligibleF1Hedge: () => true,
+        eligibleCandidate: (sym, side) => !(sym === megaA && side === hedgeSide),
+      })
+      const hedge = rotated.find((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')
+      expect(hedge?.action === 'ENTER' ? hedge.symbol : null).toBe(megaB)
+
+      const allBlocked = runObservedF1({
+        direction,
+        eligibleF1Hedge: () => true,
+        eligibleCandidate: (sym, side) => !(side === hedgeSide && megacaps.includes(sym)),
+      })
+      expect(allBlocked).toEqual([])
+    }
+  })
 })

@@ -71,6 +71,7 @@ import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
   reproduceJevTradingSignalBatchEvidence,
+  reproducePreparedJevTradingSignalBatchEvidence,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
@@ -759,7 +760,11 @@ describe('V60 upstream stopped and reentry suppression', () => {
     expect(target.targetWeights[targetSym]!).toBeLessThan(0)
   })
 
-  const requestedShortPeers = async (fixture: ReturnType<typeof makeFixture>, featureFlags: BaynFeatureFlags) => {
+  const requestedShortPeers = async (
+    fixture: ReturnType<typeof makeFixture>,
+    featureFlags: BaynFeatureFlags,
+    options?: JevTradingSignalOptions,
+  ) => {
     const requestedEligibility: string[][] = []
     await Effect.runPromise(
       loadNativeEntryObservation(
@@ -777,7 +782,7 @@ describe('V60 upstream stopped and reentry suppression', () => {
           return Effect.succeed(fixture.observation.payload.equityShortEligibility!)
         },
         undefined,
-        { featureFlags },
+        { ...options, featureFlags },
       ).pipe(
         Effect.provideService(CandidateObservationStore, {
           record: () => Effect.die('unexpected write'),
@@ -788,6 +793,27 @@ describe('V60 upstream stopped and reentry suppression', () => {
     )
     return requestedEligibility.flat()
   }
+
+  test('P2 borrow preflight skips a losing short even when the replacement search expands the sector', async () => {
+    const fixture = makeFixture({ minute: 180, shortAllowed: true, decliningP2: true })
+    const [loser] = Result.getOrThrow(xenonEntryOrdersWithFeatures(fixture.owned.verified, { graceMinutes: 2 }))
+    expect(loser!.order.side).toBe('SHORT')
+    const sessionFills = makeGrossWinNetLossFills({
+      symbol: loser!.order.symbol,
+      side: 'SHORT',
+      accountId: fixture.accountId,
+      openedAt: minuteIso(120),
+      closedAt: minuteIso(179),
+    })
+    for (const featureFlags of [
+      tripleRiskFlags,
+      resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true }),
+    ]) {
+      const peers = await requestedShortPeers(fixture, featureFlags, { sessionFills })
+      expect(peers.length).toBeGreaterThan(0)
+      expect(peers).not.toContain(loser!.order.symbol)
+    }
+  })
 
   test('observed P2 preflight can replace a blocked SHORT with any eligible peer, including megacaps', async () => {
     const fixture = makeFixture({
@@ -907,6 +933,49 @@ describe('V60 upstream stopped and reentry suppression', () => {
             JSON.parse(JSON.stringify(batch.plan)),
             { featureFlags: flags, sessionFills: fills },
           ),
+        ),
+      ).toBe(true)
+    }
+  })
+
+  test('an unfinished close cannot look like a first entry, even when the final fill lands at the observation cut', async () => {
+    const fixture = makeFixture({ minute: 90, shortAllowed: false })
+    const planned = Result.getOrThrow(xenonEntryOrdersWithFeatures(fixture.owned.verified, { graceMinutes: 2 }))
+    const { symbol, side } = planned[0]!.order
+    const [open, close] = makeGrossWinNetLossFills({
+      symbol,
+      side,
+      accountId: fixture.accountId,
+      openedAt: minuteIso(20),
+      closedAt: minuteIso(90),
+    })
+    const partial = { ...close!, quantityAtoms: (99n * quantityScale).toString() }
+    const last = { ...close!, fillId: 'last', quantityAtoms: quantityScale.toString(), occurredAt: fixture.observedAt }
+    for (const sessionFills of [
+      [open!, partial],
+      [last, partial, open!],
+    ]) {
+      const batch = await runBatch(fixture, (_s, req) => Effect.succeed(makeV59Response(req)), { sessionFills })
+      expect(batch.calledSymbols).not.toContain(symbol)
+      expect(batch.calledSymbols).toContain(planned[1]!.order.symbol)
+      const admitted = batch.plan.sessionReentry
+      expect(admitted).toEqual({ sessionClosedRoundTrips: [], sessionIncompleteSymbols: [symbol] })
+      const resumed = Result.getOrThrow(reproducePreparedJevTradingSignalBatchEvidence(batch.prepared, admitted))
+      expect(resumed.preparedPlan).toBe(batch.prepared.preparedPlan)
+      expect(
+        Result.isFailure(
+          reproducePreparedJevTradingSignalBatchEvidence(batch.prepared, {
+            ...admitted,
+            sessionIncompleteSymbols: [],
+          }),
+        ),
+      ).toBe(true)
+      const target = Result.getOrThrow(decideJevEntry(batch.evidence, { sessionFills }))
+      expect(target.selectedSymbols).not.toContain(symbol)
+      expect(target.selectedSymbols).toHaveLength(1)
+      expect(
+        Result.isSuccess(
+          Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(target))),
         ),
       ).toBe(true)
     }
@@ -1051,6 +1120,22 @@ describe('V60 upstream stopped and reentry suppression', () => {
       heldQuantityAtoms: (10n * quantityScale).toString(),
       heldPriceMicros: '100200000',
       xenonFilledSymbols: [leg1.order.symbol],
+      extraOrders: [
+        {
+          ...makeOrder({
+            brokerOrderId: 'continuation-protective-stop',
+            accountId: probe.accountId,
+            symbol: leg1.order.symbol,
+            side: OrderSide.Sell,
+            orderType: OrderType.StopLimit,
+            shares: '10',
+            filledShares: '0',
+            status: OrderStatus.New,
+            observedAt: minuteIso(92, 1_000),
+          }),
+          intentId: 'c'.repeat(64),
+        },
+      ],
     })
     const contBatch = await runBatch(contFixture, (_s, req) => Effect.succeed(makeV59Response(req)), {
       featureFlags: tripleRiskFlags,

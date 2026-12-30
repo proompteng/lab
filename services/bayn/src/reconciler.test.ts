@@ -172,6 +172,8 @@ const report = (snapshot: BrokerSnapshot): ReconciliationWriteResult => {
     }),
   )
   return {
+    reentryFills: snapshot.fills,
+    equityFees: [],
     reconciliation: {
       schemaVersion: 'bayn.paper-reconciliation.v1',
       reconciliationId: hash('reconciliation'),

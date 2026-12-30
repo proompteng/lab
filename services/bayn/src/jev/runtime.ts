@@ -51,7 +51,6 @@ import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
-  usesObservedP2,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
@@ -75,12 +74,8 @@ import {
 } from './observation-query'
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
-import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
-import {
-  isXenonSessionReentryGateProtocol,
-  type SessionClosedRoundTrip,
-  type SessionReentryError,
-} from './session-reentry-policy'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { isXenonSessionReentryGateProtocol } from './session-reentry-policy'
 import {
   hasEnabledBaynFeatureFlag,
   recordedEntryFeatureFlagsToSnapshot,
@@ -341,13 +336,10 @@ export type JevEntrySessionContext = {
   readonly sessionDate: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']['manifest']['sessionDate']
 }
 
-export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
-  readonly sessionContext?: JevEntrySessionContext
-  readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
-}
+export type JevObservationEvaluationOptions = JevBatchEvaluationOptions &
+  JevTradingSignalOptions & {
+    readonly sessionContext?: JevEntrySessionContext
+  }
 
 export type JevEntryEligibilityLoader<E, R> =
   | Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>
@@ -493,25 +485,14 @@ export const loadNativeEntryObservation = <E, R>(
       const planned = canScopeXenon
         ? evaluateXenonPlanWithFullBasket(
             preflightObservation,
-            v60PreflightOptions !== undefined
-              ? v60PreflightOptions.sessionClosedRoundTrips !== undefined
-                ? {
-                    ...v60PreflightOptions,
-                    ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
-                  }
-                : {
-                    ...v60PreflightOptions,
-                    ...pickJevTradingSignalOptions(signalOptions),
-                  }
-              : {
-                  graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
-                  ...pickJevTradingSignalOptions(signalOptions),
-                  eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
-                },
+            v60PreflightOptions ?? {
+              graceMinutes: usesXenonExecutionParityV2(input.protocol) ? 2 : 0,
+              ...pickJevTradingSignalOptions(signalOptions),
+              eligibleF1Hedge: (order) => pinnedMega === undefined || order.symbol === pinnedMega,
+            },
           )
         : undefined
-      if (planned !== undefined && Result.isFailure(planned) && usesObservedP2(preflightObservation, signalOptions))
-        return yield* planned.failure
+      if (reentryGateActive && planned !== undefined && Result.isFailure(planned)) return yield* planned.failure
       if (planned !== undefined && Result.isSuccess(planned)) {
         if (
           isV60PaperXenonProtocol(input.protocol) &&
@@ -574,10 +555,15 @@ export const loadNativeEntryObservation = <E, R>(
             const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
-              if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
+              if (
+                heldSymbols?.has(symbol) === true ||
+                !isShortAllowedByCooldown(symbol) ||
+                v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === false
+              )
+                continue
               // Observed ranking can replace a blocked short across the whole eligible universe.
               if (needObservedShortPeers) {
-                if (v60PreflightOptions?.eligibleCandidate?.(symbol) === true) shortSymbolSet.add(symbol)
+                if (v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === true) shortSymbolSet.add(symbol)
                 continue
               }
               const cluster = portfolioRiskClusterForSymbol(symbol)

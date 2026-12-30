@@ -3,7 +3,7 @@ import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
-import type { Fill, Order } from '../execution/contracts'
+import type { Order } from '../execution/contracts'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -18,9 +18,13 @@ import {
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
-  rollingXenonSchedule,
+  effectiveXenonHoldMinutes,
   isRollingXenonMinute,
+  maxRollingXenonMinuteExclusive,
+  rollingXenonSchedule,
   XENON_BASE_RISK_MULTIPLIER,
+  xenonFlattenMinute,
+  xenonP2ExitMinute,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
 import { usesRollingXenon } from './protocol-features'
@@ -43,10 +47,11 @@ import {
   defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
-  resolveCausalSessionClosedRoundTrips,
-  type SessionClosedRoundTrip,
-  type SessionReentryError,
+  pickSessionReentrySourceOptions,
+  resolveCausalSessionReentry,
+  type SessionReentryHistory,
   type SessionReentryFeeModel,
+  type SessionReentrySourceOptions,
 } from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
@@ -106,7 +111,7 @@ interface XenonObservation {
         JevPortfolio['brokerState']['positions'][number],
         'symbol' | 'quantityAtoms' | 'marketPriceMicros'
       >[]
-      readonly orders?: readonly Pick<
+      readonly orders?: readonly (Pick<
         Order,
         | 'brokerOrderId'
         | 'clientOrderId'
@@ -116,7 +121,7 @@ interface XenonObservation {
         | 'side'
         | 'parentBrokerOrderId'
         | 'filledQuantityAtoms'
-      >[]
+      > & { readonly status?: Order['status'] })[]
     }
   }
   readonly xenonHistory?: XenonHistory
@@ -137,12 +142,9 @@ export const effectiveXenonRiskMultiplier = (
     ? XENON_BASE_RISK_MULTIPLIER
     : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
 
-export interface XenonSignalOptions {
+export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly featureFlags?: BaynFeatureFlags
-  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
-  readonly sessionClosedRoundTripsError?: SessionReentryError
-  readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
 }
@@ -176,19 +178,36 @@ export const originatingXenonDecisionMinute = (
 ): number | null => {
   if (!Number.isInteger(minute) || minute < 0) return null
   if (totalMinutes !== undefined && minute >= totalMinutes) return null
+  const boundV60Session = isV60PaperXenonProtocol(protocol) && totalMinutes !== undefined
+  if (boundV60Session && (!Number.isInteger(totalMinutes) || totalMinutes <= 0)) return null
+  const flattenMin = boundV60Session ? xenonFlattenMinute(totalMinutes) : undefined
+  const rollingLimit = boundV60Session
+    ? Math.min(maxRollingXenonMinuteExclusive(totalMinutes), xenonP2ExitMinute(totalMinutes))
+    : undefined
+  if (flattenMin !== undefined && minute >= flattenMin - 1) return null
   if (protocol !== undefined && usesRollingXenon(protocol)) {
     const start = minute - (minute % rollingXenonSchedule.intervalMinutes)
-    if (isRollingXenonMinute(start, totalMinutes) && minute - start <= graceMinutes) return start
+    if (
+      isRollingXenonMinute(start, totalMinutes) &&
+      minute - start <= graceMinutes &&
+      (rollingLimit === undefined || minute < rollingLimit)
+    )
+      return start
   }
   const latestP2EntryExclusive =
     totalMinutes === undefined
       ? undefined
       : totalMinutes - policy.hardFlatBeforeCloseMinutes - rollingXenonSchedule.minimumMinutesBeforeFlatten
   for (const decisionMinute of xenonDecisionMinutes) {
+    if (flattenMin !== undefined) {
+      if (decisionMinute === 1 && 1 >= Math.min(150, flattenMin - 10)) continue
+      if (decisionMinute === 29 && flattenMin - 29 < 45) continue
+    }
     if (
       decisionMinute === policy.p2MidEntryMinute &&
-      latestP2EntryExclusive !== undefined &&
-      decisionMinute >= latestP2EntryExclusive
+      (rollingLimit !== undefined
+        ? decisionMinute >= rollingLimit || minute >= rollingLimit
+        : latestP2EntryExclusive !== undefined && decisionMinute >= latestP2EntryExclusive)
     )
       continue
     if (minute >= decisionMinute && minute <= decisionMinute + graceMinutes) return decisionMinute
@@ -633,31 +652,27 @@ export const evaluateXenonPlanWithFullBasket = (
   if (Result.isFailure(window)) return Result.fail(window.failure)
   const { open, totalMinutes, minute, originatingMinute } = window.success
   const reentryCutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-  let resolvedClosedRoundTrips: readonly SessionClosedRoundTrip[] = []
+  let history: SessionReentryHistory | undefined
   if (isXenonSessionReentryGateProtocol(protocol)) {
     const accountId = portfolio?.brokerState.account.accountId
-    const resolved = resolveCausalSessionClosedRoundTrips({
+    const resolved = resolveCausalSessionReentry({
       sessionDate,
       ...(accountId === undefined ? {} : { accountId }),
       cutoffAt: reentryCutoffAt,
       cutoffMinute: minute,
       ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
-      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-      ...(options?.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-      ...(options?.sessionClosedRoundTripsError === undefined
-        ? {}
-        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+      ...(portfolio?.brokerState.orders === undefined ? {} : { brokerOrders: portfolio.brokerState.orders }),
+      ...pickSessionReentrySourceOptions(options),
     })
     if (Result.isFailure(resolved)) {
       return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
     }
-    resolvedClosedRoundTrips = resolved.success
+    history = resolved.success
   }
   const admitsReentry = (symbol: string, side: XenonOrderSide): boolean =>
+    history === undefined ||
     evaluateResolvedSessionReentryGate({
-      closedRoundTrips: resolvedClosedRoundTrips,
+      history,
       symbol,
       side,
       evaluatedAt: reentryCutoffAt,
@@ -775,7 +790,7 @@ export const evaluateXenonPlanWithFullBasket = (
   let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
   if (observedRankingEnabled && cutoffNanos !== null) {
     const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-    if (resolvedClosedRoundTrips.length > 0) {
+    if (history !== undefined) {
       eligibleCandidate = (symbol, side) => {
         if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
         return side === undefined || xenonFilledSymbols.includes(symbol) || admitsReentry(symbol, side)
@@ -1032,11 +1047,26 @@ export const evaluateXenonPlanWithFullBasket = (
     }
   }
 
-  if (!observedP2Active && resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
+  if (history !== undefined && orders.some((order) => order.action === 'ENTER')) {
     const admitsOrder = (order: XenonPlannedOrder): boolean =>
       order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
     fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
     orders = orders.filter(admitsOrder)
+  }
+
+  if (isV60PaperXenonProtocol(protocol)) {
+    const clampOrderHold = (list: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] =>
+      list.flatMap((order): readonly XenonPlannedOrder[] => {
+        if (order.action !== 'ENTER') return [order]
+        const maxHoldMinutes = effectiveXenonHoldMinutes({
+          tag: order.tag,
+          effectiveMinute: minute,
+          totalMinutes,
+        })
+        return maxHoldMinutes > 0 ? [{ ...order, maxHoldMinutes }] : []
+      })
+    fullOriginatingOrders = clampOrderHold(fullOriginatingOrders)
+    orders = clampOrderHold(orders)
   }
 
   const signalMetrics = planner.exportSignalMetrics()

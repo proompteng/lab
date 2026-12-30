@@ -6,6 +6,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, 
 import type { Statement } from 'effect/sql/Statement'
 
 import {
+  fillObservation,
   orderObservation,
   orderSourceContentHashResult,
   sourceTimestamp,
@@ -72,12 +73,16 @@ import { reportedCashMicros } from '../broker/alpaca/cash-reporting'
 import {
   BrokerRead,
   OrderStatus as AlpacaOrderStatus,
+  OrderSide as AlpacaOrderSide,
   type BrokerReadShape,
   type FeeActivity,
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-reconciler-model'
-import { persistStableSnapshot } from '../reconciliation/broker-persistence'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
+import { makeObservedEntryFixture, prepareObservedBatchRequests } from '../jev/xenon-observed.test-support'
+import { quantityScale } from '../quantity'
+import { buildReconciliationPass, persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
   readAccountingHistory,
@@ -4334,6 +4339,150 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
     expect(clean.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
     expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 0, 1, 1]])
+  })
+
+  test('V60 reentry uses precise PostgreSQL fills and late fees after a runtime restart', async () => {
+    const initialAt = '2026-09-04T13:29:00.000Z'
+    const seenAt = '2026-09-04T15:01:00.100Z'
+    const feeAt = '2026-09-04T15:02:00.500Z'
+    const opening = 100_000_000_000n
+    const execution = (
+      activityId: string,
+      symbol: string,
+      side: AlpacaOrderSide,
+      shares: bigint,
+      priceMicros: bigint,
+      transactionTime: string,
+    ) => {
+      const { snapshot } = observedBrokerSnapshotFixture(accountId, seenAt, transactionTime)
+      const order = snapshot.history.orders.rows[0]!
+      const brokerOrderId = activityId.startsWith('qqq-') && side === AlpacaOrderSide.Sell ? 'qqq-exit' : activityId
+      return Result.getOrThrow(
+        fillObservation(
+          {
+            accountId,
+            activityId,
+            brokerOrderId,
+            symbol,
+            side,
+            transactionTime,
+            quantityAtoms: String(shares * quantityScale),
+            priceAtoms: String(priceMicros * 1000n),
+          },
+          { ...order.value, symbol, side, brokerOrderId, clientOrderId: 'client-' + brokerOrderId },
+          order.evidence,
+        ),
+      )
+    }
+    const events = [
+      execution('nvda-open', 'NVDA', AlpacaOrderSide.Buy, 100n, 100_000_000n, '2026-09-04T14:58:38.999020123Z'),
+      execution('nvda-close', 'NVDA', AlpacaOrderSide.Sell, 100n, 100_010_000n, '2026-09-04T14:58:39.000000777Z'),
+      execution('smh-open', 'SMH', AlpacaOrderSide.Buy, 100n, 100_000_000n, '2026-09-04T14:59:00.000000000Z'),
+      execution('smh-close', 'SMH', AlpacaOrderSide.Sell, 100n, 99_900_000n, '2026-09-04T14:59:39.000000000Z'),
+      execution('qqq-open', 'QQQ', AlpacaOrderSide.Buy, 100n, 100_000_000n, '2026-09-04T15:00:02.001001111Z'),
+      execution('qqq-partial', 'QQQ', AlpacaOrderSide.Sell, 40n, 99_900_000n, '2026-09-04T15:00:02.001002222Z'),
+      execution('qqq-close', 'QQQ', AlpacaOrderSide.Sell, 60n, 99_900_000n, '2026-09-04T15:00:03.000000000Z'),
+    ]
+    const passAt = (at: string, cash: bigint, withFee: boolean) =>
+      runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* ReconciliationStore
+          const openingCut = at === initialAt
+          if (openingCut) yield* overnightGrant(config, initialAt)
+          if (at === seenAt) {
+            const accounting = yield* FillAccountingStore
+            for (const event of events) yield* accounting.account(event)
+          }
+          const sourceEventId = 'reentry-' + at
+          const account = {
+            ...flatAccountEvent().account,
+            observedAt: at,
+            cashMicros: String(cash),
+            equityMicros: String(cash),
+            buyingPowerMicros: String(cash * 4n),
+          }
+          const fee = {
+            value: { accountId, activityId: 'session-fee', date: '2026-09-04', netAmountMicros: '-2000000' },
+            evidence: { requestId: 'fees', contentHash: hash('fees'), status: 200, observedAt: at },
+          }
+          const cut = yield* store.reconcile(
+            accountId,
+            retainBrokerCut(
+              {
+                ...flatAccountEvent(),
+                sourceEventId,
+                account,
+                observedAt: at,
+                occurredAt: at,
+                contentHash: Result.getOrThrow(canonicalHashV1Result({ sourceEventId, account })),
+              },
+              {
+                accountId,
+                sourceHash: hash(sourceEventId),
+                observedAt: at,
+                positions: [],
+              },
+              {
+                fills: openingCut ? [] : events.map(({ fill }) => fill).reverse(),
+                fees: withFee ? [fee] : [],
+              },
+            ).pipe(Effect.map((snapshot) => ({ ...snapshot, ledgerPostingRequired: at === seenAt }))),
+          )
+          expect(cut.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+          expect(cut.persisted.metrics.accountingExact).toBe(true)
+          return buildReconciliationPass(cut, [])
+        }),
+      )
+
+    await passAt(initialAt, opening, false)
+    const reconciled = await passAt(seenAt, opening - 19_000_000n, false)
+    expect(reconciled.sessionClosedRoundTripsError).toBeUndefined()
+    expect(reconciled.sessionClosedRoundTrips?.map(({ symbol, closedAt }) => [symbol, closedAt])).toEqual([
+      ['NVDA', events[1]!.sourceTimestamp],
+      ['QQQ', events[6]!.sourceTimestamp],
+      ['SMH', events[3]!.sourceTimestamp],
+    ])
+    const returns: Readonly<Record<string, number>> = { SMH: 140, NVDA: 115, INTC: 70, QQQ: 45 }
+    const featureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true })
+    const market = { shortAllowed: false, retFor: (symbol: string) => returns[symbol] ?? 10 }
+    const requests = (pass: typeof reconciled, minute: number) => {
+      const fixture = makeObservedEntryFixture({ ...market, minute, brokerState: pass.brokerState })
+      return prepareObservedBatchRequests(fixture, { ...pass, featureFlags })
+    }
+    // At 15:01:01Z both leaders would be requested, 82s after SMH and 58s after QQQ closed.
+    const baseline = prepareObservedBatchRequests(makeObservedEntryFixture({ ...market, minute: 90 }), { featureFlags })
+    expect(baseline.requestedSymbols).toContain('SMH')
+    expect(baseline.requestedSymbols).toContain('QQQ')
+    const original = requests(reconciled, 90)
+    expect(original.requestedSymbols).toContain('NVDA')
+    expect(original.requestedSymbols).not.toContain('QQQ')
+    expect(original.requestedSymbols).not.toContain('SMH')
+
+    const withFee = await passAt(feeAt, opening - 21_000_000n, true)
+    const updated = requests(withFee, 91)
+    expect(updated.requestedSymbols).toContain('INTC')
+    expect(updated.requestedSymbols).not.toContain('QQQ')
+    expect(updated.requestedSymbols).not.toContain('SMH')
+    expect(updated.plan.sessionReentry?.sessionIncompleteSymbols).toEqual(['NVDA'])
+    expect(updated.requestedSymbols).not.toContain('NVDA')
+
+    await runtime.dispose()
+    runtime = makeRuntime(config, journalControl)
+    const cold = await passAt('2026-09-04T15:02:00.800Z', opening - 21_000_000n, true)
+    expect(cold.sessionFills).toEqual(withFee.sessionFills)
+    expect(cold.sessionFills?.map(({ availableAt }) => availableAt)).toEqual(events.map(() => seenAt))
+    expect(cold.sessionEquityFees?.map(({ availableAt }) => availableAt)).toEqual([feeAt])
+    expect(cold.sessionFills?.every((fill) => fill.feeMicros === '0')).toBe(true)
+    expect(cold.sessionClosedRoundTrips).toEqual(withFee.sessionClosedRoundTrips)
+    expect(requests(cold, 91).requestedSymbols).toEqual(updated.requestedSymbols)
+
+    const beforeRollover = await passAt('2026-09-05T03:59:59.999Z', opening - 21_000_000n, true)
+    expect(beforeRollover.sessionClosedRoundTrips).toEqual(cold.sessionClosedRoundTrips)
+    const next = await passAt('2026-09-05T04:00:00.000Z', opening - 21_000_000n, true)
+    expect(next.sessionClosedRoundTripsError).toBeUndefined()
+    expect(next.sessionClosedRoundTrips).toBeUndefined()
+    expect(next.sessionIncompleteSymbols).toBeUndefined()
+    expect(next.sessionFills).toEqual([])
   })
 
   test('reconciles 3x margin equity basket with signed negative cash, delayed regulatory fee, and full 3-leg close-out', async () => {

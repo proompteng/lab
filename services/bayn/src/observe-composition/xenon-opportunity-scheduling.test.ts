@@ -15,9 +15,10 @@ import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pa
 import { discoverAutonomousCyclePass } from '../cycle/runner/program'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
-import { Authority } from '../execution/contracts'
+import { Authority, OrderSide } from '../execution/contracts'
 import { executionControllerSuccessorSchedule } from '../execution/controller'
 import { ExecutionControllerOutcome } from '../execution/controller-status'
+import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result } from '../hash'
@@ -695,16 +696,29 @@ describe('V60 Xenon abstention next-checkpoint arithmetic and early-close safe n
       perSymbol(() => 1_000),
     )
     const { snapshot } = streamingFixtureFromRaw(raw, query)
-    const baseFacts = reconciliationResultAt(
-      decidedAt,
-      0,
-      0,
-      options.coHeld ? [heldPosition({ symbol: 'MSFT', quantityAtoms: '1000000000', observedAt: decidedAt })] : [],
-      [],
-      Authority.Execution,
-    )
+    const coHeld = options.coHeld
+      ? heldPosition({ symbol: 'MSFT', quantityAtoms: '1000000000', observedAt: decidedAt })
+      : undefined
+    const baseFacts = reconciliationResultAt(decidedAt, 0, 0, coHeld ? [coHeld] : [], [], Authority.Execution)
     const factsResult = {
       ...baseFacts,
+      sessionFills: coHeld
+        ? [
+            {
+              schemaVersion: legacyFillSchemaVersion,
+              accountId: coHeld.accountId,
+              fillId: 'co-held-msft-fill',
+              brokerOrderId: 'co-held-msft-order',
+              clientOrderId: 'co-held-msft-client',
+              symbol: coHeld.symbol,
+              side: OrderSide.Buy,
+              quantityAtoms: coHeld.quantityAtoms,
+              priceAtoms: '100000000000',
+              feeMicros: '0',
+              occurredAt: utcInstantFromEpochMillis(openMs + 30_000),
+            },
+          ]
+        : [],
       riskContext: { ...baseFacts.riskContext, tradingDate: isoDate(options.date) },
     }
     const portfolio = Result.getOrThrow(

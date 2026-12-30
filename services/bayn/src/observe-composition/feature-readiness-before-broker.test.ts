@@ -821,6 +821,8 @@ const makeControlledV44Harness = (options: {
         contentHash: Result.getOrThrow(canonicalHashV1Result({ ...material, reconciliationId })),
       }
       return {
+        reentryFills: [],
+        equityFees: [],
         reconciliation,
         metrics: {
           brokerPollAgeMs: 0,

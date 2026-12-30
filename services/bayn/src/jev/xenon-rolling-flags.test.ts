@@ -237,6 +237,8 @@ describe('V60 PAPER exact protocol scope and same-session fill persistence', () 
       asOf: observedAt,
     }
     const writeResult = (bound: BrokerSnapshot): ReconciliationWriteResult => ({
+      equityFees: [],
+      reentryFills: bound.fills,
       reconciliation: {
         schemaVersion: 'bayn.paper-reconciliation.v1',
         reconciliationId: Result.getOrThrow(canonicalHashV1Result('reconciliation-rolling-flags')),
