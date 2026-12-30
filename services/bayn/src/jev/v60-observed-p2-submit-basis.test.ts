@@ -220,9 +220,9 @@ const makeBasisTestFixture = (options: BasisTestFixtureOptions = {}) => {
     const symEnd = ov?.endClose ?? endClose
     const span = Math.max(1, origin - (origin - 30))
     const frac = barMinute <= origin - 30 ? 0 : Math.min(1, Math.max(0, (barMinute - (origin - 30)) / span))
-    const close = Number((symStart + (symEnd - symStart) * frac).toFixed(4))
-    const high = Number((close + 0.05).toFixed(4))
-    const low = Number((close - 0.05).toFixed(4))
+    const close = symStart + (symEnd - symStart) * frac
+    const high = close + 0.05
+    const low = close - 0.05
     return { ...bar, open: close, close, high, low, vwap: close, volume: 50_000 }
   })
   const rawQuotes = raw.quotes.map((quote) => {

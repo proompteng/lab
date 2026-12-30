@@ -389,15 +389,13 @@ describe('V60 P2 sizing and reservation correctness', () => {
 
     const docBatch = await buildBatchResultForFixture(thinFix, TRIPLE_RISK_FLAGS)
     const docTarget = Result.getOrThrow(decideJevEntry(docBatch.evidence, { featureFlags: TRIPLE_RISK_FLAGS }))
+    const docPricingAt = new Date(Date.parse(docBatch.decidedAt) + 10).toISOString()
     const docCompiled = Result.getOrThrow(
       compileJevEntry(
         docTarget,
         thinFix.snapshot,
-        thinFix.makePricingSnapshot(
-          docTarget.selectedSymbols,
-          new Date(Date.parse(docBatch.decidedAt) + 10).toISOString(),
-        ),
-        { featureFlags: TRIPLE_RISK_FLAGS },
+        thinFix.makePricingSnapshot(docTarget.selectedSymbols, docPricingAt),
+        { featureFlags: TRIPLE_RISK_FLAGS, basisSnapshot: thinFix.makeBasisSnapshot(docPricingAt) },
       ),
     )
     const doc = await buildAndDecodeExecutionDoc(thinFix, docCompiled)
@@ -684,15 +682,13 @@ describe('V60 P2 sizing and reservation correctness', () => {
         JSON.stringify(Result.getOrThrow(decideJevEntry(docBatch.evidence, { featureFlags: TRIPLE_RISK_FLAGS }))),
       ),
     )
+    const docPricingAt = new Date(Date.parse(docBatch.decidedAt) + 10).toISOString()
     const docCompiled = Result.getOrThrow(
       compileJevEntry(
         coldTarget,
         docFix.snapshot,
-        docFix.makePricingSnapshot(
-          coldTarget.selectedSymbols,
-          new Date(Date.parse(docBatch.decidedAt) + 10).toISOString(),
-        ),
-        { featureFlags: TRIPLE_RISK_FLAGS },
+        docFix.makePricingSnapshot(coldTarget.selectedSymbols, docPricingAt),
+        { featureFlags: TRIPLE_RISK_FLAGS, basisSnapshot: docFix.makeBasisSnapshot(docPricingAt) },
       ),
     )
     const doc = await buildAndDecodeExecutionDoc(docFix, docCompiled)

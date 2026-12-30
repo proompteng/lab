@@ -18,7 +18,7 @@ import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } f
 import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
-import { compileJevEntry, jevPricingQuery } from './runtime'
+import { compileJevEntry, jevObservedP2BasisQuery, jevPricingQuery } from './runtime'
 import type { SessionClosedRoundTrip } from './session-reentry-policy'
 import { prepareJevTradingSignalBatch, resolveXenonV59LiveSignalOptions, type JevTradingSignalOptions } from './trading-signals'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
@@ -275,6 +275,28 @@ const makeRiskJoinFixture = (options: RiskJoinFixtureOptions = {}) => {
     return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
   }
 
+  const makeBasisSnapshot = (pricingAt: string) => {
+    const basisQuery = Result.getOrThrow(jevObservedP2BasisQuery(draft, protocol, calendar, pricingAt))
+    const endMs = Date.parse(basisQuery.rangeEndAt)
+    const basisSymbols = basisQuery.symbols ?? basisQuery.universe
+    const quotes = basisSymbols.map((symbol) => {
+      const q = snapshot.latestQuotes[symbol]!
+      const eventAt = new Date(endMs).toISOString()
+      return { ...q, eventAt, ingestedAt: eventAt }
+    })
+    let tradeOffset = 1
+    const trades = basisSymbols.flatMap((symbol) => {
+      const t = snapshot.trades.find((entry) => entry.symbol === symbol)!
+      const px = Number(endCloseFor(symbol).toFixed(2))
+      const print = (relativeMs: number) => {
+        const eventAt = new Date(endMs + relativeMs).toISOString()
+        return { ...t, sourceOffset: String(tradeOffset++), eventAt, ingestedAt: eventAt, price: px }
+      }
+      return [print(-2_000), print(100)]
+    })
+    return streamingFixtureFromRaw({ bars: [], quotes, trades }, basisQuery).snapshot
+  }
+
   return {
     minute,
     snapshot,
@@ -289,6 +311,7 @@ const makeRiskJoinFixture = (options: RiskJoinFixtureOptions = {}) => {
     sessionDate,
     protectionGroups: holdings.protectionGroups,
     makePricingSnapshot,
+    makeBasisSnapshot,
   }
 }
 
@@ -341,7 +364,10 @@ const runPipeline = async (
     return { batch, target, compiled: undefined, doc: undefined }
   }
   const pricing = fixture.makePricingSnapshot(target.selectedSymbols, target.decidedAt)
-  const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, signalOptions))
+  const basisSnapshot = fixture.makeBasisSnapshot(target.decidedAt)
+  const compiled = Result.getOrThrow(
+    compileJevEntry(target, fixture.snapshot, pricing, { ...signalOptions, basisSnapshot }),
+  )
   const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
   return { batch, target, compiled, doc }
 }

@@ -14,7 +14,6 @@ import {
   computeObservedAtr10Bps,
   evaluateObservedP2LegEconomics,
   observedP2ContinuationRejection,
-  selectObservedP2Candidates,
   type ObservedP2LegEconomicsRejectionKind,
   type XenonObservedQuote,
 } from '../strategy/xenon-intraday-core/observed-ranking'
@@ -24,12 +23,18 @@ import {
   rollingXenonSchedule,
 } from '../strategy/xenon-intraday-core/policy'
 import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
-import { resolveXenonV59LiveSignalOptions } from './trading-signals'
+import { usableEntryBatchInferences } from './batch'
+import { entryCapacity } from './entry-capacity'
+import { indexedXenonPeers, resolveXenonV59LiveSignalOptions } from './trading-signals'
+import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { selectFundedXenonBasket } from './xenon-basket'
 import { XenonHistorySchema } from './xenon-history'
 import {
+  evaluateXenonPlanWithFullBasket,
   extractObservedQuote,
   extractObservedWindowStats,
   indexXenonBarsBySymbol,
+  manifestIexSource,
   parseUtcNanos,
   xenonCandidateSymbols,
   xenonDecisionWindow,
@@ -52,6 +57,7 @@ export type ObservedP2SubmitBasisRejectionKind =
   | 'ELIGIBILITY_ERROR'
   | 'BENCHMARK_SIDE_OVERTURNED'
   | 'BASKET_MEMBERSHIP_LOST'
+  | 'FUNDED_SELECTION_LOST'
 
 export type ObservedP2SubmitBasisOutcome =
   | { readonly admitted: true }
@@ -115,20 +121,6 @@ const latestQuoteMatchesRecords = (snapshot: StrategyMarketSnapshot, symbol: str
   if (cached === undefined) return fromRecords === undefined
   if (fromRecords === undefined) return false
   return sameQuoteRecord(cached, fromRecords)
-}
-
-const computeDvol10 = (values: readonly number[]): number => {
-  const finite: number[] = []
-  for (const value of values) {
-    if (Number.isFinite(value)) finite.push(value)
-  }
-  if (finite.length === 0) return 0
-  finite.sort((a, b) => a - b)
-  const mid = Math.floor(finite.length / 2)
-  const hi = finite[mid]
-  if (hi === undefined) return 0
-  const med = finite.length % 2 === 1 ? hi : 0.5 * ((finite[mid - 1] ?? hi) + hi)
-  return Number.isFinite(med) && med > 0 ? med : 0
 }
 
 export const evaluateObservedP2SubmitBasis = (input: {
@@ -311,7 +303,14 @@ export const evaluateObservedP2SubmitBasis = (input: {
   }
 
   // 5. Frozen originating bars and volatility history across all candidates.
-  const indexedBars = indexXenonBarsBySymbol(decisionSnapshot.bars, open, openNanos, minute, decisionCutoffNanos)
+  const indexedBars = indexXenonBarsBySymbol(
+    decisionSnapshot.bars,
+    open,
+    openNanos,
+    minute,
+    decisionCutoffNanos,
+    manifestIexSource(decisionManifest),
+  )
   if (Result.isFailure(indexedBars)) {
     return fail('contract', 'DUPLICATE_ORIGINATING_BAR', indexedBars.failure.message)
   }
@@ -342,10 +341,8 @@ export const evaluateObservedP2SubmitBasis = (input: {
     return fail('contract', 'MISSING_VOLATILITY', `Xenon target ${symbol} lacks valid volatility history`)
   }
   const atr: number[] = []
-  const dvol: number[] = []
   for (const meta of xenonCandidateSymbols) {
     const ranges: number[] = []
-    const dvols: number[] = []
     for (const day of xenonHistory) {
       if (day.sessionDate >= decisionManifest.sessionDate) {
         return fail('contract', 'MISSING_VOLATILITY', `Xenon target ${symbol} has non-causal volatility history`)
@@ -355,11 +352,9 @@ export const evaluateObservedP2SubmitBasis = (input: {
         return fail('contract', 'MISSING_VOLATILITY', `Xenon history missing for ${meta.symbol}`)
       }
       ranges.push(stats.rangeBps)
-      dvols.push(stats.volume * stats.close)
     }
     const atrValue = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
     atr.push(atrValue ?? Number.NaN)
-    dvol.push(computeDvol10(dvols.slice(-policy.dvolLookbackSessions)))
   }
   const targetIndex = xenonCandidateSymbols.findIndex((meta) => meta.symbol === symbol)
   const targetAtrBps = targetIndex >= 0 ? atr[targetIndex] : undefined
@@ -412,7 +407,8 @@ export const evaluateObservedP2SubmitBasis = (input: {
     }
   }
 
-  // 7c. Run exact same eligibility + selector across the full submit-time candidate universe.
+  // 7c. Re-run the single integrated decision pipeline (eligibility -> planner -> funded selection)
+  // across the full submit-time candidate universe using frozen bars, peer correlations, and existing Jev answers.
   const baseSubmitView: StrategyMarketSnapshot = {
     bars: decisionSnapshot.bars,
     quotes: basisSnapshot.quotes,
@@ -437,72 +433,114 @@ export const evaluateObservedP2SubmitBasis = (input: {
 
   const observation = decision.evidence.observation
   const sessionReentry = decision.evidence.batchPlan.sessionReentry
-  const signalOptions = resolveXenonV59LiveSignalOptions(
-    {
-      protocol,
-      snapshot: submitViewSnapshot,
-      portfolio: observation.portfolio,
-      ...(observation.equityShortEligibility === undefined
-        ? {}
-        : { equityShortEligibility: observation.equityShortEligibility }),
-      ...(observation.xenonHistory === undefined ? {} : { xenonHistory: observation.xenonHistory }),
-      ...(observation.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: observation.xenonFilledSymbols }),
-    },
-    undefined,
-    {
-      ...(featureFlags === undefined ? {} : { featureFlags }),
-      ...(sessionReentry === undefined ? {} : sessionReentry),
-    },
-    'verified',
-  )
+  const submitObservation = {
+    protocol,
+    snapshot: submitViewSnapshot,
+    portfolio: observation.portfolio,
+    ...(observation.equityShortEligibility === undefined
+      ? {}
+      : { equityShortEligibility: observation.equityShortEligibility }),
+    ...(observation.xenonHistory === undefined ? {} : { xenonHistory: observation.xenonHistory }),
+    ...(observation.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: observation.xenonFilledSymbols }),
+  }
+  const capacity = entryCapacity(submitObservation, featureFlags === undefined ? undefined : { featureFlags })
+  if (capacity === null || capacity.equityMicros <= 0n) {
+    return fail(
+      'ineligible',
+      'FUNDED_SELECTION_LOST',
+      `Xenon target ${symbol} no longer has funded entry capacity at submit`,
+    )
+  }
+  const tradingSignalOptions = {
+    ...(featureFlags === undefined ? {} : { featureFlags }),
+    ...(sessionReentry === undefined ? {} : sessionReentry),
+  }
+  const signalOptions = resolveXenonV59LiveSignalOptions(submitObservation, undefined, tradingSignalOptions, 'verified')
   if (Result.isFailure(signalOptions)) {
     return fail('contract', 'ELIGIBILITY_ERROR', signalOptions.failure.message)
   }
-
-  const rows = xenonCandidateSymbols.map((meta) => bySymbol.get(meta.symbol))
-  const valM = rows.map((row) => row?.has(originatingMinute) === true)
-  const val150 = rows.map((row) => row?.has(lookbackStartMinute) === true)
-  const cm = rows.map((row) => row?.get(originatingMinute)?.close ?? Number.NaN)
-  const c150 = rows.map((row) => row?.get(lookbackStartMinute)?.close ?? Number.NaN)
-  const windowStats = rows.map((row) =>
-    row === undefined ? null : extractObservedWindowStats(row, lookbackStartMinute, originatingMinute),
-  )
-  const pinnedSymbols =
-    observation.xenonFilledSymbols !== undefined && observation.xenonFilledSymbols.length > 0
-      ? new Set(observation.xenonFilledSymbols)
-      : undefined
-
-  const selection = selectObservedP2Candidates({
-    policy,
-    symbols: xenonCandidateSymbols,
-    cm,
-    c150,
-    valM,
-    val150,
-    atr,
-    dvol,
-    observed: { quotes: submitQuotes, windowStats },
-    ...(signalOptions.success.eligibleCandidate === undefined
+  const submitSignalOptions = {
+    ...signalOptions.success,
+    ...(signalOptions.success.peerIndexFor === undefined
       ? {}
-      : { eligibleCandidate: signalOptions.success.eligibleCandidate }),
-    ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
-  })
+      : {
+          peerIndexFor: (signalLookbackStartMinute: number) =>
+            indexedXenonPeers(decisionSnapshot, { signalLookbackStartMinute, signalMinute: minute }),
+        }),
+  }
+  const submitPlan = evaluateXenonPlanWithFullBasket(submitObservation, submitSignalOptions)
+  if (Result.isFailure(submitPlan)) {
+    return fail('contract', 'ELIGIBILITY_ERROR', submitPlan.failure.message)
+  }
 
   const expectedSide: 1 | -1 = side === 'SHORT' ? -1 : 1
-  if (selection.side !== expectedSide) {
+  const observedSide = submitPlan.success.observedP2Side ?? null
+  if (observedSide !== expectedSide) {
     return fail(
       'ineligible',
       'BENCHMARK_SIDE_OVERTURNED',
-      `Xenon target ${symbol} benchmark side overturned at submit (expected ${side}, observed ${selection.side === null ? 'NONE' : selection.side > 0 ? 'LONG' : 'SHORT'})`,
+      `Xenon target ${symbol} benchmark side overturned at submit (expected ${side}, observed ${observedSide === null ? 'NONE' : observedSide > 0 ? 'LONG' : 'SHORT'})`,
     )
   }
-  const targetMeta = xenonCandidateSymbols[targetIndex]!
-  const basketLegs = targetMeta.cluster === 'BROAD_INDEX' ? selection.etfLegs : selection.coreLegs
-  if (!basketLegs.some((leg) => leg.sym === symbol)) {
+  const stillPlanned =
+    submitPlan.success.orders.some(
+      (order) => order.action === 'ENTER' && order.symbol === symbol && order.side === side,
+    ) && submitPlan.success.featureContexts.some((ctx) => ctx.order.symbol === symbol && ctx.order.side === side)
+  if (!stillPlanned) {
     return fail(
       'ineligible',
       'BASKET_MEMBERSHIP_LOST',
       `Xenon target ${symbol} no longer belongs to the priced observed P2 basket at submit`,
+    )
+  }
+  const inferences = usableEntryBatchInferences(
+    decision.evidence.batchPlan,
+    decision.evidence.batchResult,
+    Date.parse(decision.evidence.decidedAt),
+    decision.evidence.batchPlan.schemaVersion,
+  )
+  if (Result.isFailure(inferences)) {
+    const err = inferences.failure
+    return fail('contract', 'ELIGIBILITY_ERROR', 'message' in err ? err.message : err._tag)
+  }
+  const inferenceBySymbol = new Map(inferences.success.map((entry) => [entry.symbol, entry.inference]))
+  const funded = selectFundedXenonBasket(
+    submitObservation,
+    capacity,
+    submitPlan.success,
+    (candidateSymbol) => {
+      const inf = inferenceBySymbol.get(candidateSymbol)
+      if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
+        return undefined
+      }
+      return {
+        request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+        rawResponse: inf.jev.inference.response,
+      }
+    },
+    {
+      ...(featureFlags === undefined ? {} : { featureFlags }),
+      peerSnapshot: decisionSnapshot,
+    },
+  )
+  if (Result.isFailure(funded)) {
+    const err = funded.failure
+    return fail('contract', 'ELIGIBILITY_ERROR', 'message' in err ? err.message : err._tag)
+  }
+  const winningLeg = funded.success.selected[0]
+  if (winningLeg === undefined || winningLeg.symbol !== symbol) {
+    return fail(
+      'ineligible',
+      'FUNDED_SELECTION_LOST',
+      `Xenon target ${symbol} is no longer the funded observed P2 selection at submit`,
+    )
+  }
+  const winningSide: XenonOrderSide = 'minimumEntryPriceMicros' in winningLeg.exitPlan.levels ? 'SHORT' : 'LONG'
+  if (winningSide !== side) {
+    return fail(
+      'ineligible',
+      'FUNDED_SELECTION_LOST',
+      `Xenon target ${symbol} funded selection side changed at submit`,
     )
   }
   return { admitted: true }

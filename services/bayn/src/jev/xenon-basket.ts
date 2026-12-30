@@ -1,4 +1,5 @@
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { quantityScale } from '../quantity'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
@@ -120,6 +121,7 @@ export const selectFundedXenonBasket = (
   options?: {
     readonly plannedF1DirNotionalMicros?: bigint
     readonly featureFlags?: BaynFeatureFlags
+    readonly peerSnapshot?: StrategyMarketSnapshot
   },
 ) =>
   Result.gen(function* () {
@@ -817,7 +819,7 @@ export const selectFundedXenonBasket = (
               choices,
               held: heldDirectionBySymbol,
               policy: capacity.portfolioRiskPolicy,
-              peers: indexedXenonPeers(observation.snapshot, window),
+              peers: indexedXenonPeers(options?.peerSnapshot ?? observation.snapshot, window),
               originatingMinute: window.originatingMinute,
               observedQuality,
             })

@@ -806,28 +806,6 @@ export const compileObserveStrategyDecision = <R>(
           'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
         readiness: DecisionReadinessReason.InferenceExpired,
       })
-    const compiled = yield* Effect.fromResult(
-      compileJevEntry(decision, snapshot, pricingSnapshot, {
-        featureFlags,
-        ...(basisSnapshot === undefined ? {} : { basisSnapshot }),
-      }),
-    )
-    if (pricingQuery !== undefined) {
-      const evaluatedAtMs = Date.parse(evaluatedAt)
-      for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
-        const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - evaluatedAtMs
-        const requiredHeadroomMs =
-          entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
-            ? 1
-            : MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
-        if (remainingQuoteTtlMs < requiredHeadroomMs) {
-          return yield* new JevAwaitingEvidence({
-            message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${requiredHeadroomMs}ms)`,
-            readiness: DecisionReadinessReason.SnapshotStale,
-          })
-        }
-      }
-    }
     const maxShortEligibilityAgeMs = Math.min(15_000, input.policy.maxBrokerStateAgeMs, input.policy.maxMarketDataAgeMs)
     const shortEligibilityBySymbol = protectedEntryShortEligibility(decision)
     const selectedShortSymbols = decision.selectedSymbols.filter((symbol) => {
@@ -848,6 +826,28 @@ export const compileObserveStrategyDecision = <R>(
           message: `Jev short target ${symbol} eligibility expired before execution pricing completed`,
           readiness: DecisionReadinessReason.InferenceExpired,
         })
+      }
+    }
+    const compiled = yield* Effect.fromResult(
+      compileJevEntry(decision, snapshot, pricingSnapshot, {
+        featureFlags,
+        ...(basisSnapshot === undefined ? {} : { basisSnapshot }),
+      }),
+    )
+    if (pricingQuery !== undefined) {
+      const evaluatedAtMs = Date.parse(evaluatedAt)
+      for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
+        const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - evaluatedAtMs
+        const requiredHeadroomMs =
+          entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
+            ? 1
+            : MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
+        if (remainingQuoteTtlMs < requiredHeadroomMs) {
+          return yield* new JevAwaitingEvidence({
+            message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${requiredHeadroomMs}ms)`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          })
+        }
       }
     }
     let finalEvaluatedAt = evaluatedAt

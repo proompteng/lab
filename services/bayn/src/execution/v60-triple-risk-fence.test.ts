@@ -1423,12 +1423,11 @@ describe('v60 triple-risk final broker submit fence', () => {
           })
           const batch = await buildBatchResultForFixture(fixture, flags)
           const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags }))
-          const pricing = fixture.makePricingSnapshot(
-            target.selectedSymbols,
-            new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
-          )
+          const pricingAt = new Date(Date.parse(batch.decidedAt) + 10).toISOString()
+          const pricing = fixture.makePricingSnapshot(target.selectedSymbols, pricingAt)
+          const basisSnapshot = fixture.makeBasisSnapshot(pricingAt)
           const compiled = Result.getOrThrow(
-            compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: flags }),
+            compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: flags, basisSnapshot }),
           )
           const doc = await buildAndDecodeExecutionDoc(fixture, compiled, '100080975000', afterLoss.lastEquityMicros)
           expect(doc.dispatchable).toBe(true)

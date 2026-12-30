@@ -646,6 +646,7 @@ export const evaluateXenonPlanWithFullBasket = (
   {
     readonly orders: readonly XenonPlannedOrder[]
     readonly observedP2ShortPeers?: readonly string[]
+    readonly observedP2Side?: 1 | -1 | null
     readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
     readonly rqBps: number | null
@@ -1206,6 +1207,7 @@ export const evaluateXenonPlanWithFullBasket = (
     fullOriginatingOrders,
     featureContexts,
     ...(observedP2Active ? { observedP2ShortPeers: observedP2?.shortEligibilitySymbols ?? [] } : {}),
+    ...(observedP2Active ? { observedP2Side: observedP2?.side ?? null } : {}),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })

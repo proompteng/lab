@@ -78,7 +78,7 @@ import {
   v60EquityPolicyHash,
   type JevProtocol,
 } from '../../jev/protocol'
-import { jevPricingQuery, loadNativeEntryObservation } from '../../jev/runtime'
+import { jevObservedP2BasisQuery, jevPricingQuery, loadNativeEntryObservation } from '../../jev/runtime'
 import { makeV59Response, v59SessionFixture } from '../../jev/v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest, V59XenonJevResponse } from '../../jev/v59-xenon-jev-questions'
 import { committedTripleRisk } from '../../jev/xenon-capital'
@@ -402,6 +402,45 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
   }
 
+  const makeBasisSnapshot = (
+    pricingAt: string,
+    quoteOverride?: {
+      readonly bidPrice: number
+      readonly askPrice: number
+      readonly bidSize: number
+      readonly askSize: number
+    },
+  ) => {
+    const basisQuery = Result.getOrThrow(jevObservedP2BasisQuery(draft, protocol, calendar, pricingAt))
+    const endMs = Date.parse(basisQuery.rangeEndAt)
+    const basisSymbols = basisQuery.symbols ?? basisQuery.universe
+    const quotes = basisSymbols.map((symbol) => {
+      const quote = snapshot.latestQuotes[symbol]!
+      const mid = finalCloseFor(symbol)
+      const eventAt = new Date(endMs).toISOString()
+      return {
+        ...quote,
+        eventAt,
+        ingestedAt: eventAt,
+        bidPrice: quoteOverride?.bidPrice ?? Number((mid - 0.01).toFixed(4)),
+        askPrice: quoteOverride?.askPrice ?? Number((mid + 0.01).toFixed(4)),
+        bidSize: quoteOverride?.bidSize ?? 5_000,
+        askSize: quoteOverride?.askSize ?? 5_000,
+      }
+    })
+    let tradeOffset = 1
+    const trades = basisSymbols.flatMap((symbol) => {
+      const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
+      const mid = finalCloseFor(symbol)
+      const print = (relativeMs: number, price: number) => {
+        const eventAt = new Date(endMs + relativeMs).toISOString()
+        return { ...trade, sourceOffset: String(tradeOffset++), eventAt, ingestedAt: eventAt, price }
+      }
+      return [print(-2_000, mid), print(100, mid)]
+    })
+    return streamingFixtureFromRaw({ bars: [], quotes, trades }, basisQuery).snapshot
+  }
+
   const makeReconciliation = (at: string): ReconciliationPassResult => {
     const updatedBrokerStateBase = {
       ...brokerState,
@@ -473,6 +512,7 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     cycle,
     strategy,
     makePricingSnapshot,
+    makeBasisSnapshot,
     makeReconciliation,
   }
 }
@@ -699,26 +739,27 @@ const runShortPipeline = async (input: {
     intradayMarketData: {
       check: Effect.void,
       loadSnapshot: (query: IntradaySnapshotQuery) =>
-        Clock.currentTimeMillis.pipe(
-          Effect.map((nowMs) => {
-            if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
-              input.onPricingSnapshot?.()
-              return fixture.makePricingSnapshot(
-                query.symbols ?? query.universe,
-                new Date(nowMs).toISOString(),
-                input.pricingQuoteOverride,
-              )
-            }
-            snapshotLoadCount += 1
-            if (snapshotLoadCount === 1 && input.overrideInitialSnapshot !== undefined) {
-              return input.overrideInitialSnapshot
-            }
-            if (snapshotLoadCount >= 2 && input.overrideReloadedSnapshot !== undefined) {
-              return input.overrideReloadedSnapshot
-            }
-            return fixture.snapshot
-          }),
-        ),
+        Effect.sync(() => {
+          if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
+            input.onPricingSnapshot?.()
+            return fixture.makePricingSnapshot(
+              query.symbols ?? query.universe,
+              query.observedAt,
+              input.pricingQuoteOverride,
+            )
+          }
+          if (query.purpose === IntradaySnapshotPurpose.EntryBasis) {
+            return fixture.makeBasisSnapshot(query.observedAt, input.pricingQuoteOverride)
+          }
+          snapshotLoadCount += 1
+          if (snapshotLoadCount === 1 && input.overrideInitialSnapshot !== undefined) {
+            return input.overrideInitialSnapshot
+          }
+          if (snapshotLoadCount >= 2 && input.overrideReloadedSnapshot !== undefined) {
+            return input.overrideReloadedSnapshot
+          }
+          return fixture.snapshot
+        }),
       verifyReference: () => Effect.die('unused'),
     },
   }

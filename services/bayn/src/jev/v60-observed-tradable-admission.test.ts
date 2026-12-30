@@ -24,7 +24,7 @@ import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } f
 import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
-import { compileJevEntry, jevPricingQuery } from './runtime'
+import { compileJevEntry, jevObservedP2BasisQuery, jevPricingQuery } from './runtime'
 import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
@@ -350,6 +350,28 @@ const makeTradableFixture = (options: TradableFixtureOptions = {}) => {
     return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
   }
 
+  const makeBasisSnapshot = (pricingAt: string) => {
+    const basisQuery = Result.getOrThrow(jevObservedP2BasisQuery(draft, protocol, calendar, pricingAt))
+    const endMs = Date.parse(basisQuery.rangeEndAt)
+    const basisSymbols = basisQuery.symbols ?? basisQuery.universe
+    const quotes = basisSymbols.map((symbol) => {
+      const q = snapshot.latestQuotes[symbol]!
+      const eventAt = new Date(endMs).toISOString()
+      return { ...q, eventAt, ingestedAt: eventAt }
+    })
+    let tradeOffset = 1
+    const trades = basisSymbols.flatMap((symbol) => {
+      const t = snapshot.trades.find((entry) => entry.symbol === symbol)!
+      const px = closeAt(symbol, origin)
+      const mk = (relativeMs: number) => {
+        const eventAt = new Date(endMs + relativeMs).toISOString()
+        return { ...t, sourceOffset: String(tradeOffset++), eventAt, ingestedAt: eventAt, price: px }
+      }
+      return [mk(-2_000), mk(100)]
+    })
+    return streamingFixtureFromRaw({ bars: [], quotes, trades }, basisQuery).snapshot
+  }
+
   const observation = Result.getOrThrow(
     makeJevObservation({
       cycleId: draft.identity.cycleId,
@@ -368,6 +390,7 @@ const makeTradableFixture = (options: TradableFixtureOptions = {}) => {
   return {
     snapshot,
     makePricingSnapshot,
+    makeBasisSnapshot,
     observation,
     owned,
     portfolio,
@@ -412,7 +435,10 @@ const assertReplayCompileAndExec = async (
   expect(coldTarget.capture.source?.plan.batchId).toBe(batch.plan.batchId)
 
   const pricing = fixture.makePricingSnapshot([expectedSymbol], replay.decidedAt)
-  const compiled = Result.getOrThrow(compileJevEntry(replay, fixture.snapshot, pricing, { featureFlags }))
+  const basisSnapshot = fixture.makeBasisSnapshot(replay.decidedAt)
+  const compiled = Result.getOrThrow(
+    compileJevEntry(replay, fixture.snapshot, pricing, { featureFlags, basisSnapshot }),
+  )
   const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
   expect(doc.dispatchable).toBe(true)
   expect(doc.deltaRisk.map((risk) => risk.evaluation.decision.outcome)).toEqual([RiskOutcome.Approved])
@@ -836,8 +862,12 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     const target = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
     expect(target.selectedSymbols).toContain('AMD')
     const pricing = intermediateShort.makePricingSnapshot(target.selectedSymbols, target.decidedAt)
+    const basisSnapshot = intermediateShort.makeBasisSnapshot(target.decidedAt)
     const compiled = Result.getOrThrow(
-      compileJevEntry(target, intermediateShort.snapshot, pricing, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
+      compileJevEntry(target, intermediateShort.snapshot, pricing, {
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+        basisSnapshot,
+      }),
     )
     const doc = await buildAndDecodeExecutionDoc(intermediateShort, compiled)
     const amdTarget = doc.targetPlan.intentTargets.find((t) => t.symbol === 'AMD')

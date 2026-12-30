@@ -14,7 +14,7 @@ import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } f
 import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
-import { compileJevEntry, jevPricingQuery } from './runtime'
+import { compileJevEntry, jevObservedP2BasisQuery, jevPricingQuery } from './runtime'
 import type { SessionClosedRoundTrip } from './session-reentry-policy'
 import {
   prepareJevTradingSignalBatch,
@@ -250,6 +250,28 @@ const makeFundedPeersFixture = (options: FundedPeerFixtureOptions = {}) => {
     return streamingFixtureFromRaw({ ...raw, bars: [], quotes, trades }, pricingQuery).snapshot
   }
 
+  const makeBasisSnapshot = (pricingAt: string) => {
+    const basisQuery = Result.getOrThrow(jevObservedP2BasisQuery(draft, protocol, calendar, pricingAt))
+    const endMs = Date.parse(basisQuery.rangeEndAt)
+    const basisSymbols = basisQuery.symbols ?? basisQuery.universe
+    const quotes = basisSymbols.map((symbol) => {
+      const q = snapshot.latestQuotes[symbol]!
+      const eventAt = new Date(endMs).toISOString()
+      return { ...q, eventAt, ingestedAt: eventAt }
+    })
+    let tradeOffset = 1
+    const trades = basisSymbols.flatMap((symbol) => {
+      const t = snapshot.trades.find((entry) => entry.symbol === symbol)!
+      const px = closeAt(symbol, minute)
+      const mk = (relativeMs: number) => {
+        const eventAt = new Date(endMs + relativeMs).toISOString()
+        return { ...t, sourceOffset: String(tradeOffset++), eventAt, ingestedAt: eventAt, price: px }
+      }
+      return [mk(-2_000), mk(100)]
+    })
+    return streamingFixtureFromRaw({ ...raw, bars: [], quotes, trades }, basisQuery).snapshot
+  }
+
   const observation = Result.getOrThrow(
     makeJevObservation({
       protocol,
@@ -281,6 +303,7 @@ const makeFundedPeersFixture = (options: FundedPeerFixtureOptions = {}) => {
     equityShortEligibility,
     xenonHistory,
     makePricingSnapshot,
+    makeBasisSnapshot,
   }
 }
 
@@ -310,7 +333,10 @@ const fundSingleWinner = async (
   )
   const target = Result.getOrThrow(decideJevEntry(evidence, signalOptions))
   const pricing = fixture.makePricingSnapshot(target.selectedSymbols, target.decidedAt)
-  const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, signalOptions))
+  const basisSnapshot = fixture.makeBasisSnapshot(target.decidedAt)
+  const compiled = Result.getOrThrow(
+    compileJevEntry(target, fixture.snapshot, pricing, { ...signalOptions, basisSnapshot }),
+  )
   const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
   return { calledSymbols: liveBatch.calledSymbols, target, compiled, doc }
 }
