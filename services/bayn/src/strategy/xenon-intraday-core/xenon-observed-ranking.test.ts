@@ -9,7 +9,9 @@ import {
   XENON_TRIPLE_RISK_MULTIPLIER,
 } from './policy'
 import {
+  computeObservedAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
+  observedP2ContinuationRejection,
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
@@ -169,7 +171,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       ['P2_MID_MEGA', 'MSFT', 'LONG'],
       ['P2_MID_ETF', 'IWM', 'LONG'],
     ])
-    const netSignals = obsPlanner.exportObservedNetSignalBps()
+    const netSignals = obsPlanner.exportObservedP2()!.netSignalBpsBySymbol
     expect(netSignals.get('AMD')).toBeGreaterThan(100)
     expect(netSignals.get('MSFT')).toBeGreaterThan(85)
     expect(netSignals.get('IWM')).toBeGreaterThan(45)
@@ -665,7 +667,6 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const iwmIdx = symbols.findIndex((s) => s.symbol === 'IWM')
     const aaplIdx = symbols.findIndex((s) => s.symbol === 'AAPL')
     const amznIdx = symbols.findIndex((s) => s.symbol === 'AMZN')
-    // AMD has netRet30 = 15 - 4 = 11bp -> 11 / 240 = 0.0458 < minVolNormNetSignal (0.05) -> MUST be rejected even with NaN/0/neg atr!
     badAtr[amdIdx] = Number.NaN
     badAtr[qqqIdx] = -50
     badAtr[aaplIdx] = Number.POSITIVE_INFINITY
@@ -687,18 +688,260 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       observed: { quotes: scenario.quotes, windowStats: scenario.windowStats },
     })
 
-    // Non-positive/non-finite QQQ ATR is reported as null rather than -50
-    expect(sel.rqBenchmarkAtr10Bps).toBeNull()
+    expect(sel.rqBps).toBeCloseTo(25, 6)
+    expect(sel.rqBenchmarkAtr10Bps).toBe(200)
     expect(sel.side).toBe(1)
-    // AMD must NOT bypass minVolNormNetSignal via NaN atr; NVDA/AVGO rejected for non-finite pathEfficiency
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMD')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AAPL')
+    expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AMZN')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('NVDA')
     expect(sel.coreLegs.map((c) => c.sym)).not.toContain('AVGO')
     expect(sel.coreLegs.map((c) => c.sym)).toContain('MSFT')
+    expect(sel.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
     for (const leg of [...sel.coreLegs, ...sel.etfLegs]) {
+      if (leg.pinned) throw new Error('Unexpected pinned fill')
       expect(Number.isFinite(leg.score)).toBe(true)
       expect(leg.score).toBeGreaterThan(0)
     }
+  })
+
+  test('rejects missing volatility and sparse paths instead of scoring them as average', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 15,
+        ret30Bps: {
+          QQQ: dir * 30,
+          AMD: dir * 110,
+          NVDA: dir * 105,
+          AVGO: dir * 100,
+          SMH: dir * 90,
+          INTC: dir * 70,
+          MSFT: dir * 95,
+          AAPL: dir * 85,
+          AMZN: dir * 65,
+        },
+        stats: { AMD: makeStats({ pathEfficiency: null, retRecentBps: null, windowVwap: null }) },
+      })
+      const invalidAtr = new Map([
+        ['NVDA', 0],
+        ['AVGO', -50],
+        ['SMH', Number.POSITIVE_INFINITY],
+        ['MSFT', Number.NaN],
+        ['AAPL', 0],
+      ])
+      const sel = selectObservedP2Candidates({
+        ...s,
+        policy,
+        symbols,
+        atr: symbols.map(({ symbol }, i) => invalidAtr.get(symbol) ?? s.atr[i]!),
+        observed: s,
+      })
+      expect(sel.side).toBe(dir)
+      expect(sel.coreLegs.map((c) => c.sym)).toEqual(['INTC', 'AMZN'])
+      expect(sel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+    }
+  })
+
+  test('uses current, well-covered session ranges for P2 sizing and feature inputs, never a synthetic 240', () => {
+    const s = baseScenario({
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 110, AVGO: 100, INTC: 70, AAPL: 90, MSFT: 65, NVDA: 60 },
+    })
+    const planner = s.makePlanner()
+    const ranges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => {
+        if (day === 9 && ['AMD', 'AAPL', 'QQQ'].includes(symbol)) return 0
+        if (symbol === 'AVGO' && day < 6) return Number.NaN
+        if (symbol === 'NVDA' && day < 4) return 0
+        return 400
+      }),
+    )
+    const run = (histRanges: number[][], pinnedSymbols?: Set<string>) => {
+      planner.importHistory({ ...planner.exportHistory(), histRanges })
+      return planner.onBar(180, {
+        ...s,
+        totalMinutes: 390,
+        positions: [],
+        rollingEntry: true,
+        observedRanking: s,
+        ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+      })
+    }
+    const orders = run(ranges)
+    expect(orders.map((o) => o.symbol)).toEqual(['INTC', 'MSFT', 'IWM'])
+    const metrics = planner.exportSignalMetrics()
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('NVDA')]).toBe(400)
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBeNaN()
+    expect(metrics.volScale).toBe(0.625)
+    expect(run(ranges, new Set(['AMD'])).map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+    expect(run([])).toEqual([])
+    expect(run(ranges.slice(-1))).toEqual([])
+  })
+
+  test('requires enough distinct approved, well-observed bars for breadth, not executable quotes on every peer', () => {
+    const s = baseScenario({
+      ret30Bps: { QQQ: 30, AMD: 80, MSFT: 70, INTC: 20 },
+      stats: {
+        AAPL: makeStats({ pathEfficiency: null }),
+        COHR: makeStats({ retRecentBps: Number.NaN }),
+        MRVL: makeStats({ windowVwap: 0 }),
+      },
+      quotes: { INTC: null, NVDA: { ...makeQuote(100.15, 2), midPrice: 101 }, AVGO: makeQuote(101, 2) },
+    })
+    const visible = new Set(['QQQ', 'AMD', 'MSFT', 'AAPL', 'COHR', 'MRVL', 'NVDA', 'AVGO', 'TSLA'])
+    const select = () =>
+      selectObservedP2Candidates({
+        ...s,
+        policy,
+        symbols: symbols.map((meta) => (meta.symbol === 'TSLA' ? { ...meta, symbol: 'SPY' } : meta)),
+        valM: symbols.map((meta) => visible.has(meta.symbol)),
+        observed: s,
+      })
+    expect(select().side).toBeNull()
+    visible.add('INTC')
+    expect(select().side).toBe(1)
+    expect(select().coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+  })
+
+  test('keeps 10-day and 30-minute volume separate when breaking benchmark spread ties', () => {
+    const s = baseScenario({
+      ret30Bps: { QQQ: 30, IWM: 40 },
+      stats: { IWM: makeStats({ windowDollarVolumeUsd: 50_000_000 }) },
+    })
+    const dvol: number[] = [...s.dvol]
+    dvol[v52CandidateSymbols.indexOf('QQQ')] = 10_000_000
+    dvol[v52CandidateSymbols.indexOf('IWM')] = Number.NaN
+    const sel = selectObservedP2Candidates({ ...s, policy, symbols, observed: s, dvol })
+    expect(sel.rqBps).toBeCloseTo(30, 6)
+  })
+
+  test('checks a benchmark on its own side before it can veto the rest of the universe', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 5,
+        ret30Bps: { QQQ: -dir * 35, IWM: dir * 25, MU: dir * 80, TSLA: dir * 75 },
+        quotes: { QQQ: makeQuote(100 - dir * 0.35, 1) },
+      })
+      const input = { ...s, policy, symbols, observed: s }
+      const blocked = dir === 1 ? 'SHORT' : 'LONG'
+      const unblocked = selectObservedP2Candidates({
+        ...input,
+        eligibleCandidate: (sym, side) => sym !== 'QQQ' || side === blocked,
+      })
+      expect(unblocked.side).toBeNull()
+      const qqq = v52CandidateSymbols.indexOf('QQQ')
+      const invalidStats = (stats: Partial<XenonObservedBarWindowStats>) => ({
+        observed: {
+          quotes: s.quotes,
+          windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
+        },
+      })
+      for (const override of [
+        { eligibleCandidate: (sym: string, side: string) => sym !== 'QQQ' || side !== blocked },
+        { atr: s.atr.with(qqq, 0) },
+        invalidStats({ pathEfficiency: null }),
+        invalidStats({ retRecentBps: dir * 25 }),
+        invalidStats({ windowVwap: 100 - dir * 0.7 }),
+      ]) {
+        const result = selectObservedP2Candidates({ ...input, ...override })
+        expect(result.rqBps).toBeCloseTo(dir * 25, 6)
+        expect(result.side).toBe(dir)
+        expect(result.coreLegs.map((c) => c.sym)).toEqual(['MU', 'TSLA'])
+        expect(result.etfLegs.map((c) => c.sym)).toEqual(['IWM'])
+        expect(result.netSignalBpsBySymbol.get('MU')).toBeCloseTo(dir * 76, 6)
+      }
+    }
+  })
+
+  test('a filled ETF can still supply validated benchmark evidence but not a new signal or borrow request', () => {
+    for (const sign of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: sign * 5,
+        ret30Bps: { QQQ: sign * 35, IWM: -sign * 30, AMD: sign * 110, MSFT: sign * 80 },
+      })
+      const input = { ...s, policy, symbols, observed: s }
+      const initial = selectObservedP2Candidates(input)
+      expect(initial.side).toBe(sign)
+      expect(initial.etfLegs.map((leg) => leg.sym)).toEqual(['QQQ'])
+      const held = {
+        ...input,
+        pinnedSymbols: new Set(['QQQ']),
+        eligibleCandidate: (symbol: string) => symbol !== 'QQQ',
+      }
+      const continued = selectObservedP2Candidates(held)
+      expect(continued.rqBps).toBe(initial.rqBps)
+      expect(continued.rqBenchmarkAtr10Bps).toBe(initial.rqBenchmarkAtr10Bps)
+      expect(continued.side).toBe(sign)
+      expect(continued.coreLegs).toEqual(initial.coreLegs)
+      expect(continued.etfLegs).toMatchObject([{ sym: 'QQQ', pinned: true }])
+      expect(continued.netSignalBpsBySymbol.has('QQQ')).toBe(false)
+      expect(continued.shortEligibilitySymbols).not.toContain('QQQ')
+
+      const missing = selectObservedP2Candidates({
+        ...held,
+        observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('QQQ'), null) },
+      })
+      expect(missing.rqBps).toBeCloseTo(-sign * 30, 6)
+      expect(missing.side).toBeNull()
+    }
+  })
+
+  test('only preflights ETF borrow that can still affect a basket with a filled SHORT benchmark', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -5,
+      ret30Bps: { QQQ: -35, IWM: -5, AMD: -110, MSFT: -80 },
+    })
+    const input = { ...s, policy, symbols, pinnedSymbols: new Set(['QQQ']) }
+    const heldFirst = selectObservedP2Candidates({ ...input, observed: s })
+    expect(heldFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'MSFT'])
+    const weakFirst = selectObservedP2Candidates({
+      ...input,
+      observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('IWM'), makeQuote(99.95, 1)) },
+    })
+    expect(weakFirst.side).toBeNull()
+    expect(weakFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
+  })
+
+  test('a flat ETF needs depth and permission on the same side to count as evidence', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const quote = side === 'LONG' ? makeQuote(100, 1, 500, 50_000) : makeQuote(100, 1, 50_000, 500)
+      const s = baseScenario({ ret30Bps: { QQQ: 0, IWM: 30 }, quotes: { QQQ: quote } })
+      const input = { ...s, policy, symbols, observed: s }
+      const flat = selectObservedP2Candidates(input)
+      expect(flat.rqBps).toBe(0)
+      expect(flat.side).toBeNull()
+      expect(flat.shortEligibilitySymbols).toEqual(side === 'SHORT' ? ['QQQ'] : [])
+      const blocked = selectObservedP2Candidates({
+        ...input,
+        eligibleCandidate: (sym, proposed) => sym !== 'QQQ' || proposed !== side,
+      })
+      expect(blocked.rqBps).toBeCloseTo(30, 6)
+    }
+  })
+
+  test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
+    for (const dir of [1, -1] as const) {
+      const s = baseScenario({
+        defaultRet30Bps: dir * 5,
+        ret30Bps: { QQQ: dir * 10, IWM: dir * 8, AMD: dir * 14, AAPL: dir * 13.99 },
+      })
+      const result = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+      expect(result.side).toBe(dir)
+      expect(result.coreLegs.map((c) => c.sym)).toEqual(['AMD'])
+      expect(result.netSignalBpsBySymbol.get('AMD')).toBeCloseTo(dir * 10, 6)
+      expect(result.etfLegs).toEqual([])
+    }
+  })
+
+  test('a duplicate cannot supply missing breadth or consume another slot', () => {
+    const s = baseScenario({ defaultRet30Bps: 30 })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      observed: s,
+      symbols: symbols.map((meta) => (meta.symbol === 'AVGO' ? { ...meta, symbol: 'AMD' } : meta)),
+      valM: symbols.map((meta) => ['QQQ', 'AMD', 'AVGO', 'AAPL'].includes(meta.symbol)),
+    })
+    expect(result.side).toBeNull()
   })
 
   test('passes actual computed direction to eligibleCandidate before ranking and replaces blocked cluster leaders', () => {
@@ -791,6 +1034,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       eligibleCandidate: (symbol, side) => !(symbol === 'AMD' && side === 'LONG'),
     })
     expect(pinnedKept.coreLegs.map((c) => c.sym)).toEqual(['AMD', 'MSFT'])
+    expect(pinnedKept.netSignalBpsBySymbol.has('AMD')).toBe(false)
 
     // When all peers in a cluster fail eligibility, no backfill occurs and other clusters keep max 1 leg
     const clusterExhausted = selectObservedP2Candidates({
@@ -1010,5 +1254,198 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // Both ETF quotes missing -> no ETF order emitted (zero frozen fallback).
     const missing = runW1b(openingQuotes({ QQQ: null, IWM: null }))
     expect(missing).toEqual([])
+  })
+})
+
+describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries', () => {
+  const validStats: XenonObservedBarWindowStats = {
+    retRecentBps: 0,
+    windowVwap: 100.1,
+    windowDollarVolumeUsd: 1_000_000,
+    pathEfficiency: 0.7,
+  }
+
+  test('computeObservedAtr10Bps matches planner observed ATR rules', () => {
+    expect(computeObservedAtr10Bps([180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], 10)).toBe(180)
+    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([100, 120, 140, 160, 180, 200, 220, 240, 260, 280], 10)).toBe(190)
+  })
+
+  test('enforces exact LONG and SHORT boundaries from OBSERVED_P2_RANKING_CONFIG', () => {
+    // Net signal boundary: 14bp gross - 2 * 2bp spread = 10bp net (exact pass); 13.99bp gross fails.
+    const exactLongQuote = makeQuote(100.14, 2, 10_000, 5_000)
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.14,
+        quote: exactLongQuote,
+        windowStats: { ...validStats, windowVwap: 100.14 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.1399,
+        quote: makeQuote(100.1399, 2, 10_000, 5_000),
+        windowStats: { ...validStats, windowVwap: 100.1399 },
+        atrBps: 180,
+      }),
+    ).toContain('10bp')
+
+    // SHORT symmetric net signal boundary and bid-side depth check.
+    const exactShortQuote = makeQuote(99.86, 2, 5_000, 10_000)
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        startClose: 100,
+        endClose: 99.86,
+        quote: exactShortQuote,
+        windowStats: { ...validStats, windowVwap: 99.86 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        startClose: 100,
+        endClose: 99.86,
+        quote: makeQuote(99.86, 2, 4_999.99, 100_000),
+        windowStats: { ...validStats, windowVwap: 99.86 },
+        atrBps: 180,
+      }),
+    ).toContain('liquidity')
+
+    // Vol-normalized boundary: 15bp net / 300bp ATR = 0.05 (exact pass); 301bp ATR fails.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.19,
+        quote: makeQuote(100.19, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.19 },
+        atrBps: 300,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.19,
+        quote: makeQuote(100.19, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.19 },
+        atrBps: 301,
+      }),
+    ).toContain('volatility')
+
+    // Cross-multiplied exact 25bp spread: 23.97 / 24.03 is exactly 25bp (passes spread check).
+    const exactSpreadQuote: XenonObservedQuote = {
+      bidPrice: 23.97,
+      askPrice: 24.03,
+      midPrice: 24,
+      spreadBps: 25,
+      bidNotionalUsd: 20_000,
+      askNotionalUsd: 20_000,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 23.85,
+        endClose: 24,
+        quote: exactSpreadQuote,
+        windowStats: { ...validStats, windowVwap: 24 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    const overSpreadQuote: XenonObservedQuote = {
+      bidPrice: 23.96,
+      askPrice: 24.04,
+      midPrice: 24,
+      spreadBps: (0.08 / 24) * 10_000,
+      bidNotionalUsd: 20_000,
+      askNotionalUsd: 20_000,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 23.8,
+        endClose: 24,
+        quote: overSpreadQuote,
+        windowStats: { ...validStats, windowVwap: 24 },
+        atrBps: 180,
+      }),
+    ).toContain('spread')
+
+    // Drift bounds: 35bp abs and -10bp adverse.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.5507, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.56, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('drift')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.09, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('drift')
+
+    // Recent reversal and VWAP offset bounds.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.2, 2, 10_000, 10_000),
+        windowStats: { ...validStats, retRecentBps: -8.01, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('reversal')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.2, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.26 },
+        atrBps: 180,
+      }),
+    ).toContain('VWAP')
   })
 })

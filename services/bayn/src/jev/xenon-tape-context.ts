@@ -1,5 +1,7 @@
 import { Schema } from 'effect'
 
+import { MarketKind } from '../instruments'
+import { marketHistoryMinutes } from '../market-data/history'
 import {
   RANGE_LOCATION_LITERALS,
   VOLUME_RATIO_LITERALS,
@@ -101,24 +103,35 @@ const classifyLatestOneMinuteMoveVsVolatility = (
   return 'OUTSIZED_VS_VOLATILITY'
 }
 
-const hasValidPriceWindowCoverage = (
+const coveredMinutes = (
+  start: bigint,
+  end: bigint,
   observedBarCount: number | null,
   expectedBarCount: number | null,
   missingMinuteAt: unknown,
-): boolean => {
+): ((minutes: number) => boolean) | undefined => {
   if (
     observedBarCount === null ||
+    observedBarCount < 1 ||
     expectedBarCount === null ||
-    expectedBarCount <= 0 ||
-    observedBarCount > expectedBarCount ||
-    !Array.isArray(missingMinuteAt)
-  ) {
-    return false
-  }
+    expectedBarCount > marketHistoryMinutes[MarketKind.Equity] ||
+    !Array.isArray(missingMinuteAt) ||
+    observedBarCount + missingMinuteAt.length !== expectedBarCount ||
+    end % MINUTE_NANOS !== 0n ||
+    end - start !== BigInt(expectedBarCount) * MINUTE_NANOS
+  )
+    return undefined
+  const missing = new Set<number>()
+  let previous = start - MINUTE_NANOS
   for (const entry of missingMinuteAt) {
-    if (parseUtcNanos(entry) === null) return false
+    const time = parseUtcNanos(entry)
+    if (time === null || time <= previous || time >= end - MINUTE_NANOS || time % MINUTE_NANOS !== 0n) {
+      return undefined
+    }
+    missing.add(Number((end - time) / MINUTE_NANOS))
+    previous = time
   }
-  return observedBarCount + missingMinuteAt.length === expectedBarCount
+  return (minutes) => minutes <= expectedBarCount && !missing.has(minutes)
 }
 
 const classifyFifteenMinuteShareVolume = (
@@ -226,7 +239,7 @@ export const tapeContextForCandidate = (input: {
   const observedBarCount = nonNegativeInt(priceWindow?.['observedBarCount'])
   const expectedBarCount = nonNegativeInt(priceWindow?.['expectedBarCount'])
 
-  const barWindowValid =
+  const covered =
     priceWindow !== undefined &&
     windowEndNanos !== null &&
     windowEndNanos <= observedNanos &&
@@ -235,21 +248,26 @@ export const tapeContextForCandidate = (input: {
     priceWindowStartNanos !== null &&
     priceWindowStartNanos < windowEndNanos &&
     lastBarNanos !== null &&
-    lastBarNanos + MINUTE_NANOS === windowEndNanos &&
-    hasValidPriceWindowCoverage(observedBarCount, expectedBarCount, priceWindow['missingMinuteAt'])
+    lastBarNanos + MINUTE_NANOS === windowEndNanos
+      ? coveredMinutes(
+          priceWindowStartNanos,
+          windowEndNanos,
+          observedBarCount,
+          expectedBarCount,
+          priceWindow['missingMinuteAt'],
+        )
+      : undefined
 
-  if (!barWindowValid) {
+  if (covered === undefined || priceWindow === undefined) {
     return { ...UNAVAILABLE_TAPE_CONTEXT, latestPrintVsQuote }
   }
 
   const returnsBps = asRecord(candidate['returnsBps'])
-  const ret1 = finiteNumber(returnsBps?.['1'])
+  const exactReturn = (minutes: number) => (covered(minutes) ? finiteNumber(returnsBps?.[String(minutes)]) : null)
+  const ret1 = exactReturn(1)
   return {
-    thirtyToFifteenMinutePath: classifyExactWindowPath(
-      finiteNumber(returnsBps?.['30']),
-      finiteNumber(returnsBps?.['15']),
-    ),
-    fiveToOneMinutePath: classifyExactWindowPath(finiteNumber(returnsBps?.['5']), ret1),
+    thirtyToFifteenMinutePath: classifyExactWindowPath(exactReturn(30), exactReturn(15)),
+    fiveToOneMinutePath: classifyExactWindowPath(exactReturn(5), ret1),
     latestOneMinuteMoveVsVolatility: classifyLatestOneMinuteMoveVsVolatility(
       ret1,
       finiteNumber(candidate['minuteLogReturnVolatilityBps']),

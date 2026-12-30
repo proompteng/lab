@@ -6,6 +6,7 @@ import {
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
+  type XenonObservedP2Selection,
   type XenonObservedQuote,
 } from './observed-ranking'
 import {
@@ -499,7 +500,8 @@ export class XenonIntradayCorePlanner {
   private lastMktEr: number | null = null
   private lastRqBps: number | null = null
   private lastRqBenchmarkAtr10Bps: number | null = null
-  private lastObservedNetSignalBps = new Map<string, number>()
+  private lastObservedAtr10Bps: readonly number[] | null = null
+  private lastObservedP2: XenonObservedP2Selection | undefined
 
   constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
     this.policy = policy
@@ -545,7 +547,7 @@ export class XenonIntradayCorePlanner {
 
   exportSignalMetrics(): XenonBarSignalMetrics {
     const nSym = this.symbols.length
-    const atr = this.atr10Bps(nSym)
+    const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
     return {
       mac: this.ens235CumMedBps(),
       atr10Bps: atr,
@@ -557,8 +559,8 @@ export class XenonIntradayCorePlanner {
     }
   }
 
-  exportObservedNetSignalBps(): ReadonlyMap<string, number> {
-    return this.lastObservedNetSignalBps
+  exportObservedP2(): XenonObservedP2Selection | undefined {
+    return this.lastObservedP2
   }
 
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
@@ -634,7 +636,8 @@ export class XenonIntradayCorePlanner {
     this.lastMktEr = null
     this.lastRqBps = null
     this.lastRqBenchmarkAtr10Bps = null
-    this.lastObservedNetSignalBps = new Map<string, number>()
+    this.lastObservedAtr10Bps = null
+    this.lastObservedP2 = undefined
   }
 
   onSessionEnd(summary: XenonSessionEndInput): void {
@@ -680,6 +683,23 @@ export class XenonIntradayCorePlanner {
       })
     }
     return Array.from({ length: nSym }, (): number => 240.0)
+  }
+
+  private observedAtr10Bps(nSym: number): number[] {
+    const lookback = this.policy.atrLookbackSessions
+    const tail = this.histRanges.slice(-lookback)
+    const out = Array.from({ length: nSym }, () => Number.NaN)
+    if (tail.length !== lookback || tail.some((row) => row.length !== nSym)) return out
+    const latest = tail.at(-1)
+    const previous = this.prevDay?.rangeBps
+    for (let si = 0; si < nSym; si++) {
+      if (!(toNum(latest?.[si]) > 0) || (previous != null && !(toNum(previous[si]) > 0))) continue
+      const ranges = tail.map((row) => toNum(row[si])).filter((range) => range > 0)
+      if (ranges.length < Math.ceil(lookback / 2)) continue
+      const med = medianFinite(ranges)
+      if (Number.isFinite(med) && med > 20) out[si] = med
+    }
+    return out
   }
 
   private dvol10(nSym: number): number[] {
@@ -1002,6 +1022,17 @@ export class XenonIntradayCorePlanner {
         const hedgeSide: 1 | -1 = dm === 1 ? -1 : 1
         const hedgeOrderSide: XenonOrderSide = hedgeSide > 0 ? 'LONG' : 'SHORT'
         const dirOrderSide: XenonOrderSide = dm > 0 ? 'LONG' : 'SHORT'
+        const isPinnedForSide = (sym: string, side: XenonOrderSide): boolean =>
+          input.pinnedSymbols?.has(sym) === true &&
+          (input.pinnedSides === undefined || input.pinnedSides.get(sym) === side)
+        const isPinnedOppositeSide = (sym: string, side: XenonOrderSide): boolean => {
+          const pinnedSide = input.pinnedSymbols?.has(sym) === true ? input.pinnedSides?.get(sym) : undefined
+          return pinnedSide !== undefined && pinnedSide !== side
+        }
+        const dirPinnedSymbols =
+          obsQuotes !== undefined && input.pinnedSymbols !== undefined && input.pinnedSides !== undefined
+            ? new Set([...input.pinnedSymbols].filter((sym) => input.pinnedSides!.get(sym) === dirOrderSide))
+            : input.pinnedSymbols
         let counter = 0.0
         const megas: {
           readonly si: number
@@ -1015,7 +1046,8 @@ export class XenonIntradayCorePlanner {
           if (meta === undefined || meta.cluster !== 'MEGACAP_TECH' || meta.candidateSymbol === false) continue
           if (okOpen[si] !== true) continue
           if (obsQuotes !== undefined) {
-            const isPinned = input.pinnedSymbols?.has(meta.symbol) === true
+            if (isPinnedOppositeSide(meta.symbol, hedgeOrderSide)) continue
+            const isPinned = isPinnedForSide(meta.symbol, hedgeOrderSide)
             if (!isPinned) {
               const liq = observedSideLiquidity(obsQuotes[si], hedgeSide)
               if (
@@ -1060,26 +1092,33 @@ export class XenonIntradayCorePlanner {
             this.policy.f1StopBps,
           )
           if (input.eligibleF1Hedge !== undefined && (hedge === null || !input.eligibleF1Hedge(hedge))) continue
-          if (hedge === null) break
+          if (hedge === null) {
+            if (obsQuotes !== undefined) continue
+            break
+          }
           orders.push(hedge)
           counter = hedge.notionalUsd
           break
         }
-        if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
+        if ((input.eligibleF1Hedge !== undefined || obsQuotes !== undefined) && orders.length === 0) return orders
 
         const sideEligible =
           obsQuotes === undefined || input.eligibleCandidate === undefined
             ? input.eligibleCandidate
             : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
-        const rankedSemis = this.rankSemis(cm, valM, atr, obsQuotes, dm, input.pinnedSymbols)
+        const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols)
+        const rankedSemis =
+          obsQuotes !== undefined
+            ? rankedSemisRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
+            : rankedSemisRaw
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
-        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, input.pinnedSymbols)
-        const etfs = selectRankedLegs(
-          this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, input.pinnedSymbols),
-          1,
-          sideEligible,
-          input.pinnedSymbols,
-        )
+        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, dirPinnedSymbols)
+        const rankedEtfsRaw = this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, dirPinnedSymbols)
+        const rankedEtfs =
+          obsQuotes !== undefined
+            ? rankedEtfsRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
+            : rankedEtfsRaw
+        const etfs = selectRankedLegs(rankedEtfs, 1, sideEligible, dirPinnedSymbols)
         const budget = this.sizing.f1NetBudgetEquityFraction * this.equityUsd + counter
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
@@ -1128,6 +1167,12 @@ export class XenonIntradayCorePlanner {
             orders.push(o)
             used += o.notionalUsd
           }
+        }
+        if (
+          obsQuotes !== undefined &&
+          !orders.some((order) => order.action === 'ENTER' && order.tag !== 'F1_MEGA_HEDGE')
+        ) {
+          return []
         }
         return orders
       }
@@ -1473,10 +1518,11 @@ export class XenonIntradayCorePlanner {
       // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
       this.p2Done = true
 
-      const atr = this.atr10Bps(nSym)
+      this.lastObservedAtr10Bps = input.observedRanking === undefined ? null : this.observedAtr10Bps(nSym)
+      const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
-      this.lastObservedNetSignalBps = new Map<string, number>()
+      this.lastObservedP2 = undefined
 
       if (input.observedRanking !== undefined) {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
@@ -1497,7 +1543,7 @@ export class XenonIntradayCorePlanner {
         })
         this.lastRqBps = selected.rqBps
         this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
-        this.lastObservedNetSignalBps = new Map(selected.netSignalBpsBySymbol)
+        this.lastObservedP2 = selected
         if (selected.side !== null) {
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
           let used = 0.0

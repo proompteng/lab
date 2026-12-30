@@ -48,7 +48,11 @@ const report = (
   sleeve: AuditEntry['sleeve'] = IntradayAlphaPhase.NoiseAreaTrend,
   symbol = 'QQQ',
   holdMinutes = 120,
+  fees?: { readonly postedFeeDebitMicros: string; readonly pendingFees: number },
 ) => {
+  // Standard fixtures target settled net. Explicit settlement scenarios specify gross and fees separately.
+  const postedFeeDebitMicros = fees?.postedFeeDebitMicros ?? '10000'
+  const gross = fees === undefined ? (BigInt(pnl) + BigInt(postedFeeDebitMicros)).toString() : pnl
   const input = Result.getOrThrow(
     decodeAuditInput({
       schemaVersion: 'bayn.live-profitability-evidence.v3',
@@ -66,6 +70,7 @@ const report = (
             {
               id: 'entry',
               sleeve,
+              ...(fees !== undefined && sleeve === 'JEV_V59' ? { xenonTag: 'F1_DIR_SEMI' } : {}),
               symbol,
               side: OrderSide.Buy,
               quantityAtoms: '1000000000',
@@ -116,7 +121,7 @@ const report = (
               side: OrderSide.Sell,
               at: at(date, '15:40:00.000000002'),
               priceAtoms: '100000000000',
-              realizedMicros: pnl,
+              realizedMicros: gross,
             },
           ].map((fill) => ({ ...fill, symbol, quantityAtoms: '1000000000', feeMicros: '0' })),
           reconciliation: {
@@ -137,8 +142,8 @@ const report = (
             },
           ],
           market: { bars: [], quotes: [] },
-          postedFeeDebitMicros: '0',
-          pendingFees: 0,
+          postedFeeDebitMicros,
+          pendingFees: fees?.pendingFees ?? 0,
           missingFillEvents: 0,
           unverifiedDecisions: 0,
         },
@@ -413,7 +418,7 @@ test('reports true pooled median rather than the mean or a median of daily media
   const data = campaign(21)
   changeAudit(data, 0, (audit) => {
     audit.metrics.netRealizedMicros = '-3000000'
-    audit.metrics.realizedMicros = '-3000000'
+    audit.metrics.realizedMicros = '-2990000'
   })
   for (let i = 0; i < 20; i++) setSlip(data, i, [5])
   setSlip(
@@ -1125,6 +1130,20 @@ test('includes session-level posted broker fees in execution quality totals and 
   expect(result.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
   expect(renderScorecardMarkdown(result)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12)')
 
+  // A daily receipt may cover only the latest day in the 30-session window.
+  for (const partial of [postedFees.slice(1), [{ ...postedFees[0], postedFeeDebitMicros: '0' }, postedFees[1]]]) {
+    const snapshot = score({
+      intraday: [],
+      executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [], postedFees: partial },
+    })
+    expect(snapshot.executionQuality?.summary).toMatchObject({
+      unverifiedFeeDateCount: 1,
+      observedFeeMicros: '1730000',
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
+    })
+  }
+
   const combined = score({
     intraday: [],
     executionQuality: {
@@ -1531,10 +1550,10 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       },
       fees: {
         directFeesMicros: '0',
-        unallocatedPostedFeesMicros: '0',
+        unallocatedPostedFeesMicros: '10000',
         pendingFees: 0,
-        subScopeNetExcludesUnallocatedFees: false,
-        feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+        subScopeNetExcludesUnallocatedFees: true,
+        feeSettlementStatus: 'SETTLED_POSTED_FEES',
         modeledSessionDateFeesMicros: '1000',
         modeledResumedTaf2027FeesMicros: '2000',
         grossMinusModeled2027FeesMicros: '14178000',
@@ -1759,6 +1778,8 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(md).toContain('Xenon phase gross: Opening $14.18')
   expect(md).toContain('unhedged opening legs: 1')
   expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
+  expect(card.xenonDiagnostics?.attribution?.jevFilter?.activePolicy).toBe('VETO_ONLY')
+  expect(md).toContain('active VETO_ONLY')
 })
 
 test('isolates the four v59 protocol hashes across the five-date live shape without misleading pooling', () => {
@@ -1769,38 +1790,52 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     closeAt: at(date, '21:00:00.000'),
   })
   const zeroFillDay = (date: string, protocolHash: string) => {
-    const base = report(makeDate(date), '0', 'JEV_V59', 'NVDA', 119)
-    const s = base.sessions[0]!
-    return {
-      ...base,
-      sessions: [
-        {
-          ...s,
-          strategyProtocolHashes: [protocolHash],
-          entries: [],
-          bySleeve: [],
-          bySymbol: [],
-          metrics: {
-            ...s.metrics,
-            fills: 0,
-            entries: 0,
-            realizedMicros: '0',
-            directFeesMicros: '0',
-            unallocatedPostedFeesMicros: '0',
-            netRealizedMicros: '0',
-            tradedNotionalMicros: '0',
-            entryFillRate: null,
-            entryFullFillRate: null,
-            collarMissRate: null,
-            entryVsSignal: { samples: 0, meanBps: null, medianBps: null },
-            entryVsReference: { samples: 0, meanBps: null, medianBps: null },
-            entryVsLimit: { samples: 0, meanBps: null, medianBps: null },
-            roundTrip: { samples: 0, meanBps: null, medianBps: null },
-            unmeasuredRoundTrips: 0,
-          },
-        },
-      ],
-    }
+    const { openAt, closeAt } = makeDate(date)
+    return analyzeProfitability(
+      Result.getOrThrow(
+        decodeAuditInput({
+          schemaVersion: 'bayn.live-profitability-evidence.v3',
+          sessions: [
+            {
+              date,
+              asOf: at(date, '22:05:00.000'),
+              expectedSession: null,
+              dayStartAt: at(date, '05:00:00.000'),
+              calendar: { openAt: openAt.replace(/\.0+Z$/, '.000Z'), closeAt },
+              openingEquityMicros: '100000000000',
+              openingPositions: [],
+              positionMarks: [],
+              entries: [],
+              orders: [],
+              fills: [],
+              reconciliation: {
+                at: at(date, '22:01:00.000'),
+                positionsAt: at(date, '22:00:00.000'),
+                exact: true,
+                coversActivity: true,
+                positionCount: 0,
+                positions: [],
+              },
+              controller: [
+                {
+                  id: 'pass',
+                  at: at(date, '15:01:00.000'),
+                  noAdmissibleCut: false,
+                  closeMarketDataUnavailable: false,
+                  closeWindowExpired: false,
+                },
+              ],
+              market: { bars: [], quotes: [] },
+              postedFeeDebitMicros: '0',
+              pendingFees: 0,
+              missingFillEvents: 0,
+              unverifiedDecisions: 0,
+              strategyProtocolHashes: [protocolHash],
+            },
+          ],
+        }),
+      ),
+    )
   }
   const tradedDay = (
     date: string,
@@ -1809,8 +1844,10 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     postedFeeMicros: string,
     pendingFees = 0,
   ) => {
-    const netMicros = (BigInt(grossMicros) - BigInt(postedFeeMicros)).toString()
-    const base = report(makeDate(date), grossMicros, 'JEV_V59', 'NVDA', 119)
+    const base = report(makeDate(date), grossMicros, 'JEV_V59', 'NVDA', 119, {
+      postedFeeDebitMicros: postedFeeMicros,
+      pendingFees,
+    })
     const s = base.sessions[0]!
     return {
       ...base,
@@ -1818,28 +1855,6 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
         {
           ...s,
           strategyProtocolHashes: [protocolHash],
-          evidence: { ...s.evidence, pendingFees },
-          metrics: {
-            ...s.metrics,
-            realizedMicros: grossMicros,
-            directFeesMicros: '0',
-            unallocatedPostedFeesMicros: postedFeeMicros,
-            netRealizedMicros: netMicros,
-          },
-          bySleeve: s.bySleeve.map((row) => ({
-            ...row,
-            realizedMicros: grossMicros,
-            directFeesMicros: '0',
-            unallocatedPostedFeesMicros: '0',
-            netRealizedMicros: grossMicros,
-          })),
-          bySymbol: s.bySymbol.map((row) => ({
-            ...row,
-            realizedMicros: grossMicros,
-            directFeesMicros: '0',
-            unallocatedPostedFeesMicros: '0',
-            netRealizedMicros: grossMicros,
-          })),
         },
       ],
     }
@@ -1850,6 +1865,28 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
   const d23 = tradedDay('2026-12-23', vetoHash, '671520000', '2390000')
   const d24 = tradedDay('2026-12-24', currentHash, '-567890000', '1730000')
   const d28 = tradedDay('2026-12-28', currentHash, '513060000', '3680000')
+  const d29 = tradedDay('2026-12-29', currentHash, '-966840000', '0')
+  const evening = Result.getOrThrow(buildScorecard({ intraday: [d23, d24, d28, d29] }))
+  expect(evening.sessions.map((s) => s.netMicros)).toEqual(['669130000', '-569620000', '509380000', null])
+  expect(evening.sessions.at(-1)).toMatchObject({
+    trading: {
+      grossRealizedMicros: '-966840000',
+      directFeesMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      pendingFees: 0,
+      feeSettlementStatus: 'AWAITING_POSTING',
+    },
+  })
+  expect(evening.protocolCohorts?.[1]).toMatchObject({
+    strategyProtocol: currentHash,
+    grossRealizedMicros: '-1021670000',
+    settledSessions: 2,
+    settledNetMicros: '-60240000',
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+  expect(renderScorecardMarkdown(evening)).toContain('provisional')
+  expect(renderScorecardMarkdown(evening)).toContain('-$966.84')
 
   const fiveDate = Result.getOrThrow(buildScorecard({ intraday: [d21, d22, d23, d24, d28] }))
   expect(fiveDate.QUALIFICATION_GATE).toBe(Gate.Incomplete)
@@ -1933,6 +1970,8 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     ),
   )
   expect(dailyCutover.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyCutover.sessions[0]?.netMicros).toBeNull()
+  expect(dailyCutover.protocolCohorts?.[0]?.netRealizedMicros).toBeNull()
   expect(dailyCutover.intraday.cumulativeNetMicros).toBeNull()
   expect(dailyCutover.protocolCohorts?.[0]?.strategyProtocolHashes).toEqual([morningHash, currentHash])
 
@@ -1943,6 +1982,7 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
     ),
   )
   expect(dailyMismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(dailyMismatch.sessions[0]?.netMicros).toBeNull()
   expect(dailyMismatch.sessions[0]?.critical.some((c) => c.includes('strategy protocol'))).toBe(true)
 
   // Cross-cohort hash mixing (v58 vs v59) still fails closed with MixedJevProtocols.
@@ -1962,6 +2002,33 @@ test('isolates the four v59 protocol hashes across the five-date live shape with
   const badDup = { ...d21, sessions: [{ ...d21.sessions[0]!, strategyProtocolHashes: [morningHash, morningHash] }] }
   expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badEmpty))).toBe(true)
   expect(Result.isFailure(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(badDup))).toBe(true)
+})
+
+test('Jev does not credit an unpriced fee date or a partially posted charge, including retained receipts', () => {
+  const date = '2029-01-02'
+  const calendar = { date, openAt: at(date, '14:30:00.000'), closeAt: at(date, '21:00:00.000') }
+  const strategyProtocol = jevPrograms.JEV_V59.strategyProtocol
+  for (const [postedFeeDebitMicros, pendingFees, status, expected] of [
+    ['0', 0, 'UNVERIFIED_FEES', null],
+    ['5000', 1, 'PENDING', null],
+    ['10000', 0, 'SETTLED_POSTED_FEES', '990000'],
+  ] as const) {
+    const receipt = report(calendar, '1000000', 'JEV_V59', 'NVDA', 119, { postedFeeDebitMicros, pendingFees })
+    const { evidence } = receipt.sessions[0]!
+    expect(evidence.modeledSessionDateFeesMicros).toBeNull()
+    expect(evidence.feeSettlementStatus).toBe(status)
+    const retained = structuredClone(receipt.sessions[0]!)
+    Reflect.deleteProperty(retained.evidence, 'feeSettlementStatus')
+    Reflect.deleteProperty(retained.evidence, 'modeledSessionDateFeesMicros')
+    if (postedFeeDebitMicros === '0') retained.xenonAttribution!.fees.feeSettlementStatus = 'SETTLED_NO_POSTED_FEES'
+    for (const source of [receipt.sessions[0]!, retained]) {
+      const audit = { ...receipt, sessions: [{ ...source, strategyProtocolHashes: [strategyProtocol] }] }
+      const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }))
+      expect(card.sessions[0]?.netMicros).toBe(expected)
+      expect(card.protocolCohorts?.[0]?.netRealizedMicros).toBe(expected)
+      expect(card.protocolCohorts?.[0]?.feesMicros).toBe(expected === null ? null : postedFeeDebitMicros)
+    }
+  }
 })
 
 test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol lists and scorecards', () => {

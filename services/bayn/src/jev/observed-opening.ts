@@ -2,7 +2,9 @@ import { Result } from 'effect'
 
 import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
-import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import { usdToNotionalMicros, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import { JevContractError } from './contract'
 import { entryCapacity } from './entry-capacity'
 import type { reproduceJevCandidateObservation } from './observation'
@@ -128,6 +130,7 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       decisionsBySymbol,
       mode: 'STRICT_HEDGE_PRESERVING',
       equityMicros: capacity.equityMicros,
+      ...(held.size > 0 ? { reconciledFills: held } : {}),
     })
     for (const [symbol, reason] of Object.entries(final.droppedReasons)) rejected[symbol] ??= reason
     const rejectBasket = (reason: string): { funded: ObservedOpeningLeg[]; rejected: Record<string, string> } => {
@@ -138,19 +141,24 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       return rejectBasket('unpaired_fill')
     const { heldNetMicros, portfolioRiskPolicy } = capacity
     const counts = new Map(capacity.heldClusterDirectionCounts)
+    const f1MinOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
     let net = heldNetMicros
     let gross = 0n
     let buyingPower = 0n
     let risk = 0n
-    let hedgeNet = 0n
+    let basketHedgeNet = 0n
+    let basketDirNet = 0n
+    let unfilledHedgeNotional: bigint | undefined
     for (const order of final.admittedOrders) {
       const { symbol, side } = order
       if (held.has(symbol)) {
-        if (symbol === hedge) {
-          const position = observation.portfolio.brokerState.positions.find((p) => p.symbol === symbol)
-          if (position === undefined) return rejectBasket('missing_fill')
-          hedgeNet = abs(BigInt(position.marketValueMicros)) * (side === 'SHORT' ? -1n : 1n)
-        }
+        const position = observation.portfolio.brokerState.positions.find((p) => p.symbol === symbol)
+        if (position === undefined) return rejectBasket('missing_fill')
+        const qty = BigInt(position.quantityAtoms)
+        if (qty === 0n || (side === 'SHORT' ? qty > 0n : qty < 0n)) return rejectBasket('wrong_side_fill')
+        const signedMv = abs(BigInt(position.marketValueMicros)) * (side === 'SHORT' ? -1n : 1n)
+        if (symbol === hedge) basketHedgeNet += signedMv
+        else basketDirNet += signedMv
         continue
       }
       const context = bySymbol.get(symbol)
@@ -169,14 +177,22 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
         return rejectBasket('position_capacity')
       buyingPower +=
         'collateralMicros' in leg.exitPlan
-          ? BigInt(leg.exitPlan.collateralMicros)
+          ? BigInt(leg.exitPlan.collateralMicros) +
+            (notional > BigInt(leg.exitPlan.saleNetProceedsMicros)
+              ? notional - BigInt(leg.exitPlan.saleNetProceedsMicros)
+              : 0n)
           : BigInt(leg.exitPlan.acquisitionCostMicros)
       const loss =
         'estimatedStopPnlMicros' in leg.exitPlan
           ? -BigInt(leg.exitPlan.estimatedStopPnlMicros)
           : BigInt(leg.exitPlan.acquisitionCostMicros) - BigInt(leg.exitPlan.estimatedStopNetMicros)
       risk += loss > 0n ? loss : 0n
-      if (symbol === hedge) hedgeNet = signed
+      if (symbol === hedge) {
+        basketHedgeNet += signed
+        unfilledHedgeNotional = notional
+      } else {
+        basketDirNet += signed
+      }
       const cluster = portfolioRiskClusterForSymbol(symbol)
       if (cluster === undefined) return rejectBasket('unknown_cluster')
       const key = cluster + ':' + side
@@ -193,7 +209,34 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       capacity.heldSymbols.size + funded.length > observation.protocol.maximumPositions
     )
       return rejectBasket('basket_capacity')
-    if (hedge !== null && funded.length > 0 && abs(net) >= abs(net - hedgeNet))
-      return rejectBasket('hedge_does_not_reduce_net')
+    if (hedge !== null && funded.length > 0) {
+      const hedgeOrder = final.admittedOrders.find((o) => o.symbol === hedge)
+      const dirOrders = final.admittedOrders.filter((o) => o.symbol !== hedge)
+      const dirSide = dirOrders[0]?.side
+      const sameDirSide = dirSide !== undefined && dirOrders.every((o) => o.side === dirSide)
+      const hedgeSignOk =
+        hedgeOrder !== undefined && (hedgeOrder.side === 'SHORT' ? basketHedgeNet < 0n : basketHedgeNet > 0n)
+      const dirSignOk = dirSide !== undefined && (dirSide === 'SHORT' ? basketDirNet < 0n : basketDirNet > 0n)
+      const pairOk =
+        hedgeOrder !== undefined &&
+        dirSide !== undefined &&
+        sameDirSide &&
+        hedgeSignOk &&
+        dirSignOk &&
+        evaluateFundedF1Pair({
+          hedgeSide: hedgeOrder.side,
+          dirSide,
+          hedgeNotionalMicros: abs(basketHedgeNet),
+          dirNotionalMicros: abs(basketDirNet),
+          ...(unfilledHedgeNotional === undefined
+            ? {}
+            : {
+                unfilledHedgeNotionalMicros: unfilledHedgeNotional,
+                minOrderNotionalMicros: f1MinOrderNotionalMicros,
+              }),
+        }).admitted
+      if (!pairOk || abs(basketDirNet + basketHedgeNet) >= abs(basketDirNet))
+        return rejectBasket('hedge_does_not_reduce_net')
+    }
     return { funded, rejected }
   })
