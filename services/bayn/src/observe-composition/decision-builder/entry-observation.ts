@@ -35,11 +35,14 @@ import {
   isSideInPostStopCooldown,
   postStopCooldownWindowForProtocol,
 } from '../../jev/session-stop-cooldown'
+import { isXenonMiddayContinuationPlan } from '../../jev/entry-invalidation'
+import { isXenonPaperParityV2Protocol } from '../../jev/xenon-orders'
 import {
   compileJevEntry,
   JevAwaitingEvidence,
   JevAwaitingFreshWindow,
   jevObservationQuery,
+  jevObservedP2BasisQuery,
   jevPricingQuery,
 } from '../../jev/runtime'
 import type { IntradaySnapshotQuery } from '../../market-data/intraday/model'
@@ -756,6 +759,33 @@ export const compileObserveStrategyDecision = <R>(
               ).pipe(Effect.flatMap(Effect.fail)),
             ),
           )
+    const isV60ObservedP2Entry =
+      !isIntradayAlphaRuntime(input.strategy) &&
+      isV60PaperXenonProtocol(protocol) &&
+      isXenonPaperParityV2Protocol(protocol) &&
+      featureFlags.xenonObservedRanking === true &&
+      decision.selectedSymbols.some((symbol) => {
+        const plan = decision.exitPolicy.plans[symbol]
+        return plan !== undefined && isXenonMiddayContinuationPlan(plan)
+      })
+    const basisQuery =
+      pricingQuery === undefined || !isV60ObservedP2Entry
+        ? undefined
+        : yield* Effect.fromResult(jevObservedP2BasisQuery(input.cycle, protocol, executionSession.calendar, pricingAt))
+    const basisSnapshot =
+      basisQuery === undefined
+        ? undefined
+        : yield* loadIntradaySnapshot(marketData, basisQuery).pipe(
+            Effect.catch((cause) =>
+              classifyIntradayEntrySnapshotFailure(
+                cause,
+                pricingAt,
+                input.cycle.window.submissionCutoffAt,
+                basisQuery,
+                input.cycle.identity.cycleId,
+              ).pipe(Effect.flatMap(Effect.fail)),
+            ),
+          )
     const evaluatedAt = yield* currentUtcInstant
     if (
       Date.parse(evaluatedAt) >= Math.min(sourceExpiresAt, admissionExpiresAt) ||
@@ -776,7 +806,12 @@ export const compileObserveStrategyDecision = <R>(
           'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
         readiness: DecisionReadinessReason.InferenceExpired,
       })
-    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
+    const compiled = yield* Effect.fromResult(
+      compileJevEntry(decision, snapshot, pricingSnapshot, {
+        featureFlags,
+        ...(basisSnapshot === undefined ? {} : { basisSnapshot }),
+      }),
+    )
     if (pricingQuery !== undefined) {
       const evaluatedAtMs = Date.parse(evaluatedAt)
       for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {

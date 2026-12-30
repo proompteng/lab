@@ -148,7 +148,12 @@ const computeTrailing5sTradeBuckets = (
   state: Pick<StreamingProjection, 'hftOfi'>,
   request: IntradaySnapshotQuery,
 ): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => {
-  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return undefined
+  if (
+    request.purpose !== undefined &&
+    request.purpose !== IntradaySnapshotPurpose.EntryPricing &&
+    request.purpose !== IntradaySnapshotPurpose.EntryBasis
+  )
+    return undefined
   const targetSymbols = [...new Set(request.candidateSymbols ?? request.universe)].sort()
   if (targetSymbols.length === 0) return undefined
   const observedAtMs = Date.parse(request.observedAt)
@@ -379,6 +384,18 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       exclusions,
       excluded,
     } = yield* selectStreamingInputs(state, request)
+    if (
+      request.purpose === IntradaySnapshotPurpose.EntryBasis &&
+      request.candidateSymbols !== undefined &&
+      request.candidateSymbols.length > 0 &&
+      request.candidateSymbols.every((symbol) => excluded.has(symbol))
+    )
+      return yield* Result.fail(
+        new IntradaySnapshotFailure({
+          reason: 'not-ready',
+          message: 'No candidate has a fresh quote for entry basis',
+        }),
+      )
     if (
       request.purpose === undefined &&
       request.candidateSymbols !== undefined &&

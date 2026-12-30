@@ -79,7 +79,8 @@ const hasEvictedObservation = (
   observedAtMs: number,
 ): boolean => {
   const liquidation = request.purpose === IntradaySnapshotPurpose.Liquidation
-  const pricing = request.purpose === IntradaySnapshotPurpose.EntryPricing
+  const pricing =
+    request.purpose === IntradaySnapshotPurpose.EntryPricing || request.purpose === IntradaySnapshotPurpose.EntryBasis
   const readsBars = !liquidation && !pricing
   const readsTrades = request.purpose === undefined || pricing
   const startKey = readsBars ? canonicalBarMinuteKey(request.rangeStartAt) : ''
@@ -317,7 +318,10 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
         request.purpose !== IntradaySnapshotPurpose.BreadthRegime
       ) {
         if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
-        if (request.purpose === IntradaySnapshotPurpose.EntryPricing) {
+        if (
+          request.purpose === IntradaySnapshotPurpose.EntryPricing ||
+          request.purpose === IntradaySnapshotPurpose.EntryBasis
+        ) {
           const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
           if (trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start) entries.push(trade)
         }

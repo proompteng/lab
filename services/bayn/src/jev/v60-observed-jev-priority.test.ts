@@ -95,13 +95,18 @@ const assertColdReplayAndCompile = async (
 
   const tampered = { ...cold, selectedSymbols: [alternateSymbol] }
   const pricing = fixture.makePricingSnapshot(target.selectedSymbols, target.decidedAt)
-  const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags }))
+  const basisSnapshot = fixture.makeBasisSnapshot(target.decidedAt)
+  const compiled = Result.getOrThrow(
+    compileJevEntry(target, fixture.snapshot, pricing, { featureFlags, basisSnapshot }),
+  )
   expect(compiled.decision.selectedSymbols).toEqual(target.selectedSymbols)
 
   const decodedTampered = Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tampered)
   if (Result.isSuccess(decodedTampered)) {
     expect(
-      Result.isFailure(compileJevEntry(decodedTampered.success, fixture.snapshot, pricing, { featureFlags })),
+      Result.isFailure(
+        compileJevEntry(decodedTampered.success, fixture.snapshot, pricing, { featureFlags, basisSnapshot }),
+      ),
     ).toBe(true)
   }
 
@@ -129,7 +134,10 @@ const assertFundedShare = async (
   const replay = Result.getOrThrow(cold.result)
   expect(cold.capture.source?.plan.batchId).toBe(batch.plan.batchId)
   const pricing = fixture.makePricingSnapshot([symbol], replay.decidedAt)
-  const compiled = Result.getOrThrow(compileJevEntry(replay, fixture.snapshot, pricing, { featureFlags }))
+  const basisSnapshot = fixture.makeBasisSnapshot(replay.decidedAt)
+  const compiled = Result.getOrThrow(
+    compileJevEntry(replay, fixture.snapshot, pricing, { featureFlags, basisSnapshot }),
+  )
   const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
   expect(doc.dispatchable).toBe(true)
   expect(doc.deltaRisk.map((risk) => risk.evaluation.decision.outcome)).toEqual([RiskOutcome.Approved])

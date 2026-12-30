@@ -19,11 +19,8 @@ import {
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import {
-  evaluateObservedP2SubmitEconomics,
-  evaluateXenonPlanWithFullBasket,
-  originatingXenonDecisionMinute,
-} from './xenon-signals'
+import { evaluateObservedP2SubmitBasis } from './observed-p2-submit-basis'
+import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonEntryWindow } from './xenon-window'
@@ -335,6 +332,39 @@ export const jevPricingQuery = (
     sourceTopics: market.sourceTopics,
     maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
     minimumWatermarkLagMs: 0,
+  })
+}
+
+export const jevObservedP2BasisQuery = (
+  cycle: Pick<AutonomousCycle, 'identity' | 'window'>,
+  protocol: JevProtocol,
+  calendar: MarketHours,
+  observedAt: string,
+): Result.Result<IntradaySnapshotQuery, JevContractError | JevAwaitingEvidence> => {
+  const candidateSymbols = [...new Set(protocol.candidateSymbols)].sort()
+  if (candidateSymbols.length === 0 || protocol.candidateEvidencePolicy === undefined) {
+    return Result.fail(
+      new JevContractError({
+        message: 'Jev observed P2 basis query requires candidate symbols and evidence policy',
+      }),
+    )
+  }
+  const base = jevPricingQuery(
+    cycle,
+    protocol,
+    calendar,
+    observedAt,
+    candidateSymbols,
+    IntradaySnapshotPurpose.EntryBasis,
+  )
+  if (Result.isFailure(base)) return base
+  if (base.success.feed !== 'iex') {
+    return Result.fail(new JevContractError({ message: 'Jev observed P2 basis query requires the IEX equity feed' }))
+  }
+  return Result.succeed({
+    ...base.success,
+    candidateSymbols,
+    candidateEvidencePolicy: protocol.candidateEvidencePolicy,
   })
 }
 
@@ -1027,6 +1057,7 @@ const isStaleTradeAnchoredRejection = (reason: TradeAnchoredEntryRejectionReason
 
 export interface CompileJevEntryOptions {
   readonly featureFlags?: BaynFeatureFlags
+  readonly basisSnapshot?: StrategyMarketSnapshot
 }
 
 export const compileJevEntry = (
@@ -1720,28 +1751,26 @@ export const compileJevEntry = (
           quote === undefined
             ? pricingSnapshot.manifest.maximumQuoteAgeMs
             : jevEntryQuoteMaximumAgeMs(decision, quote.eventAt, pricingSnapshot.manifest.maximumQuoteAgeMs)
-        const submitEconomics = evaluateObservedP2SubmitEconomics({
+        const submitBasis = evaluateObservedP2SubmitBasis({
+          decision,
           symbol,
           side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
           protocol,
-          decisionManifest: decisionSnapshot.manifest,
-          decisionBars: decisionSnapshot.bars,
-          pricingManifest: pricingSnapshot.manifest,
-          pricingQuote: quote,
+          decisionSnapshot,
+          pricingSnapshot,
+          basisSnapshot: options?.basisSnapshot,
           maximumQuoteAgeMs: maximumAgeMs,
-          ...(decision.evidence.observation.xenonHistory === undefined
-            ? {}
-            : { xenonHistory: decision.evidence.observation.xenonHistory }),
+          ...(featureFlags === undefined ? {} : { featureFlags }),
         })
-        if (!submitEconomics.admitted) {
-          if (submitEconomics.category === 'contract') {
-            return yield* Result.fail(new JevContractError({ message: submitEconomics.message }))
+        if (!submitBasis.admitted) {
+          if (submitBasis.category === 'contract') {
+            return yield* Result.fail(new JevContractError({ message: submitBasis.message }))
           }
           return yield* Result.fail(
             new JevAwaitingEvidence({
-              message: submitEconomics.message,
+              message: submitBasis.message,
               readiness:
-                submitEconomics.category === 'stale'
+                submitBasis.category === 'stale'
                   ? DecisionReadinessReason.SnapshotStale
                   : DecisionReadinessReason.NoEligibleCandidate,
             }),

@@ -349,19 +349,24 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     const coldOn = JSON.parse(JSON.stringify(targetOn))
     expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldOn))).toBe(true)
 
-    const pricing = fixture.makePricingSnapshot(
-      targetOn.selectedSymbols,
-      new Date(Date.parse(ranked.decidedAt) + 10).toISOString(),
-    )
-    expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing))).toBe(true)
-    expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: rankingOnly }))).toBe(
-      true,
-    )
+    const pricingAt = new Date(Date.parse(ranked.decidedAt) + 10).toISOString()
+    const pricing = fixture.makePricingSnapshot(targetOn.selectedSymbols, pricingAt)
+    const basisSnapshot = fixture.makeBasisSnapshot(pricingAt)
+    expect(Result.isSuccess(compileJevEntry(targetOn, fixture.snapshot, pricing, { basisSnapshot }))).toBe(true)
     expect(
-      Result.isFailure(compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: defaultBaynFeatureFlags })),
+      Result.isSuccess(
+        compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: rankingOnly, basisSnapshot }),
+      ),
     ).toBe(true)
     expect(
-      Result.isFailure(compileJevEntry(targetAbsent, fixture.snapshot, pricing, { featureFlags: rankingOnly })),
+      Result.isFailure(
+        compileJevEntry(targetOn, fixture.snapshot, pricing, { featureFlags: defaultBaynFeatureFlags, basisSnapshot }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        compileJevEntry(targetAbsent, fixture.snapshot, pricing, { featureFlags: rankingOnly, basisSnapshot }),
+      ),
     ).toBe(true)
   })
 

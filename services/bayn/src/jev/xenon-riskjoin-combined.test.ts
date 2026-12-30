@@ -363,17 +363,26 @@ describe('V60 PAPER combined defaults (conviction + drift + reentry) and two-fla
     if (target.selectedSymbols.length > 0) {
       const sym = target.selectedSymbols[0]!
       const baseQuote = fixture.snapshot.latestQuotes[sym]!
+      const chaseQuote = { ...baseQuote, bidPrice: 101.0, askPrice: 101.02 }
       const chasePricing = {
         ...fixture.snapshot,
+        quotes: fixture.snapshot.quotes.map((quote) =>
+          quote.symbol === sym && quote.sourceOffset === baseQuote.sourceOffset ? chaseQuote : quote,
+        ),
         latestQuotes: {
           ...fixture.snapshot.latestQuotes,
-          [sym]: { ...baseQuote, bidPrice: 101.0, askPrice: 101.02 },
+          [sym]: chaseQuote,
         },
         trades: fixture.snapshot.trades.map((trade) => (trade.symbol === sym ? { ...trade, price: 101.01 } : trade)),
       }
-      expect(Result.isFailure(compileJevEntry(target, fixture.snapshot, chasePricing, { featureFlags: flags }))).toBe(
-        true,
-      )
+      expect(
+        Result.isFailure(
+          compileJevEntry(target, fixture.snapshot, chasePricing, {
+            featureFlags: flags,
+            basisSnapshot: chasePricing,
+          }),
+        ),
+      ).toBe(true)
     }
   })
 

@@ -470,7 +470,10 @@ describe('V60 Jev boundary integrity, controls, and policy preservation', () => 
         const target = Result.getOrThrow(decideJevEntry(evidence, { featureFlags }))
         expect(target.selectedSymbols).toEqual([first!.symbol])
         const pricing = fixture.makePricingSnapshot([first!.symbol], target.decidedAt)
-        const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags }))
+        const basisSnapshot = fixture.makeBasisSnapshot(target.decidedAt)
+        const compiled = Result.getOrThrow(
+          compileJevEntry(target, fixture.snapshot, pricing, { featureFlags, basisSnapshot }),
+        )
         const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
         expect(doc.dispatchable).toBe(true)
         expect(doc.deltaRisk.map((r) => r.evaluation.decision.outcome)).toEqual([RiskOutcome.Approved])
