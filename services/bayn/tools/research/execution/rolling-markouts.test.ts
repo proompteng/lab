@@ -32,6 +32,7 @@ const tape = (proposal: typeof buy | null) => ({
   delayMs: 7000,
   holdMs: 5000,
   maxAgeMs: 1000,
+  exitRetryOffsetsMs: [] as number[],
   sessions: [day(proposal)],
 })
 const report = (plan: typeof buy) => replayRollingMarkouts(tape(plan)).sessions[0]
@@ -126,9 +127,27 @@ test('keeps the denominator when a session has priced, unpriced and missing wind
   const mixed = replayRollingMarkouts({ ...tape(buy), sessions: [{ ...session, windows }] }).sessions[0]
   expect(mixed.counts).toMatchObject({ MARKED: 1, EXIT_UNAVAILABLE: 1, MISSING_WINDOW: 1, NO_SIGNAL: 16 })
   expect(mixed.matchedOnly).toEqual(report(buy).matchedOnly)
+  expect(mixed.allEntries).toBeNull()
+  expect(mixed.unresolvedEntryMicros).toBe('9900990000')
   windows[1] = later
   const paired = replayRollingMarkouts({ ...tape(buy), sessions: [{ ...session, windows }] }).sessions[0]
   expect(paired.matchedOnly).toMatchObject({ feeMicros: '420000', netMicros: '7500000' })
+  expect(paired.unresolvedEntryMicros).toBe('0')
+  expect(paired.allEntries).toBeNull()
+  const retry = {
+    ...buy,
+    quotes: [...buy.quotes.slice(0, 2), book('13', 100_050_000, 100_090_000)],
+  }
+  const completed = replayRollingMarkouts({
+    ...tape(buy),
+    sessions: [{ ...session, windows: [retry, later, ...session.windows.slice(2)] }],
+    exitRetryOffsetsMs: [1000],
+  }).sessions[0]
+  expect(completed.matchedOnly).toEqual(report(buy).matchedOnly)
+  expect(completed.allEntries).toEqual(paired.matchedOnly)
+  expect(completed.unresolvedEntryMicros).toBe('0')
+  expect(completed.unpricedExits).toHaveLength(1)
+  expect(JSON.parse(JSON.stringify(completed))).toEqual(completed)
   expect(priced([book('02'), book('07'), book('12', 99_989_999)]).matchedOnly?.midpointMicros).toBe('-49.5')
 })
 
@@ -140,6 +159,100 @@ test('a short sale cannot exceed the displayed bid or cover past the displayed a
   expect(
     report({ ...short, quotes: [anchor, { ...entry, bidMicros: entry.bidMicros - 1 }, exit] }).counts.LIMIT_MISSED,
   ).toBe(1)
+})
+
+test('keeps the original exit failure and the first executable later quote separate', () => {
+  const quotes = [book('02'), book('07'), book('12', 100_000_000, 100_010_000, 98)]
+  const early = report({ ...buy, quotes })
+  expect(early.matchedOnly).toBeNull()
+  expect(early.unpricedExits).toMatchObject([
+    {
+      origin: 45,
+      minute: 45,
+      symbol: 'NVDA',
+      side: 'LONG',
+      shares: 99,
+      reason: 'EXIT_DEPTH',
+      entryMicros: '100010000',
+      retry: null,
+    },
+  ])
+  expect(early.unresolvedEntryMicros).toBe('9900990000')
+  expect(early.allEntries).toBeNull()
+  const late = replayRollingMarkouts({
+    ...tape({ ...buy, quotes: [...quotes, book('13', 99_910_000), book('17', 101_000_000, 101_010_000)] }),
+    exitRetryOffsetsMs: [1000, 5000],
+  }).sessions[0]
+  expect(late.counts).toEqual(early.counts)
+  expect(late.matchedOnly).toBeNull()
+  expect(late.marks).toEqual([])
+  expect(late.unpricedExits[0].retry).toMatchObject({
+    afterMs: 1000,
+    eventAt: second('13'),
+    exitMicros: '99910000',
+    grossMicros: '-9900000',
+  })
+  expect(late.unresolvedEntryMicros).toBe('0')
+  expect(late.allEntries).toEqual(
+    report({ ...buy, quotes: [...quotes.slice(0, 2), book('12', 99_910_000)] }).matchedOnly,
+  )
+})
+
+test('retrying a short uses a newer ask with sufficient size and respects the exchange cutoff', () => {
+  const plan = {
+    ...buy,
+    side: 'SHORT',
+    historicalSip: [
+      sip('06.99'),
+      { ...sip('12.01'), askShares: 99 },
+      sip('13'),
+      sip('16.999', 100_100_000, 100_200_000),
+    ],
+  }
+  const run = (offsets: number[]) =>
+    replayRollingMarkouts({
+      ...tape(plan),
+      execution: 'HISTORICAL_SIP',
+      exitRetryOffsetsMs: offsets,
+    }).sessions[0]
+  const first = run([1000])
+  expect(first.counts.EXIT_UNAVAILABLE).toBe(1)
+  expect(first.unresolvedEntryMicros).toBe('9999000000')
+  expect(first.allEntries).toBeNull()
+  const retry = run([1000, 5000])
+  expect(retry.unpricedExits[0].retry).toMatchObject({ afterMs: 5000, exitMicros: '100200000' })
+  expect(retry.allEntries?.grossMicros).toBe('-21000000')
+})
+
+test('a retry cannot reuse a delayed pre-deadline quote or choose a withdrawn book', () => {
+  const heldBack = { ...book('11.999'), ingestedAt: second('13') }
+  const quotes = [book('02'), book('07'), heldBack, book('16.5'), book('16.9', 0, 0, 0)]
+  const x = replayRollingMarkouts({
+    ...tape({ ...buy, quotes }),
+    maxAgeMs: 10000,
+    exitRetryOffsetsMs: [1000, 5000],
+  }).sessions[0]
+  expect(x.unpricedExits[0].retry).toBeNull()
+  expect(x.unresolvedEntryMicros).toBe('9900990000')
+  expect(x.allEntries).toBeNull()
+})
+
+test('exit retry offsets are strictly increasing bounded integer milliseconds', () => {
+  for (const exitRetryOffsetsMs of [[-1], [0], [1.5], [1, 1], [15, 4], [60_001], [1, 2, 3, 4, 5, 6]]) {
+    expect(() => replayRollingMarkouts({ ...tape(buy), exitRetryOffsetsMs })).toThrow()
+  }
+})
+
+test('a usable quote before the last failed attempt cannot be used again', () => {
+  const late = { ...book('12.5'), ingestedAt: second('13.5') }
+  const run = (offsets: number[]) =>
+    replayRollingMarkouts({
+      ...tape({ ...buy, quotes: [book('02'), book('07'), late] }),
+      maxAgeMs: 10000,
+      exitRetryOffsetsMs: offsets,
+    }).sessions[0]
+  expect(run([1000, 5000]).allEntries).toBeNull()
+  expect(run([5000]).allEntries?.grossMicros).toBe('-1980000')
 })
 
 test('the latest quote can withdraw liquidity, move past the limit or show insufficient depth', () => {

@@ -51,6 +51,9 @@ const Tape = Schema.Struct({
   delayMs: PositiveIntegerSchema.check(Schema.isLessThan(60_000)),
   holdMs: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(900_000)),
   maxAgeMs: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  exitRetryOffsetsMs: Schema.Array(PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000))).check(
+    Schema.isMaxLength(5),
+  ),
   sessions: Schema.NonEmptyArray(Session),
 })
 type Settings = Omit<typeof Tape.Type, 'sessions'>
@@ -87,7 +90,7 @@ const quoteReader = (symbol: string, rows: readonly (typeof ObservedQuote.Type |
   }
 }
 
-const mark = (plan: typeof Proposal.Type, origin: number, open: bigint, settings: Settings) => {
+const mark = (plan: typeof Proposal.Type, origin: number, open: bigint, sessionClose: bigint, settings: Settings) => {
   const { side, symbol, minute } = plan
   const close = open + BigInt(minute + 1) * minuteNs
   const observed = intradayInstantNanos(plan.observedAt)
@@ -128,29 +131,78 @@ const mark = (plan: typeof Proposal.Type, origin: number, open: bigint, settings
   const direction = long ? 1n : -1n
   if ((price - limit) * direction > 0n) return 'LIMIT_MISSED'
   if (shares > BigInt(long ? entry.askShares : entry.bidShares)) return 'ENTRY_DEPTH'
-  const exit = read(end, settings.maxAgeMs)
-  if (exit === null || exit.event <= begin) return 'EXIT_UNAVAILABLE'
-  if (shares > BigInt(long ? exit.bidShares : exit.askShares)) return 'EXIT_DEPTH'
-  const opposite = BigInt(long ? exit.bidMicros : exit.askMicros)
-  const midpointTwice =
-    BigInt(exit.bidMicros) + BigInt(exit.askMicros) - BigInt(entry.bidMicros) - BigInt(entry.askMicros)
-  return {
-    symbol,
-    side,
-    origin,
-    minute,
-    shares: Number(shares),
-    entryMicros: price,
-    exitMicros: opposite,
-    grossMicros: direction * shares * (opposite - price),
-    twiceMidpointMicros: direction * shares * midpointTwice,
+  const opened = { symbol, side, origin, minute, shares: Number(shares), entryMicros: price }
+  const closeAt = (at: bigint, after: bigint) => {
+    const exit = read(at, settings.maxAgeMs)
+    if (exit === null || exit.event <= after) return 'EXIT_UNAVAILABLE' as const
+    if (shares > BigInt(long ? exit.bidShares : exit.askShares)) return 'EXIT_DEPTH' as const
+    const opposite = BigInt(long ? exit.bidMicros : exit.askMicros)
+    const midpointTwice =
+      BigInt(exit.bidMicros) + BigInt(exit.askMicros) - BigInt(entry.bidMicros) - BigInt(entry.askMicros)
+    return {
+      ...opened,
+      eventAt: exit.eventAt,
+      exitMicros: opposite,
+      grossMicros: direction * shares * (opposite - price),
+      twiceMidpointMicros: direction * shares * midpointTwice,
+    }
   }
+
+  const due = closeAt(end, begin)
+  if (typeof due !== 'string') return due
+  // Keep the fixed-horizon failure even if a later book would support the whole exit.
+  let previous = end
+  for (const afterMs of settings.exitRetryOffsetsMs) {
+    const cut = end + millisecondsAsNanos(afterMs)
+    if (cut >= sessionClose) break
+    const retry = closeAt(cut, previous)
+    if (typeof retry !== 'string') return { opened, reason: due, retry: { ...retry, afterMs } }
+    previous = cut
+  }
+  return { opened, reason: due, retry: null }
 }
+
+type PricedMark = Extract<ReturnType<typeof mark>, { exitMicros: bigint }>
 
 const halfMicros = (twice: bigint) => {
   const abs = twice < 0n ? -twice : twice
   return (twice < 0n ? '-' : '') + String(abs / 2n) + (abs % 2n === 0n ? '' : '.5')
 }
+
+const summarize = (date: string, marks: readonly PricedMark[]) => {
+  if (marks.length === 0) return null
+  const fills: FeeInput[] = []
+  let gross = 0n
+  let twiceMidpoint = 0n
+  let turnover = 0n
+  for (const { symbol, side, shares, entryMicros, exitMicros, grossMicros, twiceMidpointMicros } of marks) {
+    const n = BigInt(shares)
+    const quantityAtoms = n * quantityScale
+    fills.push(
+      { symbol, side: side === 'LONG' ? 'buy' : 'sell', quantityAtoms, notionalMicros: n * entryMicros },
+      { symbol, side: side === 'LONG' ? 'sell' : 'buy', quantityAtoms, notionalMicros: n * exitMicros },
+    )
+    turnover += n * (entryMicros + exitMicros)
+    gross += grossMicros
+    twiceMidpoint += twiceMidpointMicros
+  }
+  const fees = Result.getOrThrow(
+    calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, date),
+  ).totalMicros
+  return {
+    midpointMicros: halfMicros(twiceMidpoint),
+    grossMicros: String(gross),
+    turnoverMicros: String(turnover),
+    feeMicros: String(fees),
+    netMicros: String(gross - fees),
+  }
+}
+
+const proceeds = (result: PricedMark) => ({
+  exitMicros: String(result.exitMicros),
+  grossMicros: String(result.grossMicros),
+  midpointMicros: halfMicros(result.twiceMidpointMicros),
+})
 
 const priceSession = (session: typeof Session.Type, settings: Settings) => {
   const { openAt, closeAt, windows } = session
@@ -184,11 +236,10 @@ const priceSession = (session: typeof Session.Type, settings: Settings) => {
     EXIT_DEPTH: 0,
     MARKED: 0,
   }
-  const marks = []
-  const fills: FeeInput[] = []
-  let gross = 0n
-  let twiceMidpoint = 0n
-  let turnover = 0n
+  const onTime: PricedMark[] = []
+  const recovered: PricedMark[] = []
+  const unpricedExits = []
+  let unresolved = 0n
   for (const [i, origin] of origins.entries()) {
     const plan = windows?.[i]
     const result =
@@ -196,59 +247,52 @@ const priceSession = (session: typeof Session.Type, settings: Settings) => {
         ? 'MISSING_WINDOW'
         : plan === null
           ? 'NO_SIGNAL'
-          : mark(plan, origin, open, settings)
+          : mark(plan, origin, open, close, settings)
     if (typeof result === 'string') {
       counts[result]++
       continue
     }
+    if ('opened' in result) {
+      const { opened, reason, retry } = result
+      counts[reason]++
+      if (retry === null) unresolved += BigInt(opened.shares) * opened.entryMicros
+      else recovered.push(retry)
+      unpricedExits.push({
+        ...opened,
+        entryMicros: String(opened.entryMicros),
+        reason,
+        retry: retry === null ? null : { afterMs: retry.afterMs, eventAt: retry.eventAt, ...proceeds(retry) },
+      })
+      continue
+    }
     counts.MARKED++
-    const { symbol, side, shares, entryMicros, exitMicros, twiceMidpointMicros, grossMicros } = result
-    const n = BigInt(shares)
-    const quantityAtoms = n * quantityScale
-    fills.push(
-      { symbol, side: side === 'LONG' ? 'buy' : 'sell', quantityAtoms, notionalMicros: n * entryMicros },
-      { symbol, side: side === 'LONG' ? 'sell' : 'buy', quantityAtoms, notionalMicros: n * exitMicros },
-    )
-    turnover += n * (entryMicros + exitMicros)
-    gross += grossMicros
-    twiceMidpoint += twiceMidpointMicros
-    marks.push({
-      symbol,
-      side,
-      shares,
-      origin,
-      minute: result.minute,
-      entryMicros: String(entryMicros),
-      exitMicros: String(exitMicros),
-      grossMicros: String(grossMicros),
-      midpointMicros: halfMicros(twiceMidpointMicros),
-    })
+    onTime.push(result)
   }
-  const fees =
-    fills.length === 0
-      ? null
-      : Result.getOrThrow(
-          calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, date),
-        ).totalMicros
+  const matchedOnly = summarize(date, onTime)
+  const complete = unresolved === 0n && counts.MISSING_WINDOW === 0
   return {
     date,
     counts,
-    marks,
-    matchedOnly:
-      fees === null
-        ? null
-        : {
-            midpointMicros: halfMicros(twiceMidpoint),
-            grossMicros: String(gross),
-            turnoverMicros: String(turnover),
-            feeMicros: String(fees),
-            netMicros: String(gross - fees),
-          },
+    marks: onTime.map((m) => ({
+      symbol: m.symbol,
+      side: m.side,
+      shares: m.shares,
+      origin: m.origin,
+      minute: m.minute,
+      entryMicros: String(m.entryMicros),
+      ...proceeds(m),
+    })),
+    matchedOnly,
+    unpricedExits,
+    unresolvedEntryMicros: String(unresolved),
+    allEntries: complete ? (recovered.length === 0 ? matchedOnly : summarize(date, [...onTime, ...recovered])) : null,
   }
 }
 
 export const replayRollingMarkouts = (input: unknown) => {
   const { sessions, ...settings } = Schema.decodeUnknownSync(Tape, strictParseOptions)(input)
+  if (settings.exitRetryOffsetsMs.some((offset, i, offsets) => i > 0 && offset <= offsets[i - 1]))
+    throw new Error('Exit retry offsets must increase')
   const days = sessions.map((s) => priceSession(s, settings))
   for (let i = 1; i < days.length; i++)
     if (days[i].date <= days[i - 1].date) throw new Error('Sessions must be unique and ordered')

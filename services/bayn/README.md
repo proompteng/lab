@@ -181,6 +181,9 @@ shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps 
 
 - Choose the decision `feed` (`iex` or `sip`), a per-proposal `capMicros` (null uses the target), `delayMs` from
   the signal bar close to entry, `holdMs` from entry to exit and `maxAgeMs` for both price samples.
+- Set `exitRetryOffsetsMs` to `[]` for the fixed horizon alone. To study delays, specify up to five increasing
+  whole milliseconds from 1 to 60,000 measured from the **original** exit time. Include the latest book for
+  each attempt. The first adequately sized quote must have a new exchange event after the prior attempt.
 - Supply ordered `sessions` with regular `openAt`, `closeAt` and `windows`. Include one slot per rolling
   checkpoint in order, including on early closes. Use null for no signal, `"MISSING"` for absent evidence
   or null for the entire windows array if the session is unavailable.
@@ -197,7 +200,11 @@ shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps 
 The study sets the limit at the displayed touch seen at proposal time and checks the grace price guard.
 It requires sufficient displayed shares at both samples and a new exchange event after entry. `matchedOnly`
 includes midpoint movement, spread crossing, turnover and modeled session fees for pairs it could price.
-Inspect every rejection count before interpreting it. The study assumes independent proposals and cannot
+An exit failure stays in `counts` and `unpricedExits` with its entry price, quantity and any later price.
+`unresolvedEntryMicros` sums the entry value still missing an exit after all attempts. This measures gross
+entry value across isolated trades. It cannot identify concurrent exposure. The separate `allEntries` result
+recalculates the session fees once, including recovered exits. It is null if any window is missing, any
+entry has no exit or there were no entries. The study assumes independent proposals and cannot
 establish fills, borrow availability, Jev approval, portfolio returns or prospective profitability.
 
 Run the intraday weekly attribution report offline against the retained [intraday audit](../../docs/bayn/live-profitability-audit-runbook.md).
