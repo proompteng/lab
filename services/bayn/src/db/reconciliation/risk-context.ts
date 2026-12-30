@@ -36,6 +36,7 @@ import {
 } from '../../schemas'
 import type { ReconciliationRiskContext } from '../../reconciliation/broker-model'
 import { brokerActivitySourceContentIsConsistent } from '../broker-activity-conflicts'
+import { readOnlyTerminalSubmitRecoveryAtReconciliation } from '../broker-observations/shared'
 import { databaseUtcInstant, type DatabaseClock } from '../clock'
 import { feeActivitiesCovered } from '../fee-posting'
 import {
@@ -355,6 +356,7 @@ export const brokerReconciliationVersionMatches = (
         WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= ${version.reconciledAt}::timestamptz
           AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
             AND mutation.event_type = 'SUBMIT_STARTED')
+          AND NOT ${readOnlyTerminalSubmitRecoveryAtReconciliation(sql, version.reconciledAt)}
       )
       AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
       AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}

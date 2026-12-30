@@ -59,6 +59,7 @@ interface DisposalPayload {
   readonly reservations?: number
   readonly probeNextPollNotBeforeMs?: number | null
   readonly restoredAllowanceMs?: number | null
+  readonly pendingResult?: { readonly cycleId?: string; readonly nextPollNotBeforeMs?: number } | null
   readonly firstProofId?: string | null
   readonly secondProofId?: string | null
   readonly wrongClaimProofId?: string | null
@@ -188,6 +189,8 @@ beforeAll(async () => {
         'invalidated-allowance',
         'transport-no-allowance',
         'pending-probe-retry',
+        'pending-permanent-reject',
+        'pending-cancel-pair',
       ],
       'DISPOSAL_PROBE_BATCH=',
     ),
@@ -875,6 +878,15 @@ test('probePendingProtection recovers committed claim proof on retry without red
   expect(retry?.pendingDiscoveryCallsAfterRetry).toBe(1)
   expect(retry?.pendingDiscoveryCalls).toBe(2)
   expect(retry?.reservations).toBe(1)
+})
+
+test('probePendingProtection returns undefined on non-deferrable rejection and cycleId only on cancel-pair', () => {
+  const permanent = disposalBatch['pending-permanent-reject']
+  const cancelPair = disposalBatch['pending-cancel-pair']
+  expect(permanent?.reservations).toBe(0)
+  expect(permanent?.pendingResult).toBeNull()
+  expect(cancelPair?.reservations).toBe(0)
+  expect(cancelPair?.pendingResult).toEqual({ cycleId: 'cycle-1' })
 })
 
 test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {
