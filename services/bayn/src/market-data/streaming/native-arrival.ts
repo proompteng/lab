@@ -8,7 +8,7 @@ import type { KafkaBootstrapEvidence } from './bootstrap'
 import { StreamingSnapshotEvidenceSchema } from './evidence-schema'
 import { HistoricalMarketArrivalSchema, type HistoricalMarketArrival } from './historical'
 import type { KafkaConsumedRecord } from './kafka'
-import { MarketSourcesSchema, type MarketSources } from './raw-events'
+import { expectedKafkaRecordValue, marketSourceForTopic, MarketSourcesSchema, type MarketSources } from './raw-events'
 import { captureKafkaTransport, CaptureDisposition } from './transport-evidence'
 
 export class NativeArrivalCaptureError extends Data.TaggedError('NativeArrivalCaptureError')<{
@@ -351,7 +351,11 @@ export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: Nativ
             rawBytes.toString('base64') !== record.rawValueBase64 ||
             sha256(rawBytes) !== record.receipt.rawValueSha256 ||
             rawBytes.byteLength !== record.receipt.rawByteLength ||
-            rawBytes.toString('utf8') !== record.record.value)
+            expectedKafkaRecordValue(
+              rawBytes,
+              marketSourceForTopic(epoch.sources, record.record.topic),
+              record.record.topic,
+            ) !== record.record.value)
       )
         return yield* Result.fail(
           new NativeArrivalCaptureError({ message: 'Native arrival lost its bytes, epoch, sequence or timing' }),

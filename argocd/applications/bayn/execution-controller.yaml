@@ -92,19 +92,11 @@ spec:
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
-              value: "dbb7269897ba243c71cb9e48aac47387448fcd952e89b1b8478a5d70affb43d4"
+              value: "50138e53385cebdbadb8c0f20bac8f2611ef1255a6275f42500f15eacd204825"
             - name: BAYN_BROKER_ACCESS
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY
               value: none
-            - name: BAYN_CAPITAL_ACTIVATION_REQUEST
-              valueFrom:
-                secretKeyRef:
-                  name: bayn-alpaca-auth
-                  key: capital-activation-request
-                  optional: true
-            - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
-              value: "{}"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT
@@ -203,6 +195,8 @@ spec:
               value: torghut.technical-features.v1
             - name: BAYN_KAFKA_WEBULL_BARS_TOPIC
               value: dorvud.webull.raw.v1
+            - name: BAYN_KAFKA_TA_SIGNALS_TOPIC
+              value: torghut.ta.signals.v1
             - name: BAYN_KAFKA_TIMESTAMP_POLICY
               value: dorvud.producer-clock.v1
             - name: BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS

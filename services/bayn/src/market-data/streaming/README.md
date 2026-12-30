@@ -297,7 +297,7 @@ Bar history retains at most four winning revisions for each of 391 equity minute
 ## Technical indicator evidence
 
 `BAYN_KAFKA_TECHNICAL_FEATURES_TOPIC=torghut.technical-features.v1` subscribes the same scoped consumer to Dorvud's
-`dorvud.technical-feature.v1` messages. The definition is `dorvud.technical-indicators-1m.v1`. The producer publishes
+`dorvud.technical-feature.v1` messages. The definition is `dorvud.technical-indicators-1m.v2`. The producer publishes
 EMA 12/26, MACD/signal/histogram, RSI 14, Bollinger bands 20, five-minute/session weighted close and source VWAP,
 and volatility over 60 log returns. Each scalar carries its own readiness and explicit units. Bayn validates the
 versioned definition, payload hash, identity, session bounds, source references, readiness and numeric domains.
@@ -311,16 +311,16 @@ snapshot. Recorded live and simulated snapshots reproduce this evidence and reje
 The selected market source owns the optional topic. Sharing a consumer with equities does not attach their technical
 topic to a crypto snapshot or its bootstrap evidence.
 
-An observed replacement supersedes an older technical receipt for the same session and window, even if its raw
-correction has not arrived yet. Selection and diagnostics leave that window unavailable until the replacement
-matches; earlier observations still use only the revisions available at that time.
+Bayn compares revisions for the same session and minute using the input bars' ingestion times, partitions and offsets.
+An older replay or a subset of the same inputs cannot displace a correction. A genuine replacement whose raw bars
+have yet to arrive leaves the window unavailable. Earlier decisions retain the evidence available at their cutoff.
+The projection keeps up to four revisions per minute and up to 64 receipts per symbol.
 
-Missing, late, mismatched or malformed technical input remains unavailable. It cannot authorize a baseline entry or
-invalidate otherwise accepted raw and rolling inputs. A technical rejection invalidates older optional receipts until
-a later distinct valid snapshot arrives. Optional receipt and rejection retention is bounded. The existing strategy,
-thresholds, ranking, risk policy and behavior/parameter hashes remain unchanged; these indicators are retained evidence
-for subsequent strategy research, not a new claimed trading edge. The original input-cut shape is retained when the
-optional topic is unconfigured.
+Unsupported or malformed records invalidate older technical receipts until a distinct valid receipt arrives.
+The raw and rolling inputs remain independent. A missing scalar stays unknown. The optional SPY benchmark uses
+completed bars, so its absence from the candidate receipt list is expected. The Jev order-flow protocol uses
+the verified candidate readings in its compact observed market context. It keeps incomplete indicator coverage
+separate from broken bars. The original input shape is retained when the optional topic is unconfigured.
 
 Frozen replay sources can include `universe.topics.technicalFeatures`. That topic and its retained source bytes are
 bound to the run and reproduced cut. Raw, rolling and technical topics must be distinct. Rolling regeneration binds

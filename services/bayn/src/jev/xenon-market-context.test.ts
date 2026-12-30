@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
+import { IsoDateSchema } from '../schemas'
 import { WebullSession } from '../market-data/webull-contract'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
@@ -12,6 +13,7 @@ import { webullEntryContextPolicy, type WebullEntryContext } from './webull-entr
 import {
   WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS,
   marketContextForCandidate,
+  sessionMarketContext,
   type XenonMarketContext,
 } from './xenon-market-context'
 import {
@@ -675,4 +677,24 @@ describe('executable V60 PAPER observed selection wiring', () => {
     mismatched.numericalState.xenonCandidate.featureInputs.marketContext.webullBarAgreement = 'UNAVAILABLE'
     expect(Result.isFailure(buildMutated(mismatched))).toBe(true)
   })
+})
+
+test('overnight divergence compares returns at the exact visible open, excluding gaps and discontinuities', () => {
+  const market = {
+    webullBarDirection: 'UNAVAILABLE',
+    webullCloseVsIex: 'UNAVAILABLE',
+    webullBarAgreement: 'UNAVAILABLE',
+    benchmarkRegime: 'NEUTRAL',
+  } as const
+  const prior = { sessionDate: Schema.decodeUnknownSync(IsoDateSchema)('2026-12-28'), open: 100, close: 110 }
+  const first = { minuteBeforeWindowEnd: 61, volume: 400, open: 121 }
+  const read = (opening = first, date = '2026-12-29') => sessionMarketContext(market, prior, opening, 60, date)
+  expect(read().overnightVsPriorIntraday).toBe('EQUAL')
+  expect(read({ ...first, open: 120.99 }).overnightVsPriorIntraday).toBe('LOWER')
+  expect(read({ ...first, open: 121.01 }).overnightVsPriorIntraday).toBe('HIGHER')
+  expect(read({ ...first, volume: 0 })).toEqual(market)
+  expect(read({ ...first, minuteBeforeWindowEnd: 60 })).toEqual(market)
+  expect(read({ ...first, open: 132 })).toEqual(market)
+  expect(read(first, '2026-12-28')).toEqual(market)
+  expect(sessionMarketContext(market, { ...prior, open: 55 }, first, 60, '2026-12-29')).toEqual(market)
 })
