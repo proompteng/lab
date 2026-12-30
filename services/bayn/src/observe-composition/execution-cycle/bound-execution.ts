@@ -1,13 +1,14 @@
-import { Effect, Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
 
 import { BrokerRead } from '../../broker/alpaca/model'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
 import { recover as recoverMutation, type PreparedProtectionClose } from '../../execution/coordinator'
+import { IntentState, TerminalOutcome } from '../../execution/contracts'
 import { IntentStore } from '../../execution/intents/domain'
 import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSubject } from '../../execution/mandate'
-import { MutationStore } from '../../execution/mutations/model'
+import { MutationEventType, MutationStore } from '../../execution/mutations/model'
 import { SubmissionDenialReason } from '../../execution/submission-denial'
 import { jevBrokerEvidenceFreshUntilMs } from '../../jev/exit'
 import { quantityScale } from '../../quantity'
@@ -93,6 +94,7 @@ export interface PrepareNextMutationIntentInput {
   readonly reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, ReconciliationRuntime>
   readonly allowSubmit?: boolean
   readonly drainOpenOrders?: boolean
+  readonly confirmedReconciledTerminalIntentIds?: ReadonlyMap<string, string>
 }
 
 export const prepareNextMutationIntent = (
@@ -112,6 +114,7 @@ export const prepareNextMutationIntent = (
       readFacts: readMutationPreparationFacts,
       restrictAuthority: restrictMutationAuthority,
     },
+    request.confirmedReconciledTerminalIntentIds,
   )
 
 export const executePreparedMutationCycleStep = (
@@ -136,6 +139,7 @@ export const executePreparedMutationCycleStep = (
       })
     }
     yield* Effect.logInfo('Execution mutation selected').pipe(Effect.annotateLogs(logContext))
+    const preserveBrokerStateCache = step.action === 'RECOVER_SUBMIT' && step.reconciledFullFillAt !== undefined
     const execute =
       capability._tag !== 'RecoveryOnly'
         ? executeMutationIntent(
@@ -146,12 +150,14 @@ export const executePreparedMutationCycleStep = (
             step.action === 'CANCEL' ? step.cancellationAdmission : undefined,
             protectionClose,
             regularEquityCloseAt,
+            preserveBrokerStateCache,
           )
         : executeMutationIntentWithExecutor({
             executor: { recover: recoverMutation },
             intentId: step.intentId,
             action: step.action,
             submitExpiresAt: step.action === 'SUBMIT' ? step.submitExpiresAt : undefined,
+            preserveBrokerStateCache,
           })
     const executed = yield* execute.pipe(
       Effect.tapError((error) =>
@@ -269,6 +275,8 @@ export const executeBoundExecutionCycle = (
     let closeOnly = false
     let phaseInput = entryPhaseInput
     let step: PreparedMutationCycleStep | undefined
+    let entryContinuationAllowed = false
+    const confirmedReconciledTerminalIntentIds = new Map<string, string>()
     let phase = stepBoundCyclePhase(startBoundCyclePhase(), {
       type: 'START',
       closeDue,
@@ -425,6 +433,7 @@ export const executeBoundExecutionCycle = (
               executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
             }
           : entryPhaseInput
+        entryContinuationAllowed = !closeOnly
         const submissionObservedAt = yield* currentUtcInstant
         step = yield* prepareNextMutationIntent({
           input: phaseInput,
@@ -439,8 +448,89 @@ export const executeBoundExecutionCycle = (
             submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
             observedAt: submissionObservedAt,
           }),
+          ...(entryContinuationAllowed ? { confirmedReconciledTerminalIntentIds } : {}),
         })
       }
+    }
+    const intentStore = yield* IntentStore
+    const mutationStore = yield* MutationStore
+    const regularEquityCloseAt = regularEquitySessionCloseAt(
+      document.executionSession?.calendar,
+      cycle.identity.executionSessionDate,
+    )
+    for (let continuation = 0; continuation < document.orderedIntentIds.length + 1; continuation += 1) {
+      if (step._tag !== 'Execute') break
+      const outcome = yield* executePreparedMutationCycleStep(
+        cycle,
+        step,
+        capability,
+        closeOnly,
+        undefined,
+        regularEquityCloseAt,
+      )
+      const reconciledFullFillAt = step.action === 'RECOVER_SUBMIT' ? step.reconciledFullFillAt : undefined
+      const canContinueFullFill =
+        entryContinuationAllowed &&
+        !closeOnly &&
+        reconciledFullFillAt !== undefined &&
+        outcome._tag === 'PostMutationReconciliation' &&
+        outcome.brokerRefreshRequired === false &&
+        !confirmedReconciledTerminalIntentIds.has(step.intentId)
+      if (!canContinueFullFill) return outcome
+      const nowMs = Date.parse(yield* currentUtcInstant)
+      const reconciledAtMs = Date.parse(reconciledFullFillAt)
+      if (
+        !Number.isFinite(nowMs) ||
+        !Number.isFinite(reconciledAtMs) ||
+        nowMs >= reconciledAtMs + policy.maxBrokerStateAgeMs
+      ) {
+        if (capability._tag !== 'RecoveryOnly') {
+          yield* capability.executionProgram.invalidateBrokerState
+        }
+        return outcome
+      }
+      const record = Option.getOrUndefined(
+        yield* intentStore
+          .read(step.intentId)
+          .pipe(
+            Effect.mapError((cause) =>
+              mutationRunnerError({ message: 'recovered execution intent readback failed', cause, failure: 'store' }),
+            ),
+          ),
+      )
+      const latest = yield* mutationStore
+        .latest(step.intentId, MutationOperation.Submit)
+        .pipe(
+          Effect.mapError((cause) =>
+            mutationRunnerError({ message: 'recovered submit evidence readback failed', cause, failure: 'store' }),
+          ),
+        )
+      if (
+        record?.intent.state !== IntentState.Terminal ||
+        record.intent.terminalOutcome !== TerminalOutcome.Filled ||
+        latest?.operation !== MutationOperation.Submit ||
+        latest.eventType !== MutationEventType.RecoveryFound ||
+        latest.brokerOrderId === undefined
+      ) {
+        return outcome
+      }
+      confirmedReconciledTerminalIntentIds.set(step.intentId, latest.brokerOrderId)
+      const nextObservedAt = yield* currentUtcInstant
+      step = yield* prepareNextMutationIntent({
+        input: phaseInput,
+        preparation,
+        policy,
+        cycle,
+        document,
+        reconcile,
+        allowSubmit: executionMutationSubmissionAllowed({
+          capability: capability._tag,
+          phase: 'ENTRY',
+          submissionCutoffAt: entrySubmissionCutoffAt,
+          observedAt: nextObservedAt,
+        }),
+        confirmedReconciledTerminalIntentIds,
+      })
     }
     if (step._tag !== 'Execute') {
       if (step._tag !== 'Complete') return step
@@ -618,12 +708,8 @@ export const executeBoundExecutionCycle = (
           return step
       }
     }
-    return yield* executePreparedMutationCycleStep(
-      cycle,
-      step,
-      capability,
-      closeOnly,
-      undefined,
-      regularEquitySessionCloseAt(document.executionSession?.calendar, cycle.identity.executionSessionDate),
-    )
+    return yield* mutationRunnerError({
+      message: 'bound execution cycle exceeded its same-pass recovery continuation bound',
+      failure: 'contract',
+    })
   })

@@ -371,6 +371,8 @@ export interface ExecutionCycleIntentTerminalEvidence {
   readonly updatedAt: string
   readonly latestMutationAt?: string
   readonly terminalDisposition?: ExecutionIntentTerminalDisposition
+  readonly reconciledTerminalRecoveryConfirmed?: boolean
+  readonly reconciledEvidenceAt?: string
 }
 
 export interface ExecutionCycleReconciliationEvidence {
@@ -417,14 +419,29 @@ export const decideExecutionPhaseCompletion = (
   if (!reconciliation.accountingExact) return { _tag: 'Wait', reason: 'accounting-inexact' }
   if (reconciliation.unknownMutationCount !== 0) return { _tag: 'Wait', reason: 'unknown-mutation' }
   if (reconciliation.unknownOrderCount !== 0) return { _tag: 'Wait', reason: 'unknown-order' }
-  const latestEvidenceAt = Math.max(
-    Date.parse(documentCreatedAt),
-    ...intents.flatMap((intent) => [
+  const reconciledAtMs = Date.parse(reconciliation.reconciledAt)
+  let latestEvidenceAt = Date.parse(documentCreatedAt)
+  for (const intent of intents) {
+    if (
+      phase === 'ENTRY' &&
+      intent.state === IntentState.Terminal &&
+      intent.terminalOutcome === TerminalOutcome.Filled &&
+      intent.reconciledTerminalRecoveryConfirmed === true &&
+      intent.reconciledEvidenceAt !== undefined
+    ) {
+      const evidenceMs = Date.parse(intent.reconciledEvidenceAt)
+      if (!Number.isFinite(evidenceMs) || evidenceMs > reconciledAtMs) {
+        return { _tag: 'Wait', reason: 'reconciliation-not-later' }
+      }
+      continue
+    }
+    latestEvidenceAt = Math.max(
+      latestEvidenceAt,
       Date.parse(intent.updatedAt),
       Date.parse(intent.latestMutationAt ?? intent.updatedAt),
-    ]),
-  )
-  if (Date.parse(reconciliation.reconciledAt) <= latestEvidenceAt) {
+    )
+  }
+  if (reconciledAtMs <= latestEvidenceAt) {
     return { _tag: 'Wait', reason: 'reconciliation-not-later' }
   }
   if (phase === 'CLOSE' && reconciliation.openPositionCount !== 0) return { _tag: 'Wait', reason: 'open-position' }
@@ -520,6 +537,7 @@ export type PreparedMutationCycleStep =
       readonly intentId: string
       readonly observedAt: string
       readonly reconciledTerminalObservation?: true
+      readonly reconciledFullFillAt?: string
     }
   | {
       readonly _tag: 'Execute'
