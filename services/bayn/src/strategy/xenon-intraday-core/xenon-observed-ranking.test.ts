@@ -814,7 +814,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(sel.rqBps).toBeCloseTo(30, 6)
   })
 
-  test('checks a benchmark on its own side before it can veto the rest of the universe', () => {
+  test('keeps a valid contrary benchmark veto active despite account blocks while market failures rotate it', () => {
     for (const dir of [1, -1] as const) {
       const s = baseScenario({
         defaultRet30Bps: dir * 5,
@@ -828,6 +828,13 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         eligibleCandidate: (sym, side) => sym !== 'QQQ' || side === blocked,
       })
       expect(unblocked.side).toBeNull()
+      const accountBlocked = selectObservedP2Candidates({
+        ...input,
+        eligibleCandidate: (sym, side) => sym !== 'QQQ' || side !== blocked,
+      })
+      expect(accountBlocked.rqBps).toBeCloseTo(-dir * 35, 6)
+      expect(accountBlocked.side).toBeNull()
+      expect(accountBlocked.shortEligibilitySymbols).toEqual([])
       const qqq = v52CandidateSymbols.indexOf('QQQ')
       const invalidStats = (stats: Partial<XenonObservedBarWindowStats>) => ({
         observed: {
@@ -835,8 +842,9 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
           windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
         },
       })
+      const thinMoveSide = dir === 1 ? makeQuote(100 - 0.35, 1, 4_000, 80_000) : makeQuote(100 + 0.35, 1, 80_000, 4_000)
       for (const override of [
-        { eligibleCandidate: (sym: string, side: string) => sym !== 'QQQ' || side !== blocked },
+        { observed: { quotes: s.quotes.with(qqq, thinMoveSide), windowStats: s.windowStats } },
         { atr: s.atr.with(qqq, 0) },
         invalidStats({ pathEfficiency: null }),
         invalidStats({ retRecentBps: dir * 25 }),
@@ -885,7 +893,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     }
   })
 
-  test('only preflights ETF borrow that can still affect a basket with a filled SHORT benchmark', () => {
+  test('does not preflight ETF borrow when a weak benchmark already vetoes a pinned SHORT basket', () => {
     const s = baseScenario({
       defaultRet30Bps: -5,
       ret30Bps: { QQQ: -35, IWM: -5, AMD: -110, MSFT: -80 },
@@ -897,11 +905,12 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       ...input,
       observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('IWM'), makeQuote(99.95, 1)) },
     })
+    expect(weakFirst.rqBps).toBeCloseTo(-5, 6)
     expect(weakFirst.side).toBeNull()
-    expect(weakFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
+    expect(weakFirst.shortEligibilitySymbols).toEqual([])
   })
 
-  test('a flat ETF needs depth and permission on the same side to count as evidence', () => {
+  test('a flat ETF needs market depth on either side, not account permission, to count as benchmark evidence', () => {
     for (const side of ['LONG', 'SHORT'] as const) {
       const quote = side === 'LONG' ? makeQuote(100, 1, 500, 50_000) : makeQuote(100, 1, 50_000, 500)
       const s = baseScenario({ ret30Bps: { QQQ: 0, IWM: 30 }, quotes: { QQQ: quote } })
@@ -909,13 +918,19 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       const flat = selectObservedP2Candidates(input)
       expect(flat.rqBps).toBe(0)
       expect(flat.side).toBeNull()
-      expect(flat.shortEligibilitySymbols).toEqual(side === 'SHORT' ? ['QQQ'] : [])
+      expect(flat.shortEligibilitySymbols).toEqual([])
       const blocked = selectObservedP2Candidates({
         ...input,
         eligibleCandidate: (sym, proposed) => sym !== 'QQQ' || proposed !== side,
       })
-      expect(blocked.rqBps).toBeCloseTo(30, 6)
+      expect(blocked.rqBps).toBe(0)
+      expect(blocked.side).toBeNull()
     }
+    const bothThin = baseScenario({
+      ret30Bps: { QQQ: 0, IWM: 30 },
+      quotes: { QQQ: makeQuote(100, 1, 500, 500) },
+    })
+    expect(selectObservedP2Candidates({ ...bothThin, policy, symbols, observed: bothThin }).rqBps).toBeCloseTo(30, 6)
   })
 
   test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
@@ -1447,5 +1462,109 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 180,
       }),
     ).toContain('VWAP')
+  })
+
+  test('keeps Dec 29 P2 rqBps anchored at QQQ (+3.4bp) across own cooldown and borrow blocks', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 8.2,
+      ret30Bps: { QQQ: 3.4, IWM: -13.5 },
+    })
+    const input = { ...s, policy, symbols, observed: s }
+    const clean = selectObservedP2Candidates(input)
+    const qqqLongBlocked = selectObservedP2Candidates({
+      ...input,
+      eligibleCandidate: (symbol, side) => !(symbol === 'QQQ' && side === 'LONG'),
+    })
+    const qqqAndIwmBlocked = selectObservedP2Candidates({
+      ...input,
+      eligibleCandidate: (symbol, side) =>
+        !(symbol === 'QQQ' && side === 'LONG') && !(symbol === 'IWM' && side === 'SHORT'),
+    })
+
+    for (const result of [clean, qqqLongBlocked, qqqAndIwmBlocked]) {
+      expect(result.rqBps).toBeCloseTo(3.4, 6)
+      expect(result.side).toBeNull()
+      expect(result.coreLegs).toEqual([])
+      expect(result.etfLegs).toEqual([])
+      expect(result.shortEligibilitySymbols).toEqual([])
+    }
+  })
+
+  test('keeps P2 market axis invariant to account eligibility while honoring benchmark vetoes and market failures', () => {
+    // 1. Headwind veto: QQQ -35bp vetoes +25bp IWM even when QQQ SHORT is blocked by account/borrow.
+    const vetoScenario = baseScenario({
+      defaultRet30Bps: 5,
+      ret30Bps: { QQQ: -35, IWM: 25, MU: 80, TSLA: 75 },
+      quotes: { QQQ: makeQuote(99.65, 1) },
+    })
+    const vetoInput = { ...vetoScenario, policy, symbols, observed: vetoScenario }
+    const vetoBaseline = selectObservedP2Candidates(vetoInput)
+    const vetoShortBlocked = selectObservedP2Candidates({
+      ...vetoInput,
+      eligibleCandidate: (symbol, side) => !(symbol === 'QQQ' && side === 'SHORT'),
+    })
+    expect(vetoBaseline.rqBps).toBeCloseTo(-35, 6)
+    expect(vetoBaseline.side).toBeNull()
+    expect(vetoShortBlocked.rqBps).toBeCloseTo(-35, 6)
+    expect(vetoShortBlocked.rqBenchmarkAtr10Bps).toBe(vetoBaseline.rqBenchmarkAtr10Bps)
+    expect(vetoShortBlocked.side).toBeNull()
+    expect(vetoShortBlocked.shortEligibilitySymbols).toEqual([])
+
+    // 2. Admitted SHORT: unshortable QQQ keeps rqBps/ATR/direction anchored to QQQ and substitutes IWM as ETF leg.
+    const shortScenario = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -110, MSFT: -95 },
+    })
+    const qqqIdx = symbols.findIndex((meta) => meta.symbol === 'QQQ')
+    const shortAtr = shortScenario.atr.with(qqqIdx, 180)
+    const shortInput = { ...shortScenario, atr: shortAtr, policy, symbols, observed: shortScenario }
+    const shortQqqBlocked = selectObservedP2Candidates({
+      ...shortInput,
+      eligibleCandidate: (symbol, side) => !(symbol === 'QQQ' && side === 'SHORT'),
+    })
+    expect(shortQqqBlocked.rqBps).toBeCloseTo(-35, 6)
+    expect(shortQqqBlocked.rqBenchmarkAtr10Bps).toBe(180)
+    expect(shortQqqBlocked.side).toBe(-1)
+    expect(shortQqqBlocked.coreLegs.map((leg) => leg.sym)).toEqual(['AMD', 'MSFT'])
+    expect(shortQqqBlocked.etfLegs.map((leg) => leg.sym)).toEqual(['IWM'])
+    expect(shortQqqBlocked.shortEligibilitySymbols).not.toContain('QQQ')
+    expect(shortQqqBlocked.shortEligibilitySymbols).toContain('IWM')
+
+    const shortBothEtfsBlocked = selectObservedP2Candidates({
+      ...shortInput,
+      eligibleCandidate: (symbol, side) => !(side === 'SHORT' && (symbol === 'QQQ' || symbol === 'IWM')),
+    })
+    expect(shortBothEtfsBlocked.rqBps).toBeCloseTo(-35, 6)
+    expect(shortBothEtfsBlocked.rqBenchmarkAtr10Bps).toBe(180)
+    expect(shortBothEtfsBlocked.side).toBe(-1)
+    expect(shortBothEtfsBlocked.coreLegs.map((leg) => leg.sym)).toEqual(['AMD', 'MSFT'])
+    expect(shortBothEtfsBlocked.etfLegs).toEqual([])
+    expect(shortBothEtfsBlocked.shortEligibilitySymbols).not.toContain('QQQ')
+    expect(shortBothEtfsBlocked.shortEligibilitySymbols).not.toContain('IWM')
+
+    // 3. Negative market-failure cases STILL disqualify QQQ as benchmark.
+    const posThin = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
+      quotes: { QQQ: makeQuote(100.35, 2, 80_000, 4_999) },
+    })
+    expect(selectObservedP2Candidates({ ...posThin, policy, symbols, observed: posThin }).rqBps).toBeCloseTo(-20, 6)
+
+    const negThin = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: -35, IWM: 20, AMD: 80, MSFT: 70 },
+      quotes: { QQQ: makeQuote(99.65, 2, 4_999, 80_000) },
+    })
+    expect(selectObservedP2Candidates({ ...negThin, policy, symbols, observed: negThin }).rqBps).toBeCloseTo(20, 6)
+
+    const flatBothThin = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 0, IWM: 30, AMD: 80, MSFT: 70 },
+      quotes: { QQQ: makeQuote(100, 2, 4_999, 4_999) },
+    })
+    expect(selectObservedP2Candidates({ ...flatBothThin, policy, symbols, observed: flatBothThin }).rqBps).toBeCloseTo(
+      30,
+      6,
+    )
   })
 })
