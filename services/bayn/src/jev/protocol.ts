@@ -21,7 +21,7 @@ import {
   jevUniverse,
   v52EquityOnlyJevMarketProfiles,
 } from './markets'
-import { hasRiskSymmetryProtocol, isJevProtocolV59 } from './protocol-features'
+import { hasRiskSymmetryProtocol, isJevProtocolV59, isJevProtocolV60 } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
 import {
   JevProtocolSchema,
@@ -38,6 +38,7 @@ import {
   v58EquityPolicyHash,
   v59EquityPolicyHash,
   v60EquityPolicyHash,
+  v60OrderFlowEquityPolicyHash,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -135,12 +136,16 @@ export {
   resolveXenonRiskScaleSelection,
   symmetricQuestionPolicyHash,
   usesReconciledXenonBaskets,
+  usesXenonCompletedOrderFlow,
   usesXenonVetoes,
   v58EquityPolicyHash,
   v59EquityPolicy,
   v59EquityPolicyHash,
   v60EquityPolicy,
   v60EquityPolicyHash,
+  v60EquityPolicyHashes,
+  v60OrderFlowEquityPolicy,
+  v60OrderFlowEquityPolicyHash,
   v60XenonScaledSizingPolicy,
   verifiedStopQuestionPolicyHash,
   xenonBaselineRiskSelection,
@@ -390,6 +395,11 @@ export const candidateJevProtocolV60Document = Object.freeze({
   maximumSymbolWeight: v60MaximumSymbolWeight,
 } as const)
 
+export const candidateJevProtocolV60OrderFlowDocument = Object.freeze({
+  ...candidateJevProtocolV60Document,
+  equityPolicyHash: v60OrderFlowEquityPolicyHash,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -443,6 +453,9 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === morningV59EquityPolicyHash) return retainedMorningV59Document
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
+  }
+  if (isJevProtocolV60(protocol) && protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash) {
+    return candidateJevProtocolV60OrderFlowDocument
   }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }
@@ -549,4 +562,8 @@ export const candidateJevProtocolV59Identity = makeCandidateJevProtocolIdentity(
 export const candidateJevProtocolV60Identity = makeCandidateJevProtocolIdentity(
   candidateJevProtocolV60Document,
   v60EquityPolicyHash,
+)
+export const candidateJevProtocolV60OrderFlowIdentity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV60OrderFlowDocument,
+  v60OrderFlowEquityPolicyHash,
 )

@@ -6,7 +6,8 @@ import {
   isJevProtocolV60,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import { v59XenonJevPolicyHash, v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { buildChartQuestions, chartPolicyFor } from './chart-questions'
@@ -547,10 +548,17 @@ const hashJevBatchQuestionSet = (
   Result.gen(function* () {
     const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
     if (protocols.some(usesXenonJevSystemOneFilter)) {
-      const v60 = protocols.some(isJevProtocolV60)
-      if (!protocols.every((protocol) => usesXenonJevSystemOneFilter(protocol) && isJevProtocolV60(protocol) === v60))
+      if (!protocols.every(usesXenonJevSystemOneFilter)) return yield* invalid('Jev batch mixes Xenon question sets')
+      const policyHashFor = (protocol: (typeof protocols)[number]) =>
+        usesXenonCompletedOrderFlow(protocol)
+          ? v60OrderFlowXenonJevPolicyHash
+          : isJevProtocolV60(protocol)
+            ? v60XenonJevPolicyHash
+            : v59XenonJevPolicyHash
+      const firstHash = policyHashFor(protocols[0]!)
+      if (!protocols.every((protocol) => policyHashFor(protocol) === firstHash))
         return yield* invalid('Jev batch mixes Xenon question sets')
-      return v60 ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
+      return firstHash
     }
     const specifications = []
     for (const [index, candidate] of candidates.entries()) {

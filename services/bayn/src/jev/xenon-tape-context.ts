@@ -9,6 +9,13 @@ import {
   classifyVolumeRatioValue,
   parseUtcNanos,
 } from './xenon-observed-market'
+import {
+  DirectionalFlowSchema,
+  OrderFlowCoverageSchema,
+  UNAVAILABLE_ORDER_FLOW_SUMMARY,
+  classifyCompleted5sOrderFlow,
+  type Completed5sOrderFlowEvidence,
+} from './xenon-order-flow'
 
 export const TAPE_CONTEXT_MAX_BYTES = 500
 
@@ -59,6 +66,26 @@ export const UNAVAILABLE_TAPE_CONTEXT: XenonTapeContext = Object.freeze({
   recentWindowRangeLocation: 'UNAVAILABLE',
   fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
   latestPrintVsQuote: 'UNAVAILABLE',
+})
+
+export const TapeContextWithOrderFlowSchema = Schema.Struct({
+  ...TapeContextSchema.fields,
+  orderFlowCoverage: OrderFlowCoverageSchema,
+  quoteOrderFlow: DirectionalFlowSchema,
+  signedTradeFlow: DirectionalFlowSchema,
+})
+
+export type XenonTapeContextWithOrderFlow = typeof TapeContextWithOrderFlowSchema.Type
+
+export const XenonTapeContextAnySchema = Schema.Union([TapeContextWithOrderFlowSchema, TapeContextSchema])
+export type XenonTapeContextAny = typeof XenonTapeContextAnySchema.Type
+
+export const isTapeContextWithOrderFlow = (value: XenonTapeContextAny): value is XenonTapeContextWithOrderFlow =>
+  'orderFlowCoverage' in value
+
+export const UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW: XenonTapeContextWithOrderFlow = Object.freeze({
+  ...UNAVAILABLE_TAPE_CONTEXT,
+  ...UNAVAILABLE_ORDER_FLOW_SUMMARY,
 })
 
 const asRecord = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
@@ -287,3 +314,19 @@ export const tapeContextForCandidate = (input: {
     latestPrintVsQuote,
   }
 }
+
+export const tapeContextWithOrderFlowForCandidate = (input: {
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly observedAt: string
+  readonly windowEndAt: string
+  readonly lastBarEventAt: string
+  readonly lastClose: number
+  readonly maximumQuoteAgeMs: number
+  readonly session: unknown
+  readonly candidate: unknown
+  readonly completedOrderFlow: Pick<Completed5sOrderFlowEvidence, 'quoteBuckets' | 'tradeBuckets'> | undefined
+}): XenonTapeContextWithOrderFlow => ({
+  ...tapeContextForCandidate(input),
+  ...classifyCompleted5sOrderFlow(input.completedOrderFlow, input.side),
+})
