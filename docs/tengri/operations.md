@@ -513,23 +513,22 @@ curl --fail --silent --show-error \
 cargo fmt --manifest-path services/tengri/Cargo.toml --check
 cargo clippy --manifest-path services/tengri/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path services/tengri/Cargo.toml --locked --all-targets
+bash services/tengri/test-runtime.sh
 bash services/tengri/test-rpc-interop.sh
 kustomize build argocd/applications/tengri > /tmp/tengri-rendered.yaml
 kustomize build argocd/applications/tengri-devices > /tmp/tengri-devices-rendered.yaml
-shellcheck services/tengri/network.sh services/tengri/test-kvm*.sh
+shellcheck services/tengri/network.sh
 bun run lint:argocd
 ```
 
-The isolated KVM runner preserves JSON timing results, host test logs, and Firecracker logs before removing its own
-private container and volumes. Its real-guest test checks same-shell/file continuity, current owner/epoch, host SVID
-rotation, and snapshot page eviction. Routine image publication gates on three real sleep/resume cycles per
-architecture, with every resume below one second. A three-minute first sleep exercises renewal beyond the previous
-host certificate lifetime. The manual `Tengri images` workflow input `kvm_samples=50` runs the longer performance
-qualification. Smoke receipts have `validationMode: smoke` and a null p95; they do not establish a latency
-distribution. This boundary excludes BFF authentication, real Kubernetes latency, raw PVC
-allocation, fresh-creation distribution, and six concurrent guests. Those exclusions remain acceptance requirements,
-not inferred successes. Measure at least 50 fresh prepared creations and 50 cold-cache resumes through the authenticated
-product path before claiming p95 below one second. Report sleep duration separately.
+The [image workflow](../../.github/workflows/tengri-images.yml) verifies builds and paired boot artifacts.
+It does not exercise a live guest. Confirm that reopening the desktop preserves the workspace, files and chat
+history. If a workspace was stopped under the old idle policy, check that an authorized visit opens it directly.
+Do not stop a running workspace to test this.
+
+Measure the authenticated product path before reporting latency. Include authentication, Kubernetes and
+storage allocation. Keep fresh starts and recovery separate. A claim of p95 below one second requires at
+least 50 prepared creations and 50 cold-cache restores. Verify six concurrent guests separately.
 
 Use [the chat acceptance contract](agent-chat.md) for authenticated account, turn/event, approval, editor, and preview
 proof. Infrastructure health, unit tests, or a fast Firecracker API call do not establish usable end-to-end latency.
