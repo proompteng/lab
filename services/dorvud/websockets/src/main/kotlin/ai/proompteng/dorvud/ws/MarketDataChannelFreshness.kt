@@ -42,6 +42,12 @@ data class MarketDataChannelReadiness(
   @SerialName("reason") val reason: String,
 )
 
+internal data class IexQuoteCheckRequest(
+  val symbols: Set<String>,
+  val subscriptionEpoch: Long,
+  val requestedAtMs: Long,
+)
+
 internal class MarketDataChannelFreshnessTracker(
   requiredChannels: Collection<String>,
   private val maxLagMs: Long,
@@ -56,6 +62,7 @@ internal class MarketDataChannelFreshnessTracker(
   private val subscribedSymbolsByChannel = AtomicReference<Map<String, Set<String>>>(emptyMap())
   private val latestSubscriptionAckAtMsByChannel = ConcurrentHashMap<String, AtomicLong>()
   private val subscribedSinceMs = AtomicLong(0)
+  private val quoteSubscription = AtomicReference(QuoteSubscription())
   private val quoteCheck = AtomicReference<IexQuoteComparison?>(null)
 
   fun recordSubscription(symbols: Collection<String>) {
@@ -85,14 +92,31 @@ internal class MarketDataChannelFreshnessTracker(
       latestByChannel[channel]?.retainSubscribedSymbols(symbols)
     }
     if (normalizedByChannel.values.all { it.isEmpty() }) {
+      quoteSubscription.updateAndGet { QuoteSubscription(it.epoch + 1, emptySet(), emptyMap()) }
+      quoteCheck.set(null)
       subscribedSinceMs.set(0)
       return
     }
-    subscribedSinceMs.compareAndSet(0, nowMs())
+    val quoteSymbols = normalizedByChannel["quotes"].orEmpty()
+    val previousQuoteSubscription =
+      quoteSubscription.getAndUpdate { current ->
+        if (current.symbols == quoteSymbols) {
+          current
+        } else {
+          QuoteSubscription(
+            epoch = current.epoch + 1,
+            symbols = quoteSymbols,
+            subscribedAtMs = quoteSymbols.associateWith { current.subscribedAtMs[it] ?: observedAtMs },
+          )
+        }
+      }
+    if (previousQuoteSubscription.symbols != quoteSymbols) quoteCheck.set(null)
+    subscribedSinceMs.compareAndSet(0, observedAtMs)
   }
 
   fun clearSubscription() {
     subscribedSymbolsByChannel.set(emptyMap())
+    quoteSubscription.updateAndGet { QuoteSubscription(it.epoch + 1, emptySet(), emptyMap()) }
     quoteCheck.set(null)
     latestSubscriptionAckAtMsByChannel.clear()
     latestByChannel.values.forEach { state -> state.retainSubscribedSymbols(emptySet()) }
@@ -129,39 +153,85 @@ internal class MarketDataChannelFreshnessTracker(
     state(channel)?.recordKafkaSuccess(nowMs(), symbol, serializedSequence, quoteAt)
   }
 
-  // A quiet IEX book can outlast the freshness budget in extended hours. Only compare
-  // books we have actually streamed and acknowledged on this subscription.
-  fun iexQuoteCheckSymbols(prefetchMs: Long): Set<String> {
-    if (marketType != AlpacaMarketType.EQUITY || equityFeed != EquityFeed.Iex) return emptySet()
+  // A quiet IEX book can outlast the freshness budget in extended hours. Compare either
+  // acknowledged books on this subscription or unacknowledged books with no activity since subscribe.
+  fun iexQuoteCheckSymbols(prefetchMs: Long): Set<String> = iexQuoteCheckRequest(prefetchMs)?.symbols.orEmpty()
+
+  fun iexQuoteCheckRequest(prefetchMs: Long): IexQuoteCheckRequest? {
+    if (marketType != AlpacaMarketType.EQUITY || equityFeed != EquityFeed.Iex) return null
     val now = nowMs()
     val instant = Instant.ofEpochMilli(now)
     val session = marketSessionState(instant, marketType, marketHolidays)
-    if (session !in setOf("pre", "post") || !marketDataFreshnessGateActive(session, equityFeed, instant)) return emptySet()
-    val symbols = subscribedSymbolsByChannel.get()["quotes"].orEmpty()
-    val quotes = latestByChannel["quotes"] ?: return emptySet()
-    if (now - quotes.latestKafkaSuccessAtMs.get() < maxLagMs - prefetchMs) return emptySet()
-    if (!quotes.acknowledgedQuoteTimes.keys.containsAll(symbols)) return emptySet()
-    return symbols
+    if (session !in setOf("pre", "post") || !marketDataFreshnessGateActive(session, equityFeed, instant)) return null
+    val subscribedAt = subscribedSinceMs.get()
+    if (subscribedAt <= 0 || now - subscribedAt < warmupMs - prefetchMs) return null
+    val subscription = quoteSubscription.get()
+    if (subscription.symbols.isEmpty()) return null
+    val quotes = latestByChannel["quotes"]
+    val latestKafkaSuccessAt = quotes?.latestKafkaSuccessAtMs?.get() ?: 0L
+    if (latestKafkaSuccessAt > 0 && now - latestKafkaSuccessAt < maxLagMs - prefetchMs) return null
+    if (!subscription.symbols.all { canConfirmQuietQuoteSymbol(quotes, subscription, it) }) return null
+    return IexQuoteCheckRequest(subscription.symbols, subscription.epoch, now)
   }
 
-  fun recordQuoteCheck(check: IexQuoteComparison?) {
+  fun recordQuoteCheck(
+    check: IexQuoteComparison?,
+    expectedEpoch: Long? = null,
+  ) {
+    if (expectedEpoch != null && quoteSubscription.get().epoch != expectedEpoch) return
     quoteCheck.set(check)
+  }
+
+  private fun canConfirmQuietQuoteSymbol(
+    quotes: ChannelFreshnessState?,
+    subscription: QuoteSubscription,
+    symbol: String,
+  ): Boolean {
+    if (symbol !in subscription.subscribedAtMs) return false
+    if (quotes?.pendingKafkaDeliveryBySymbol?.containsKey(symbol) == true) return false
+    val observedInputAt = quotes?.latestObservedInputAtMsBySymbol?.get(symbol)?.get() ?: 0L
+    val kafkaSuccessAt = quotes?.latestKafkaSuccessAtMsBySymbol?.get(symbol)?.get() ?: 0L
+    val acknowledgedAt = quotes?.acknowledgedQuoteTimes?.get(symbol)
+    return if (acknowledgedAt != null) {
+      observedInputAt <= kafkaSuccessAt
+    } else {
+      observedInputAt == 0L && kafkaSuccessAt == 0L
+    }
   }
 
   private fun iexQuotesUnchanged(
     now: Long,
     symbols: Set<String>,
+    subscribedAt: Long,
   ): Boolean {
+    val subscription = quoteSubscription.get()
     val check = quoteCheck.get() ?: return false
-    if (now !in check.checkedAtMs..check.expiresAtMs || symbols.isEmpty() || check.times.keys != symbols) return false
+    if (symbols.isEmpty() || subscription.symbols != symbols) return false
+    if (check.subscriptionEpoch != null && check.subscriptionEpoch != subscription.epoch) return false
+    if (check.requestedAtMs > check.checkedAtMs || now !in check.checkedAtMs..check.expiresAtMs) return false
+    if (check.requestedAtMs < subscribedAt || check.times.keys != symbols) return false
+    if (subscribedSymbolsByChannel.get()["bars"].orEmpty().isEmpty()) return false
     val bars = latestByChannel["bars"] ?: return false
-    val quotes = latestByChannel["quotes"] ?: return false
-    if (now - bars.latestKafkaSuccessAtMs.get() !in 0..maxLagMs || now - bars.latestProviderEventAtMs.get() !in 0..maxLagMs) return false
-    return check.times.all { (symbol, time) ->
-      quotes.acknowledgedQuoteTimes[symbol] == time &&
-        !quotes.pendingKafkaDeliveryBySymbol.containsKey(symbol) &&
-        (quotes.latestObservedInputAtMsBySymbol[symbol]?.get() ?: 0) <= (quotes.latestKafkaSuccessAtMsBySymbol[symbol]?.get() ?: 0)
-    }
+    val barsKafkaAt = bars.latestKafkaSuccessAtMs.get()
+    val barsProviderAt = bars.latestProviderEventAtMs.get()
+    if (barsKafkaAt < subscribedAt || barsProviderAt < subscribedAt) return false
+    if (now - barsKafkaAt !in 0..maxLagMs || now - barsProviderAt !in 0..maxLagMs) return false
+    val quotes = latestByChannel["quotes"]
+    val unchanged =
+      check.times.all { (symbol, time) ->
+        val symbolSubscribedAt = subscription.subscribedAtMs[symbol] ?: return@all false
+        if (check.requestedAtMs < symbolSubscribedAt) return@all false
+        if (quotes?.pendingKafkaDeliveryBySymbol?.containsKey(symbol) == true) return@all false
+        val observedInputAt = quotes?.latestObservedInputAtMsBySymbol?.get(symbol)?.get() ?: 0L
+        val kafkaSuccessAt = quotes?.latestKafkaSuccessAtMsBySymbol?.get(symbol)?.get() ?: 0L
+        val acknowledgedAt = quotes?.acknowledgedQuoteTimes?.get(symbol)
+        if (acknowledgedAt != null) {
+          acknowledgedAt == time && observedInputAt <= kafkaSuccessAt
+        } else {
+          observedInputAt == 0L && kafkaSuccessAt == 0L && time.isBefore(Instant.ofEpochMilli(symbolSubscribedAt))
+        }
+      }
+    return unchanged && quoteSubscription.get().epoch == subscription.epoch
   }
 
   fun ready(): Boolean = snapshot().all { it.ready }
@@ -271,21 +341,23 @@ internal class MarketDataChannelFreshnessTracker(
           pendingKafkaSince.any { (symbol, sinceAt) ->
             symbol in channelSymbols && sinceAt > 0 && now - sinceAt > maxLagMs
           }
+      val quotesNeedQuietProof = latestKafkaSuccessAt == null || (lagMs != null && lagMs > maxLagMs)
       val providerQuiet =
         gateActive && channel == "quotes" && equityFeed == EquityFeed.Iex &&
-          sessionState in setOf("pre", "post") && lagMs != null && lagMs > maxLagMs &&
-          iexQuotesUnchanged(now, channelSymbols)
+          sessionState in setOf("pre", "post") && quotesNeedQuietProof &&
+          iexQuotesUnchanged(now, channelSymbols, subscribedAt)
       val ready =
         when {
           !gateActive -> true
           channelSymbols.isEmpty() -> false
           !freshnessRequired -> !conditionalKafkaSuccessMissing
+          providerQuiet -> true
           latestKafkaSuccessAt == null -> false
           equityBarKafkaSuccessMissing -> false
           gatedMissingSymbols.isNotEmpty() -> false
           gatedStaleSymbols.isNotEmpty() -> false
           lagMs == null -> false
-          else -> lagMs <= maxLagMs || providerQuiet
+          else -> lagMs <= maxLagMs
         }
       MarketDataChannelReadiness(
         channel = channel,
@@ -450,6 +522,12 @@ internal class MarketDataChannelFreshnessTracker(
         .set(atMs)
     }
   }
+
+  private data class QuoteSubscription(
+    val epoch: Long = 0,
+    val symbols: Set<String> = emptySet(),
+    val subscribedAtMs: Map<String, Long> = emptyMap(),
+  )
 
   private data class PendingKafkaDelivery(
     val sinceAtMs: Long,

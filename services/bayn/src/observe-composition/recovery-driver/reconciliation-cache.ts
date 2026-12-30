@@ -384,7 +384,8 @@ export const routeDecisionReconciliationFailure = (error: CycleRunnerError): Cyc
   return cause instanceof OperationalError &&
     cause.operation === 'reconciliation' &&
     cause.retryable &&
-    isReconciliationPreparationContention(cause.cause)
+    (isReconciliationPreparationContention(cause.cause) ||
+      (cause.cause instanceof BrokerReadError && cause.cause.kind === BrokerReadErrorKind.ObservationPending))
     ? new CycleRunnerError({ operation: 'reconcile', failure: error.failure, message: error.message, cause })
     : error
 }
@@ -442,17 +443,8 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
 
 export const observeMutationCycleResult = (
   startup: AutonomousCycleStartupInput,
-  cadence: Ref.Ref<MutationReconciliationCadenceState>,
   result: CycleRunResult,
 ): Effect.Effect<AutonomousCyclePassObservation> =>
-  Ref.get(cadence).pipe(
-    Effect.flatMap((state) =>
-      currentUtcInstant.pipe(
-        Effect.flatMap((observedAt) =>
-          state.lastFailure === undefined
-            ? observeMutationPass(startup, { outcome: 'SUCCEEDED', observedAt, result })
-            : observeMutationPass(startup, { outcome: 'FAILED', observedAt, error: state.lastFailure }),
-        ),
-      ),
-    ),
+  currentUtcInstant.pipe(
+    Effect.flatMap((observedAt) => observeMutationPass(startup, { outcome: 'SUCCEEDED', observedAt, result })),
   )
