@@ -420,6 +420,8 @@ export const retainedJevProtocolV38Document = Object.freeze({
   schemaVersion: 'bayn.jev.protocol.v38' as const,
 })
 
+export const activeJevProtocolDocument = candidateJevProtocolV60OrderFlowDocument
+
 export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v38': retainedJevProtocolV38Document,
   'bayn.jev.protocol.v39': retainedJevProtocolV39Document,
@@ -442,7 +444,7 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v57': candidateJevProtocolV57Document,
   'bayn.jev.protocol.v58': candidateJevProtocolV58Document,
   'bayn.jev.protocol.v59': candidateJevProtocolV59Document,
-  'bayn.jev.protocol.v60': candidateJevProtocolV60Document,
+  'bayn.jev.protocol.v60': activeJevProtocolDocument,
 } as const
 
 export const sourceJevProtocolDocument = (protocol: {
@@ -454,8 +456,8 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
   }
-  if (isJevProtocolV60(protocol) && protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash) {
-    return candidateJevProtocolV60OrderFlowDocument
+  if (isJevProtocolV60(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash) {
+    return candidateJevProtocolV60Document
   }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }

@@ -57,6 +57,8 @@ import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
   candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
+  sourceJevProtocolDocument,
   candidateJevProtocolV60Identity,
   decodeJevProtocol,
   hasPostStopCooldownProtocol,
@@ -241,7 +243,11 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
   test('decodes v60 with exact leveraged Xenon limits and rejects invalid mutations', () => {
     const decoded = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
     expect(decoded).toEqual(candidateJevProtocolV60Document)
-    expect(jevDocumentsByVersion['bayn.jev.protocol.v60']).toBe(candidateJevProtocolV60Document)
+    expect(jevDocumentsByVersion['bayn.jev.protocol.v60']).toBe(candidateJevProtocolV60OrderFlowDocument)
+    expect(sourceJevProtocolDocument(decoded)).toBe(candidateJevProtocolV60Document)
+    expect(sourceJevProtocolDocument(candidateJevProtocolV60OrderFlowDocument)).toBe(
+      candidateJevProtocolV60OrderFlowDocument,
+    )
     expect(decoded.schemaVersion).toBe('bayn.jev.protocol.v60')
     expect(decoded.equityPolicyHash).toBe(v60EquityPolicyHash)
     expect(decoded.maximumPositions).toBe(4)

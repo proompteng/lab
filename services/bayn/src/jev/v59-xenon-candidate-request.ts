@@ -13,12 +13,12 @@ import {
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { matchesObservedXenonEvidence } from './v60-xenon-evidence'
 import { MarketContextSchema } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
-import { usesReconciledXenonBaskets, usesXenonCompletedOrderFlow, usesXenonVetoes } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonVetoes, xenonQuestionSetForProtocol } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
@@ -108,11 +108,7 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
       )
     }
-    const questionSet: XenonQuestionSetVersion = usesXenonCompletedOrderFlow(input.protocol)
-      ? 'v60_order_flow'
-      : isJevProtocolV60(input.protocol)
-        ? 'v60'
-        : 'v59'
+    const questionSet = xenonQuestionSetForProtocol(input.protocol)
     if (
       (questionSet === 'v60' || questionSet === 'v60_order_flow') &&
       !('equityPolicyHash' in input.protocol && usesReconciledXenonBaskets(input.protocol))

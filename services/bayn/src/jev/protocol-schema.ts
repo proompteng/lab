@@ -81,7 +81,7 @@ import {
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
 import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-features'
-import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-prompt'
+import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash, type XenonQuestionSetVersion } from './v59-xenon-prompt'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -304,6 +304,13 @@ interface XenonPolicyIdentity {
 
 export const usesXenonCompletedOrderFlow = (protocol: XenonPolicyIdentity): boolean =>
   protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash
+
+export const xenonQuestionSetForProtocol = (protocol: XenonPolicyIdentity): XenonQuestionSetVersion =>
+  usesXenonCompletedOrderFlow(protocol)
+    ? 'v60_order_flow'
+    : protocol.schemaVersion === 'bayn.jev.protocol.v60'
+      ? 'v60'
+      : 'v59'
 
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||

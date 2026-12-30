@@ -26,6 +26,7 @@ import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
 import v60ProtocolCutover from '../../migrations/0271_v60_protocol_cutover'
+import v60OrderFlowCutover from '../../migrations/0272_v60_order_flow_cutover'
 import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
 import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
@@ -39,6 +40,7 @@ import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
@@ -761,6 +763,12 @@ const protocolCutovers = [
     successor: candidateJevProtocolV60Document,
     cutover: v60ProtocolCutover,
   },
+  {
+    migrationId: 272,
+    predecessor: candidateJevProtocolV60Document,
+    successor: candidateJevProtocolV60OrderFlowDocument,
+    cutover: v60OrderFlowCutover,
+  },
 ] as const
 
 const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: (typeof protocolCutovers)[number]) => {
@@ -916,6 +924,11 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         expect(guard?.request).toContain(
           `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
         )
+        if (migrationId === 272) {
+          expect(guard?.request).toContain(`'${predecessor.equityPolicyHash}'::text`)
+          expect(guard?.request).toContain(`'${successor.equityPolicyHash}'::text`)
+          expect(successor.equityPolicyHash).not.toBe(predecessor.equityPolicyHash)
+        }
         expect(guard?.ratchet).not.toContain(successor.schemaVersion)
         if (
           successor.schemaVersion === 'bayn.jev.protocol.v59' ||
@@ -1341,32 +1354,44 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
     },
   ]
 
-  test.each(v60Blockers)('rejects cutover with $name without mutating authority', async ({ seed }) => {
-    await runtime.runPromise(
-      withV60GuardFixture(
-        seed,
-        Effect.gen(function* () {
-          const sql = yield* PgClient.PgClient
-          const beforeState = yield* sql`SELECT * FROM authority_state`
-          const beforeGens = yield* sql`SELECT * FROM authority_generations`
-          const result = yield* sql.withTransaction(v60ProtocolCutover).pipe(Effect.result)
-          expect(Result.isFailure(result)).toBe(true)
-          if (Result.isFailure(result))
-            expect(result.failure).toMatchObject({
-              reason: {
-                cause: {
-                  code: '55000',
-                  message:
-                    'v60 protocol cutover requires terminal cycles, flat inventory, settled orders, fresh exact reconciliation, complete accounting and expired or resolved inference',
+  const guardedCutovers = [
+    { label: '271', cutover: v60ProtocolCutover, prepare: '' },
+    {
+      label: '272',
+      cutover: v60OrderFlowCutover,
+      prepare: `UPDATE authority_generations SET strategy_parameter_schema_version='bayn.jev.protocol.v60',
+        strategy_parameter_hash='${v60ParamHash}', strategy_protocol_hash='${v60ProtocolHash}';`,
+    },
+  ]
+  test.each(guardedCutovers.flatMap((change) => v60Blockers.map((blocker) => ({ ...change, ...blocker }))))(
+    'rejects migration $label with $name without mutating authority',
+    async ({ prepare, seed, cutover }) => {
+      await runtime.runPromise(
+        withV60GuardFixture(
+          prepare + seed,
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const beforeState = yield* sql`SELECT * FROM authority_state`
+            const beforeGens = yield* sql`SELECT * FROM authority_generations`
+            const result = yield* sql.withTransaction(cutover).pipe(Effect.result)
+            expect(Result.isFailure(result)).toBe(true)
+            if (Result.isFailure(result))
+              expect(result.failure).toMatchObject({
+                reason: {
+                  cause: {
+                    code: '55000',
+                    message:
+                      'v60 protocol cutover requires terminal cycles, flat inventory, settled orders, fresh exact reconciliation, complete accounting and expired or resolved inference',
+                  },
                 },
-              },
-            })
-          expect(yield* sql`SELECT * FROM authority_state`).toEqual(beforeState)
-          expect(yield* sql`SELECT * FROM authority_generations`).toEqual(beforeGens)
-        }),
-      ),
-    )
-  })
+              })
+            expect(yield* sql`SELECT * FROM authority_state`).toEqual(beforeState)
+            expect(yield* sql`SELECT * FROM authority_generations`).toEqual(beforeGens)
+          }),
+        ),
+      )
+    },
+  )
 
   test('rejects stale/retained v59 predecessors and non-sandbox environment during cutover', async () => {
     const staleVariants = [
@@ -1411,7 +1436,17 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
     }
   })
 
-  test('enforces v60 sandbox/schedule/10bp/single-stage constraints and preserves historical v59 rows', async () => {
+  const checkV60Admission = async (orderFlow: boolean) => {
+    const document = orderFlow ? candidateJevProtocolV60OrderFlowDocument : candidateJevProtocolV60Document
+    const parameterHash = Result.getOrThrow(canonicalHashV1Result(document))
+    const protocolHash = Result.getOrThrow(
+      makeStrategyProtocolHashResult({
+        name: 'jev',
+        behaviorHash: jevBehaviorHash,
+        parameterHash,
+        parameterSchemaVersion: document.schemaVersion,
+      }),
+    )
     await withPriorSchema(
       271,
       Effect.gen(function* () {
@@ -1450,6 +1485,7 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
 
         // Run migration 0271
         yield* sql.withTransaction(v60ProtocolCutover)
+        if (orderFlow) yield* sql.withTransaction(v60OrderFlowCutover)
         expect(
           yield* sql`SELECT to_jsonb(g)::text AS row FROM authority_generations g WHERE generation_hash=${v59Gen}`,
         ).toEqual(beforeV59Row)
@@ -1476,8 +1512,8 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
           VALUES(${hash('v60-live-gen')},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',
             ${root},'PAPER',3,${liveBroker.schemaVersion},${liveBroker.identityHash},${liveBroker.provider},${liveBroker.environment},
             ${'1'.repeat(40)},'registry.example/bayn',${`sha256:${'2'.repeat(64)}`},'jev',${jevBehaviorHash},
-            ${v60ParamHash},${candidateJevProtocolV60Document.schemaVersion},${liveBroker.accountId},${hash('risk')},${hash('plan')},
-            ${liveReconId},${liveReconId},${hash('research')},${v60ProtocolHash},clock_timestamp())`.pipe(Effect.result)
+            ${parameterHash},${candidateJevProtocolV60Document.schemaVersion},${liveBroker.accountId},${hash('risk')},${hash('plan')},
+            ${liveReconId},${liveReconId},${hash('research')},${protocolHash},clock_timestamp())`.pipe(Effect.result)
         expect(Result.isFailure(liveV60Attempt)).toBe(true)
         if (Result.isFailure(liveV60Attempt)) {
           const cause = (liveV60Attempt.failure as { readonly reason?: { readonly cause?: unknown } }).reason?.cause as
@@ -1515,8 +1551,8 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
           VALUES(${v60Gen},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',
             ${v59Gen},'PAPER',3,${broker.schemaVersion},${broker.identityHash},${broker.provider},${broker.environment},
             ${'1'.repeat(40)},'registry.example/bayn',${`sha256:${'2'.repeat(64)}`},'jev',${jevBehaviorHash},
-            ${v60ParamHash},${candidateJevProtocolV60Document.schemaVersion},${broker.accountId},${hash('risk')},${hash('plan')},
-            ${reconId},${reconId},${hash('research')},${v60ProtocolHash},clock_timestamp())`
+            ${parameterHash},${candidateJevProtocolV60Document.schemaVersion},${broker.accountId},${hash('risk')},${hash('plan')},
+            ${reconId},${reconId},${hash('research')},${protocolHash},clock_timestamp())`
         const { calendar } = streamingFixtureRequest()
         const cycleDraft = nativeJevCycleDraft(
           candidateJevProtocolV59Document,
@@ -1540,7 +1576,7 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
           const expiresAt = new Date(Date.now() + 300_000).toISOString()
           const bps = overrides.bps ?? 10
           const protocol = {
-            ...candidateJevProtocolV60Document,
+            ...document,
             ...(overrides.equityPolicyHash === undefined ? {} : { equityPolicyHash: overrides.equityPolicyHash }),
             ...(overrides.entryMaxMinutesFromOpen === undefined
               ? {}
@@ -1676,7 +1712,17 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
           })
       }),
     )
-  }, 30_000)
+  }
+  test(
+    'enforces v60 sandbox/schedule/10bp/single-stage constraints and preserves historical v59 rows',
+    () => checkV60Admission(false),
+    30_000,
+  )
+  test(
+    'migration 272 admits order flow under all V60 request constraints and preserves historical rows',
+    () => checkV60Admission(true),
+    30_000,
+  )
 
   test('admits exact V8 risk policy for v60 and rejects malformed V8 or widened V7 limits', async () => {
     await withPriorSchema(
