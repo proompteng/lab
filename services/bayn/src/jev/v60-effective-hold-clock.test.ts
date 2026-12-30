@@ -6,10 +6,7 @@ import type { MarketCalendarObservation } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
-import {
-  IntradaySnapshotPurpose,
-  type IntradayMarketDataService,
-} from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { MarketHours } from '../market-hours'
 import { regularEquitySessions } from '../market-hours'
@@ -239,15 +236,7 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
         minute,
         shortAllowed: true,
         retFor: (symbol) =>
-          symbol === 'AMD'
-            ? 95
-            : symbol === 'MSFT'
-              ? 85
-              : symbol === 'NVDA'
-                ? -90
-                : symbol === 'INTC'
-                  ? -80
-                  : 15,
+          symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'NVDA' ? -90 : symbol === 'INTC' ? -80 : 15,
       })
       for (const featureFlags of flagSets) {
         const plan = Result.getOrThrow(
@@ -267,12 +256,10 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
           for (const candidate of [longOrder, shortOrder]) {
             if (candidate === undefined) continue
             const funded = Result.getOrThrow(
-              fundXenonEntry(
-                fixture.owned.verified,
-                candidate,
-                () => 1_000n,
-                { executionParityMode: 'v59_bundle_l1_l2t10_l3_g2', featureFlags },
-              ),
+              fundXenonEntry(fixture.owned.verified, candidate, () => 1_000n, {
+                executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+                featureFlags,
+              }),
             )
             expect(funded).not.toBeNull()
             expect(funded?.exitPlan.levels.maximumHoldingMinutes).toBe(14)
@@ -357,9 +344,7 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
     ).toBeNull()
   })
 
-  test(
-    'binds V60 request task.horizonMinutes and entryEconomics.maximumHoldingMinutes to effective hold and rejects tampering',
-    () => {
+  test('binds V60 request task.horizonMinutes and entryEconomics.maximumHoldingMinutes to effective hold and rejects tampering', () => {
     const cases = [
       { minute: 315, calendar: baseCalendar, expected: 14 },
       { minute: 165, calendar: calendarWithMinutes(210), expected: 35 },
@@ -398,9 +383,7 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
     }
   })
 
-  test(
-    'fires P2_EXIT -> MaximumHold backstop at m=330 on 390m day and m=201 on 210m half-day, and bounds position holds',
-    async () => {
+  test('fires P2_EXIT -> MaximumHold backstop at m=330 on 390m day and m=201 on 210m half-day, and bounds position holds', async () => {
     // 390m regular day, entry at m=315, fill at m=316:40, hold=14 -> due at m=330:40, exitAt m=330:10
     const late = makeManaged({
       protocol: v60,
@@ -730,9 +713,7 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
       minute: 315,
       protocolDocument: candidateJevProtocolV59Document,
     })
-    const v59Plan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(v59Fixture.owned.verified, { graceMinutes: 2 }),
-    )
+    const v59Plan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(v59Fixture.owned.verified, { graceMinutes: 2 }))
     const v59Enters = v59Plan.orders.filter((order) => order.action === 'ENTER')
     expect(v59Enters.length).toBeGreaterThan(0)
     for (const order of v59Enters) {

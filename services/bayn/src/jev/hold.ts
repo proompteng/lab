@@ -53,7 +53,9 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
     const exitPrice = short ? ask : bid
     if (!validXenonPlanHoldForSession(evidence.protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate))
       return yield* Result.fail(
-        new JevContractError({ message: 'Exit plan maximumHoldingMinutes does not match the effective session horizon' }),
+        new JevContractError({
+          message: 'Exit plan maximumHoldingMinutes does not match the effective session horizon',
+        }),
       )
     const checkpoint = xenonExitCheckpoint(
       evidence.protocol,
