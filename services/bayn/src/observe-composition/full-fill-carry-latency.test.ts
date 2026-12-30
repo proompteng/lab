@@ -17,6 +17,7 @@ import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { CycleStore } from '../cycle/store/model'
+import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
 import {
   Authority,
   IntentState,
@@ -42,6 +43,7 @@ import { makeBrokerStateCache } from '../execution/broker-state-cache'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result } from '../hash'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose } from '../jev/portfolio'
+import { quantityScale } from '../quantity'
 import { atTestTime } from '../effect-test-support'
 import {
   cycleStoreFixture,
@@ -1316,4 +1318,509 @@ describe('full-fill carry latency regressions', () => {
       expect(Result.isSuccess(cacheTake)).toBe(scenario === 'preserve-healthy')
     }
   })
+
+  const makeManagePositionStore = (
+    fixture: Awaited<ReturnType<typeof executionLifecycleFixture>>,
+    brokerOrderId: string,
+    occurredAt: string,
+    disposedQuantityAtoms: bigint = 0n,
+  ) => ({
+    read: ({ entryDecisionHash, brokerState }: Parameters<typeof JevPositionStore.Service.read>[0]) => {
+      const strategyDecision = fixture.document.strategyDecision
+      if (strategyDecision === undefined || !('exitPolicy' in strategyDecision)) {
+        throw new Error('Expected bound strategy exitPolicy in fixture')
+      }
+      const disposedCostBasisMicros = (disposedQuantityAtoms * BigInt(fixture.intent.limitPriceMicros)) / quantityScale
+      return Effect.fromResult(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Manage,
+          entryDecisionHash,
+          exitPolicy: strategyDecision.exitPolicy,
+          brokerState,
+          protectionIntentIds: [fixture.intent.intentId],
+          entryIntentIds: [fixture.intent.intentId],
+          entryFills: [
+            {
+              schemaVersion: 'bayn.fill.v2',
+              accountId: fixture.intent.accountId,
+              fillId: `${brokerOrderId}-fill-1`,
+              brokerOrderId,
+              clientOrderId: fixture.intent.clientOrderId,
+              intentId: fixture.intent.intentId,
+              symbol: fixture.intent.symbol,
+              side: fixture.intent.side,
+              quantityAtoms: fixture.intent.quantityAtoms,
+              priceAtoms: String(BigInt(fixture.intent.limitPriceMicros) * 1000n),
+              feeMicros: '0',
+              occurredAt,
+            },
+          ],
+          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+          protectionDisposals: {
+            quantityAtoms: disposedQuantityAtoms.toString(),
+            costBasisMicros: disposedCostBasisMicros.toString(),
+          },
+          exitRequestedAt: null,
+          profitExitRequested: false,
+        }),
+      ).pipe(
+        Effect.flatMap((portfolio) =>
+          portfolio.purpose === JevPurpose.Manage
+            ? Effect.succeed(portfolio)
+            : Effect.die(new Error('Expected Manage Jev portfolio')),
+        ),
+        Effect.orDie,
+      )
+    },
+  })
+
+  for (const mode of ['ordinary', 'same-pass-full-fill'] as const) {
+    test(`WaitForClose executes prepared protection step (${mode})`, async () => {
+      const fixture = await executionLifecycleFixture()
+      const createdAt = fixture.document.createdAt
+      const reconciledAt = utcInstantFromEpochMillis(Date.parse(createdAt) + 1_000)
+      const brokerOrderId = `protect-${mode}-entry-order`
+      const accepted = acceptedSubmit(fixture.intent, brokerOrderId, createdAt)
+      const recoveryFound: MutationEvent = {
+        ...accepted,
+        eventId: 'f'.repeat(64),
+        sequence: 3,
+        eventType: MutationEventType.RecoveryFound,
+        occurredAt:
+          mode === 'ordinary'
+            ? utcInstantFromEpochMillis(Date.parse(createdAt) + 500)
+            : utcInstantFromEpochMillis(Date.parse(reconciledAt) + 200),
+      }
+      const initialEntryEvent = mode === 'ordinary' ? recoveryFound : accepted
+      const initialEntryRecord =
+        mode === 'ordinary'
+          ? storedIntent(fixture.intent, IntentState.Terminal, recoveryFound.occurredAt, TerminalOutcome.Filled)
+          : storedIntent(fixture.intent, IntentState.Acknowledged, createdAt)
+
+      const records = new Map<string, StoredIntent>([[fixture.intent.intentId, initialEntryRecord]])
+      const submits = new Map<string, MutationEvent | undefined>([[fixture.intent.intentId, initialEntryEvent]])
+      const { orders, position } = filledOrderWithProtection(fixture.intent, brokerOrderId, reconciledAt)
+      // Filled parent order with open whole-share position and NO active protective children.
+      const unprotectedOrders = [orders[0]!]
+      const initialReconciliation = reconciliationResultAt(
+        reconciledAt,
+        0,
+        0,
+        [position],
+        unprotectedOrders,
+        Authority.Execution,
+      )
+
+      let reconciliationCount = 0
+      let recoverCalls = 0
+      const committedProtectionIds: string[] = []
+      const submitCalls: string[] = []
+
+      const intentStore: IntentStoreService = intentStoreFixture({
+        ...noProtection,
+        commit: (intent) => {
+          const rec = records.get(intent.intentId) ?? storedIntent(intent, IntentState.Approved, createdAt)
+          records.set(intent.intentId, rec)
+          return Effect.succeed({ record: rec, deduplicated: true })
+        },
+        commitClosing: (intent, decision) =>
+          Effect.sync(() => {
+            const rec: StoredIntent = {
+              ...storedIntent(intent, IntentState.Approved, reconciledAt),
+              decision,
+            }
+            records.set(intent.intentId, rec)
+            committedProtectionIds.push(intent.intentId)
+            return { record: rec, deduplicated: false }
+          }),
+        read: (id) => {
+          const rec = records.get(id)
+          return Effect.succeed(rec === undefined ? Option.none() : Option.some(rec))
+        },
+        protectionForCycle: () =>
+          Effect.succeed(Array.from(records.values()).filter((rec) => rec.intent.intentId !== fixture.intent.intentId)),
+      })
+      const mutationStore = mutationStoreFixture({
+        latest: (id, op) => Effect.succeed(op === MutationOperation.Submit ? submits.get(id) : undefined),
+      })
+      const program: ExecutionProgram = {
+        ...sandboxExecutionProgram(),
+        recover: (id) =>
+          Effect.sync(() => {
+            recoverCalls += 1
+            submits.set(id, recoveryFound)
+            records.set(
+              id,
+              storedIntent(fixture.intent, IntentState.Terminal, recoveryFound.occurredAt, TerminalOutcome.Filled),
+            )
+            return recoveryFound
+          }),
+        submit: (id) =>
+          Effect.sync(() => {
+            submitCalls.push(id)
+            const rec = records.get(id)
+            if (rec === undefined) throw new Error(`unexpected submit for unknown intent ${id}`)
+            const submitted = acceptedSubmit(rec.intent, `protect-${mode}-order`, reconciledAt)
+            submits.set(id, submitted)
+            return submitted
+          }),
+      }
+
+      const outcome = await Effect.runPromise(
+        atTestTime(Date.parse(reconciledAt), () =>
+          Effect.gen(function* () {
+            const preparationReconciliation = yield* reconciliationForPreparation(
+              initialReconciliation,
+              Effect.sync(() => {
+                reconciliationCount += 1
+                return initialReconciliation
+              }),
+              Effect.succeed(initialReconciliation.riskContext.authority!),
+              fixture.policy.maxBrokerStateAgeMs,
+            )
+            reconciliationCount += 1
+            return yield* executeBoundExecutionCycle(
+              fixture.input,
+              fixture.preparation,
+              fixture.policy,
+              fixture.boundCycle,
+              fixture.document,
+              {
+                read: preparationReconciliation.read,
+                refresh: preparationReconciliation.refresh,
+              },
+              { _tag: 'Mutation', executionProgram: program },
+            )
+          }),
+        ).pipe(
+          Effect.provideService(IntentStore, intentStore),
+          Effect.provideService(MutationStore, mutationStore),
+          Effect.provideService(CycleStore, cycleStoreFixture({})),
+          Effect.provideService(BrokerRead, brokerWithProjection(Effect.succeed({ status: 'ok' }))),
+          withExecutionStores(unusedExecutionStores, {
+            restrictAuthority: () => Effect.die(new Error('must not restrict authority')),
+          }),
+          Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+          withEmptyCandidateObservations,
+          Effect.provideService(JevPositionStore, makeManagePositionStore(fixture, brokerOrderId, reconciledAt)),
+          provideJevTestServices,
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+      expect(recoverCalls).toBe(mode === 'ordinary' ? 0 : 1)
+      expect(reconciliationCount).toBe(1)
+      expect(committedProtectionIds).toHaveLength(1)
+      const protectionIntentId = committedProtectionIds[0]!
+      expect(submitCalls).toEqual([protectionIntentId])
+      expect(outcome).toMatchObject({
+        _tag: 'PostMutationReconciliation',
+        logContext: {
+          intentId: protectionIntentId,
+          mutationAction: 'SUBMIT',
+          mutationPhase: 'CLOSE',
+        },
+      })
+    })
+  }
+
+  for (const mode of ['ordinary', 'same-pass-full-fill'] as const) {
+    test(`WaitForClose executes prepared liquidation step (${mode})`, async () => {
+      const fixture = await executionLifecycleFixture()
+      const createdAt = fixture.document.createdAt
+      const reconciledAt = utcInstantFromEpochMillis(Date.parse(createdAt) + 1_000)
+      const brokerOrderId = `liquidate-${mode}-entry-order`
+      const accepted = acceptedSubmit(fixture.intent, brokerOrderId, createdAt)
+      const recoveryFound: MutationEvent = {
+        ...accepted,
+        eventId: 'f'.repeat(64),
+        sequence: 3,
+        eventType: MutationEventType.RecoveryFound,
+        occurredAt:
+          mode === 'ordinary'
+            ? utcInstantFromEpochMillis(Date.parse(createdAt) + 500)
+            : utcInstantFromEpochMillis(Date.parse(reconciledAt) + 200),
+      }
+      const initialEntryEvent = mode === 'ordinary' ? recoveryFound : accepted
+      const initialEntryRecord =
+        mode === 'ordinary'
+          ? storedIntent(fixture.intent, IntentState.Terminal, recoveryFound.occurredAt, TerminalOutcome.Filled)
+          : storedIntent(fixture.intent, IntentState.Acknowledged, createdAt)
+
+      const records = new Map<string, StoredIntent>([[fixture.intent.intentId, initialEntryRecord]])
+      const submits = new Map<string, MutationEvent | undefined>([[fixture.intent.intentId, initialEntryEvent]])
+      const { orders, position } = filledOrderWithProtection(fixture.intent, brokerOrderId, reconciledAt)
+      // Non-viable fractional residual (< quantityScale) forces decidePositionProtection -> Liquidate.
+      const residualAtoms = quantityScale / 2n
+      const disposedAtoms = BigInt(fixture.intent.quantityAtoms) - residualAtoms
+      const residualNotional = ((residualAtoms * BigInt(fixture.intent.limitPriceMicros)) / quantityScale).toString()
+      const residualPosition: Position = {
+        ...position,
+        quantityAtoms: residualAtoms.toString(),
+        costBasisMicros: residualNotional,
+        marketValueMicros: residualNotional,
+      }
+      const initialReconciliation = reconciliationResultAt(
+        reconciledAt,
+        0,
+        0,
+        [residualPosition],
+        [orders[0]!],
+        Authority.Execution,
+      )
+
+      let storedClosure: ExecutionCycleClosure | undefined
+      let reconciliationCount = 0
+      let recoverCalls = 0
+      const committedCloseIds: string[] = []
+      const submitCalls: string[] = []
+
+      const intentStore: IntentStoreService = intentStoreFixture({
+        ...noProtection,
+        commit: (intent) => {
+          const rec = records.get(intent.intentId) ?? storedIntent(intent, IntentState.Approved, createdAt)
+          records.set(intent.intentId, rec)
+          return Effect.succeed({ record: rec, deduplicated: true })
+        },
+        commitClosing: (intent, decision) =>
+          Effect.sync(() => {
+            const rec: StoredIntent = {
+              ...storedIntent(intent, IntentState.Approved, reconciledAt),
+              decision,
+            }
+            records.set(intent.intentId, rec)
+            committedCloseIds.push(intent.intentId)
+            return { record: rec, deduplicated: false }
+          }),
+        read: (id) => {
+          const rec = records.get(id)
+          return Effect.succeed(rec === undefined ? Option.none() : Option.some(rec))
+        },
+        protectionForCycle: () => Effect.succeed([]),
+      })
+      const mutationStore = mutationStoreFixture({
+        latest: (id, op) => Effect.succeed(op === MutationOperation.Submit ? submits.get(id) : undefined),
+      })
+      const program: ExecutionProgram = {
+        ...sandboxExecutionProgram(),
+        recover: (id) =>
+          Effect.sync(() => {
+            recoverCalls += 1
+            submits.set(id, recoveryFound)
+            records.set(
+              id,
+              storedIntent(fixture.intent, IntentState.Terminal, recoveryFound.occurredAt, TerminalOutcome.Filled),
+            )
+            return recoveryFound
+          }),
+        submit: (id) =>
+          Effect.sync(() => {
+            submitCalls.push(id)
+            const rec = records.get(id)
+            if (rec === undefined) throw new Error(`unexpected submit for unknown intent ${id}`)
+            const submitted = acceptedSubmit(rec.intent, `liquidate-${mode}-order`, reconciledAt)
+            submits.set(id, submitted)
+            return submitted
+          }),
+      }
+
+      const outcome = await Effect.runPromise(
+        atTestTime(Date.parse(reconciledAt), () =>
+          Effect.gen(function* () {
+            const preparationReconciliation = yield* reconciliationForPreparation(
+              initialReconciliation,
+              Effect.sync(() => {
+                reconciliationCount += 1
+                return initialReconciliation
+              }),
+              Effect.succeed(initialReconciliation.riskContext.authority!),
+              fixture.policy.maxBrokerStateAgeMs,
+            )
+            reconciliationCount += 1
+            return yield* executeBoundExecutionCycle(
+              {
+                ...fixture.input,
+                executionCycleClosureStore: {
+                  read: () => Effect.succeed(Option.fromUndefinedOr(storedClosure)),
+                  readLatestReplan: () => Effect.succeed(Option.none()),
+                  bind: (closure) =>
+                    Effect.sync(() => {
+                      storedClosure = closure
+                      return closure
+                    }),
+                  bindReplan: (closure) =>
+                    Effect.sync(() => {
+                      storedClosure = closure
+                      return closure
+                    }),
+                  containsIntent: () => Effect.succeed(false),
+                },
+              },
+              fixture.preparation,
+              fixture.policy,
+              fixture.boundCycle,
+              fixture.document,
+              {
+                read: preparationReconciliation.read,
+                refresh: preparationReconciliation.refresh,
+              },
+              { _tag: 'Mutation', executionProgram: program },
+            )
+          }),
+        ).pipe(
+          Effect.provideService(IntentStore, intentStore),
+          Effect.provideService(MutationStore, mutationStore),
+          Effect.provideService(CycleStore, cycleStoreFixture({})),
+          Effect.provideService(BrokerRead, brokerWithProjection(Effect.succeed({ status: 'ok' }))),
+          withExecutionStores(unusedExecutionStores, {
+            restrictAuthority: () => Effect.die(new Error('must not restrict authority')),
+          }),
+          Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+          withEmptyCandidateObservations,
+          Effect.provideService(
+            JevPositionStore,
+            makeManagePositionStore(fixture, brokerOrderId, reconciledAt, disposedAtoms),
+          ),
+          provideJevTestServices,
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+      expect(recoverCalls).toBe(mode === 'ordinary' ? 0 : 1)
+      expect(reconciliationCount).toBe(1)
+      expect(storedClosure).toBeDefined()
+      expect(committedCloseIds).toHaveLength(1)
+      const closeIntentId = committedCloseIds[0]!
+      expect(submitCalls).toEqual([closeIntentId])
+      expect(outcome).toMatchObject({
+        _tag: 'PostMutationReconciliation',
+        logContext: {
+          intentId: closeIntentId,
+          mutationAction: 'SUBMIT',
+          mutationPhase: 'CLOSE',
+        },
+      })
+    })
+  }
+
+  for (const legs of [1, 2] as const) {
+    test(`rejects genuine continuation-bound exhaustion without re-executing recovered intent (${legs}-leg)`, async () => {
+      const fixture = await executionLifecycleFixture()
+      const { baseDoc, firstIntent, secondIntent, multiDoc } =
+        legs === 1
+          ? {
+              baseDoc: fixture.document,
+              firstIntent: fixture.intent,
+              secondIntent: undefined,
+              multiDoc: fixture.document,
+            }
+          : await makeTwoIntentEntryDoc(fixture)
+      const createdAt = baseDoc.createdAt
+      const reconciledAt = utcInstantFromEpochMillis(Date.parse(createdAt) + 1_000)
+      const accepted = acceptedSubmit(firstIntent, 'exhaust-leg1-order', createdAt)
+      const recoveryFound: MutationEvent = {
+        ...accepted,
+        eventId: 'f'.repeat(64),
+        sequence: 3,
+        eventType: MutationEventType.RecoveryFound,
+        consistencyDelayMs: 0,
+        occurredAt: utcInstantFromEpochMillis(Date.parse(createdAt) + 500),
+      }
+      const acknowledgedRecord = storedIntent(firstIntent, IntentState.Acknowledged, createdAt)
+      const terminalRecord = storedIntent(
+        firstIntent,
+        IntentState.Terminal,
+        recoveryFound.occurredAt,
+        TerminalOutcome.Filled,
+      )
+      const submits = new Map<string, MutationEvent | undefined>([[firstIntent.intentId, accepted]])
+      const { orders, position } = filledOrderWithProtection(firstIntent, 'exhaust-leg1-order', reconciledAt)
+      const initialReconciliation = reconciliationResultAt(reconciledAt, 0, 0, [position], orders, Authority.Execution)
+
+      let leg1ReadsAfterRecover = 0
+      let recoverCalls = 0
+      const submitCalls: string[] = []
+
+      const intentStore: IntentStoreService = intentStoreFixture({
+        ...noProtection,
+        commit: (intent) =>
+          Effect.succeed({
+            record:
+              intent.intentId === firstIntent.intentId
+                ? acknowledgedRecord
+                : storedIntent(intent, IntentState.Approved, createdAt),
+            deduplicated: true,
+          }),
+        read: (id) => {
+          if (id === firstIntent.intentId) {
+            if (recoverCalls > 0) {
+              leg1ReadsAfterRecover += 1
+              // Return Terminal+Filled for the immediate verification readback inside executeBoundExecutionCycle,
+              // then revert to Acknowledged so the follow-up prepareNextMutationIntent re-emits RECOVER_SUBMIT.
+              return Effect.succeed(Option.some(leg1ReadsAfterRecover === 1 ? terminalRecord : acknowledgedRecord))
+            }
+            return Effect.succeed(Option.some(acknowledgedRecord))
+          }
+          if (secondIntent !== undefined && id === secondIntent.intentId) {
+            return Effect.succeed(Option.some(storedIntent(secondIntent, IntentState.Approved, createdAt)))
+          }
+          return Effect.succeed(Option.none())
+        },
+        protectionForCycle: () => Effect.succeed([]),
+      })
+      const mutationStore = mutationStoreFixture({
+        latest: (id, op) => Effect.succeed(op === MutationOperation.Submit ? submits.get(id) : undefined),
+      })
+      const program: ExecutionProgram = {
+        ...sandboxExecutionProgram(),
+        recover: (id) =>
+          Effect.sync(() => {
+            recoverCalls += 1
+            submits.set(id, recoveryFound)
+            return recoveryFound
+          }),
+        submit: (id) =>
+          Effect.sync(() => {
+            submitCalls.push(id)
+            throw new Error(`must not submit ${id}`)
+          }),
+      }
+
+      const exit = await Effect.runPromiseExit(
+        atTestTime(Date.parse(reconciledAt), () =>
+          executeBoundExecutionCycle(
+            fixture.input,
+            fixture.preparation,
+            fixture.policy,
+            fixture.boundCycle,
+            multiDoc,
+            {
+              read: Effect.succeed(initialReconciliation),
+              refresh: Effect.die(new Error('must not refresh')),
+            },
+            { _tag: 'Mutation', executionProgram: program },
+          ),
+        ).pipe(
+          Effect.provideService(IntentStore, intentStore),
+          Effect.provideService(MutationStore, mutationStore),
+          Effect.provideService(CycleStore, cycleStoreFixture({})),
+          Effect.provideService(BrokerRead, brokerWithProjection(Effect.succeed({ status: 'ok' }))),
+          withExecutionStores(unusedExecutionStores, {
+            restrictAuthority: () => Effect.die(new Error('must not restrict authority')),
+          }),
+          Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+          withEmptyCandidateObservations,
+          provideJevTestServices,
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+      expect(recoverCalls).toBe(1)
+      expect(submitCalls).toEqual([])
+      expect(exit._tag).toBe('Failure')
+      if (exit._tag === 'Failure') {
+        expect(String(exit.cause)).toContain('bound execution cycle exceeded its same-pass recovery continuation bound')
+      }
+    })
+  }
 })
