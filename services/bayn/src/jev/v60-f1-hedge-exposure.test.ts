@@ -36,8 +36,12 @@ import {
   type Intent,
 } from '../execution/contracts'
 import { makeExecutionIntentFromDecodedPlan, type StoredIntent } from '../execution/intents/domain'
-import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } from '../execution/mutation-authority'
-import { priceOpenOrders } from '../execution/mutation-authority/order-pricing'
+import {
+  validateExecutionCapitalLimits,
+  type ExecutionCapitalLimitContext,
+  type ExecutionCapitalSnapshot,
+} from '../execution/mutation-authority'
+import { boundedBrokerOrderNotional, priceOpenOrders } from '../execution/mutation-authority/order-pricing'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '../execution/runtime-program'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
@@ -837,7 +841,22 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
         tradeSuspendedByUser: false,
         observedAt: decision.decidedAt,
       }
+      const sessionDrawdown = {
+        highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        priorDenial: false,
+        maxDrawdownBpsFloor: 0,
+      }
+      const priceHedge = (proposed: Intent) => (snapshot: ExecutionCapitalSnapshot) =>
+        Result.gen(function* () {
+          return {
+            proposedExposureNotional: BigInt(proposed.notionalLimitMicros),
+            proposedOrderNotional: yield* boundedBrokerOrderNotional(proposed),
+            openOrderNotionals: yield* priceOpenOrders(snapshot.openOrders),
+            buyingPowerMicros: snapshot.account.buyingPowerMicros,
+          }
+        })
       const baseCtx: ExecutionCapitalLimitContext = {
+        sessionDrawdown,
         closeOnly: false,
         maxBrokerStateAgeMs: 60_000,
         maxNetExposureMicros: v8Policy.maxNetExposureMicros,
@@ -868,9 +887,7 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
         v8Limits,
         intent,
         { account, positions: [alignedPos], openOrders: alignedBrokerOpenOrders },
-        hedgeLimitNotional,
-        hedgeLimitNotional,
-        Result.getOrThrow(priceOpenOrders(alignedBrokerOpenOrders)),
+        priceHedge(intent),
         baseCtx,
       )
       expect(Result.isSuccess(alignedCheck)).toBe(true)
@@ -883,9 +900,7 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
         v8Limits,
         intent,
         { account, positions: [tightDirPos], openOrders: [] },
-        hedgeLimitNotional,
-        hedgeLimitNotional,
-        new Map(),
+        priceHedge(intent),
         baseCtx,
       )
       expect(Result.isFailure(bidReversal)).toBe(true)
@@ -903,9 +918,7 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
         v8Limits,
         intent,
         { account, positions: [], openOrders: [] },
-        hedgeLimitNotional,
-        hedgeLimitNotional,
-        new Map(),
+        priceHedge(intent),
         baseCtx,
       )
       expect(Result.isFailure(closedDir)).toBe(true)
@@ -922,9 +935,7 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
         v8Limits,
         intent,
         { account, positions: [makeBrokerPos(dirOrders[0]!.symbol, -signedDirShares, dirMark)], openOrders: [] },
-        hedgeLimitNotional,
-        hedgeLimitNotional,
-        new Map(),
+        priceHedge(intent),
         baseCtx,
       )
       expect(Result.isFailure(wrongSide)).toBe(true)
@@ -954,9 +965,7 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
         v8Limits,
         tinyIntent,
         { account, positions: [makeBrokerPos(dirOrders[0]!.symbol, signedDirShares, dirMark)], openOrders: [] },
-        BigInt(tinyIntent.notionalLimitMicros),
-        BigInt(tinyIntent.notionalLimitMicros),
-        new Map(),
+        priceHedge(tinyIntent),
         baseCtx,
       )
       expect(Result.isFailure(tinyRes)).toBe(true)
@@ -1053,6 +1062,7 @@ describe('V60 F1 partial-fill hedge exposure non-reversal', () => {
               dailyTradedNotionalMicros: '0',
               dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
               peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+              sessionDrawdown,
               committedXenonTripleRisk: false,
               committedEntryReferencePriceMicros: delta.facts!.state.referencePriceMicros,
               committedF1HedgeHeldDirSymbols: [dirOrders[0]!.symbol],

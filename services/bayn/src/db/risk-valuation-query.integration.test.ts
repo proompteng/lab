@@ -506,6 +506,7 @@ describePostgres('native risk valuation index coverage', () => {
               committedXenonTripleRisk: true,
               committedEntryReferencePriceMicros: '100000000',
               committedF1HedgeHeldDirSymbols: ['NVDA', 'AMD'],
+              sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
             })
             // Empty xenonFilledSymbols or non-F1_MEGA_HEDGE tag omits committedF1HedgeHeldDirSymbols.
             f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = []
@@ -938,7 +939,9 @@ describePostgres('native risk valuation index coverage', () => {
             }
 
             // Only a session halt for this account on this New York day may latch.
-            yield* sql`INSERT INTO intents SELECT 'other-intent', 'other-account', cycle_id,
+            yield* sql`INSERT INTO intents (
+              intent_id, account_id, symbol, cycle_id, authority_generation_hash, decision_hash, policy_hash
+            ) SELECT 'other-intent', 'other-account', symbol, cycle_id,
               authority_generation_hash, decision_hash, policy_hash FROM intents WHERE intent_id = ${intentId}`
             yield* sql`INSERT INTO mutation_events VALUES
               ('other-intent', '2026-12-29T14:30Z', 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED'),
@@ -1005,7 +1008,9 @@ describePostgres('native risk valuation index coverage', () => {
 
             // A breach seen only during a submit can recover before the next
             // valuation. A new authorization must still honor its denial.
-            yield* sql`INSERT INTO intents SELECT 'previous', account_id, cycle_id,
+            yield* sql`INSERT INTO intents (
+              intent_id, account_id, symbol, cycle_id, authority_generation_hash, decision_hash, policy_hash
+            ) SELECT 'previous', account_id, symbol, cycle_id,
               authority_generation_hash, decision_hash, policy_hash FROM intents WHERE intent_id = ${intentId}`
             yield* sql`INSERT INTO mutation_events VALUES
               ('previous', ${observedAt}::timestamptz, 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED')`
