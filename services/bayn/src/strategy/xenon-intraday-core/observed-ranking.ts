@@ -75,6 +75,8 @@ export interface XenonObservedP2Selection {
   readonly side: 1 | -1 | null
   readonly coreLegs: readonly XenonObservedRankedCandidate[]
   readonly etfLegs: readonly XenonObservedRankedCandidate[]
+  readonly rankedCoreCandidates: readonly XenonObservedRankedCandidate[]
+  readonly rankedEtfCandidates: readonly XenonObservedRankedCandidate[]
   readonly shortEligibilitySymbols: readonly string[]
   readonly netSignalBpsBySymbol: ReadonlyMap<string, number>
 }
@@ -174,6 +176,8 @@ const emptySelection = (
   side: null,
   coreLegs: [],
   etfLegs: [],
+  rankedCoreCandidates: [],
+  rankedEtfCandidates: [],
   shortEligibilitySymbols,
   netSignalBpsBySymbol: new Map(),
 })
@@ -418,20 +422,32 @@ export const selectObservedP2Candidates = (input: {
   }
 
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
+  const rankedCoreCandidates = corePool.sort(compareRankedCandidates)
   const coreLegs: XenonObservedRankedCandidate[] = []
   const clusterCounts = new Map<XenonCluster, number>()
-  for (const candidate of corePool.sort(compareRankedCandidates)) {
+  for (const candidate of rankedCoreCandidates) {
     if (coreLegs.length >= config.maxCoreLegs) break
     const count = clusterCounts.get(candidate.cluster) ?? 0
     if (count >= config.maxCoreLegsPerCluster) continue
     coreLegs.push(candidate)
     clusterCounts.set(candidate.cluster, count + 1)
   }
-  const etfLegs = etfPool.sort(compareRankedCandidates).slice(0, config.maxEtfLegs)
+  const rankedEtfCandidates = etfPool.sort(compareRankedCandidates)
+  const etfLegs = rankedEtfCandidates.slice(0, config.maxEtfLegs)
   const netSignalBpsBySymbol = new Map<string, number>()
   for (const leg of [...coreLegs, ...etfLegs]) {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 
-  return { rqBps, rqBenchmarkAtr10Bps, side, coreLegs, etfLegs, shortEligibilitySymbols, netSignalBpsBySymbol }
+  return {
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    side,
+    coreLegs,
+    etfLegs,
+    rankedCoreCandidates,
+    rankedEtfCandidates,
+    shortEligibilitySymbols,
+    netSignalBpsBySymbol,
+  }
 }

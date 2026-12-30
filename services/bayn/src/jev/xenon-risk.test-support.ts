@@ -76,26 +76,7 @@ export interface ScaleFixtureOptions {
   readonly initialHalfSpreadUsd?: number
 }
 
-export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
-  const minute = options?.minute ?? 1
-  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
-  const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
-  const shortAllowed = options?.shortAllowed ?? true
-  const trending = options?.trending ?? true
-  const decliningP2 = options?.decliningP2 ?? false
-  const flatWithDrift = options?.flatWithDrift
-  const quotePriceUsd = options?.quotePriceUsd ?? (decliningP2 ? 100.0 : 100.2)
-  const { calendar, sessionDate } = streamingFixtureRequest()
-  const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
-  const openMs = Date.parse(open)
-  const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
-  const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = basePortfolio.brokerState.account.accountId
-  const equityMicros = options?.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
-  const cashMicros = options?.cashMicros ?? equityMicros
-  const buyingPowerMicros = options?.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
-
-  const held = options?.heldPositions ?? []
+export const normalizedXenonHoldings = (held: readonly HeldPositionSpec[], accountId: string, observedAt: string) => {
   const positions = held
     .map((p) => {
       const qty = BigInt(p.quantityAtoms)
@@ -204,7 +185,33 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
             left.brokerOrderId < right.brokerOrderId ? -1 : left.brokerOrderId > right.brokerOrderId ? 1 : 0,
           )
       : []
-  const protectionGroups = normalizedHeld?.protectionGroups
+  return { positions, orders, protectionGroups: normalizedHeld?.protectionGroups }
+}
+
+export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
+  const minute = options?.minute ?? 1
+  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
+  const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
+  const shortAllowed = options?.shortAllowed ?? true
+  const trending = options?.trending ?? true
+  const decliningP2 = options?.decliningP2 ?? false
+  const flatWithDrift = options?.flatWithDrift
+  const quotePriceUsd = options?.quotePriceUsd ?? (decliningP2 ? 100.0 : 100.2)
+  const { calendar, sessionDate } = streamingFixtureRequest()
+  const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
+  const openMs = Date.parse(open)
+  const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+  const basePortfolio = xenonOpeningPortfolioAt(observedAt)
+  const accountId = basePortfolio.brokerState.account.accountId
+  const equityMicros = options?.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
+  const cashMicros = options?.cashMicros ?? equityMicros
+  const buyingPowerMicros = options?.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS
+
+  const { positions, orders, protectionGroups } = normalizedXenonHoldings(
+    options?.heldPositions ?? [],
+    accountId,
+    observedAt,
+  )
   const brokerStateBase = {
     ...basePortfolio.brokerState,
     account: {

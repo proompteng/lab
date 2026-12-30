@@ -28,7 +28,8 @@ import {
 } from './xenon-signals'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
-import { priceXenonEntry } from './xenon-orders'
+import { canFundV60ObservedOrder, priceXenonEntry, type PricedXenonEntry } from './xenon-orders'
+import { entryCapacity } from './entry-capacity'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { tapeContextForCandidate } from './xenon-tape-context'
@@ -116,6 +117,7 @@ import {
   type RetainedVisualJevProtocolSchema,
 } from './protocol'
 import { jevEntryEconomics } from './entry-economics'
+import { jevEntryQuoteIsFresh } from './exit'
 import {
   isSideInPostStopCooldown,
   postStopCooldownWindowForProtocol,
@@ -439,6 +441,10 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return JevEntryExclusion.Spread
     if (quote.bidSize <= 0 || quote.askSize <= 0) return JevEntryExclusion.DisplayedSize
+    const maxQuoteAgeMs = policy?.maximumQuoteAgeMs ?? snapshot.manifest.maximumQuoteAgeMs
+    if (!jevEntryQuoteIsFresh(quote, snapshot.manifest.observedAt, maxQuoteAgeMs)) {
+      return JevEntryExclusion.Spread
+    }
     // Tight quotes within the normal flat spread cap pass natively without requiring a fresh trade print.
     if ((yield* jevEntryQuoteExclusion(quote, policy?.baselineFlatSpreadCapBps)) === null) return null
     const index = signalIndexFor(snapshot)
@@ -1021,7 +1027,7 @@ const pricedP2Sides = (
     const bars = indexedBarsBySymbol(snapshot, index).get(symbol)?.byEventMs
     const origin = bars?.get(index.rangeStartMs + originatingMinute * 60_000)
     const lastBar = bars?.get(index.rangeEndMs - 60_000)
-    const sides: XenonOrderSide[] = []
+    const sides = new Map<XenonOrderSide, PricedXenonEntry>()
     if (
       origin?.final !== true ||
       lastBar?.final !== true ||
@@ -1058,7 +1064,7 @@ const pricedP2Sides = (
           (cause) => new JevContractError({ message: `Cannot price observed P2 candidate ${symbol}`, cause }),
         ),
       )
-      if (price !== null) sides.push(side)
+      if (price !== null) sides.set(side, price)
     }
     return sides
   })
@@ -1124,7 +1130,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const observedP2 = usesObservedP2(observation, options)
-    const marketEligible = new Map<string, readonly XenonOrderSide[]>()
+    const marketEligible = new Map<string, ReadonlyMap<XenonOrderSide, PricedXenonEntry | null>>()
 
     for (const symbol of manifest.candidateSymbols ?? protocol.candidateSymbols) {
       if (filledSet.has(symbol)) continue
@@ -1143,10 +1149,13 @@ export const resolveXenonV59LiveSignalOptions = (
         !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index)
       )
         continue
-      const sides = observedP2
+      const sides: ReadonlyMap<XenonOrderSide, PricedXenonEntry | null> = observedP2
         ? yield* pricedP2Sides(observation, index, symbol, signalMinute, originatingMinute)
-        : (['LONG', 'SHORT'] as const)
-      if (sides.length > 0) marketEligible.set(symbol, sides)
+        : new Map([
+            ['LONG', null],
+            ['SHORT', null],
+          ])
+      if (sides.size > 0) marketEligible.set(symbol, sides)
     }
 
     const isV60 = isJevProtocolV60(protocol)
@@ -1160,7 +1169,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const shortEligibility = observation.equityShortEligibility
 
     const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean => {
-      if (marketEligible.get(symbol)?.includes(side) !== true) return false
+      if (marketEligible.get(symbol)?.has(side) !== true) return false
       if (isV60) {
         if (
           cooldownWindow !== undefined &&
@@ -1194,6 +1203,39 @@ export const resolveXenonV59LiveSignalOptions = (
       return true
     }
 
+    const observedP2OrderEligibility = (() => {
+      if (!observedP2) return undefined
+      const fundingObservation = {
+        protocol,
+        snapshot,
+        portfolio,
+        ...(observation.equityShortEligibility === undefined
+          ? {}
+          : { equityShortEligibility: observation.equityShortEligibility }),
+      }
+      const capacity = entryCapacity(
+        fundingObservation,
+        options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+      )
+      if (capacity === null) return () => Result.succeed(false)
+      return (
+        order: Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0],
+        pinnedOrders?: readonly Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0][],
+      ) => {
+        const priced = marketEligible.get(order.symbol)?.get(order.side)
+        if (priced === null || priced === undefined) return Result.succeed(false)
+        return canFundV60ObservedOrder({
+          observation: fundingObservation,
+          order,
+          priced,
+          capacity,
+          ...(pinnedOrders === undefined ? {} : { pinnedOrders }),
+          stage,
+          ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        })
+      }
+    })()
+
     return {
       graceMinutes: 2 as const,
       ...history,
@@ -1206,6 +1248,7 @@ export const resolveXenonV59LiveSignalOptions = (
             : isSymbolSideEligible(symbol, side),
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
+      ...(observedP2OrderEligibility === undefined ? {} : { eligibleObservedP2Order: observedP2OrderEligibility }),
     }
   })
 
