@@ -1223,7 +1223,7 @@ export const resolveXenonV59LiveSignalOptions = (
         fundingObservation,
         options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
       )
-      if (capacity === null) return () => false
+      if (capacity === null) return () => Result.succeed(false)
       let heldGrossMicros = 0n
       let heldNetMicros = 0n
       for (const position of portfolio.brokerState.positions) {
@@ -1242,10 +1242,10 @@ export const resolveXenonV59LiveSignalOptions = (
       return (
         order: Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0],
         pinnedOrders?: readonly Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0][],
-      ): boolean => {
+      ) => {
         const priced = marketEligible.get(order.symbol)?.get(order.side)
-        if (priced === null || priced === undefined) return false
-        const res = canFundV60ObservedOrder({
+        if (priced === null || priced === undefined) return Result.succeed(false)
+        return canFundV60ObservedOrder({
           observation: fundingObservation,
           order,
           priced,
@@ -1255,7 +1255,6 @@ export const resolveXenonV59LiveSignalOptions = (
           stage,
           ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
         })
-        return Result.isSuccess(res) && res.success
       }
     })()
 

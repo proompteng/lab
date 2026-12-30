@@ -801,15 +801,19 @@ export const canFundV60ObservedOrder = (input: {
         econ.conservativeStopLossMicros <= perOrderRiskBudgetMicros
       )
     }
+    const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
+    const minOneSharePpb = (() => {
+      if (order.notionalMicros <= 0n || priced.entry <= 0n) return null
+      const minFloor = short ? priced.entry : maxBigInt(priced.entry, minimumBuyNotionalMicros)
+      const neededNotional = ((minFloor + CENT_MICROS_LOCAL - 1n) / CENT_MICROS_LOCAL) * CENT_MICROS_LOCAL
+      return (neededNotional * BASKET_SCALE_DENOM + order.notionalMicros - 1n) / order.notionalMicros
+    })()
     const fitsSingleLegAtScale = (scalePpb: bigint) =>
       Result.gen(function* () {
         const sized = yield* evalAtScale(scalePpb)
         if (sized === null) return false
         if (fitsAggregate(sized.finalizedEconomics)) return true
-        if (order.notionalMicros <= 0n || priced.entry <= 0n) return false
-        const neededNotional = ((priced.entry + CENT_MICROS_LOCAL - 1n) / CENT_MICROS_LOCAL) * CENT_MICROS_LOCAL
-        const minOneSharePpb = (neededNotional * BASKET_SCALE_DENOM + order.notionalMicros - 1n) / order.notionalMicros
-        if (minOneSharePpb >= scalePpb) return false
+        if (minOneSharePpb === null || minOneSharePpb >= scalePpb) return false
         const atMin = yield* evalAtScale(minOneSharePpb)
         return atMin !== null && fitsAggregate(atMin.finalizedEconomics)
       })
@@ -823,8 +827,11 @@ export const canFundV60ObservedOrder = (input: {
         -basketGross,
         order.notionalMicros,
       )
-      if (minBasketUpperPpb > 0n && minBasketUpperPpb < singleUpperPpb) {
-        return yield* fitsSingleLegAtScale(minBasketUpperPpb)
+      if (minOneSharePpb !== null && minOneSharePpb <= singleUpperPpb) {
+        const probeScalePpb = maxBigInt(minBasketUpperPpb, minOneSharePpb)
+        if (probeScalePpb > 0n && probeScalePpb < singleUpperPpb) {
+          return yield* fitsSingleLegAtScale(probeScalePpb)
+        }
       }
     }
     return false

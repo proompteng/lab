@@ -129,7 +129,7 @@ export interface XenonSignalOptions {
   readonly eligibleObservedP2Order?: (
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
-  ) => boolean
+  ) => Result.Result<boolean, JevContractError>
 }
 
 export interface XenonCandidateFeatureContext {
@@ -739,9 +739,23 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
+  let observedP2OrderError: JevContractError | undefined
   const observedP2OrderEligibility =
     observedP2Active && options?.eligibleObservedP2Order !== undefined
-      ? { eligibleObservedP2Order: options.eligibleObservedP2Order }
+      ? {
+          eligibleObservedP2Order: (
+            order: XenonPlannedEnterOrder,
+            pinnedOrders?: readonly XenonPlannedEnterOrder[],
+          ): boolean => {
+            if (observedP2OrderError !== undefined) return false
+            const decision = options.eligibleObservedP2Order!(order, pinnedOrders)
+            if (Result.isFailure(decision)) {
+              observedP2OrderError = decision.failure
+              return false
+            }
+            return decision.success
+          },
+        }
       : {}
   const pinnedSides =
     observedOpeningActive && pinnedSymbols !== undefined
@@ -785,6 +799,7 @@ export const evaluateXenonPlanWithFullBasket = (
       ...executionEligibility,
       ...observedP2OrderEligibility,
     })
+    if (observedP2OrderError !== undefined) return Result.fail(observedP2OrderError)
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs

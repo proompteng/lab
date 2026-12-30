@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { OrderSide as BrokerOrderSide, OrderStatus as BrokerOrderStatus } from '../broker/alpaca/model'
-import { RiskOutcome } from '../execution/contracts'
+import { OrderSide, RiskOutcome } from '../execution/contracts'
 import { regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -12,6 +12,7 @@ import { strictParseOptions } from '../schemas'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, JevEntryExclusion } from './batch'
+import { JevContractError } from './contract'
 import {
   decideJevEntry,
   JevEntryTargetSchema,
@@ -41,7 +42,7 @@ import {
   PAPER_ACCOUNT_EQUITY_MICROS,
 } from './xenon-risk.test-support'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
-import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { requestedCandidateSymbols } from './xenon-observed.test-support'
 
 const HIGH_QUALITY = {
@@ -684,8 +685,8 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     const semiOrder = probeOrders.find((c) => c.order.symbol === 'AMD')?.order
     expect(megaOrder).toBeDefined()
     expect(semiOrder).toBeDefined()
-    expect(opts.eligibleObservedP2Order!(megaOrder!)).toBe(false)
-    expect(opts.eligibleObservedP2Order!(semiOrder!)).toBe(true)
+    expect(Result.getOrThrow(opts.eligibleObservedP2Order!(megaOrder!))).toBe(false)
+    expect(Result.getOrThrow(opts.eligibleObservedP2Order!(semiOrder!))).toBe(true)
   })
 
   test('never selects after negative Jev, never backfills across clusters, breaks ties deterministically, and preserves V59/flag-off', async () => {
@@ -780,5 +781,75 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
       resolveXenonV59LiveSignalOptions(v60Off.owned.verified, undefined, { featureFlags: OBSERVED_OFF_FLAGS }),
     )
     expect(v60OffOpts.eligibleObservedP2Order).toBeUndefined()
+  })
+
+  test('retains intermediate 2-core BP-scaled SHORT candidate when single-leg fails liquidity and max-basket funds zero shares', async () => {
+    const intermediateShort = makeTradableFixture({
+      shortAllowed: true,
+      buyingPowerMicros: '600000000',
+      priceFor: (s) => (s === 'AMD' ? 180 : s === 'QQQ' ? 520 : 100),
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'AAPL' ? 110 : s === 'QQQ' ? 35 : 5),
+      volumeFor: (s) => (s === 'AMD' ? 4 : 50_000),
+    })
+
+    const batch = prepareBatch(intermediateShort, OBSERVED_TRIPLE_RISK_FLAGS)
+    expect(requestedCandidateSymbols(batch.plan)).toEqual(['AAPL', 'AMD'])
+
+    const liveBatch = await buildBatchResultForFixture(intermediateShort, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (sym, req) => makeV59Response(req, sym === 'AMD' ? HIGH_QUALITY : BASE_QUALITY),
+    })
+    expect(liveBatch.calledSymbols).toEqual(['AAPL', 'AMD'])
+    const evidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(liveBatch.prepared, liveBatch.batchResult, liveBatch.decidedAt),
+    )
+    const target = Result.getOrThrow(decideJevEntry(evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
+    expect(target.selectedSymbols).toContain('AMD')
+    const pricing = intermediateShort.makePricingSnapshot(target.selectedSymbols, target.decidedAt)
+    const compiled = Result.getOrThrow(
+      compileJevEntry(target, intermediateShort.snapshot, pricing, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
+    )
+    const doc = await buildAndDecodeExecutionDoc(intermediateShort, compiled)
+    const amdTarget = doc.targetPlan.intentTargets.find((t) => t.symbol === 'AMD')
+    expect(amdTarget).toBeDefined()
+    expect(amdTarget!.side).toBe(OrderSide.Sell)
+    expect(BigInt(amdTarget!.quantityAtoms) / quantityScale).toBe(1n)
+  })
+
+  test('propagates JevContractError from observed P2 funding evaluation instead of silently excluding the candidate', () => {
+    const fixture = makeTradableFixture({
+      shortAllowed: true,
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'AAPL' ? 110 : s === 'QQQ' ? 35 : 15),
+      bidSizeFor: (s) => (s === 'AMD' ? 10_000_000 : 5_000),
+    })
+    const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
+    const batchRes = prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+      featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+    })
+    expect(Result.isFailure(batchRes)).toBe(true)
+    if (Result.isFailure(batchRes)) {
+      expect(batchRes.failure._tag).toBe('JevContractError')
+    }
+
+    const cleanFixture = makeTradableFixture({
+      shortAllowed: false,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' ? 120 : s === 'AAPL' ? 110 : s === 'QQQ' ? 35 : 15),
+    })
+    let calls = 0
+    const sentinel = new JevContractError({ message: 'synthetic observed funding failure' })
+    const evalRes = evaluateXenonPlanWithFullBasket(cleanFixture.owned.verified, {
+      graceMinutes: 2,
+      featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      eligibleObservedP2Order: () => {
+        calls += 1
+        return Result.fail(sentinel)
+      },
+    })
+    expect(calls).toBe(1)
+    expect(Result.isFailure(evalRes)).toBe(true)
+    if (Result.isFailure(evalRes)) {
+      expect(evalRes.failure.message).toBe('synthetic observed funding failure')
+    }
   })
 })
