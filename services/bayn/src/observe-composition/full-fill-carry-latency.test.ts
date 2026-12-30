@@ -1585,7 +1585,7 @@ describe('full-fill carry latency regressions', () => {
         commitClosing: (intent, decision) =>
           Effect.sync(() => {
             const rec: StoredIntent = {
-              ...storedIntent(intent, IntentState.Approved, reconciledAt),
+              ...storedIntent({ ...intent, riskDecisionId: decision.decisionId }, IntentState.Approved, reconciledAt),
               decision,
             }
             records.set(intent.intentId, rec)
