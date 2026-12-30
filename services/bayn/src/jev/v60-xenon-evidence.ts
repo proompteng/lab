@@ -20,7 +20,7 @@ import { isObservedWebullContext, marketContextForCandidate } from './xenon-mark
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
-import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from './xenon-tape-context'
+import { tapeContextForCandidate, tapeContextWithOrderFlowFromEvidence } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
 const age = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
@@ -271,16 +271,15 @@ export const matchesObservedXenonEvidence = (
       sessionCloseAt: new Date(sessionCloseMs).toISOString(),
     })
     if (completedOrderFlow === undefined) return false
-    const tape = tapeContextWithOrderFlowForCandidate({
-      symbol,
+    const tape = tapeContextWithOrderFlowFromEvidence({
       side,
-      windowEndAt,
       observedAt,
-      lastBarEventAt: new Date(iexLastBarAtMs).toISOString(),
-      lastClose: last.close,
+      sessionStartMs,
+      windowEndMs: endMs,
       maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
-      session,
-      candidate,
+      bars,
+      quote,
+      latestTrade: candidate.latestTrade,
       completedOrderFlow,
     })
     return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)

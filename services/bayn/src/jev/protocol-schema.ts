@@ -80,12 +80,8 @@ import {
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
-import {
-  v59XenonJevCompletePolicyHash,
-  v59XenonJevPolicyHash,
-  v60OrderFlowXenonJevPolicyHash,
-  v60XenonJevPolicyHash,
-} from './v59-xenon-jev-questions'
+import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-features'
+import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-prompt'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -284,6 +280,8 @@ export const v60OrderFlowEquityPolicy = Object.freeze({
     market: Object.freeze(Object.keys(MarketContextSchema.fields).sort()),
     closeToleranceBps: Number(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS),
     tape: Object.freeze(Object.keys(TapeContextWithOrderFlowSchema.fields).sort()),
+    tapeSemantics: 'DIRECTIONAL_DISJOINT_ORDERED_PRINT_WITH_SAMPLED_5S_FLOW_V1' as const,
+    openingPairSleeveFamily: 'OPENING_MOMENTUM_PAIR' as const,
     orderFlowSchemaVersion: XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION,
     peers: Object.freeze(Object.keys(PeerContextSchema.fields).sort()),
     peerSelection: PEER_CONTEXT_CONFIG,

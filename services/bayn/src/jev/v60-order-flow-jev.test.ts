@@ -18,13 +18,16 @@ import {
 import { makeOwnedJevObservation, reproduceJevCandidateObservation } from './observation'
 import { hftOfiGatePolicyForProtocol } from './v47-equity-policy'
 import {
+  canSelectXenonTripleRisk,
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
   candidateJevProtocolV60OrderFlowIdentity,
   decodeChartJevProtocol,
+  matchesQualifyingJevProtocolIdentity,
   v59EquityPolicyHash,
   v60EquityPolicyHash,
+  v60OrderFlowEquityPolicy,
   v60OrderFlowEquityPolicyHash,
 } from './protocol'
 import { SINGLE_STAGE_MAX_STATE_BYTES } from './single-stage-kernel'
@@ -32,20 +35,31 @@ import { reproduceJevRequestFromObservation, reproduceJevTradingSignalBatchEvide
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
+  V59_XENON_ORDER_TAGS,
   V59_XENON_QUESTION_NAMES,
+  buildV59XenonJevRequest,
   buildV60OrderFlowXenonQuestions,
+  buildV60XenonQuestions,
   decodeV59JevResponse,
   evaluateV59XenonJevFilter,
   lintV59XenonJevRequest,
   reverseV59ChoiceOptions,
+  tapeContextWithOrderFlowForCandidate,
+  tapeContextWithOrderFlowFromEvidence,
   v60OrderFlowXenonJevPolicyHash,
   v60OrderFlowXenonQuestionSetFingerprint,
   v60XenonJevPolicyHash,
+  type V59XenonJevRequest,
+  type V59XenonJevResponse,
+  type XenonDirection,
+  type XenonOrderTag,
 } from './v59-xenon-jev-questions'
 import {
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
+  makeXenonFeatureInputs,
   prepareObservedBatchRequests,
+  sampleXenonChart,
   type StreamingFixtureCut,
   type StreamingFixtureQuery,
 } from './xenon-observed.test-support'
@@ -58,7 +72,7 @@ import {
   compactCompleted5sSymbolBuckets,
   verifyCompleted5sOrderFlowEvidence,
 } from './xenon-order-flow'
-import { TAPE_CONTEXT_MAX_BYTES } from './xenon-tape-context'
+import { TAPE_CONTEXT_MAX_BYTES, UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW } from './xenon-tape-context'
 import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 import { captureXenonWire } from './xenon-wire.test-support'
 import { makeJevEntryQuery } from './observation-query'
@@ -228,7 +242,7 @@ const buildCompactedFlowCut = (
   return { ...rebuilt.cut, projection }
 }
 
-const makeRawEntryCutWithFlow = () => {
+const makeRawEntryCutWithFlow = (firstIngestedAt?: string) => {
   const protocol = Result.getOrThrow(decodeChartJevProtocol(candidateJevProtocolV59Document))
   const observedAt = '2026-09-04T13:32:01.000Z'
   const { calendar, sessionDate, archiveWatermarks } = streamingFixtureRequest()
@@ -242,7 +256,7 @@ const makeRawEntryCutWithFlow = () => {
   const raw = makeIntradayMomentumTestSnapshot(protocol, { ...query, archiveWatermarks })
   const quote = raw.quotes.find((row) => row.symbol === 'NVDA')!
   const trade = raw.trades.find((row) => row.symbol === 'NVDA')!
-  const first = { sourceOffset: '0', eventAt: '2026-09-04T13:31:54.500Z', ingestedAt: observedAt }
+  const first = { sourceOffset: '0', eventAt: '2026-09-04T13:31:54.500Z', ingestedAt: firstIngestedAt ?? observedAt }
   const second = { sourceOffset: '1', eventAt: '2026-09-04T13:31:59.999999999Z', ingestedAt: query.rangeEndAt }
   const { cut } = streamingFixtureFromRaw(
     {
@@ -295,6 +309,14 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     expect(candidateJevProtocolV60OrderFlowIdentity.protocolHash).not.toBe(
       Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document)),
     )
+    expect(
+      matchesQualifyingJevProtocolIdentity(
+        candidateJevProtocolV60OrderFlowDocument,
+        candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      ),
+    ).toBe(true)
+    expect(canSelectXenonTripleRisk(candidateJevProtocolV60OrderFlowDocument)).toBe(true)
+    expect(v60OrderFlowEquityPolicy.candidateContext.openingPairSleeveFamily).toBe('OPENING_MOMENTUM_PAIR')
     expect(hftOfiGatePolicyForProtocol(candidateJevProtocolV60OrderFlowDocument)).toBeUndefined()
 
     const { baseInput, snapshot } = makeRawEntryCutWithFlow()
@@ -932,4 +954,386 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     expect(target.hftOfiGateDecisions).toBeUndefined()
     expect(target.selectedSymbols).toContain('AMD')
   }, 30_000)
+
+  test('excludes late-ingested quote/trade ticks via causal flowAvailableAtNanos cutoff', () => {
+    const lateCut = makeRawEntryCutWithFlow('2026-09-04T13:32:01.000000001Z')
+    expect(hftOfiBucketsForSnapshot(lateCut.snapshot)).toBeUndefined()
+    const obs = Result.getOrThrow(
+      makeOwnedJevObservation({ ...lateCut.baseInput, protocol: candidateJevProtocolV60OrderFlowDocument }),
+    )
+    expect(obs.payload).not.toHaveProperty('hftOfiBuckets')
+    expect(classifyCompleted5sOrderFlow(undefined, 'LONG')).toEqual({
+      sampledQuoteFlowCoverage: 'UNAVAILABLE',
+      sampledTradeFlowCoverage: 'UNAVAILABLE',
+      sampledQuoteOrderFlow: 'UNAVAILABLE',
+      sampledTradeTickFlow: 'UNAVAILABLE',
+    })
+  })
+
+  test('side-correct wording, OPENING_MOMENTUM_PAIR sleeve label, and strict #17863 binding on unified successor', () => {
+    const bannedPatterns = [
+      /likely to touch/i,
+      /how liquid/i,
+      /tape readability/i,
+      /\bpredict\b/i,
+      /\bforecast\b/i,
+      /[0-9]/,
+    ]
+    for (const tag of V59_XENON_ORDER_TAGS) {
+      for (const side of ['LONG', 'SHORT'] as const) {
+        const features = makeXenonFeatureInputs({
+          symbol: tag.endsWith('_ETF') ? 'QQQ' : 'NVDA',
+          tag,
+          side,
+          stopBps: tag.startsWith('F3_W1A_') ? 300 : 150,
+          tapeContext: UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
+        })
+        const built = Result.getOrThrow(
+          buildV59XenonJevRequest({
+            features,
+            pngBase64: sampleXenonChart.dataBase64,
+            pngHash: sampleXenonChart.pngHash,
+            questionSet: 'v60_order_flow',
+          }),
+        )
+        expect(lintV59XenonJevRequest(built.request)).toEqual([])
+        expect(built.questionCount).toBe(12)
+        expect(built.policyHash).toBe(v60OrderFlowXenonJevPolicyHash)
+        expect(built.request.state.candidate.sleeveFamily).toBe(
+          tag.startsWith('F3_W1A_') ? 'OPENING_MOMENTUM_PAIR' : built.request.state.candidate.sleeveFamily,
+        )
+        if (tag.startsWith('F3_W1A_')) {
+          const { tapeContext: _unused, ...histFeatures } = features
+          const hist = Result.getOrThrow(
+            buildV59XenonJevRequest({
+              features: histFeatures,
+              pngBase64: sampleXenonChart.dataBase64,
+              pngHash: sampleXenonChart.pngHash,
+              questionSet: 'v60',
+            }),
+          )
+          expect(hist.request.state.candidate.sleeveFamily).toBe('OPENING_MEAN_REVERSION_PAIR')
+        }
+        const reversed = Result.getOrThrow(reverseV59ChoiceOptions(built.request))
+        expect(reversed.requestHash).toBe(built.requestHash)
+        expect(reversed.policyHash).toBe(v60OrderFlowXenonJevPolicyHash)
+        expect(reversed.wireOrderHash).not.toBe(built.wireOrderHash)
+      }
+    }
+
+    const shortQ = buildV60OrderFlowXenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET')
+    const longQ = buildV60OrderFlowXenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET')
+    const shortRegime = shortQ[V59_XENON_QUESTION_NAMES.tapeRegime]
+    const shortExhaustion = shortQ[V59_XENON_QUESTION_NAMES.exhaustionChase]
+    const tapeQ = shortQ[V59_XENON_QUESTION_NAMES.tapeQuality]
+    if (shortRegime?.type !== 'choice' || shortExhaustion?.type !== 'noul' || tapeQ?.type !== 'score') {
+      throw new Error('Unexpected question types')
+    }
+    expect(shortRegime.criteria['orderly_directional']?.examples?.[0]).toContain(
+      'red bodies stepping steadily downward',
+    )
+    expect(shortExhaustion.criteria.true).toContain('vertical drop')
+    expect(shortExhaustion.criteria.true).toContain('opposing lows')
+    expect(tapeQ.instructions.focus).toContain('print placement as descriptive')
+    for (const qSet of [shortQ, longQ]) {
+      for (const q of Object.values(qSet)) {
+        const texts = [q.instructions.question, q.instructions.focus ?? '']
+        if (q.type === 'noul') texts.push(q.criteria.true, q.criteria.false)
+        else if (q.type === 'choice') {
+          for (const c of Object.values(q.criteria)) texts.push(c.what, c.not_for, ...(c.examples ?? []))
+        } else {
+          for (const l of q.criteria) texts.push(l.what, ...l.examples)
+        }
+        for (const text of texts) {
+          for (const pattern of bannedPatterns) expect(pattern.test(text)).toBe(false)
+        }
+      }
+    }
+
+    // Strict #17863 binding matrix across LONG and SHORT on unified successor.
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const opp: XenonDirection = side === 'LONG' ? 'SHORT' : 'LONG'
+      const tag: XenonOrderTag = 'F3_W1A_L'
+      const succReq = Result.getOrThrow(
+        buildV59XenonJevRequest({
+          features: makeXenonFeatureInputs({
+            symbol: 'AMD',
+            tag,
+            side,
+            stopBps: 300,
+            tapeContext: UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
+          }),
+          pngBase64: sampleXenonChart.dataBase64,
+          pngHash: sampleXenonChart.pngHash,
+          questionSet: 'v60_order_flow',
+        }),
+      ).request
+      const histReq = Result.getOrThrow(
+        buildV59XenonJevRequest({
+          features: makeXenonFeatureInputs({ symbol: 'AMD', tag, side, stopBps: 300 }),
+          pngBase64: sampleXenonChart.dataBase64,
+          pngHash: sampleXenonChart.pngHash,
+          questionSet: 'v60',
+        }),
+      ).request
+      const oppSuccReq = Result.getOrThrow(
+        buildV59XenonJevRequest({
+          features: makeXenonFeatureInputs({
+            symbol: 'AMD',
+            tag,
+            side: opp,
+            stopBps: 300,
+            tapeContext: UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
+          }),
+          pngBase64: sampleXenonChart.dataBase64,
+          pngHash: sampleXenonChart.pngHash,
+          questionSet: 'v60_order_flow',
+        }),
+      ).request
+      const evalSucc = (req: V59XenonJevRequest, rawResp: unknown, symbol = 'AMD', evalSide: XenonDirection = side) =>
+        evaluateV59XenonJevFilter({
+          protocol: candidateJevProtocolV60OrderFlowDocument,
+          admission: 'VETO_ONLY',
+          request: req,
+          rawResponse: rawResp,
+          symbol,
+          tag,
+          side: evalSide,
+        })
+      const validResp = makeV59Response(succReq)
+      expect(evalSucc(succReq, validResp).admitted).toBe(true)
+
+      // Omitted Score legend remains valid.
+      const omittedLegend: V59XenonJevResponse = {
+        ...validResp,
+        answers: Object.fromEntries(
+          Object.entries(validResp.answers).map(([k, v]) =>
+            v.type === 'score'
+              ? [k, { type: v.type, score: v.score, confidence: v.confidence, probabilities: v.probabilities }]
+              : [k, v],
+          ),
+        ),
+      }
+      expect(evalSucc(succReq, omittedLegend).admitted).toBe(true)
+
+      // Reversed choice order remains valid.
+      const revReq = Result.getOrThrow(reverseV59ChoiceOptions(succReq)).request
+      expect(evalSucc(revReq, makeV59Response(revReq)).admitted).toBe(true)
+
+      // Reject mismatched symbol, side, swapped questions, cross-version questions, wrong sleeve label, and tampered Score legend.
+      const scoreKey = V59_XENON_QUESTION_NAMES.tapeQuality
+      const scoreAns = validResp.answers[scoreKey]!
+      if (scoreAns.type !== 'score' || scoreAns.legend === undefined) throw new Error('Expected score legend')
+      const reversedLegend: V59XenonJevResponse = {
+        ...validResp,
+        answers: {
+          ...validResp.answers,
+          [scoreKey]: {
+            ...scoreAns,
+            legend: { ...scoreAns.legend, '0': scoreAns.legend['4']!, '4': scoreAns.legend['0']! },
+          },
+        },
+      }
+      const alteredLegend: V59XenonJevResponse = {
+        ...validResp,
+        answers: {
+          ...validResp.answers,
+          [scoreKey]: {
+            ...scoreAns,
+            legend: { ...scoreAns.legend, '2': { what: 'Forged criterion', examples: ['Forged example'] } },
+          },
+        },
+      }
+      const wrongSleeveReq: V59XenonJevRequest = {
+        ...succReq,
+        state: {
+          ...succReq.state,
+          candidate: { ...succReq.state.candidate, sleeveFamily: 'OPENING_MEAN_REVERSION_PAIR' },
+        },
+      }
+      const crossVerQuestionsReq: V59XenonJevRequest = {
+        ...succReq,
+        questions: buildV60XenonQuestions(side, 'CHART_WITH_OBSERVED_MARKET'),
+      }
+      const v59QuestionsReq: V59XenonJevRequest = {
+        ...succReq,
+        questions: Result.getOrThrow(
+          buildV59XenonJevRequest({
+            features: makeXenonFeatureInputs({ symbol: 'AMD', tag, side, stopBps: 300 }),
+            pngBase64: sampleXenonChart.dataBase64,
+            pngHash: sampleXenonChart.pngHash,
+            questionSet: 'v59',
+          }),
+        ).request.questions,
+      }
+      for (const [req, resp, sym, sd] of [
+        [succReq, validResp, 'MSFT', side],
+        [succReq, validResp, 'AMD', opp],
+        [{ ...succReq, questions: oppSuccReq.questions }, makeV59Response(oppSuccReq), 'AMD', side],
+        [histReq, makeV59Response(histReq), 'AMD', side],
+        [crossVerQuestionsReq, makeV59Response(crossVerQuestionsReq), 'AMD', side],
+        [v59QuestionsReq, makeV59Response(v59QuestionsReq), 'AMD', side],
+        [wrongSleeveReq, makeV59Response(wrongSleeveReq), 'AMD', side],
+        [succReq, reversedLegend, 'AMD', side],
+        [succReq, alteredLegend, 'AMD', side],
+      ] as const) {
+        expect(evalSucc(req, resp, sym, sd)).toMatchObject({
+          admitted: false,
+          rejectionReason: 'FAIL_CLOSED_API_ERROR',
+          compositeQualityMicros: 0n,
+        })
+      }
+      // On SHORT CHART_ONLY, historical V60 questions also differ and must fail closed on v60_order_flow.
+      if (side === 'SHORT') {
+        const shortHistQReq: V59XenonJevRequest = {
+          ...succReq,
+          questions: buildV60XenonQuestions('SHORT', 'CHART_ONLY'),
+        }
+        expect(evalSucc(shortHistQReq, makeV59Response(shortHistQReq), 'AMD', side)).toMatchObject({
+          admitted: false,
+          rejectionReason: 'FAIL_CLOSED_API_ERROR',
+          compositeQualityMicros: 0n,
+        })
+      }
+      // Historical V60 must reject successor OPENING_MOMENTUM_PAIR state.
+      expect(
+        evaluateV59XenonJevFilter({
+          protocol: candidateJevProtocolV60Document,
+          admission: 'VETO_ONLY',
+          request: succReq,
+          rawResponse: validResp,
+          symbol: 'AMD',
+          tag,
+          side,
+        }),
+      ).toMatchObject({
+        admitted: false,
+        rejectionReason: 'FAIL_CLOSED_API_ERROR',
+        compositeQualityMicros: 0n,
+      })
+    }
+  })
+
+  test('grounded tape paths, temporally ordered prints, snapshot/evidence parity, and #17875 P2 fixes', () => {
+    const sessionOpenMs = Date.parse('2026-09-04T13:30:00.000Z')
+    const windowEndMs = sessionOpenMs + 30 * 60_000
+    const observedAt = new Date(windowEndMs + 2_000).toISOString()
+    const makeBars = (closes: readonly number[]) =>
+      closes.map((close, idx) => {
+        const open = idx === 0 ? 100 : closes[idx - 1]!
+        const eventAt = new Date(sessionOpenMs + idx * 60_000).toISOString()
+        return {
+          symbol: 'AMD',
+          eventAt,
+          ingestedAt: new Date(sessionOpenMs + (idx + 1) * 60_000).toISOString(),
+          marketSession: 'regular',
+          final: true,
+          open,
+          high: Math.max(open, close) + 0.1,
+          low: Math.min(open, close) - 0.1,
+          close,
+          volume: idx < 15 ? 1_000 : 2_000,
+          minuteBeforeWindowEnd: 30 - idx,
+        }
+      })
+
+    // First 15m climbs 100 -> 105, next 15m pulls back to 102 (net still positive = FAVORABLE_PULLBACK for LONG, ADVERSE_PULLBACK for SHORT).
+    const pullbackCloses = Array.from({ length: 30 }, (_, idx) =>
+      idx < 15 ? 100 + (idx + 1) * (5 / 15) : 105 - (idx - 14) * (3 / 15),
+    )
+    const bars = makeBars(pullbackCloses)
+    const quoteEventAt = new Date(windowEndMs + 1_500).toISOString()
+    const priorTradeEventAt = new Date(windowEndMs + 500).toISOString()
+    const liveLong = tapeContextWithOrderFlowForCandidate({
+      symbol: 'AMD',
+      side: 'LONG',
+      observedAt,
+      sessionOpenAt: new Date(sessionOpenMs).toISOString(),
+      windowEndAt: new Date(windowEndMs).toISOString(),
+      maximumQuoteAgeMs: 5_000,
+      bars,
+      quote: { symbol: 'AMD', bidPrice: 101.8, askPrice: 101.9, bidSize: 100, askSize: 100, eventAt: quoteEventAt },
+      latestTrade: { symbol: 'AMD', price: 102.0, size: 50, eventAt: priorTradeEventAt },
+      completedOrderFlow: undefined,
+    })
+    const evLong = tapeContextWithOrderFlowFromEvidence({
+      side: 'LONG',
+      observedAt,
+      sessionStartMs: sessionOpenMs,
+      windowEndMs,
+      maximumQuoteAgeMs: 5_000,
+      bars,
+      quote: { bid: 101.8, ask: 101.9, bidSize: 100, askSize: 100, ageMs: 500 },
+      latestTrade: { price: 102.0, size: 50, ageMs: 1_500 },
+      completedOrderFlow: undefined,
+    })
+    expect(liveLong).toEqual(evLong)
+    expect(liveLong.thirtyToFifteenMinutePath).toBe('FAVORABLE_PULLBACK')
+    expect(liveLong.latestPrintVsQuote).toBe('QUOTE_BELOW_PRIOR_PRINT')
+
+    const liveShort = tapeContextWithOrderFlowForCandidate({
+      symbol: 'AMD',
+      side: 'SHORT',
+      observedAt,
+      sessionOpenAt: new Date(sessionOpenMs).toISOString(),
+      windowEndAt: new Date(windowEndMs).toISOString(),
+      maximumQuoteAgeMs: 5_000,
+      bars,
+      quote: {
+        symbol: 'AMD',
+        bidPrice: 102.1,
+        askPrice: 102.2,
+        bidSize: 100,
+        askSize: 100,
+        eventAt: priorTradeEventAt,
+      },
+      latestTrade: { symbol: 'AMD', price: 102.0, size: 50, eventAt: quoteEventAt },
+      completedOrderFlow: undefined,
+    })
+    expect(liveShort.thirtyToFifteenMinutePath).toBe('ADVERSE_PULLBACK')
+    expect(liveShort.latestPrintVsQuote).toBe('PRINT_BELOW_EARLIER_QUOTE')
+
+    // Missing interior bar invalidates path instead of manufacturing continuity.
+    const gapped = tapeContextWithOrderFlowFromEvidence({
+      side: 'LONG',
+      observedAt,
+      sessionStartMs: sessionOpenMs,
+      windowEndMs,
+      maximumQuoteAgeMs: 5_000,
+      bars: bars.filter((b) => b.minuteBeforeWindowEnd !== 10),
+      quote: { bid: 101.9, ask: 101.9, bidSize: 100, askSize: 100, ageMs: 500 },
+      latestTrade: { price: 101.9, size: 50, ageMs: 500 },
+      completedOrderFlow: undefined,
+    })
+    expect(gapped.thirtyToFifteenMinutePath).toBe('UNAVAILABLE')
+    expect(gapped.latestPrintVsQuote).toBe('AT_LOCKED_QUOTE')
+
+    // #17875 P2 regression 1: nonpositive trade size must produce UNAVAILABLE print placement.
+    const zeroSizeTrade = tapeContextWithOrderFlowFromEvidence({
+      side: 'LONG',
+      observedAt,
+      sessionStartMs: sessionOpenMs,
+      windowEndMs,
+      maximumQuoteAgeMs: 5_000,
+      bars,
+      quote: { bid: 101.8, ask: 101.9, bidSize: 100, askSize: 100, ageMs: 500 },
+      latestTrade: { price: 101.9, size: 0, ageMs: 500 },
+      completedOrderFlow: undefined,
+    })
+    expect(zeroSizeTrade.latestPrintVsQuote).toBe('UNAVAILABLE')
+
+    // #17875 P2 regression 2: NaN windowEndMs must return UNAVAILABLE without throwing RangeError.
+    const nanWindow = tapeContextWithOrderFlowFromEvidence({
+      side: 'LONG',
+      observedAt,
+      sessionStartMs: sessionOpenMs,
+      windowEndMs: Number.NaN,
+      maximumQuoteAgeMs: 5_000,
+      bars,
+      quote: { bid: 101.8, ask: 101.9, bidSize: 100, askSize: 100, ageMs: 500 },
+      latestTrade: { price: 101.9, size: 10, ageMs: 500 },
+      completedOrderFlow: undefined,
+    })
+    expect(nanWindow).toEqual({ ...UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW, latestPrintVsQuote: 'AT_ASK' })
+  })
 })

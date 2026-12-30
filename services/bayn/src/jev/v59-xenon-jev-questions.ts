@@ -106,3 +106,13 @@ export {
   type XenonSampledBucketCoverage,
   type XenonSampledDirectionalFlow,
 } from './xenon-order-flow'
+export {
+  DirectionalWindowPathSchema,
+  LatestPrintVsQuoteV2Schema,
+  TapeContextWithOrderFlowSchema,
+  UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
+  isTapeContextWithOrderFlow,
+  tapeContextWithOrderFlowForCandidate,
+  tapeContextWithOrderFlowFromEvidence,
+  type XenonTapeContextWithOrderFlow,
+} from './xenon-tape-context'

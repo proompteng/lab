@@ -1339,12 +1339,19 @@ const indexedXenonRequest = (
                   symbol,
                   side: ctx.order.side,
                   observedAt: snapshot.manifest.observedAt,
+                  sessionOpenAt: regularSession!.openAt,
                   windowEndAt: snapshot.manifest.rangeEndAt,
-                  lastBarEventAt: latestIexBar.eventAt,
-                  lastClose: latestIexBar.close,
                   maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
-                  session: material.numericalState.session,
-                  candidate: candidateState,
+                  bars: indexedBarsBySymbol(snapshot, index).get(symbol)?.bars ?? [],
+                  quote: snapshot.latestQuotes[symbol],
+                  latestTrade: indexedLatestTrades(snapshot, index).get(symbol),
+                  excluded: index.exclusionsBySymbol.has(symbol),
+                  source: {
+                    feed: snapshot.manifest.feed,
+                    delayClass: snapshot.manifest.delayClass,
+                    universeId: snapshot.manifest.universeId,
+                    universeSymbolHash: snapshot.manifest.universeSymbolHash,
+                  },
                   completedOrderFlow,
                 })
               : tapeContextForCandidate({

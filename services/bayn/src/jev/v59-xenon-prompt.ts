@@ -612,6 +612,31 @@ const buildV60OrderFlowQuestionsUncached = (
   const tape = '`candidate.tapeContext`'
   const names = V59_XENON_QUESTION_NAMES
   const questions = buildV60QuestionsUncached(side, evidenceMode, reverseChoice)
+  if (side === 'SHORT') {
+    const regime = questions[names.tapeRegime]
+    if (regime?.type === 'choice' && regime.criteria['orderly_directional'] !== undefined) {
+      questions[names.tapeRegime] = {
+        ...regime,
+        criteria: {
+          ...regime.criteria,
+          orderly_directional: {
+            ...regime.criteria['orderly_directional'],
+            examples: ['Series of crisp red bodies stepping steadily downward with mild bounces'],
+          },
+        },
+      }
+    }
+    const exhaustion = questions[names.exhaustionChase]
+    if (exhaustion?.type === 'noul') {
+      questions[names.exhaustionChase] = {
+        ...exhaustion,
+        criteria: {
+          ...exhaustion.criteria,
+          true: 'Latest candle displays an oversized climactic vertical drop with stalling wicks near opposing lows',
+        },
+      }
+    }
+  }
   if (evidenceMode === 'CHART_WITH_OBSERVED_MARKET') {
     questions[names.tapeQuality] = {
       type: 'score',
@@ -619,7 +644,7 @@ const buildV60OrderFlowQuestionsUncached = (
         question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
         inspect: [chart, tape, observed],
         focus:
-          'Weigh available volume, spread, executable depth, recent prints, sampled venue order flow as partial context, treating missing flow as unknown without treating opposing flow alone as weak participation.',
+          'Weigh available volume, spread, executable depth, sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.',
       },
       criteria: [
         { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
@@ -846,7 +871,10 @@ const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, vers
       return Result.fail(new JevContractError({ message: `Xenon ${version} rejects incompatible tapeContext schema` }))
     }
   }
-  if (version === 'v59' || features.observedMarket === undefined) return buildXenonCandidateState(features, assetKey)
+  const stateOptions = { openingMomentumPairLabel: version === 'v60_order_flow' }
+  if (version === 'v59' || features.observedMarket === undefined) {
+    return buildXenonCandidateState(features, assetKey, stateOptions)
+  }
   return buildXenonCandidateState(
     {
       ...features,
@@ -862,6 +890,7 @@ const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, vers
       peerContext: features.peerContext ?? UNAVAILABLE_PEER_CONTEXT,
     },
     assetKey,
+    stateOptions,
   )
 }
 
@@ -1063,24 +1092,31 @@ export const buildV59XenonJevRequest = (input: {
  * Reverses option insertion order on every Choice question for order-invariance testing.
  * Preserves `canonicalHash` & `requestHash`; changes `wireOrderHash`.
  */
+const isOrderFlowCandidateState = (candidate: V59XenonJevRequest['state']['candidate']): boolean =>
+  candidate.sleeveFamily === 'OPENING_MOMENTUM_PAIR' ||
+  (candidate.tapeContext !== undefined && isTapeContextWithOrderFlow(candidate.tapeContext))
+
 export const reverseV59ChoiceOptions = (
   request: V59XenonJevRequest,
   questionSet?: XenonQuestionSetVersion,
 ): Result.Result<PreparedV59XenonJevRequest, JevContractError> => {
   const assetKey = request.state.chart
   const pngHash = assetKey.slice(V59_XENON_CHART_ASSET_PREFIX.length)
-  const evidenceMode = resolveXenonV60EvidenceMode(request.state.candidate)
+  const candidate = request.state.candidate
+  const evidenceMode = resolveXenonV60EvidenceMode(candidate)
   const policyHash =
     questionSet !== undefined
       ? policyHashForVersion(questionSet)
-      : isDeepStrictEqual(request.questions, buildV60Questions(request.state.candidate.direction, evidenceMode, false))
-        ? v60XenonJevPolicyHash
-        : isDeepStrictEqual(
-              request.questions,
-              buildV60OrderFlowQuestionsCached(request.state.candidate.direction, evidenceMode, false),
-            )
-          ? v60OrderFlowXenonJevPolicyHash
-          : v59XenonJevPolicyHash
+      : isOrderFlowCandidateState(candidate)
+        ? v60OrderFlowXenonJevPolicyHash
+        : isDeepStrictEqual(request.questions, buildV60Questions(candidate.direction, evidenceMode, false))
+          ? v60XenonJevPolicyHash
+          : isDeepStrictEqual(
+                request.questions,
+                buildV60OrderFlowQuestionsCached(candidate.direction, evidenceMode, false),
+              )
+            ? v60OrderFlowXenonJevPolicyHash
+            : v59XenonJevPolicyHash
   return finalizeV59Request(
     {
       model: request.model,
@@ -1108,8 +1144,21 @@ export const evaluateV59ChoiceOrderInvariance = (
     tolerance: 1e-12,
   })
 
-export const matchesXenonQuestionsForDirection = (request: V59XenonJevRequest, side: XenonDirection): boolean => {
-  const evidenceMode = resolveXenonV60EvidenceMode(request.state.candidate)
+export const matchesXenonQuestionsForDirection = (
+  request: V59XenonJevRequest,
+  side: XenonDirection,
+  questionSet?: XenonQuestionSetVersion,
+): boolean => {
+  const candidate = request.state.candidate
+  const evidenceMode = resolveXenonV60EvidenceMode(candidate)
+  const expectedSet: XenonQuestionSetVersion | undefined =
+    questionSet ?? (isOrderFlowCandidateState(candidate) ? 'v60_order_flow' : undefined)
+  if (expectedSet === 'v60_order_flow') {
+    return isDeepStrictEqual(request.questions, buildV60OrderFlowQuestionsCached(side, evidenceMode, false))
+  }
+  if (expectedSet === 'v59') {
+    return isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+  }
   return (
     isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
     isDeepStrictEqual(request.questions, buildV59Questions(side, false))

@@ -33,6 +33,7 @@ export type XenonSectorCluster = 'SEMICONDUCTORS' | 'MEGACAP_TECH' | 'BROAD_INDE
 export type XenonSleeveFamily =
   | 'OPENING_TREND_BASKET'
   | 'OPENING_MEAN_REVERSION_PAIR'
+  | 'OPENING_MOMENTUM_PAIR'
   | 'MORNING_EFFICIENCY_OVERLAY'
   | 'MIDDAY_CONTINUATION_BASKET'
 export type XenonBasketRole = 'DIRECTIONAL_CORE' | 'INDEX_ANCHOR' | 'COUNTER_HEDGE' | 'NEUTRAL_PAIR_LEG'
@@ -258,6 +259,7 @@ export interface XenonFeatureInputs {
 
 export const mapXenonTagToSemantics = (
   tag: string,
+  options?: { readonly openingMomentumPairLabel?: boolean },
 ): Result.Result<
   {
     readonly sleeveFamily: XenonSleeveFamily
@@ -269,7 +271,11 @@ export const mapXenonTagToSemantics = (
   if (!Object.hasOwn(TAG_SEMANTICS, tag)) {
     return Result.fail(new JevContractError({ message: `Unknown Xenon order tag: ${tag}` }))
   }
-  return Result.succeed(TAG_SEMANTICS[tag as XenonOrderTag])
+  const base = TAG_SEMANTICS[tag as XenonOrderTag]
+  if (options?.openingMomentumPairLabel === true && base.sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
+    return Result.succeed({ ...base, sleeveFamily: 'OPENING_MOMENTUM_PAIR' })
+  }
+  return Result.succeed(base)
 }
 
 export const bucketXenonSignalStrength = (
@@ -280,7 +286,7 @@ export const bucketXenonSignalStrength = (
   if (sleeveFamily === 'OPENING_TREND_BASKET') {
     return mag < 20 ? 'MODEST' : mag < 40 ? 'MODERATE' : mag < 80 ? 'STRONG' : 'EXTREME'
   }
-  if (sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
+  if (sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR' || sleeveFamily === 'OPENING_MOMENTUM_PAIR') {
     return mag < 0.35 ? 'MODEST' : mag < 0.6 ? 'MODERATE' : mag < 0.85 ? 'STRONG' : 'EXTREME'
   }
   if (sleeveFamily === 'MORNING_EFFICIENCY_OVERLAY') {
@@ -322,6 +328,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     sleeveFamily: Schema.Literals([
       'OPENING_TREND_BASKET',
       'OPENING_MEAN_REVERSION_PAIR',
+      'OPENING_MOMENTUM_PAIR',
       'MORNING_EFFICIENCY_OVERLAY',
       'MIDDAY_CONTINUATION_BASKET',
     ]),
@@ -343,6 +350,7 @@ export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
 export const buildXenonCandidateState = (
   input: XenonFeatureInputs,
   chartAssetKey: string,
+  options?: { readonly openingMomentumPairLabel?: boolean },
 ): Result.Result<XenonJevCandidateState, JevContractError> =>
   Result.gen(function* () {
     if (!V59_CHART_ASSET_KEY_PATTERN.test(chartAssetKey)) {
@@ -369,7 +377,7 @@ export const buildXenonCandidateState = (
         new JevContractError({ message: 'v59 Xenon feature inputs must be finite and within domain bounds' }),
       )
     }
-    const { sleeveFamily, basketRole, sessionWindow } = yield* mapXenonTagToSemantics(input.tag)
+    const { sleeveFamily, basketRole, sessionWindow } = yield* mapXenonTagToSemantics(input.tag, options)
     const sectorCluster: XenonSectorCluster = portfolioRiskClusterForSymbol(input.symbol) ?? 'OTHER'
     const candidateState = {
       symbol: input.symbol,
