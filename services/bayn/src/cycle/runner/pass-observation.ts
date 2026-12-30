@@ -219,7 +219,11 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
               observation.nextWakeAt === undefined
             )
           if (observation.admissionProtection !== undefined) return false
-          if (observation.outcome === 'ALREADY_TERMINAL' && observation.readiness !== undefined)
+          if (
+            (observation.outcome === 'ALREADY_TERMINAL' ||
+              (observation.outcome === 'WINDOW_CLOSED' && observation.closedEntryWindow === undefined)) &&
+            observation.readiness !== undefined
+          )
             return (
               observation.waitReason === undefined &&
               (observation.readiness.reason === DecisionReadinessReason.SignalWindowObserved ||

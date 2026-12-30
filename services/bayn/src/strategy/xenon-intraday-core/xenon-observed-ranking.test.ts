@@ -9,7 +9,9 @@ import {
   XENON_TRIPLE_RISK_MULTIPLIER,
 } from './policy'
 import {
+  computeObservedAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
+  observedP2ContinuationRejection,
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
@@ -1252,5 +1254,198 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // Both ETF quotes missing -> no ETF order emitted (zero frozen fallback).
     const missing = runW1b(openingQuotes({ QQQ: null, IWM: null }))
     expect(missing).toEqual([])
+  })
+})
+
+describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries', () => {
+  const validStats: XenonObservedBarWindowStats = {
+    retRecentBps: 0,
+    windowVwap: 100.1,
+    windowDollarVolumeUsd: 1_000_000,
+    pathEfficiency: 0.7,
+  }
+
+  test('computeObservedAtr10Bps matches planner observed ATR rules', () => {
+    expect(computeObservedAtr10Bps([180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], 10)).toBe(180)
+    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([100, 120, 140, 160, 180, 200, 220, 240, 260, 280], 10)).toBe(190)
+  })
+
+  test('enforces exact LONG and SHORT boundaries from OBSERVED_P2_RANKING_CONFIG', () => {
+    // Net signal boundary: 14bp gross - 2 * 2bp spread = 10bp net (exact pass); 13.99bp gross fails.
+    const exactLongQuote = makeQuote(100.14, 2, 10_000, 5_000)
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.14,
+        quote: exactLongQuote,
+        windowStats: { ...validStats, windowVwap: 100.14 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.1399,
+        quote: makeQuote(100.1399, 2, 10_000, 5_000),
+        windowStats: { ...validStats, windowVwap: 100.1399 },
+        atrBps: 180,
+      }),
+    ).toContain('10bp')
+
+    // SHORT symmetric net signal boundary and bid-side depth check.
+    const exactShortQuote = makeQuote(99.86, 2, 5_000, 10_000)
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        startClose: 100,
+        endClose: 99.86,
+        quote: exactShortQuote,
+        windowStats: { ...validStats, windowVwap: 99.86 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'SHORT',
+        startClose: 100,
+        endClose: 99.86,
+        quote: makeQuote(99.86, 2, 4_999.99, 100_000),
+        windowStats: { ...validStats, windowVwap: 99.86 },
+        atrBps: 180,
+      }),
+    ).toContain('liquidity')
+
+    // Vol-normalized boundary: 15bp net / 300bp ATR = 0.05 (exact pass); 301bp ATR fails.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.19,
+        quote: makeQuote(100.19, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.19 },
+        atrBps: 300,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.19,
+        quote: makeQuote(100.19, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.19 },
+        atrBps: 301,
+      }),
+    ).toContain('volatility')
+
+    // Cross-multiplied exact 25bp spread: 23.97 / 24.03 is exactly 25bp (passes spread check).
+    const exactSpreadQuote: XenonObservedQuote = {
+      bidPrice: 23.97,
+      askPrice: 24.03,
+      midPrice: 24,
+      spreadBps: 25,
+      bidNotionalUsd: 20_000,
+      askNotionalUsd: 20_000,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 23.85,
+        endClose: 24,
+        quote: exactSpreadQuote,
+        windowStats: { ...validStats, windowVwap: 24 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    const overSpreadQuote: XenonObservedQuote = {
+      bidPrice: 23.96,
+      askPrice: 24.04,
+      midPrice: 24,
+      spreadBps: (0.08 / 24) * 10_000,
+      bidNotionalUsd: 20_000,
+      askNotionalUsd: 20_000,
+    }
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 23.8,
+        endClose: 24,
+        quote: overSpreadQuote,
+        windowStats: { ...validStats, windowVwap: 24 },
+        atrBps: 180,
+      }),
+    ).toContain('spread')
+
+    // Drift bounds: 35bp abs and -10bp adverse.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.5507, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.56, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('drift')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.09, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('drift')
+
+    // Recent reversal and VWAP offset bounds.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.2, 2, 10_000, 10_000),
+        windowStats: { ...validStats, retRecentBps: -8.01, windowVwap: 100.2 },
+        atrBps: 180,
+      }),
+    ).toContain('reversal')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: makeQuote(100.2, 2, 10_000, 10_000),
+        windowStats: { ...validStats, windowVwap: 100.26 },
+        atrBps: 180,
+      }),
+    ).toContain('VWAP')
   })
 })
