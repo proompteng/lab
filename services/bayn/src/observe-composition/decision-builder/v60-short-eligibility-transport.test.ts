@@ -5,6 +5,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
+import { make as makeAlpacaBrokerRead } from '../../broker/alpaca/http'
 import {
   AccountStatus as BrokerAccountStatus,
   AssetClass,
@@ -16,6 +17,9 @@ import {
   type ReadEvidence,
 } from '../../broker/alpaca/model'
 import { normalizeAccountConfigurationResult, normalizeAssetResult } from '../../broker/alpaca/normalizers'
+import { BrokerObservations } from '../../broker/alpaca/observed-snapshot'
+import { makeProjectedBrokerRead } from '../../broker/alpaca/snapshot-cache'
+import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../../broker/connection'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../../broker/identity'
 import type { FeatureFlagsRuntimeConfig } from '../../config/model'
 import { CycleState } from '../../cycle/model'
@@ -39,6 +43,7 @@ import {
   type Intent,
   type Order,
 } from '../../execution/contracts'
+import { readEquityShortEligibility } from '../../execution/equity-short'
 import { legacyAuthorityStateSchemaVersion } from '../../execution/legacy-wire'
 import { validateExecutionBrokerSubmitSnapshot } from '../../execution/mutation-authority'
 import { strategyExecutionRiskPolicy } from '../../execution/risk-policy'
@@ -51,6 +56,7 @@ import { BaynFeatureFlagsLive } from '../../feature-flags/service'
 import type { FliptFetch } from '../../feature-flags/client'
 import { canonicalHashV1Result } from '../../hash'
 import { JevBatchPlanVersion } from '../../jev/batch'
+import { resolveXenonV59LiveSignalOptions } from '../../jev/trading-signals'
 import { prepareJevTradingSignalBatch } from '../../jev/trading-signals'
 import {
   JevBatchStore,
@@ -96,7 +102,7 @@ import { provenance } from '../../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../../testing/streaming-market-fixture'
 import { TargetPlanStatus } from '../../target-planner/model'
 import { CandidateObservationStore } from '../candidate-observation'
-import { observeNativeEntry } from '../entry-observation'
+import { isXenonEntryEligibilityRequired, observeNativeEntry } from '../entry-observation'
 import {
   compileObserveStrategyDecision,
   prepareExecutionSessionBinding,
@@ -149,6 +155,9 @@ interface ShortFixtureOptions {
   readonly decliningP2?: boolean
   readonly shortAllowed?: boolean
   readonly wideQuoteSymbols?: ReadonlySet<string>
+  readonly ret30Bps?: Readonly<Record<string, number>>
+  readonly defaultRet30Bps?: number
+  readonly accountIdOverride?: string
   readonly heldSymbol?: string
   readonly heldQuantityAtoms?: string
   readonly heldPriceMicros?: string
@@ -171,7 +180,7 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
   const observedAt = new Date(openMs + (minute + 1) * 60_000 + (options?.observedAtOffsetMs ?? 1_000)).toISOString()
   const observedAtMs = Date.parse(observedAt)
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = basePortfolio.brokerState.account.accountId
+  const accountId = options?.accountIdOverride ?? basePortfolio.brokerState.account.accountId
 
   const positions =
     options?.heldSymbol === undefined
@@ -201,6 +210,7 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     ...basePortfolio.brokerState,
     account: {
       ...basePortfolio.brokerState.account,
+      accountId,
       equityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
       cashMicros: PAPER_ACCOUNT_EQUITY_MICROS,
       buyingPowerMicros: PAPER_ACCOUNT_BP_MICROS,
@@ -208,7 +218,7 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     },
     positions,
     positionsObservedAt: observedAt,
-    orders: [...basePortfolio.brokerState.orders, ...extraOrders],
+    orders: basePortfolio.brokerState.orders.map((order) => ({ ...order, accountId })).concat(extraOrders),
     ordersObservedAt: observedAt,
     unknownOrderCount: 0,
   }
@@ -217,6 +227,7 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     ...brokerStateBase,
     reconciliation: {
       ...brokerStateBase.reconciliation,
+      accountId,
       expectedHash: stateHash,
       observedHash: stateHash,
       reconciledAt: observedAt,
@@ -241,12 +252,27 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     perSymbol(() => 10_000),
   )
 
+  const rollingRetFor = (symbol: string): number => options?.ret30Bps?.[symbol] ?? options?.defaultRet30Bps ?? -15
+  const rollingCloseAt = (symbol: string, barMinute: number): number => {
+    const originEnd = minute >= 45 ? minute - (minute % 15) : minute
+    const startMin = Math.max(0, originEnd - 30)
+    if (barMinute <= startMin) return 100.0
+    const span = Math.max(1, originEnd - startMin)
+    const frac = Math.min(1, Math.max(0, (barMinute - startMin) / span))
+    return Number((100.0 * (1 + (rollingRetFor(symbol) * frac) / 10_000)).toFixed(4))
+  }
+  const finalCloseFor = (symbol: string): number =>
+    options?.ret30Bps !== undefined ? rollingCloseAt(symbol, minute) : 100.0
+
   const buildSnapshot = (at: string, wideSymbols?: ReadonlySet<string>) => {
     const rawBars = raw.bars.map((bar) => {
       const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
       let close = 100.0
       let openPx = 100.0
-      if (decliningP2) {
+      if (options?.ret30Bps !== undefined) {
+        openPx = barMinute === 0 ? 100.0 : rollingCloseAt(bar.symbol, barMinute - 1)
+        close = rollingCloseAt(bar.symbol, barMinute)
+      } else if (decliningP2) {
         close = barMinute <= minute - 30 ? 100.4 : 100.0
         openPx = close
       } else if (minute === 1 && !trending) {
@@ -276,17 +302,23 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     })
     const rawQuotes = raw.quotes.map((quote) => {
       const wide = wideSymbols?.has(quote.symbol) === true
+      const mid = finalCloseFor(quote.symbol)
       return {
         ...quote,
         eventAt: at,
         ingestedAt: at,
-        bidPrice: wide ? 95.0 : 99.98,
-        askPrice: wide ? 105.0 : 100.02,
+        bidPrice: wide ? Number((mid * 0.95).toFixed(4)) : Number((mid - 0.01).toFixed(4)),
+        askPrice: wide ? Number((mid * 1.05).toFixed(4)) : Number((mid + 0.01).toFixed(4)),
         bidSize: 5_000,
         askSize: 5_000,
       }
     })
-    const rawTrades = raw.trades.map((trade) => ({ ...trade, eventAt: at, ingestedAt: at, price: 100.0 }))
+    const rawTrades = raw.trades.map((trade) => ({
+      ...trade,
+      eventAt: at,
+      ingestedAt: at,
+      price: finalCloseFor(trade.symbol),
+    }))
     return streamingFixtureFromRaw(
       { ...raw, bars: rawBars, quotes: rawQuotes, trades: rawTrades },
       { ...query, observedAt: at },
@@ -336,24 +368,26 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
     const endMs = Date.parse(pricingQuery.rangeEndAt)
     const quotes = symbols.map((symbol) => {
       const quote = snapshot.latestQuotes[symbol]!
+      const mid = finalCloseFor(symbol)
       const eventAt = new Date(endMs).toISOString()
       return {
         ...quote,
         eventAt,
         ingestedAt: eventAt,
-        bidPrice: 99.98,
-        askPrice: 100.02,
+        bidPrice: Number((mid - 0.01).toFixed(4)),
+        askPrice: Number((mid + 0.01).toFixed(4)),
         bidSize: 5_000,
         askSize: 5_000,
       }
     })
     const trades = symbols.flatMap((symbol) => {
       const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
+      const mid = finalCloseFor(symbol)
       const print = (offset: number, relativeMs: number, price: number) => {
         const eventAt = new Date(endMs + relativeMs).toISOString()
         return { ...trade, sourceOffset: String(offset), eventAt, ingestedAt: eventAt, price }
       }
-      return [print(1, -2_000, 100.0), print(2, 100, 100.0)]
+      return [print(1, -2_000, mid), print(2, 100, mid)]
     })
     return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
   }
@@ -565,6 +599,7 @@ const runShortPipeline = async (input: {
   readonly makeJevResponse?: (request: V59XenonJevRequest) => V59XenonJevResponse
   readonly onBeforeConfirm?: () => void
   readonly onBrokerRead?: (op: string, symbol?: string, at?: string) => void
+  readonly brokerReadOverride?: BrokerReadShape
   readonly advanceBeforeConfirmMs?: number
   readonly overrideInitialSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
   readonly overrideReloadedSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
@@ -574,7 +609,7 @@ const runShortPipeline = async (input: {
   let snapshotLoadCount = 0
   let beforeConfirmCalled = false
 
-  const brokerRead = makeDynamicBrokerRead(fixture, brokerState, input.onBrokerRead)
+  const brokerRead = input.brokerReadOverride ?? makeDynamicBrokerRead(fixture, brokerState, input.onBrokerRead)
   const jevHttpClient = HttpClient.make((request) =>
     Effect.gen(function* () {
       if (request.body._tag !== 'Uint8Array') throw new Error('Expected Uint8Array body')
@@ -1474,5 +1509,718 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
       'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
     )
+  })
+})
+
+const BOTH_V60_FLAGS = { xenonObservedRanking: true, xenonTripleRisk: true } as const
+const TUESDAY_PAPER_ACCOUNT_ID = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+
+const TUESDAY_1016_RET: Readonly<Record<string, number>> = {
+  QQQ: -30,
+  IWM: -25,
+  AMZN: -120,
+  GOOGL: -95,
+  NFLX: -85,
+  MU: -70,
+  AMD: -60,
+}
+
+const TUESDAY_1017_RET: Readonly<Record<string, number>> = {
+  QQQ: -30,
+  IWM: -25,
+  GOOGL: -125,
+  MU: -120,
+  AMZN: -85,
+  NFLX: -80,
+  AMD: -75,
+}
+
+const TUESDAY_1018_RET: Readonly<Record<string, number>> = {
+  QQQ: -30,
+  IWM: -25,
+  NFLX: -125,
+  MU: -120,
+  AMZN: -85,
+  GOOGL: -80,
+  AMD: -75,
+}
+
+const makeAlpacaJsonResponse = (
+  request: Parameters<typeof HttpClientResponse.fromWeb>[0],
+  body: unknown,
+  status = 200,
+) =>
+  HttpClientResponse.fromWeb(
+    request,
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        'content-type': 'application/json',
+        'x-request-id': 'req-tuesday-short',
+        'x-ratelimit-limit': '200',
+        'x-ratelimit-remaining': '180',
+      },
+    }),
+  )
+
+const makeAlpacaProjectedBrokerRead = (
+  fixture: ReturnType<typeof makeShortTransportFixture>,
+  state: DynamicBrokerState,
+  httpAssetReads: string[],
+  httpMetaReads: string[],
+) => {
+  const connection = Result.getOrThrow(
+    decodeBrokerConnection({
+      provider: BrokerProvider.Alpaca,
+      environment: BrokerEnvironment.Sandbox,
+      baseUrl: alpacaSandboxBaseUrl,
+      expectedAccountId: fixture.accountId,
+      key: Redacted.make('paper-key-tuesday-test'),
+      secret: Redacted.make('paper-secret-tuesday-test'),
+      proxyUrl: 'http://bayn-egress-proxy:3128',
+      operationTimeoutMs: 5_000,
+      retryAttempts: 0,
+    }),
+  )
+  const alpacaHttpClient = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') {
+      httpMetaReads.push('account')
+      return Effect.succeed(
+        makeAlpacaJsonResponse(request, {
+          id: fixture.accountId,
+          account_number: '010203ABCD',
+          status: 'ACTIVE',
+          currency: 'USD',
+          cash: '93005.28',
+          equity: '93005.28',
+          last_equity: '93005.28',
+          buying_power: '372021.12',
+          account_blocked: false,
+          trading_blocked: false,
+          trade_suspended_by_user: false,
+          shorting_enabled: state.shortingEnabled,
+        }),
+      )
+    }
+    if (url.pathname === '/v2/account/configurations') {
+      httpMetaReads.push('config')
+      return Effect.succeed(
+        makeAlpacaJsonResponse(request, {
+          fractional_trading: true,
+          no_shorting: state.noShorting,
+        }),
+      )
+    }
+    if (url.pathname === '/v2/calendar') {
+      httpMetaReads.push('calendar')
+      return Effect.succeed(
+        makeAlpacaJsonResponse(
+          request,
+          fixture.calendar.providerSessions.map((session) => ({
+            date: session.date,
+            open: '09:30',
+            close: '16:00',
+            session_open: '0930',
+            session_close: '1600',
+          })),
+        ),
+      )
+    }
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    httpAssetReads.push(symbol)
+    if (state.failAssetSymbols?.has(symbol) === true) {
+      return Effect.succeed(makeAlpacaJsonResponse(request, { message: `synthetic 500 for ${symbol}` }, 500))
+    }
+    const override = state.assetOverrides[symbol]
+    const borrowStatus = override?.borrowStatus === undefined ? 'easy_to_borrow' : override.borrowStatus
+    return Effect.succeed(
+      makeAlpacaJsonResponse(request, {
+        id: '12345678-1234-4234-8234-123456789abc',
+        class: 'us_equity',
+        exchange: 'NASDAQ',
+        symbol,
+        status: 'active',
+        tradable: true,
+        fractionable: true,
+        marginable: override?.marginable ?? true,
+        shortable: override?.shortable ?? true,
+        ...(borrowStatus === null ? { borrow_status: null } : { borrow_status: borrowStatus }),
+        ...(override?.easyToBorrowLegacy === true ? { easy_to_borrow: true } : {}),
+      }),
+    )
+  })
+  const unused = Effect.die('unused observation read')
+  const observationsLayer = Layer.succeed(BrokerObservations, {
+    read: unused,
+    readState: unused,
+    readForReconciliation: unused,
+    readForSubmit: () => unused,
+    invalidate: Effect.void,
+  })
+  return Effect.gen(function* () {
+    const fresh = yield* makeAlpacaBrokerRead(connection)
+    const projected = yield* makeProjectedBrokerRead(fresh)
+    return {
+      ...projected,
+      marketCalendar: () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((ms) => ({
+            value: fixture.calendar,
+            evidence: {
+              requestId: 'cal-fixture',
+              status: 200,
+              contentHash: 'f'.repeat(64),
+              observedAt: new Date(ms).toISOString(),
+            },
+          })),
+        ),
+    }
+  }).pipe(Effect.provideService(HttpClient.HttpClient, alpacaHttpClient), Effect.provide(observationsLayer))
+}
+
+const verifyShortSubmitGuard = (
+  fixture: ReturnType<typeof makeShortTransportFixture>,
+  policy: Policy,
+  document: ExecutionDecisionDocument,
+  evaluatedAt: string,
+) => {
+  const target = document.targetPlan.intentTargets[0]!
+  const limits: ExecutionCapitalLimits = {
+    maxGrossNotionalMicros: policy.maxGrossExposureMicros,
+    maxOrderNotionalMicros: policy.maxOrderNotionalMicros,
+    maxPositionNotionalMicros: policy.maxSymbolExposureMicros,
+    maxDailyLossMicros: policy.maxDailyLossMicros,
+    maxOpenOrders: 10,
+  }
+  const grant = Result.getOrThrow(
+    makeCapitalGrantRecord({
+      schemaVersion: 'bayn.capital-grant.v2',
+      authorityGenerationHash: 'b'.repeat(64),
+      brokerIdentity: Result.getOrThrow(
+        makeBrokerIdentity({
+          schemaVersion: 'bayn.broker-identity.v2',
+          provider: BrokerProvider.Alpaca,
+          environment: BrokerEnvironment.Sandbox,
+          accountId: fixture.accountId,
+        }),
+      ),
+      strategy: {
+        name: 'jev',
+        behaviorHash: '2'.repeat(64),
+        parameterHash: '3'.repeat(64),
+        parameterSchemaVersion: fixture.protocol.schemaVersion,
+      },
+      limits,
+      validFrom: evaluatedAt,
+      validUntil: new Date(Date.parse(evaluatedAt) + 60_000).toISOString(),
+      issuedAt: evaluatedAt,
+      issuedBy: 'v60-tuesday-short-eligibility-test',
+    }),
+  )
+  const authority = Result.getOrThrow(
+    makeExecutionAuthority({
+      brokerIdentity: grant.brokerIdentity,
+      strategy: grant.strategy,
+      brokerAccess: BrokerAccess.Mutation,
+      capitalAuthority: grantedCapitalAuthority(grant),
+      observedAt: grant.issuedAt,
+    }),
+  )
+  if (authority.brokerAccess !== BrokerAccess.Mutation) {
+    throw new Error('Expected mutation execution authority')
+  }
+  const intent = {
+    schemaVersion: 'bayn.intent.v1' as const,
+    intentId: 'f'.repeat(64),
+    clientOrderId: `client-tuesday-${target.symbol}`,
+    cycleId: fixture.cycle.identity.cycleId,
+    decisionHash: document.contentHash,
+    authorityGenerationHash: 'b'.repeat(64),
+    strategyName: 'jev',
+    accountId: fixture.accountId,
+    symbol: target.symbol,
+    side: OrderSide.Sell,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    extendedHours: false,
+    quantityAtoms: target.quantityAtoms,
+    notionalLimitMicros: document.deltaRisk[0]!.notionalLimitMicros,
+    limitPriceMicros: document.deltaRisk[0]!.limitPriceMicros,
+    createdAt: evaluatedAt,
+    expiresAt: new Date(Date.parse(evaluatedAt) + 60_000).toISOString(),
+    protection: {
+      _tag: 'EquityShortBracket' as const,
+      stopPriceMicros: '101000000',
+      stopLimitPriceMicros: '101200000',
+      profitLimitPriceMicros: '98000000',
+    },
+  } as unknown as Intent
+  const asset = Result.getOrThrow(
+    normalizeAssetResult(
+      {
+        id: '12345678-1234-4234-8234-123456789abc',
+        symbol: target.symbol,
+        class: AssetClass.UsEquity,
+        exchange: AssetExchange.Nasdaq,
+        status: AssetStatus.Active,
+        tradable: true,
+        fractionable: true,
+        marginable: true,
+        shortable: true,
+        borrow_status: 'easy_to_borrow',
+      },
+      target.symbol,
+      evaluatedAt,
+    ),
+  )
+  const config = Result.getOrThrow(
+    normalizeAccountConfigurationResult({ fractional_trading: true, no_shorting: false }, evaluatedAt),
+  )
+  return validateExecutionBrokerSubmitSnapshot(
+    authority,
+    limits,
+    intent,
+    {
+      asset,
+      shortConfiguration: config,
+      account: {
+        id: fixture.accountId,
+        status: BrokerAccountStatus.Active,
+        currency: 'USD',
+        cashMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        cashReportingQuantumMicros: '1',
+        equityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        lastEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        cryptoStatus: null,
+        cryptoFeeTier: null,
+        nonMarginableBuyingPowerMicros: null,
+        buyingPowerMicros: PAPER_ACCOUNT_BP_MICROS,
+        accountBlocked: false,
+        tradingBlocked: false,
+        tradeSuspendedByUser: false,
+        shortingEnabled: true,
+        observedAt: evaluatedAt,
+      },
+      positions: [],
+      openOrders: [],
+      accountObservedAt: evaluatedAt,
+      positionsObservedAt: evaluatedAt,
+      ordersObservedAt: evaluatedAt,
+      positionsConfirmedAt: evaluatedAt,
+      ordersConfirmedAt: evaluatedAt,
+    },
+    evaluatedAt,
+    {
+      closeOnly: false,
+      maximumCryptoEntryTakerFeeBps: null,
+      maxBrokerStateAgeMs: policy.maxBrokerStateAgeMs,
+      regularEquityCloseAt: regularEquitySessions(fixture.calendar).find((s) => s.date === fixture.sessionDate)!
+        .closeAt,
+      riskPolicySchemaVersion: policy.schemaVersion,
+      maxNetExposureMicros: policy.maxNetExposureMicros,
+      currentDailyTradedNotionalMicros: '0',
+      maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
+      dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+      peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+      maxDrawdownMicros: policy.maxDrawdownMicros,
+    },
+  )
+}
+
+describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real transport/cache)', () => {
+  test('historical V59 absence control: m=45/46/47 preflight finds benchmarks, alternatives, and strongest shorts while missing records produce zero Jev requests', () => {
+    const cases = [
+      { minute: 45, ret30Bps: TUESDAY_1016_RET, strongest: ['AMZN'], alternatives: ['GOOGL', 'NFLX', 'MU'] },
+      { minute: 46, ret30Bps: TUESDAY_1017_RET, strongest: ['GOOGL', 'MU'], alternatives: ['AMZN', 'NFLX', 'AMD'] },
+      { minute: 47, ret30Bps: TUESDAY_1018_RET, strongest: ['NFLX', 'MU'], alternatives: ['AMZN', 'GOOGL', 'AMD'] },
+    ] as const
+    for (const entry of cases) {
+      const fixture = makeShortTransportFixture({
+        minute: entry.minute,
+        ret30Bps: entry.ret30Bps,
+        shortAllowed: true,
+        accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+      })
+      expect(
+        isXenonEntryEligibilityRequired({
+          calendar: fixture.calendar,
+          sessionDate: fixture.sessionDate,
+          query: fixture.query,
+          observation: {
+            protocol: fixture.protocol,
+            cycleId: fixture.draft.identity.cycleId,
+            authorityGenerationHash: 'b'.repeat(64),
+            portfolio: fixture.portfolio,
+          },
+        }),
+      ).toBe(true)
+
+      const withoutEligibility = Result.getOrThrow(
+        makeJevObservation({
+          cycleId: fixture.draft.identity.cycleId,
+          authorityGenerationHash: 'b'.repeat(64),
+          portfolio: fixture.portfolio,
+          protocol: fixture.protocol,
+          snapshot: fixture.snapshot,
+          xenonHistory: fixture.xenonHistory,
+        }),
+      )
+      const owned = Result.getOrThrow(ownJevObservation(withoutEligibility.payload))
+      const preOpts = Result.getOrThrow(
+        resolveXenonV59LiveSignalOptions(owned.verified, undefined, { featureFlags: BOTH_V60_FLAGS }, 'preflight'),
+      )
+      const prePlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(owned.verified, { ...preOpts, featureFlags: BOTH_V60_FLAGS }),
+      )
+      const peers = prePlan.observedP2ShortPeers ?? []
+      expect(peers).toContain('QQQ')
+      expect(peers).toContain('IWM')
+      for (const sym of entry.strongest) expect(peers).toContain(sym)
+      for (const sym of entry.alternatives) expect(peers).toContain(sym)
+
+      const expiresAt = new Date(fixture.observedAtMs + fixture.protocol.inferenceValidityMs).toISOString()
+      const verifiedBatch = Result.getOrThrow(
+        prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags: BOTH_V60_FLAGS }),
+      )
+      expect(verifiedBatch.plan.candidates.filter((candidate) => candidate.status === 'REQUESTED')).toEqual([])
+    }
+  })
+
+  test('live runtime allowed control across 10:16, 10:17, and 10:18 ET fetches fresh HTTP eligibility through real Alpaca transport and EntryEligibilityCache', async () => {
+    const cases = [
+      { minute: 45, ret30Bps: TUESDAY_1016_RET, strongest: ['AMZN'], alternatives: ['GOOGL', 'NFLX', 'MU'] },
+      { minute: 46, ret30Bps: TUESDAY_1017_RET, strongest: ['GOOGL', 'MU'], alternatives: ['AMZN', 'NFLX', 'AMD'] },
+      { minute: 47, ret30Bps: TUESDAY_1018_RET, strongest: ['NFLX', 'MU'], alternatives: ['AMZN', 'GOOGL', 'AMD'] },
+    ] as const
+    const baseFixture = makeShortTransportFixture({
+      minute: 45,
+      ret30Bps: TUESDAY_1016_RET,
+      shortAllowed: true,
+      accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+    })
+    const brokerState: DynamicBrokerState = { shortingEnabled: true, noShorting: false, assetOverrides: {} }
+    const httpAssetReads: string[] = []
+    const httpMetaReads: string[] = []
+    const projected = await Effect.runPromise(
+      makeAlpacaProjectedBrokerRead(baseFixture, brokerState, httpAssetReads, httpMetaReads).pipe(
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    for (const entry of cases) {
+      const fixture = makeShortTransportFixture({
+        minute: entry.minute,
+        ret30Bps: entry.ret30Bps,
+        shortAllowed: true,
+        accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+      })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const assetStart = httpAssetReads.length
+      const metaStart = httpMetaReads.length
+      const jevCalled: string[] = []
+      const result = await runShortPipeline({
+        fixture,
+        policy,
+        brokerState,
+        brokerReadOverride: projected,
+        flags: BOTH_V60_FLAGS,
+        onJevRequest: (sym) => jevCalled.push(sym),
+      })
+      if (Result.isFailure(result)) throw result.failure
+      const { document, facts } = result.success
+      const minuteAssets = httpAssetReads.slice(assetStart)
+      const minuteMeta = httpMetaReads.slice(metaStart)
+      expect(minuteMeta).toContain('account')
+      expect(minuteMeta).toContain('config')
+      expect(minuteAssets).toContain('QQQ')
+      expect(minuteAssets).toContain('IWM')
+      for (const sym of entry.strongest) expect(minuteAssets).toContain(sym)
+      for (const sym of entry.alternatives) expect(minuteAssets).toContain(sym)
+
+      expect(document.dispatchable).toBe(true)
+      expect(document.deltaRisk.every((risk) => risk.evaluation.decision.outcome === RiskOutcome.Approved)).toBe(true)
+      const target = document.targetPlan.intentTargets[0]!
+      expect(target.side).toBe(OrderSide.Sell)
+      expect(jevCalled).toContain(target.symbol)
+      // At least 2 HTTP reads for the selected short within the same minute: preflight + bypassCache live commit confirmation.
+      expect(minuteAssets.filter((sym) => sym === target.symbol).length).toBeGreaterThanOrEqual(2)
+      verifyColdReplay(document, fixture.protocol)
+      expect(Result.isSuccess(verifyShortSubmitGuard(fixture, policy, document, facts.evaluatedAt))).toBe(true)
+    }
+  })
+
+  test('explicit denied controls: weak benchmark veto vs substitution, strongest leg denial, null borrow_status, and HTTP 500 failure', async () => {
+    // (1) Weak benchmark veto (QQQ -5 bps allowed -> vetoes) vs denied QQQ (hard_to_borrow -> IWM substitutes, AMZN executes).
+    const weakBenchRet: Readonly<Record<string, number>> = { ...TUESDAY_1016_RET, QQQ: -5 }
+    const weakFixture = makeShortTransportFixture({
+      minute: 45,
+      ret30Bps: weakBenchRet,
+      shortAllowed: true,
+      accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+    })
+    const weakPolicy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(weakFixture.accountId, weakFixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    const vetoAssets: string[] = []
+    const vetoMeta: string[] = []
+    const vetoJev: string[] = []
+    const vetoProjected = await Effect.runPromise(
+      makeAlpacaProjectedBrokerRead(
+        weakFixture,
+        { shortingEnabled: true, noShorting: false, assetOverrides: {} },
+        vetoAssets,
+        vetoMeta,
+      ).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+    )
+    const vetoResult = await runShortPipeline({
+      fixture: weakFixture,
+      policy: weakPolicy,
+      brokerState: { shortingEnabled: true, noShorting: false, assetOverrides: {} },
+      brokerReadOverride: vetoProjected,
+      flags: BOTH_V60_FLAGS,
+      onJevRequest: (sym) => vetoJev.push(sym),
+    })
+    expect(vetoAssets).toContain('QQQ')
+    expect(vetoAssets).toContain('IWM')
+    expect(vetoAssets).toContain('AMZN')
+    expect(vetoJev).toEqual([])
+    if (Result.isFailure(vetoResult)) {
+      expect(vetoResult.failure).toMatchObject({
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    } else {
+      expect(vetoResult.success.document.targetPlan.intentTargets).toEqual([])
+      expect(vetoResult.success.document.targetPlan.status).toBe(TargetPlanStatus.NoTrade)
+    }
+
+    const subBenchAssets: string[] = []
+    const subBenchMeta: string[] = []
+    const subBenchJev: string[] = []
+    const subBenchState: DynamicBrokerState = {
+      shortingEnabled: true,
+      noShorting: false,
+      assetOverrides: { QQQ: { borrowStatus: 'hard_to_borrow' } },
+    }
+    const subBenchProjected = await Effect.runPromise(
+      makeAlpacaProjectedBrokerRead(weakFixture, subBenchState, subBenchAssets, subBenchMeta).pipe(
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    const subBenchResult = await runShortPipeline({
+      fixture: weakFixture,
+      policy: weakPolicy,
+      brokerState: subBenchState,
+      brokerReadOverride: subBenchProjected,
+      flags: BOTH_V60_FLAGS,
+      onJevRequest: (sym) => subBenchJev.push(sym),
+    })
+    if (Result.isFailure(subBenchResult)) throw subBenchResult.failure
+    expect(subBenchAssets).toContain('QQQ')
+    expect(subBenchAssets).toContain('IWM')
+    expect(subBenchAssets).toContain('AMZN')
+    expect(subBenchJev).not.toContain('QQQ')
+    expect(subBenchResult.success.document.targetPlan.intentTargets[0]!.side).toBe(OrderSide.Sell)
+    verifyColdReplay(subBenchResult.success.document, weakFixture.protocol)
+
+    // (2) Strongest leg denials across m=45 (hard_to_borrow), m=46 (null borrow_status + legacy true), m=47 (HTTP 500).
+    const denialCases = [
+      {
+        minute: 45,
+        ret30Bps: TUESDAY_1016_RET,
+        blocked: 'AMZN',
+        state: {
+          shortingEnabled: true,
+          noShorting: false,
+          assetOverrides: { AMZN: { borrowStatus: 'hard_to_borrow' as const } },
+        },
+      },
+      {
+        minute: 46,
+        ret30Bps: TUESDAY_1017_RET,
+        blocked: 'GOOGL',
+        state: {
+          shortingEnabled: true,
+          noShorting: false,
+          assetOverrides: { GOOGL: { borrowStatus: null, easyToBorrowLegacy: true } },
+        },
+      },
+      {
+        minute: 47,
+        ret30Bps: TUESDAY_1018_RET,
+        blocked: 'NFLX',
+        state: {
+          shortingEnabled: true,
+          noShorting: false,
+          assetOverrides: {},
+          failAssetSymbols: new Set(['NFLX']),
+        },
+      },
+    ] as const
+    for (const c of denialCases) {
+      const fixture = makeShortTransportFixture({
+        minute: c.minute,
+        ret30Bps: c.ret30Bps,
+        shortAllowed: true,
+        accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+      })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const assets: string[] = []
+      const meta: string[] = []
+      const jevCalled: string[] = []
+      const projected = await Effect.runPromise(
+        makeAlpacaProjectedBrokerRead(fixture, c.state, assets, meta).pipe(
+          Effect.provide(TestClock.layer()),
+          Effect.provide(Logger.layer([])),
+        ),
+      )
+      const outcome = await runShortPipeline({
+        fixture,
+        policy,
+        brokerState: c.state,
+        brokerReadOverride: projected,
+        flags: BOTH_V60_FLAGS,
+        onJevRequest: (sym) => jevCalled.push(sym),
+      })
+      if (Result.isFailure(outcome)) throw outcome.failure
+      expect(assets).toContain(c.blocked)
+      expect(jevCalled).not.toContain(c.blocked)
+      const target = outcome.success.document.targetPlan.intentTargets[0]!
+      expect(target.symbol).not.toBe(c.blocked)
+      expect(target.side).toBe(OrderSide.Sell)
+      verifyColdReplay(outcome.success.document, fixture.protocol)
+    }
+  })
+
+  test('transport and cache freshness controls: mid-inference revocation inside 2s TTL, withMutation invalidation, and 1-shot catch-up cache reuse', async () => {
+    // (1) Mid-inference revocation strictly inside 2s EntryEligibilityCache TTL (advance only 200ms).
+    for (const revocation of ['hard_to_borrow', 'no_shorting'] as const) {
+      const fixture = makeShortTransportFixture({
+        minute: 45,
+        ret30Bps: TUESDAY_1016_RET,
+        shortAllowed: true,
+        accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+      })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const brokerState: DynamicBrokerState = { shortingEnabled: true, noShorting: false, assetOverrides: {} }
+      const assets: string[] = []
+      const meta: string[] = []
+      const projected = await Effect.runPromise(
+        makeAlpacaProjectedBrokerRead(fixture, brokerState, assets, meta).pipe(
+          Effect.provide(TestClock.layer()),
+          Effect.provide(Logger.layer([])),
+        ),
+      )
+      const outcome = await runShortPipeline({
+        fixture,
+        policy,
+        brokerState,
+        brokerReadOverride: projected,
+        flags: BOTH_V60_FLAGS,
+        advanceBeforeConfirmMs: 200,
+        onBeforeConfirm: () => {
+          if (revocation === 'hard_to_borrow') {
+            for (const sym of fixture.query.candidateSymbols) {
+              brokerState.assetOverrides[sym] = { borrowStatus: 'hard_to_borrow' }
+            }
+          } else {
+            brokerState.noShorting = true
+          }
+        },
+      })
+      expect(Result.isFailure(outcome)).toBe(true)
+      if (Result.isFailure(outcome)) {
+        expect(outcome.failure).toMatchObject({
+          _tag: 'ObserveDecisionAwaitingSignal',
+          readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+        })
+      }
+      expect(assets.filter((sym) => sym === 'AMZN').length).toBeGreaterThanOrEqual(2)
+    }
+
+    // (2) projection.withMutation invalidates warm EntryEligibilityCache immediately inside 2s TTL.
+    const m46Fixture = makeShortTransportFixture({
+      minute: 46,
+      ret30Bps: TUESDAY_1017_RET,
+      shortAllowed: true,
+      accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+    })
+    const mutState: DynamicBrokerState = { shortingEnabled: true, noShorting: false, assetOverrides: {} }
+    const mutAssets: string[] = []
+    const mutMeta: string[] = []
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(m46Fixture.observedAtMs)
+        const projected = yield* makeAlpacaProjectedBrokerRead(m46Fixture, mutState, mutAssets, mutMeta)
+        const primed = yield* readEquityShortEligibility(['MU']).pipe(Effect.provideService(BrokerRead, projected))
+        expect(primed['MU']?.easyToBorrow).toBe(true)
+        expect(mutAssets).toEqual(['MU'])
+        yield* TestClock.adjust('200 millis')
+        mutState.assetOverrides['MU'] = { borrowStatus: 'hard_to_borrow' }
+        yield* projected.projection!.withMutation(Effect.void)
+        const invalidated = yield* readEquityShortEligibility(['MU']).pipe(Effect.provideService(BrokerRead, projected))
+        expect(invalidated['MU']?.easyToBorrow).toBe(false)
+        expect(mutAssets).toEqual(['MU', 'MU'])
+      }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+    )
+
+    // (3) 1-shot post-reload catch-up reuses warm 2s cache for fresh symbols while fetching newly recovered MU.
+    const initialSnapshot = m46Fixture.buildSnapshot(m46Fixture.observedAt, new Set(['MU']))
+    const reloadedSnapshot = m46Fixture.buildSnapshot(m46Fixture.observedAt, new Set())
+    const catchUpState: DynamicBrokerState = { shortingEnabled: true, noShorting: false, assetOverrides: {} }
+    const catchUpAssets: string[] = []
+    const catchUpMeta: string[] = []
+    let snapshotCall = 0
+    const loaderCalls: string[][] = []
+    const loaded = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(m46Fixture.observedAtMs)
+        const projected = yield* makeAlpacaProjectedBrokerRead(m46Fixture, catchUpState, catchUpAssets, catchUpMeta)
+        return yield* loadNativeEntryObservation(
+          {
+            cycleId: m46Fixture.draft.identity.cycleId,
+            authorityGenerationHash: 'b'.repeat(64),
+            protocol: m46Fixture.protocol,
+            portfolio: m46Fixture.portfolio,
+            xenonHistory: m46Fixture.xenonHistory,
+          },
+          m46Fixture.snapshot.manifest.rangeEndAt,
+          Effect.sync(() => {
+            snapshotCall += 1
+            return snapshotCall === 1 ? initialSnapshot : reloadedSnapshot
+          }),
+          (symbols) => {
+            loaderCalls.push([...symbols])
+            return readEquityShortEligibility(symbols).pipe(Effect.provideService(BrokerRead, projected))
+          },
+          undefined,
+          { featureFlags: BOTH_V60_FLAGS },
+        )
+      }).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    expect(loaderCalls.length).toBe(2)
+    expect(loaderCalls[0]).not.toContain('MU')
+    expect(loaderCalls[1]).toContain('MU')
+    expect(catchUpAssets.filter((sym) => sym === 'GOOGL').length).toBe(1)
+    expect(catchUpAssets.filter((sym) => sym === 'QQQ').length).toBe(1)
+    expect(catchUpAssets.filter((sym) => sym === 'IWM').length).toBe(1)
+    expect(catchUpAssets.filter((sym) => sym === 'MU').length).toBe(1)
+    expect(loaded.source.verified.equityShortEligibility?.['MU']?.easyToBorrow).toBe(true)
   })
 })
