@@ -58,6 +58,7 @@ import {
 import type { ReconciliationPassResult } from '../../reconciler'
 import { accountEntryProtectionReasons, BrokerMode, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
+import { reconciliationLastEquityMicros } from '../../reconciliation/broker-reconciler-program'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
 import { protectedEntryExpiresAtMs, protectedEntryShortEligibility } from '../../strategy/runtime-decision'
@@ -289,15 +290,30 @@ export const readObserveDecisionFacts = <R>(
       reconciliation.sessionStoppedSides,
       entryCooldownSessionDate(input.cycle, evaluatedAt),
     )
+    const isV60Paper = isV60PaperXenonProtocol(input.strategy.definition.parameters)
+    const lastEquityMicros = reconciliationLastEquityMicros(reconciliation)
+    const entryRiskBudget =
+      requiredAuthority === Authority.Execution &&
+      isV60Paper &&
+      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+      reconciliation.riskContext.sessionDrawdown !== undefined
+        ? {
+            sessionDrawdown: reconciliation.riskContext.sessionDrawdown,
+            dayStartEquityMicros: reconciliation.riskContext.dayStartEquityMicros,
+            peakEquityMicros: reconciliation.riskContext.peakEquityMicros,
+            maxDailyLossMicros: input.policy.maxDailyLossMicros,
+            maxDrawdownMicros: input.policy.maxDrawdownMicros,
+            ...(lastEquityMicros === undefined ? {} : { lastEquityMicros }),
+          }
+        : undefined
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
         brokerState: reconciliation.brokerState,
-        ...(isV60PaperXenonProtocol(input.strategy.definition.parameters)
-          ? reconciledProtectionActivity(reconciliation)
-          : {}),
+        ...(isV60Paper ? reconciledProtectionActivity(reconciliation) : {}),
         ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
         ...(stoppedSides.length > 0 ? { sessionStoppedSides: stoppedSides } : {}),
+        ...(entryRiskBudget === undefined ? {} : { entryRiskBudget }),
       }),
     ).pipe(
       Effect.mapError((cause) =>

@@ -26,6 +26,8 @@ import {
   protectedEntrySellPriceFloors,
   type ProtectedEntryTarget,
 } from '../../strategy/runtime-decision'
+import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
+import { usdToNotionalMicros } from '../../strategy/xenon-intraday-core/signals'
 
 export interface BracketRiskAllocationInput {
   readonly allocationCapitalMicros: bigint
@@ -59,6 +61,7 @@ interface SizedLeg {
   readonly limitPriceMicros: string
   readonly protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>
   readonly isBuy: boolean
+  readonly isF3W1a: boolean
   readonly quantityIncrementAtoms: string
 }
 
@@ -253,6 +256,12 @@ export const constrainAllocationCapitalByBracketRisk = (
       limitPriceMicros,
       protection,
       isBuy,
+      isF3W1a:
+        isJevProtocolV60(protocol) &&
+        typeof plan.levels.source === 'object' &&
+        plan.levels.source !== null &&
+        'tag' in plan.levels.source &&
+        (plan.levels.source.tag === 'F3_W1A_L' || plan.levels.source.tag === 'F3_W1A_S'),
       quantityIncrementAtoms:
         instrumentMarket(symbol) === MarketKind.Equity
           ? quantityScale.toString()
@@ -262,6 +271,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (legs.length === 0) return Result.succeed(input.allocationCapitalMicros)
 
   const minimumBuyNotionalMicros = BigInt(input.precision.minimumBuyNotionalMicros)
+  const f3MinOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
   const maxWeightOption =
     input.maximumSymbolWeight === undefined ? undefined : { maximumWeight: input.maximumSymbolWeight }
 
@@ -305,6 +315,13 @@ export const constrainAllocationCapitalByBracketRisk = (
       if (leg.isBuy && qty > 0n) {
         const refBuyNotional = (qty * leg.refPriceMicros + quantityScale - 1n) / quantityScale
         if (refBuyNotional < minimumBuyNotionalMicros) meetsMinBuy = false
+      }
+      if (leg.isF3W1a && qty > 0n) {
+        const refNotional = (qty * leg.refPriceMicros) / quantityScale
+        const limitNotional = (qty * BigInt(leg.limitPriceMicros)) / quantityScale
+        if (refNotional < f3MinOrderNotionalMicros || limitNotional < f3MinOrderNotionalMicros) {
+          meetsMinBuy = false
+        }
       }
     }
     const fits =

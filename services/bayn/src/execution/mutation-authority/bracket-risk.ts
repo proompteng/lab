@@ -212,7 +212,7 @@ export const jevBracketRiskBudgets = (input: {
   }
 }
 
-const bindingBudgetFrom = (
+export const bindingAggregateRiskBudget = (
   budgets: BracketRiskBudgets,
 ): { readonly key: AggregateRiskBudgetKey; readonly limitMicros: bigint } => {
   let key: AggregateRiskBudgetKey = 'open'
@@ -241,7 +241,7 @@ export const evaluateEntryRiskBudget = (input: {
     input.sessionDrawdown !== undefined && input.budgets.session === undefined
       ? { ...input.budgets, session: input.sessionDrawdown.remainingHeadroomMicros }
       : input.budgets
-  const binding = bindingBudgetFrom(aggregateBudgets)
+  const binding = bindingAggregateRiskBudget(aggregateBudgets)
   const remainingAggregateRiskMicros = binding.limitMicros - held.success
   const clampedRemaining = remainingAggregateRiskMicros > 0n ? remainingAggregateRiskMicros : 0n
   const orderBinds = input.maxOrderRiskMicros !== undefined && input.maxOrderRiskMicros < clampedRemaining

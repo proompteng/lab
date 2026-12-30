@@ -22,10 +22,14 @@ import {
   RecordedEntryFeatureFlagsSchema,
 } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
+import { entryCapacity } from '../jev/entry-capacity'
+import { xenonOpeningPortfolioAt } from '../jev/native.test-support'
+import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
 import { candidateJevProtocolV60Document } from '../jev/protocol'
 import { v60EquityPolicyHash, v60OrderFlowEquityPolicyHash } from '../jev/protocol-schema'
 import { v60PortfolioRiskPolicy } from '../jev/v47-equity-policy'
 import { xenonPaperEntryLimits } from '../jev/xenon-capital'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import {
   constrainAllocationCapitalByBracketRisk,
   inspectBracketRiskBudget,
@@ -759,6 +763,7 @@ describe('V60 PAPER authoritative 4% session risk budget', () => {
               AAPL: {
                 kind: 'equity-bracket',
                 levels: {
+                  source: { setup: 'XENON_V2D', tag: 'P2_MID_L', targetBasis: 'PROTECTIVE_BRACKET' },
                   stopPriceMicros: '97100000',
                   stopLimitPriceMicros: '97000000',
                   profitLimitPriceMicros: '110000000',
@@ -767,6 +772,7 @@ describe('V60 PAPER authoritative 4% session risk budget', () => {
               MSFT: {
                 kind: 'equity-bracket',
                 levels: {
+                  source: { setup: 'XENON_V2D', tag: 'P2_MID_L', targetBasis: 'PROTECTIVE_BRACKET' },
                   stopPriceMicros: '97100000',
                   stopLimitPriceMicros: '97000000',
                   profitLimitPriceMicros: '110000000',
@@ -820,5 +826,246 @@ describe('V60 PAPER authoritative 4% session risk budget', () => {
       expect(decoded.xenonTripleRisk).toBe(xenonTripleRisk)
     }
     expect(SubmissionDenialReason.ProjectedEntryRiskExceeded).not.toBe(SubmissionDenialReason.SessionDrawdownHalted)
+  })
+
+  test('entryCapacity with entryRiskBudget matches inspectBracketRiskBudget across open/daily/drawdown/session and halted states while preserving legacy 1125bp replay', () => {
+    const flags = { xenonTripleRisk: true, xenonObservedRanking: false }
+    const makePortfolio = (input: {
+      readonly equityMicros: string
+      readonly entryRiskBudget?: {
+        readonly sessionDrawdown: {
+          readonly priorDenial: boolean
+          readonly highWaterEquityMicros: string
+          readonly maxDrawdownBpsFloor: number
+        }
+        readonly dayStartEquityMicros: string
+        readonly peakEquityMicros: string
+        readonly maxDailyLossMicros: string
+        readonly maxDrawdownMicros: string
+        readonly lastEquityMicros?: string
+      }
+    }) => {
+      const basePortfolio = xenonOpeningPortfolioAt(activeAt)
+      const account = {
+        ...basePortfolio.brokerState.account,
+        accountId,
+        equityMicros: input.equityMicros,
+        cashMicros: input.equityMicros,
+        buyingPowerMicros: '400000000000',
+        observedAt: activeAt,
+      }
+      const baseState = {
+        ...basePortfolio.brokerState,
+        account,
+        positions: [],
+        positionsObservedAt: activeAt,
+        orders: [],
+        ordersObservedAt: activeAt,
+        unknownOrderCount: 0 as const,
+      }
+      const stateHash = Result.getOrThrow(reconciledStateHash(baseState))
+      return Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          concurrentDisjointPositions: true,
+          brokerState: {
+            ...baseState,
+            reconciliation: {
+              ...baseState.reconciliation,
+              accountId,
+              status: ReconciliationStatus.Exact as const,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+              reconciledAt: activeAt,
+            },
+          },
+          ...(input.entryRiskBudget === undefined ? {} : { entryRiskBudget: input.entryRiskBudget }),
+        }),
+      )
+    }
+
+    // Legacy observation without entryRiskBudget preserves raw 1,125bp capacity for historical cold replay.
+    const legacy = makePortfolio({ equityMicros })
+    expect(
+      entryCapacity({ protocol: candidateJevProtocolV60Document, portfolio: legacy }, { featureFlags: flags })
+        ?.remainingOpenRiskMicros,
+    ).toBe(11_250_000_000n)
+
+    // Session-bound observation matches inspectBracketRiskBudget exact micro-for-micro.
+    const scenarios = [
+      {
+        label: 'flat session cap',
+        equity: '100000000000',
+        highWater: '100000000000',
+        dayStart: '100000000000',
+        peak: '100000000000',
+        expectedBinding: 'session' as const,
+        expectedMicros: 3_999_999_999n,
+      },
+      {
+        label: 'intraday high-water drawdown shrinks session headroom',
+        equity: '98000000000',
+        highWater: '100000000000',
+        dayStart: '100000000000',
+        peak: '100000000000',
+        expectedBinding: 'session' as const,
+        expectedMicros: 1_999_999_999n,
+      },
+      {
+        label: 'tight daily loss budget binds before session',
+        equity: '100000000000',
+        highWater: '100000000000',
+        dayStart: '100000000000',
+        peak: '100000000000',
+        maxDailyLossMicros: '1500000000',
+        expectedBinding: 'daily' as const,
+        expectedMicros: 1_500_000_000n,
+      },
+      {
+        label: 'tight drawdown budget binds before session',
+        equity: '99000000000',
+        highWater: '99000000000',
+        dayStart: '99000000000',
+        peak: '100000000000',
+        maxDrawdownMicros: '2000000000',
+        expectedBinding: 'drawdown' as const,
+        expectedMicros: 1_000_000_000n,
+      },
+    ]
+    for (const s of scenarios) {
+      const budget = {
+        sessionDrawdown: { highWaterEquityMicros: s.highWater, maxDrawdownBpsFloor: 0, priorDenial: false },
+        dayStartEquityMicros: s.dayStart,
+        peakEquityMicros: s.peak,
+        maxDailyLossMicros: s.maxDailyLossMicros ?? v8Policy.maxDailyLossMicros,
+        maxDrawdownMicros: s.maxDrawdownMicros ?? v8Policy.maxDrawdownMicros,
+        lastEquityMicros: s.dayStart,
+      }
+      const portfolio = makePortfolio({ equityMicros: s.equity, entryRiskBudget: budget })
+      const cap = entryCapacity({ protocol: candidateJevProtocolV60Document, portfolio }, { featureFlags: flags })
+      const rec = makeReconciliation({
+        account: makeAccount({ equityMicros: s.equity, lastEquityMicros: s.dayStart }),
+        dayStartEquityMicros: s.dayStart,
+        peakEquityMicros: s.peak,
+        sessionDrawdown: budget.sessionDrawdown,
+      })
+      const inspected = Result.getOrThrow(
+        inspectBracketRiskBudget({
+          equityMicros: BigInt(s.equity),
+          protocolSchemaVersion: candidateJevProtocolV60Document.schemaVersion,
+          riskPolicySchemaVersion: v8Policy.schemaVersion,
+          maxDailyLossMicros: budget.maxDailyLossMicros,
+          maxDrawdownMicros: budget.maxDrawdownMicros,
+          reconciliation: rec,
+          entryDecision: {
+            schemaVersion: 'bayn.jev-entry-target.v7',
+            selectedSymbols: ['AAPL'],
+            exitPolicy: { plans: {} },
+            evidence: { observation: { protocol: candidateJevProtocolV60Document } },
+            featureFlags: {
+              schemaVersion: entryFeatureFlagsVersion,
+              xenonTripleRisk: true,
+              xenonObservedRanking: false,
+            },
+          } as never,
+        }),
+      )
+      expect(inspected.bindingAggregateBudget, s.label).toBe(s.expectedBinding)
+      expect(inspected.remainingAggregateRiskMicros, s.label).toBe(s.expectedMicros)
+      expect(cap?.remainingOpenRiskMicros, s.label).toBe(inspected.remainingAggregateRiskMicros)
+    }
+
+    // Halted session drawdown fails closed in entryCapacity (zero Jev calls).
+    const halted = makePortfolio({
+      equityMicros: '96000000000',
+      entryRiskBudget: {
+        sessionDrawdown: { highWaterEquityMicros: '100000000000', maxDrawdownBpsFloor: 400, priorDenial: false },
+        dayStartEquityMicros: '100000000000',
+        peakEquityMicros: '100000000000',
+        maxDailyLossMicros: v8Policy.maxDailyLossMicros,
+        maxDrawdownMicros: v8Policy.maxDrawdownMicros,
+      },
+    })
+    expect(
+      entryCapacity({ protocol: candidateJevProtocolV60Document, portfolio: halted }, { featureFlags: flags }),
+    ).toBeNull()
+  })
+
+  test('constrainAllocationCapitalByBracketRisk rejects F3_W1A LONG and SHORT clipped below $3,000', () => {
+    // At equity=$96,500 and highWater=$100,000, remaining 4% session headroom = $499.999999.
+    // Stop distance $25/sh (plus fees) caps both LONG and SHORT to <= 19 shares ($1,900 < $3,000 minOrderNotionalUsd).
+    const rec = makeReconciliation({
+      account: makeAccount({ equityMicros: '96500000000', lastEquityMicros: equityMicros }),
+      dayStartEquityMicros: equityMicros,
+      peakEquityMicros: equityMicros,
+      sessionDrawdown: { highWaterEquityMicros: equityMicros, maxDrawdownBpsFloor: 350, priorDenial: false },
+    })
+    for (const [tag, weight, schemaVersion, planLevels] of [
+      [
+        'F3_W1A_L',
+        1,
+        'bayn.jev-funded-exit-plan.v4',
+        {
+          maximumEntryPriceMicros: '100000000',
+          stopPriceMicros: '75100000',
+          stopLimitPriceMicros: '75000000',
+          profitLimitPriceMicros: '120000000',
+        },
+      ],
+      [
+        'F3_W1A_S',
+        -1,
+        'bayn.jev-short-funded-exit-plan.v1',
+        {
+          positionSide: 'SHORT' as const,
+          minimumEntryPriceMicros: '99950000',
+          stopPriceMicros: '124900000',
+          stopLimitPriceMicros: '125000000',
+          profitLimitPriceMicros: '80000000',
+        },
+      ],
+    ] as const) {
+      const res = constrainAllocationCapitalByBracketRisk({
+        allocationCapitalMicros: 20_000_000_000n,
+        equityMicros: 96_500_000_000n,
+        protocolSchemaVersion: candidateJevProtocolV60Document.schemaVersion,
+        riskPolicySchemaVersion: v8Policy.schemaVersion,
+        maxDailyLossMicros: v8Policy.maxDailyLossMicros,
+        maxDrawdownMicros: v8Policy.maxDrawdownMicros,
+        reconciliation: rec,
+        entryDecision: {
+          schemaVersion: 'bayn.jev-entry-target.v7',
+          selectedSymbols: ['AAPL'],
+          exitPolicy: {
+            plans: {
+              AAPL: {
+                schemaVersion,
+                levels: {
+                  ...planLevels,
+                  source: { setup: 'XENON_V2D', tag, targetBasis: 'PROTECTIVE_BRACKET' },
+                },
+              },
+            },
+          },
+          evidence: { observation: { protocol: candidateJevProtocolV60Document } },
+          featureFlags: { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true, xenonObservedRanking: false },
+        } as never,
+        planningTargetWeights: { AAPL: weight },
+        bidPriceMicros: { AAPL: '99950000' },
+        askPriceMicros: { AAPL: '100000000' },
+        maximumBuyQuantityAtoms: { AAPL: '1000000000000' },
+        maximumSellQuantityAtoms: { AAPL: '1000000000000' },
+        entryLimitSlippageBps: 0,
+        precision: {
+          quantityIncrementAtoms: quantityScale.toString(),
+          priceIncrementMicros: '10000',
+          minimumBuyNotionalMicros: '1000000',
+        },
+      })
+      expect(Result.isFailure(res), tag).toBe(true)
+      if (Result.isFailure(res)) {
+        expect(res.failure, tag).toContain('cannot fund a minimum whole-share entry')
+      }
+    }
   })
 })
