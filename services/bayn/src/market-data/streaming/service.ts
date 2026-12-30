@@ -4,7 +4,12 @@ import { PgClient } from '@effect/sql-pg'
 import { operationalError } from '../../errors'
 import { canonicalJsonEqualV1 } from '../../hash'
 import { marketDataOperationError } from '../errors'
-import { IntradayMarketData, type IntradayMarketDataService, type IntradaySnapshotQuery } from '../intraday/model'
+import {
+  IntradayMarketData,
+  type IntradayMarketDataService,
+  type IntradaySnapshotQuery,
+  type ObservedPricingQuoteState,
+} from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { KafkaMarketProjection } from './kafka'
 import {
@@ -112,6 +117,14 @@ export const StreamingIntradayMarketDataLive = Layer.effect(
           .pipe(
             Effect.mapError((cause) => marketDataOperationError('load', 'Kafka market projection is not ready', cause)),
           ),
+      ...(kafka.inspectPricingQuote === undefined
+        ? {}
+        : {
+            inspectPricingQuote: (query, sustainedStaleAfterMs) =>
+              kafka.inspectPricingQuote!(query, sustainedStaleAfterMs).pipe(
+                Effect.orElseSucceed((): ObservedPricingQuoteState => ({ _tag: 'LoadSnapshot' })),
+              ),
+          }),
       loadSnapshot,
       verifyReference,
     } satisfies IntradayMarketDataService

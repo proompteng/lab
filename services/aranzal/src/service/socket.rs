@@ -11,7 +11,9 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error, Message, client::IntoClientRequest, error::ProtocolError, protocol::WebSocketConfig,
+    },
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -74,6 +76,16 @@ pub(super) fn reported(raw: &[u8], otherwise: Fault) -> Fault {
     }
 }
 
+pub(super) fn receive_error(error: Error) -> Fault {
+    match error {
+        Error::ConnectionClosed
+        | Error::AlreadyClosed
+        | Error::Io(_)
+        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Fault::Disconnected,
+        _ => Fault::Protocol,
+    }
+}
+
 pub(super) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
 ) -> Result<Message, Fault> {
@@ -81,9 +93,11 @@ pub(super) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
         match ws.next().await {
             Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => return Ok(message),
             // Tungstenite queues the matching Pong on read.
-            Some(Ok(Message::Ping(_))) => ws.flush().await.map_err(|_| Fault::Disconnected)?,
+            Some(Ok(Message::Ping(_))) => ws.flush().await.map_err(receive_error)?,
             Some(Ok(Message::Pong(_))) => {}
-            _ => return Err(Fault::Disconnected),
+            Some(Ok(Message::Close(_))) | None => return Err(Fault::Disconnected),
+            Some(Ok(Message::Frame(_))) => return Err(Fault::Protocol),
+            Some(Err(err)) => return Err(receive_error(err)),
         }
     }
 }

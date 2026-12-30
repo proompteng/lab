@@ -614,6 +614,12 @@ export const buildAndDecodeExecutionDoc = async (
       dailyTradedNotionalMicros: '0',
       dayStartEquityMicros,
       peakEquityMicros,
+      sessionDrawdown: {
+        highWaterEquityMicros:
+          BigInt(dayStartEquityMicros) > BigInt(account.equityMicros) ? dayStartEquityMicros : account.equityMicros,
+        maxDrawdownBpsFloor: 0,
+        priorDenial: false,
+      },
     },
   }
   const decision = await Effect.runPromise(

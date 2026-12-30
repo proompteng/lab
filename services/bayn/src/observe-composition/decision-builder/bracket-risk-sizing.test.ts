@@ -107,6 +107,14 @@ const makeHeldReconciliation = (input: {
       ...base.riskContext,
       dayStartEquityMicros: input.dayStartEquityMicros,
       peakEquityMicros: input.peakEquityMicros,
+      sessionDrawdown: {
+        highWaterEquityMicros:
+          BigInt(input.dayStartEquityMicros) > BigInt(input.equityMicros)
+            ? input.dayStartEquityMicros
+            : input.equityMicros,
+        maxDrawdownBpsFloor: 0,
+        priorDenial: false,
+      },
     },
     protectionGroups: input.withProtectionGroups === false ? [] : normalized.protectionGroups,
   }

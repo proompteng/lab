@@ -61,7 +61,7 @@ flowchart TB
 
 The [Alpaca connection limit](https://docs.alpaca.markets/us/docs/streaming-market-data) applies at the provider. `aranzal serve` connects only to the private WebSocket at `torghut-ws.bayn.svc.cluster.local:8098/iex`. Kubernetes policies restrict access to the observer. The relay receives no key, subscription request or broker command. Aranzal checks for a complete paper configuration at startup. Its own paper credentials are only sent to Alpaca by the separate historical command.
 
-Outside the recording window a transport failure triggers a private probe once a minute until acknowledgment. The observer joins at 07:59 New York time to capture any early status changes. It still requires an explicit, current grant before using a symbol. There is no guarantee that the provider sends one. A disconnected client starts a new segment with empty state. Regular sessions follow the exchange calendar and early closes.
+Outside the recording window a transport failure triggers a private probe once a minute until acknowledgment. The observer joins at 07:59 New York time to capture any early status changes. It still requires an explicit, current grant before using a symbol. There is no guarantee that the provider sends one. Reconnecting to the private relay never opens a new upstream connection, so transient disconnects retry with short bounded backoff (`1, 2, 3, 5, 8, 15s`, resetting after 30 seconds of active recording, and clamped to the session close) without a daily attempt cap. A disconnected client starts a new segment with empty state. Regular sessions follow the exchange calendar and early closes.
 
 | HTTP endpoint | What it establishes |
 | --- | --- |
@@ -71,7 +71,7 @@ Outside the recording window a transport failure triggers a private probe once a
 
 Check `transport=shared_iex`, `preflight=passed` and the upstream `ack_counts` even when readiness passes. `authenticated=false` means this observer does not authenticate to the provider itself. During a session also check `subscribed`, `capture_ready`, `warm`, and the last frame and observation times. The observer always reports `model_loaded=false` and `orders_enabled=false`.
 
-One writer owns the capture directory at `/var/lib/aranzal/captures`. The limit is 52 GiB of files on a 64 GiB volume. A failed recording stays partial. Retain private segments with digests before any authorized cleanup. Never join across a disconnect. The regular session coverage check requires a first receipt by the open, a last receipt in the final second and no gap of 90 seconds or more. This checks received data only. An upstream omission can remain undetectable.
+One writer owns the capture directory at `/var/lib/aranzal/captures`. The limit is 52 GiB of files on a 64 GiB volume. Clean transport disconnects and idle timeouts seal the validated prefix as an incomplete segment for diagnostic use; protocol, provider, clock, engine, and storage faults stay partial. Retain private segments with digests before any authorized cleanup. Never join across a disconnect. The regular session coverage check requires a first receipt by the open, a last receipt in the final second and no gap of 90 seconds or more. This checks received data only. An upstream omission can remain undetectable.
 
 ## Research inputs
 

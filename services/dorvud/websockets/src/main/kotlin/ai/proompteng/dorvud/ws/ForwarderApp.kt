@@ -12,6 +12,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
@@ -77,6 +78,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -407,6 +409,10 @@ class ForwarderApp(
   private val httpClient =
     httpClient ?: HttpClient(CIO) {
       config.marketDataProxyUrl?.let { url -> engine { proxy = ProxyBuilder.http(Url(url)) } }
+      install(HttpTimeout) {
+        connectTimeoutMillis = 5_000
+        requestTimeoutMillis = 10_000
+      }
       install(WebSockets) { pingInterval = WEBSOCKET_PING_INTERVAL_MS }
       install(ContentNegotiation) { json(this@ForwarderApp.json) }
     }
@@ -414,13 +420,32 @@ class ForwarderApp(
   private val marketDataFeeds = config.marketDataFeedConfigs().map { MarketDataFeedRuntimeState(it, config, nowMs) }
   private val coreMarketDataFeed = marketDataFeeds.single { it.config.core }
   private var iexRelay: IexRelay? = null
+  private val supplementalWsSymbolsByChannel = AtomicReference<Map<String, Set<String>>>(emptyMap())
+  private val supplementalWsDeliveredAtMs = AtomicReference(ConcurrentHashMap<Pair<String, String>, Long>())
   private val barRecovery =
     BarRecovery(
       lookback = Duration.ofHours(config.barsBackfillLookbackHours),
       batchPacingMs = backfillBatchPacingMs,
     )
   private val rest = AlpacaRestClient(config, this.httpClient)
-  private val latestMarketData = config.latestMarketData?.let { LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) }
+  private val latestMarketData =
+    config.latestMarketData?.let {
+      LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) {
+        val admitted = supplementalWsSymbolsByChannel.get()
+        if (admitted.isEmpty()) {
+          emptyMap()
+        } else {
+          val delivered = supplementalWsDeliveredAtMs.get()
+          admitted.mapValues { (channel, symbols) ->
+            buildMap {
+              for (symbol in symbols) {
+                delivered[channel to symbol]?.let { put(symbol, it) }
+              }
+            }
+          }
+        }
+      }
+    }
   private val tradeUpdatesReconnectBackoff = ReconnectBackoff(config.reconnectBaseMs, config.reconnectMaxMs)
 
   fun start(): Job {
@@ -783,7 +808,7 @@ class ForwarderApp(
     relay: IexRelay?,
   ) {
     val url = alpacaMarketDataStreamUrl(config, feed.config)
-    val share = relay?.let { IexSharing(feed.config.desiredSymbolsByChannel(symbolsTracker.current())) }
+    val share = relay?.let { IexSharing(feed.config.desiredSymbolsByChannel(symbolsTracker.current()), feed.config.symbols) }
     httpClient.webSocketWithBoundedCleanup({
       url(url)
       if (feed.config.marketType == AlpacaMarketType.OPTIONS) {
@@ -858,7 +883,7 @@ class ForwarderApp(
             if (elements is JsonArray) elements.toList() else listOf(elements)
           val decoded =
             messages.mapNotNull { el ->
-              if (share != null && !share.forPrimary(el)) return@mapNotNull null
+              if (share != null && !share.forPrimary(el) && !share.forSupplemental(el)) return@mapNotNull null
               try {
                 if (feed.config.marketType == AlpacaMarketType.CRYPTO && el is JsonObject &&
                   (el["T"] as? JsonPrimitive)?.content in setOf("t", "q", "b", "u", "o")
@@ -1137,6 +1162,9 @@ class ForwarderApp(
               }
               is AlpacaSubscription -> {
                 val primaryAck = share?.forPrimary(msg) ?: msg
+                if (share != null) {
+                  supplementalWsSymbolsByChannel.set(share.admittedSupplementalByChannel())
+                }
                 val actualSubscribedByChannel = primaryAck.subscribedSymbolsByChannel(feed.config.channels)
                 val desiredSymbolsByChannel = feed.config.desiredSymbolsByChannel(symbolsTracker.current())
                 if (consolidatedSip) {
@@ -1179,7 +1207,8 @@ class ForwarderApp(
                   coreStartupSettled.complete(Unit)
                 }
                 if (subscribedOk) {
-                  share?.afterPrimaryAck()?.let { additional -> applySubscribeByChannel(additional) }
+                  val additional = share?.afterPrimaryAck() ?: share?.nextSupplementalRequest()
+                  additional?.let { applySubscribeByChannel(it) }
                 }
                 publishObservationStatus(
                   producer,
@@ -1214,7 +1243,7 @@ class ForwarderApp(
               }
               is AlpacaError -> {
                 if (share?.rejectedAddition(msg.code) == true) {
-                  logger.warn { "Alpaca declined additional IEX coverage (405), retaining the primary subscription" }
+                  logger.warn { "Alpaca declined additional IEX coverage (405), retaining acknowledged subscriptions" }
                   return@forEach
                 }
                 authOk = false
@@ -1255,7 +1284,8 @@ class ForwarderApp(
                 ) {
                   return@forEach
                 }
-                if (observed != null) {
+                val primaryEvent = share == null || share.isPrimaryMessage(msg)
+                if (observed != null && primaryEvent) {
                   lastProviderMarketDataAt = Instant.ofEpochMilli(nowMs())
                   metrics.recordProviderMessage(feed.config.marketType, feed.config.feed, observed.channel)
                   feed.channelFreshness.recordProviderEvent(observed.channel, observed.symbol)
@@ -1266,7 +1296,14 @@ class ForwarderApp(
                     updateWsReady()
                   }
                 }
-                val channel = handleMessage(msg, producer, feed)
+                val channel =
+                  handleMessage(
+                    msg,
+                    producer,
+                    feed,
+                    trackChannelFreshness = primaryEvent,
+                    recordSupplementalDelivery = share != null && !primaryEvent,
+                  )
                 if (feed.config.marketType == AlpacaMarketType.OPTIONS && channel in setOf("trade", "trades", "quote", "quotes")) {
                   lastOptionsMarketDataEventAt.set(Instant.ofEpochMilli(nowMs()))
                   starvationStatusPublished.set(false)
@@ -1292,6 +1329,10 @@ class ForwarderApp(
           }
         }
       } finally {
+        if (share != null) {
+          supplementalWsSymbolsByChannel.set(emptyMap())
+          supplementalWsDeliveredAtMs.set(ConcurrentHashMap())
+        }
         tradesBackfill?.cancel()
         poller?.cancel()
         starvationMonitor?.cancel()
@@ -1893,6 +1934,8 @@ class ForwarderApp(
     msg: AlpacaMessage,
     producer: KafkaProducer<String, String>,
     feed: MarketDataFeedRuntimeState,
+    trackChannelFreshness: Boolean = true,
+    recordSupplementalDelivery: Boolean = false,
   ): String? {
     if (msg is AlpacaCryptoMessage) {
       val event = msg.event
@@ -1953,7 +1996,7 @@ class ForwarderApp(
         feed.config.equityFeed,
       ) { key -> feed.sequence.next(key) }
         ?: run {
-          recordMarketDataEnvelopeDrop(feed, msg)
+          if (trackChannelFreshness) recordMarketDataEnvelopeDrop(feed, msg)
           return null
         }
     recordLag(env, feed)
@@ -1974,7 +2017,9 @@ class ForwarderApp(
       } else {
         null
       }
-    val serializedSequence = feed.channelFreshness.recordSerializedEvent(env.channel, env.symbol)
+    val serializedSequence =
+      if (trackChannelFreshness) feed.channelFreshness.recordSerializedEvent(env.channel, env.symbol) else null
+    val supplementalDeliveries = if (recordSupplementalDelivery) supplementalWsDeliveredAtMs.get() else null
     sendKafka(
       producer = producer,
       topic = topic,
@@ -1984,6 +2029,8 @@ class ForwarderApp(
       serializedSequence = serializedSequence,
       deliveredBarPayload = deliveredBarPayload,
       startupTradeIdentity = startupTradeIdentity,
+      trackChannelFreshness = trackChannelFreshness,
+      supplementalDeliveries = supplementalDeliveries,
     )
     return env.channel
   }
@@ -1997,6 +2044,8 @@ class ForwarderApp(
     serializedSequence: Long? = null,
     deliveredBarPayload: BarMarketPayload? = null,
     startupTradeIdentity: TradeIdentity? = null,
+    trackChannelFreshness: Boolean = true,
+    supplementalDeliveries: ConcurrentHashMap<Pair<String, String>, Long>? = null,
     onCompletion: ((Exception?) -> Unit)? = null,
   ) {
     val delivery = kafkaDeliveryObservation(env, marketDataChannel)
@@ -2030,12 +2079,22 @@ class ForwarderApp(
             startupLiveTrades.add(startupTradeIdentity)
           }
           metrics.recordKafkaProduceSuccess(topic)
-          feed?.channelFreshness?.recordKafkaSuccess(
-            delivery.channel,
-            delivery.symbol,
-            serializedSequence,
-            delivery.eventAt,
-          )
+          if (trackChannelFreshness) {
+            feed?.channelFreshness?.recordKafkaSuccess(
+              delivery.channel,
+              delivery.symbol,
+              serializedSequence,
+              delivery.eventAt,
+            )
+          }
+          if (supplementalDeliveries != null) {
+            delivery.channel?.let(::canonicalMarketDataChannel)?.let { canonicalChannel ->
+              val eventAtMs = delivery.eventAt.toEpochMilli()
+              supplementalDeliveries.merge(canonicalChannel to delivery.symbol, eventAtMs) { current, incoming ->
+                maxOf(current, incoming)
+              }
+            }
+          }
           recordKafkaSuccess(feed)
         }
         onCompletion?.invoke(exception)

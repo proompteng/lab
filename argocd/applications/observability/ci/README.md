@@ -56,6 +56,19 @@ and reusable callers from workflow YAML and fails if a new image workflow is mis
 `bun run packages/scripts/src/ci/generate-observability-workflows.ts` when adding a workflow. Diagnostic image builds
 can be included; ordinary semantic checks are excluded.
 
+## Scheduled Bayn premarket dispatch
+
+`CronJob/bayn-premarket-dispatch` runs in the `arc` namespace on weekdays at `08:45 America/New_York`
+(`45 8 * * 1-5`) using the same pinned Python image and existing `arc/github-token` Secret as `ci-observability`.
+It replaces the retired GitHub Actions `on.schedule` trigger for `.github/workflows/bayn-premarket.yml`, dispatching
+`workflow_dispatch` on `main` with `mode=preopen` idempotently within the `08:45–09:15 America/New_York` window.
+It never runs `diagnostic`, never touches `BaynJevRehearsal/daily`, and emits sanitized JSON status logs without
+credentials or response bodies. Run its unit tests with:
+
+```sh
+python3 -m unittest discover -s argocd/applications/observability/ci -p test_bayn_premarket_dispatch.py
+```
+
 ## SQL projection to Auto Ontology
 
 The [CI release ontology](../../../../docs/ci/ontology/README.md) reads a subset of the SQLite facts from
