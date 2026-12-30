@@ -421,6 +421,32 @@ const verifyPostReconciliationCancelEvents = (
       pendingOrderEventIds.add(row.eventId)
     }
 
+    const [fillViolation] = yield* sql`
+      SELECT 1 AS hit
+      FROM broker_events e
+      JOIN fills f ON f.event_id = e.event_id AND f.account_id = e.account_id
+      LEFT JOIN accounting_receipts r ON r.broker_event_id = f.event_id AND r.intent_id = f.intent_id
+      WHERE e.account_id = ${command.accountId}
+        AND e.observed_at >= ${state.reconciliation.reconciledAt}::timestamptz
+        AND (
+          e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
+          OR e.occurred_at > ${state.reconciliation.reconciledAt}::timestamptz
+          OR r.recorded_at IS NULL
+          OR r.recorded_at > ${command.requestedAt}::timestamptz
+          ${
+            input.readback === undefined
+              ? sql``
+              : sql`
+                OR e.occurred_at > ${input.readback.checkedAt}::timestamptz
+                OR e.observed_at > ${input.readback.checkedAt}::timestamptz
+                OR e.occurred_at > ${input.readback.root.evidence.observedAt}::timestamptz
+              `
+          }
+        )
+      LIMIT 1
+    `
+    if (fillViolation !== undefined) return brokerEvent('broker-fill')
+
     const notificationRows = yield* sql`
       SELECT s.event_kind AS "eventKind",
              s.notification::text AS notification,
