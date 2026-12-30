@@ -164,9 +164,13 @@ import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 
+export const heldPositionSustainedQuoteStaleMs = 60_000 as const
+
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
   readonly availableAt?: string
+  readonly symbol?: string
+  readonly eventAt?: string
   readonly readiness: Exclude<DecisionReadinessReason, DecisionReadinessReason.ExecutionRiskExpired>
   readonly entryAbstention?: ProtectedEntryTarget
   readonly awaitingDurableInferenceResult?: true
@@ -2121,6 +2125,19 @@ export const evaluateJevPositionManagement = (input: {
               IntradaySnapshotPurpose.Liquidation,
             ),
           )
+          if (input.marketData.inspectPricingQuote !== undefined) {
+            const inspected = yield* input.marketData.inspectPricingQuote(
+              pricingQuery,
+              heldPositionSustainedQuoteStaleMs,
+            )
+            if (inspected._tag === 'TransientStaleQuote')
+              return yield* new JevAwaitingEvidence({
+                message: 'Held position has no verified current quote',
+                readiness: DecisionReadinessReason.SnapshotStale,
+                symbol: inspected.symbol,
+                eventAt: inspected.eventAt,
+              })
+          }
           const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
           const quote = pricing.latestQuotes[position.symbol]
           if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, observedAt, input.protocol.maximumQuoteAgeMs))
@@ -2227,6 +2244,8 @@ export const evaluateJevPositionManagement = (input: {
               reason: cause.readiness,
               message: cause.message,
               ...(cause.availableAt === undefined ? {} : { availableAt: cause.availableAt }),
+              ...(cause.symbol === undefined ? {} : { symbol: cause.symbol }),
+              ...(cause.eventAt === undefined ? {} : { eventAt: cause.eventAt }),
             },
           }),
         OperationalError: (cause) =>

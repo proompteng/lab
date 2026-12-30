@@ -5,10 +5,10 @@ import { canonicalHashV1Result } from '../../hash'
 import { createBoundedLruMap } from '../../lru'
 import { operationalError, type OperationalError } from '../../errors'
 import { persistIntradayRecordRows } from '../intraday/verification'
-import type { IntradayMarketDataService } from '../intraday/model'
+import type { IntradayMarketDataService, ObservedPricingQuoteState } from '../intraday/model'
 import { strictParseOptions } from '../../schemas'
 import { SimulatedSnapshotSourceSchema } from './evidence-schema'
-import { hasObservedEntryFeature } from './inputs'
+import { hasObservedEntryFeature, inspectObservedPricingQuote } from './inputs'
 import type { HistoricalMarketCursor } from './historical'
 import { reproduceSimulatedSnapshot } from './replay'
 import { constructSimulatedSnapshot, type SimulatedSnapshotManifest } from './snapshot'
@@ -56,6 +56,15 @@ export const makeSimulatedMarketData = (
             (state.lastArrival === null || state.lastArrival.availableAtMs <= observedAtMs) &&
             hasObservedEntryFeature(state.projection, query)
           )
+        }),
+      inspectPricingQuote: (query, sustainedStaleAfterMs) =>
+        Effect.map(cursor, (state): ObservedPricingQuoteState => {
+          const observedAtMs = Date.parse(query.observedAt)
+          return state.projection.availabilityMode === 'simulated' &&
+            state.projection.sources.has(query.universeId) &&
+            (state.lastArrival === null || state.lastArrival.availableAtMs <= observedAtMs)
+            ? inspectObservedPricingQuote(state.projection, query, sustainedStaleAfterMs)
+            : { _tag: 'LoadSnapshot' }
         }),
       loadSnapshot: (query) =>
         Effect.gen(function* () {

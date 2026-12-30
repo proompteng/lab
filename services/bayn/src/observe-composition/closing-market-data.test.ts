@@ -12,6 +12,7 @@ import { MarketCalendarObservationSchema, MarketCalendarResponseSchema } from '.
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { IsoDateSchema, strictParseOptions } from '../schemas'
 import { executionCloseRecoveryExpiry } from '../market-hours'
+import { ExecutionStageTimings, type ExecutionStageTiming } from '../telemetry'
 import { beforeAll, describe, expect, test } from 'bun:test'
 import { Cause, Clock, Effect, Exit, Fiber, Option, Result, Schema } from 'effect'
 
@@ -2755,6 +2756,7 @@ describe('closing market-data fallback boundaries', () => {
 
   test('an unavailable intraday cut preserves its cause without a second reconciliation', async () => {
     const request = await fixture()
+    const timings = new Map<string, ExecutionStageTiming>()
     let reads = 0
     const failure = await runWithConstruction(
       Effect.flip(
@@ -2769,9 +2771,14 @@ describe('closing market-data fallback boundaries', () => {
             }),
           ),
         ),
-      ),
+      ).pipe(Effect.provideService(ExecutionStageTimings, timings)),
     )
     expect(reads).toBe(1)
+    expect(timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+      count: 1,
+      failures: 1,
+      interruptions: 0,
+    })
     expect(failure).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
     expect(failure.cause).toBe(marketFailure)
     if (!(failure instanceof ExecutionCloseAwaitingMarketData)) throw new Error('Expected a close wait')
