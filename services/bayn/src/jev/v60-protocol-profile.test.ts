@@ -57,6 +57,8 @@ import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
   candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
+  sourceJevProtocolDocument,
   candidateJevProtocolV60Identity,
   decodeJevProtocol,
   hasPostStopCooldownProtocol,
@@ -67,6 +69,7 @@ import {
   jevDocumentsByVersion,
   matchesQualifyingJevProtocolIdentity,
   reconciledXenonEquityPolicyHashes,
+  v60OrderFlowEquityPolicyHash,
   requireXenonRiskScaleSelection,
   resolveXenonRiskScaleSelection,
   retainedMorningV59Document,
@@ -240,7 +243,11 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
   test('decodes v60 with exact leveraged Xenon limits and rejects invalid mutations', () => {
     const decoded = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
     expect(decoded).toEqual(candidateJevProtocolV60Document)
-    expect(jevDocumentsByVersion['bayn.jev.protocol.v60']).toBe(candidateJevProtocolV60Document)
+    expect(jevDocumentsByVersion['bayn.jev.protocol.v60']).toBe(candidateJevProtocolV60OrderFlowDocument)
+    expect(sourceJevProtocolDocument(decoded)).toBe(candidateJevProtocolV60Document)
+    expect(sourceJevProtocolDocument(candidateJevProtocolV60OrderFlowDocument)).toBe(
+      candidateJevProtocolV60OrderFlowDocument,
+    )
     expect(decoded.schemaVersion).toBe('bayn.jev.protocol.v60')
     expect(decoded.equityPolicyHash).toBe(v60EquityPolicyHash)
     expect(decoded.maximumPositions).toBe(4)
@@ -303,7 +310,11 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
     expect(v60EquityPolicy.scaledSizing).toBe(v60XenonScaledSizingPolicy)
     expect(v60EquityPolicy.portfolioRisk).toBe(v60PortfolioRiskPolicy)
     expect(v60EquityPolicyHash).toBe(Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy)))
-    expect(reconciledXenonEquityPolicyHashes).toEqual([v59EquityPolicyHash, v60EquityPolicyHash])
+    expect(reconciledXenonEquityPolicyHashes).toEqual([
+      v59EquityPolicyHash,
+      v60EquityPolicyHash,
+      v60OrderFlowEquityPolicyHash,
+    ])
 
     const v59 = candidateJevProtocolV59Document
     const v60 = candidateJevProtocolV60Document

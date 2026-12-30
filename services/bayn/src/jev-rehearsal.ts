@@ -4,11 +4,12 @@ import { renderXenonCandidateChart } from './jev/annotated-chart-renderer'
 import { pinnedChartPngGolden } from './jev/chart-runtime'
 import { JevClient, JevClientLive, type JevError } from './jev/client'
 import { JevHttpClientLive } from './jev/http'
-import { candidateJevProtocolV60Document } from './jev/protocol'
+import { activeJevProtocolDocument } from './jev/protocol'
+import { xenonQuestionSetForProtocol } from './jev/protocol-schema'
 import { buildV59XenonJevRequestCompact, decodeV59JevResponse } from './jev/v59-xenon-prompt'
 import { observedMarketForCandidate } from './jev/xenon-observed-market'
 
-const budget = candidateJevProtocolV60Document.inferenceValidityMs
+const budget = activeJevProtocolDocument.inferenceValidityMs
 
 const openingInference = Effect.gen(function* () {
   const bars = [2, 1].map((minuteBeforeWindowEnd) => ({
@@ -74,7 +75,7 @@ const openingInference = Effect.gen(function* () {
       features: featureInputs,
       pngBase64: chart.dataBase64,
       pngHash: chart.pngHash,
-      questionSet: 'v60',
+      questionSet: xenonQuestionSetForProtocol(activeJevProtocolDocument),
     }),
   )
   const jev = yield* JevClient

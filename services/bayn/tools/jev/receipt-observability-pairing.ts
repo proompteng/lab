@@ -9,6 +9,7 @@ import { JevOutcome } from '@/src/jev/evidence'
 import {
   jevBehaviorHash,
   jevDocumentsByVersion,
+  candidateJevProtocolV60Document,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
@@ -429,6 +430,7 @@ const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtoco
   const map = new Map<string, CanonicalProtocolEntry>()
   const documents = [
     ...Object.values(jevDocumentsByVersion),
+    candidateJevProtocolV60Document,
     retainedMorningV59Document,
     retainedRollingV59Document,
     retainedVetoV59Document,

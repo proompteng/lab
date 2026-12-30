@@ -25,7 +25,9 @@ import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
-import { tapeContextForCandidate } from './xenon-tape-context'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
+import { tapeContextForCandidate, tapeContextWithOrderFlowFromEvidence } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
 const age = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
@@ -69,6 +71,7 @@ const observedState = Schema.Struct({
     recent15mVolumeToPrior15m: Schema.NullOr(Schema.Finite),
     quote: Schema.Struct({ bid: positive, ask: positive, bidSize: positive, askSize: positive, ageMs: age }),
     latestTrade: Schema.NullOr(Schema.Struct({ price: positive, size: positive, ageMs: age })),
+    completedOrderFlow: Schema.optionalKey(Schema.Unknown),
   }),
   macro: MacroContextSchema,
   webullContext: Schema.Unknown,
@@ -298,6 +301,32 @@ export const matchesObservedXenonEvidence = (
     webullContext,
     macro,
   })
+  if (usesXenonCompletedOrderFlow(input.protocol)) {
+    const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
+    if (!Number.isInteger(totalSessionMinutes) || totalSessionMinutes <= 0 || totalSessionMinutes > 390) return false
+    const sessionCloseMs = sessionStartMs + totalSessionMinutes * 60_000
+    const completedOrderFlow = verifyCompleted5sOrderFlowEvidence(candidate.completedOrderFlow, {
+      symbol,
+      feed: session.feed,
+      observedAt,
+      sessionOpenAt: new Date(sessionStartMs).toISOString(),
+      sessionCloseAt: new Date(sessionCloseMs).toISOString(),
+    })
+    if (completedOrderFlow === undefined) return false
+    const tape = tapeContextWithOrderFlowFromEvidence({
+      side,
+      observedAt,
+      sessionStartMs,
+      windowEndMs: endMs,
+      maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
+      bars,
+      quote,
+      latestTrade: candidate.latestTrade,
+      completedOrderFlow,
+    })
+    return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)
+  }
+  if (candidate.completedOrderFlow !== undefined) return false
   const tape = tapeContextForCandidate({
     symbol,
     windowEndAt,
