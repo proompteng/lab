@@ -1927,15 +1927,7 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
             .contains_key(crate::activity::LAST_AGENT_WORK_ANNOTATION),
         "clearing the final pin must leave a fresh last-agent-work-at timestamp"
     );
-    let mut running_after_release = released;
-    running_after_release.spec.desired_state = crate::crd::MicroVMDesiredState::Running;
-    running_after_release.spec.power.idle_timeout_minutes = 5;
-    running_after_release.spec.idle_deadline =
-        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    assert!(
-        !crate::activity::idle_deadline_passed(&running_after_release, chrono::Utc::now()),
-        "completing a long run must grant a full idle interval after pin release"
-    );
+    assert!(!crate::activity::has_active_run_pin(&released));
 }
 
 #[tokio::test]
@@ -2427,14 +2419,14 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     );
     assert_eq!(file_reads.load(Ordering::SeqCst), 2);
 
-    // 5. Automatic idle-sleep claim blocks pinning and prevents dispatch.
+    // 5. An old transition cannot be overwritten by a run pin before migration.
     agent_state.lock().unwrap().0.annotations_mut().insert(
         crate::activity::ACTIVE_RUN_ANNOTATION.into(),
-        "idle-sleep:committed".into(),
+        format!("idle-sleep/{}", ready_agent.spec.runtime_epoch),
     );
     let blocked_input = input();
     let blocked = match control.pin_durable_run(&principal, &blocked_input).await {
-        Ok(_) => panic!("idle-sleep claim must block run pinning"),
+        Ok(_) => panic!("legacy marker must block run pinning until cleared"),
         Err(state) => state,
     };
     assert!(matches!(blocked, State::WaitingForGuest { .. }));

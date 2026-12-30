@@ -145,7 +145,7 @@ func (server *guestRPCServer) OpenBrowser(ctx context.Context, _ *pb.Empty) (*pb
 }
 func (server *guestRPCServer) OpenEditor(ctx context.Context, _ *pb.Empty) (*pb.Editor, error) {
 	if server.api.editor == nil {
-		return nil, status.Error(codes.Unavailable, "VS Code is not installed in this guest. Sleep and resume the agent to install the current guest image.")
+		return nil, status.Error(codes.Unavailable, "VS Code is unavailable in this workspace. Ask your administrator to update it.")
 	}
 	if err := server.api.editor.ensure(ctx); err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())

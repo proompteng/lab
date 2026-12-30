@@ -227,7 +227,7 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
             {featured ? (
               <>Public build · {buildSize(featured.fileCount, featured.sizeBytes)}</>
             ) : (
-              'Anyone with the link can open a published app, even while your workspace sleeps.'
+              'Anyone with the link can open a published app, even when you close Tengri.'
             )}
           </Dialog.Description>
           {loading && (
@@ -416,7 +416,7 @@ export function Publication({
         </>
       ) : (
         <>
-          {featured && <p>Anyone with the link can open this build, even while your workspace sleeps.</p>}
+          {featured && <p>Anyone with the link can open this build, even when you close Tengri.</p>}
           <div className={styles.actions}>
             <button
               type="button"

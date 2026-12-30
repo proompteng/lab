@@ -14,9 +14,8 @@ usable Nanoagent. Include request signing, replay protection, ownership checks, 
 A successful response requires a working file read, terminal round trip, and already initialized Codex app server.
 Opening a listener or reporting Kubernetes readiness alone does not meet the target.
 
-Keep the existing 4 vCPU, 8 GiB guest RAM, 32 GiB private home, and six-owner capacity. Every completed sleep releases
-resident guest RAM and stops background processes. The home and workspace survive. Automatic sleep uses the power
-settings from #14787, including zero to disable automatic sleep and manual sleep to release RAM.
+Keep the existing 4 vCPU, 8 GiB guest RAM, 32 GiB private home, and six-owner capacity. Idle workspaces keep
+running. Infrastructure can still stop the guest and release resident RAM. The home and workspace survive.
 
 ## Keep a small supervisor alive around a stopped guest
 

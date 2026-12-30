@@ -263,6 +263,8 @@ message SetWorkspaceRuntime {
   string workspace_uid = 1;
   bool running = 2;
   string runtime_epoch = 3;
+  // An owner-confirmed stop that must stay stopped until RemoveWorkspace.
+  bool for_removal = 4;
 }
 
 message RemoveWorkspace {

@@ -1868,7 +1868,7 @@ function AgentChatView({
     setError('')
     try {
       if (!runMatchesThread)
-        throw new Error('This approval has no durable run identity. Sleep the workspace before starting new work.')
+        throw new Error('Tengri can’t verify which request needs approval. Refresh the chat to try again.')
       const op = await prepareCodexOperation(key, { decision }, '')
       operationId = op.id
       await runTengriAction({
