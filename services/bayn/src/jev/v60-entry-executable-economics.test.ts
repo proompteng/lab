@@ -158,9 +158,7 @@ const makeV60Fixture = (options?: {
     }
   })
   const tradeEventAt =
-    options?.tradeAgeMs === undefined
-      ? undefined
-      : new Date(Date.parse(observedAt) - options.tradeAgeMs).toISOString()
+    options?.tradeAgeMs === undefined ? undefined : new Date(Date.parse(observedAt) - options.tradeAgeMs).toISOString()
   const rawTrades = options?.omitTrades
     ? raw.trades.filter((trade) => trade.symbol !== targetSymbol)
     : raw.trades.map((trade) => {
@@ -686,20 +684,15 @@ describe('V60 fundXenonEntry executable price and stop integrity', () => {
       })
       const highFeeProtocol = { ...fixture.protocol, executionModel: highFeeExecutionModel }
       const order = makeOrder({ protocol: highFeeProtocol, symbol: 'QQQ', side, refPriceUsd: 100, stopBps: 150 })
-      const result = fundXenonEntry(
-        { ...fundingObs(fixture), protocol: highFeeProtocol },
-        order,
-        () => 1_000n,
-        {
-          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-          minute: fixture.minute,
-          originatingMinute: fixture.origin,
-          originatingBarCloseMicros: usdToMicros(100),
-          featureFlags: TRIPLE_RISK_FLAGS,
-          remainingOpenRiskMicros: 5_000_000_000n,
-          buyingPowerMicros: BigInt(PAPER_ACCOUNT_BP_MICROS),
-        },
-      )
+      const result = fundXenonEntry({ ...fundingObs(fixture), protocol: highFeeProtocol }, order, () => 1_000n, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: fixture.minute,
+        originatingMinute: fixture.origin,
+        originatingBarCloseMicros: usdToMicros(100),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: 5_000_000_000n,
+        buyingPowerMicros: BigInt(PAPER_ACCOUNT_BP_MICROS),
+      })
       expect(Result.isSuccess(result)).toBe(true)
       expect(Result.getOrThrow(result)).toBeNull()
     }
