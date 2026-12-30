@@ -3669,3 +3669,41 @@ test('preserves v59 baseline, fences 3x sizing strictly to V60, and ignores V60 
     v58BaseSkips.map(({ symbol, reason, plannedNotionalMicros }) => ({ symbol, reason, plannedNotionalMicros })),
   )
 }, 45_000)
+
+test('audit replays V60 targets with combined featureFlags and sessionClosedRoundTrips and rejects stripped options', async () => {
+  const h = await buildXenonAuditTestHarness()
+  const base = await h.makeRow({
+    protocolDoc: h.candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: 'c',
+  })
+  const s1 = base.basePlanOrders[0]!.order.symbol
+  const bothOn = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true })
+  const combined = await h.makeRow({
+    protocolDoc: h.candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: 'd',
+    featureFlags: bothOn,
+    sessionClosedRoundTrips: [{ symbol: s1, side: 'LONG', netPnlMicros: '-1000000', closedAt: h.minuteIso(40) }],
+  })
+  expect(combined.target.featureFlags).toBeDefined()
+  expect(combined.target.sessionClosedRoundTrips).toBeDefined()
+  expect(combined.target.evidence.batchPlan.featureFlags).toBeDefined()
+
+  const projected = projectAuditDecisionRow(combined.row, combined.account, h.date)
+  expect(projected.verified).toBe(true)
+  expect(projected.jevEvaluations.some((e) => e.symbol === s1)).toBe(false)
+
+  const fallback = h.runFallback(combined)
+  expect(fallback.decisionAudit).not.toBeNull()
+  expect(fallback.decisionAudit!.jevEvaluations).toEqual(projected.jevEvaluations)
+  expect(fallback.skippedWithContext).toEqual([...projected.skippedEntries])
+
+  const strippedDoc = structuredClone(combined.doc)
+  const sd = strippedDoc.strategyDecision as Record<string, unknown>
+  delete sd['featureFlags']
+  delete sd['sessionClosedRoundTrips']
+  expect(
+    projectAuditDecisionRow({ ...combined.row, document_json: JSON.stringify(strippedDoc) }, combined.account, h.date),
+  ).toMatchObject({ verified: false, jevEvaluations: [], entries: [], skippedEntries: [] })
+}, 45_000)
