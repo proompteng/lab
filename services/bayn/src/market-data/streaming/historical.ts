@@ -19,7 +19,7 @@ import {
   topicPartitionKey,
   type ObservedMarketValue,
 } from './projection'
-import { MarketSourcesSchema, marketSourceForTopic, type MarketSources } from './raw-events'
+import { expectedKafkaRecordValue, MarketSourcesSchema, marketSourceForTopic, type MarketSources } from './raw-events'
 
 const ArrivalFields = {
   availableAtMs: NonNegativeIntegerSchema,
@@ -223,6 +223,7 @@ export const createHistoricalMarketCursor = (
           `historical-${runId}`,
           technicalTopics[0],
           marketSources.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
+          marketSources.find((source) => source.topics.taSignals !== undefined)?.topics.taSignals,
         ),
         availabilityMode: 'simulated',
       },
@@ -306,7 +307,7 @@ export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketC
             raw.toString('base64') !== original.rawValueBase64 ||
             sha256(raw) !== original.receipt.rawValueSha256 ||
             raw.byteLength !== original.receipt.rawByteLength ||
-            raw.toString('utf8') !== record.value)
+            expectedKafkaRecordValue(raw, universe, record.topic) !== record.value)
       )
         return yield* Result.fail(
           new HistoricalMarketArrivalFailure({

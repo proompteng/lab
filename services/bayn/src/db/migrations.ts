@@ -13,6 +13,7 @@ import protectionReleaseCommitDeadline from '../../migrations/0270_protection_re
 import v60ProtocolCutover from '../../migrations/0271_v60_protocol_cutover'
 import shadowDecisionBindingDetoast from '../../migrations/0272_shadow_decision_binding_detoast'
 import sessionDrawdownHalt from '../../migrations/0273_session_drawdown_halt'
+import v60OrderFlowCutover from '../../migrations/0274_v60_order_flow_cutover'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -294,6 +295,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '271_v60_protocol_cutover': v60ProtocolCutover,
   '272_shadow_decision_binding_detoast': shadowDecisionBindingDetoast,
   '273_session_drawdown_halt': sessionDrawdownHalt,
+  '274_v60_order_flow_cutover': v60OrderFlowCutover,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

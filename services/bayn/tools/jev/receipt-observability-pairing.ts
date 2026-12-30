@@ -9,6 +9,7 @@ import { JevOutcome } from '@/src/jev/evidence'
 import {
   jevBehaviorHash,
   jevDocumentsByVersion,
+  candidateJevProtocolV60Document,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
@@ -415,12 +416,24 @@ const knownProtocolVersions: ReadonlySet<string> = new Set([
   ...retainedPreV38ProtocolVersions,
 ])
 
-const canonicalEquityHashByVersion: ReadonlyMap<string, string | null> = (() => {
-  const map = new Map<string, string | null>()
-  for (const [version, doc] of Object.entries(jevDocumentsByVersion)) {
+const canonicalEquityHashesByVersion: ReadonlyMap<string, ReadonlySet<string | null>> = (() => {
+  const map = new Map<string, Set<string | null>>()
+  const documents = [
+    ...Object.values(jevDocumentsByVersion),
+    candidateJevProtocolV60Document,
+    retainedMorningV59Document,
+    retainedRollingV59Document,
+    retainedVetoV59Document,
+  ]
+  for (const doc of documents) {
     const equityPolicyHash =
       'equityPolicyHash' in doc && typeof doc.equityPolicyHash === 'string' ? doc.equityPolicyHash : null
-    map.set(version, equityPolicyHash)
+    const existing = map.get(doc.schemaVersion)
+    if (existing !== undefined) {
+      existing.add(equityPolicyHash)
+    } else {
+      map.set(doc.schemaVersion, new Set([equityPolicyHash]))
+    }
   }
   return map
 })()
@@ -429,6 +442,7 @@ const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtoco
   const map = new Map<string, CanonicalProtocolEntry>()
   const documents = [
     ...Object.values(jevDocumentsByVersion),
+    candidateJevProtocolV60Document,
     retainedMorningV59Document,
     retainedRollingV59Document,
     retainedVetoV59Document,
@@ -505,10 +519,11 @@ export const resolveProtocolIdentity = (input: {
     protocolSchemaVersion !== 'bayn.jev.protocol.v59' &&
     Object.hasOwn(jevDocumentsByVersion, protocolSchemaVersion)
   ) {
-    const expectedEquityHash = canonicalEquityHashByVersion.get(protocolSchemaVersion) ?? null
+    const expectedEquityHashes = canonicalEquityHashesByVersion.get(protocolSchemaVersion)
     if (
-      (explicitEquityHash !== null && explicitEquityHash !== expectedEquityHash) ||
-      (decisionEquityHash !== null && decisionEquityHash !== expectedEquityHash)
+      expectedEquityHashes === undefined ||
+      (explicitEquityHash !== null && !expectedEquityHashes.has(explicitEquityHash)) ||
+      (decisionEquityHash !== null && !expectedEquityHashes.has(decisionEquityHash))
     ) {
       policyIdentityKnown = false
     }

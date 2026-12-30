@@ -214,6 +214,17 @@ const fixtureAt = (directory: string) => {
   return { initial, commit, history, publisher, plan, git }
 }
 
+test('a change to the Avro schema compiled into Bayn publishes the runtime cohort', () => {
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    commit({
+      'services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc': 'changed producer schema',
+    })
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
+  })
+}, 15_000)
+
 test('a lockfile-only successor builds unreleased runtime changes even after a successful no-op run', () => {
   withRepository(({ initial, commit, history, publisher, plan, git }) => {
     const release = commit({ 'services/bayn/src/runtime.ts': 'new runtime' })

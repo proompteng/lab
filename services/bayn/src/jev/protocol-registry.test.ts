@@ -9,9 +9,12 @@ import {
   candidateJevProtocolV59Identity,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60Identity,
+  candidateJevProtocolV60OrderFlowDocument,
+  candidateJevProtocolV60OrderFlowIdentity,
   decodeJevProtocol,
   jevDocumentsByVersion,
   matchesQualifyingJevProtocolIdentity,
+  qualifyingJevProtocolHash,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
@@ -267,6 +270,18 @@ describe('jevProtocolRegistry', () => {
     expect(usesReconciledXenonBaskets(candidateJevProtocolV60Document)).toBe(true)
     const decodedV60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
     expect(matchesQualifyingJevProtocolIdentity(decodedV60, candidateJevProtocolV60Identity.protocolHash)).toBe(true)
+    const decodedV60OrderFlow = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
+    expect(qualifyingJevProtocolHash(decodedV60)).toBe(candidateJevProtocolV60Identity.protocolHash)
+    expect(qualifyingJevProtocolHash(decodedV60OrderFlow)).toBe(candidateJevProtocolV60OrderFlowIdentity.protocolHash)
+    expect(qualifyingJevProtocolHash(rolling)).toBe('fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c')
+    expect(qualifyingJevProtocolHash(decodedV59)).toBe(candidateJevProtocolV59Identity.protocolHash)
+    expect(qualifyingJevProtocolHash({ ...decodedV60OrderFlow, maximumPositions: 1 })).toBeNull()
+    expect(
+      matchesQualifyingJevProtocolIdentity(decodedV60OrderFlow, candidateJevProtocolV60OrderFlowIdentity.protocolHash),
+    ).toBe(true)
+    expect(
+      matchesQualifyingJevProtocolIdentity(decodedV60OrderFlow, candidateJevProtocolV60Identity.protocolHash),
+    ).toBe(false)
 
     expect(qualifyingJevProtocolVersions).toEqual([
       'bayn.jev.protocol.v50',
