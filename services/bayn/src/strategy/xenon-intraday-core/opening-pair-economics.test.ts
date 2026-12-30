@@ -278,11 +278,11 @@ describe('opening F1 pair invariants', () => {
     }
   })
 
-  test('observed F1 preserves shipped mega score (-dm * ob) and does not suppress small valid opening moves', () => {
+  test('observed F1 ranks megas by covariance/risk minus spread cost and does not suppress small valid opening moves', () => {
     const [megaA, megaB] = megacaps as [string, string]
     for (const direction of [1, -1] as const) {
       // Both megas are inside shipped 1.5bp half-spread cap (2.8bp vs 0.4bp full spread).
-      // Shipped score picks megaA (-dm * ob = 10 > 9) without ad hoc spread-cost subtraction.
+      // With identical synthetic history, holdVolReductionBps ties so lower executable spread picks megaB.
       // Mean opening move across 17 symbols: (15 * 4 - 10 - 9) / 17 = 2.41bp >= 2.0bp openMinBps.
       const orders = runObservedF1({
         direction,
@@ -304,7 +304,7 @@ describe('opening F1 pair invariants', () => {
         ),
       })
       const hedge = orders.find((order) => order.action === 'ENTER' && order.tag === 'F1_MEGA_HEDGE')
-      expect(hedge?.action === 'ENTER' ? hedge.symbol : null).toBe(megaA)
+      expect(hedge?.action === 'ENTER' ? hedge.symbol : null).toBe(megaB)
       expect(orders.some((order) => order.action === 'ENTER' && order.tag !== 'F1_MEGA_HEDGE')).toBe(true)
     }
   })

@@ -1698,7 +1698,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       xenonEntryOrdersWithFeatures(owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
     )
     expect(contexts.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual([
-      'F1_MEGA_HEDGE:META',
+      'F1_MEGA_HEDGE:AMZN',
       'F1_DIR_SEMI:AMD',
       'F1_DIR_SEMI:MU',
       'F1_DIR_ETF:IWM',
@@ -1723,7 +1723,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     }
 
     const batch = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
-    expect(batch.requestedSymbols.toSorted()).toEqual(['AMD', 'IWM', 'META', 'MU'])
+    expect(batch.requestedSymbols.toSorted()).toEqual(['AMD', 'AMZN', 'IWM', 'MU'])
     expect(
       Result.isSuccess(
         reproduceJevTradingSignalBatchEvidence(observation.payload, batch.plan, { featureFlags: OBSERVED_ON_FLAGS }),
@@ -1771,7 +1771,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     expect(syms).not.toContain('AAPL')
     expect(syms).not.toContain('QQQ')
     expect(syms).not.toContain('AVGO')
-    expect(syms).toContain('META')
+    expect(syms).toContain('AMZN')
     expect(syms).toContain('IWM')
     for (const ctx of contexts) {
       expect(ctx.observedRanking).toBe(true)
