@@ -58,6 +58,7 @@ const fixture = () => {
       close: 345.25,
       range_bps: 154,
       volume: 345000,
+      opening_dollar_volume_2m: 1_250_000,
       first_bar_ts: openSec,
       last_bar_ts: closeSec - 60,
       bar_count,
@@ -94,7 +95,12 @@ test('Xenon uses the last ten regular sessions, including early closes, and reus
   expect(first).toBe(second)
   expect(first.map((row) => String(row.sessionDate))).toEqual(dates.slice(-10))
   expect(Object.keys(first[0]?.symbols ?? {})).toHaveLength(17)
-  expect(first[0]?.symbols['NVDA']).toEqual({ close: 345.25, rangeBps: 154, volume: 345000 })
+  expect(first[0]?.symbols['NVDA']).toEqual({
+    close: 345.25,
+    rangeBps: 154,
+    volume: 345000,
+    openingDollarVolume2m: 1_250_000,
+  })
   expect(first.at(-1)?.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
   expect(f.windows[0]?.[1]).toBe(Date.parse('2026-11-27T14:30:00Z') / 1000)
   expect(f.windows[1]?.[1]).toBe(Date.parse('2026-11-27T18:00:00Z') / 1000)

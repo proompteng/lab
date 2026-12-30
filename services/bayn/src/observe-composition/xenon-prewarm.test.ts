@@ -105,6 +105,7 @@ const makeSqlFixture = (options?: {
         close: 200.5,
         range_bps: 120,
         volume: 500_000,
+        opening_dollar_volume_2m: 800_000,
         first_bar_ts: openSec,
         last_bar_ts: closeSec - 60,
         bar_count: 390,

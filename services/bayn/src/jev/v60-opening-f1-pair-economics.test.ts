@@ -250,6 +250,7 @@ const makeOpeningFixture = (options?: {
     symbols: perSymbol(() => ({
       close: 100 + direction * i,
       volume: 100_000,
+      openingDollarVolume2m: 1_000_000,
       rangeBps: 180,
       ...(i === 9
         ? {

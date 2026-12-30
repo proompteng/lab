@@ -150,6 +150,7 @@ export interface XenonSessionEndInput {
   readonly closes: readonly (number | null)[]
   readonly rangeBps: readonly (number | null)[]
   readonly volumes: readonly (number | null)[]
+  readonly openingDollarVolumes2m?: readonly (number | null)[]
 }
 
 export interface XenonBarInput {
@@ -164,6 +165,7 @@ export interface XenonBarInput {
   readonly positions: readonly XenonOpenPosition[]
   readonly o0?: readonly (number | null)[]
   readonly c0?: readonly (number | null)[]
+  readonly v0?: readonly (number | null)[]
   readonly cm?: readonly (number | null)[]
   readonly vm?: readonly (number | null)[]
   readonly c150?: readonly (number | null)[]
@@ -177,6 +179,7 @@ export interface XenonHistorySnapshot {
   readonly histCloses: readonly (readonly number[])[]
   readonly histRanges: readonly (readonly number[])[]
   readonly histDvols: readonly (readonly number[])[]
+  readonly histOpeningDvols?: readonly (readonly number[])[]
   readonly lastSymbols: readonly string[] | null
 }
 
@@ -484,6 +487,7 @@ export class XenonIntradayCorePlanner {
   private histCloses: number[][] = []
   private histRanges: number[][] = []
   private histDvols: number[][] = []
+  private histOpeningDvols: number[][] = []
   private lastSymbols: string[] | null = null
   private symbols: readonly XenonSymbolMeta[] = []
   private inputSymbolCount = 0
@@ -514,6 +518,7 @@ export class XenonIntradayCorePlanner {
       histCloses: this.histCloses.map((row) => [...row]),
       histRanges: this.histRanges.map((row) => [...row]),
       histDvols: this.histDvols.map((row) => [...row]),
+      ...(this.histOpeningDvols.length > 0 ? { histOpeningDvols: this.histOpeningDvols.map((row) => [...row]) } : {}),
       lastSymbols: this.lastSymbols === null ? null : [...this.lastSymbols],
     }
   }
@@ -522,6 +527,8 @@ export class XenonIntradayCorePlanner {
     this.histCloses = snapshot.histCloses.map((row) => [...row])
     this.histRanges = snapshot.histRanges.map((row) => [...row])
     this.histDvols = snapshot.histDvols.map((row) => [...row])
+    this.histOpeningDvols =
+      snapshot.histOpeningDvols === undefined ? [] : snapshot.histOpeningDvols.map((row) => [...row])
     this.lastSymbols = snapshot.lastSymbols === null ? null : [...snapshot.lastSymbols]
   }
 
@@ -620,6 +627,7 @@ export class XenonIntradayCorePlanner {
       this.histCloses = []
       this.histRanges = []
       this.histDvols = []
+      this.histOpeningDvols = []
     }
     this.lastSymbols = names
     this.symbols = filteredSymbols
@@ -655,6 +663,11 @@ export class XenonIntradayCorePlanner {
       })
       this.histDvols.push(dv)
       if (this.histDvols.length > this.policy.lookbackSessions) this.histDvols.shift()
+    }
+    if (summary.openingDollarVolumes2m !== undefined) {
+      const openingDv = this.projectNum(summary.openingDollarVolumes2m)
+      this.histOpeningDvols.push(openingDv)
+      if (this.histOpeningDvols.length > this.policy.lookbackSessions) this.histOpeningDvols.shift()
     }
   }
 
@@ -721,6 +734,24 @@ export class XenonIntradayCorePlanner {
       }
     }
     return Array.from({ length: nSym }, (): number => 0.0)
+  }
+
+  private openingDvol10(nSym: number): number[] {
+    const out = Array.from({ length: nSym }, (): number => Number.NaN)
+    const tail = this.histOpeningDvols.slice(-this.policy.dvolLookbackSessions)
+    if (tail.length === 0 || tail.some((row) => row.length !== nSym)) return out
+    const minSamples = Math.ceil(this.policy.dvolLookbackSessions / 2)
+    for (let si = 0; si < nSym; si++) {
+      const pos: number[] = []
+      for (const row of tail) {
+        const v = row[si]
+        if (v !== undefined && Number.isFinite(v) && v > 0.0) pos.push(v)
+      }
+      if (pos.length < minSamples) continue
+      const med = medianFinite(pos)
+      if (Number.isFinite(med) && med > 0.0) out[si] = med
+    }
+    return out
   }
 
   private volScale(atr: readonly number[]): number {
@@ -854,8 +885,20 @@ export class XenonIntradayCorePlanner {
     obsQuotes?: readonly (XenonObservedQuote | null)[],
     side: 1 | -1 = 1,
     pinnedSymbols?: ReadonlySet<string>,
+    obBps?: readonly number[],
+    okOpen?: readonly boolean[],
+    openDvUsd?: readonly number[],
+    openingDvol10?: readonly number[],
   ): { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] {
-    const cands: { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] = []
+    const cands: {
+      readonly si: number
+      readonly sym: string
+      readonly score: number
+      readonly netDirRetBps: number
+      readonly halfSpreadBps: number
+      readonly sideTobUsd: number
+      readonly px: number
+    }[] = []
     for (let si = 0; si < this.symbols.length; si++) {
       const meta = this.symbols[si]
       if (meta === undefined || meta.cluster !== 'SEMICONDUCTORS' || meta.candidateSymbol === false) continue
@@ -866,27 +909,69 @@ export class XenonIntradayCorePlanner {
       if (obsQuotes !== undefined) {
         const isPinned = pinnedSymbols?.has(meta.symbol) === true
         const liq = observedSideLiquidity(obsQuotes[si], side)
+        if (isPinned) {
+          cands.push({
+            si,
+            sym: meta.symbol,
+            score: Number.POSITIVE_INFINITY,
+            netDirRetBps: Number.POSITIVE_INFINITY,
+            halfSpreadBps: liq?.halfSpreadBps ?? 0,
+            sideTobUsd: liq?.sideTobUsd ?? Number.POSITIVE_INFINITY,
+            px,
+          })
+          continue
+        }
         if (
-          !isPinned &&
-          (liq === null ||
-            liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps ||
-            liq.sideTobUsd < this.policy.minTobUsd)
+          liq === null ||
+          liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps ||
+          liq.sideTobUsd < this.policy.minTobUsd
         ) {
           continue
         }
-        const score =
-          liq !== null
-            ? liq.sideTobUsd / (Math.max(liq.halfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
-            : Number.POSITIVE_INFINITY
-        cands.push({ si, sym: meta.symbol, score, px })
+        if (okOpen?.[si] !== true) continue
+        const ob = obBps?.[si]
+        if (ob === undefined || !Number.isFinite(ob)) continue
+        const netDirRetBps = side * ob - 2 * liq.halfSpreadBps
+        if (!Number.isFinite(netDirRetBps) || netDirRetBps <= 0) continue
+        const openDv = openDvUsd?.[si]
+        const baseOpenDv = openingDvol10?.[si]
+        if (openDv === undefined || !Number.isFinite(openDv) || openDv <= 0) continue
+        if (baseOpenDv === undefined || !Number.isFinite(baseOpenDv) || baseOpenDv <= 0) continue
+        const openingRvol = openDv / baseOpenDv
+        if (!Number.isFinite(openingRvol) || openingRvol <= 0) continue
+        cands.push({
+          si,
+          sym: meta.symbol,
+          score: openingRvol,
+          netDirRetBps,
+          halfSpreadBps: liq.halfSpreadBps,
+          sideTobUsd: liq.sideTobUsd,
+          px,
+        })
         continue
       }
       if (meta.baseHalfSpreadBps <= this.policy.maxSemiHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
         const score = meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
-        cands.push({ si, sym: meta.symbol, score, px })
+        cands.push({
+          si,
+          sym: meta.symbol,
+          score,
+          netDirRetBps: 0,
+          halfSpreadBps: meta.baseHalfSpreadBps,
+          sideTobUsd: meta.tobUsd,
+          px,
+        })
       }
     }
-    cands.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.si - b.si))
+    cands.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score
+      if (obsQuotes !== undefined) {
+        if (b.netDirRetBps !== a.netDirRetBps) return b.netDirRetBps - a.netDirRetBps
+        if (a.halfSpreadBps !== b.halfSpreadBps) return a.halfSpreadBps - b.halfSpreadBps
+        if (b.sideTobUsd !== a.sideTobUsd) return b.sideTobUsd - a.sideTobUsd
+      }
+      return a.si - b.si
+    })
     return cands
   }
 
@@ -1117,7 +1202,49 @@ export class XenonIntradayCorePlanner {
             ? input.eligibleCandidate
             : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
         const dirSideEligible = obsQuotes !== undefined && !hasHedge ? () => false : sideEligible
-        const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols)
+        let openDvUsd: number[] | undefined
+        let openingDv10: number[] | undefined
+        if (obsQuotes !== undefined) {
+          const c0 = this.projectNum(input.c0)
+          const v0 = this.projectNum(input.v0)
+          openDvUsd = Array.from({ length: nSym }, (_, si): number => {
+            const c0i = c0[si]
+            const v0i = v0[si]
+            const cmi = cm[si]
+            const vmi = vm[si]
+            if (
+              okOpen[si] !== true ||
+              c0i === undefined ||
+              !Number.isFinite(c0i) ||
+              c0i <= 0.0 ||
+              v0i === undefined ||
+              !Number.isFinite(v0i) ||
+              v0i < 0.0 ||
+              cmi === undefined ||
+              !Number.isFinite(cmi) ||
+              cmi <= 0.0 ||
+              vmi === undefined ||
+              !Number.isFinite(vmi) ||
+              vmi < 0.0
+            ) {
+              return Number.NaN
+            }
+            return v0i * c0i + vmi * cmi
+          })
+          openingDv10 = this.openingDvol10(nSym)
+        }
+        const rankedSemisRaw = this.rankSemis(
+          cm,
+          valM,
+          atr,
+          obsQuotes,
+          dm,
+          dirPinnedSymbols,
+          obBps,
+          okOpen,
+          openDvUsd,
+          openingDv10,
+        )
         const rankedSemis =
           obsQuotes !== undefined
             ? rankedSemisRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))

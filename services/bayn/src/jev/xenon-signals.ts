@@ -631,25 +631,29 @@ export const evaluateXenonPlanWithFullBasket = (
   const histCloses: number[][] = []
   const histRanges: number[][] = []
   const histDvols: number[][] = []
+  const histOpeningDvols: number[][] = []
   for (const day of xenonHistory) {
     if (day.sessionDate >= sessionDate) return invalid('Xenon history includes an incomplete session')
     const closes: number[] = []
     const ranges: number[] = []
     const dollarVolumes: number[] = []
+    const openingDollarVolumes: number[] = []
     for (const { symbol } of symbols) {
       const stats = day.symbols[symbol]
       if (stats === undefined) return invalid(`Missing Xenon history for ${symbol}`)
       closes.push(stats.close)
       ranges.push(stats.rangeBps)
       dollarVolumes.push(stats.volume * stats.close)
+      openingDollarVolumes.push(stats.openingDollarVolume2m ?? Number.NaN)
     }
     histCloses.push(closes)
     histRanges.push(ranges)
     histDvols.push(dollarVolumes)
+    histOpeningDvols.push(openingDollarVolumes)
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
   const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
-  planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
+  planner.importHistory({ histCloses, histRanges, histDvols, histOpeningDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,
     equityUsd,
@@ -830,6 +834,7 @@ export const evaluateXenonPlanWithFullBasket = (
     const opening = {
       o0: rows.map((row) => row.get(0)?.open ?? null),
       c0: closes(0),
+      v0: rows.map((row) => row.get(0)?.volume ?? null),
       val0: valid(0),
     }
     planner.onBar(0, { ...opening, totalMinutes, positions: [] })

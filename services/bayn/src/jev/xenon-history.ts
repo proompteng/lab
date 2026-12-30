@@ -32,6 +32,7 @@ const session = Schema.Struct({
       close: Schema.Finite.check(Schema.isGreaterThan(0)),
       rangeBps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
       volume: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+      openingDollarVolume2m: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
       closingBars: Schema.optionalKey(ClosingBarsSchema),
     }),
   ),

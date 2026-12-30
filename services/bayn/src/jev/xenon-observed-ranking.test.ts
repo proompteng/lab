@@ -252,7 +252,12 @@ const makeObservation = (options: {
       symbols: Object.fromEntries(
         v52CandidateSymbols.map((symbol) => [
           symbol,
-          { close: trending ? 91 + index : 100, rangeBps: 200, volume: symbol === 'QQQ' ? 20_000 : 10_000 },
+          {
+            close: trending ? 91 + index : 100,
+            rangeBps: 200,
+            volume: symbol === 'QQQ' ? 20_000 : 10_000,
+            openingDollarVolume2m: 100_000,
+          },
         ]),
       ),
     })),
@@ -1671,7 +1676,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
           high: Math.max(100, close) + 0.05,
           low: Math.min(100, close) - 0.05,
           close,
-          volume: 2_000,
+          volume: bar.symbol === 'AMD' ? 6_000 : bar.symbol === 'MU' ? 5_000 : 2_000,
           vwap: close,
         }
       },
@@ -1744,6 +1749,32 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       'F1_DIR_SEMI:INTC',
       'F1_DIR_ETF:QQQ',
     ])
+
+    // Missing openingDollarVolume2m in xenonHistory fails closed on F1_DIR_SEMI without frozen fallback.
+    const noOpenDvObs = makeObservation({
+      minute: 1,
+      protocol: candidateJevProtocolV60Document,
+      trending: true,
+      barOverrides: v52CandidateSymbols.map((symbol) => ({
+        symbol,
+        minute: 1,
+        close: symbol === 'AAPL' ? 99.8 : symbol === 'META' ? 99.9 : 100.2,
+      })),
+    })
+    const strippedHistory = {
+      ...noOpenDvObs,
+      xenonHistory: noOpenDvObs.xenonHistory.map((day) => ({
+        ...day,
+        symbols: Object.fromEntries(
+          Object.entries(day.symbols).map(([symbol, { openingDollarVolume2m: _omit, ...rest }]) => [symbol, rest]),
+        ),
+      })),
+    }
+    const failClosed = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(strippedHistory, { featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(failClosed.some((c) => c.order.tag === 'F1_DIR_SEMI')).toBe(false)
+    expect(failClosed.some((c) => c.order.tag === 'F1_DIR_ETF')).toBe(true)
   })
 
   test('opening rejects missing, stale, future, crossed, and excluded quotes without frozen fallback', () => {

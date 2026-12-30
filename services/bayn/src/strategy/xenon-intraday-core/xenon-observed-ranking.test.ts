@@ -1053,14 +1053,19 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(clusterExhausted.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
   })
 
-  const makeOpeningPlanner = (trending: boolean) => {
+  const makeOpeningPlanner = (
+    trending: boolean | 1 | -1,
+    histOpeningDvolsOverride?: readonly (readonly number[])[],
+  ) => {
+    const dir = trending === false ? 0 : trending === -1 ? -1 : 1
     const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
     planner.importHistory({
-      histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (trending ? 91 + d : 100))),
+      histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (dir === 0 ? 100 : 100 + dir * d))),
       histRanges: Array.from({ length: 10 }, () => symbols.map(() => 200)),
       histDvols: Array.from({ length: 10 }, () =>
         symbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
       ),
+      histOpeningDvols: histOpeningDvolsOverride ?? Array.from({ length: 10 }, () => symbols.map(() => 100_000)),
       lastSymbols: v52CandidateSymbols,
     })
     planner.onSessionStart({
@@ -1090,7 +1095,8 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const o0 = symbols.map(() => 100)
     const c0 = symbols.map(() => 100.1)
     const cm = symbols.map((s) => (s.symbol === 'AAPL' ? 99.8 : s.symbol === 'META' ? 99.9 : 100.2))
-    const vm = symbols.map(() => 1_000)
+    const v0 = symbols.map(() => 1_000)
+    const vm = symbols.map((s) => (s.symbol === 'AMD' ? 4_000 : s.symbol === 'MU' ? 3_000 : 1_000))
     const val = symbols.map(() => true)
 
     const runF1 = (quotes: readonly (XenonObservedQuote | null)[]) => {
@@ -1101,6 +1107,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         positions: [],
         o0,
         c0,
+        v0,
         cm,
         vm,
         val0: val,
@@ -1151,6 +1158,137 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       ),
     )
     expect(noMegaQuotes.some((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')).toBe(false)
+  })
+
+  test('F1 observed rankSemis prefers opening RVOL on proposed side for LONG and SHORT and fails closed on missing history or spread-unprofitable moves', () => {
+    const val = symbols.map(() => true)
+    const runSide = (input: {
+      readonly dir: 1 | -1
+      readonly cmOverrides?: Readonly<Record<string, number>>
+      readonly v0Overrides?: Readonly<Record<string, number>>
+      readonly vmOverrides?: Readonly<Record<string, number>>
+      readonly quoteOverrides?: Readonly<Record<string, XenonObservedQuote | null>>
+      readonly histOpeningDvols?: readonly (readonly number[])[]
+      readonly pinnedSymbols?: ReadonlySet<string>
+      readonly pinnedSides?: ReadonlyMap<string, 'LONG' | 'SHORT'>
+    }) => {
+      const { dir } = input
+      const o0 = symbols.map(() => 100)
+      const c0 = symbols.map(() => 100 + dir * 0.1)
+      const cm = symbols.map((s) => input.cmOverrides?.[s.symbol] ?? 100 + dir * 0.2)
+      const v0 = symbols.map((s) => input.v0Overrides?.[s.symbol] ?? 500)
+      const vm = symbols.map((s) => input.vmOverrides?.[s.symbol] ?? 500)
+      const quotes = openingQuotes(input.quoteOverrides ?? {}, 1.0, 60_000, 60_000)
+      const planner = makeOpeningPlanner(dir, input.histOpeningDvols)
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      return planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        v0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+        ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
+        ...(input.pinnedSides === undefined ? {} : { pinnedSides: input.pinnedSides }),
+      })
+    }
+
+    for (const dir of [1, -1] as const) {
+      // 1. High opening RVOL beats much deeper displayed liquidity and tighter spread on both LONG and SHORT.
+      //    Default histOpeningDvols = 100_000 USD.
+      //    COHR (RVOL 4.0x), MRVL (RVOL 3.0x) beat NVDA (RVOL 1.0x, 10x deeper quote & tighter 0.4bp spread).
+      const rvolWins = runSide({
+        dir,
+        v0Overrides: { COHR: 2_000, MRVL: 1_500 },
+        vmOverrides: { COHR: 2_000, MRVL: 1_500 },
+        quoteOverrides: {
+          NVDA: makeQuote(100, 0.4, 500_000, 500_000),
+          COHR: makeQuote(100, 2.0, 15_000, 15_000),
+          MRVL: makeQuote(100, 2.0, 15_000, 15_000),
+        },
+      })
+      expect(rvolWins.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)).toEqual([
+        'COHR',
+        'MRVL',
+      ])
+
+      // 2. Opposite-direction move and move not clearing round-trip spread are disqualified even with massive RVOL.
+      //    COHR has opposite move (-dir * 20bp); MRVL has +dir * 2.0bp with 2.0bp full spread (net = 0.0bp <= 0).
+      //    AMD (1.5x RVOL, +dir * 20bp) and MU (1.2x RVOL, +dir * 20bp) qualify.
+      const dirFiltered = runSide({
+        dir,
+        cmOverrides: { COHR: 100 - dir * 0.2, MRVL: 100 + dir * 0.02 },
+        v0Overrides: { COHR: 10_000, MRVL: 10_000, AMD: 750, MU: 600 },
+        vmOverrides: { COHR: 10_000, MRVL: 10_000, AMD: 750, MU: 600 },
+        quoteOverrides: {
+          COHR: makeQuote(100, 1.0, 100_000, 100_000),
+          MRVL: makeQuote(100, 2.0, 100_000, 100_000),
+        },
+      })
+      expect(dirFiltered.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)).toEqual([
+        'AMD',
+        'MU',
+      ])
+
+      // 3. Illiquid high-RVOL semi (spread > 1.25bp half-spread or sideTobUsd < 10_000) stays disqualified.
+      const liqGated = runSide({
+        dir,
+        v0Overrides: { COHR: 10_000, MRVL: 10_000, AMD: 750, MU: 600 },
+        vmOverrides: { COHR: 10_000, MRVL: 10_000, AMD: 750, MU: 600 },
+        quoteOverrides: {
+          COHR: makeQuote(100, 2.6, 100_000, 100_000),
+          MRVL: makeQuote(100, 1.0, dir > 0 ? 50_000 : 5_000, dir > 0 ? 5_000 : 50_000),
+        },
+      })
+      expect(liqGated.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)).toEqual([
+        'AMD',
+        'MU',
+      ])
+
+      // 4. Zero opening volume or < 5 positive sessions in histOpeningDvols fails closed (no frozen/dvol10 fallback).
+      const sparseHist = Array.from({ length: 10 }, (_, d) =>
+        symbols.map((s) => (s.cluster === 'SEMICONDUCTORS' ? (d < 4 ? 100_000 : 0) : 100_000)),
+      )
+      const noSemiHist = runSide({ dir, histOpeningDvols: sparseHist })
+      expect(noSemiHist.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI')).toEqual([])
+      // ETF leg still executes with hedge (no orphan hedge).
+      expect(noSemiHist.some((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_ETF')).toBe(true)
+
+      const zeroOpenVol = runSide({
+        dir,
+        v0Overrides: Object.fromEntries(
+          symbols.filter((s) => s.cluster === 'SEMICONDUCTORS').map((s) => [s.symbol, 0]),
+        ),
+        vmOverrides: Object.fromEntries(
+          symbols.filter((s) => s.cluster === 'SEMICONDUCTORS').map((s) => [s.symbol, 0]),
+        ),
+      })
+      expect(zeroOpenVol.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI')).toEqual([])
+
+      // 5. Same-side held pin survives missing quote, zero opening volume, and opposite move; opposite-side pin excluded.
+      const dirSide = dir > 0 ? 'LONG' : 'SHORT'
+      const hedgeSide = dir > 0 ? 'SHORT' : 'LONG'
+      const pinned = runSide({
+        dir,
+        cmOverrides: { COHR: 100 - dir * 0.5 },
+        v0Overrides: { COHR: 0, AMD: 800, MU: 700 },
+        vmOverrides: { COHR: 0, AMD: 800, MU: 700 },
+        quoteOverrides: { COHR: null },
+        pinnedSymbols: new Set(['COHR', 'AMD']),
+        pinnedSides: new Map([
+          ['COHR', dirSide],
+          ['AMD', hedgeSide],
+        ]),
+      })
+      expect(pinned.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)).toEqual([
+        'COHR',
+        'MU',
+      ])
+    }
   })
 
   test('F3 opening pair uses side-aware observed quotes, admits live COHR, and honors pinnedSides', () => {

@@ -486,6 +486,18 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       : options.mutateShortEligibility !== undefined
         ? options.mutateShortEligibility(baseSession.equityShortEligibility)
         : baseSession.equityShortEligibility
+  const xenonHistory =
+    protocol.schemaVersion === 'bayn.jev.protocol.v60'
+      ? baseSession.xenonHistory.map((day) => ({
+          ...day,
+          symbols: Object.fromEntries(
+            Object.entries(day.symbols).map(([symbol, stats]) => [
+              symbol,
+              { ...stats, openingDollarVolume2m: 1_000_000 },
+            ]),
+          ),
+        }))
+      : baseSession.xenonHistory
   const observation = Result.getOrThrow(
     makeJevObservation({
       cycleId: draft.identity.cycleId,
@@ -493,7 +505,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       portfolio,
       protocol,
       snapshot,
-      xenonHistory: baseSession.xenonHistory,
+      xenonHistory,
       ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
       ...(options.xenonFilledSymbols === undefined || options.xenonFilledSymbols.length === 0
         ? {}

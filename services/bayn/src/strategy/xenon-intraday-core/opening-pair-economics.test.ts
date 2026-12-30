@@ -57,6 +57,7 @@ const makeOpeningPlanner = (
     histDvols: Array.from({ length: 10 }, () =>
       symbols.map((meta) => (meta.cluster === 'BROAD_INDEX' ? 500_000_000 : 100_000_000)),
     ),
+    histOpeningDvols: Array.from({ length: 10 }, () => symbols.map(() => 1_000_000)),
     lastSymbols: v52CandidateSymbols,
   })
   planner.onSessionStart({
@@ -97,6 +98,7 @@ const runObservedF1 = (input: {
     return 100 * (1 + bps / 10_000)
   })
   const c0 = symbols.map((_, i) => 0.5 * (100 + cm[i]!))
+  const v0 = symbols.map(() => 10_000)
   const vm = symbols.map(() => 10_000)
   const val = symbols.map(() => true)
   const quotes = symbols.map((meta) => {
@@ -112,6 +114,7 @@ const runObservedF1 = (input: {
     positions: [],
     o0,
     c0,
+    v0,
     cm,
     vm,
     val0: val,

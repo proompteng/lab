@@ -28,6 +28,7 @@ const rowSchema = Schema.Struct({
   close: PositiveFiniteSchema,
   range_bps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   volume: PositiveFiniteSchema,
+  opening_dollar_volume_2m: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   first_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   last_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   bar_count: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -153,6 +154,10 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                 toFloat64(argMax(bar.4, ts)) AS close,
                 10000 * (toFloat64(max(bar.2)) - toFloat64(min(bar.3))) / toFloat64(argMin(bar.1, ts)) AS range_bps,
                 toFloat64(sum(bar.5)) AS volume,
+                toFloat64(sumIf(
+                  toFloat64(bar.4) * toFloat64(bar.5),
+                  arrayExists(w -> toUnixTimestamp(ts) >= w.1 AND toUnixTimestamp(ts) < w.1 + 120, ${windows})
+                )) AS opening_dollar_volume_2m,
                 toUInt32(toUnixTimestamp(min(ts))) AS first_bar_ts,
                 toUInt32(toUnixTimestamp(max(ts))) AS last_bar_ts,
                 toUInt32(count()) AS bar_count,
@@ -193,6 +198,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   close: row.close,
                   rangeBps: row.range_bps,
                   volume: row.volume,
+                  openingDollarVolume2m: row.opening_dollar_volume_2m,
                   ...(isLatestSession ? { closingBars: row.closing_bars } : {}),
                 }
               }
