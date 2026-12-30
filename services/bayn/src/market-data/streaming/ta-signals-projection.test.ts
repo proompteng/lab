@@ -1118,6 +1118,30 @@ test('replay binds restarted bootstrap startOffset, receipt clocks, partial symb
     restartedSnapshot.manifest,
   )
 
+  // At startup Kafka was caught up at 500. The consumer then advanced to 505 before this decision.
+  const advancedCut = makeRestartedCut(restartedProjection, '500', '500')
+  const advanced = Result.getOrThrow(
+    constructStreamingSnapshot(
+      { ...advancedCut, positions: restartedSnapshot.manifest.streaming.positions },
+      fixture.query,
+    ),
+  )
+  const advancedRows = Result.getOrThrow(persistIntradayRecordRows(advanced))
+  expect(advanced.manifest.streaming.taSignals?.records.map((receipt) => receipt.offset)).toEqual(['502', '503'])
+  expect(Result.getOrThrow(reproduceStrategySnapshot(advanced.manifest, advancedRows)).manifest).toEqual(
+    advanced.manifest,
+  )
+  const beyondPosition = recomputeHashes({
+    ...advanced.manifest,
+    streaming: {
+      ...advanced.manifest.streaming,
+      positions: advanced.manifest.streaming.positions.map((position) =>
+        position.topic === taSignalsTopic ? { ...position, offset: '503' } : position,
+      ),
+    },
+  })
+  expect(Result.isFailure(reproduceStreamingSnapshot(beyondPosition, advancedRows))).toBe(true)
+
   // Restarted empty cut round-trips cleanly.
   const emptyRestartedProjection = {
     ...fixture.cut.projection,

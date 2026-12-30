@@ -137,12 +137,14 @@ const replayStreaming = (
       taBootstrapPartitions !== undefined &&
       evidence.taSignals.records.some((receipt) => {
         const partition = taBootstrapPartitions.get(receipt.partition)
-        if (partition === undefined) return true
-        const offset = BigInt(receipt.offset)
-        return offset < BigInt(partition.startOffset) || offset >= BigInt(partition.endOffset)
+        // Bootstrap end is a catch-up target. constructStreamingSnapshot checks the
+        // exclusive upper bound against the position at this decision.
+        return partition === undefined || BigInt(receipt.offset) < BigInt(partition.startOffset)
       })
     )
-      return yield* Result.fail(fail('Recorded TA signal lies outside the bootstrap partition cut'))
+      return yield* Result.fail(
+        fail('Recorded TA signal precedes its bootstrap start or has no corresponding partition'),
+      )
     const universe: StreamingUniverse = {
       universeId: manifest.universeId,
       universeSymbolHash: manifest.universeSymbolHash,
