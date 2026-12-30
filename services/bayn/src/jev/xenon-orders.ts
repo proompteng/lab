@@ -12,6 +12,7 @@ import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions 
 import { quantityFromNumber, quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
+import { effectiveXenonHoldMinutes } from '../strategy/xenon-intraday-core/policy'
 import {
   type XenonPlannedEnterOrder,
   planXenonProtectiveBracket,
@@ -51,6 +52,7 @@ import {
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 } from './v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
@@ -523,6 +525,7 @@ export const fundXenonEntry = (
     let target: bigint
     let shares: bigint
     let quantityAtoms: bigint
+    let effectiveHoldMinutes = maxHoldMinutes
     let shortLiquidityGateDecision: ShortLiquidityGateDecision | undefined
     let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
     let perOrderMaxShares: bigint | undefined
@@ -579,6 +582,12 @@ export const fundXenonEntry = (
         : regularEquitySessions(snapshot.manifest.calendar).find((day) => day.date === snapshot.manifest.sessionDate)
       const totalMinutes =
         session === undefined ? undefined : (Date.parse(session.closeAt) - Date.parse(session.openAt)) / 60_000
+      if (isV60PaperXenonProtocol(protocol)) {
+        if (totalMinutes === undefined || !Number.isInteger(totalMinutes) || totalMinutes <= 0) return null
+        const v60Hold = effectiveXenonHoldMinutes({ tag: order.tag, effectiveMinute, totalMinutes })
+        if (v60Hold <= 0 || v60Hold > protocol.maximumHoldingMinutes || maxHoldMinutes < v60Hold) return null
+        effectiveHoldMinutes = v60Hold
+      }
       const effectiveOriginatingMinute =
         options?.originatingMinute ?? originatingXenonDecisionMinute(effectiveMinute, 2, protocol, totalMinutes)
       if (
@@ -811,7 +820,7 @@ export const fundXenonEntry = (
       source: { setup: 'XENON_V2D', tag: order.tag, targetBasis: 'PROTECTIVE_BRACKET' },
       sourceStartAt: rangeStartAt,
       sourceEndAt: rangeEndAt,
-      maximumHoldingMinutes: maxHoldMinutes,
+      maximumHoldingMinutes: effectiveHoldMinutes,
       stopPriceMicros: stopPriceMicros.toString(),
       stopLimitPriceMicros: stopLimitPriceMicros.toString(),
       profitLimitPriceMicros: target.toString(),
