@@ -1,8 +1,8 @@
 # Working agreement
 
 Use pstack Poteto Mode for substantive work. Answer simple questions directly.
-Work alone. Never launch subagents or delegate to other models. Do the work
-and any optional review passes sequentially. Label self-review accurately.
+Use native Codex subagents for independent work when permitted.
+Label self-review accurately.
 A required independent review stays pending until an eligible reviewer acts.
 Use pstack's Codex mapping at
 `~/.codex/skills/pstack/skills/poteto-mode/references/codex-tools.md`.

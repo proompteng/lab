@@ -2,6 +2,7 @@
 """Copy the approved personal development environment over an existing SSH connection."""
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -23,6 +24,19 @@ def personal_entry(entry):
     return entry
 
 
+# Only replace the exact single-agent agreement previously appended by seed().
+PREVIOUS_AGREEMENT_SHA256 = "bd7890280f1c89418e94ed46b0f7cd721ad28a52a9e8cb98842b8153c52a061a"
+
+
+def merge_guidance(guidance, agreement):
+    prefix, heading, body = guidance.rpartition("# Working agreement\n")
+    if hashlib.sha256((heading + body).encode()).hexdigest() == PREVIOUS_AGREEMENT_SHA256:
+        guidance = prefix.rstrip()
+    if agreement in guidance:
+        return guidance
+    return f"{guidance}\n\n{agreement}" if guidance else agreement
+
+
 def seed(args):
     source = pathlib.Path(args.source_home).expanduser().resolve()
     destination = "/home/codex"
@@ -41,8 +55,7 @@ def seed(args):
 
     agreement = (pathlib.Path(__file__).parent / "workstation/agreement.md").read_text()
     guidance = (source / ".codex/AGENTS.md").read_text().strip()
-    if agreement.strip() not in guidance:
-        guidance = guidance + "\n\n" + agreement
+    guidance = merge_guidance(guidance, agreement.strip()) + "\n"
     run([*ssh, "umask 077; cat > ~/.codex/AGENTS.md"], input=guidance.encode())
     config_path = source / ".codex/config.toml"
     if config_path.exists():

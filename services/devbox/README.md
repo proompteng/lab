@@ -143,6 +143,8 @@ pstack bundle. Back up any previous bundle outside skill discovery before
 switching versions. New homes use `[agents]` with `enabled = true`.
 On an existing home, check the effective setting with `pstack-doctor` and
 compare personal instructions to [agreement.md](workstation/agreement.md).
+Explicit reseeding replaces the previous unedited single-agent agreement at
+the end of the source instructions. Personal edits remain in place.
 The optional `--online` diagnostic checks GitHub, the Agents Shell deployment
 and the upstream release. Use [Agents Shell trajectories](../../docs/agents/agents-shell-activity.md#inspect-trajectories)
 to investigate production failures.
