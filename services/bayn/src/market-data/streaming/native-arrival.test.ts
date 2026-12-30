@@ -1282,7 +1282,6 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
   const batchBytes: number[] = []
   const firstAppend = await Effect.runPromise(Deferred.make<void>())
   const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
-  const allAppended = await Effect.runPromise(Deferred.make<void>())
   const totalRecords = 600
   const { capture, observedBeforeFirstDurable } = await Effect.runPromise(
     Effect.scoped(
@@ -1311,9 +1310,6 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
                   yield* Deferred.await(releaseFirstAppend)
                 }
                 yield* store.append(batch)
-                if (batch.at(-1)?.header.lastConsumerSequence === totalRecords) {
-                  yield* Deferred.succeed(allAppended, undefined)
-                }
               }),
           },
           { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
@@ -1335,7 +1331,9 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
         }
         expect(capture.status().queuedCompressedBytes).toBe(expectedQueuedBytes)
         yield* Deferred.succeed(releaseFirstAppend, undefined)
-        yield* Deferred.await(allAppended)
+        while (capture.status().status === 'RECORDING' && capture.status().durableConsumerSequence < totalRecords) {
+          yield* Effect.sleep('5 millis')
+        }
         return { capture, observedBeforeFirstDurable: firstDurableSnapshot }
       }),
     ),
@@ -1507,12 +1505,13 @@ test('fail-incomplete drains compressed bursts in bounded <= 4 MiB transactions 
   const { chunks, ends, store } = memoryStore()
   const batchBytes: number[] = []
   const batchSizes: number[] = []
-  // Pre-build 8 high-entropy payloads (~800 KiB raw base64 each -> ~600 KiB gzipped even at level 6).
-  const highEntropyPool = Array.from({ length: 8 }, () => randomBytes(600 * 1024).toString('base64'))
-  const totalRecords = 10 // ~6 MiB total compressed > 4 MiB drainMaxBytes
+  // Pre-build 8 high-entropy payloads (300 KiB raw -> ~956 KiB serialized JSON+base64 -> ~695 KiB gzipped L6).
+  // Total uncompressed staged ceiling is 10 * ~956 KiB (~9.1 MiB << 16 MiB cap), while 9 backlogged chunks
+  // compress to ~6.0 MiB (> 4 MiB failIncompleteDrainMaxBytes), deterministically forcing multiple <= 4 MiB drains.
+  const highEntropyPool = Array.from({ length: 8 }, () => randomBytes(300 * 1024).toString('base64'))
+  const totalRecords = 10
   const firstAppend = await Effect.runPromise(Deferred.make<void>())
   const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
-  const allAppended = await Effect.runPromise(Deferred.make<void>())
   const capture = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -1531,9 +1530,6 @@ test('fail-incomplete drains compressed bursts in bounded <= 4 MiB transactions 
                   yield* Deferred.await(releaseFirstAppend)
                 }
                 yield* store.append(batch)
-                if (batch.at(-1)?.header.lastConsumerSequence === totalRecords) {
-                  yield* Deferred.succeed(allAppended, undefined)
-                }
               }),
           },
           { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
@@ -1548,7 +1544,10 @@ test('fail-incomplete drains compressed bursts in bounded <= 4 MiB transactions 
           yield* Effect.sleep('5 millis')
         }
         yield* Deferred.succeed(releaseFirstAppend, undefined)
-        yield* Deferred.await(allAppended)
+        // Explicit overflow-safe wait: exit immediately if the journal transitions to INCOMPLETE.
+        while (capture.status().status === 'RECORDING' && capture.status().durableConsumerSequence < totalRecords) {
+          yield* Effect.sleep('5 millis')
+        }
         return capture
       }),
     ),
