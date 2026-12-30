@@ -73,7 +73,7 @@ import {
   type KafkaMarketRecord,
   type MarketSources,
 } from './raw-events'
-import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
+import type { IntradaySnapshotFailure, IntradaySnapshotQuery, ObservedPricingQuoteState } from '../intraday/model'
 import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
@@ -393,6 +393,10 @@ export class KafkaMarketProjection extends Context.Service<
   {
     readonly check: Effect.Effect<void, KafkaMarketFailure>
     readonly hasEntryFeature: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, KafkaMarketFailure>
+    readonly inspectPricingQuote?: (
+      query: IntradaySnapshotQuery,
+      sustainedStaleAfterMs: number,
+    ) => Effect.Effect<ObservedPricingQuoteState, KafkaMarketFailure>
     readonly read: (
       query: IntradaySnapshotQuery,
     ) => Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure>

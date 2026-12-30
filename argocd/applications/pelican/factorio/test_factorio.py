@@ -105,7 +105,7 @@ class FactorioTests(unittest.TestCase):
         self.assertTrue(settings["visibility"]["lan"])
         self.assertTrue(settings["auto_pause"])
         self.assertTrue(settings["non_blocking_saving"])
-        self.assertRegex(settings["game_password"], r"^[a-f0-9]{32}$")
+        self.assertEqual(settings["game_password"], "")
 
         mod_list = json.loads((self.root / "mods/mod-list.json").read_text())
         self.assertEqual(
@@ -137,7 +137,7 @@ class FactorioTests(unittest.TestCase):
         third = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True, timeout=15)
         self.assertIn("Factorio 2.1.28 (Space Age) installed.", third.stdout)
         repopulated = json.loads((self.root / "data/server-settings.json").read_text())
-        self.assertRegex(repopulated["game_password"], r"^[a-f0-9]{32}$")
+        self.assertEqual(repopulated["game_password"], "")
 
     def test_start_auto_updates_when_newer_and_falls_back_on_api_error(self):
         script = self._rendered_install().replace("export HOME=/mnt/server", f"export HOME={self.root}")

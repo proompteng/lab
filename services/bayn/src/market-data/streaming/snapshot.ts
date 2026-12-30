@@ -27,14 +27,14 @@ import type {
   IntradaySnapshotManifest,
   IntradaySnapshotQuery,
 } from '../intraday/model'
-import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
+import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
 import { compareRecords, lineageOf, replayedBarRow, verifyIntradaySnapshotQuery } from '../intraday/verification'
 import type { NativeMarketFeature } from '../features/native-feature'
 import type { KafkaProjectionCut } from './kafka'
 import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap'
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
 import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
-import { selectStreamingInputs } from './inputs'
+import { inspectObservedPricingQuote, selectStreamingInputs } from './inputs'
 import {
   buildHftOfiGateCandidate,
   evaluateHftOfiGateFromBuckets,
@@ -306,6 +306,15 @@ export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: Intr
       )
     return { request, sourceBootstrap, sourcePositions }
   })
+
+export const inspectStreamingPricingQuote = (
+  cut: KafkaProjectionCut,
+  query: IntradaySnapshotQuery,
+  sustainedStaleAfterMs: number,
+): ObservedPricingQuoteState =>
+  Result.isFailure(prepareStreamingSnapshotCut(cut, query))
+    ? { _tag: 'LoadSnapshot' }
+    : inspectObservedPricingQuote(cut.projection, query, sustainedStaleAfterMs)
 
 export const constructStreamingSnapshot = (
   cut: KafkaProjectionCut,

@@ -22,6 +22,7 @@ const budgetKey = 'next-poll-not-before-ms'
 const activityEvidenceKey = 'activity-evidence'
 const orderPageHintsKey = 'order-page-hints'
 const pendingProtectionKey = 'pending-protection-release'
+const consecutiveUnavailableKey = 'consecutive-unavailable-polls'
 export const maximumOrderPageHints = 8
 const PendingProtectionReleaseSchema = Schema.Struct({
   cycleId: Sha256Schema,
@@ -31,6 +32,13 @@ const validHints = Schema.is(
   Schema.Array(UtcSourceTimestampSchema).check(Schema.isMinLength(1), Schema.isMaxLength(maximumOrderPageHints)),
 )
 const recoveryDelayMs = 1_000
+export const brokerObservationMaximumRecoveryDelayMs = 8_000
+const maximumTrackedUnavailablePolls = 16
+export const unavailableRecoveryDelayMs = (consecutiveUnavailablePolls: number): number => {
+  if (!Number.isSafeInteger(consecutiveUnavailablePolls) || consecutiveUnavailablePolls <= 1) return recoveryDelayMs
+  const shift = Math.min(consecutiveUnavailablePolls - 1, 10)
+  return Math.min(brokerObservationMaximumRecoveryDelayMs, recoveryDelayMs * 2 ** shift)
+}
 export const coalescingDelayMs = 100
 export const brokerObservationMaximumQuotaWaitRetries = 2
 export const brokerProtectionWaitMaximumAttempts = (operationTimeoutMs: number): number =>
@@ -545,6 +553,7 @@ export const makeBaynBrokerObservations = (
       ctx.clear(activityEvidenceKey)
     }
     if (poll._tag === 'Published') {
+      ctx.clear(consecutiveUnavailableKey)
       ctx.clear(pendingProtectionKey)
       ctx.genericSend({
         service: executionServiceName('controller', config.servicePrefix),
@@ -573,13 +582,23 @@ export const makeBaynBrokerObservations = (
           : Math.max(now, pollObservedAtMs + config.maxAgeMs - config.freshnessLeadMs),
       )
     } else {
+      let delayMs = poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs
+      if (poll._tag === 'Unavailable') {
+        const storedUnavailable = await ctx.get<unknown>(consecutiveUnavailableKey)
+        const previousUnavailable =
+          typeof storedUnavailable === 'number' && Number.isSafeInteger(storedUnavailable) && storedUnavailable > 0
+            ? storedUnavailable
+            : 0
+        const nextUnavailable = Math.min(previousUnavailable + 1, maximumTrackedUnavailablePolls)
+        ctx.set(consecutiveUnavailableKey, nextUnavailable)
+        delayMs = unavailableRecoveryDelayMs(nextUnavailable)
+      } else {
+        ctx.clear(consecutiveUnavailableKey)
+      }
       const dueAt =
         poll._tag === 'QuotaWait' && poll.nextPollNotBeforeMs > now
           ? poll.nextPollNotBeforeMs
-          : Math.max(
-              now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs),
-              poll.nextPollNotBeforeMs,
-            )
+          : Math.max(now + delayMs, poll.nextPollNotBeforeMs)
       await schedule(ctx, 'capture', state, dueAt)
     }
     return state
@@ -829,6 +848,7 @@ export const makeBaynBrokerObservations = (
             ctx.clear(budgetKey)
             ctx.clear(activityEvidenceKey)
             ctx.clear(pendingProtectionKey)
+            ctx.clear(consecutiveUnavailableKey)
             ctx.clear('dirty-requeue')
           } else if (
             current !== null &&

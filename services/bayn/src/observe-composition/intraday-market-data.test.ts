@@ -1,9 +1,15 @@
 import { expect, test } from 'bun:test'
-import { Effect, Deferred, Exit, Fiber, Result, Schema } from 'effect'
+import { Effect, Deferred, Exit, Fiber, Logger, Metric, Result, Schema } from 'effect'
+import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
-import { operationalError } from '../errors'
-import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
+import { operationalError, retryableOperationalError } from '../errors'
+import {
+  IntradayIngestionDelayDirection,
+  IntradaySnapshotFailure,
+  IntradaySnapshotPurpose,
+  type IntradayMarketDataService,
+} from '../market-data/intraday/model'
 import { strictParseOptions } from '../schemas'
 import { ExecutionMarketDataBindingSchema } from '../shadow-decision-contract'
 import { isOwnedExecutionMarketDataBinding } from '../shadow-decision-contract/market-data-binding'
@@ -131,4 +137,92 @@ test('caches owned execution market data binding with exact schema parity and ow
   expect(fromClone).not.toBe(first)
   expect(isOwnedExecutionMarketDataBinding(fromClone)).toBe(false)
   expect(fromClone).toEqual(decoded)
+})
+
+const snapshotStageMetricCounts = (metrics: string) =>
+  metrics
+    .split('\n')
+    .filter(
+      (line) =>
+        line.startsWith('bayn_operation_duration_seconds_count{') &&
+        line.includes('stage="bayn.market-data.snapshot"') &&
+        line.includes('operation="LIQUIDATION"'),
+    )
+
+test('always records snapshot failures as failed rather than pending', async () => {
+  const fixture = streamingFixture()
+  const query = { ...fixture.query, purpose: IntradaySnapshotPurpose.Liquidation }
+  const symbolQuoteNotReady = retryableOperationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Streaming snapshot verification failed',
+    cause: new IntradaySnapshotFailure({
+      reason: 'not-ready',
+      message: 'intraday snapshot lacks a post-range quote for every symbol',
+      facts: { symbol: 'MSFT' },
+    }),
+  })
+  const projectionNotReady = retryableOperationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Streaming snapshot verification failed',
+    cause: new IntradaySnapshotFailure({
+      reason: 'not-ready',
+      message: 'Streaming projection has no complete retained cut for this observation',
+    }),
+  })
+  const rowsFailure = retryableOperationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Streaming snapshot verification failed',
+    cause: new IntradaySnapshotFailure({
+      reason: 'rows',
+      message: 'Streaming partition contains rejected input',
+      facts: { symbol: 'MSFT' },
+    }),
+  })
+  const freshnessFailure = retryableOperationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Streaming snapshot verification failed',
+    cause: new IntradaySnapshotFailure({
+      reason: 'freshness',
+      message: 'intraday evidence does not match its declared feed delay',
+      ingestionDelayDirection: IntradayIngestionDelayDirection.AboveMaximum,
+      facts: { symbol: 'MSFT' },
+    }),
+  })
+  const kafkaFailure = retryableOperationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Kafka market projection is not ready',
+  })
+
+  const timings = new Map<string, ExecutionStageTiming>()
+  const metrics = await Effect.runPromise(
+    Effect.gen(function* () {
+      for (const failure of [symbolQuoteNotReady, projectionNotReady, rowsFailure, freshnessFailure, kafkaFailure]) {
+        const marketData: IntradayMarketDataService = {
+          check: Effect.void,
+          verifyReference: () => Effect.die('Unexpected reference read'),
+          loadSnapshot: () => Effect.fail(failure),
+        }
+        const result = yield* loadIntradaySnapshot(marketData, query).pipe(Effect.result)
+        expect(result).toEqual(Result.fail(failure))
+      }
+      return yield* PrometheusMetrics.format()
+    }).pipe(
+      Effect.provideService(ExecutionStageTimings, timings),
+      Effect.provideService(Metric.MetricRegistry, new Map()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+    count: 5,
+    failures: 5,
+    interruptions: 0,
+  })
+  const counts = snapshotStageMetricCounts(metrics)
+  expect(counts).toHaveLength(1)
+  expect(counts[0]).toMatch(/outcome="failed".*} 5$/)
 })
