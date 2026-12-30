@@ -144,6 +144,10 @@ type EventStreamState = 'connected' | 'connecting' | 'reconnecting'
 type DraftImage = { id: string; name: string; size: number; input: TengriCodexImage | null }
 type ChatDraft = { text: string; images: DraftImage[]; element?: PreviewElement }
 
+function nearConversationEnd(element: HTMLElement) {
+  return element.scrollHeight - element.scrollTop - element.clientHeight < 64
+}
+
 function hasDraft(draft: ChatDraft | undefined): draft is ChatDraft {
   return Boolean(draft?.text || draft?.images.length || draft?.element)
 }
@@ -330,7 +334,7 @@ function AgentChatView({
   const sidebarToggleRef = useRef<HTMLButtonElement | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const conversationRef = useRef<HTMLDivElement | null>(null)
-  const lastScrollTop = useRef(0)
+  const pinnedScrollTop = useRef(0)
   const conversationContentRef = useRef<HTMLDivElement | null>(null)
   const promptRef = useRef<HTMLTextAreaElement | null>(null)
   const appendSuggestion = useCallback(
@@ -939,7 +943,7 @@ function AgentChatView({
       setOlderCursor(thread.olderCursor)
       setOlderState('idle')
       setHistoryFailure(null)
-      lastScrollTop.current = 0
+      pinnedScrollTop.current = 0
       setFollowingConversation(true)
       const sequence = thread.eventSequence
       const restoredById = new Map(restored.historyItems.map((item) => [item.id, item]))
@@ -1032,7 +1036,7 @@ function AgentChatView({
     const conversation = conversationRef.current
     if (conversation && distanceFromBottom.current !== null) {
       conversation.scrollTop = conversation.scrollHeight - distanceFromBottom.current
-      lastScrollTop.current = conversation.scrollTop
+      pinnedScrollTop.current = conversation.scrollTop
       distanceFromBottom.current = null
     }
   }, [historyItems])
@@ -1238,10 +1242,15 @@ function AgentChatView({
     // and pull the reader back to the end of a restored or expanding thread.
     const follow = () => {
       conversation.scrollTop = conversation.scrollHeight
-      lastScrollTop.current = conversation.scrollTop
+      pinnedScrollTop.current = conversation.scrollTop
     }
     follow()
-    const observer = new ResizeObserver(follow)
+    const observer = new ResizeObserver(() => {
+      // Scrolling up and receiving a new message can happen in the same frame,
+      // before React disconnects this observer. Respect the reader's position.
+      if (conversation.scrollTop < pinnedScrollTop.current && !nearConversationEnd(conversation)) return
+      follow()
+    })
     observer.observe(conversation)
     observer.observe(content)
     return () => observer.disconnect()
@@ -2004,7 +2013,7 @@ function AgentChatView({
     restoredHistoryRef.current = new Map()
     restoredItemSequencesRef.current = new Map()
     restoredHistorySequenceRef.current = 0
-    lastScrollTop.current = 0
+    pinnedScrollTop.current = 0
     threadResumeGeneration.current += 1
     setThreadId(nextThreadId)
     activeRunsRecoveryFailure.current = undefined
@@ -2376,13 +2385,15 @@ function AgentChatView({
               onScroll={(event) => {
                 const conversation = event.currentTarget
                 if (threadId && !threadReady) {
-                  lastScrollTop.current = conversation.scrollTop
+                  pinnedScrollTop.current = conversation.scrollTop
                   return
                 }
-                const atBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 64
-                if (atBottom) setFollowingConversation(true)
-                else if (conversation.scrollTop < lastScrollTop.current) setFollowingConversation(false)
-                lastScrollTop.current = conversation.scrollTop
+                if (nearConversationEnd(conversation)) {
+                  pinnedScrollTop.current = conversation.scrollTop
+                  setFollowingConversation(true)
+                } else if (conversation.scrollTop < pinnedScrollTop.current) {
+                  setFollowingConversation(false)
+                }
               }}
             >
               {conversationLoading ? <ConversationSkeleton /> : null}

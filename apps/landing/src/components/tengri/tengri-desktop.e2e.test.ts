@@ -7043,6 +7043,25 @@ test('preserves the reading position while new events arrive and returns to the 
   await expect
     .poll(() => conversation.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight))
     .toBeLessThan(2)
+
+  // Scroll between a streamed DOM update and the browser's resize notification.
+  await conversation.evaluate((element) => {
+    const observer = new MutationObserver(() => {
+      if (!element.textContent?.includes('Another streamed paragraph.')) return
+      observer.disconnect()
+      element.scrollTop = 0
+    })
+    observer.observe(element, { childList: true, characterData: true, subtree: true })
+  })
+  await emitCodexEvent(page, {
+    sequence: 3,
+    itemId: 'answer-new',
+    method: 'item/agentMessage/delta',
+    text: '\n\nAnother streamed paragraph.\n'.repeat(8),
+  })
+  await expect(tengri.getByRole('button', { name: 'Jump to latest' })).toBeVisible()
+  await afterPaint(page)
+  expect(await conversation.evaluate((element) => element.scrollTop)).toBe(0)
 })
 
 test('makes device login readable and copyable at desktop and narrow widths', async ({ page }) => {
