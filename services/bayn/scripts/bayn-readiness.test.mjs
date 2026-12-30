@@ -388,11 +388,16 @@ test('an unavailable or malformed Restate response never falls back to logs or a
   }
 })
 
-test('schedule and strict dispatch use identical gates, with diagnostics isolated from preopen evidence', async () => {
+test('strict dispatch uses identical preopen gates, with diagnostics isolated from replay evidence', async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
   )
-  expect(workflow.on.schedule).toEqual([{ cron: '45 8 * * 1-5', timezone: 'America/New_York' }])
+  expect(workflow['run-name']).toBe("BAYN premarket (${{ inputs.mode || 'preopen' }})")
+  expect(workflow.on.schedule).toBeUndefined()
+  expect(workflow.concurrency).toEqual({
+    group: "bayn-premarket-${{ inputs.mode || 'preopen' }}-${{ github.ref }}",
+    'cancel-in-progress': false,
+  })
   expect(workflow.permissions).toEqual({ contents: 'read' })
   expect(workflow.on.workflow_dispatch.inputs.mode).toMatchObject({
     type: 'choice',
@@ -400,18 +405,26 @@ test('schedule and strict dispatch use identical gates, with diagnostics isolate
     default: 'preopen',
     options: ['preopen', 'diagnostic'],
   })
-  expect(workflow.env.BAYN_PREMARKET_MODE).toBe("${{ github.event_name == 'schedule' && 'preopen' || inputs.mode }}")
+  expect(workflow.env.BAYN_PREMARKET_MODE).toBe('${{ inputs.mode }}')
   expect(workflow.jobs.preflight.if).toBe("github.ref == 'refs/heads/main'")
   expect(workflow.jobs.preflight['timeout-minutes']).toBe(23)
   expect(workflow.jobs.replay['timeout-minutes']).toBe(20)
+  expect(workflow.jobs['diagnostic-replay']['timeout-minutes']).toBe(20)
   for (const job of Object.values(workflow.jobs)) {
     expect(job.permissions).toBeUndefined()
     expect(job.steps.find((step) => step.uses?.startsWith('actions/checkout@')).with['persist-credentials']).toBe(false)
   }
   expect(workflow.jobs.replay.steps[0].with.ref).toBe('${{ needs.preflight.outputs.revision }}')
-  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch' && inputs.mode == 'diagnostic'")
-  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
-  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.provider_transport == 'UNVERIFIED'")
+  expect(workflow.jobs.replay.if).toContain("github.ref == 'refs/heads/main'")
+  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch'")
+  expect(workflow.jobs.replay.if).toContain("inputs.mode == 'preopen'")
+  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.provider_transport == 'PASS'")
+  expect(workflow.jobs['diagnostic-replay'].steps[0].with.ref).toBe('${{ needs.preflight.outputs.revision }}')
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("github.ref == 'refs/heads/main'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("github.event_name == 'workflow_dispatch'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("inputs.mode == 'diagnostic'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("needs.preflight.outputs.provider_transport == 'UNVERIFIED'")
   const verifyRun = workflow.jobs.preflight.steps.find((step) => step.id === 'verify').run
   const match = verifyRun.match(
     /jq -ser --arg mode "\$BAYN_PREMARKET_MODE" --argjson code "\$status" '([\s\S]*?)' "\$RUNNER_TEMP\/status\.json"/,
@@ -490,7 +503,7 @@ test('the actual replay finish step enforces 09:25 New York in winter and summer
     await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
   )
   const replay = workflow.jobs.replay.steps.at(-1).run
-  const gate = replay.slice(replay.indexOf('if [[ "$BAYN_PREMARKET_MODE"'))
+  const gate = replay.slice(replay.indexOf('deadline=$('))
   expect(gate).toContain('TZ=America/New_York date -d "$SESSION 09:25"')
   for (const deadline of ['2026-12-22T14:25:00Z', '2026-07-01T13:25:00Z']) {
     for (const delta of [-1, 0, 1]) {

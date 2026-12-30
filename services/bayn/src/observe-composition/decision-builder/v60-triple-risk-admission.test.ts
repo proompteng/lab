@@ -318,6 +318,11 @@ const makeAdmissionFixture = (
         dailyTradedNotionalMicros: '0',
         dayStartEquityMicros: equityMicros,
         peakEquityMicros: equityMicros,
+        sessionDrawdown: {
+          highWaterEquityMicros: equityMicros,
+          maxDrawdownBpsFloor: 0,
+          priorDenial: false,
+        },
       },
     }
   }
@@ -561,7 +566,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     verifyColdReplay(document, fixture.protocol)
   })
 
-  test('v60 + V8 with Flipt xenonTripleRisk=false and HTTP 500 fail closed to exact v59 1x shares', async () => {
+  test('v60 + V8 always admits normal 210bp sizing regardless of Flipt state while v60 + V7 stays 1x', async () => {
     const v59Fixture = makeAdmissionFixture(candidateJevProtocolV59Document)
     const v59Policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(v59Fixture.accountId, v59Fixture.strategy, BrokerEnvironment.Sandbox),
@@ -582,7 +587,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     )
     expect(v60Policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
 
-    // Flag explicitly false
+    // Retired Flipt triple-risk key is never queried; entitled V60 + V8 gets normal 210bp sizing
     const fliptOff = makeControlledFliptTransport(false)
     const offRun = Result.getOrThrow(
       await runAdmissionPipeline({
@@ -591,21 +596,26 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, fliptOff.transport),
       }),
     )
-    expect(fliptOff.calls).toHaveLength(BAYN_FEATURE_FLAG_CATALOG.length)
-    expect(offRun.compiled.featureFlags?.xenonTripleRisk).toBe(false)
+    expect(fliptOff.calls).toEqual([BAYN_XENON_OBSERVED_RANKING_FLAG_KEY])
+    expect(offRun.compiled.featureFlags?.xenonTripleRisk).toBe(true)
+    expect(offRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
     if (offRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(offRun.document.strategyDecision.featureFlags).toBeUndefined()
+      expect(offRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: true,
+        xenonObservedRanking: false,
+      })
     }
     expect(offRun.document.dispatchable).toBe(true)
     expect(offRun.document.deltaRisk.every((entry) => entry.evaluation.decision.outcome === RiskOutcome.Approved)).toBe(
       true,
     )
     expect(offRun.document.targetPlan.intentTargets[0]!.symbol).toBe(baselineSymbol)
-    expect(plannedShares(offRun.document)).toBe(baselineShares)
+    expect(plannedShares(offRun.document)).toBeGreaterThan(baselineShares)
     verifyColdReplay(offRun.document, v60Fixture.protocol)
 
-    // Transport HTTP 500 -> fail-closed 1x
-    const fliptError = makeControlledFliptTransport(true)
+    // Transport HTTP 500 -> normal 210bp preserved, observed ranking fails closed to false
+    const fliptError = makeControlledFliptTransport(false, true)
     fliptError.setHttpStatus(500)
     const errRun = Result.getOrThrow(
       await runAdmissionPipeline({
@@ -614,13 +624,13 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, fliptError.transport),
       }),
     )
-    expect(fliptError.calls).toHaveLength(BAYN_FEATURE_FLAG_CATALOG.length)
-    expect(errRun.compiled.featureFlags?.xenonTripleRisk).toBe(false)
+    expect(fliptError.calls).toEqual([BAYN_XENON_OBSERVED_RANKING_FLAG_KEY])
+    expect(errRun.compiled.featureFlags).toEqual({ xenonTripleRisk: true, xenonObservedRanking: false })
     expect(errRun.document.dispatchable).toBe(true)
-    expect(plannedShares(errRun.document)).toBe(baselineShares)
+    expect(plannedShares(errRun.document)).toBe(plannedShares(offRun.document))
     verifyColdReplay(errRun.document, v60Fixture.protocol)
 
-    // V60 paired with V7 policy -> admitsTripleRisk clamps to false (1x)
+    // V60 paired with V7 policy -> not entitled, stays 1x
     const v7Policy = Result.getOrThrow(
       makeV7PaperExecutionRiskPolicy(v60Fixture.accountId, v60Fixture.protocol.candidateSymbols),
     )
@@ -639,22 +649,25 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     verifyColdReplay(mismatchRun.document, v60Fixture.protocol)
   })
 
-  test('v60 + V8 with Flipt xenonTripleRisk=true admits real 3x under V8 envelope and rejects tampered cold replay', async () => {
+  test('v60 + V8 admits normal 210bp under V8 envelope and rejects tampered cold replay', async () => {
     const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
     const policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
     )
     expect(policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
 
-    // Full 4-leg basket: 3x clipped proportionally under V8 $278,717 gross/net cap
+    // Reference 1x under V7 policy
+    const v7Policy = Result.getOrThrow(
+      makeV7PaperExecutionRiskPolicy(fixture.accountId, fixture.protocol.candidateSymbols),
+    )
     const offRun = Result.getOrThrow(
       await runAdmissionPipeline({
         fixture,
-        policy,
+        policy: v7Policy,
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false).transport),
       }),
     )
-    const onFlipt = makeControlledFliptTransport(true)
+    const onFlipt = makeControlledFliptTransport(false)
     const onRun = Result.getOrThrow(
       await runAdmissionPipeline({
         fixture,
@@ -713,7 +726,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     const offVetoRun = Result.getOrThrow(
       await runAdmissionPipeline({
         fixture,
-        policy,
+        policy: v7Policy,
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false).transport),
         vetoSymbols: vetoTwo,
       }),
@@ -722,7 +735,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       await runAdmissionPipeline({
         fixture,
         policy,
-        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(true).transport),
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false).transport),
         vetoSymbols: vetoTwo,
       }),
     )
@@ -735,12 +748,12 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     verifyColdReplay(onVetoRun.document, fixture.protocol)
   })
 
-  test('mid-evaluation remote Flipt flip (true->false and false->true) keeps one consistent snapshot with cacheTtlMs=0', async () => {
+  test('mid-evaluation remote Flipt flip keeps normalized 210bp sizing and one observed-ranking snapshot', async () => {
     const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
     const policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
     )
-    const baseline1x = plannedShares(
+    const baseline3x = plannedShares(
       Result.getOrThrow(
         await runAdmissionPipeline({
           fixture,
@@ -749,18 +762,8 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         }),
       ).document,
     )
-    const baseline3x = plannedShares(
-      Result.getOrThrow(
-        await runAdmissionPipeline({
-          fixture,
-          policy,
-          featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(true).transport),
-        }),
-      ).document,
-    )
-    expect(baseline3x).toBeGreaterThan(baseline1x)
 
-    // true -> false mid-evaluation
+    // Flipping retired triple-risk flag mid-evaluation never alters normalized 210bp sizing
     const flipOff = makeControlledFliptTransport(true)
     const trueToFalse = Result.getOrThrow(
       await runAdmissionPipeline({
@@ -778,7 +781,6 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     expect(trueToFalse.document.dispatchable).toBe(true)
     verifyColdReplay(trueToFalse.document, fixture.protocol)
 
-    // false -> true mid-evaluation
     const flipOn = makeControlledFliptTransport(false)
     const falseToTrue = Result.getOrThrow(
       await runAdmissionPipeline({
@@ -791,18 +793,18 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       }),
     )
     expect(flipOn.calls).toHaveLength(BAYN_FEATURE_FLAG_CATALOG.length)
-    expect(falseToTrue.compiled.featureFlags?.xenonTripleRisk).toBe(false)
-    expect(plannedShares(falseToTrue.document)).toBe(baseline1x)
+    expect(falseToTrue.compiled.featureFlags?.xenonTripleRisk).toBe(true)
+    expect(plannedShares(falseToTrue.document)).toBe(baseline3x)
     expect(falseToTrue.document.dispatchable).toBe(true)
     verifyColdReplay(falseToTrue.document, fixture.protocol)
   })
 
-  test('broken BaynFeatureFlagsService.snapshot defect fails closed to 1x instead of crashing', async () => {
+  test('broken BaynFeatureFlagsService.snapshot defect fails observed ranking closed while keeping normal 210bp', async () => {
     const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
     const policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
     )
-    const baseline1x = plannedShares(
+    const baseline3x = plannedShares(
       Result.getOrThrow(
         await runAdmissionPipeline({
           fixture,
@@ -822,36 +824,29 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     })
     expect(Result.isSuccess(result)).toBe(true)
     const run = Result.getOrThrow(result)
-    expect(run.compiled.featureFlags).toEqual(defaultBaynFeatureFlags)
+    expect(run.compiled.featureFlags).toEqual({
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    })
     expect(run.document.dispatchable).toBe(true)
-    expect(plannedShares(run.document)).toBe(baseline1x)
+    expect(plannedShares(run.document)).toBe(baseline3x)
     verifyColdReplay(run.document, fixture.protocol)
   })
 
-  test('retained and restored batches allow a sizing change but reject a different signal plan before pricing', async () => {
+  test('retained and restored batches preserve normalized 210bp sizing and reject a different signal plan before pricing', async () => {
     const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
     const policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
     )
-    const baseline1x = plannedShares(
-      Result.getOrThrow(
-        await runAdmissionPipeline({
-          fixture,
-          policy,
-          featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false).transport),
-        }),
-      ).document,
-    )
-    // Pass 1: admit and complete a batch under xenonTripleRisk=true
     const pass1 = Result.getOrThrow(
       await runAdmissionPipeline({
         fixture,
         policy,
-        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(true).transport),
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false).transport),
       }),
     )
+    const baseline3x = plannedShares(pass1.document)
     expect(pass1.compiled.featureFlags?.xenonTripleRisk).toBe(true)
-    expect(plannedShares(pass1.document)).toBeGreaterThan(baseline1x)
     expect(pass1.storedBatches.size).toBe(1)
     const [savedBatchId, retained] = [...pass1.storedBatches.entries()][0]!
     expect(retained.result).not.toBeNull()
@@ -903,12 +898,16 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       })
     for (const saved of [structuredClone(retained), retained]) {
       const resumed = Result.getOrThrow(await resume(saved, false))
-      expect(resumed.compiled.featureFlags?.xenonTripleRisk).toBe(false)
+      expect(resumed.compiled.featureFlags?.xenonTripleRisk).toBe(true)
       if (resumed.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-        expect(resumed.document.strategyDecision.featureFlags).toBeUndefined()
+        expect(resumed.document.strategyDecision.featureFlags).toEqual({
+          schemaVersion: entryFeatureFlagsVersion,
+          xenonTripleRisk: true,
+          xenonObservedRanking: false,
+        })
       }
       expect(resumed.document.dispatchable).toBe(true)
-      expect(plannedShares(resumed.document)).toBe(baseline1x)
+      expect(plannedShares(resumed.document)).toBe(baseline3x)
       verifyColdReplay(resumed.document, fixture.protocol)
 
       const priorReads = pricingReads
@@ -931,7 +930,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, v59Flipt.transport),
       }),
     )
-    expect(v59Flipt.calls).toHaveLength(2)
+    expect(v59Flipt.calls).toHaveLength(1)
     expect(v59Run.compiled.featureFlags?.xenonObservedRanking).toBe(false)
     if (v59Run.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
       expect(v59Run.document.strategyDecision.featureFlags).toBeUndefined()
@@ -950,12 +949,12 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, v60OnFlipt.transport),
       }),
     )
-    expect(v60OnFlipt.calls).toHaveLength(2)
+    expect(v60OnFlipt.calls).toHaveLength(1)
     expect(v60OnRun.compiled.featureFlags?.xenonObservedRanking).toBe(true)
     if (v60OnRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
       expect(v60OnRun.document.strategyDecision.featureFlags).toEqual({
         schemaVersion: entryFeatureFlagsVersion,
-        xenonTripleRisk: false,
+        xenonTripleRisk: true,
         xenonObservedRanking: true,
       })
     }
@@ -977,7 +976,11 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     )
     expect(errRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
     if (errRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(errRun.document.strategyDecision.featureFlags).toBeUndefined()
+      expect(errRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: true,
+        xenonObservedRanking: false,
+      })
     }
     verifyColdReplay(errRun.document, v60Fixture.protocol)
 
@@ -992,7 +995,11 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     )
     expect(malformedRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
     if (malformedRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(malformedRun.document.strategyDecision.featureFlags).toBeUndefined()
+      expect(malformedRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: true,
+        xenonObservedRanking: false,
+      })
     }
     verifyColdReplay(malformedRun.document, v60Fixture.protocol)
 
@@ -1005,17 +1012,21 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     )
     expect(missingRun.compiled.featureFlags?.xenonObservedRanking).toBe(false)
     if (missingRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(missingRun.document.strategyDecision.featureFlags).toBeUndefined()
+      expect(missingRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: true,
+        xenonObservedRanking: false,
+      })
     }
     verifyColdReplay(missingRun.document, v60Fixture.protocol)
   })
 
-  test('failure fetching xenonObservedRanking cannot authorize xenonTripleRisk 3x on static ranking', async () => {
+  test('failure fetching xenonObservedRanking fails ranking closed while preserving normal 210bp on V60/V8', async () => {
     const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
     const policy = Result.getOrThrow(
       strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
     )
-    const baseline1x = plannedShares(
+    const baseline3x = plannedShares(
       Result.getOrThrow(
         await runAdmissionPipeline({
           fixture,
@@ -1044,7 +1055,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     ]
 
     for (const fault of partialFaults) {
-      const flipt = makeControlledFliptTransport(true, true)
+      const flipt = makeControlledFliptTransport(false, true)
       fault.configure(flipt)
       const run = Result.getOrThrow(
         await runAdmissionPipeline({
@@ -1053,26 +1064,32 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
           featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, flipt.transport),
         }),
       )
-      expect(run.compiled.featureFlags, fault.label).toEqual(defaultBaynFeatureFlags)
-      expect(plannedShares(run.document), fault.label).toBe(baseline1x)
+      expect(run.compiled.featureFlags, fault.label).toEqual({
+        xenonTripleRisk: true,
+        xenonObservedRanking: false,
+      })
+      expect(plannedShares(run.document), fault.label).toBe(baseline3x)
       if (run.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-        expect(run.document.strategyDecision.featureFlags, fault.label).toBeUndefined()
+        expect(run.document.strategyDecision.featureFlags, fault.label).toEqual({
+          schemaVersion: entryFeatureFlagsVersion,
+          xenonTripleRisk: true,
+          xenonObservedRanking: false,
+        })
       }
       verifyColdReplay(run.document, fixture.protocol)
     }
   })
 
-  test('two existing flags drive v60 order-flow end-to-end with V8 risk policy while v59 stays read-only on V7', async () => {
+  test('v60 order-flow runs normal 210bp + observed ranking under V8 while v59 stays read-only on V7', async () => {
     const flowFixture = makeAdmissionFixture(candidateJevProtocolV60OrderFlowDocument)
     const flowPolicy = Result.getOrThrow(
       strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Sandbox),
     )
     expect(flowPolicy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
-    const v7Hash = Result.getOrThrow(
-      canonicalHashV1Result(
-        Result.getOrThrow(makeV7PaperExecutionRiskPolicy(flowFixture.accountId, flowFixture.protocol.candidateSymbols)),
-      ),
+    const v7Policy = Result.getOrThrow(
+      makeV7PaperExecutionRiskPolicy(flowFixture.accountId, flowFixture.protocol.candidateSymbols),
     )
+    const v7Hash = Result.getOrThrow(canonicalHashV1Result(v7Policy))
     expect(
       Result.isFailure(
         strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Sandbox, v7Hash),
@@ -1087,12 +1104,12 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     const offRun = Result.getOrThrow(
       await runAdmissionPipeline({
         fixture: flowFixture,
-        policy: flowPolicy,
+        policy: v7Policy,
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false, false).transport),
       }),
     )
     const baselineShares = plannedShares(offRun.document)
-    const onFlipt = makeControlledFliptTransport(true, true)
+    const onFlipt = makeControlledFliptTransport(false, true)
     const onRun = Result.getOrThrow(
       await runAdmissionPipeline({
         fixture: flowFixture,
@@ -1100,7 +1117,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, onFlipt.transport),
       }),
     )
-    expect(onFlipt.calls).toHaveLength(2)
+    expect(onFlipt.calls).toHaveLength(1)
     expect(onRun.compiled.featureFlags).toEqual({
       xenonTripleRisk: true,
       xenonObservedRanking: true,
@@ -1136,11 +1153,276 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
         featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, v59BothOn.transport),
       }),
     )
-    expect(v59BothOn.calls).toHaveLength(2)
+    expect(v59BothOn.calls).toHaveLength(1)
     expect(v59Run.compiled.featureFlags).toEqual(defaultBaynFeatureFlags)
     if (v59Run.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
       expect(v59Run.document.strategyDecision.featureFlags).toBeUndefined()
     }
     verifyColdReplay(v59Run.document, v59Fixture.protocol)
+  })
+
+  test('never promotes V60 + V8 entries without verified Execution authority and matching account binding', async () => {
+    const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
+    const policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    expect(policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+
+    const validRec = fixture.makeReconciliation(fixture.observedAt)
+    const otherAccountId = '00000000-0000-4000-8000-000000000099'
+    const baseBrokerReads = shortEntryBrokerReads(validRec.brokerState.account, fixture.observedAt)
+    const brokerReadService = {
+      ...baseBrokerReads,
+      marketCalendar: (query: Parameters<BrokerRead['Service']['marketCalendar']>[0]) =>
+        Effect.succeed({
+          value: fixture.calendar,
+          evidence: {
+            requestId: 'cal-fixture-entitlement',
+            status: 200,
+            contentHash: 'f'.repeat(64),
+            observedAt: fixture.observedAt,
+            query,
+          },
+        }),
+    } as unknown as BrokerRead['Service']
+
+    const jevHttpClient = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        if (request.body._tag !== 'Uint8Array') throw new Error('Expected Uint8Array body')
+        const raw =
+          request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(request.body.body) : request.body.body
+        const parsed = JSON.parse(Buffer.from(raw).toString('utf8')) as V59XenonJevRequest
+        yield* TestClock.adjust('10 millis')
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(makeV59Response(parsed)), { status: 200 }),
+        )
+      }),
+    )
+
+    const cases: readonly {
+      readonly label: string
+      readonly requiredAuthority: Authority.Observe | Authority.Execution
+      readonly authorityGenerationHash?: string
+      readonly mutateRec?: (rec: ReconciliationPassResult) => ReconciliationPassResult
+      readonly mutatePortfolioAccountId?: string
+    }[] = [
+      {
+        label: 'OBSERVE requiredAuthority with OBSERVE authority',
+        requiredAuthority: Authority.Observe,
+        mutateRec: (rec) => {
+          if (rec.riskContext.authority === null) throw new Error('expected authority')
+          return {
+            ...rec,
+            riskContext: {
+              ...rec.riskContext,
+              authority: {
+                ...rec.riskContext.authority,
+                maximum: Authority.Observe,
+                effective: Authority.Observe,
+              },
+            },
+          }
+        },
+      },
+      {
+        label: 'OBSERVE requiredAuthority even with Execution authority',
+        requiredAuthority: Authority.Observe,
+      },
+      {
+        label: 'missing reconciliation authority',
+        requiredAuthority: Authority.Execution,
+        mutateRec: (rec) => ({
+          ...rec,
+          riskContext: {
+            ...rec.riskContext,
+            authority: null,
+            authorityObservedAt: null,
+          },
+        }),
+      },
+      {
+        label: 'degraded effective authority',
+        requiredAuthority: Authority.Execution,
+        mutateRec: (rec) => {
+          if (rec.riskContext.authority === null) throw new Error('expected authority')
+          return {
+            ...rec,
+            riskContext: {
+              ...rec.riskContext,
+              authority: {
+                ...rec.riskContext.authority,
+                maximum: Authority.Execution,
+                effective: Authority.Observe,
+              },
+            },
+          }
+        },
+      },
+      {
+        label: 'wrong authorityGenerationHash',
+        requiredAuthority: Authority.Execution,
+        authorityGenerationHash: 'd'.repeat(64),
+      },
+      {
+        label: 'mismatched reconciliation account',
+        requiredAuthority: Authority.Execution,
+        mutateRec: (rec) => ({
+          ...rec,
+          brokerState: {
+            ...rec.brokerState,
+            account: { ...rec.brokerState.account, accountId: otherAccountId },
+          },
+        }),
+      },
+      {
+        label: 'mismatched portfolio account',
+        requiredAuthority: Authority.Execution,
+        mutatePortfolioAccountId: otherAccountId,
+      },
+    ]
+
+    for (const testCase of cases) {
+      const storedBatches = new Map<string, JevBatchEvidence>()
+      const capturedFlags: unknown[] = []
+      const flipt = makeControlledFliptTransport(true, true)
+      const batchStore: JevBatchStore['Service'] = {
+        read: (batchId) => Effect.succeed(storedBatches.get(batchId) ?? null),
+        pending: () => Effect.succeed([]),
+        begin: (batch) =>
+          Effect.gen(function* () {
+            const claimedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+            const dispatches = batch.plan.candidates
+              .filter((candidate) => candidate.status === 'REQUESTED')
+              .map((candidate) => Result.getOrThrow(makeJevDispatch({ request: candidate.request, claimedAt })))
+            const evidence = retainJevBatchPreparation({ plan: batch.plan, result: null }, batch)
+            storedBatches.set(batch.plan.batchId, evidence)
+            return { ...evidence, dispatches, admissionKind: 'ClaimedForLocalEvaluation' as const }
+          }),
+        finish: () => Effect.die('unexpected finish'),
+        complete: (plan, _obs, result) =>
+          Effect.sync(() => {
+            const started = storedBatches.get(plan.batchId)
+            const prepared = started && retainedJevBatchPreparation(started)
+            if (!prepared) throw new Error('Expected the admitted batch')
+            const evidence = retainJevBatchPreparation({ plan, result }, prepared)
+            storedBatches.set(plan.batchId, evidence)
+            return evidence
+          }),
+      }
+      const workStore: JevInferenceWorkStore['Service'] = {
+        pending: () => Effect.succeed([]),
+        settleExpired: () => Effect.succeed({ sealed: 0, failed: 0, remaining: false }),
+        read: () => Effect.succeed(null),
+        claim: () => Effect.die('unexpected claim'),
+        resume: () => Effect.succeed(null),
+      }
+      const layers = Layer.mergeAll(
+        Logger.layer([]),
+        entryInferenceFixtureLayer,
+        BaynFeatureFlagsLive(fliptConfig, flipt.transport),
+        Layer.succeed(BrokerRead, brokerReadService),
+        Layer.succeed(XenonHistorySource, { load: () => Effect.succeed(fixture.xenonHistory) }),
+        Layer.succeed(CandidateObservationStore, {
+          record: () => Effect.void,
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        Layer.succeed(JevEvaluationStore, {
+          read: () => Effect.succeed(null),
+          abandon: () => Effect.die('unused'),
+          recordAll: () => Effect.succeed(new Map()),
+        }),
+        Layer.succeed(JevBatchStore, batchStore),
+        Layer.succeed(JevInferenceWorkStore, workStore),
+        JevClientLive(Redacted.make('test-key-never-logged'), 10_000).pipe(
+          Layer.provide(Layer.succeed(HttpClient.HttpClient, jevHttpClient)),
+        ),
+        Layer.succeed(DecisionConstruction, {
+          observe: constructObserveShadowDecision,
+          execution: constructExecutionDecision,
+        }),
+      )
+      const validInput = {
+        authorityGenerationHash: 'b'.repeat(64),
+        cycle: fixture.cycle,
+        executionModel: fixture.protocol.executionModel,
+        policy,
+        strategy: fixture.strategy,
+        reconcile: Effect.succeed(fixture.makeReconciliation(fixture.observedAt)),
+        reconcileForPricing: () =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust('10 millis')
+            const nowMs = yield* Clock.currentTimeMillis
+            const at = new Date(nowMs).toISOString()
+            return { reconciliation: fixture.makeReconciliation(at), freshUntil: nowMs + 30_000 }
+          }),
+        intradayMarketData: {
+          check: Effect.void,
+          loadSnapshot: (query: IntradaySnapshotQuery) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((nowMs) =>
+                query.purpose === IntradaySnapshotPurpose.EntryPricing
+                  ? fixture.makePricingSnapshot(query.symbols ?? query.universe, new Date(nowMs).toISOString())
+                  : fixture.snapshot,
+              ),
+            ),
+          verifyReference: () => Effect.die('unused'),
+        },
+      }
+      const outcome = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(fixture.observedAtMs)
+          const prep = yield* Effect.fromResult(prepareObserveDecisionReads(validInput))
+          const read = yield* readObserveDecisionFacts(validInput, prep, Authority.Execution)
+          const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(validInput, read.facts))
+          const mutatedRec = testCase.mutateRec
+            ? testCase.mutateRec(read.facts.reconciliation)
+            : read.facts.reconciliation
+          const mutatedFacts = { ...read.facts, reconciliation: mutatedRec }
+          const mutatedPortfolio =
+            testCase.mutatePortfolioAccountId === undefined
+              ? read.portfolio
+              : {
+                  ...read.portfolio,
+                  brokerState: {
+                    ...read.portfolio.brokerState,
+                    account: {
+                      ...read.portfolio.brokerState.account,
+                      accountId: testCase.mutatePortfolioAccountId,
+                    },
+                  },
+                }
+          const compileInput = {
+            ...validInput,
+            ...(testCase.authorityGenerationHash === undefined
+              ? {}
+              : { authorityGenerationHash: testCase.authorityGenerationHash }),
+          }
+          return yield* compileObserveStrategyDecision(
+            compileInput,
+            mutatedFacts,
+            sessionBinding,
+            testCase.requiredAuthority,
+            mutatedPortfolio,
+            (context) => {
+              capturedFlags.push(context.featureFlags)
+              return observeNativeEntry(context)
+            },
+          )
+        }).pipe(Effect.result, Effect.provide(layers), Effect.provide(TestClock.layer())),
+      )
+      expect(capturedFlags, testCase.label).toEqual([defaultBaynFeatureFlags])
+      if (Result.isSuccess(outcome)) {
+        const { compiled } = outcome.success
+        expect(compiled.featureFlags, testCase.label).toEqual(defaultBaynFeatureFlags)
+        if (compiled.decision.schemaVersion === 'bayn.jev-entry-target.v7') {
+          expect(compiled.decision.featureFlags, testCase.label).toBeUndefined()
+        }
+      } else {
+        expect(outcome.failure._tag, testCase.label).toBe(
+          testCase.mutatePortfolioAccountId === undefined ? 'ObserveDecisionCompositionFailure' : 'OperationalError',
+        )
+      }
+    }
   })
 })

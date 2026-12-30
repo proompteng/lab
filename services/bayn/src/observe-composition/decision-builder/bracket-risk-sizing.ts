@@ -4,9 +4,11 @@ import { Result } from 'effect'
 import { OrderSide, OrderType, type NativeProtection } from '../../execution/contracts'
 import { deriveExecutionIntentPricing } from '../../execution/intent-pricing'
 import {
-  priceBracketEntry,
-  heldBracketRisk,
+  evaluateEntryRiskBudget,
+  evaluateSessionDrawdownState,
   jevBracketRiskBudgets,
+  priceBracketEntry,
+  type EntryRiskBudgetEvaluation,
 } from '../../execution/mutation-authority/bracket-risk'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
@@ -16,6 +18,7 @@ import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
 import { reconciliationLastEquityMicros } from '../../reconciliation/broker-reconciler-program'
+import type { Policy } from '../../risk'
 import { desiredQuantityAtoms } from '../../strategy/execution-model/fixed-point'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
 import {
@@ -23,12 +26,15 @@ import {
   protectedEntrySellPriceFloors,
   type ProtectedEntryTarget,
 } from '../../strategy/runtime-decision'
+import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
+import { usdToNotionalMicros } from '../../strategy/xenon-intraday-core/signals'
 
 export interface BracketRiskAllocationInput {
   readonly allocationCapitalMicros: bigint
   readonly equityMicros: bigint
   readonly lastEquityMicros?: string
   readonly protocolSchemaVersion: string
+  readonly riskPolicySchemaVersion?: Policy['schemaVersion']
   readonly maxDailyLossMicros: string
   readonly maxDrawdownMicros: string
   readonly reconciliation: ReconciliationPassResult
@@ -55,12 +61,99 @@ interface SizedLeg {
   readonly limitPriceMicros: string
   readonly protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>
   readonly isBuy: boolean
+  readonly isF3W1a: boolean
   readonly quantityIncrementAtoms: string
 }
 
 /**
+ * Evaluates the single authoritative entry risk budget (open, daily, drawdown, and for V60 PAPER
+ * the 4% session high-water cap) against current reconciled marks and armed protective orders.
+ */
+export const inspectBracketRiskBudget = (
+  input: Pick<
+    BracketRiskAllocationInput,
+    | 'equityMicros'
+    | 'lastEquityMicros'
+    | 'protocolSchemaVersion'
+    | 'riskPolicySchemaVersion'
+    | 'maxDailyLossMicros'
+    | 'maxDrawdownMicros'
+    | 'reconciliation'
+    | 'entryDecision'
+  >,
+): Result.Result<EntryRiskBudgetEvaluation, string> => {
+  const protocol = { schemaVersion: input.protocolSchemaVersion }
+  const isV60 = isJevProtocolV60(protocol)
+  const isV60Paper =
+    isV60 &&
+    (input.riskPolicySchemaVersion === undefined || input.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8')
+  const openOrders = reconciledOpenProtectionOrders(input.reconciliation)
+  if (openOrders === null) {
+    return Result.fail('Held broker orders do not form verified protection groups')
+  }
+  const { account, positions } = input.reconciliation.brokerState
+  const feeAt = isV60 ? account.observedAt : undefined
+  const triple = committedTripleRisk(input.entryDecision)
+  const riskPolicy = portfolioRiskPolicyForProtocol(protocol, triple)
+  const paperLimits = isV60 ? xenonPaperEntryLimits(input.equityMicros, triple) : undefined
+
+  let sessionState
+  if (isV60Paper) {
+    const recorded = input.reconciliation.riskContext.sessionDrawdown
+    if (recorded === undefined) {
+      return Result.fail('Session drawdown risk context is unavailable for V60 PAPER bracket sizing')
+    }
+    const evaluatedSession = evaluateSessionDrawdownState({
+      equityMicros: input.equityMicros.toString(),
+      recorded,
+      hardHaltDrawdownBps: riskPolicy.hardHaltDrawdownBps,
+      symbol: input.entryDecision.selectedSymbols[0] ?? 'ACCOUNT',
+    })
+    if (Result.isFailure(evaluatedSession)) {
+      return Result.fail('Session drawdown risk context is invalid for V60 PAPER bracket sizing')
+    }
+    sessionState = evaluatedSession.success
+  }
+
+  const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
+  const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
+  const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)
+  const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
+  const budgets = jevBracketRiskBudgets({
+    equityMicros: input.equityMicros,
+    maxAggregateOpenRiskBps: riskPolicy.maxAggregateOpenRiskBps,
+    maxDailyLossMicros:
+      paperLimits === undefined
+        ? BigInt(input.maxDailyLossMicros)
+        : cappedMicros(BigInt(input.maxDailyLossMicros), paperLimits.maxDailyLossMicros),
+    dailyAnchorEquityMicros,
+    maxDrawdownMicros:
+      paperLimits === undefined
+        ? BigInt(input.maxDrawdownMicros)
+        : cappedMicros(BigInt(input.maxDrawdownMicros), paperLimits.maxDrawdownMicros),
+    peakEquityMicros: BigInt(input.reconciliation.riskContext.peakEquityMicros),
+    ...(sessionState === undefined ? {} : { sessionHeadroomMicros: sessionState.remainingHeadroomMicros }),
+  })
+  const evaluation = evaluateEntryRiskBudget({
+    positions,
+    openOrders,
+    ...(feeAt === undefined ? {} : { v60FeeAt: feeAt }),
+    budgets,
+    ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
+    ...(paperLimits === undefined ? {} : { maxOrderRiskMicros: paperLimits.maxOrderRiskMicros }),
+  })
+  if (Result.isFailure(evaluation)) {
+    return Result.fail(
+      `Held position protection is unverified or stop limit is breached for ${evaluation.failure.symbol}`,
+    )
+  }
+  return Result.succeed(evaluation.success)
+}
+
+/**
  * Aligns pre-commit Jev v52+ allocation capital with the final broker fence's
- * bracket risk budget (min of open, daily, and drawdown minus held mark-to-stop-limit risk).
+ * authoritative risk budget (min of open, daily, drawdown, and V60 PAPER session high-water
+ * headroom minus held mark-to-stop-limit risk).
  * Leaves allocationCapitalMicros unchanged when the planned basket already fits.
  */
 export const constrainAllocationCapitalByBracketRisk = (
@@ -72,46 +165,23 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (input.allocationCapitalMicros <= 0n || input.entryDecision.selectedSymbols.length === 0) {
     return Result.succeed(input.allocationCapitalMicros)
   }
-  const openOrders = reconciledOpenProtectionOrders(input.reconciliation)
-  if (openOrders === null) {
-    return Result.fail('Held broker orders do not form verified protection groups')
-  }
   const protocol = { schemaVersion: input.protocolSchemaVersion }
-  const { account, positions } = input.reconciliation.brokerState
+  const { account } = input.reconciliation.brokerState
   const feeAt = isJevProtocolV60(protocol) ? account.observedAt : undefined
-  const held = heldBracketRisk(positions, openOrders, feeAt)
-  if (Result.isFailure(held)) {
-    return Result.fail(`Held position protection is unverified or stop limit is breached for ${held.failure.symbol}`)
+  const inspected = inspectBracketRiskBudget(input)
+  if (Result.isFailure(inspected)) return Result.fail(inspected.failure)
+  const budgetEval = inspected.success
+  if (budgetEval.sessionDrawdown?.halted === true) {
+    return Result.fail('Session drawdown halt is active; remaining session risk budget is exhausted')
   }
-  const triple = committedTripleRisk(input.entryDecision)
-  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, triple)
-  const paperLimits = isJevProtocolV60(protocol) ? xenonPaperEntryLimits(input.equityMicros, triple) : undefined
-  const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
-  const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
-  const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)
-  const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
-  const budgets = jevBracketRiskBudgets({
-    equityMicros: input.equityMicros,
-    maxAggregateOpenRiskBps,
-    maxDailyLossMicros:
-      paperLimits === undefined
-        ? BigInt(input.maxDailyLossMicros)
-        : cappedMicros(BigInt(input.maxDailyLossMicros), paperLimits.maxDailyLossMicros),
-    dailyAnchorEquityMicros,
-    maxDrawdownMicros:
-      paperLimits === undefined
-        ? BigInt(input.maxDrawdownMicros)
-        : cappedMicros(BigInt(input.maxDrawdownMicros), paperLimits.maxDrawdownMicros),
-    peakEquityMicros: BigInt(input.reconciliation.riskContext.peakEquityMicros),
-  })
-  const budgetLimit = (['daily', 'drawdown'] as const).reduce(
-    (smallest, key) => (budgets[key] < smallest ? budgets[key] : smallest),
-    budgets.open,
-  )
-  const remainingBudget = budgetLimit - held.success
+  const remainingBudget = budgetEval.remainingAggregateRiskMicros
   if (remainingBudget <= 0n) {
-    return Result.fail('Remaining bracket loss budget is exhausted')
+    return Result.fail(`Remaining ${budgetEval.bindingAggregateBudget} risk budget is exhausted`)
   }
+  const paperLimits = isJevProtocolV60(protocol)
+    ? xenonPaperEntryLimits(input.equityMicros, committedTripleRisk(input.entryDecision))
+    : undefined
+  const maxOrderRiskLimit = budgetEval.maxOrderRiskMicros
 
   const heldSymbols = new Set(
     input.reconciliation.brokerState.positions
@@ -186,6 +256,12 @@ export const constrainAllocationCapitalByBracketRisk = (
       limitPriceMicros,
       protection,
       isBuy,
+      isF3W1a:
+        isJevProtocolV60(protocol) &&
+        typeof plan.levels.source === 'object' &&
+        plan.levels.source !== null &&
+        'tag' in plan.levels.source &&
+        (plan.levels.source.tag === 'F3_W1A_L' || plan.levels.source.tag === 'F3_W1A_S'),
       quantityIncrementAtoms:
         instrumentMarket(symbol) === MarketKind.Equity
           ? quantityScale.toString()
@@ -195,6 +271,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (legs.length === 0) return Result.succeed(input.allocationCapitalMicros)
 
   const minimumBuyNotionalMicros = BigInt(input.precision.minimumBuyNotionalMicros)
+  const f3MinOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
   const maxWeightOption =
     input.maximumSymbolWeight === undefined ? undefined : { maximumWeight: input.maximumSymbolWeight }
 
@@ -239,11 +316,18 @@ export const constrainAllocationCapitalByBracketRisk = (
         const refBuyNotional = (qty * leg.refPriceMicros + quantityScale - 1n) / quantityScale
         if (refBuyNotional < minimumBuyNotionalMicros) meetsMinBuy = false
       }
+      if (leg.isF3W1a && qty > 0n) {
+        const refNotional = (qty * leg.refPriceMicros) / quantityScale
+        const limitNotional = (qty * BigInt(leg.limitPriceMicros)) / quantityScale
+        if (refNotional < f3MinOrderNotionalMicros || limitNotional < f3MinOrderNotionalMicros) {
+          meetsMinBuy = false
+        }
+      }
     }
     const fits =
       totalRisk <= remainingBudget &&
-      (paperLimits === undefined ||
-        (maxOrderRisk <= paperLimits.maxOrderRiskMicros && requiredFunding <= BigInt(account.buyingPowerMicros)))
+      (maxOrderRiskLimit === undefined ||
+        (maxOrderRisk <= maxOrderRiskLimit && requiredFunding <= BigInt(account.buyingPowerMicros)))
     return { totalAtoms, fits, meetsMinBuy, hasMissingLeg }
   }
 
@@ -253,7 +337,9 @@ export const constrainAllocationCapitalByBracketRisk = (
   }
   if (initial.fits) {
     if (paperLimits !== undefined && (!initial.meetsMinBuy || initial.hasMissingLeg)) {
-      return Result.fail('Remaining bracket loss budget cannot fund a minimum whole-share entry')
+      return Result.fail(
+        `Remaining ${budgetEval.bindingOrderBudget} risk budget cannot fund a minimum whole-share entry`,
+      )
     }
     return Result.succeed(input.allocationCapitalMicros)
   }
@@ -271,7 +357,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   }
   const sized = evaluateCapital(low)
   if (low === 0n || sized === null || sized.totalAtoms === 0n || !sized.meetsMinBuy || sized.hasMissingLeg) {
-    return Result.fail('Remaining bracket loss budget cannot fund a minimum whole-share entry')
+    return Result.fail(`Remaining ${budgetEval.bindingOrderBudget} risk budget cannot fund a minimum whole-share entry`)
   }
   return Result.succeed(low)
 }

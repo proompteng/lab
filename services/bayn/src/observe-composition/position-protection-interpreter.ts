@@ -327,6 +327,7 @@ type ExitAdviceCandidate = {
   readonly hold: JevPositionHold
   readonly protectionDecisionInput: Parameters<typeof decidePositionProtection>[0]
   readonly open: readonly Order[]
+  readonly holdDeadlineAt?: string
 }
 
 type CoordinatorAction =
@@ -1485,6 +1486,7 @@ export const advancePositionProtection = (request: {
         continue
       }
       if (action._tag === 'Wait' && management._tag === 'Wait') {
+        const holdDeadlineAt = maximumHoldWakeAt(management.details)
         const exitAdviceCandidate: ExitAdviceCandidate | undefined =
           !request.closeDue &&
           !brokerManagedExits &&
@@ -1506,6 +1508,7 @@ export const advancePositionProtection = (request: {
                 hold: management.details.positionHold,
                 protectionDecisionInput,
                 open,
+                ...(holdDeadlineAt === undefined ? {} : { holdDeadlineAt }),
               }
             : undefined
         pushWait(symbol, management.details, be30Candidate, exitAdviceCandidate)
@@ -1735,14 +1738,12 @@ export const advancePositionProtection = (request: {
           const earliestWakeDetails =
             resolution.earliestWaitWakePayload?._tag === 'Wait' ? resolution.earliestWaitWakePayload.details : undefined
           const mergedDetails = mergeWaitHoldTiming(winner.details, earliestWakeDetails)
-          const nextDeadline = maximumHoldWakeAt(mergedDetails)
-          const beforeMs = Math.min(
+          const cycleBeforeMs = Math.min(
             Date.parse(request.closeExpiresAt),
             Date.parse(request.closeSubmitCutoffAt ?? request.closeExpiresAt),
-            Date.parse(nextDeadline ?? request.closeExpiresAt),
           )
           if (
-            beforeMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS &&
+            cycleBeforeMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             !request.closeDue &&
             isV60PaperXenonProtocol(protocol) &&
@@ -1758,12 +1759,17 @@ export const advancePositionProtection = (request: {
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
             for (const candidate of exitAdviceCandidates) {
+              const candidateBeforeMs = Math.min(
+                cycleBeforeMs,
+                Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
+              )
+              if (candidateBeforeMs - Date.parse(observedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
               const advised = yield* consultJevPositionExit({
                 cycle,
                 hold: candidate.hold,
                 calendar: document.executionSession.calendar,
                 marketData: input.intradayMarketData,
-                beforeMs,
+                beforeMs: candidateBeforeMs,
               })
               if (advised === undefined) continue
               const advisedObservedAt = advised.observedAt

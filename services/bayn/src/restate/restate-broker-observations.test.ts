@@ -10,10 +10,12 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { settleCompletedBrokerObservationPoll } from '../composition/broker-observation-runtime'
 import {
   brokerObservationMaximumQuotaWaitRetries,
+  brokerObservationMaximumRecoveryDelayMs,
   brokerProtectionWaitMaximumAttempts,
   brokerSourceProjectionContract,
   makeBaynBrokerObservations,
   makeBaynBrokerSourceProjector,
+  unavailableRecoveryDelayMs,
   type BrokerObservationPoll,
   type BrokerObservationRuntime,
   type BrokerObservationOwnerStateSchema,
@@ -2397,5 +2399,104 @@ describe('event-driven Restate broker observation owner', () => {
     const failure = await outage.handlers.activate(outage.context, { sourceRevision }).catch((cause: unknown) => cause)
     expect(String(failure)).toContain('database unavailable')
     expect(outage.invalidations()).toBe(0)
+  })
+
+  test('applies bounded exponential backoff on consecutive Unavailable polls and resets on recovery, invalidation, quota wait, or handoff', async () => {
+    expect([0, 1, 2, 3, 4, 5, 16, Number.NaN].map(unavailableRecoveryDelayMs)).toEqual([
+      1_000,
+      1_000,
+      2_000,
+      4_000,
+      8_000,
+      brokerObservationMaximumRecoveryDelayMs,
+      brokerObservationMaximumRecoveryDelayMs,
+      1_000,
+    ])
+
+    let nextPoll: BrokerObservationPoll = { _tag: 'Unavailable', nextPollNotBeforeMs: 0 }
+    const h = harness({
+      runtime: {
+        poll: async () => pollResult(nextPoll),
+      },
+    })
+    const expectedDelays = [1_000, 2_000, 4_000, 8_000, 8_000]
+    let state = await h.handlers.activate(h.context, { sourceRevision })
+    expect(h.timers().at(-1)?.delay?.milliseconds).toBe(expectedDelays[0])
+    for (const expectedDelay of expectedDelays.slice(1)) {
+      h.nextRequest()
+      await h.handlers.capture(h.context, {
+        sourceRevision: state.sourceRevision,
+        epoch: state.epoch,
+        sequence: state.sequence,
+      })
+      expect(h.timers().at(-1)?.delay?.milliseconds).toBe(expectedDelay)
+      state = (await h.handlers.status(h.context, undefined))!
+    }
+
+    // Provider quota deadline strictly dominates the local recovery backoff.
+    nextPoll = { _tag: 'Unavailable', nextPollNotBeforeMs: initialNow + 25_000 }
+    h.nextRequest()
+    await h.handlers.capture(h.context, {
+      sourceRevision: state.sourceRevision,
+      epoch: state.epoch,
+      sequence: state.sequence,
+    })
+    expect(h.timers().at(-1)?.delay?.milliseconds).toBe(25_000)
+    state = (await h.handlers.status(h.context, undefined))!
+
+    // A Published cut resets consecutive outage backoff so the next failure starts at 1s.
+    nextPoll = {
+      _tag: 'Published',
+      snapshotHash: 'e'.repeat(64),
+      observedAt: new Date(initialNow).toISOString(),
+      nextPollNotBeforeMs: 0,
+    }
+    h.nextRequest()
+    await h.handlers.capture(h.context, {
+      sourceRevision: state.sourceRevision,
+      epoch: state.epoch,
+      sequence: state.sequence,
+    })
+    expect(h.durable.has('consecutive-unavailable-polls')).toBe(false)
+
+    // Invalidated, QuotaWait, and revision handoff also clear consecutive outage backoff.
+    for (const resetTag of ['Invalidated', 'QuotaWait'] as const) {
+      nextPoll = { _tag: 'Unavailable', nextPollNotBeforeMs: 0 }
+      h.nextRequest()
+      await h.handlers.activate(h.context, { sourceRevision })
+      state = (await h.handlers.status(h.context, undefined))!
+      expect(h.durable.get('consecutive-unavailable-polls')).toBe(1)
+
+      nextPoll = { _tag: resetTag, nextPollNotBeforeMs: initialNow + 5_000 }
+      h.nextRequest()
+      await h.handlers.capture(h.context, {
+        sourceRevision: state.sourceRevision,
+        epoch: state.epoch,
+        sequence: state.sequence,
+      })
+      expect(h.durable.has('consecutive-unavailable-polls')).toBe(false)
+    }
+
+    nextPoll = { _tag: 'Unavailable', nextPollNotBeforeMs: 0 }
+    h.nextRequest()
+    await h.handlers.activate(h.context, { sourceRevision })
+    h.nextRequest()
+    await h.handlers.capture(h.context, {
+      sourceRevision: (await h.handlers.status(h.context, undefined))!.sourceRevision,
+      epoch: (await h.handlers.status(h.context, undefined))!.epoch,
+      sequence: (await h.handlers.status(h.context, undefined))!.sequence,
+    })
+    expect(h.durable.get('consecutive-unavailable-polls')).toBe(2)
+
+    const replacement = 'f'.repeat(40)
+    const handoff = harness({
+      ownerConfig: { sourceRevision: replacement },
+      state: (await h.handlers.status(h.context, undefined))!,
+      runtime: { poll: async () => pollResult({ _tag: 'Unavailable', nextPollNotBeforeMs: 0 }) },
+    })
+    handoff.durable.set('consecutive-unavailable-polls', 5)
+    await handoff.handlers.activate(handoff.context, { sourceRevision: replacement })
+    expect(handoff.durable.get('consecutive-unavailable-polls')).toBe(1)
+    expect(handoff.timers().at(-1)?.delay?.milliseconds).toBe(1_000)
   })
 })

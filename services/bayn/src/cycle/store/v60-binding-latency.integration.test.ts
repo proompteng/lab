@@ -227,6 +227,11 @@ describePg('V60 binding latency PG 18.6 integration', () => {
             dailyTradedNotionalMicros: '0',
             dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
             peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+            sessionDrawdown: {
+              highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+              maxDrawdownBpsFloor: 0,
+              priorDenial: false,
+            },
           },
         }
       }

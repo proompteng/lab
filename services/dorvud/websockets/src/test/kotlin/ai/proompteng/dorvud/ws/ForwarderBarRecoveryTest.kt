@@ -19,26 +19,143 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.apache.kafka.clients.consumer.CloseOptions
+import org.apache.kafka.clients.consumer.Consumer
+import org.apache.kafka.clients.consumer.ConsumerConfig
+import org.apache.kafka.clients.consumer.ConsumerRecord
+import org.apache.kafka.clients.consumer.ConsumerRecords
+import org.apache.kafka.clients.consumer.OffsetAndTimestamp
 import org.apache.kafka.clients.producer.Callback
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.clients.producer.RecordMetadata
+import org.apache.kafka.common.Node
+import org.apache.kafka.common.PartitionInfo
+import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.config.SaslConfigs
+import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+internal data class RetainedTopicRecord(
+  val partition: Int,
+  val offset: Long,
+  val timestampMs: Long,
+  val key: String?,
+  val value: String?,
+)
+
+internal fun emptyRetainedConsumer(topic: String): Consumer<String, String> =
+  retainedTopicConsumer(topic, partitionCount = 1, records = emptyList())
+
+internal fun retainedTopicConsumer(
+  topic: String,
+  partitionCount: Int,
+  records: List<RetainedTopicRecord>,
+  beginningOffsetsByPartition: Map<Int, Long> = emptyMap(),
+  endOffsetsByPartition: Map<Int, Long> = emptyMap(),
+  batchLimit: Int = Int.MAX_VALUE,
+): Consumer<String, String> {
+  val byPartition =
+    (0 until partitionCount).associate { partition ->
+      TopicPartition(topic, partition) to records.filter { it.partition == partition }.sortedBy { it.offset }
+    }
+  val beginnings =
+    byPartition.mapValues { (tp, rows) ->
+      beginningOffsetsByPartition[tp.partition()] ?: rows.firstOrNull()?.offset ?: 0L
+    }
+  val ends =
+    byPartition.mapValues { (tp, rows) ->
+      endOffsetsByPartition[tp.partition()] ?: rows.lastOrNull()?.let { it.offset + 1L } ?: beginnings.getValue(tp)
+    }
+  var assigned = emptySet<TopicPartition>()
+  val paused = mutableSetOf<TopicPartition>()
+  val positions = beginnings.toMutableMap()
+
+  val consumer = mockk<Consumer<String, String>>()
+  every { consumer.partitionsFor(any<String>(), any<Duration>()) } answers {
+    val requested = firstArg<String>()
+    if (requested == topic) {
+      (0 until partitionCount).map { PartitionInfo(topic, it, null, emptyArray<Node>(), emptyArray<Node>()) }
+    } else {
+      emptyList()
+    }
+  }
+  every { consumer.beginningOffsets(any<Collection<TopicPartition>>(), any<Duration>()) } answers {
+    firstArg<Collection<TopicPartition>>().associateWith { beginnings.getValue(it) }
+  }
+  every { consumer.endOffsets(any<Collection<TopicPartition>>(), any<Duration>()) } answers {
+    firstArg<Collection<TopicPartition>>().associateWith { ends.getValue(it) }
+  }
+  every { consumer.offsetsForTimes(any<Map<TopicPartition, Long>>(), any<Duration>()) } answers {
+    firstArg<Map<TopicPartition, Long>>().mapValues { (tp, sinceMs) ->
+      byPartition[tp]
+        ?.firstOrNull { it.timestampMs >= sinceMs }
+        ?.let { OffsetAndTimestamp(it.offset, it.timestampMs) }
+    }
+  }
+  every { consumer.assign(any<Collection<TopicPartition>>()) } answers {
+    val next = firstArg<Collection<TopicPartition>>().toSet()
+    // Match Kafka 4.1: preserve paused state across unchanged manual assignments.
+    paused.retainAll(next)
+    assigned = next
+  }
+  every { consumer.seek(any<TopicPartition>(), any<Long>()) } answers {
+    positions[firstArg()] = secondArg()
+  }
+  every { consumer.position(any<TopicPartition>(), any<Duration>()) } answers {
+    positions.getValue(firstArg())
+  }
+  every { consumer.pause(any<Collection<TopicPartition>>()) } answers {
+    paused.addAll(firstArg<Collection<TopicPartition>>())
+  }
+  every { consumer.resume(any<Collection<TopicPartition>>()) } answers {
+    paused.removeAll(firstArg<Collection<TopicPartition>>().toSet())
+  }
+  every { consumer.poll(any<Duration>()) } answers {
+    val out = mutableMapOf<TopicPartition, List<ConsumerRecord<String, String>>>()
+    var remaining = batchLimit
+    for (tp in assigned) {
+      if (tp in paused || remaining <= 0) continue
+      val pos = positions.getValue(tp)
+      val end = ends.getValue(tp)
+      val rows = byPartition.getValue(tp).filter { it.offset in pos until end }.take(remaining)
+      if (rows.isNotEmpty()) {
+        out[tp] = rows.map { ConsumerRecord(topic, it.partition, it.offset, it.key, it.value) }
+        positions[tp] = rows.last().offset + 1L
+        remaining -= rows.size
+      } else {
+        positions[tp] = maxOf(pos, end)
+      }
+    }
+    ConsumerRecords(out, emptyMap())
+  }
+  every { consumer.close(any<CloseOptions>()) } returns Unit
+  return consumer
+}
+
 class ForwarderBarRecoveryTest {
+  private val json =
+    Json {
+      encodeDefaults = true
+      ignoreUnknownKeys = true
+    }
+
   private val config =
     ForwarderConfig.fromEnv(
       mapOf(
@@ -54,10 +171,11 @@ class ForwarderBarRecoveryTest {
   private fun response(
     minutes: List<String>,
     pageToken: String? = null,
+    close: Double = 100.5,
   ): String {
     val bars =
       minutes.joinToString(",") { minute ->
-        """{"t":"2026-09-18T$minute:00Z","o":100,"h":101,"l":99,"c":100.5,"v":10,"n":2,"vw":100.2}"""
+        """{"t":"2026-09-18T$minute:00Z","o":100,"h":101,"l":99,"c":$close,"v":10,"n":2,"vw":100.2}"""
       }
     val token = pageToken?.let { "\"$it\"" } ?: "null"
     return """{"bars":{"SPY":[$bars]},"next_page_token":$token}"""
@@ -68,13 +186,70 @@ class ForwarderBarRecoveryTest {
     completion: () -> Exception? = { null },
   ): KafkaProducer<String, String> {
     val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
-    val metadata = mockk<RecordMetadata>()
+    val offsets = AtomicInteger()
     every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
-      records += firstArg<ProducerRecord<String, String>>()
+      val record = firstArg<ProducerRecord<String, String>>()
+      records += record
+      val metadata = RecordMetadata(TopicPartition(record.topic(), 0), offsets.incrementAndGet().toLong(), 0, 0L, 0, 0)
       secondArg<Callback>().onCompletion(metadata, completion())
       CompletableFuture.completedFuture(metadata)
     }
     return producer
+  }
+
+  private fun retainedBarRecord(
+    symbol: String,
+    timestamp: String,
+    ingestTs: Instant,
+    offset: Long,
+    close: Double = 100.5,
+    source: String = "ws",
+  ): RetainedTopicRecord {
+    val eventTs = Instant.parse(timestamp)
+    val bar =
+      AlpacaBar(
+        symbol = symbol,
+        timestamp = timestamp,
+        open = 100.0,
+        high = 101.0,
+        low = 99.0,
+        close = close,
+        volume = 10.0,
+        vwap = 100.2,
+        tradeCount = 2L,
+      )
+    val env =
+      Envelope(
+        ingestTs = ingestTs,
+        eventTs = eventTs,
+        feed = "iex",
+        channel = "bars",
+        symbol = symbol,
+        seq = offset + 1L,
+        payload = bar,
+        provider = "alpaca",
+        marketSession = classifyMarketSession(eventTs).id,
+        delayClass = marketDataDelayClass(EquityFeed.Iex, "bars").id,
+        isFinal = true,
+        source = source,
+        version = 2,
+      )
+    return RetainedTopicRecord(0, offset, ingestTs.toEpochMilli(), symbol, json.encodeToString(env))
+  }
+
+  private fun emptyConsumerFactory(): (ForwarderConfig, String) -> Consumer<String, String> =
+    { cfg, suffix ->
+      emptyRetainedConsumer(if (suffix == "bar-recovery") requireNotNull(cfg.topics.bars1m) else cfg.topics.trades)
+    }
+
+  @Test
+  fun `recovery consumer disables group membership and keeps SASL identity`() {
+    val props = recoveryConsumerProperties(config.kafka, "bar-recovery")
+    assertNull(props.getProperty(ConsumerConfig.GROUP_ID_CONFIG))
+    assertEquals("dorvud-ws-bar-recovery", props.getProperty(ConsumerConfig.CLIENT_ID_CONFIG))
+    assertEquals("read_committed", props.getProperty(ConsumerConfig.ISOLATION_LEVEL_CONFIG))
+    assertEquals("none", props.getProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG))
+    assertEquals(config.kafka.auth.mechanism, props.getProperty(SaslConfigs.SASL_MECHANISM))
   }
 
   @Test
@@ -82,13 +257,21 @@ class ForwarderBarRecoveryTest {
     runBlocking {
       val pending = CompletableDeferred<Callback>()
       val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
-      val metadata = mockk<RecordMetadata>()
+      val metadata = RecordMetadata(TopicPartition("bars", 0), 1L, 0, 0L, 0, 0)
       every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
         pending.complete(secondArg())
         CompletableFuture<RecordMetadata>()
       }
       val client = HttpClient(MockEngine { respond(response(listOf("19:59"))) })
-      val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
       val recovery = launch { app.reconcileBars(producer, SeqTracker(), listOf("SPY")) }
       try {
         val callback = withTimeout(5_000) { pending.await() }
@@ -120,14 +303,22 @@ class ForwarderBarRecoveryTest {
         entered.complete(Unit)
         try {
           Thread.sleep(3000)
-          CompletableFuture.completedFuture(mockk<RecordMetadata>())
+          CompletableFuture.completedFuture(RecordMetadata(TopicPartition("bars", 0), 1L, 0, 0L, 0, 0))
         } catch (error: InterruptedException) {
           interrupted.complete(Unit)
           throw error
         }
       }
       val client = HttpClient(MockEngine { respond(response(listOf("19:59"))) })
-      val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
       val sequence = SeqTracker()
       val caller = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
       val recovery = launch(caller) { app.reconcileBars(blockedProducer, sequence, listOf("SPY")) }
@@ -162,7 +353,15 @@ class ForwarderBarRecoveryTest {
       var failing = true
       val producer = producer(records) { if (failing) IllegalStateException("Kafka send failed") else null }
       val client = HttpClient(MockEngine { respond(response(listOf("19:59"))) })
-      val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
       try {
         assertFailsWith<IllegalStateException> { app.reconcileBars(producer, SeqTracker(), listOf("SPY")) }
         failing = false
@@ -196,7 +395,15 @@ class ForwarderBarRecoveryTest {
           },
         )
       val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
-      val app = ForwarderApp(config, nowMs = { now.toEpochMilli() }, httpClient = client)
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { now.toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
       try {
         app.reconcileBars(producer(records), SeqTracker(), listOf("SPY"))
         assertEquals(listOf("2026-09-18T20:01:00Z", "2026-09-18T20:01:00Z"), ends)
@@ -230,7 +437,15 @@ class ForwarderBarRecoveryTest {
           )
         val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
         val producer = producer(records)
-        val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+        val app =
+          ForwarderApp(
+            config,
+            nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
+            httpClient = client,
+            recoveryConsumerFactory = emptyConsumerFactory(),
+            backfillBatchPacingMs = 0L,
+            retainedReadPacingMs = 0L,
+          )
         try {
           val error = assertFailsWith<Exception> { withTimeout(1_000) { app.reconcileBars(producer, SeqTracker(), listOf("SPY")) } }
           when (failure) {
@@ -246,6 +461,44 @@ class ForwarderBarRecoveryTest {
           app.stop()
           client.close()
         }
+      }
+    }
+
+  @Test
+  fun `seeded startup skips unchanged retained bars and republishes genuine corrections and gaps`() =
+    runBlocking {
+      val now = Instant.parse("2026-09-18T20:01:00Z")
+      val retained =
+        listOf(
+          retainedBarRecord("SPY", "2026-09-18T19:57:00Z", now.minusSeconds(200), offset = 1L, close = 100.5),
+          retainedBarRecord("SPY", "2026-09-18T19:58:00Z", now.minusSeconds(140), offset = 2L, close = 100.1),
+        )
+      val body =
+        """{"bars":{"SPY":[
+          {"t":"2026-09-18T19:57:00Z","o":100,"h":101,"l":99,"c":100.5,"v":10,"n":2,"vw":100.2},
+          {"t":"2026-09-18T19:58:00Z","o":100,"h":101,"l":99,"c":100.75,"v":10,"n":2,"vw":100.2},
+          {"t":"2026-09-18T19:59:00Z","o":100,"h":101,"l":99,"c":100.5,"v":10,"n":2,"vw":100.2}
+        ]},"next_page_token":null}"""
+      val client = HttpClient(MockEngine { respond(body) })
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { now.toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = { _, _ -> retainedTopicConsumer("bars", 1, retained) },
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
+      try {
+        app.reconcileBars(producer(records), SeqTracker(), listOf("SPY"))
+        val emitted = records.map { Json.decodeFromString<Envelope<AlpacaBar>>(it.value()) }
+        assertEquals(listOf("2026-09-18T19:58:00Z", "2026-09-18T19:59:00Z"), emitted.map { it.eventTs.toString() })
+        assertEquals(100.75, emitted.first().payload.close)
+        assertTrue(emitted.all { it.source == "rest" && it.ingestTs == now })
+      } finally {
+        app.stop()
+        client.close()
       }
     }
 
@@ -266,6 +519,10 @@ class ForwarderBarRecoveryTest {
           producerFactory = { producer },
           nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
           httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          startupBackfillGraceMs = 50L,
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
         )
       val job = app.start()
       try {
@@ -305,6 +562,10 @@ class ForwarderBarRecoveryTest {
           producerFactory = { producer },
           nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
           httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          startupBackfillGraceMs = 50L,
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
         )
       val job = app.start()
       try {
@@ -336,25 +597,16 @@ class ForwarderBarRecoveryTest {
           },
         )
       val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
-      val producer = mockk<KafkaProducer<String, String>>()
-      val metadata = mockk<RecordMetadata>()
-      every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
-        records += firstArg<ProducerRecord<String, String>>()
-        secondArg<Callback>().onCompletion(metadata, null)
-        CompletableFuture.completedFuture(metadata)
-      }
-      val config =
-        ForwarderConfig.fromEnv(
-          mapOf(
-            "ALPACA_KEY_ID" to "key",
-            "ALPACA_SECRET_KEY" to "secret",
-            "ALPACA_FEED" to "iex",
-            "SYMBOLS" to "SPY",
-            "ENABLE_BARS_BACKFILL" to "true",
-            "TOPIC_BARS_1M" to "bars",
-          ),
+      val producer = producer(records)
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { now.toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
         )
-      val app = ForwarderApp(config, nowMs = { now.toEpochMilli() }, httpClient = client)
       val sequence = SeqTracker()
       try {
         app.reconcileBars(producer, sequence, listOf("SPY"))
@@ -427,7 +679,8 @@ class ForwarderBarRecoveryTest {
         )
       val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
       val kafkaProducer = producer(records)
-      val app = ForwarderApp(multiConfig, nowMs = { now.toEpochMilli() }, httpClient = client)
+      val app =
+        ForwarderApp(multiConfig, nowMs = { now.toEpochMilli() }, httpClient = client, recoveryConsumerFactory = emptyConsumerFactory())
       val sequence = SeqTracker()
       try {
         app.handleCoreMarketDataMessage(sndkOriginal, kafkaProducer)
@@ -487,7 +740,10 @@ class ForwarderBarRecoveryTest {
       val correctedBody =
         """{"bars":{"SPY":[{"t":"2026-09-18T19:59:00Z","o":100,"h":101,"l":99,"c":100.25,"v":14,"n":3,"vw":100.18}]},"next_page_token":null}"""
       val client = HttpClient(MockEngine { respond(correctedBody) })
-      val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+      val app =
+        ForwarderApp(config, nowMs = {
+          Instant.parse("2026-09-18T20:01:00Z").toEpochMilli()
+        }, httpClient = client, recoveryConsumerFactory = emptyConsumerFactory())
       val sequence = SeqTracker()
       try {
         app.handleCoreMarketDataMessage(original, kafkaProducer)
@@ -522,7 +778,7 @@ class ForwarderBarRecoveryTest {
       val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
       val kafkaProducer = producer(records)
       val now = Instant.parse("2026-09-18T20:01:00Z")
-      val app = ForwarderApp(config, nowMs = { now.toEpochMilli() }, httpClient = client)
+      val app = ForwarderApp(config, nowMs = { now.toEpochMilli() }, httpClient = client, recoveryConsumerFactory = emptyConsumerFactory())
       val recovery = launch { app.reconcileBars(kafkaProducer, SeqTracker(), listOf("SPY")) }
       try {
         withTimeout(5_000) { fetchEntered.await() }
@@ -565,7 +821,10 @@ class ForwarderBarRecoveryTest {
       val kafkaProducer = producer(records)
       repeat(2) {
         val client = HttpClient(MockEngine { respond(body) })
-        val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+        val app =
+          ForwarderApp(config, nowMs = {
+            Instant.parse("2026-09-18T20:01:00Z").toEpochMilli()
+          }, httpClient = client, recoveryConsumerFactory = emptyConsumerFactory())
         try {
           val sequence = SeqTracker()
           app.reconcileBars(kafkaProducer, sequence, listOf("SPY"))

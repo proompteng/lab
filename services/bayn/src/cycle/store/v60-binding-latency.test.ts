@@ -216,6 +216,11 @@ const buildScaledV60Fixture = (minute = 210) => {
         dailyTradedNotionalMicros: '0',
         dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
         peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        sessionDrawdown: {
+          highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+          maxDrawdownBpsFloor: 0,
+          priorDenial: false,
+        },
       },
     }
   }

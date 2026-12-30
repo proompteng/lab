@@ -15,7 +15,10 @@ import {
   type ExecutionSessionBinding,
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
+import { defaultBaynFeatureFlags } from '../../feature-flags/catalog'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
+import { canSelectXenonTripleRisk } from '../../jev/protocol-schema'
+import { type JevProtocolMaterial } from '../../jev/protocol'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
 import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
@@ -53,8 +56,9 @@ import {
   type MarketHours,
 } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
-import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
+import { accountEntryProtectionReasons, BrokerMode, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
+import { reconciliationLastEquityMicros } from '../../reconciliation/broker-reconciler-program'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
 import { protectedEntryExpiresAtMs, protectedEntryShortEligibility } from '../../strategy/runtime-decision'
@@ -286,15 +290,30 @@ export const readObserveDecisionFacts = <R>(
       reconciliation.sessionStoppedSides,
       entryCooldownSessionDate(input.cycle, evaluatedAt),
     )
+    const isV60Paper = isV60PaperXenonProtocol(input.strategy.definition.parameters)
+    const lastEquityMicros = reconciliationLastEquityMicros(reconciliation)
+    const entryRiskBudget =
+      requiredAuthority === Authority.Execution &&
+      isV60Paper &&
+      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+      reconciliation.riskContext.sessionDrawdown !== undefined
+        ? {
+            sessionDrawdown: reconciliation.riskContext.sessionDrawdown,
+            dayStartEquityMicros: reconciliation.riskContext.dayStartEquityMicros,
+            peakEquityMicros: reconciliation.riskContext.peakEquityMicros,
+            maxDailyLossMicros: input.policy.maxDailyLossMicros,
+            maxDrawdownMicros: input.policy.maxDrawdownMicros,
+            ...(lastEquityMicros === undefined ? {} : { lastEquityMicros }),
+          }
+        : undefined
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
         brokerState: reconciliation.brokerState,
-        ...(isV60PaperXenonProtocol(input.strategy.definition.parameters)
-          ? reconciledProtectionActivity(reconciliation)
-          : {}),
+        ...(isV60Paper ? reconciledProtectionActivity(reconciliation) : {}),
         ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
         ...(stoppedSides.length > 0 ? { sessionStoppedSides: stoppedSides } : {}),
+        ...(entryRiskBudget === undefined ? {} : { entryRiskBudget }),
       }),
     ).pipe(
       Effect.mapError((cause) =>
@@ -386,10 +405,25 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
-// The execution policy is bound to the sandbox strategy at startup. Runtime switches
-// cannot grant V60 PAPER capabilities to an older protocol or a different execution policy.
-const admitsV60PaperFlags = (protocolVersion: string, policyVersion: string): boolean =>
-  protocolVersion === 'bayn.jev.protocol.v60' && policyVersion === 'bayn.execution-risk-policy.v8'
+// Only exact sealed V60 PAPER protocols under an execution-mode v8 policy with verified
+// Execution authority and matching account binding receive the normalized 210bp sizing profile.
+const admitsV60PaperSizing = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly policy: Policy
+  readonly reconciliation: ReconciliationPassResult
+  readonly portfolio: JevPortfolio
+  readonly authorityGenerationHash: string
+  readonly requiredAuthority: DecisionAuthorityRequirement
+}): boolean =>
+  input.requiredAuthority === Authority.Execution &&
+  input.protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+  canSelectXenonTripleRisk(input.protocol) &&
+  input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+  input.policy.brokerMode === BrokerMode.Execution &&
+  input.portfolio.brokerState.account.accountId === input.policy.accountId &&
+  Result.isSuccess(
+    requireDecisionAuthority(input.reconciliation, input.policy, input.authorityGenerationHash, Authority.Execution),
+  )
 
 const resolveReconciledReentry = (
   reconciliation: ReconciliationPassResult,
@@ -477,11 +511,20 @@ export const compileObserveStrategyDecision = <R>(
         ),
       )
     const requestedFlags = yield* readBaynFeatureFlagsSnapshot
-    const v60FlagsAdmitted = admitsV60PaperFlags(protocol.schemaVersion, input.policy.schemaVersion)
-    const featureFlags =
-      !v60FlagsAdmitted && (requestedFlags.xenonTripleRisk || requestedFlags.xenonObservedRanking)
-        ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false, xenonObservedRanking: false })
-        : requestedFlags
+    const v60PaperEntitled = admitsV60PaperSizing({
+      protocol,
+      policy: input.policy,
+      reconciliation: initialFacts.reconciliation,
+      portfolio,
+      authorityGenerationHash: input.authorityGenerationHash,
+      requiredAuthority,
+    })
+    const featureFlags = v60PaperEntitled
+      ? Object.freeze({
+          xenonTripleRisk: true,
+          xenonObservedRanking: requestedFlags.xenonObservedRanking,
+        })
+      : defaultBaynFeatureFlags
     const reentryGateActive = isXenonSessionReentryGateProtocol(protocol)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_observed_ranking', featureFlags.xenonObservedRanking)

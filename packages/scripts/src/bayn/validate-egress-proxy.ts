@@ -12,6 +12,12 @@ const requiredHosts = new Set([
 const expectedPrivateV4 =
   'acl blocked_private_v4 dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4'
 const expectedPrivateV6 = 'acl blocked_private_v6 dst ::1/128 fc00::/7 fe80::/10 ff00::/8'
+const expectedTimeouts = [
+  ['connect_timeout 4 seconds', 'upstream connect timeout'],
+  ['forward_timeout 8 seconds', 'upstream forward timeout'],
+  ['dns_retransmit_interval 1 second', 'DNS retransmit interval'],
+  ['dns_timeout 4 seconds', 'DNS timeout'],
+] as const
 
 export interface BaynEgressProxyContract {
   readonly aclName: string
@@ -19,6 +25,12 @@ export interface BaynEgressProxyContract {
   readonly openCodeAllowedHosts: readonly string[]
   readonly marketDataAllowedHosts: readonly string[]
   readonly jevReplayAllowedHosts: readonly string[]
+  readonly timeouts: {
+    readonly connectTimeout: string
+    readonly forwardTimeout: string
+    readonly dnsRetransmitInterval: string
+    readonly dnsTimeout: string
+  }
 }
 
 const meaningfulLines = (source: string): readonly string[] =>
@@ -102,11 +114,21 @@ export const validateBaynEgressProxy = (source: string): BaynEgressProxyContract
   if (JSON.stringify(actualRules) !== JSON.stringify(rules))
     throw new Error('Proxy listeners must retain their separate exact hosts and fail-closed rule order')
 
+  for (const [expected, label] of expectedTimeouts) {
+    exactlyOne(lines, (line) => line === expected, label)
+  }
+
   return {
     aclName,
     allowedHosts: [...allowedHosts].sort(),
     openCodeAllowedHosts: ['opencode.ai'],
     marketDataAllowedHosts: ['data.alpaca.markets', 'stream.data.alpaca.markets'],
     jevReplayAllowedHosts: ['api.typesafe.ai'],
+    timeouts: {
+      connectTimeout: '4 seconds',
+      forwardTimeout: '8 seconds',
+      dnsRetransmitInterval: '1 second',
+      dnsTimeout: '4 seconds',
+    },
   }
 }
