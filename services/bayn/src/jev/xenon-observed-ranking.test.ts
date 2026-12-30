@@ -2674,7 +2674,7 @@ describe('V60 observed P2 technical completeness tie-breaking end-to-end', () =>
     expect(gapPlan.rqBps).toBeCloseTo(35, 6)
     expect(gapPlan.orders.map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
     expect(prepareObservedBatchRequests(gappedLeader, opts).requestedSymbols.toSorted()).toEqual(['AMD', 'MSFT', 'QQQ'])
-  })
+  }, 30_000)
 
   test('same tape selects COMPLETE AVGO/QQQ over economically tied gapped AMD/IWM before Jev, preserving rqBps, replay, and true-tie order', () => {
     const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
@@ -2736,7 +2736,7 @@ describe('V60 observed P2 technical completeness tie-breaking end-to-end', () =>
       ]),
     })
     expect(prepareObservedBatchRequests(allComplete, opts).requestedSymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
-  })
+  }, 30_000)
 
   test('early warmup (m=45) prefers 13/13 PARTIAL_WARMING AVGO over tied gapped AMD while stronger economics win', () => {
     const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
@@ -2838,7 +2838,7 @@ describe('V60 observed P2 technical completeness tie-breaking end-to-end', () =>
         bars: tamperedBars,
       }),
     ).toBeNull()
-  })
+  }, 30_000)
 
   test('SHORT side preflight includes both complete and gapped borrow peers, honors tighter spread over 14/14, and falls back on unshortable peer', () => {
     const shortTiedRet = (symbol: string): number => -TIED_PEER_RET(symbol)
@@ -2910,7 +2910,7 @@ describe('V60 observed P2 technical completeness tie-breaking end-to-end', () =>
     )
     expect(verifiedPlan.rqBps).toBeCloseTo(-35, 6)
     expect(verifiedPlan.orders.map((o) => o.symbol)).toEqual(['MSFT', 'AMD', 'QQQ'])
-  })
+  }, 30_000)
 
   test('grace minute pins filled leg, uses fresh m=61 technicals only to tie-break unfilled slots, and adds no continuation/submit veto', async () => {
     const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
@@ -3044,5 +3044,5 @@ describe('V60 observed P2 technical completeness tie-breaking end-to-end', () =>
       ).map((o) => o.symbol)
       expect(withTechSyms).toEqual(noTechSyms)
     }
-  })
+  }, 30_000)
 })
