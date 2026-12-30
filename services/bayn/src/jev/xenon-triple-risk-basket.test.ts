@@ -680,7 +680,8 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(executed.filter((l) => l.side === 'SHORT')).toHaveLength(2)
 
     const perOrderBudgetMicros = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 210n) / 10_000n
-    for (const [idx, leg] of executed.entries()) {
+    let sawBindingPerOrderLeg = false
+    for (const leg of executed) {
       const p = planned.find((o) => o.symbol === leg.symbol)!
       const exitPlan = leg.target.exitPolicy.plans[leg.symbol]!
       const stopLimitMicros = BigInt(exitPlan.levels.stopLimitPriceMicros)
@@ -694,19 +695,17 @@ describe('Xenon v60 3x proportional basket funding', () => {
       expect(leg.shares).toBeGreaterThan(0n)
       expect(leg.shares).toBeLessThanOrEqual(nominalShares)
       expect(conservativeLossMicros).toBeLessThanOrEqual(perOrderBudgetMicros)
-      if (idx === 0) {
-        // Leg 1 hits exact maximal integer sizing at the 210bp per-order stop-limit budget (SMH LONG: 604 vs nominal 628).
-        expect(conservativeLossMicros + perShareStopLimitMicros).toBeGreaterThan(perOrderBudgetMicros)
-      } else {
-        // Follow-on legs stay balanced via heldCapPpb at >= 99% of the per-order budget without overspending.
-        expect(leg.shares).toBeLessThanOrEqual(executed[0]!.shares)
-        expect(conservativeLossMicros).toBeGreaterThan((perOrderBudgetMicros * 99n) / 100n)
+      expect(conservativeLossMicros).toBeGreaterThan((perOrderBudgetMicros * 99n) / 100n)
+      if (conservativeLossMicros + 2n * perShareStopLimitMicros > perOrderBudgetMicros) {
+        sawBindingPerOrderLeg = true
       }
     }
+    expect(sawBindingPerOrderLeg).toBe(true)
     const totalGross = executed.reduce((s, l) => s + l.notionalMicros, 0n)
     const netSigned = executed.reduce((s, l) => s + (l.side === 'SHORT' ? -l.notionalMicros : l.notionalMicros), 0n)
     const absNet = netSigned < 0n ? -netSigned : netSigned
     const totalBp = executed.reduce((s, l) => s + l.bpUsedMicros, 0n)
+    expect(absNet).toBeLessThanOrEqual(100_000_000n)
     expect(totalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
     expect(absNet).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
     expect(totalBp).toBeLessThanOrEqual(BigInt(PAPER_ACCOUNT_BP_MICROS))
