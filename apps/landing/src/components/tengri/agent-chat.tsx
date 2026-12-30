@@ -30,7 +30,17 @@ import {
 import { ComposerInput, ComposerSubmit, createComposerText, WithDraft } from './composer-input'
 import { CodexModelPicker, composerSelectMenuClass, composerSelectItemClass } from './composer-model'
 import { ReplyDraft } from './replies/context'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useId,
+  type ReactNode,
+} from 'react'
 import {
   codexOptionsForSelection,
   isSelectableModel,
@@ -167,7 +177,6 @@ function codexRunStatus(phase: TengriCodexRun['state']['phase']): string | null 
     case 'authorization_required':
       return 'Reconnect to continue'
     case 'needs_reconciliation':
-      return 'Response unconfirmed'
     case 'accepted':
     case 'running':
     case 'waiting_for_approval':
@@ -391,8 +400,8 @@ function AgentChatView({
       !(runTurnId && completedTurns.current.has(runTurnId))),
   )
   const runPhase = runPending ? run?.state.phase : undefined
-  const sendBlocked =
-    runPhase === 'authorization_required' || runPhase === 'needs_reconciliation' || runPhase === 'cancelling'
+  const checkingReply = runPhase === 'needs_reconciliation'
+  const sendBlocked = runPhase === 'authorization_required' || checkingReply || runPhase === 'cancelling'
   const runStatus = runPhase ? codexRunStatus(runPhase) : null
   const responsePending = Boolean(activeTurnId || (submittingHere && !submittedTurnCompleted) || runPending)
   const responseStarted = Boolean(activeTurnId || runPhase === 'running')
@@ -2107,7 +2116,7 @@ function AgentChatView({
     threadId && !threadReady && (!recoveryFailed || error instanceof AgentConnectionError),
   )
   const runObservationUnavailable = Boolean(activeRunsRecoveryFailure.current || runRecoveryFailure.current)
-  const showRecoveryStop = canStopRun && Boolean(runStatus || runObservationUnavailable)
+  const showRecoveryStop = canStopRun && Boolean(runStatus || checkingReply || runObservationUnavailable)
   const threadPhases = new Map(
     workspaceRuns
       .filter((candidate) => !codexRunIsTerminal(candidate))
@@ -2125,14 +2134,16 @@ function AgentChatView({
           ? 'Input requested'
           : approvalPending
             ? 'Approval needed'
-            : (runStatus ??
-              (responsePending
-                ? responseStarted
-                  ? 'Working'
-                  : 'Sending'
-                : eventStreamState !== 'connected'
-                  ? 'Connecting'
-                  : 'Ready'))
+            : checkingReply
+              ? null
+              : (runStatus ??
+                (responsePending
+                  ? responseStarted
+                    ? 'Working'
+                    : 'Sending'
+                  : eventStreamState !== 'connected'
+                    ? 'Connecting'
+                    : 'Ready'))
   const chat = (
     <div
       ref={rootRef}
@@ -2248,9 +2259,11 @@ function AgentChatView({
             <PanelLeft className="size-3.5" aria-hidden="true" />
           </button>
           <span className="text-heading-14 text-zinc-100">Codex</span>
-          <span className="min-w-0 truncate text-label-12 text-zinc-400" aria-label="Agent status" role="status">
-            {agentStatus}
-          </span>
+          {agentStatus ? (
+            <span className="min-w-0 truncate text-label-12 text-zinc-400" aria-label="Agent status" role="status">
+              {agentStatus}
+            </span>
+          ) : null}
           {runPhase === 'authorization_required' ? (
             <Button
               type="button"
@@ -2380,6 +2393,7 @@ function AgentChatView({
                 <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
+                key={threadId}
                 ref={conversationContentRef}
                 className="mx-auto w-full max-w-3xl space-y-6"
                 role="log"
@@ -2393,8 +2407,10 @@ function AgentChatView({
                     group.subagents ? (
                       <SubagentGroup key={`agents-${threadId}-${group.id}`} events={group.subagents} names={names} />
                     ) : group.activity ? (
-                      <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
-                        {group.items.map((item) => item.card)}
+                      <ToolActivityGroup key={`activity-${group.items[0].rowKey}`}>
+                        {group.items.map((item) => (
+                          <Fragment key={item.rowKey}>{item.card}</Fragment>
+                        ))}
                       </ToolActivityGroup>
                     ) : group.items[0].appPreview ? (
                       <AppPreviewLink
@@ -2481,6 +2497,13 @@ function AgentChatView({
                 >
                   Retry
                 </button>
+              ) : null}
+              {checkingReply && !error ? (
+                <WithDraft composer={composer} hasImages={images.length > 0}>
+                  <p role="status" className="mb-2 px-2 text-copy-13 text-zinc-400">
+                    You can send this message once Tengri finishes checking the last reply.
+                  </p>
+                </WithDraft>
               ) : null}
               <form
                 aria-label="Message composer"
