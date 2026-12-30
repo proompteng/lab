@@ -3106,7 +3106,8 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
   await expect(thinking.locator('svg')).toHaveCount(0)
   await expect(tengri.getByText('Codex is working…', { exact: true })).toHaveCount(0)
   const label = thinking.getByText('Thinking', { exact: true })
-  // The label mounts before the animated style is applied. Sample the sweep only once it is running.
+  // Creating the first thread replaces the pending label. Sample the one in the running turn.
+  await expect(tengri.getByLabel('Agent status', { exact: true })).toHaveText('Working')
   await expect(label).toHaveCSS('animation-duration', '1s')
   const sweep = await label.evaluate((element) => {
     const style = getComputedStyle(element)
@@ -3983,18 +3984,19 @@ for (const recovery of ['automatic', 'refresh'] as const) {
 }
 
 test('automatically opens a stopped workspace and shows truthful booting and failure states', async ({ page }) => {
-  const stopped = await visitDesktop(page, { agent: { ...readyAgent, phase: 'stopped' } })
+  const mock = await visitDesktop(page, { agent: { ...readyAgent, phase: 'stopped' } })
   await expect(desktopDock(page)).toBeVisible()
-  expect(stopped.calls('start-agent')).toHaveLength(1)
+  expect(mock.calls('start-agent')).toHaveLength(1)
 
-  await page.unrouteAll({ behavior: 'wait' })
-  await mockTengri(page, { agent: { ...readyAgent, phase: 'booting' } })
+  // Keep the routes installed while the first desktop can still be fetching chats.
+  mock.setAgent({ ...readyAgent, phase: 'booting' })
   await page.reload()
   await expect(page.getByRole('status', { name: 'Booting your microVM' })).toBeVisible()
 
-  await page.unrouteAll({ behavior: 'wait' })
-  const mock = await mockTengri(page, {
-    agent: { ...readyAgent, phase: 'failed', message: 'Guest readiness probe failed without fabricated progress.' },
+  mock.setAgent({
+    ...readyAgent,
+    phase: 'failed',
+    message: 'Guest readiness probe failed without fabricated progress.',
   })
   await page.reload()
   const staleDesktopId = '0123456789abcdef0123456789abcdef'
@@ -7076,6 +7078,25 @@ test('preserves the reading position while new events arrive and returns to the 
   await expect
     .poll(() => conversation.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight))
     .toBeLessThan(2)
+
+  // Scroll between a streamed DOM update and the browser's resize notification.
+  await conversation.evaluate((element) => {
+    const observer = new MutationObserver(() => {
+      if (!element.textContent?.includes('Another streamed paragraph.')) return
+      observer.disconnect()
+      element.scrollTop = 0
+    })
+    observer.observe(element, { childList: true, characterData: true, subtree: true })
+  })
+  await emitCodexEvent(page, {
+    sequence: 3,
+    itemId: 'answer-new',
+    method: 'item/agentMessage/delta',
+    text: '\n\nAnother streamed paragraph.\n'.repeat(8),
+  })
+  await expect(tengri.getByRole('button', { name: 'Jump to latest' })).toBeVisible()
+  await afterPaint(page)
+  expect(await conversation.evaluate((element) => element.scrollTop)).toBe(0)
 })
 
 test('makes device login readable and copyable at desktop and narrow widths', async ({ page }) => {

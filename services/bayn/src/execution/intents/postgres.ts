@@ -7,6 +7,7 @@ import { isSqlError } from 'effect/sql/SqlError'
 import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
 import { JevExitReason, type JevExitTarget } from '../../jev/exit'
+import { recordedExitAuthorization } from '../../db/jev-exit-advice-postgres'
 import { onlyOpeningEntryFills } from '../../db/xenon-opening'
 import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../../db/jsonb-paths'
 import { reconciledXenonEquityPolicyHashes } from '../../jev/protocol-schema'
@@ -52,6 +53,21 @@ import {
 
 const decodeIntentIdResult = Schema.decodeUnknownResult(Sha256, strictParseOptions)
 
+const exitAdviceAuthorization = (sql: PgClient.PgClient, target: JevExitTarget | undefined) => {
+  if (target?.reason !== JevExitReason.JevExitAdvice) return sql`true`
+  const trigger = target.evidence.trigger
+  if (trigger.reason !== JevExitReason.JevExitAdvice || trigger.advice.decision.subreason === null) return sql`false`
+  const facts = canonicalHashV1Result(trigger.advice.facts)
+  if (Result.isFailure(facts)) return sql`false`
+  return recordedExitAuthorization(sql, {
+    ...trigger.advice,
+    cycleId: target.cycleId,
+    entryDecisionHash: target.entryDecisionHash,
+    factsHash: facts.success,
+    subreason: trigger.advice.decision.subreason,
+  })
+}
+
 // Keep protection on other holdings while an earlier release still has inventory.
 // The command survives a lost acknowledgement. Its owner can retry, and protective
 // stops, hard holding deadlines and mandatory liquidation do not wait behind it.
@@ -61,6 +77,7 @@ const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | u
     !(
       target.reason === JevExitReason.XenonPhaseClose ||
       target.reason === JevExitReason.XenonRebalance ||
+      target.reason === JevExitReason.JevExitAdvice ||
       (target.reason === JevExitReason.MaximumHold && target.evidence.maximumHoldExitAt !== undefined)
     )
   )
@@ -900,6 +917,7 @@ const makeStore = Effect.gen(function* () {
         WHERE i.intent_id = ${intentId} AND i.protection IS NOT NULL
           AND ${openingGuard ?? sql`${!unmatched}`}
           AND (${scheduledReleaseGuard(sql, exitTarget)})
+          AND (${exitAdviceAuthorization(sql, exitTarget)})
           AND ${observedAt}::timestamptz <= clock.admitted_at
           AND latest.observed_at <= clock.admitted_at
           AND latest.side = CASE
