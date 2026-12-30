@@ -86,6 +86,8 @@ test('v59 retains the trailing trade range but not the completed order flow on t
   const observation = Result.getOrThrow(makeOwnedJevObservation(input))
   expect(observation.payload).not.toHaveProperty('hftOfiBuckets')
   expect(observation.payload.trailing5sTradeBuckets?.['NVDA']).toEqual({
+    bucketStartAt: '2026-09-04T13:31:55.000Z',
+    bucketEndAt: '2026-09-04T13:32:00.000Z',
     highPriceMicros: '100000000',
     lowPriceMicros: '100000000',
     closePriceMicros: '100000000',

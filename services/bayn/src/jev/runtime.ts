@@ -1187,7 +1187,11 @@ export const compileJevEntry = (
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
         const policy = tradeAnchoredEntryPolicyForProtocol(protocol)
         const useV2 = isTradeAnchoredEntryPolicyV2(policy)
-        const trailing5sTradeBucket = useV2 ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol) : undefined
+        const trailing5sTradeBucket = useV2
+          ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol, {
+              maximumAgeMs: policy.maximumTradeAgeMs,
+            })
+          : undefined
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({

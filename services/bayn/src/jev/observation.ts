@@ -49,6 +49,11 @@ import {
 import type { JevProtocol } from './protocol'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { compactCompleted5sSymbolBuckets, validateCompleted5sSymbolBuckets } from './xenon-order-flow'
+import {
+  TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+  evaluateTrailing5sTradeBucketTiming,
+  isValidTrailing5sTradeBucketValues,
+} from './trade-anchored-entry'
 import { jevEquityEntryCutoffMs } from './v47-equity-policy'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import { jevHistoryStartMs, jevSignalWindowEndMs } from './observation-query'
@@ -86,11 +91,15 @@ const verifyObservation = <
       if (!isJevProtocolV57OrNewer(observation.protocol) || observation.portfolio.purpose !== JevPurpose.Entry)
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unexpected trailing trade buckets'))
       for (const [symbol, bucket] of Object.entries(observation.trailing5sTradeBuckets)) {
+        const timing = evaluateTrailing5sTradeBucketTiming(
+          bucket,
+          observation.observedAt,
+          TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+        )
         if (
           !requestedCandidates.includes(symbol) ||
-          bucket.tradeCount < 1 ||
-          BigInt(bucket.lowPriceMicros) > BigInt(bucket.closePriceMicros) ||
-          BigInt(bucket.closePriceMicros) > BigInt(bucket.highPriceMicros)
+          !isValidTrailing5sTradeBucketValues(bucket) ||
+          (timing.status !== 'FRESH' && timing.status !== 'UNTIMED')
         )
           return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'invalid trailing trade bucket'))
       }
