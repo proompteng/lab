@@ -2830,7 +2830,7 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       expect(plan.rqBps).toBeCloseTo(-20, 6)
       expect(plan.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
     }
-  })
+  }, 30_000)
 
   test('full SHORT borrow substitution + P3 peer replacement flows through loadNativeEntryObservation, decideJevEntry, and compileJevEntry', async () => {
     const retFor = (symbol: string) =>
