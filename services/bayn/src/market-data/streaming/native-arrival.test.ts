@@ -1348,10 +1348,10 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
     queuedCompressedBytes: 0,
     failure: null,
   })
-  expect(batchSizes).toEqual([1, 512, totalRecords - 1 - 512])
-  expect(Math.max(...batchSizes)).toBeGreaterThan(256)
-  expect(Math.max(...batchSizes)).toBeLessThanOrEqual(512)
-  expect(Math.max(...batchBytes)).toBeLessThanOrEqual(16 * 1024 * 1024)
+  expect(batchSizes[0]).toBe(1)
+  expect(Math.max(...batchSizes)).toBe(64)
+  expect(batchSizes.reduce((sum, size) => sum + size, 0)).toBe(totalRecords)
+  expect(Math.max(...batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
   expect(ends).toEqual([
     {
       captureId: epoch.captureId,
@@ -1721,4 +1721,126 @@ test('graceful handover waits for slow in-flight append within finalizerTimeoutM
       consumerScopeCompleted: true,
     },
   ])
+}, 15_000)
+
+test('live backfill pressure in fail-incomplete mode bounds max single-commit latency without blocking observe and fails explicitly on extreme stall', async () => {
+  // Part A: survivable unpaced live backfill burst (no paceBootstrap).
+  const { chunks, ends, store } = memoryStore()
+  const batchSizes: number[] = []
+  const batchBytes: number[] = []
+  const commitLatenciesMs: number[] = []
+  let maxObserveMs = 0
+  const totalRecords = 200
+  const firstAppend = await Effect.runPromise(Deferred.make<void>())
+  const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        let appendIndex = 0
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              Effect.gen(function* () {
+                const call = ++appendIndex
+                const bytes = batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0)
+                batchSizes.push(batch.length)
+                batchBytes.push(bytes)
+                if (call === 1) {
+                  yield* Deferred.succeed(firstAppend, undefined)
+                  yield* Deferred.await(releaseFirstAppend)
+                }
+                const latencyMs = 2 + Math.ceil(batch.length * 0.5) + Math.ceil(bytes / (256 * 1024))
+                const startedAt = performance.now()
+                yield* Effect.sleep(latencyMs)
+                yield* store.append(batch)
+                commitLatenciesMs.push(performance.now() - startedAt)
+              }),
+          },
+          { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete', finalizerTimeoutMs: 15_000 },
+        )
+        yield* capture.observe(observation(1, sha256('backfill-1')))
+        yield* Deferred.await(firstAppend)
+        for (let sequence = 2; sequence <= totalRecords; sequence++) {
+          const startedAt = performance.now()
+          yield* capture.observe(observation(sequence, sha256(`backfill-${sequence}`)))
+          maxObserveMs = Math.max(maxObserveMs, performance.now() - startedAt)
+        }
+        // Let the compressed backlog accumulate while append 1 is blocked so batches pack up to 64 chunks.
+        while (capture.status().status === 'RECORDING' && capture.status().queuedCompressedBytes < 50_000) {
+          yield* Effect.sleep('5 millis')
+        }
+        yield* Deferred.succeed(releaseFirstAppend, undefined)
+        return capture
+      }),
+    ),
+  )
+  expect(maxObserveMs).toBeLessThan(100)
+  expect(Math.max(...batchSizes)).toBeLessThanOrEqual(64)
+  expect(Math.max(...batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
+  // An unsplit 200-chunk batch would sleep >= 103ms; capped <= 64-chunk batches stay well under 80ms.
+  expect(Math.max(...commitLatenciesMs)).toBeLessThan(80)
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: totalRecords,
+    durableConsumerSequence: totalRecords,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: totalRecords,
+    durableConsumerSequence: totalRecords,
+    lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+    reason: null,
+  })
+  let expectedSequence = 1
+  let previousHash: string | null = null
+  for (const [ordinal, chunk] of chunks.entries()) {
+    expect(chunk.header.ordinal).toBe(ordinal)
+    expect(chunk.header.previousHash).toBe(previousHash)
+    for (const record of Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))) {
+      expect(record.receipt.consumerSequence).toBe(expectedSequence)
+      expectedSequence++
+    }
+    previousHash = chunk.contentHash
+  }
+  expect(expectedSequence - 1).toBe(totalRecords)
+
+  // Part B: extreme unpaced stall transitions explicitly to INCOMPLETE with durable < observed.
+  const stalled = memoryStore()
+  const stalledCapture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const writing = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...stalled.store,
+            append: (batch) =>
+              Deferred.succeed(writing, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(stalled.store.append(batch)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_500, overflow: 'fail-incomplete' },
+        )
+        yield* capture.observe(observation(1, sha256('stall-backfill-1').repeat(4)))
+        yield* Deferred.await(writing)
+        let sequence = 2
+        while (capture.status().status === 'RECORDING' && sequence <= 40) {
+          yield* capture.observe(observation(sequence, sha256(`stall-backfill-${sequence}`).repeat(4)))
+          sequence++
+          yield* Effect.yieldNow
+        }
+        yield* Deferred.succeed(release, undefined)
+        return capture
+      }),
+    ),
+  )
+  expect(stalledCapture.status().status).toBe('INCOMPLETE')
+  expect(stalled.ends[0]?.status).toBe('INCOMPLETE')
+  expect(stalled.ends[0]!.durableConsumerSequence).toBeLessThan(stalled.ends[0]!.observedConsumerSequence)
 }, 15_000)

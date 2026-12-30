@@ -87,7 +87,9 @@ const maxUncompressedStagedBytes = 16 * 1024 * 1024
 const asyncCompressionConcurrency = 4
 const defaultDrainMaxChunks = 256
 const defaultDrainMaxBytes = 8 * 1024 * 1024
-const failIncompleteDrainMaxChunks = 512
+// Bound each fail-incomplete transaction to <= 64 chunks (2 x maxInsertBatchChunks) and <= 4 MiB compressed
+// to cap WAL size (<= wal_buffers / 4) and per-commit INSERT/trigger/TOAST latency even on highly compressible backfill.
+const failIncompleteDrainMaxChunks = 64
 const failIncompleteDrainMaxBytes = 4 * 1024 * 1024
 
 type NativeArrivalJournalEvent =

@@ -3737,3 +3737,205 @@ test('startup bootstrap paces fail-incomplete capture on slow progressing append
     observedConsumerSequence: 25,
   })
 })
+
+test('live Ready backfill pressure and sibling restart keep reads non-blocking, commits bounded, and epoch sequences non-interchangeable', async () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), true, true),
+    }
+  }
+
+  interface ReplicaState {
+    readonly name: string
+    readonly startOffset: number
+    readonly endOffset: number
+    readonly chunks: NativeArrivalChunk[]
+    readonly ends: NativeArrivalEnd[]
+    readonly batchSizes: number[]
+    readonly batchBytes: number[]
+    readonly appendDurationsMs: number[]
+    readonly sequenceByOffset: Map<string, number>
+    epoch: NativeArrivalEpoch | undefined
+    capture: NativeArrivalCapture | undefined
+    transport: FakeTransport | undefined
+    postReadyPaceCalls: number
+    ready: boolean
+    appendCalls: number
+  }
+  const makeState = (name: string, startOffset: number, endOffset: number): ReplicaState => ({
+    name,
+    startOffset,
+    endOffset,
+    chunks: [],
+    ends: [],
+    batchSizes: [],
+    batchBytes: [],
+    appendDurationsMs: [],
+    sequenceByOffset: new Map(),
+    epoch: undefined,
+    capture: undefined,
+    transport: undefined,
+    postReadyPaceCalls: 0,
+    ready: false,
+    appendCalls: 0,
+  })
+
+  const replicaA = makeState('replica-a', 0, 2)
+  const replicaB = makeState('replica-b', 1, 3)
+
+  await program(
+    Effect.gen(function* () {
+      const now = Date.parse(fixture.query.observedAt)
+      yield* TestClock.setTime(now)
+      const scopeA = yield* Scope.make()
+      const scopeB = yield* Scope.make()
+      const bSlowAppendStarted = yield* Deferred.make<void>()
+      const releaseBSlowAppend = yield* Deferred.make<void>()
+      let holdBSlowAppend = false
+
+      const startReplica = (state: ReplicaState, scope: Scope.Closeable) =>
+        makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => {
+            const transport = new FakeTransport()
+            transport.drained = positions(String(state.startOffset))
+            transport.offsets = async (topics, timestamp) =>
+              positions(String(state.startOffset))
+                .filter((position) => topics.includes(position.topic))
+                .map((position) =>
+                  timestamp === -1n && position.topic === universe.topics.quotes
+                    ? { ...position, offset: String(state.endOffset) }
+                    : position,
+                )
+            state.transport = transport
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const epoch: NativeArrivalEpoch = {
+                ...nativeArrivalEpochFixture,
+                captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                bootstrap,
+                sources,
+              }
+              state.epoch = epoch
+              const journal = yield* makeNativeArrivalJournal(
+                epoch,
+                {
+                  begin: () => Effect.void,
+                  append: (batch) =>
+                    Effect.gen(function* () {
+                      const startedAt = performance.now()
+                      state.appendCalls++
+                      state.batchSizes.push(batch.length)
+                      state.batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
+                      if (state.name === 'replica-b' && holdBSlowAppend) {
+                        holdBSlowAppend = false
+                        yield* Deferred.succeed(bSlowAppendStarted, undefined)
+                        yield* Deferred.await(releaseBSlowAppend)
+                      }
+                      state.chunks.push(...batch)
+                      state.appendDurationsMs.push(performance.now() - startedAt)
+                    }),
+                  end: (end) => Effect.sync(() => void state.ends.push(end)),
+                },
+                {
+                  chunkBytes: 1,
+                  queueBytes: 16 * 1024 * 1024,
+                  overflow: 'fail-incomplete',
+                  finalizerTimeoutMs: 10_000,
+                },
+              )
+              state.capture = journal
+              return {
+                ...journal,
+                observe: (observation) =>
+                  Effect.suspend(() => {
+                    if (observation.record.topic === universe.topics.quotes) {
+                      state.sequenceByOffset.set(observation.record.offset, observation.consumerSequence)
+                    }
+                    return journal.observe(observation)
+                  }),
+                paceBootstrap: (options) =>
+                  Effect.suspend(() => {
+                    if (state.ready) state.postReadyPaceCalls++
+                    return journal.paceBootstrap?.(options) ?? Effect.void
+                  }),
+              }
+            }),
+        ).pipe(Scope.provide(scope))
+
+      // Start Replica A from offset 0 and reach Ready.
+      const marketA = yield* startReplica(replicaA, scopeA)
+      yield* TestClock.adjust(1_000)
+      for (let offset = 0; offset <= 1; offset++) replicaA.transport!.send(makeQuote(offset, now + 1_000))
+      while (!(yield* marketA.status).ready) yield* Effect.yieldNow
+      replicaA.ready = true
+
+      // Start Replica B later from offset 1 and reach Ready.
+      const marketB = yield* startReplica(replicaB, scopeB)
+      yield* TestClock.adjust(1_000)
+      for (let offset = 1; offset <= 2; offset++) replicaB.transport!.send(makeQuote(offset, now + 2_000))
+      while (!(yield* marketB.status).ready) yield* Effect.yieldNow
+      replicaB.ready = true
+
+      // Deliver a live Ready backfill burst through offset 82 to both replicas (no offset gaps).
+      // Hold Replica B's next append so reads must advance while DB persistence is in flight.
+      holdBSlowAppend = true
+      replicaA.transport!.send(makeQuote(2, now + 2_000))
+      for (let offset = 3; offset <= 82; offset++) {
+        replicaA.transport!.send(makeQuote(offset, now + 2_000))
+        replicaB.transport!.send(makeQuote(offset, now + 2_000))
+      }
+      yield* Deferred.await(bSlowAppendStarted)
+      while ((yield* marketA.read).consumerSequence < 83) yield* Effect.yieldNow
+      while ((yield* marketB.read).consumerSequence < 82) yield* Effect.yieldNow
+      expect(replicaA.postReadyPaceCalls).toBe(0)
+      expect(replicaB.postReadyPaceCalls).toBe(0)
+
+      // Gracefully close Replica B mid-append (restart handover) and verify it waits for the in-flight append.
+      const closingB = yield* Effect.forkChild(Scope.close(scopeB, Exit.void))
+      for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+      expect(replicaB.ends).toHaveLength(0)
+      yield* Deferred.succeed(releaseBSlowAppend, undefined)
+      yield* Fiber.await(closingB)
+
+      yield* Scope.close(scopeA, Exit.void)
+    }),
+  )
+
+  expect(replicaA.epoch?.captureId).toBeDefined()
+  expect(replicaB.epoch?.captureId).toBeDefined()
+  expect(replicaA.epoch!.captureId).not.toBe(replicaB.epoch!.captureId)
+  for (const [state, expectedObserved] of [
+    [replicaA, 83],
+    [replicaB, 82],
+  ] as const) {
+    expect(Math.max(...state.batchSizes)).toBeLessThanOrEqual(64)
+    expect(Math.max(...state.batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
+    expect(state.postReadyPaceCalls).toBe(0)
+    expect(state.ends).toHaveLength(1)
+    expect(state.ends[0]).toMatchObject({
+      status: 'STOPPED',
+      observedConsumerSequence: expectedObserved,
+      durableConsumerSequence: expectedObserved,
+      reason: null,
+    })
+  }
+  // Exact same Kafka record (quotes:0:5) carries different epoch-local consumerSequence numbers across siblings.
+  expect(replicaA.sequenceByOffset.get('5')).toBe(6)
+  expect(replicaB.sequenceByOffset.get('5')).toBe(5)
+  expect(replicaA.sequenceByOffset.get('5')).not.toBe(replicaB.sequenceByOffset.get('5'))
+})
