@@ -27,6 +27,7 @@ import {
 
 interface AvscTypeLike {
   toBuffer(value: unknown): Buffer
+  fromBuffer(buf: Buffer): RawSignalFixture
   equals(other: AvscTypeLike): boolean
   fingerprint(algorithm: string): Buffer
 }
@@ -755,6 +756,206 @@ describe('decodeTaSignal rejections', () => {
       'input',
     )
     expectFailureReason(decodeTaSignalKafkaRecord(makeKafkaRecord(valid, { timestampMs: -1 })), 'input')
+  })
+})
+
+describe('avsc differential oracle and wire boundary parity', () => {
+  const normZero = (n: number): number => (n === 0 ? 0 : n)
+
+  test('matches avsc canonicalType.fromBuffer field-for-field across diverse valid fixtures including UTF-8 and BOM', () => {
+    const baseMicro = basePt1sFixture().microstructure_signal_v1!
+    const fixtures: readonly RawSignalFixture[] = [
+      basePt1sFixture(),
+      basePt1mFixture({
+        macd: null,
+        ema: null,
+        rsi14: null,
+        boll: null,
+        vwap: null,
+        imbalance: null,
+        vol_realized: null,
+        microstructure_signal_v1: null,
+      }),
+      basePt1sFixture({
+        imbalance: { spread: 201.51, bid_px: 0, ask_px: 201.51, bid_sz: 0, ask_sz: 100 },
+        vwap: { session: 201.51, w5m: null },
+        rsi14: 0,
+      }),
+      basePt1sFixture({
+        macd: { macd: -0, signal: -0, hist: -0 },
+        vol_realized: { w60s: -0 },
+        microstructure_signal_v1: {
+          ...baseMicro,
+          uncertainty_band: 'low-α-📈',
+          expected_spread_impact_bps: -0,
+          expected_slippage_bps: -0,
+          artifact: {
+            model_id: 'deeplob-v1-日本語',
+            feature_schema_version: 'microstructure_signal_v1',
+            training_run_id: 'run-€-2026',
+          },
+        },
+      }),
+      basePt1sFixture({ seq: 0n }),
+      basePt1sFixture({ seq: 9_007_199_254_740_993n }),
+      basePt1sFixture({ seq: 9_223_372_036_854_775_807n }),
+    ]
+
+    for (const fixture of fixtures) {
+      const frame = encodeSignal(fixture)
+      const oracle = canonicalType.fromBuffer(frame.subarray(5))
+      const decoded = Result.getOrThrow(decodeTaSignal(frame, defaultOptions))
+
+      expect(decoded.symbol).toBe(oracle.symbol)
+      expect(decoded.seq).toBe(oracle.seq.toString())
+      expect(oracle.is_final).toBe(decoded.isFinal)
+      expect(oracle.source).toBe(decoded.source)
+      expect(oracle.version).toBe(decoded.version)
+      expect(oracle.window?.size).toBe(decoded.window.size)
+      expect(oracle.window?.step).toBe(decoded.window.step)
+      expect(decoded.rsi14).toBe(oracle.rsi14 === null ? null : normZero(oracle.rsi14))
+      expect(decoded.ema).toEqual(
+        oracle.ema === null ? null : { ema12: normZero(oracle.ema.ema12), ema26: normZero(oracle.ema.ema26) },
+      )
+      expect(decoded.macd).toEqual(
+        oracle.macd === null
+          ? null
+          : {
+              macd: normZero(oracle.macd.macd),
+              signal: normZero(oracle.macd.signal),
+              hist: normZero(oracle.macd.hist),
+            },
+      )
+      expect(decoded.boll).toEqual(
+        oracle.boll === null
+          ? null
+          : {
+              mid: normZero(oracle.boll.mid),
+              upper: normZero(oracle.boll.upper),
+              lower: normZero(oracle.boll.lower),
+            },
+      )
+      expect(decoded.vwap).toEqual(
+        oracle.vwap === null
+          ? null
+          : {
+              session: normZero(oracle.vwap.session),
+              w5m: oracle.vwap.w5m === null ? null : normZero(oracle.vwap.w5m),
+            },
+      )
+      expect(decoded.volRealized).toEqual(
+        oracle.vol_realized === null ? null : { w60s: normZero(oracle.vol_realized.w60s) },
+      )
+      expect(decoded.imbalance).toEqual(
+        oracle.imbalance === null
+          ? null
+          : {
+              spread: normZero(oracle.imbalance.spread),
+              bidPx: normZero(oracle.imbalance.bid_px),
+              askPx: normZero(oracle.imbalance.ask_px),
+              bidSz: normZero(oracle.imbalance.bid_sz),
+              askSz: normZero(oracle.imbalance.ask_sz),
+            },
+      )
+      expect(decoded.microstructureSignalV1).toEqual(
+        oracle.microstructure_signal_v1 === null
+          ? null
+          : {
+              schemaVersion: oracle.microstructure_signal_v1.schema_version,
+              symbol: oracle.microstructure_signal_v1.symbol,
+              horizon: oracle.microstructure_signal_v1.horizon,
+              directionProbabilities: {
+                up: normZero(oracle.microstructure_signal_v1.direction_probabilities.up),
+                flat: normZero(oracle.microstructure_signal_v1.direction_probabilities.flat),
+                down: normZero(oracle.microstructure_signal_v1.direction_probabilities.down),
+              },
+              uncertaintyBand: oracle.microstructure_signal_v1.uncertainty_band,
+              expectedSpreadImpactBps: normZero(oracle.microstructure_signal_v1.expected_spread_impact_bps),
+              expectedSlippageBps: normZero(oracle.microstructure_signal_v1.expected_slippage_bps),
+              featureQualityStatus: oracle.microstructure_signal_v1.feature_quality_status,
+              artifact: {
+                modelId: oracle.microstructure_signal_v1.artifact.model_id,
+                featureSchemaVersion: oracle.microstructure_signal_v1.artifact.feature_schema_version,
+                trainingRunId: oracle.microstructure_signal_v1.artifact.training_run_id,
+              },
+            },
+      )
+    }
+    // Leading UTF-8 BOM must be preserved (ignoreBOM: true) so strict non-empty trimming rejects it.
+    const bomFixture = basePt1sFixture({
+      microstructure_signal_v1: {
+        ...baseMicro,
+        uncertainty_band: '\uFEFFlow',
+      },
+    })
+    expectFailureReason(decodeTaSignal(encodeSignal(bomFixture), defaultOptions), 'input')
+  })
+
+  test('enforces int32 bounds, version union bounds, truncation, UTF-8 continuation, and schema-before-identity precedence', () => {
+    const encodeVarint = (unsigned: bigint): Buffer => {
+      const out: number[] = []
+      let value = unsigned
+      while (value >= 0x80n) {
+        out.push(Number((value & 0x7fn) | 0x80n))
+        value >>= 7n
+      }
+      out.push(Number(value))
+      return Buffer.from(out)
+    }
+    const encodeZigZag = (signed: bigint): Buffer => encodeVarint((signed << 1n) ^ (signed >> 63n))
+    const encodeAvroStr = (value: string): Buffer => {
+      const bytes = Buffer.from(value, 'utf8')
+      return Buffer.concat([encodeZigZag(BigInt(bytes.byteLength)), bytes])
+    }
+
+    // Extreme valid 5-byte signed int32 values decode at wire level and fail with 'identity'.
+    for (const version of [-2_147_483_648, 2_147_483_647]) {
+      expectFailureReason(decodeTaSignal(encodeSignal(basePt1sFixture({ version }))), 'identity')
+    }
+
+    const prefix = Buffer.concat([
+      encodeAvroStr('2026-09-11T14:00:01.250Z'),
+      encodeAvroStr('2026-09-11T14:00:01Z'),
+      encodeAvroStr('AAPL'),
+      encodeZigZag(1n),
+      Buffer.alloc(11), // is_final .. microstructure_signal_v1 = null
+    ])
+
+    // 6-byte int varint for version (branch 0 = int) and out-of-range version union branches (-1, 2).
+    const intTooManyBytes = Buffer.concat([prefix, Buffer.from([0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00])])
+    const versionUnionNeg = Buffer.concat([prefix, encodeZigZag(-1n)])
+    const versionUnionOob = Buffer.concat([prefix, encodeZigZag(2n)])
+    // Truncated mid-string (claims 10 bytes, provides 3)
+    const truncatedMidString = Buffer.concat([encodeZigZag(10n), Buffer.from('abc')])
+    // Invalid UTF-8 continuation sequence (0xe2 0x28 0xa1)
+    const invalidUtf8Continuation = Buffer.concat([encodeZigZag(3n), Buffer.from([0xe2, 0x28, 0xa1])])
+    // Truncated mid-nested-record (macd branch 1 with only 1 of 3 doubles)
+    const truncatedNestedMacd = Buffer.concat([
+      encodeAvroStr('2026-09-11T14:00:01.250Z'),
+      encodeAvroStr('2026-09-11T14:00:01Z'),
+      encodeAvroStr('AAPL'),
+      encodeZigZag(1n),
+      Buffer.from([0x00, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ])
+
+    for (const payload of [
+      intTooManyBytes,
+      versionUnionNeg,
+      versionUnionOob,
+      truncatedMidString,
+      invalidUtf8Continuation,
+      truncatedNestedMacd,
+    ]) {
+      expectFailureReason(decodeTaSignal(frameAvro(payload)), 'schema')
+    }
+
+    // Schema-vs-identity precedence: invalid identity (version=1, is_final=null) + trailing byte must fail with 'schema'.
+    const invalidIdentity = encodeSignal(basePt1sFixture({ version: 1, is_final: null }))
+    expectFailureReason(decodeTaSignal(invalidIdentity), 'identity')
+    const invalidIdentityWithTrailing = Buffer.allocUnsafe(invalidIdentity.byteLength + 1)
+    invalidIdentity.copy(invalidIdentityWithTrailing, 0)
+    invalidIdentityWithTrailing[invalidIdentity.byteLength] = 0x00
+    expectFailureReason(decodeTaSignal(invalidIdentityWithTrailing), 'schema')
   })
 })
 
