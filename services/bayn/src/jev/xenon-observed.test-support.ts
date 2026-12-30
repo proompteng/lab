@@ -278,10 +278,44 @@ export const withObservedWebullBar =
     return attachStreamingTopicToCut(cut, webullTopic, projection)
   }
 
+export const makePriorP2ExpectancyDay = (
+  index: number,
+  options?: {
+    readonly benchSlope?: number
+    readonly breadthSlope?: number
+    readonly relativeSlope?: number
+    readonly spread?: number
+  },
+) => {
+  const baseBench = options?.benchSlope ?? 0.35
+  const baseBreadth = options?.breadthSlope ?? 0.0
+  const baseRel = options?.relativeSlope ?? 0.2
+  const spread = options?.spread ?? 0.01
+  const sign = index % 2 === 0 ? 1 : -1
+  const clamp = (v: number) => Math.max(-1, Math.min(1, v))
+  return {
+    checkpointCount: 19,
+    observationCount: 300,
+    benchSlope: clamp(baseBench + sign * spread),
+    breadthSlope: clamp(baseBreadth + sign * spread),
+    relativeSlope: clamp(baseRel + sign * spread),
+  }
+}
+
+export const withPriorP2Expectancy = <
+  D extends { readonly sessionDate: string; readonly symbols: Record<string, unknown> },
+>(
+  history: readonly D[],
+  options?: Parameters<typeof makePriorP2ExpectancyDay>[1],
+): (D & { readonly p2Expectancy: ReturnType<typeof makePriorP2ExpectancyDay> })[] =>
+  history.map((day, index) => ({ ...day, p2Expectancy: makePriorP2ExpectancyDay(index, options) }))
+
 export interface ObservedEntryFixtureOptions {
   readonly minute?: number
   readonly calendar?: typeof fixtureRequest.calendar
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
+  readonly omitP2Expectancy?: boolean
+  readonly p2ExpectancyOptions?: Parameters<typeof makePriorP2ExpectancyDay>[1]
   readonly retFor?: (symbol: string) => number
   readonly closeAtMinute?: (symbol: string, t: number, origin: number) => number
   readonly filterBars?: (bar: RawFixtureBar) => boolean
@@ -485,6 +519,10 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       : options.mutateShortEligibility !== undefined
         ? options.mutateShortEligibility(baseSession.equityShortEligibility)
         : baseSession.equityShortEligibility
+  const xenonHistory =
+    protocol.schemaVersion === 'bayn.jev.protocol.v60' && options.omitP2Expectancy !== true
+      ? withPriorP2Expectancy(baseSession.xenonHistory, options.p2ExpectancyOptions)
+      : baseSession.xenonHistory
   const observation = Result.getOrThrow(
     makeJevObservation({
       cycleId: draft.identity.cycleId,
@@ -492,7 +530,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       portfolio,
       protocol,
       snapshot,
-      xenonHistory: baseSession.xenonHistory,
+      xenonHistory,
       ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
       ...(options.xenonFilledSymbols === undefined || options.xenonFilledSymbols.length === 0
         ? {}

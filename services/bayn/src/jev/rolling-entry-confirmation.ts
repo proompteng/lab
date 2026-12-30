@@ -7,7 +7,8 @@ import { isRollingXenonMinute, rollingXenonSchedule } from '../strategy/xenon-in
 import { isXenonMiddayContinuationPlan } from './entry-invalidation'
 import { usesRollingXenon } from './protocol-features'
 import { isXenonPaperParityV2Protocol } from './xenon-orders'
-import { rollingCloseRejection, xenonDecisionWindow } from './xenon-signals'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { observedP2GraceCloseRejection, rollingCloseRejection, xenonDecisionWindow } from './xenon-signals'
 
 // Keep the originating checkpoint's lookback fixed. Only the end of the return
 // advances while a leg waits for admission. Never use a later pricing snapshot.
@@ -18,6 +19,7 @@ export const rollingEntryRejection = (
   if (decision.schemaVersion !== 'bayn.jev-entry-target.v7' || decision.selectedSymbols.length === 0) return undefined
   const protocol = decision.evidence.observation.protocol
   if (!isXenonPaperParityV2Protocol(protocol) || !usesRollingXenon(protocol)) return undefined
+  const observedExpectancy = isV60PaperXenonProtocol(protocol) && decision.featureFlags?.xenonObservedRanking === true
   for (const symbol of decision.selectedSymbols) {
     const plan = decision.exitPolicy.plans[symbol]
     if (plan === undefined || !isXenonMiddayContinuationPlan(plan)) continue
@@ -28,7 +30,9 @@ export const rollingEntryRejection = (
       return `Xenon target ${symbol} lacks a valid rolling checkpoint`
     if (minute === originatingMinute) continue
 
-    const startMs = open + (originatingMinute - rollingXenonSchedule.lookbackMinutes) * 60_000
+    const startMs =
+      open +
+      (observedExpectancy ? originatingMinute : originatingMinute - rollingXenonSchedule.lookbackMinutes) * 60_000
     const endMs = open + minute * 60_000
     let start: number | undefined
     let end: number | undefined
@@ -41,7 +45,10 @@ export const rollingEntryRejection = (
       if (at === startMs) start = bar.close
       else end = bar.close
     }
-    const rejection = rollingCloseRejection(symbol, isShortExitPlan(plan) ? 'SHORT' : 'LONG', start, end)
+    const side = isShortExitPlan(plan) ? 'SHORT' : 'LONG'
+    const rejection = observedExpectancy
+      ? observedP2GraceCloseRejection(symbol, side, start, end)
+      : rollingCloseRejection(symbol, side, start, end)
     if (rejection !== undefined) return rejection
   }
   return undefined

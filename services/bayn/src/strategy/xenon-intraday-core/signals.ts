@@ -1,11 +1,17 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  estimateObservedP2RoundTripCostBps,
+  fitObservedP2ExpectancyModel,
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
+  summarizePriorSessionExpectancy,
   type XenonObservedBarWindowStats,
+  type XenonObservedP2CostBreakdown,
+  type XenonObservedP2ExpectancyModel,
   type XenonObservedP2Input,
+  type XenonObservedP2PriorSessionSummary,
   type XenonObservedP2Selection,
   type XenonObservedQuote,
 } from './observed-ranking'
@@ -19,7 +25,17 @@ import {
   type XenonRiskMultiplier,
 } from './policy'
 
-export type { XenonObservedBarWindowStats, XenonObservedP2Input, XenonObservedQuote }
+export {
+  estimateObservedP2RoundTripCostBps,
+  fitObservedP2ExpectancyModel,
+  summarizePriorSessionExpectancy,
+  type XenonObservedBarWindowStats,
+  type XenonObservedP2CostBreakdown,
+  type XenonObservedP2ExpectancyModel,
+  type XenonObservedP2Input,
+  type XenonObservedP2PriorSessionSummary,
+  type XenonObservedQuote,
+}
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -177,6 +193,7 @@ export interface XenonHistorySnapshot {
   readonly histCloses: readonly (readonly number[])[]
   readonly histRanges: readonly (readonly number[])[]
   readonly histDvols: readonly (readonly number[])[]
+  readonly histP2Expectancy?: readonly (XenonObservedP2PriorSessionSummary | null)[]
   readonly lastSymbols: readonly string[] | null
 }
 
@@ -484,6 +501,7 @@ export class XenonIntradayCorePlanner {
   private histCloses: number[][] = []
   private histRanges: number[][] = []
   private histDvols: number[][] = []
+  private histP2Expectancy: (XenonObservedP2PriorSessionSummary | null)[] = []
   private lastSymbols: string[] | null = null
   private symbols: readonly XenonSymbolMeta[] = []
   private inputSymbolCount = 0
@@ -514,6 +532,9 @@ export class XenonIntradayCorePlanner {
       histCloses: this.histCloses.map((row) => [...row]),
       histRanges: this.histRanges.map((row) => [...row]),
       histDvols: this.histDvols.map((row) => [...row]),
+      ...(this.histP2Expectancy.length === 0
+        ? {}
+        : { histP2Expectancy: this.histP2Expectancy.map((row) => (row === null ? null : { ...row })) }),
       lastSymbols: this.lastSymbols === null ? null : [...this.lastSymbols],
     }
   }
@@ -522,6 +543,10 @@ export class XenonIntradayCorePlanner {
     this.histCloses = snapshot.histCloses.map((row) => [...row])
     this.histRanges = snapshot.histRanges.map((row) => [...row])
     this.histDvols = snapshot.histDvols.map((row) => [...row])
+    this.histP2Expectancy =
+      snapshot.histP2Expectancy === undefined
+        ? []
+        : snapshot.histP2Expectancy.map((row) => (row === null ? null : { ...row }))
     this.lastSymbols = snapshot.lastSymbols === null ? null : [...snapshot.lastSymbols]
   }
 
@@ -620,6 +645,7 @@ export class XenonIntradayCorePlanner {
       this.histCloses = []
       this.histRanges = []
       this.histDvols = []
+      this.histP2Expectancy = []
     }
     this.lastSymbols = names
     this.symbols = filteredSymbols
@@ -1503,6 +1529,8 @@ export class XenonIntradayCorePlanner {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
         const obsStats = this.projectObserved(input.observedRanking.windowStats)
         if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        const exitMinute = Math.min(this.policy.p2MidExitMinute, this.flattenMin - 5)
+        const holdMinutes = Math.min(this.policy.p2MidHoldMinutes, exitMinute - m)
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,
@@ -1512,7 +1540,14 @@ export class XenonIntradayCorePlanner {
           val150,
           atr,
           dvol: dv,
-          observed: { quotes: obsQuotes, windowStats: obsStats },
+          observed: {
+            ...input.observedRanking,
+            quotes: obsQuotes,
+            windowStats: obsStats,
+            holdMinutes: input.observedRanking.holdMinutes ?? holdMinutes,
+            ...(input.pinnedSides === undefined ? {} : { pinnedSides: input.pinnedSides }),
+          },
+          priorSessions: this.histP2Expectancy,
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })

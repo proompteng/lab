@@ -77,6 +77,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest, V59XenonJevResponse } from './v59-xenon-jev-questions'
 import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { withPriorP2Expectancy } from './xenon-observed.test-support'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
@@ -315,7 +316,7 @@ const makeFixture = (options?: FixtureOptions) => {
     return { ...trade, price: px }
   })
   const { snapshot } = streamingFixtureFromRaw({ ...raw, bars: rawBars, quotes: rawQuotes, trades: rawTrades }, query)
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+  const { xenonHistory: baseXenonHistory, equityShortEligibility } = v59SessionFixture(
     query.candidateSymbols,
     accountId,
     observedAt,
@@ -323,6 +324,8 @@ const makeFixture = (options?: FixtureOptions) => {
     shortAllowed,
     trending,
   )
+  const xenonHistory =
+    document === candidateJevProtocolV60Document ? withPriorP2Expectancy(baseXenonHistory) : baseXenonHistory
   const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
   const observation = Result.getOrThrow(
     makeJevObservation({

@@ -37,6 +37,7 @@ import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './tr
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { withPriorP2Expectancy } from './xenon-observed.test-support'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
@@ -310,7 +311,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     },
     query,
   )
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+  const baseHistory = v59SessionFixture(
     query.candidateSymbols,
     accountId,
     observedAt,
@@ -318,6 +319,11 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     shortAllowed,
     trending,
   )
+  const xenonHistory =
+    document.schemaVersion === 'bayn.jev.protocol.v60'
+      ? withPriorP2Expectancy(baseHistory.xenonHistory, { benchSlope: 0.55, relativeSlope: 0.3 })
+      : baseHistory.xenonHistory
+  const { equityShortEligibility } = baseHistory
   const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
   const makePricingSnapshot = (symbols: readonly string[], pricingAt: string) => {
     const pricingQuery = Result.getOrThrow(

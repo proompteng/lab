@@ -24,6 +24,19 @@ export const ClosingBarsSchema = Schema.Array(ClosingMinuteSchema).check(
   ),
 )
 
+export const XenonP2ExpectancySlopeSchema = Schema.NullOr(
+  Schema.Finite.check(Schema.isGreaterThanOrEqualTo(-1), Schema.isLessThanOrEqualTo(1)),
+)
+
+export const XenonP2ExpectancyDaySchema = Schema.Struct({
+  checkpointCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  observationCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  benchSlope: XenonP2ExpectancySlopeSchema,
+  breadthSlope: XenonP2ExpectancySlopeSchema,
+  relativeSlope: XenonP2ExpectancySlopeSchema,
+})
+export type XenonP2ExpectancyDay = typeof XenonP2ExpectancyDaySchema.Type
+
 const session = Schema.Struct({
   sessionDate: IsoDateSchema,
   symbols: Schema.Record(
@@ -35,6 +48,7 @@ const session = Schema.Struct({
       closingBars: Schema.optionalKey(ClosingBarsSchema),
     }),
   ),
+  p2Expectancy: Schema.optionalKey(XenonP2ExpectancyDaySchema),
 })
 
 export const XenonHistorySchema = Schema.Array(session).check(

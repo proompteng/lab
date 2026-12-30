@@ -33,21 +33,18 @@ import {
   startXenonHistoryPrewarm,
 } from './xenon-prewarm'
 
-const tradingDates = [
-  '2026-12-07',
-  '2026-12-08',
-  '2026-12-09',
-  '2026-12-10',
-  '2026-12-11',
-  '2026-12-14',
-  '2026-12-15',
-  '2026-12-16',
-  '2026-12-17',
-  '2026-12-18',
-  '2026-12-21',
-  '2026-12-22',
-  '2026-12-23',
-]
+const tradingDates = (() => {
+  const out: string[] = []
+  let ms = Date.parse('2026-12-23T12:00:00Z')
+  while (out.length < 34) {
+    const dt = new Date(ms)
+    const dow = dt.getUTCDay()
+    const iso = dt.toISOString().slice(0, 10)
+    if (dow !== 0 && dow !== 6 && iso !== '2026-11-26') out.push(iso)
+    ms -= 86_400_000
+  }
+  return out.reverse()
+})()
 
 const makeCalendarReader = (onQuery?: (query: { readonly start: string; readonly end: string }) => void) =>
   ((query) => {
@@ -95,8 +92,8 @@ const makeSqlFixture = (options?: {
 }) => {
   let reads = 0
   const makeRows = (sessionDate: string) => {
-    const prior = tradingDates.filter((d) => d < sessionDate).slice(-10)
-    return prior.flatMap((session_date) => {
+    const prior = tradingDates.filter((d) => d < sessionDate).slice(-30)
+    return prior.flatMap((session_date, sessionIndex) => {
       const openSec = Date.parse(`${session_date}T14:30:00Z`) / 1000
       const closeSec = Date.parse(`${session_date}T21:00:00Z`) / 1000
       return v52EquityMarketProfile.candidateSymbols.map((symbol) => ({
@@ -109,6 +106,7 @@ const makeSqlFixture = (options?: {
         last_bar_ts: closeSec - 60,
         bar_count: 390,
         closing_bars: session_date === prior.at(-1) ? [[1, 200, 201, 199, 200.5, 500]] : [],
+        checkpoint_closes: sessionIndex >= 10 ? [[15, 200], [45, 200.5], [194, 201]] : [],
       }))
     })
   }
@@ -206,7 +204,7 @@ test('pre-open warming populates Xenon history and preserves makeSessionMarketCa
       expect(first._tag).toBe('Warmed')
       if (first._tag !== 'Warmed') throw new Error('Expected Warmed')
       expect(first.sessionDate).toBe('2026-12-21')
-      expect(first.outcome.sessionCount).toBe(10)
+      expect(first.outcome.sessionCount).toBe(20)
       expect(first.outcome.symbolCount).toBe(17)
       expect(f.reads()).toBe(1)
 
@@ -219,7 +217,7 @@ test('pre-open warming populates Xenon history and preserves makeSessionMarketCa
       yield* TestClock.setTime(Date.parse('2026-12-21T14:31:02.000Z'))
       const beforeHotPath = queriedRanges.length
       const loaded = yield* loadXenonHistory('2026-12-21').pipe(Effect.provide(env))
-      expect(loaded).toHaveLength(10)
+      expect(loaded).toHaveLength(20)
       expect(loaded.at(-1)?.symbols['AAPL']?.closingBars).toEqual([[1, 200, 201, 199, 200.5, 500]])
       expect(f.reads()).toBe(1)
       expect(queriedRanges.length).toBe(beforeHotPath)
@@ -375,7 +373,7 @@ test('runXenonHistoryPrewarmOnce bounds hanging queries with timeout, avoids cac
 
       // Attempt 3 succeeds via on-demand fallback loadXenonHistory.
       const recovered = yield* loadXenonHistory('2026-12-21').pipe(Effect.provide(env))
-      expect(recovered).toHaveLength(10)
+      expect(recovered).toHaveLength(20)
       expect(f.source.cachedSessionDate?.()).toBe('2026-12-21')
 
       // Repeat prewarm confirms AlreadyWarm without issuing another query.

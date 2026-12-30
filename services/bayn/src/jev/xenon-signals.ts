@@ -454,6 +454,26 @@ export const rollingCloseRejection = (
   return undefined
 }
 
+const observedP2MaxGraceCloseDriftBps = 10n
+
+export const observedP2GraceCloseRejection = (
+  symbol: string,
+  side: XenonOrderSide,
+  originatingClose: number | undefined,
+  currentClose: number | undefined,
+): string | undefined => {
+  if (originatingClose === undefined || currentClose === undefined)
+    return `Xenon target ${symbol} lacks completed rolling evidence`
+  const origin = scaledNumber(originatingClose, 'observed P2 originating close', 1_000_000_000)
+  const current = scaledNumber(currentClose, 'observed P2 current close', 1_000_000_000)
+  if (Result.isFailure(origin) || Result.isFailure(current) || origin.success <= 0n || current.success <= 0n)
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  const diff = current.success >= origin.success ? current.success - origin.success : origin.success - current.success
+  if (diff * 10_000n > origin.success * observedP2MaxGraceCloseDriftBps)
+    return `Xenon target ${symbol} drifted more than ${observedP2MaxGraceCloseDriftBps.toString()}bp during grace (${side})`
+  return undefined
+}
+
 export const evaluateXenonPlanWithFullBasket = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
@@ -547,7 +567,13 @@ export const evaluateXenonPlanWithFullBasket = (
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
   const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
-  planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
+  planner.importHistory({
+    histCloses,
+    histRanges,
+    histDvols,
+    histP2Expectancy: xenonHistory.map((day) => day.p2Expectancy ?? null),
+    lastSymbols: v52CandidateSymbols,
+  })
   planner.onSessionStart({
     date: sessionDate,
     equityUsd,
@@ -646,7 +672,7 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
   const pinnedSides =
-    observedOpeningActive && pinnedSymbols !== undefined
+    (observedOpeningActive || observedP2Active) && pinnedSymbols !== undefined
       ? new Map(
           positions.filter((position) => pinnedSymbols.has(position.symbol)).map(({ symbol, side }) => [symbol, side]),
         )
@@ -663,6 +689,13 @@ export const evaluateXenonPlanWithFullBasket = (
       | {
           readonly quotes: readonly (XenonObservedQuote | null)[]
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+          readonly feeAt?: string
+          readonly executionModelFees?: NonNullable<XenonObservation['protocol']>['executionModel'] extends infer M
+            ? M extends { readonly fees: infer F }
+              ? F
+              : never
+            : never
+          readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
         }
       | undefined
     if (observedP2Active && observedQuotes !== undefined) {
@@ -672,7 +705,14 @@ export const evaluateXenonPlanWithFullBasket = (
           ? null
           : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
       })
-      observedRankingInput = { quotes: observedQuotes, windowStats }
+      const executionModelFees = protocol?.executionModel?.fees
+      observedRankingInput = {
+        quotes: observedQuotes,
+        windowStats,
+        feeAt: sessionDate,
+        ...(executionModelFees === undefined ? {} : { executionModelFees }),
+        ...(pinnedSides === undefined ? {} : { pinnedSides }),
+      }
     }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
@@ -684,6 +724,7 @@ export const evaluateXenonPlanWithFullBasket = (
       val150,
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
+      ...(pinnedSides === undefined ? {} : { pinnedSides }),
       ...executionEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
@@ -694,12 +735,19 @@ export const evaluateXenonPlanWithFullBasket = (
         if (order.action !== 'ENTER') return true
         const bars = bySymbol.get(order.symbol)
         return (
-          rollingCloseRejection(
-            order.symbol,
-            order.side,
-            bars?.get(signalLookbackStartMinute)?.close,
-            bars?.get(minute)?.close,
-          ) === undefined
+          (observedP2Active
+            ? observedP2GraceCloseRejection(
+                order.symbol,
+                order.side,
+                bars?.get(originatingMinute)?.close,
+                bars?.get(minute)?.close,
+              )
+            : rollingCloseRejection(
+                order.symbol,
+                order.side,
+                bars?.get(signalLookbackStartMinute)?.close,
+                bars?.get(minute)?.close,
+              )) === undefined
         )
       })
     }
