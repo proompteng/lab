@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
+import { fixedCapitalPricing } from '../testing/execution-capital.test-support'
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY } from '../feature-flags/catalog'
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
@@ -760,12 +761,14 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
           positions: held.positions,
           openOrders: held.openOrders,
         },
-        100_000_000n,
-        100_000_000n,
-        new Map([
-          ['stop-1', -BigInt(stopLimitMicros)],
-          ['tp-1', -150_000_000n],
-        ]),
+        fixedCapitalPricing(
+          100_000_000n,
+          100_000_000n,
+          new Map([
+            ['stop-1', -BigInt(stopLimitMicros)],
+            ['tp-1', -150_000_000n],
+          ]),
+        ),
         {
           closeOnly: false,
           maxBrokerStateAgeMs: 300_000,
@@ -773,6 +776,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
           currentDailyTradedNotionalMicros: '0',
           maxDailyTradedNotionalMicros: null,
           dayStartEquityMicros: '1000000000',
+          sessionDrawdown: { highWaterEquityMicros: '1000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
           peakEquityMicros: '1000000000',
           maxDrawdownMicros: '200000000',
           ...(options?.riskPolicySchemaVersion === undefined

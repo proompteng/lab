@@ -1,16 +1,27 @@
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
+import { evaluateIntradayDrawdownThrottle } from '../../jev/portfolio-risk-allocator'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { quantityScale } from '../../quantity'
 import { divideUp } from '../../risk/account-protection'
+import { evaluateFundedF1Pair } from '../../strategy/xenon-intraday-core/opening-pair-economics'
+import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
+import { usdToNotionalMicros } from '../../strategy/xenon-intraday-core/signals'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
-import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
+import {
+  OrderSide as IntentOrderSide,
+  PositiveMicrosSchema,
+  SignedMicrosSchema,
+  isBracketProtection,
+  submittedBrokerOrderCount,
+  type Intent,
+} from '../contracts'
 import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
 import { validateIntentAuthorityBinding, validateSnapshotBindings } from './binding'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
@@ -62,20 +73,80 @@ const existingOpeningOrderFundingMicros = (
   return funding
 }
 
-export const validateExecutionCapitalLimits = (
+export interface ExecutionCapitalPricing {
+  readonly proposedExposureNotional: bigint
+  readonly proposedOrderNotional: bigint
+  readonly openOrderNotionals: ReadonlyMap<string, bigint>
+  readonly buyingPowerMicros: string
+}
+
+export const validateExecutionCapitalLimits = <E>(
   authority: MutationExecutionAuthority,
   limits: ExecutionCapitalLimits,
   intent: Intent,
   snapshot: ExecutionCapitalSnapshot,
-  intentExposureNotional: bigint,
-  brokerOrderNotional: bigint,
-  openOrderNotionals: ReadonlyMap<string, bigint>,
+  price: (snapshot: ExecutionCapitalSnapshot) => Result.Result<ExecutionCapitalPricing, E>,
   context: ExecutionCapitalLimitContext,
-): Result.Result<void, ExecutionCapitalLimitFailure> => {
+): Result.Result<void, ExecutionCapitalLimitFailure | E> => {
   const binding = validateIntentAuthorityBinding(authority, intent)
   if (Result.isFailure(binding)) return Result.fail(binding.failure)
   const snapshotBinding = validateSnapshotBindings(authority, snapshot)
   if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
+
+  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
+  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
+  const isV8PaperEntry =
+    !context.closeOnly &&
+    isJevV60 &&
+    isV8RiskPolicy &&
+    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox
+  const tripleRiskActive = isV8PaperEntry && context.committedXenonTripleRisk === true
+  // A verified entry balance can recover before the next valuation. Record
+  // a halt before pricing or any other order check can mask the breach.
+  if (isV8PaperEntry) {
+    const recorded = context.sessionDrawdown
+    if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
+    const limitBps = policy.hardHaltDrawdownBps
+    if (recorded.priorDenial) return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: null })
+    // The allocator requires positive equity. Mirror the valuation query's
+    // 100% cap so a transient nonpositive broker balance also latches the halt.
+    const equityMicros = snapshot.account.equityMicros
+    if (
+      !Schema.is(SignedMicrosSchema)(equityMicros) ||
+      !Schema.is(PositiveMicrosSchema)(recorded.highWaterEquityMicros)
+    )
+      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    if (BigInt(equityMicros) <= 0n)
+      return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: 10_000 })
+    const throttle = evaluateIntradayDrawdownThrottle(
+      { highWaterEquityMicros: recorded.highWaterEquityMicros, halted: recorded.maxDrawdownBpsFloor >= limitBps },
+      equityMicros,
+      policy,
+    )
+    if (Result.isFailure(throttle)) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    if (throttle.success.state.halted)
+      return Result.fail({
+        _tag: 'SessionDrawdownHalted',
+        limitBps,
+        observedBpsFloor: Math.max(recorded.maxDrawdownBpsFloor, Number(throttle.success.drawdownBpsFloor)),
+      })
+  }
+
+  const openingShortBracket = isV8PaperEntry && intent.protection?._tag === 'EquityShortBracket'
+  const bid = openingShortBracket ? context.committedShortBidMicros : undefined
+  if (openingShortBracket && bid === undefined)
+    return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+
+  const pricing = price(snapshot)
+  if (Result.isFailure(pricing)) return Result.fail(pricing.failure)
+  const {
+    proposedExposureNotional: intentExposureNotional,
+    proposedOrderNotional: brokerOrderNotional,
+    openOrderNotionals,
+    buyingPowerMicros,
+  } = pricing.success
   if (!context.closeOnly) {
     const pendingSellCoverage = validatePendingSellCoverage(snapshot)
     if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
@@ -122,18 +193,8 @@ export const validateExecutionCapitalLimits = (
   if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
   const envelope = quantityEnvelope.success
   const { currentQuantityAtoms, signedIntentQuantityAtoms } = envelope
-  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
-  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
-  const isV8PaperEntry =
-    !context.closeOnly &&
-    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
-    isJevV60 &&
-    isV8RiskPolicy
   // A short can fill at the higher bid. Its lower sell limit still bounds proceeds
   // for stop loss, but cannot buy room under the grant or collateral ceilings.
-  const bid =
-    isV8PaperEntry && intent.protection?._tag === 'EquityShortBracket' ? context.committedShortBidMicros : undefined
   const bidNotional = bid === undefined ? 0n : divideUp(bid * BigInt(intent.quantityAtoms), quantityScale)
   const proposedExposureNotional = bidNotional > intentExposureNotional ? bidNotional : intentExposureNotional
   const proposedOrderNotional = bidNotional > brokerOrderNotional ? bidNotional : brokerOrderNotional
@@ -205,7 +266,6 @@ export const validateExecutionCapitalLimits = (
     })
   }
 
-  const tripleRiskActive = isV8PaperEntry && context.committedXenonTripleRisk === true
   const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
   const paperLimits = enforceV60Fence
     ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive)
@@ -245,11 +305,11 @@ export const validateExecutionCapitalLimits = (
     !exposureReducingClose &&
     !v60PaperEntry &&
     intent.side === IntentOrderSide.Buy &&
-    requiredBuyFunding > BigInt(snapshot.account.buyingPowerMicros)
+    requiredBuyFunding > BigInt(buyingPowerMicros)
   ) {
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
-      availableMicros: snapshot.account.buyingPowerMicros,
+      availableMicros: buyingPowerMicros,
       proposedMicros: requiredBuyFunding.toString(),
     })
   }
@@ -262,10 +322,10 @@ export const validateExecutionCapitalLimits = (
     instrumentMarket(intent.symbol) === MarketKind.Equity
   const collateral = (proposedOrderNotional * 3n + 1n) / 2n
   const requiredShortFunding = existingOpeningFunding + collateral
-  if (openingShort && !v60PaperEntry && requiredShortFunding > BigInt(snapshot.account.buyingPowerMicros))
+  if (openingShort && !v60PaperEntry && requiredShortFunding > BigInt(buyingPowerMicros))
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
-      availableMicros: snapshot.account.buyingPowerMicros,
+      availableMicros: buyingPowerMicros,
       proposedMicros: requiredShortFunding.toString(),
     })
   if (intent.side === IntentOrderSide.Sell && envelope.afterIntentMinimumAtoms < 0n && !openingShort) {
@@ -304,6 +364,52 @@ export const validateExecutionCapitalLimits = (
       limitMicros: effectiveMaxNetMicros.toString(),
       projectedMicros: projectedNetExposure.toString(),
     })
+  }
+
+  if (
+    isV8PaperEntry &&
+    context.committedF1HedgeHeldDirSymbols !== undefined &&
+    context.committedF1HedgeHeldDirSymbols.length > 0
+  ) {
+    const hedgeSide = intent.side === IntentOrderSide.Buy ? 'LONG' : 'SHORT'
+    const dirSide = hedgeSide === 'LONG' ? 'SHORT' : 'LONG'
+    const heldDirSet = new Set(context.committedF1HedgeHeldDirSymbols)
+    let heldDirExposureMicros = 0n
+    let wrongSide = false
+    for (const position of snapshot.positions) {
+      if (position.symbol === intent.symbol || !heldDirSet.has(position.symbol)) continue
+      const qty = BigInt(position.quantityAtoms)
+      if (qty === 0n) continue
+      if (hedgeSide === 'LONG' ? qty > 0n : qty < 0n) {
+        wrongSide = true
+        break
+      }
+      heldDirExposureMicros += absolute(BigInt(position.marketValueMicros))
+    }
+    const minOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
+    const f1Check = wrongSide
+      ? { admitted: false as const, reason: 'WRONG_RELATIVE_DIRECTION' as const }
+      : evaluateFundedF1Pair({
+          hedgeSide,
+          dirSide,
+          hedgeNotionalMicros: brokerOrderNotional,
+          dirNotionalMicros: heldDirExposureMicros,
+          hedgeExposureNotionalMicros: proposedExposureNotional,
+          dirExposureNotionalMicros: heldDirExposureMicros,
+          unfilledHedgeNotionalMicros:
+            intentExposureNotional < brokerOrderNotional ? intentExposureNotional : brokerOrderNotional,
+          minOrderNotionalMicros,
+        })
+    if (!f1Check.admitted && f1Check.reason !== null) {
+      return Result.fail({
+        _tag: 'F1HedgeExposureReversal',
+        symbol: intent.symbol,
+        reason: f1Check.reason,
+        hedgeNotionalMicros: brokerOrderNotional.toString(),
+        hedgeExposureNotionalMicros: proposedExposureNotional.toString(),
+        heldDirExposureMicros: heldDirExposureMicros.toString(),
+      })
+    }
   }
 
   const projectedDailyTradedNotional = BigInt(context.currentDailyTradedNotionalMicros) + proposedOrderNotional
@@ -351,7 +457,7 @@ export const validateExecutionCapitalLimits = (
       const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
       const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
       return validateBracketRisk(
-        snapshot,
+        { ...snapshot, account: { ...snapshot.account, buyingPowerMicros } },
         intent,
         intent.protection,
         jevBracketRiskBudgets({

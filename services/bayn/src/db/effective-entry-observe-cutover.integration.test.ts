@@ -26,7 +26,9 @@ import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
 import v60ProtocolCutover from '../../migrations/0271_v60_protocol_cutover'
-import v60OrderFlowCutover from '../../migrations/0272_v60_order_flow_cutover'
+import shadowDecisionBindingDetoast from '../../migrations/0272_shadow_decision_binding_detoast'
+import sessionDrawdownHalt from '../../migrations/0273_session_drawdown_halt'
+import v60OrderFlowCutover from '../../migrations/0274_v60_order_flow_cutover'
 import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
 import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
@@ -764,7 +766,7 @@ const protocolCutovers = [
     cutover: v60ProtocolCutover,
   },
   {
-    migrationId: 272,
+    migrationId: 274,
     predecessor: candidateJevProtocolV60Document,
     successor: candidateJevProtocolV60OrderFlowDocument,
     cutover: v60OrderFlowCutover,
@@ -924,7 +926,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         expect(guard?.request).toContain(
           `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
         )
-        if (migrationId === 272) {
+        if (migrationId === 274) {
           expect(guard?.request).toContain(`'${predecessor.equityPolicyHash}'::text`)
           expect(guard?.request).toContain(`'${successor.equityPolicyHash}'::text`)
           expect(successor.equityPolicyHash).not.toBe(predecessor.equityPolicyHash)
@@ -1357,7 +1359,7 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
   const guardedCutovers = [
     { label: '271', cutover: v60ProtocolCutover, prepare: '' },
     {
-      label: '272',
+      label: '274',
       cutover: v60OrderFlowCutover,
       prepare: `UPDATE authority_generations SET strategy_parameter_schema_version='bayn.jev.protocol.v60',
         strategy_parameter_hash='${v60ParamHash}', strategy_protocol_hash='${v60ProtocolHash}';`,
@@ -1485,7 +1487,11 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
 
         // Run migration 0271
         yield* sql.withTransaction(v60ProtocolCutover)
-        if (orderFlow) yield* sql.withTransaction(v60OrderFlowCutover)
+        if (orderFlow) {
+          yield* sql.withTransaction(shadowDecisionBindingDetoast)
+          yield* sql.withTransaction(sessionDrawdownHalt)
+          yield* sql.withTransaction(v60OrderFlowCutover)
+        }
         expect(
           yield* sql`SELECT to_jsonb(g)::text AS row FROM authority_generations g WHERE generation_hash=${v59Gen}`,
         ).toEqual(beforeV59Row)
@@ -1719,7 +1725,7 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
     30_000,
   )
   test(
-    'migration 272 admits order flow under all V60 request constraints and preserves historical rows',
+    'migration 274 admits order flow under all V60 request constraints and preserves historical rows',
     () => checkV60Admission(true),
     30_000,
   )

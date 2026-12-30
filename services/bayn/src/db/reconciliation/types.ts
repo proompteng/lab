@@ -26,6 +26,7 @@ import type {
   ReconciliationMetrics,
   ReconciliationRiskContext,
 } from '../../reconciliation/broker-model'
+import type { SessionDrawdown } from '../../risk/account-protection'
 import type { Observed } from '../../reconciliation/broker-reconciler-model'
 
 export interface BrokerSnapshot {
@@ -72,8 +73,10 @@ export interface FinalExecutionRiskContext {
   readonly dayStartEquityMicros: string | null
   readonly dailyTradedNotionalMicros: string
   readonly peakEquityMicros: string
+  readonly sessionDrawdown?: SessionDrawdown
   readonly committedXenonTripleRisk?: boolean
   readonly committedEntryReferencePriceMicros?: string
+  readonly committedF1HedgeHeldDirSymbols?: readonly string[]
 }
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{

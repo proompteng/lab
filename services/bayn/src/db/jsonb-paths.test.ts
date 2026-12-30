@@ -44,6 +44,9 @@ describe('src/db/jsonb-paths', () => {
       `"decision"."document" #>> '{bindings,accountId}'`,
       [],
     ])
+    expect(
+      compile(jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)),
+    ).toEqual([`"decision"."document" #> '{strategyDecision,evidence,observation,xenonFilledSymbols}'`, []])
     expect(compile(jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds))).toEqual([
       `"closure"."document" #> '{document,orderedIntentIds}'`,
       [],
