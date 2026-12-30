@@ -10,7 +10,8 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { testHash } from '../system-assessment/fixtures.test-support'
 import { operationalRegistrationFixture } from '../system-assessment/operational-period.test-support'
-import type { RecoveryFirstCycleAdvance } from './model'
+import type { RecoveryFirstCycleAdvance, RecoveryFirstWaitingCycleResult } from './model'
+import { earliestProtectionWakeAt } from './recovery-driver/deadlines'
 import { executionAdvanceDeadline, ExecutionDeadlineReason } from './recovery-driver'
 
 const source = nativeJevFixture(undefined, '2026-09-04T14:56:54.802Z')
@@ -168,6 +169,39 @@ test('protection and maximum hold keep making progress independently of pending 
     reason: ExecutionDeadlineReason.Protection,
   })
   expect(executionAdvanceDeadline(pending, at(8_000), policy)?.at).toBe(at(8_001))
+})
+
+test('the earlier of a second held exit and a concurrent admission retry wins', () => {
+  const held: RecoveryFirstWaitingCycleResult = {
+    outcome: 'RECOVERED',
+    action: 'WAITING',
+    cycle: { ...cycle, bindings: { snapshotId: 'a'.repeat(64), decisionHash: 'b'.repeat(64) } },
+    observedAt,
+    waitReason: 'JEV_POSITION_HELD',
+    maximumHoldDueAt: at(40_000),
+    maximumHoldEvaluatedAt: observedAt,
+    concurrentAdmissionWakeAt: at(3_000),
+  }
+  for (const [exitDelay, expectedDelay, reason] of [
+    [1_250, 1_250, ExecutionDeadlineReason.Recovery],
+    [4_500, 3_000, ExecutionDeadlineReason.Eligibility],
+  ] as const) {
+    const other = {
+      ...held,
+      cycle: { ...held.cycle, bindings: { snapshotId: 'c'.repeat(64), decisionHash: 'd'.repeat(64) } },
+      maximumHoldExitAt: at(exitDelay),
+      maximumHoldDueAt: at(exitDelay + 30_000),
+    }
+    for (const waits of [
+      [other, held],
+      [held, other],
+    ]) {
+      const nextWakeAt = earliestProtectionWakeAt(waits, observedAt)
+      expect(nextWakeAt).toBe(at(exitDelay))
+      const pending = { ...advance(held), nextWakeAt: nextWakeAt! }
+      expect(executionAdvanceDeadline(pending, observedAt, policy)).toEqual({ at: at(expectedDelay), reason })
+    }
+  }
 })
 
 test('unknown mutation consistency retains a bounded recovery timer', () => {

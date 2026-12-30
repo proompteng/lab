@@ -1,4 +1,5 @@
 import { decodeBe30Command } from '../execution/be30'
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { canonicalJsonEqualV1 } from '../hash'
 import { JevPositionExitPolicySchema } from '../jev/exit-policy'
 import { XenonHistorySchema } from '../jev/xenon-history'
@@ -150,6 +151,8 @@ const verifyJevPortfolioSourcesWithOptions = (
              td.strategy_decision #>> '{evidence,observation,protocol,equityPolicyHash}' = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
         AND td.strategy_decision #> '{evidence,observation,xenonHistory}'
             IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
+        AND td.strategy_decision -> 'featureFlags'
+            IS NOT DISTINCT FROM ${portfolio.entryFeatureFlags === undefined ? null : JSON.stringify(portfolio.entryFeatureFlags)}::jsonb
         AND NOT EXISTS (
           SELECT 1 FROM intents AS intent WHERE intent.cycle_id = ${cycleId} AND td.ordered_intent_ids ? intent.intent_id
             AND (intent.account_id <> td.account_id OR intent.strategy_name <> 'jev'
@@ -417,7 +420,9 @@ export const readProtectionEvidence = (
           AND c.exit_target #>> '{evidence,portfolio,brokerState,account,accountId}' = c.account_id
           AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
             AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
-            AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = c.exit_target #> '{evidence,portfolio,exitPolicy}'))) AS bound
+            AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = c.exit_target #> '{evidence,portfolio,exitPolicy}'
+            AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
+              OR ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}')))) AS bound
       FROM native_protection_cancel_commands c JOIN intents i USING (intent_id)
       WHERE i.cycle_id = ${cycleId} AND NOT c.reanchor
         AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
@@ -490,6 +495,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
               orderedIntentIds: Schema.Array(Sha256Schema).check(Schema.isMinLength(1)),
               exitPolicy: JevPositionExitPolicySchema,
               xenonHistory: Schema.NullOr(XenonHistorySchema),
+              entryFeatureFlags: Schema.NullOr(RecordedEntryFeatureFlagsSchema),
               protocolVersion: Schema.NullOr(Schema.String),
               equityPolicyHash: Schema.NullOr(Schema.String),
             }),
@@ -501,6 +507,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
             doc."orderedIntentIds" AS "orderedIntentIds",
             doc."strategyDecision" -> 'exitPolicy' AS "exitPolicy",
             doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS "xenonHistory",
+            doc."strategyDecision" -> 'featureFlags' AS "entryFeatureFlags",
             doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS "protocolVersion",
             doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash"
           FROM autonomous_cycle_shadow_decisions AS decision
@@ -573,6 +580,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
             )),
             exitPolicy: entry.exitPolicy,
             ...(entry.xenonHistory === null ? {} : { xenonHistory: entry.xenonHistory }),
+            ...(entry.entryFeatureFlags === null ? {} : { entryFeatureFlags: entry.entryFeatureFlags }),
             entryIntentIds,
             entryFills,
             ...(xenonOpeningEntryOnly ? { xenonOpeningEntryOnly } : {}),

@@ -67,6 +67,10 @@ export class CycleStoreError extends Data.TaggedError('CycleStoreError')<{
   readonly cause?: unknown
 }> {}
 
+export interface ReadDecisionDocumentOptions {
+  readonly includeStoreEvidence?: boolean
+}
+
 export interface CycleStoreShape {
   readonly acquire: (draft: CycleDraft, observedAt: string) => Effect.Effect<CycleAcquireReceipt, CycleStoreError>
   readonly read: (cycleId: string) => Effect.Effect<Option.Option<AutonomousCycle>, CycleStoreError>
@@ -75,6 +79,7 @@ export interface CycleStoreShape {
   ) => Effect.Effect<Option.Option<AutonomousCycle>, CycleStoreError>
   readonly readDecisionDocument: (
     cycleId: string,
+    options?: ReadDecisionDocumentOptions,
   ) => Effect.Effect<Option.Option<CycleDecisionDocument>, CycleStoreError>
   readonly readOldestUnfinished: (
     scope: CycleRecoveryScope,

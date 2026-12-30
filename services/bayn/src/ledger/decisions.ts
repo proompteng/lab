@@ -175,33 +175,50 @@ export const persistedRunQueries = (
   })
 }
 
-export const accountReconciliationQueries = (plan: LedgerPlan, ledger: number): LedgerQueries => ({
+export const accountReconciliationQueriesForCounts = (
+  runKey: bigint,
+  runTag: bigint,
+  accountCount: number,
+  transferCount: number,
+  ledger: number,
+): LedgerQueries => ({
   accounts: {
     ...queryFilter(ledger),
-    user_data_128: plan.runKey,
-    limit: Math.min(LEDGER_BATCH_MAX, plan.accounts.length + 1),
+    user_data_128: runKey,
+    limit: Math.min(LEDGER_BATCH_MAX, accountCount + 1),
   },
   transfers: {
     ...queryFilter(ledger),
-    user_data_64: plan.runTag,
-    limit: Math.min(LEDGER_BATCH_MAX, plan.transfers.length + 1),
+    user_data_64: runTag,
+    limit: Math.min(LEDGER_BATCH_MAX, transferCount + 1),
   },
 })
+
+export const accountReconciliationQueries = (plan: LedgerPlan, ledger: number): LedgerQueries =>
+  accountReconciliationQueriesForCounts(plan.runKey, plan.runTag, plan.accounts.length, plan.transfers.length, ledger)
 
 export const runPlanQueries = (plan: LedgerPlan, ledger: number): LedgerQueries => ({
   accounts: { ...queryFilter(ledger), user_data_128: plan.runKey, limit: plan.accounts.length + 1 },
   transfers: { ...queryFilter(ledger), user_data_64: plan.runTag, limit: plan.transfers.length + 1 },
 })
 
-export const assembleAccountPlan = (
+export interface AccountPlanIndex {
+  readonly runKey: bigint
+  readonly runTag: bigint
+  readonly accountsById: Map<bigint, LedgerAccountRecord>
+  readonly transfersById: Map<bigint, LedgerTransferRecord>
+}
+
+export const assembleAccountPlanIndex = (
   accountId: string,
   plans: readonly LedgerPlan[],
-): Result.Result<LedgerPlan, LedgerValidationError> => {
+): Result.Result<AccountPlanIndex, LedgerValidationError> => {
   const runKey = stableU128('bayn-paper-account-v1', accountId)
   const runTag = stableU64('bayn-paper-account-v1', accountId)
-  const accounts = new Map<bigint, LedgerAccountRecord>()
-  const transfers = new Map<bigint, LedgerTransferRecord>()
-  for (const plan of plans) {
+  const accountsById = new Map<bigint, LedgerAccountRecord>()
+  const transfersById = new Map<bigint, LedgerTransferRecord>()
+  for (let planIndex = 0; planIndex < plans.length; planIndex += 1) {
+    const plan = plans[planIndex]!
     if (plan.runKey !== runKey || plan.runTag !== runTag) {
       return failLedgerValidation({
         operation: 'build-account-reconciliation',
@@ -216,20 +233,27 @@ export const assembleAccountPlan = (
         },
       })
     }
-    for (const account of plan.accounts) {
-      const existing = accounts.get(account.id)
-      if (existing !== undefined && !accountMetadataMatches(account, existing)) {
-        return failLedgerValidation({
-          operation: 'build-account-reconciliation',
-          reason: 'record-mismatch',
-          detail: `accounting account ${account.id} does not match its plan`,
-          material: { kind: 'accounting account', id: account.id, actual: account, expected: existing },
-        })
+    const planAccounts = plan.accounts
+    for (let accountIndex = 0; accountIndex < planAccounts.length; accountIndex += 1) {
+      const account = planAccounts[accountIndex]!
+      const existing = accountsById.get(account.id)
+      if (existing !== undefined) {
+        if (existing !== account && !accountMetadataMatches(account, existing)) {
+          return failLedgerValidation({
+            operation: 'build-account-reconciliation',
+            reason: 'record-mismatch',
+            detail: `accounting account ${account.id} does not match its plan`,
+            material: { kind: 'accounting account', id: account.id, actual: account, expected: existing },
+          })
+        }
+      } else {
+        accountsById.set(account.id, account)
       }
-      if (existing === undefined) accounts.set(account.id, account)
     }
-    for (const transfer of plan.transfers) {
-      if (transfers.has(transfer.id)) {
+    const planTransfers = plan.transfers
+    for (let transferIndex = 0; transferIndex < planTransfers.length; transferIndex += 1) {
+      const transfer = planTransfers[transferIndex]!
+      if (transfersById.has(transfer.id)) {
         return failLedgerValidation({
           operation: 'build-account-reconciliation',
           reason: 'duplicate-transfer',
@@ -237,13 +261,19 @@ export const assembleAccountPlan = (
           material: { accountId, transferId: transfer.id },
         })
       }
-      transfers.set(transfer.id, transfer)
+      transfersById.set(transfer.id, transfer)
     }
   }
-  return Result.succeed({
+  return Result.succeed({ runKey, runTag, accountsById, transfersById })
+}
+
+export const assembleAccountPlan = (
+  accountId: string,
+  plans: readonly LedgerPlan[],
+): Result.Result<LedgerPlan, LedgerValidationError> =>
+  Result.map(assembleAccountPlanIndex(accountId, plans), ({ runKey, runTag, accountsById, transfersById }) => ({
     runKey,
     runTag,
-    accounts: [...accounts.values()].sort((left, right) => (left.id < right.id ? -1 : 1)),
-    transfers: [...transfers.values()].sort((left, right) => (left.id < right.id ? -1 : 1)),
-  })
-}
+    accounts: [...accountsById.values()].sort((left, right) => (left.id < right.id ? -1 : 1)),
+    transfers: [...transfersById.values()].sort((left, right) => (left.id < right.id ? -1 : 1)),
+  }))

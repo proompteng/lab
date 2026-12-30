@@ -60,6 +60,7 @@ import {
 } from '../mutation-interpreter'
 import {
   computeExecutionAdvanceDeadline,
+  earliestProtectionWakeAt,
   recoveryFirstCycleNextDelayMs,
   runRestateAdvanceWithinTimeout,
   type DecisionReadinessContinuationDelayFn,
@@ -303,9 +304,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
                 : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
-        return { result, origin: undefined }
+        return { result, origin: undefined, nextWakeAt: earliestProtectionWakeAt(timedWaits, observedAt) }
       }).pipe(
-        Effect.flatMap(({ result, nextDelayMs, origin }) =>
+        Effect.flatMap(({ result, nextDelayMs, nextWakeAt, origin }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
             Effect.map((observation) => {
               const retainedObservation = retainPositionMarks(
@@ -335,6 +336,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
                 observation: finalObservation,
                 result,
                 ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
+                ...(nextWakeAt === undefined || finalObservation.result === 'FAILURE' ? {} : { nextWakeAt }),
               }
             }),
           ),
@@ -555,7 +557,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           result?.outcome === 'RECOVERED' &&
           result.action === 'WAITING' &&
           result.readiness !== undefined &&
-          [
+          ([
             DecisionReadinessReason.SnapshotUnavailable,
             DecisionReadinessReason.SnapshotCoverage,
             DecisionReadinessReason.SnapshotStale,
@@ -563,7 +565,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
             DecisionReadinessReason.LookbackWarmup,
             DecisionReadinessReason.SignalWindowObserved,
             DecisionReadinessReason.DecisionPending,
-          ].includes(result.readiness.reason) &&
+          ].includes(result.readiness.reason) ||
+            (result.readiness.reason === DecisionReadinessReason.NoEligibleCandidate &&
+              result.entryAbstention === undefined)) &&
           result.cycle.state === CycleState.Active &&
           result.cycle.bindings.snapshotId === undefined &&
           result.cycle.bindings.decisionHash === undefined

@@ -10,8 +10,9 @@ import { positionProtectionIntervalMs } from '../../jev/exit-policy'
 import { continuousExecutionPolicy } from '../../market-hours'
 import { operationCurrentTimeMillis, operationTimeoutOrElse } from '../../operation-timeout'
 import { ActiveExecutionStages, type ActiveExecutionStage, withObservedStage } from '../../telemetry'
+import { utcInstantFromEpochMillis } from '../../time'
 import { mutationCyclePassTimeoutError } from '../decision-builder'
-import type { RecoveryFirstCycleAdvance } from '../model'
+import type { RecoveryFirstCycleAdvance, RecoveryFirstWaitingCycleResult } from '../model'
 
 export const runRestateAdvanceWithinTimeout = <A, E, R>(
   operationPermit: Semaphore.Semaphore,
@@ -143,6 +144,26 @@ export const maximumHoldContinuationDelayMs = (
   return evaluatedAt < dueAt && evaluatedAt <= Date.parse(observedAt) ? 1 : undefined
 }
 
+const protectionContinuationDelayMs = (
+  wait: RecoveryFirstWaitingCycleResult,
+  observedAt: string,
+): number | undefined => {
+  const evidence = executionEvidenceContinuationDelayMs(wait, positionProtectionIntervalMs, observedAt)
+  return maximumHoldContinuationDelayMs(wait, evidence ?? positionProtectionIntervalMs, observedAt) ?? evidence
+}
+
+export const earliestProtectionWakeAt = (
+  waits: readonly RecoveryFirstWaitingCycleResult[],
+  observedAt: string,
+): string | undefined => {
+  let earliestMs: number | undefined
+  for (const wait of waits) {
+    const delayMs = protectionContinuationDelayMs(wait, observedAt)
+    if (delayMs !== undefined && (earliestMs === undefined || delayMs < earliestMs)) earliestMs = delayMs
+  }
+  return earliestMs === undefined ? undefined : utcInstantFromEpochMillis(Date.parse(observedAt) + earliestMs)
+}
+
 export enum ExecutionDeadlineReason {
   Eligibility = 'Eligibility',
   Expiry = 'Expiry',
@@ -217,7 +238,11 @@ export const computeExecutionAdvanceDeadline = (
     } else if (result.outcome === 'RECOVERED') {
       const handoff = unusedEntryHandoffDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
       if (handoff !== undefined) after(handoff, ExecutionDeadlineReason.StateTransition)
-      if (result.action === 'ACTIVATED' || result.action === 'BOUND_DECISION')
+      if (
+        result.action === 'ACTIVATED' ||
+        result.action === 'BOUND_DECISION' ||
+        ('hasRemainingActiveCycles' in result && result.hasRemainingActiveCycles === true)
+      )
         after(1, ExecutionDeadlineReason.StateTransition)
       if (result.action === 'WAITING') {
         const cycle = result.cycle
@@ -254,8 +279,6 @@ export const computeExecutionAdvanceDeadline = (
             add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
           }
         }
-        const hold = maximumHoldContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
-        if (hold !== undefined) after(hold, ExecutionDeadlineReason.Protection)
         if (result.entryExpiryDueAt !== undefined) {
           const entryExpiryMs = Date.parse(result.entryExpiryDueAt)
           const resultObservedMs = Date.parse(result.observedAt)
@@ -267,7 +290,7 @@ export const computeExecutionAdvanceDeadline = (
             }
           }
         }
-        const protection = executionEvidenceContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+        const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
         if (bound) {
           const closeStartAt =
