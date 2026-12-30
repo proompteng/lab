@@ -25,10 +25,18 @@
   font-weight: 500;
   font-size: 13px;
 }
-.versions button:enabled:hover {
-  background: #ffffff1b;
+@media (hover: hover) and (pointer: fine) {
+  .versions button:enabled:hover {
+    background: #ffffff1b;
+  }
+  .recovery summary:hover {
+    color: #fff;
+  }
 }
-.versions :is(button, textarea):focus-visible {
+.versions button:enabled:active {
+  opacity: 0.78;
+}
+.versions :is(button, textarea, summary):focus-visible {
   outline: 2px solid #82baff;
   outline-offset: 2px;
 }
@@ -52,10 +60,16 @@
   width: 21px;
   height: 21px;
 }
+.status time {
+  white-space: nowrap;
+}
 .status p,
 .hint {
   font-size: 13px;
   color: #acadb6;
+}
+.info {
+  color: #a7bdd9;
 }
 .alert {
   color: #edbf80;
@@ -80,7 +94,6 @@
   text-align: left;
   table-layout: fixed;
   width: 100%;
-  margin-bottom: 12px;
 }
 .versions th,
 .versions td {
@@ -114,38 +127,55 @@
   color: #edbf80;
   font-size: 12px;
 }
-.note {
-  margin-top: 16px;
-}
+.note,
 .work {
-  padding: 16px 0;
+  margin-block: 12px;
+  font-size: 13px;
 }
 .work p {
-  margin-top: 5px;
-  font-size: 13px;
+  color: #b8b9c1;
 }
 .recovery {
+  border-bottom: 1px solid #ffffff15;
+}
+.recovery summary,
+.recovery > div {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 12px 20px;
-  padding: 15px 0;
-  border-top: 1px solid #ffffff15;
+  gap: 8px;
+}
+.recovery summary {
+  min-height: 44px;
+  border-radius: 8px;
+  font-weight: 500;
+  list-style: none;
+  cursor: default;
+}
+.recovery summary:focus-visible {
+  outline-offset: -2px;
+}
+.recovery summary::-webkit-details-marker {
+  display: none;
+}
+.recovery summary svg {
+  color: #acadb6;
+}
+.recovery[open] summary svg {
+  transform: rotate(90deg);
 }
 .recovery > div {
-  flex: 1 1 270px;
+  flex-wrap: wrap;
+  padding: 6px 0 14px 24px;
 }
 .recovery p {
-  margin-top: 5px;
-  font-size: 13px;
+  flex: 1 1 185px;
 }
 .recovery button:disabled {
   opacity: 0.6;
 }
 .actions {
   flex-wrap: wrap;
-  padding: 18px 0;
-  border-top: 1px solid #ffffff15;
+  padding: 16px 0;
 }
 .actions > :is(p, div) {
   width: 100%;
@@ -163,8 +193,10 @@
   background: #eeeef0;
   color: #181819;
 }
-.versions .primary:enabled:hover {
-  background: #fff;
+@media (hover: hover) and (pointer: fine) {
+  .versions .primary:enabled:hover {
+    background: #fff;
+  }
 }
 @container settings (width < 540px) {
   .difference {
