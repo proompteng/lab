@@ -715,10 +715,17 @@ describe('V60 P2 sizing and reservation correctness', () => {
       equityMicros: '100000000000',
       buyingPowerMicros: '400000000000',
     })
-    // Empty trades forces fallback tight fresh quote pricing: entry = ceil(bid * 0.999) < bid, so exposurePrice = bid.
-    const noTradesObs = {
+    // A small pullback print just below bid retains entry = floor(bid * 0.999) < bid, so exposurePrice = bid.
+    const pullbackObs = {
       ...obsOf(baseFix),
-      snapshot: { ...baseFix.snapshot, trades: [] },
+      snapshot: {
+        ...baseFix.snapshot,
+        trades: baseFix.snapshot.trades.map((trade) =>
+          trade.symbol === 'QQQ'
+            ? { ...trade, price: Number((baseFix.snapshot.latestQuotes['QQQ']!.bidPrice - 0.01).toFixed(2)) }
+            : trade,
+        ),
+      },
     }
     const order = makeOrder('QQQ', 'SHORT', 100, 100_000_000_000n, 'P2_MID_ETF')
     const baseCap = capOf(baseFix)
@@ -733,7 +740,7 @@ describe('V60 P2 sizing and reservation correctness', () => {
       return baseCap.availableSharesFor(side, entryPriceMicros, stopLimitPriceMicros)
     }
     const funded = Result.getOrThrow(
-      fundXenonEntry(noTradesObs, order, spyAvailableSharesFor, {
+      fundXenonEntry(pullbackObs, order, spyAvailableSharesFor, {
         executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
         minute: 180,
         originatingMinute: 180,
@@ -766,7 +773,7 @@ describe('V60 P2 sizing and reservation correctness', () => {
     expect(fundedWithEcon.conservativeEconomics?.requiredBuyingPowerMicros).toBe(expectedBp)
 
     const exact = Result.getOrThrow(
-      fundXenonEntry(noTradesObs, order, baseCap.availableSharesFor, {
+      fundXenonEntry(pullbackObs, order, baseCap.availableSharesFor, {
         executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
         minute: 180,
         originatingMinute: 180,
@@ -777,7 +784,7 @@ describe('V60 P2 sizing and reservation correctness', () => {
       }),
     )!
     const oneMicroShort = Result.getOrThrow(
-      fundXenonEntry(noTradesObs, order, baseCap.availableSharesFor, {
+      fundXenonEntry(pullbackObs, order, baseCap.availableSharesFor, {
         executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
         minute: 180,
         originatingMinute: 180,
