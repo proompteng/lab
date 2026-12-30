@@ -16,7 +16,7 @@ import {
   type KafkaProjectionRead,
   type KafkaMarketProjection,
 } from './kafka'
-import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday/model'
+import { IntradaySnapshotFailure, type IntradaySnapshotQuery, type ObservedPricingQuoteState } from '../intraday/model'
 
 export type ProjectionStatus = Effect.Success<KafkaMarketProjection['Service']['status']>
 
@@ -41,6 +41,11 @@ type ProjectionWorkerOperation =
   | { readonly operation: 'check' | 'status' | 'stop' }
   | { readonly operation: 'cancel' }
   | { readonly operation: 'entry-feature'; readonly query: IntradaySnapshotQuery }
+  | {
+      readonly operation: 'pricing-quote'
+      readonly query: IntradaySnapshotQuery
+      readonly sustainedStaleAfterMs: number
+    }
   | { readonly operation: 'read'; readonly query: IntradaySnapshotQuery }
 export type ProjectionWorkerRequest =
   | (ProjectionWorkerOperation & { readonly id: number })
@@ -59,6 +64,7 @@ export type ProjectionWorkerResponse =
     }
   | { readonly _tag: 'Checked'; readonly id: number; readonly status: ProjectionStatus }
   | { readonly _tag: 'EntryFeature'; readonly id: number; readonly available: boolean }
+  | { readonly _tag: 'PricingQuote'; readonly id: number; readonly state: ObservedPricingQuoteState }
   | { readonly _tag: 'Status'; readonly id: number; readonly value: ProjectionStatus }
   | { readonly _tag: 'Stopped'; readonly id: number }
   | {
@@ -506,6 +512,14 @@ export const makeThreadedKafkaProjection = (
             reply._tag === 'EntryFeature'
               ? Effect.succeed(reply.available)
               : Effect.fail(unavailable('Kafka projection returned the wrong entry feature response')),
+          ),
+        ),
+      inspectPricingQuote: (query: IntradaySnapshotQuery, sustainedStaleAfterMs: number) =>
+        request({ operation: 'pricing-quote', query, sustainedStaleAfterMs }).pipe(
+          Effect.flatMap((reply) =>
+            reply._tag === 'PricingQuote'
+              ? Effect.succeed(reply.state)
+              : Effect.fail(unavailable('Kafka projection returned the wrong pricing quote response')),
           ),
         ),
       read,
