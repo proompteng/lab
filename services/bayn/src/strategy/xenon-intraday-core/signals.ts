@@ -1537,6 +1537,7 @@ export class XenonIntradayCorePlanner {
           val150,
           atr,
           dvol: dv,
+          histCloses: this.histCloses,
           observed: { quotes: obsQuotes, windowStats: obsStats },
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),

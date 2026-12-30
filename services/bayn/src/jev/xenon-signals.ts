@@ -12,7 +12,10 @@ import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
+  computeCausalObservedP2Residuals,
   computeObservedAtr10Bps,
+  isValidPositiveQuote,
+  OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
@@ -458,6 +461,73 @@ export const rollingCloseRejection = (
   return undefined
 }
 
+const approvedCandidateSet = new Set<string>(v52CandidateSymbols)
+
+const medianFiniteValues = (values: readonly number[]): number => {
+  const finite = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b)
+  if (finite.length === 0) return Number.NaN
+  const mid = finite.length >> 1
+  return finite.length % 2 === 1 ? finite[mid]! : 0.5 * (finite[mid - 1]! + finite[mid]!)
+}
+
+const computeGraceResidualsByIndex = (input: {
+  readonly bySymbol: ReadonlyMap<string, ReadonlyMap<number, Bar>>
+  readonly lookbackStartMinute: number
+  readonly endMinute: number
+  readonly histCloses: readonly (readonly number[])[]
+  readonly dvol: readonly number[]
+  readonly observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
+}) => {
+  const { bySymbol, lookbackStartMinute, endMinute, histCloses, dvol, observedQuotes } = input
+  const maxDrift = OBSERVED_P2_RANKING_CONFIG.maxQuoteToBarDriftBps
+  const retBpsByIndex = symbols.map(({ symbol }, si): number | null => {
+    const symbolBars = bySymbol.get(symbol)
+    if (symbolBars === undefined) return null
+    const startBar = symbolBars.get(lookbackStartMinute)
+    const endBar = symbolBars.get(endMinute)
+    if (
+      startBar === undefined ||
+      endBar === undefined ||
+      !Number.isFinite(startBar.close) ||
+      startBar.close <= 0 ||
+      !Number.isFinite(endBar.close) ||
+      endBar.close <= 0
+    ) {
+      return null
+    }
+    const stats = extractObservedWindowStats(symbolBars, lookbackStartMinute, endMinute)
+    if (
+      stats === null ||
+      !Number.isFinite(stats.windowDollarVolumeUsd) ||
+      stats.windowDollarVolumeUsd <= 0 ||
+      (stats.retRecentBps !== null && !Number.isFinite(stats.retRecentBps)) ||
+      (stats.windowVwap !== null && (!Number.isFinite(stats.windowVwap) || stats.windowVwap <= 0)) ||
+      stats.pathEfficiency === null ||
+      !Number.isFinite(stats.pathEfficiency) ||
+      stats.pathEfficiency < 0 ||
+      stats.pathEfficiency > 1 + 1e-6
+    ) {
+      return null
+    }
+    const retBps = (endBar.close * 10_000) / startBar.close - 10_000
+    if (!Number.isFinite(retBps)) return null
+    const quote = observedQuotes?.[si] ?? null
+    if (quote !== null) {
+      if (!isValidPositiveQuote(quote)) return null
+      const driftBps = (quote.midPrice * 10_000) / endBar.close - 10_000
+      if (!Number.isFinite(driftBps) || Math.abs(driftBps) > maxDrift) return null
+    }
+    return retBps
+  })
+  return computeCausalObservedP2Residuals({
+    symbols,
+    approved: approvedCandidateSet,
+    retBpsByIndex,
+    dvol,
+    histCloses,
+  })
+}
+
 export const observedRollingContinuationRejection = (input: {
   readonly symbol: string
   readonly side: XenonOrderSide
@@ -478,42 +548,33 @@ export const observedRollingContinuationRejection = (input: {
     return `Xenon target ${symbol} lacks a valid observed cutoff timestamp during grace`
   }
   const openNanos = BigInt(open) * 1_000_000n
-  const byMinute = new Map<number, Bar>()
-  for (const bar of bars) {
-    if (bar.symbol !== symbol || !bar.final) continue
-    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
-    const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
-    if (
-      !Number.isInteger(parsedIndex) ||
-      parsedIndex < 0 ||
-      parsedIndex > minute ||
-      parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n
-    ) {
-      continue
-    }
-    if (bar.ingestedAt !== undefined) {
-      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
-      if (ingestedNanos === null || ingestedNanos > cutoffNanos) continue
-    }
-    if (byMinute.has(parsedIndex)) {
-      return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
-    }
-    byMinute.set(parsedIndex, bar)
+  const indexedBars = indexXenonBarsBySymbol(bars, open, openNanos, minute, cutoffNanos)
+  if (Result.isFailure(indexedBars)) {
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
   }
+  const bySymbol = indexedBars.success
+  const byMinute = bySymbol.get(symbol)
   const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
-  const excluded = (manifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)
+  const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
   const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-  const quote = extractObservedQuote(
-    symbol,
-    latestQuotes?.[symbol],
-    cutoffNanos,
-    openNanos,
-    effectiveMaxQuoteAgeMs,
-    excluded,
+  const observedQuotes = symbols.map(({ symbol: sym }) =>
+    extractObservedQuote(
+      sym,
+      latestQuotes?.[sym],
+      cutoffNanos,
+      openNanos,
+      effectiveMaxQuoteAgeMs,
+      excludedSymbols.has(sym),
+    ),
   )
-  const windowStats = extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
+  const targetIndex = symbolIndexByName.get(symbol)
+  const quote = targetIndex === undefined ? null : observedQuotes[targetIndex]
+  const windowStats = byMinute === undefined ? null : extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
   let atrBps: number | undefined
+  let residBps: number | undefined
   if (validHistory(xenonHistory)) {
+    const histCloses: number[][] = []
+    const histDvols: number[][] = []
     const ranges: number[] = []
     let valid = true
     for (const day of xenonHistory) {
@@ -521,23 +582,49 @@ export const observedRollingContinuationRejection = (input: {
         valid = false
         break
       }
-      const stats = day.symbols[symbol]
-      if (stats === undefined) {
-        valid = false
-        break
+      const closesRow: number[] = []
+      const dvolsRow: number[] = []
+      for (const { symbol: sym } of symbols) {
+        const stats = day.symbols[sym]
+        if (stats === undefined) {
+          valid = false
+          break
+        }
+        closesRow.push(stats.close)
+        dvolsRow.push(stats.volume * stats.close)
+        if (sym === symbol) ranges.push(stats.rangeBps)
       }
-      ranges.push(stats.rangeBps)
+      if (!valid) break
+      histCloses.push(closesRow)
+      histDvols.push(dvolsRow)
     }
-    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+    if (valid) {
+      atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+      const dvolTail = histDvols.slice(-policy.dvolLookbackSessions)
+      const dvol = symbols.map((_, si) => {
+        const med = medianFiniteValues(dvolTail.map((row) => row[si] ?? Number.NaN))
+        return Number.isFinite(med) && med > 0 ? med : 0
+      })
+      const residuals = computeGraceResidualsByIndex({
+        bySymbol,
+        lookbackStartMinute,
+        endMinute: minute,
+        histCloses,
+        dvol,
+        observedQuotes,
+      })
+      residBps = targetIndex === undefined ? undefined : residuals[targetIndex]?.residBps
+    }
   }
   return observedP2ContinuationRejection({
     symbol,
     side,
-    startClose: byMinute.get(lookbackStartMinute)?.close,
-    endClose: byMinute.get(minute)?.close,
+    startClose: byMinute?.get(lookbackStartMinute)?.close,
+    endClose: byMinute?.get(minute)?.close,
     quote,
     windowStats,
     atrBps,
+    residBps,
   })
 }
 
@@ -778,7 +865,16 @@ export const evaluateXenonPlanWithFullBasket = (
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
       if (observedP2Active) {
-        const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
+        const metrics = planner.exportSignalMetrics()
+        const observedAtr10Bps = metrics.atr10Bps
+        const graceResiduals = computeGraceResidualsByIndex({
+          bySymbol,
+          lookbackStartMinute: signalLookbackStartMinute,
+          endMinute: minute,
+          histCloses,
+          dvol: metrics.dvol10Usd,
+          observedQuotes,
+        })
         orders = orders.filter((order) => {
           if (order.action !== 'ENTER') return true
           const bars = bySymbol.get(order.symbol)
@@ -793,6 +889,7 @@ export const evaluateXenonPlanWithFullBasket = (
               windowStats:
                 bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              residBps: symbolIndex === undefined ? undefined : graceResiduals[symbolIndex]?.residBps,
             }) === undefined
           )
         })
