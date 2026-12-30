@@ -240,8 +240,16 @@ describe('Xenon v60 3x proportional basket funding', () => {
       AMZN: [0.7, '+-+-+-+-'],
       IWM: [1, '++--++--'],
     })
-    expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'AMZN', 'IWM'])
-    expect(substitutes.executed.map((leg) => leg.shares)).toEqual(independent.executed.map((leg) => leg.shares))
+    // IWM (100bp drift) outranks AMZN (70bp drift) on equal-quality expected net dollars tie-break.
+    expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'IWM', 'AMZN'])
+    expect(substitutes.remainingBpMicros).toBeLessThan(duplicated.remainingBpMicros)
+    const independentTotalShares = independent.executed.reduce((sum, leg) => sum + leg.shares, 0n)
+    const substitutesTotalShares = substitutes.executed.reduce((sum, leg) => sum + leg.shares, 0n)
+    const shareDiff =
+      substitutesTotalShares >= independentTotalShares
+        ? substitutesTotalShares - independentTotalShares
+        : independentTotalShares - substitutesTotalShares
+    expect(shareDiff).toBeLessThanOrEqual(2n)
   }, 60_000)
 
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {

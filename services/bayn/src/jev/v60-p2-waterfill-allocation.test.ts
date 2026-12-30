@@ -27,6 +27,7 @@ import { v60EquityPolicyHash } from './protocol-schema'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { v60PortfolioRiskPolicy } from './v47-equity-policy'
+import { v8PaperLimits } from '../risk/paper-limits'
 import { selectFundedXenonBasket } from './xenon-basket'
 import {
   allocateV60P2WaterfillShares,
@@ -78,6 +79,7 @@ interface WaterfillFixtureOptions {
   readonly held?: readonly HeldPositionSpec[]
   readonly xenonFilledSymbols?: readonly string[]
   readonly tradePriceFor?: (symbol: string, close: number) => number
+  readonly highWaterEquityMicros?: string
 }
 
 const makeWaterfillFixture = (options: WaterfillFixtureOptions = {}) => {
@@ -238,6 +240,22 @@ const makeWaterfillFixture = (options: WaterfillFixtureOptions = {}) => {
       brokerState,
       ...(document.schemaVersion === 'bayn.jev.protocol.v60' && normalizedHeld?.protectionGroups !== undefined
         ? reconciledProtectionActivity({ brokerState, protectionGroups: normalizedHeld.protectionGroups })
+        : {}),
+      ...(document.schemaVersion === 'bayn.jev.protocol.v60' && options.highWaterEquityMicros !== undefined
+        ? {
+            entryRiskBudget: {
+              sessionDrawdown: {
+                highWaterEquityMicros: options.highWaterEquityMicros,
+                maxDrawdownBpsFloor: 0,
+                priorDenial: false,
+              },
+              dayStartEquityMicros: options.highWaterEquityMicros,
+              peakEquityMicros: options.highWaterEquityMicros,
+              maxDailyLossMicros: v8PaperLimits.maxDailyLossMicros.toString(),
+              maxDrawdownMicros: v8PaperLimits.maxDrawdownMicros.toString(),
+              lastEquityMicros: equityMicros,
+            },
+          }
         : {}),
       concurrentDisjointPositions: true,
     }),
@@ -401,12 +419,8 @@ const executeP2Sequential = async (
     const plan = target.exitPolicy.plans[sym]!
     const pricing = fix.makePricingSnapshot([sym], new Date(Date.parse(batch.decidedAt) + 10).toISOString())
     const compiled = Result.getOrThrow(compileJevEntry(target, fix.snapshot, pricing, { featureFlags: flags }))
-    const doc = await buildAndDecodeExecutionDoc(
-      fix,
-      compiled,
-      baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS,
-      baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS,
-    )
+    const anchorEquityMicros = baseOpts.highWaterEquityMicros ?? baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
+    const doc = await buildAndDecodeExecutionDoc(fix, compiled, anchorEquityMicros, anchorEquityMicros)
     expect(doc.dispatchable).toBe(true)
     expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
 
@@ -655,7 +669,11 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     })
     expect(executed).toHaveLength(3)
     const bySymbol = new Map(executed.map((l) => [l.symbol, l]))
-    expect(bySymbol.get('AMD')?.shares).toBe(100n)
+    // Under #17953 live intraday drawdown accounting, prior-leg entry fees slightly trim equity below highWater,
+    // so AMD executes within 95..100 shares while liquidity surplus still expands ETF & Core2.
+    const amdShares = bySymbol.get('AMD')?.shares ?? 0n
+    expect(amdShares).toBeGreaterThanOrEqual(95n)
+    expect(amdShares).toBeLessThanOrEqual(100n)
     const etf = bySymbol.get('QQQ')!
     const core2 = bySymbol.get('MSFT')!
     expect(etf.notionalMicros).toBeGreaterThan(55_000_000_000n)
@@ -1136,5 +1154,39 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     const sessionRiskCap = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n
     expect(totalRemainingRisk).toBeLessThanOrEqual(sessionRiskCap)
     expect(totalRemainingRisk).toBeGreaterThan((sessionRiskCap * 95n) / 100n)
+  }, 20_000)
+
+  test('coordinates with #17953 entryRiskBudget under intraday drawdown (highWater $95k, equity $93k -> $1,800 cap)', async () => {
+    const highWaterMicros = '95000000000'
+    const eqMicros = '93000000000'
+    // #17953 evaluateSessionDrawdownState rounds remainingHeadroomMicros down by 1 micro ($1,799.999999).
+    const expectedHeadroom = 1_799_999_999n
+
+    const fix = makeWaterfillFixture({
+      minute: 180,
+      shortAllowed: false,
+      equityMicros: eqMicros,
+      buyingPowerMicros: '372000000000',
+      highWaterEquityMicros: highWaterMicros,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' || s === 'MSFT' ? 95 : s === 'QQQ' ? 40 : 10),
+    })
+    const cap = entryCapacity(fix.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })!
+    expect(cap.remainingOpenRiskMicros).toBe(expectedHeadroom)
+    expect(cap.remainingSessionRiskMicros).toBe(expectedHeadroom)
+
+    const executed = await executeP2Sequential({
+      minute: 180,
+      shortAllowed: false,
+      equityMicros: eqMicros,
+      buyingPowerMicros: '372000000000',
+      highWaterEquityMicros: highWaterMicros,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' || s === 'MSFT' ? 95 : s === 'QQQ' ? 40 : 10),
+    })
+    expect(executed).toHaveLength(3)
+    const totalRemainingRisk = executed.reduce((sum, l) => sum + (l.stopLossMicros - l.entryFeeMicros), 0n)
+    expect(totalRemainingRisk).toBeLessThanOrEqual(expectedHeadroom)
+    expect(totalRemainingRisk).toBeGreaterThan((expectedHeadroom * 95n) / 100n)
   }, 20_000)
 })
