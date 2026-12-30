@@ -37,7 +37,10 @@ const CandidateEtfSymbolsSchema = Schema.Array(Schema.String).check(
     (symbols) =>
       symbols.length === lastLiquidBroadEtfSymbols.length &&
       symbols.every((symbol, index) => symbol === lastLiquidBroadEtfSymbols[index]),
-    { expected: 'the exact broad ETF candidate universe from v52CandidateSymbols (IWM, QQQ; excluding context-only SPY)' },
+    {
+      expected:
+        'the exact broad ETF candidate universe from v52CandidateSymbols (IWM, QQQ; excluding context-only SPY)',
+    },
   ),
 )
 
@@ -82,9 +85,10 @@ export const defaultLastLiquidEtfPolicy: LastLiquidEtfPolicy = freezeEvidence({
 })
 
 export const decodeLastLiquidEtfPolicy = (input: unknown) =>
-  Schema.decodeUnknownResult(LastLiquidEtfPolicySchema, strictParseOptions)(input).pipe(
-    Result.map((policy) => freezeEvidence(policy)),
-  )
+  Schema.decodeUnknownResult(
+    LastLiquidEtfPolicySchema,
+    strictParseOptions,
+  )(input).pipe(Result.map((policy) => freezeEvidence(policy)))
 
 export const lastLiquidEtfPolicyHash = (policy: LastLiquidEtfPolicy) => canonicalHashV1Result(policy)
 
@@ -169,7 +173,10 @@ export const effectiveLastLiquidEtfHoldMinutes = (input: {
   ) {
     return 0
   }
-  if (input.effectiveMinute < policy.signalMinute || input.effectiveMinute > policy.signalMinute + policy.maxGraceMinutes) {
+  if (
+    input.effectiveMinute < policy.signalMinute ||
+    input.effectiveMinute > policy.signalMinute + policy.maxGraceMinutes
+  ) {
     return 0
   }
   const exitMinute = xenonFlattenMinute(input.totalMinutes) - 2

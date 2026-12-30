@@ -150,9 +150,9 @@ describe('bayn.xenon-last-liquid-etf-policy.v1', () => {
       observations: [obs('QQQ', 400, 402, 403)],
     }
 
-    expect(
-      evaluateLastLiquidEtfPolicy({ ...base, totalMinutes: 210, minute: 179 }).sessionRejectionReason,
-    ).toBe('SHORTENED_SESSION_EXCLUDED')
+    expect(evaluateLastLiquidEtfPolicy({ ...base, totalMinutes: 210, minute: 179 }).sessionRejectionReason).toBe(
+      'SHORTENED_SESSION_EXCLUDED',
+    )
     expect(evaluateLastLiquidEtfPolicy({ ...base, minute: 329 }).sessionRejectionReason).toBe('P2_NOT_EXITED')
     expect(evaluateLastLiquidEtfPolicy({ ...base, minute: 358 }).sessionRejectionReason).toBe(
       'OUTSIDE_FINAL_INTERVAL_WINDOW',
