@@ -1248,11 +1248,6 @@ describe('v60 triple-risk final broker submit fence', () => {
               intent,
               account: afterLoss,
               peakEquityMicros: '100080975000',
-              sessionDrawdown: {
-                highWaterEquityMicros: afterLoss.equityMicros,
-                priorDenial: false,
-                maxDrawdownBpsFloor: 0,
-              },
               committedXenonTripleRisk: enabled,
               committedEntryReferencePriceMicros: '100000000',
             })
@@ -1360,11 +1355,6 @@ describe('v60 triple-risk final broker submit fence', () => {
         const { deps } = makeEntryRuntimeSetup({
           intent,
           account: { ...afterLoss, buyingPowerMicros: power.toString() },
-          sessionDrawdown: {
-            highWaterEquityMicros: afterLoss.equityMicros,
-            priorDenial: false,
-            maxDrawdownBpsFloor: 0,
-          },
           committedXenonTripleRisk: true,
           committedEntryReferencePriceMicros: '100000000',
         })
@@ -1465,6 +1455,13 @@ describe('v60 triple-risk final broker submit fence', () => {
           const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
           expect(result.posts).toBe(allowed ? 1 : 0)
           expect(failureTag(result.exit)).toBe(expectedFailure)
+          if (expectedFailure === 'ProjectedEntryRiskExceeded' && Exit.isFailure(result.exit)) {
+            expect(Cause.squash(result.exit.cause)).toMatchObject({
+              _tag: 'ProjectedEntryRiskExceeded',
+              budget: 'session',
+              remainingMicros: '0',
+            })
+          }
         }
       }
     })
@@ -1727,8 +1724,8 @@ describe('v60 triple-risk final broker submit fence', () => {
     })
 
     for (const [flags, longShares, shortShares] of [
-      [defaultBaynFeatureFlags, 175, 175],
-      [TRIPLE_RISK_FLAGS, 527, 480],
+      [defaultBaynFeatureFlags, 198, 198],
+      [TRIPLE_RISK_FLAGS, 598, 410],
     ] as const) {
       test(`releases the exact ${flags.xenonTripleRisk ? '3x' : '1x'} F3 pair after a loss, including the filled first leg`, async () => {
         const heldPositions: HeldPositionSpec[] = []
@@ -1863,11 +1860,6 @@ describe('v60 triple-risk final broker submit fence', () => {
           intent,
           account,
           peakEquityMicros: '100080975000',
-          sessionDrawdown: {
-            highWaterEquityMicros: afterLoss.equityMicros,
-            priorDenial: false,
-            maxDrawdownBpsFloor: 0,
-          },
           committedXenonTripleRisk: true,
         }).deps
       const initial = setup(afterLoss)
@@ -1888,7 +1880,7 @@ describe('v60 triple-risk final broker submit fence', () => {
       expect(Exit.isFailure(current.exit) && Cause.squash(current.exit.cause)).toEqual({
         _tag: 'ProjectedEntryRiskExceeded',
         budget: 'order',
-        remainingMicros: '1943498760',
+        remainingMicros: '1943504010',
         projectedMicros: '1943504217',
       })
     })

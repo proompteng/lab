@@ -18,7 +18,6 @@ export const xenonPaperEntryLimits = (equityMicros: bigint, tripleRisk: boolean)
   const weightLimit = (bps: number) => (equityMicros > 0n ? (equityMicros * BigInt(bps)) / 10_000n : 0n)
   return {
     ...limits,
-    maxOrderRiskBps: sizing.entryRiskBudgetBps,
     maxOrderRiskMicros: weightLimit(sizing.entryRiskBudgetBps),
     maxSymbolExposureMicros: cappedMicros(
       limits.maxSymbolExposureMicros,

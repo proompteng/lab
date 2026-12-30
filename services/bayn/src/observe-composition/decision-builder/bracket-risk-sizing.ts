@@ -1,7 +1,6 @@
 import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { Result } from 'effect'
 
-import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import { OrderSide, OrderType, type NativeProtection } from '../../execution/contracts'
 import { deriveExecutionIntentPricing } from '../../execution/intent-pricing'
 import {
@@ -11,15 +10,6 @@ import {
   priceBracketEntry,
   type EntryRiskBudgetEvaluation,
 } from '../../execution/mutation-authority/bracket-risk'
-import {
-  absolute,
-  existingOpeningOrderFundingMicros,
-  flattenOpenOrders,
-  ocoOrderGroupKey,
-  priceOpenOrders,
-  verifiedWorkingOpeningBracketSets,
-} from '../../execution/mutation-authority/order-pricing'
-import type { PendingOrderAmount } from '../../execution/pending-exposure'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
@@ -74,8 +64,7 @@ interface SizedLeg {
 
 /**
  * Evaluates the single authoritative entry risk budget (open, daily, drawdown, and for V60 PAPER
- * the 4% session high-water cap with drawdown throttle) against current reconciled marks and
- * verified unfilled/partially filled opening bracket reservations.
+ * the 4% session high-water cap) against current reconciled marks and armed protective orders.
  */
 export const inspectBracketRiskBudget = (
   input: Pick<
@@ -89,22 +78,13 @@ export const inspectBracketRiskBudget = (
     | 'reconciliation'
     | 'entryDecision'
   >,
-): Result.Result<
-  {
-    readonly evaluation: EntryRiskBudgetEvaluation
-    readonly existingOpeningFundingMicros: bigint
-    readonly openOrders: NonNullable<ReturnType<typeof reconciledOpenProtectionOrders>>
-  },
-  string
-> => {
+): Result.Result<EntryRiskBudgetEvaluation, string> => {
   const protocol = { schemaVersion: input.protocolSchemaVersion }
   const isV60 = isJevProtocolV60(protocol)
   const isV60Paper =
     isV60 &&
     (input.riskPolicySchemaVersion === undefined || input.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8')
-  const openOrders = reconciledOpenProtectionOrders(input.reconciliation, {
-    includeOpeningBracketReservations: isV60,
-  })
+  const openOrders = reconciledOpenProtectionOrders(input.reconciliation)
   if (openOrders === null) {
     return Result.fail('Held broker orders do not form verified protection groups')
   }
@@ -152,63 +132,25 @@ export const inspectBracketRiskBudget = (
     ...(sessionState === undefined ? {} : { sessionHeadroomMicros: sessionState.remainingHeadroomMicros }),
   })
   const evaluation = evaluateEntryRiskBudget({
-    equityMicros: input.equityMicros,
     positions,
     openOrders,
     ...(feeAt === undefined ? {} : { v60FeeAt: feeAt }),
     budgets,
     ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
-    ...(isV60Paper && paperLimits !== undefined ? { entryRiskBudgetBps: paperLimits.maxOrderRiskBps } : {}),
-    ...(paperLimits === undefined ? {} : { baseMaxOrderRiskMicros: paperLimits.maxOrderRiskMicros }),
+    ...(paperLimits === undefined ? {} : { maxOrderRiskMicros: paperLimits.maxOrderRiskMicros }),
   })
   if (Result.isFailure(evaluation)) {
     return Result.fail(
       `Held position protection is unverified or stop limit is breached for ${evaluation.failure.symbol}`,
     )
   }
-
-  let existingOpeningFunding = 0n
-  if (isV60 && openOrders.length > 0) {
-    const flat = flattenOpenOrders(openOrders)
-    if (Result.isFailure(flat)) {
-      return Result.fail(`Held position protection is unverified for ${flat.failure.symbol}`)
-    }
-    const pricedOrders = priceOpenOrders(flat.success)
-    if (Result.isFailure(pricedOrders)) {
-      return Result.fail('Unable to price existing open broker orders for funding headroom')
-    }
-    const openingBrackets = verifiedWorkingOpeningBracketSets(flat.success)
-    const pendingOrders: PendingOrderAmount[] = []
-    for (const order of flat.success) {
-      if (openingBrackets.contingentChildIds.has(order.brokerOrderId)) continue
-      const notional = pricedOrders.success.get(order.brokerOrderId)
-      if (notional === undefined) {
-        return Result.fail(`Missing notional for open broker order ${order.brokerOrderId}`)
-      }
-      pendingOrders.push({
-        symbol: order.symbol,
-        side: alpacaOrderSideToContract(order.side) === OrderSide.Buy ? 'BUY' : 'SELL',
-        amount: absolute(notional),
-        group: ocoOrderGroupKey(order),
-        remainingAtoms:
-          order.quantityAtoms === undefined
-            ? undefined
-            : BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms),
-      })
-    }
-    existingOpeningFunding = existingOpeningOrderFundingMicros(positions, pendingOrders)
-  }
-  return Result.succeed({
-    evaluation: evaluation.success,
-    existingOpeningFundingMicros: existingOpeningFunding,
-    openOrders,
-  })
+  return Result.succeed(evaluation.success)
 }
 
 /**
  * Aligns pre-commit Jev v52+ allocation capital with the final broker fence's
  * authoritative risk budget (min of open, daily, drawdown, and V60 PAPER session high-water
- * headroom minus marked held and reserved opening bracket risk).
+ * headroom minus held mark-to-stop-limit risk).
  * Leaves allocationCapitalMicros unchanged when the planned basket already fits.
  */
 export const constrainAllocationCapitalByBracketRisk = (
@@ -225,7 +167,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   const feeAt = isJevProtocolV60(protocol) ? account.observedAt : undefined
   const inspected = inspectBracketRiskBudget(input)
   if (Result.isFailure(inspected)) return Result.fail(inspected.failure)
-  const { evaluation: budgetEval, existingOpeningFundingMicros: existingOpeningFunding } = inspected.success
+  const budgetEval = inspected.success
   if (budgetEval.sessionDrawdown?.halted === true) {
     return Result.fail('Session drawdown halt is active; remaining session risk budget is exhausted')
   }
@@ -368,8 +310,7 @@ export const constrainAllocationCapitalByBracketRisk = (
     const fits =
       totalRisk <= remainingBudget &&
       (maxOrderRiskLimit === undefined ||
-        (maxOrderRisk <= maxOrderRiskLimit &&
-          existingOpeningFunding + requiredFunding <= BigInt(account.buyingPowerMicros)))
+        (maxOrderRisk <= maxOrderRiskLimit && requiredFunding <= BigInt(account.buyingPowerMicros)))
     return { totalAtoms, fits, meetsMinBuy, hasMissingLeg }
   }
 

@@ -452,15 +452,7 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
       const initialRec = {
         ...(opts.stopped === 'initial' || opts.stopped === 'retained' ? { sessionStoppedSides } : {}),
         ...initialRecBase,
-        riskContext: {
-          ...initialRecBase.riskContext,
-          tradingDate: sessionDate,
-          sessionDrawdown: {
-            highWaterEquityMicros: initialRecBase.brokerState.account.equityMicros,
-            maxDrawdownBpsFloor: 0,
-            priorDenial: false,
-          },
-        },
+        riskContext: { ...initialRecBase.riskContext, tradingDate: sessionDate },
         ...(opts.initialFills === undefined ? {} : { sessionFills: opts.initialFills }),
       }
       const refreshedRecBase = reconciliationResultAt(
@@ -487,15 +479,7 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
             }
           : {}),
         ...refreshedRecBase,
-        riskContext: {
-          ...refreshedRecBase.riskContext,
-          tradingDate: sessionDate,
-          sessionDrawdown: {
-            highWaterEquityMicros: refreshedRecBase.brokerState.account.equityMicros,
-            maxDrawdownBpsFloor: 0,
-            priorDenial: false,
-          },
-        },
+        riskContext: { ...refreshedRecBase.riskContext, tradingDate: sessionDate },
         ...(opts.refreshedFills === undefined ? {} : { sessionFills: opts.refreshedFills }),
       }
       const input = {

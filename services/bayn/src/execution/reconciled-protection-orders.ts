@@ -26,11 +26,6 @@ export interface ReconciledProtectionOrdersOptions {
    * When omitted (v45 default), every group must match its original unratcheted entry stop terms.
    */
   readonly ratchetedStopLineages?: ReadonlyMap<string, RatchetedStopLineage>
-  /**
-   * Optional opt-in inclusion of verified working unfilled/partially filled opening brackets
-   * so pre-submit planning reserves their opening risk without weakening filled-bracket checks.
-   */
-  readonly includeOpeningBracketReservations?: boolean
 }
 
 const pending = (order: Order) =>
@@ -101,43 +96,19 @@ export const reconciledOpenProtectionOrders = (
       parent,
       ratchetedStopLineage === undefined ? group : { ...group, ratchetedStopLineage },
     )
-    const parentStatus = alpacaOrderStatusToContract(parent.status)
-    const parentFilled = BigInt(parent.filledQuantityAtoms)
-    const groupQuantity = BigInt(group.quantityAtoms)
-    const filledBracket =
-      bracket &&
-      parentStatus === OrderStatus.Filled &&
-      parent.filledQuantityAtoms === group.quantityAtoms &&
-      children.length === 2 &&
-      children.every(
-        (child) =>
-          activeIds.has(child.brokerOrderId) &&
-          (child.orderClass === OrderClass.Simple || child.orderClass === OrderClass.Bracket) &&
-          !(alpacaOrderTypeToContract(child.orderType) === OrderType.Limit && isAlpacaHeldOrderStatus(child.status)) &&
-          child.legs === undefined,
-      )
-    const workingOpeningBracket =
-      options?.includeOpeningBracketReservations === true &&
-      bracket &&
-      activeIds.has(parent.brokerOrderId) &&
-      (parentStatus === OrderStatus.New || parentStatus === OrderStatus.PartiallyFilled) &&
-      alpacaProtectionActivity(parent.status) === 'WORKING' &&
-      alpacaOrderTypeToContract(parent.orderType) === OrderType.Limit &&
-      parentFilled >= 0n &&
-      parentFilled < groupQuantity &&
-      children.length === 2 &&
-      children.every((child) => {
-        const childActivity = alpacaProtectionActivity(child.status)
-        return (
-          activeIds.has(child.brokerOrderId) &&
-          (child.orderClass === OrderClass.Simple || child.orderClass === OrderClass.Bracket) &&
-          child.legs === undefined &&
-          child.filledQuantityAtoms === '0' &&
-          (childActivity === 'WORKING' || childActivity === 'HELD')
-        )
-      })
     const structureValid = bracket
-      ? filledBracket || workingOpeningBracket
+      ? alpacaOrderStatusToContract(parent.status) === OrderStatus.Filled &&
+        parent.filledQuantityAtoms === group.quantityAtoms &&
+        children.length === 2 &&
+        children.every(
+          (child) =>
+            activeIds.has(child.brokerOrderId) &&
+            (child.orderClass === OrderClass.Simple || child.orderClass === OrderClass.Bracket) &&
+            !(
+              alpacaOrderTypeToContract(child.orderType) === OrderType.Limit && isAlpacaHeldOrderStatus(child.status)
+            ) &&
+            child.legs === undefined,
+        )
       : oco &&
         parent.orderClass === OrderClass.OneCancelsOther &&
         alpacaOrderTypeToContract(parent.orderType) === OrderType.Limit &&
@@ -181,19 +152,16 @@ export const reconciledOpenProtectionOrders = (
         return null
       clients.add(order.clientOrderId)
     }
-    const residual = workingOpeningBracket
-      ? parentFilled
-      : groupQuantity -
-        (oco ? parentFilled : 0n) -
-        children.reduce((sum, child) => sum + BigInt(child.filledQuantityAtoms), 0n)
-    if (workingOpeningBracket ? residual < 0n : residual <= 0n) return null
-    if (residual > 0n) {
-      const signed = isEquityShortProtection(group.protection) ? -residual : residual
-      const previous = residualBySymbol.get(group.symbol) ?? 0n
-      if (previous !== 0n && previous < 0n !== signed < 0n) return null
-      residualBySymbol.set(group.symbol, previous + signed)
-    }
-    if (oco || workingOpeningBracket) {
+    const residual =
+      BigInt(group.quantityAtoms) -
+      (oco ? BigInt(parent.filledQuantityAtoms) : 0n) -
+      children.reduce((sum, child) => sum + BigInt(child.filledQuantityAtoms), 0n)
+    if (residual <= 0n) return null
+    const signed = isEquityShortProtection(group.protection) ? -residual : residual
+    const previous = residualBySymbol.get(group.symbol) ?? 0n
+    if (previous !== 0n && previous < 0n !== signed < 0n) return null
+    residualBySymbol.set(group.symbol, previous + signed)
+    if (oco) {
       const { legs: _legs, ...parentLeaf } = parent
       if (admitted.has(parentLeaf.brokerOrderId)) return null
       admitted.set(parentLeaf.brokerOrderId, parentLeaf)

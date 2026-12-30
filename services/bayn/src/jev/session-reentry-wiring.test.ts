@@ -727,29 +727,13 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
       const initialRecBase = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
       const initialRec = {
         ...initialRecBase,
-        riskContext: {
-          ...initialRecBase.riskContext,
-          tradingDate: fx.sessionDate,
-          sessionDrawdown: {
-            highWaterEquityMicros: initialRecBase.brokerState.account.equityMicros,
-            maxDrawdownBpsFloor: 0,
-            priorDenial: false,
-          },
-        },
+        riskContext: { ...initialRecBase.riskContext, tradingDate: fx.sessionDate },
         ...(opts.initialError === undefined ? {} : { sessionClosedRoundTripsError: opts.initialError }),
       }
       const refreshedRecBase = reconciliationResultAt(refreshedAt, 0, 0, [], [], Authority.Execution)
       const refreshedRec = {
         ...refreshedRecBase,
-        riskContext: {
-          ...refreshedRecBase.riskContext,
-          tradingDate: fx.sessionDate,
-          sessionDrawdown: {
-            highWaterEquityMicros: refreshedRecBase.brokerState.account.equityMicros,
-            maxDrawdownBpsFloor: 0,
-            priorDenial: false,
-          },
-        },
+        riskContext: { ...refreshedRecBase.riskContext, tradingDate: fx.sessionDate },
         ...(opts.refreshedError === undefined ? {} : { sessionClosedRoundTripsError: opts.refreshedError }),
         ...(opts.refreshedTrips === undefined ? {} : { sessionClosedRoundTrips: opts.refreshedTrips }),
       }
@@ -1013,28 +997,12 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     const initialRecBase = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
     const initialRec = {
       ...initialRecBase,
-      riskContext: {
-        ...initialRecBase.riskContext,
-        tradingDate: fx.sessionDate,
-        sessionDrawdown: {
-          highWaterEquityMicros: initialRecBase.brokerState.account.equityMicros,
-          maxDrawdownBpsFloor: 0,
-          priorDenial: false,
-        },
-      },
+      riskContext: { ...initialRecBase.riskContext, tradingDate: fx.sessionDate },
     }
     const refreshedRecBase = reconciliationResultAt(refreshedAt, 0, 0, [], [], Authority.Execution)
     const refreshedRec = {
       ...refreshedRecBase,
-      riskContext: {
-        ...refreshedRecBase.riskContext,
-        tradingDate: fx.sessionDate,
-        sessionDrawdown: {
-          highWaterEquityMicros: refreshedRecBase.brokerState.account.equityMicros,
-          maxDrawdownBpsFloor: 0,
-          priorDenial: false,
-        },
-      },
+      riskContext: { ...refreshedRecBase.riskContext, tradingDate: fx.sessionDate },
       sessionFills: refreshedFills,
     }
     const compileInput = {

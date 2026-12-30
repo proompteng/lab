@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { priceBracketEntry } from '../execution/mutation-authority/bracket-risk'
-import { RiskOutcome } from '../execution/contracts'
+import { OrderSide, OrderType, RiskOutcome } from '../execution/contracts'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags'
 import { canonicalHashV1Result } from '../hash'
@@ -10,7 +10,8 @@ import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { JevBatchPlanVersion, JevCandidatePlanStatus } from './batch'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
-import { candidateJevProtocolV59Document } from './protocol'
+import { heldStopRisk } from './held-stop-risk'
+import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { compileJevEntry } from './runtime'
 import { prepareJevTradingSignalBatch, reproduceJevTradingSignalBatch } from './trading-signals'
 import { v52CandidateSymbols } from './v47-equity-policy'
@@ -339,28 +340,52 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(actualHedge).toBeDefined()
     expect(actualDirs).toHaveLength(3)
     const sessionHeadroomMicros = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n - 1n) / 10_000n
-    const executedRisk = executed.reduce((sum, leg) => {
-      const levels = leg.target.exitPolicy.plans[leg.symbol]!.levels
-      const priced = Result.getOrThrow(
-        priceBracketEntry(
-          {
+    const priorLegs = executed.slice(0, -1)
+    const lastLeg = executed[executed.length - 1]!
+    const priorHeldRisk = Result.getOrThrow(
+      heldStopRisk(
+        priorLegs.map((leg) => ({
+          symbol: leg.symbol,
+          quantityAtoms: ((leg.side === 'SHORT' ? -leg.shares : leg.shares) * quantityScale).toString(),
+          marketPriceMicros: leg.entryPriceMicros.toString(),
+        })),
+        priorLegs.map((leg, i) => {
+          const levels = leg.target.exitPolicy.plans[leg.symbol]!.levels
+          return {
+            brokerOrderId: `stop-${i}`,
             symbol: leg.symbol,
+            side: leg.side === 'SHORT' ? OrderSide.Buy : OrderSide.Sell,
             quantityAtoms: (leg.shares * quantityScale).toString(),
-            limitPriceMicros: leg.entryPriceMicros.toString(),
-          },
-          {
-            _tag: leg.side === 'SHORT' ? 'EquityShortBracket' : 'Bracket',
+            filledQuantityAtoms: '0',
             stopPriceMicros: levels.stopPriceMicros,
-            stopLimitPriceMicros: levels.stopLimitPriceMicros,
-            profitLimitPriceMicros: levels.profitLimitPriceMicros,
-          },
-          leg.target.decidedAt,
-          leg.entryPriceMicros,
-        ),
-      )
-      return sum + priced.lossMicros
-    }, 0n)
-    expect(executedRisk).toBeLessThanOrEqual(sessionHeadroomMicros)
+            limitPriceMicros: levels.stopLimitPriceMicros,
+            orderType: OrderType.StopLimit,
+            group: `group-${i}`,
+            activity: 'WORKING' as const,
+          }
+        }),
+        { protocol: candidateJevProtocolV60Document, feeAt: lastLeg.target.decidedAt },
+      ),
+    )
+    const lastLevels = lastLeg.target.exitPolicy.plans[lastLeg.symbol]!.levels
+    const lastEntryRisk = Result.getOrThrow(
+      priceBracketEntry(
+        {
+          symbol: lastLeg.symbol,
+          quantityAtoms: (lastLeg.shares * quantityScale).toString(),
+          limitPriceMicros: lastLeg.entryPriceMicros.toString(),
+        },
+        {
+          _tag: lastLeg.side === 'SHORT' ? 'EquityShortBracket' : 'Bracket',
+          stopPriceMicros: lastLevels.stopPriceMicros,
+          stopLimitPriceMicros: lastLevels.stopLimitPriceMicros,
+          profitLimitPriceMicros: lastLevels.profitLimitPriceMicros,
+        },
+        lastLeg.target.decidedAt,
+        lastLeg.entryPriceMicros,
+      ),
+    ).lossMicros
+    expect(priorHeldRisk + lastEntryRisk).toBeLessThanOrEqual(sessionHeadroomMicros)
   })
 
   test('a gross-capped F1 hedge must clear its own liquidity gate and leave the directional legs executable', async () => {
@@ -939,14 +964,13 @@ describe('Xenon v60 3x proportional basket funding', () => {
       dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
     })
     expect(w2.executed.map((l) => l.symbol)).not.toContain(stoppedSymbol)
-    expect(w2.executed.length).toBe(2)
-    expect(w2.executed[1]!.cashMicrosBefore).toBeLessThan(postLossEquity)
-    // Under V8 + 4% session drawdown throttle after -$2,200 loss, surviving legs clip inside remaining headroom.
-    for (const leg of w2.executed) {
-      const ref1x = w2Ref1xBySymbol.get(leg.symbol)!
-      expect(leg.shares).toBeGreaterThan(0n)
-      expect(leg.shares).toBeLessThanOrEqual(ref1x * 3n + 1n)
-    }
+    expect(w2.executed.length).toBe(1)
+    expect(w2.exhaustedReason).toBeDefined()
+    // Without an extra proportional per-order haircut, leg 1 uses the full remaining 4% session headroom
+    // (above 1x), and leg 2 cleanly abstains once session headroom is exhausted.
+    const leg1Ref1x = w2Ref1xBySymbol.get(w2.executed[0]!.symbol)!
+    expect(w2.executed[0]!.shares).toBeGreaterThan(leg1Ref1x)
+    expect(w2.executed[0]!.shares).toBeLessThanOrEqual(leg1Ref1x * 3n + 1n)
   }, 20_000)
 
   test('post-stop cooldown with shortAllowed=true rejects stopped LONG leg in fundXenonEntry and rescales F1 hedge proportionally', async () => {

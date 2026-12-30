@@ -9,7 +9,6 @@ import { equityClockSession } from '../../equity-hours'
 import { OperationalError, operationalError } from '../../errors'
 import { Authority } from '../../execution/contracts'
 import { equityShortIsEligible, readEquityShortEligibility } from '../../execution/equity-short'
-import { evaluateSessionDrawdownState } from '../../execution/mutation-authority/bracket-risk'
 import { reconciledProtectionActivity } from '../../execution/reconciled-protection-orders'
 import {
   bindCycleExecutionSession,
@@ -20,7 +19,6 @@ import { defaultBaynFeatureFlags } from '../../feature-flags/catalog'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { canSelectXenonTripleRisk } from '../../jev/protocol-schema'
 import { type JevProtocolMaterial } from '../../jev/protocol'
-import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
 import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
@@ -328,46 +326,6 @@ export const readObserveDecisionFacts = <R>(
           observedAt: evaluatedAt,
           submissionCutoffAt: input.cycle.window.submissionCutoffAt,
         })
-      }
-      if (
-        input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
-        isV60PaperXenonProtocol(input.strategy.definition.parameters)
-      ) {
-        const recorded = reconciliation.riskContext.sessionDrawdown
-        if (recorded === undefined) {
-          return yield* operationalError({
-            component: 'strategy',
-            operation: 'current-decision',
-            message: 'Session drawdown risk context is missing for V60 PAPER execution',
-          })
-        }
-        const riskPolicy = portfolioRiskPolicyForProtocol(input.strategy.definition.parameters, true)
-        const sessionState = yield* Effect.fromResult(
-          evaluateSessionDrawdownState({
-            equityMicros: portfolio.brokerState.account.equityMicros,
-            recorded,
-            hardHaltDrawdownBps: riskPolicy.hardHaltDrawdownBps,
-            symbol: 'ACCOUNT',
-          }),
-        ).pipe(
-          Effect.mapError((cause) =>
-            operationalError({
-              component: 'strategy',
-              operation: 'current-decision',
-              message: 'Session drawdown risk context is invalid for V60 PAPER execution',
-              cause,
-            }),
-          ),
-        )
-        if (sessionState.halted) {
-          const message = 'Session drawdown halt is active; new entries await next session'
-          return yield* new ObserveDecisionAwaitingSignal({
-            message,
-            readiness: { reason: DecisionReadinessReason.AccountProtection, message },
-            observedAt: evaluatedAt,
-            submissionCutoffAt: input.cycle.window.submissionCutoffAt,
-          })
-        }
       }
     }
     yield* Effect.fromResult(requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt }, requiredAuthority))

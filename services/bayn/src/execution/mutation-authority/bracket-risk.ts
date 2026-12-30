@@ -5,13 +5,13 @@ import {
   alpacaOrderTypeToContract,
   alpacaProtectionActivity,
 } from '../../broker/alpaca/wire-adapters'
-import { heldStopRiskBreakdown, type RiskExposureBreakdown } from '../../jev/held-stop-risk'
+import { heldStopRisk } from '../../jev/held-stop-risk'
 import { candidateJevProtocolV60Document } from '../../jev/protocol'
 import { conservativeXenonEntryEconomics } from '../../jev/xenon-economics'
 import { quantityScale } from '../../quantity'
 import { divideUp, type SessionDrawdown } from '../../risk/account-protection'
 import { PositiveMicrosSchema, SignedMicrosSchema, type NativeProtection, type Intent } from '../contracts'
-import { flattenOpenOrders, ocoOrderGroupKey } from './order-pricing'
+import { ocoOrderGroupKey } from './order-pricing'
 import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 
 type Entry = Pick<Intent, 'quantityAtoms' | 'limitPriceMicros' | 'symbol'>
@@ -92,8 +92,6 @@ export interface SessionDrawdownEvaluation {
   readonly incurredLossMicros: bigint
   readonly observedBpsFloor: number | null
   readonly halted: boolean
-  readonly remainingScaledMicros: bigint
-  readonly haltLineScaledMicros: bigint
   readonly remainingHeadroomMicros: bigint
 }
 
@@ -101,9 +99,8 @@ export interface EntryRiskBudgetEvaluation {
   readonly aggregateBudgets: BracketRiskBudgets
   readonly bindingAggregateBudget: AggregateRiskBudgetKey
   readonly bindingAggregateLimitMicros: bigint
-  readonly existingRisk: RiskExposureBreakdown
+  readonly heldRiskMicros: bigint
   readonly remainingAggregateRiskMicros: bigint
-  readonly baseMaxOrderRiskMicros?: bigint
   readonly maxOrderRiskMicros?: bigint
   readonly effectiveSingleOrderBudgetMicros: bigint
   readonly bindingOrderBudget: EntryRiskBudgetKey
@@ -138,8 +135,6 @@ export const evaluateSessionDrawdownState = (input: {
       incurredLossMicros: highWater > equity ? highWater - equity : 0n,
       observedBpsFloor: null,
       halted: true,
-      remainingScaledMicros: 0n,
-      haltLineScaledMicros: highWater * BigInt(limitBps),
       remainingHeadroomMicros: 0n,
     })
   }
@@ -158,8 +153,6 @@ export const evaluateSessionDrawdownState = (input: {
       incurredLossMicros: recordedHigh - equity,
       observedBpsFloor: 10_000,
       halted: true,
-      remainingScaledMicros: 0n,
-      haltLineScaledMicros: recordedHigh * BigInt(limitBps),
       remainingHeadroomMicros: 0n,
     })
   }
@@ -179,22 +172,18 @@ export const evaluateSessionDrawdownState = (input: {
     incurredLossMicros,
     observedBpsFloor,
     halted,
-    remainingScaledMicros,
-    haltLineScaledMicros,
     remainingHeadroomMicros,
   })
 }
 
-export const heldBracketRiskBreakdown = (
+export const heldBracketRisk = (
   positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
   openOrders: readonly Order[],
   v60FeeAt?: string,
-): Result.Result<RiskExposureBreakdown, Unverified> => {
-  const flat = flattenOpenOrders(openOrders)
-  if (Result.isFailure(flat)) return Result.fail(flat.failure)
-  return heldStopRiskBreakdown(
+) =>
+  heldStopRisk(
     positions,
-    flat.success.map((order) => ({
+    openOrders.map((order) => ({
       ...order,
       side: alpacaOrderSideToContract(order.side),
       orderType: alpacaOrderTypeToContract(order.orderType),
@@ -203,13 +192,6 @@ export const heldBracketRiskBreakdown = (
     })),
     v60FeeAt === undefined ? undefined : { protocol: candidateJevProtocolV60Document, feeAt: v60FeeAt },
   )
-}
-
-export const heldBracketRisk = (
-  positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
-  openOrders: readonly Order[],
-  v60FeeAt?: string,
-) => Result.map(heldBracketRiskBreakdown(positions, openOrders, v60FeeAt), (breakdown) => breakdown.totalRiskMicros)
 
 export const jevBracketRiskBudgets = (input: {
   readonly equityMicros: bigint
@@ -245,58 +227,32 @@ const bindingBudgetFrom = (
   return { key, limitMicros }
 }
 
-const throttledOrderRiskMicros = (
-  equityMicros: bigint,
-  baseMaxOrderRiskMicros: bigint,
-  sessionDrawdown: SessionDrawdownEvaluation | undefined,
-  entryRiskBudgetBps: number | undefined,
-): bigint => {
-  if (sessionDrawdown === undefined || entryRiskBudgetBps === undefined) return baseMaxOrderRiskMicros
-  if (sessionDrawdown.halted || equityMicros <= 0n || sessionDrawdown.haltLineScaledMicros <= 0n) return 0n
-  const throttled =
-    (equityMicros * BigInt(entryRiskBudgetBps) * sessionDrawdown.remainingScaledMicros) /
-    (10_000n * sessionDrawdown.haltLineScaledMicros)
-  return throttled < baseMaxOrderRiskMicros ? throttled : baseMaxOrderRiskMicros
-}
-
 export const evaluateEntryRiskBudget = (input: {
-  readonly equityMicros: bigint
   readonly positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[]
   readonly openOrders: readonly Order[]
   readonly v60FeeAt?: string
   readonly budgets: BracketRiskBudgets
   readonly sessionDrawdown?: SessionDrawdownEvaluation
-  readonly entryRiskBudgetBps?: number
-  readonly baseMaxOrderRiskMicros?: bigint
+  readonly maxOrderRiskMicros?: bigint
 }): Result.Result<EntryRiskBudgetEvaluation, Unverified> => {
-  const existing = heldBracketRiskBreakdown(input.positions, input.openOrders, input.v60FeeAt)
-  if (Result.isFailure(existing)) return Result.fail(existing.failure)
+  const held = heldBracketRisk(input.positions, input.openOrders, input.v60FeeAt)
+  if (Result.isFailure(held)) return Result.fail(held.failure)
   const aggregateBudgets: BracketRiskBudgets =
     input.sessionDrawdown !== undefined && input.budgets.session === undefined
       ? { ...input.budgets, session: input.sessionDrawdown.remainingHeadroomMicros }
       : input.budgets
   const binding = bindingBudgetFrom(aggregateBudgets)
-  const remainingAggregateRiskMicros = binding.limitMicros - existing.success.totalRiskMicros
-  const maxOrderRiskMicros =
-    input.baseMaxOrderRiskMicros === undefined
-      ? undefined
-      : throttledOrderRiskMicros(
-          input.equityMicros,
-          input.baseMaxOrderRiskMicros,
-          input.sessionDrawdown,
-          input.entryRiskBudgetBps,
-        )
+  const remainingAggregateRiskMicros = binding.limitMicros - held.success
   const clampedRemaining = remainingAggregateRiskMicros > 0n ? remainingAggregateRiskMicros : 0n
-  const orderBinds = maxOrderRiskMicros !== undefined && maxOrderRiskMicros < clampedRemaining
+  const orderBinds = input.maxOrderRiskMicros !== undefined && input.maxOrderRiskMicros < clampedRemaining
   return Result.succeed({
     aggregateBudgets,
     bindingAggregateBudget: binding.key,
     bindingAggregateLimitMicros: binding.limitMicros,
-    existingRisk: existing.success,
+    heldRiskMicros: held.success,
     remainingAggregateRiskMicros,
-    ...(input.baseMaxOrderRiskMicros === undefined ? {} : { baseMaxOrderRiskMicros: input.baseMaxOrderRiskMicros }),
-    ...(maxOrderRiskMicros === undefined ? {} : { maxOrderRiskMicros }),
-    effectiveSingleOrderBudgetMicros: orderBinds ? maxOrderRiskMicros : clampedRemaining,
+    ...(input.maxOrderRiskMicros === undefined ? {} : { maxOrderRiskMicros: input.maxOrderRiskMicros }),
+    effectiveSingleOrderBudgetMicros: orderBinds ? input.maxOrderRiskMicros : clampedRemaining,
     bindingOrderBudget: orderBinds ? 'order' : binding.key,
     ...(input.sessionDrawdown === undefined ? {} : { sessionDrawdown: input.sessionDrawdown }),
   })
@@ -312,7 +268,6 @@ export const validateBracketRisk = (
     readonly openingFundingMicros: bigint
     readonly referencePriceMicros: bigint | undefined
     readonly sessionDrawdown?: SessionDrawdownEvaluation
-    readonly entryRiskBudgetBps?: number
   },
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
   const feeAt = v60 === undefined ? undefined : snapshot.account.observedAt
@@ -329,18 +284,16 @@ export const validateBracketRisk = (
       })
   }
   const evaluation = evaluateEntryRiskBudget({
-    equityMicros: BigInt(snapshot.account.equityMicros),
     positions: snapshot.positions,
     openOrders: snapshot.openOrders,
     ...(feeAt === undefined ? {} : { v60FeeAt: feeAt }),
     budgets,
     ...(v60?.sessionDrawdown === undefined ? {} : { sessionDrawdown: v60.sessionDrawdown }),
-    ...(v60?.entryRiskBudgetBps === undefined ? {} : { entryRiskBudgetBps: v60.entryRiskBudgetBps }),
-    ...(v60 === undefined ? {} : { baseMaxOrderRiskMicros: v60.maxOrderRiskMicros }),
+    ...(v60 === undefined ? {} : { maxOrderRiskMicros: v60.maxOrderRiskMicros }),
   })
   if (Result.isFailure(evaluation)) return Result.fail(evaluation.failure)
   const budgetEval = evaluation.success
-  const projected = lossMicros + budgetEval.existingRisk.totalRiskMicros
+  const projected = lossMicros + budgetEval.heldRiskMicros
   if (projected > budgetEval.bindingAggregateLimitMicros)
     return Result.fail({
       _tag: 'ProjectedEntryRiskExceeded',

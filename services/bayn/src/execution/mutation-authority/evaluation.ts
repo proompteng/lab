@@ -1,6 +1,7 @@
 import { Result } from 'effect'
 
 import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
+import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
@@ -24,16 +25,50 @@ import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, Execut
 import {
   absolute,
   emptyPendingSymbolExposure,
-  existingOpeningOrderFundingMicros,
-  flattenOpenOrders,
   maximumAbsoluteExposureAcrossPendingFills,
   ocoOrderGroupKey,
   signedIntentNotional,
   symbolQuantityEnvelopeAfterPendingOrders,
   validatePendingSellCoverage,
-  verifiedWorkingOpeningBracketSets,
 } from './order-pricing'
-import { pendingExposureBySymbol, type PendingOrderAmount } from '../pending-exposure'
+import { pendingExposureBySymbol, sumGroupedWorstCase, type PendingOrderAmount } from '../pending-exposure'
+
+const isCoveredExitOrders = (orders: readonly PendingOrderAmount[], coveringAtoms: bigint): boolean => {
+  if (orders.length === 0 || coveringAtoms <= 0n) return false
+  const quantities: { readonly group: string | undefined; readonly amount: bigint }[] = []
+  for (const { group, remainingAtoms } of orders) {
+    if (remainingAtoms === undefined || remainingAtoms <= 0n) return false
+    quantities.push({ group, amount: remainingAtoms })
+  }
+  return sumGroupedWorstCase(quantities) <= coveringAtoms
+}
+
+const existingOpeningOrderFundingMicros = (
+  positions: readonly Position[],
+  orders: readonly PendingOrderAmount[],
+): bigint => {
+  const bySymbol = new Map<string, { buys: PendingOrderAmount[]; sells: PendingOrderAmount[] }>()
+  for (const order of orders) {
+    const bucket = bySymbol.get(order.symbol) ?? { buys: [], sells: [] }
+    if (order.side === 'BUY') bucket.buys.push(order)
+    else bucket.sells.push(order)
+    bySymbol.set(order.symbol, bucket)
+  }
+  let funding = 0n
+  for (const [symbol, bucket] of bySymbol) {
+    const held = positions.filter((position) => position.symbol === symbol)
+    const heldPosition = held.length === 1 ? held[0] : undefined
+    const heldAtoms = heldPosition === undefined ? 0n : BigInt(heldPosition.quantityAtoms)
+    if (bucket.buys.length > 0 && !isCoveredExitOrders(bucket.buys, -heldAtoms)) {
+      funding += sumGroupedWorstCase(bucket.buys)
+    }
+    if (bucket.sells.length > 0 && !isCoveredExitOrders(bucket.sells, heldAtoms)) {
+      const openingShortNotional = sumGroupedWorstCase(bucket.sells)
+      funding += (openingShortNotional * 3n + 1n) / 2n
+    }
+  }
+  return funding
+}
 
 export interface ExecutionCapitalPricing {
   readonly proposedExposureNotional: bigint
@@ -101,7 +136,7 @@ export const validateExecutionCapitalLimits = <E>(
     buyingPowerMicros,
   } = pricing.success
   if (!context.closeOnly) {
-    const pendingSellCoverage = validatePendingSellCoverage(snapshot, { allowOpeningShortBrackets: isV8PaperEntry })
+    const pendingSellCoverage = validatePendingSellCoverage(snapshot)
     if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
   }
 
@@ -121,10 +156,6 @@ export const validateExecutionCapitalLimits = <E>(
       (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.marketValueMicros),
     )
   }
-  const flattenedOrders = flattenOpenOrders(snapshot.openOrders)
-  const openingBrackets = Result.isSuccess(flattenedOrders)
-    ? verifiedWorkingOpeningBracketSets(flattenedOrders.success)
-    : undefined
   const pendingOrders: PendingOrderAmount[] = []
   for (const order of snapshot.openOrders) {
     const notional = openOrderNotionals.get(order.brokerOrderId)
@@ -135,7 +166,6 @@ export const validateExecutionCapitalLimits = <E>(
         symbol: order.symbol,
       })
     }
-    if (openingBrackets?.contingentChildIds.has(order.brokerOrderId) === true) continue
     pendingOrders.push({
       symbol: order.symbol,
       side: alpacaOrderSideToContract(order.side) === IntentOrderSide.Buy ? 'BUY' : 'SELL',
@@ -433,7 +463,6 @@ export const validateExecutionCapitalLimits = <E>(
               openingFundingMicros: existingOpeningFunding,
               referencePriceMicros: bid,
               ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
-              entryRiskBudgetBps: paperLimits.maxOrderRiskBps,
             }
           : undefined,
       )
