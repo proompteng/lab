@@ -279,6 +279,17 @@ export const computeExecutionAdvanceDeadline = (
             add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
           }
         }
+        if (result.entryExpiryDueAt !== undefined) {
+          const entryExpiryMs = Date.parse(result.entryExpiryDueAt)
+          const resultObservedMs = Date.parse(result.observedAt)
+          if (Number.isFinite(entryExpiryMs)) {
+            if (entryExpiryMs > now) {
+              add(entryExpiryMs, ExecutionDeadlineReason.Expiry)
+            } else if (Number.isFinite(resultObservedMs) && resultObservedMs < entryExpiryMs) {
+              add(now + 1, ExecutionDeadlineReason.Expiry)
+            }
+          }
+        }
         const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
         if (bound) {
@@ -306,6 +317,13 @@ export const computeExecutionAdvanceDeadline = (
           after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
         if (reason === 'POST_MUTATION_RECONCILIATION')
           after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)
+        if (reason === 'intent-nonterminal' && result.closeCancelDueAt !== undefined) {
+          const cancelDueMs = Date.parse(result.closeCancelDueAt)
+          if (Number.isSafeInteger(cancelDueMs)) {
+            if (cancelDueMs > now) add(cancelDueMs, ExecutionDeadlineReason.Close)
+            else after(1, ExecutionDeadlineReason.Close)
+          }
+        }
         if (
           reason === 'MUTATION_RECOVERY_BACKOFF' ||
           reason === 'MUTATION_EVIDENCE_PENDING' ||
