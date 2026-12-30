@@ -59,7 +59,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: execution-controller
-          image: registry.ide-newton.ts.net/lab/bayn@sha256:6442c3e11445e2e1551a1410b519697b83888649bf8f750b5a67946ddb6c3a3c
+          image: registry.ide-newton.ts.net/lab/bayn@sha256:418d0f545dc0cff6772b7560cf79c0764ee2af408fc139e82d077f4db35f8da8
           imagePullPolicy: IfNotPresent
           command:
             - node
@@ -75,7 +75,7 @@ spec:
             - name: BAYN_REPORTING_ALLOWED
               value: "false"
             - name: BAYN_CODE_REVISION
-              value: a6e5bea33ba2ebb7f05ff76ba1e3d9fed281e620
+              value: db07cc7ea953c49684084b3f3c36f79ce3df3fed
             - name: BAYN_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:
@@ -84,7 +84,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:6442c3e11445e2e1551a1410b519697b83888649bf8f750b5a67946ddb6c3a3c
+              value: sha256:418d0f545dc0cff6772b7560cf79c0764ee2af408fc139e82d077f4db35f8da8
             # Bind the replacement to the exact immutable execution generation
             # currently owned by the active controller. The deployment stays
             # read-only; only the sealed, validated research mandate can
@@ -92,19 +92,11 @@ spec:
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
-              value: "dbb7269897ba243c71cb9e48aac47387448fcd952e89b1b8478a5d70affb43d4"
+              value: "50138e53385cebdbadb8c0f20bac8f2611ef1255a6275f42500f15eacd204825"
             - name: BAYN_BROKER_ACCESS
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY
               value: none
-            - name: BAYN_CAPITAL_ACTIVATION_REQUEST
-              valueFrom:
-                secretKeyRef:
-                  name: bayn-alpaca-auth
-                  key: capital-activation-request
-                  optional: true
-            - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
-              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:6442c3e11445e2e1551a1410b519697b83888649bf8f750b5a67946ddb6c3a3c\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"a6e5bea33ba2ebb7f05ff76ba1e3d9fed281e620\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:a22c8f49ce54bf5d476fcf28f1ac1a5b41b90e63cd370408ef41f49f72df21e4\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"1fcf162085b43fb9ce191ad90abf7869fe63173c\"\n  },\n  \"requestHash\": \"fc5abdb8dc153c5a81e61e8741bde69403806f6461df29d3f42e04d04d4fca0a\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT
@@ -203,6 +195,8 @@ spec:
               value: torghut.technical-features.v1
             - name: BAYN_KAFKA_WEBULL_BARS_TOPIC
               value: dorvud.webull.raw.v1
+            - name: BAYN_KAFKA_TA_SIGNALS_TOPIC
+              value: torghut.ta.signals.v1
             - name: BAYN_KAFKA_TIMESTAMP_POLICY
               value: dorvud.producer-clock.v1
             - name: BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS

@@ -78,6 +78,9 @@ export const kafkaMarketConfig = Config.option(Config.schema(ReplicaAddresses, '
             webullBarsTopic: Config.option(nonEmptyString('BAYN_KAFKA_WEBULL_BARS_TOPIC')).pipe(
               Config.map(Option.getOrUndefined),
             ),
+            taSignalsTopic: Config.option(nonEmptyString('BAYN_KAFKA_TA_SIGNALS_TOPIC')).pipe(
+              Config.map(Option.getOrUndefined),
+            ),
             username: nonEmptyString('BAYN_KAFKA_USERNAME'),
             password: secretString('BAYN_KAFKA_PASSWORD'),
             groupPrefix: nonEmptyString('BAYN_KAFKA_GROUP_PREFIX').pipe(Config.withDefault('bayn-market-v1')),

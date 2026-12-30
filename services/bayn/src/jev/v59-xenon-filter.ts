@@ -27,13 +27,17 @@ import {
   type XenonDirection,
   type XenonOrderTag,
 } from './v59-xenon-features'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import {
   V59_XENON_QUESTION_NAMES,
   decodeV59JevResponse,
   matchesXenonQuestionsForDirection,
   type V59XenonJevRequest,
+  type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
+import { isTapeContextWithOrderFlow } from './xenon-tape-context'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -132,7 +136,7 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
 export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
 
 export const evaluateV59XenonJevFilter = (input: {
-  readonly protocol?: { readonly schemaVersion: string }
+  readonly protocol?: { readonly schemaVersion: string; readonly equityPolicyHash?: string }
   readonly admission?: V59XenonAdmissionMode
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
@@ -161,13 +165,39 @@ export const evaluateV59XenonJevFilter = (input: {
   }
 
   const v60 = isV60PaperXenonProtocol(input.protocol)
+  const orderFlow = input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
   if (
-    v60 &&
-    (input.request.state?.symbol !== input.symbol ||
-      input.request.state?.candidate?.direction !== input.side ||
-      !matchesXenonQuestionsForDirection(input.request, input.side))
+    input.protocol !== undefined &&
+    !orderFlow &&
+    (input.request.state?.candidate?.taSignals !== undefined ||
+      (input.request.state?.candidate?.marketContext !== undefined &&
+        isMarketContextWithBenchmarkTechnical(input.request.state.candidate.marketContext)))
   ) {
     return failClosed()
+  }
+  if (v60) {
+    const candidate = input.request.state?.candidate
+    const expectedQuestionSet: XenonQuestionSetVersion = orderFlow ? 'v60_order_flow' : 'v60'
+    const isOpeningPair = input.tag === 'F3_W1A_L' || input.tag === 'F3_W1A_S'
+    const hasCompatibleMarket =
+      candidate?.marketContext === undefined ||
+      isMarketContextWithBenchmarkTechnical(candidate.marketContext) === orderFlow
+    const hasCompatibleTape =
+      candidate?.tapeContext === undefined || isTapeContextWithOrderFlow(candidate.tapeContext) === orderFlow
+    const hasCompatibleSleeve = orderFlow
+      ? candidate?.sleeveFamily !== 'OPENING_MEAN_REVERSION_PAIR' &&
+        (!isOpeningPair || candidate?.sleeveFamily === 'OPENING_MOMENTUM_PAIR')
+      : candidate?.sleeveFamily !== 'OPENING_MOMENTUM_PAIR'
+    if (
+      input.request.state?.symbol !== input.symbol ||
+      candidate?.direction !== input.side ||
+      !hasCompatibleMarket ||
+      !hasCompatibleTape ||
+      !hasCompatibleSleeve ||
+      !matchesXenonQuestionsForDirection(input.request, input.side, expectedQuestionSet)
+    ) {
+      return failClosed()
+    }
   }
 
   const { answers } = decoded.success

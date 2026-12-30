@@ -127,7 +127,7 @@ nonce before handler effects. Runtime changes fence unary responses and stream o
 openings bind the actual verb, escaped path/query and body; preview proof and claim headers are removed before reaching
 the application. Scoped content remains denied until bounded observer handlers exist.
 Preview WebSockets send protocol keepalives on both proxy hops every twenty seconds so idle connections remain open.
-Control frames do not record user activity or postpone automatic sleep; runtime and policy revocation still close the stream.
+Control frames do not record user activity. Runtime and policy revocation still close the stream.
 Desktop previews renew their 30-minute SQL lease and HttpOnly cookie through fresh authenticated tickets on the same
 window origin. Token rotation rejects new handshakes using the old credential. Established sockets retain their
 actor/session/grant, workspace/runtime, permission, origin, recovery generation and port binding. They check the
@@ -216,8 +216,7 @@ unchanged runtime and disk identities. An exited VMM fences traffic and reports 
 If a lifecycle command was withdrawn or the guest timed out, the workspace can cold boot from its retained disks
 after the runner confirms termination and authorization returns. During a runner upgrade, the controller waits for
 the running container's image ID to match the desired immutable image before dispatching the cold boot.
-While authority is paused, the desktop waits to
-reconnect automatically. An intentional sleep keeps the same disks and presents Resume.
+The desktop reconnects after a temporary access pause. Inactivity never stops a workspace.
 
 On cold boot the runner installs the Nanoagent binary and Codex bootstrap packaged in its current image. It updates
 and validates a copy of the private root before atomically replacing it. Nanoagent then installs the pinned Codex CLI
@@ -449,8 +448,8 @@ UID with `BeginWorkspaceEnrollment`. An unbound reservation expires after five m
 quota-counted while its slot is being claimed, and creation retries recover that accepted binding. If the owner is
 offboarded before enrollment finishes, the controller records the exact home as quarantined with no runtime authority.
 The controller enrolls the exact retained home, reservation and UID once;
-later reconciliation reads Ofz's owner, runtime epoch and intent instead of regranting the original owner. Human
-resume and sleep commands commit in Ofz before the controller projects them. The BFF preserves the operation ID and
+later reconciliation reads Ofz's owner, runtime epoch and intent instead of regranting the original owner. Ofz commits
+runtime starts and the stop required for deletion before the controller projects them. The BFF preserves the operation ID and
 payload across retries. Removal denies access immediately but keeps quota until the controller proves the bound home
 is absent and commits `CompleteWorkspaceRemoval` with the exact home UID and reservation.
 
@@ -469,27 +468,16 @@ removed. Source checks do not establish production authority or fleet acceptance
 These source contracts remain held until `TENGRI_PREPARED_SLOT_GUEST_API_VERSION` records the enrolled source protocol.
 See [implementation status](../../docs/tengri/ofz-implementation-status.md) for the remaining production gates.
 
-## Lifecycle settings and delivery
+## Lifecycle and delivery
 
-System Settings → Lifecycle controls `spec.power.idleTimeoutMinutes`. The default is 60 minutes, values through 1440
-are accepted, and zero disables automatic sleep. Manual sleep always releases resident guest RAM. Changing the timeout
-starts a new idle interval; authenticated activity extends it. Power settings refresh the MicroVM after the Ofz
-decision, verify the same UID, owner and runtime epoch, then patch with that current resource version. Activity
-updates during authorization therefore do not consume the optimistic-concurrency retries. Automatic sleep also requires the guest to confirm that
-Codex is idle across all conversations. Active turns, pending starts/steering and approvals keep the VM awake even with
-no browser connected. The idle interval starts again when work finishes. Work-state probes do not count as user activity;
-unavailable, restarting or older guests without work metadata defer automatic sleep. Each guest control request records
-activity synchronously using the workspace UID and resource version before it receives signed guest authority. Admission
-is serialized per workspace across clients in the same guest pool. Conflicts with other controller replicas and
-reconcilers use exponential backoff with jitter, capped at 100 ms, within a one-second retry budget. Each attempt
-reads current lifecycle state and must win its own CAS, so parallel browser module requests can recover from a busy
-replica while a sleep reservation still rejects control. Other workspaces remain independent; no policy decision or
-admission result is cached.
-Admission and automatic sleep contend on the same resource version: an admitted control invalidates the idle decision, while a
-reserved sleep rejects new controls even through cached connections. Guest authority expires within five seconds of
-admission so delayed requests cannot outlive that activity interval. Preview and existing-terminal ticket issuance also
-perform admission even when no guest control RPC is sent. Metadata work probes and background app, editor and browser renewals
-do not perform admission. Manual sleep remains explicit.
+Workspaces keep running when idle. The desktop opens an existing stopped workspace using its original
+identity and retained home. Ofz checks access, capacity and runtime ownership before execution. A temporary
+access pause preserves running intent. Quarantine and deletion can still stop execution.
+
+The controller no longer schedules idle stops or accepts power settings. When upgrading, it clears retired
+`idle-sleep/` reservations with a UID and resource-version check and leaves active run IDs intact.
+Guest control admission still checks the current workspace identity and records activity before issuing guest
+authority. Admission serializes per workspace. Concurrent updates retry with jitter for up to one second.
 Retained homes have no expiry or automatic deletion deadline.
 
 The authorization cutover requires the reviewed Ofz API, shared TLS control database, separate workload roles,
@@ -640,18 +628,15 @@ admission deadline, so a new login can replace an expired cancellation context. 
 that context. The run polls this short object call and retains sole ownership of native interruption and completion.
 The worker queues the conversation claim before preparing the authorized guest, allowing both to progress together.
 It waits for both before dispatch and records the execution-budget timestamp with the preparation result instead of
-adding a separate durable clock step. A rejected claim still removes its own sleep pin through terminal cleanup.
+adding a separate durable clock step. A rejected claim still removes its own run pin through terminal cleanup.
 It checks recorded Stop again after preparation and before dispatch, cancelling unstarted work without contacting Codex.
 Repeated observations return only changed controls. Stop does not release the conversation after an interrupt acknowledgement: the worker waits for
 the exact terminal receipt with confirmed command cleanup. Native interrupted history alone retains cancellation
-and the sleep pin. Snapshot sleep pauses execution; Stop remains pending until resume can confirm interruption
+and the run pin. When execution is paused, Stop remains pending until the guest can confirm interruption
 of the preserved turn. Ofz's completed-removal record proves permanent workspace destruction and closes abandoned
 runs; a missing Kubernetes object supplies no such proof. Unknown outcomes retain that conversation claim. The desktop
-displays waiting, recovery, approval, cancellation, and reconciliation states. Active work pins a
-MicroVM annotation before dispatch. Idle sleep must claim that same field with a UID/resource-version CAS before
-requesting an Ofz stop, so an old idle decision cannot sleep a concurrent admission. Automatic idle sleep respects
-the pin even while the worker is down. Explicit sleep, removal, and Ofz revocation retain their lifecycle authority.
-The sleep fence contains a set of active run IDs. Terminal cleanup removes only its own ID
+displays waiting, recovery, approval, cancellation, and reconciliation states. Before dispatch, the worker records active run IDs
+in a MicroVM annotation. Terminal cleanup removes only its own ID
 using MicroVM UID and resource-version preconditions.
 
 Runs have a 24-hour execution budget and a 30-minute approval wait budget. Expiry requests Stop and still requires a
@@ -663,8 +648,8 @@ read with exponential backoff capped at one second. Authority denials, missing o
 responses fail closed. Run submissions and controls are not replayed by this read recovery.
 Workspace claim returns the latest Stop with its result, avoiding a separate initial Stop call; the run still checks
 Stop after preparation and immediately before dispatch. The conversation-concurrency migration changes workspace state
-from a single claim to a map and changes the sleep pin to a JSON set. Drain active run and control invocations before
-registering this worker version, verify that the old sleep pin has cleared, and retain earlier versions for pinned history.
+from a single claim to a map and changes the run pin to a JSON set. Drain active run and control invocations before
+registering this worker version, verify that the old run pin has cleared, and retain earlier versions for pinned history.
 The controller and BFF must use the plural active-run RPC together; the singular RPC is removed.
 Unchanged observed state produces no repeated snapshot. Guest receipts and
 content-addressed attachments remain with the bounded 32 GiB retained home until owner deletion, preserving native

@@ -172,8 +172,8 @@ The chat clears earlier restart notices on this event,
 without requiring another user turn. Its authenticated `GetInfo` metadata reports whether Codex
 is working across any conversation and the monotonic time since work ended. Starts and steering remain active while
 awaiting a response even if the caller disconnects; turn/status notifications and process generations settle work state.
-Pending approvals also inhibit automatic sleep. No event subscriber is required, and metadata probes do not reset the
-idle timer. Incomplete work state is reported as unavailable so Tengri defers automatic sleep. Every Codex call response includes the event sequence
+Pending approvals count as active work even without an event subscriber. Incomplete work state is reported as
+unavailable. Every Codex call response includes the event sequence
 captured atomically when its app-server response is received, so thread snapshots can be reconciled with independently
 delivered event streams without duplication. Device login and thread state persist under the private PVC-backed
 `.codex` directory. Events and approvals are typed, bounded, and replayable after reconnect; Nanoagent does not inject
@@ -200,7 +200,7 @@ inhibitor while Nanoagent inventories native background terminals, terminates on
 confirms their absence. Earlier turns' intentional background commands remain running. Cleanup retries stay bound
 to the accepting generation. Missing ownership or an ended generation requires reconciliation and never authorizes
 cleanup against a replacement process. Terminal receipt version 2 records `processesStopped: true` only after this
-confirmation; old receipts and unconfirmed interrupted history cannot release a durable run's workspace or sleep pin.
+confirmation; old receipts and unconfirmed interrupted history cannot release a durable run's workspace or active run pin.
 
 Native user-input questions and supported primitive MCP forms/HTTPS URL elicitations are retained as pending input
 requests. `CodexCall` method `tengri/resolveApproval` delivers identified controls through a durable receipt and the same
@@ -383,7 +383,7 @@ resolves its own hostname. These settings do not change the host or storage conf
 An already running retained guest needs the same setting applied with its existing guest administrator authority;
 ordinary image promotion preserves that guest's processes and kernel state.
 
-See [the desktop acceptance runner](../../apps/landing/README.md#vs-code-in-the-desktop). Sleep and resume retain the
+See [the desktop acceptance runner](../../apps/landing/README.md#vs-code-in-the-desktop). A snapshot restore retains the
 slot's image and live editor process. An image change requires the explicit fenced recovery procedure in
 [the operations guide](../../docs/tengri/operations.md).
 

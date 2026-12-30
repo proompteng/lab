@@ -20,6 +20,7 @@ import {
   candidateJevProtocolV56Document,
   candidateJevProtocolV57Document,
   candidateJevProtocolV58Document,
+  candidateJevProtocolV60OrderFlowIdentity,
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
   retainedJevProtocolV41Document,
@@ -155,6 +156,7 @@ test('rejects a late commit that adds a decision before the original session cut
             '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7',
             jevPrograms.JEV_V59.strategyProtocol,
             jevPrograms.JEV_V60.strategyProtocol,
+            candidateJevProtocolV60OrderFlowIdentity.protocolHash,
           ],
           endAt,
           endAt,
@@ -2425,7 +2427,8 @@ const buildXenonAuditTestHarness = async (defaults?: {
     await import('@/src/jev/native.test-support')
   const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
   const { decodeJevPortfolio, JevPurpose } = await import('@/src/jev/portfolio')
-  const { candidateJevProtocolV59Document, candidateJevProtocolV60Document } = await import('@/src/jev/protocol')
+  const { candidateJevProtocolV59Document, candidateJevProtocolV60Document, candidateJevProtocolV60OrderFlowDocument } =
+    await import('@/src/jev/protocol')
   const { makeJevResolution, JevResolutionStatus } = await import('@/src/jev/resolution')
   const { compileJevEntry, jevPricingQuery } = await import('@/src/jev/runtime')
   const { pickJevTradingSignalOptions, prepareJevTradingSignalBatch } = await import('@/src/jev/trading-signals')
@@ -2508,6 +2511,7 @@ const buildXenonAuditTestHarness = async (defaults?: {
       | typeof candidateJevProtocolV58Document
       | typeof candidateJevProtocolV59Document
       | typeof candidateJevProtocolV60Document
+      | typeof candidateJevProtocolV60OrderFlowDocument
     readonly minute: number
     readonly seedHex: string
     readonly featureFlags?: BaynFeatureFlags | undefined
@@ -2526,7 +2530,7 @@ const buildXenonAuditTestHarness = async (defaults?: {
   }) => {
     const protocolDoc = options.protocolDoc ?? candidateJevProtocolV59Document
     const sleeve: XenonAuditSleeve =
-      protocolDoc === candidateJevProtocolV60Document
+      protocolDoc.schemaVersion === 'bayn.jev.protocol.v60'
         ? 'JEV_V60'
         : protocolDoc === candidateJevProtocolV58Document
           ? 'JEV_V58'
@@ -3013,6 +3017,7 @@ const buildXenonAuditTestHarness = async (defaults?: {
     minuteIso,
     candidateJevProtocolV59Document,
     candidateJevProtocolV60Document,
+    candidateJevProtocolV60OrderFlowDocument,
     entryFeatureFlagsVersion,
     resolveBaynFeatureFlagsOverride,
     evaluateXenonPlanWithFullBasket,
@@ -3037,6 +3042,30 @@ test('audits JEV_V60 ON (3x), JEV_V60 OFF (1x), and JEV_V59 guard end-to-end wit
       protocolHash: jevPrograms.JEV_V60.strategyProtocol,
       featureFlags: tripleOn,
       seedHex: '1',
+    },
+    {
+      label: 'V60 order-flow ON',
+      sleeve: 'JEV_V60' as const,
+      protocolDoc: h.candidateJevProtocolV60OrderFlowDocument,
+      protocolHash: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      featureFlags: tripleOn,
+      seedHex: '6',
+    },
+    {
+      label: 'V60 order-flow OFF (explicit)',
+      sleeve: 'JEV_V60' as const,
+      protocolDoc: h.candidateJevProtocolV60OrderFlowDocument,
+      protocolHash: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      featureFlags: tripleOff,
+      seedHex: '7',
+    },
+    {
+      label: 'V60 order-flow OFF (omitted)',
+      sleeve: 'JEV_V60' as const,
+      protocolDoc: h.candidateJevProtocolV60OrderFlowDocument,
+      protocolHash: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      featureFlags: undefined,
+      seedHex: '8',
     },
     {
       label: 'V60 observed ranking',
@@ -3120,13 +3149,40 @@ test('audits JEV_V60 ON (3x), JEV_V60 OFF (1x), and JEV_V59 guard end-to-end wit
   }
 
   const v60OnQty = qtyByLabel.get('V60 ON')!
+  const v60FlowOnQty = qtyByLabel.get('V60 order-flow ON')!
+  const v60FlowOffQty = qtyByLabel.get('V60 order-flow OFF (explicit)')!
+  const v60FlowOmitQty = qtyByLabel.get('V60 order-flow OFF (omitted)')!
   const v60OffQty = qtyByLabel.get('V60 OFF (explicit)')!
   const v60OmitQty = qtyByLabel.get('V60 OFF (omitted)')!
   const v59Qty = qtyByLabel.get('V59 guard')!
   expect(v60OffQty).toBe(v59Qty)
   expect(v60OmitQty).toBe(v59Qty)
+  expect(v60FlowOnQty).toBe(v60OnQty)
+  expect(v60FlowOffQty).toBe(v60OffQty)
+  expect(v60FlowOmitQty).toBe(v60OmitQty)
   expect(v60OnQty).toBeGreaterThan(v60OffQty * 2n)
   expect(v60OnQty).toBeLessThanOrEqual(v60OffQty * 3n + 3_000_000_000n)
+
+  // Verify NO_TRADE vetoed cycle on order-flow V60 attributes skipped entries and evaluations cleanly.
+  const flowVeto = await h.makeRow({
+    protocolDoc: h.candidateJevProtocolV60OrderFlowDocument,
+    minute: 1,
+    seedHex: '9',
+    featureFlags: tripleOn,
+    vetoFirst: true,
+  })
+  const flowVetoProj = projectAuditDecisionRow(flowVeto.row, flowVeto.account, h.date)
+  expect(flowVetoProj.verified).toBe(true)
+  expect(flowVetoProj.entries).toHaveLength(0)
+  expect(flowVetoProj.skippedEntries.length).toBeGreaterThan(0)
+  expect(flowVetoProj.skippedEntries.every((s) => s.sleeve === 'JEV_V60')).toBe(true)
+  expect(new Set(flowVetoProj.skippedEntries.map((s) => s.reason))).toContain(EntrySkipReason.JevVeto)
+  expect(flowVetoProj.jevEvaluations.length).toBeGreaterThan(0)
+  expect(
+    flowVetoProj.jevEvaluations.every(
+      (e) => e.xenonPolicy?.strategyProtocol === candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+    ),
+  ).toBe(true)
 }, 60_000)
 
 test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, and malformed flag failure', async () => {

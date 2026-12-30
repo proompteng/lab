@@ -1,10 +1,18 @@
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY } from '../feature-flags/catalog'
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
-import { MarketContextSchema, WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS } from './xenon-market-context'
-import { TapeContextSchema } from './xenon-tape-context'
+import {
+  BENCHMARK_SESSION_VWAP_NEUTRAL_BAND_BPS,
+  MarketContextSchema,
+  MarketContextWithBenchmarkTechnicalSchema,
+  WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS,
+  XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
+} from './xenon-market-context'
+import { TapeContextSchema, TapeContextWithOrderFlowSchema } from './xenon-tape-context'
 import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
+import { XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION } from './xenon-order-flow'
+import { TaSignalsContextSchema, XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION } from './xenon-ta-signals'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
@@ -79,7 +87,8 @@ import {
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
-import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-features'
+import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash, type XenonQuestionSetVersion } from './v59-xenon-prompt'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -270,23 +279,62 @@ export const v60EquityPolicy = Object.freeze({
 })
 export const v60EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy))
 
-export const reconciledXenonEquityPolicyHashes = Object.freeze([v59EquityPolicyHash, v60EquityPolicyHash] as const)
+export const v60OrderFlowEquityPolicy = Object.freeze({
+  ...v60EquityPolicy,
+  schemaVersion: 'bayn.v60-equity-policy.v2-order-flow' as const,
+  xenonJevFilterPolicyHash: v60OrderFlowXenonJevPolicyHash,
+  candidateContext: Object.freeze({
+    market: Object.freeze(Object.keys(MarketContextWithBenchmarkTechnicalSchema.fields).sort()),
+    closeToleranceBps: Number(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS),
+    benchmarkVwapNeutralBandBps: Number(BENCHMARK_SESSION_VWAP_NEUTRAL_BAND_BPS),
+    benchmarkTechnicalSchemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
+    tape: Object.freeze(Object.keys(TapeContextWithOrderFlowSchema.fields).sort()),
+    tapeSemantics: 'DIRECTIONAL_DISJOINT_ORDERED_PRINT_WITH_SAMPLED_5S_FLOW_V1' as const,
+    openingPairSleeveFamily: 'OPENING_MOMENTUM_PAIR' as const,
+    orderFlowSchemaVersion: XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION,
+    taSignals: Object.freeze(Object.keys(TaSignalsContextSchema.fields).sort()),
+    taSignalsEvidenceSchemaVersion: XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION,
+    peers: Object.freeze(Object.keys(PeerContextSchema.fields).sort()),
+    peerSelection: PEER_CONTEXT_CONFIG,
+  }),
+})
+export const v60OrderFlowEquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60OrderFlowEquityPolicy))
+
+export const v60EquityPolicyHashes = Object.freeze([v60EquityPolicyHash, v60OrderFlowEquityPolicyHash] as const)
+
+export const reconciledXenonEquityPolicyHashes = Object.freeze([
+  v59EquityPolicyHash,
+  v60EquityPolicyHash,
+  v60OrderFlowEquityPolicyHash,
+] as const)
 
 interface XenonPolicyIdentity {
   readonly schemaVersion: string
   readonly equityPolicyHash?: string
 }
 
+export const usesXenonCompletedOrderFlow = (protocol: XenonPolicyIdentity): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash
+
+export const xenonQuestionSetForProtocol = (protocol: XenonPolicyIdentity): XenonQuestionSetVersion =>
+  usesXenonCompletedOrderFlow(protocol)
+    ? 'v60_order_flow'
+    : protocol.schemaVersion === 'bayn.jev.protocol.v60'
+      ? 'v60'
+      : 'v59'
+
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||
-  (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash)
+  (protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+    (protocol.equityPolicyHash === v60EquityPolicyHash || protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash))
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
 
 export const canSelectXenonTripleRisk = (protocol: XenonPolicyIdentity): boolean =>
-  supportsXenonTripleRiskSizing(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash
+  supportsXenonTripleRiskSizing(protocol) &&
+  (protocol.equityPolicyHash === v60EquityPolicyHash || protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash)
 
 export const resolveXenonRiskScaleSelection = (
   protocol: XenonPolicyIdentity,
@@ -381,6 +429,11 @@ const equityPolicyHashForProtocol = (protocol: {
     return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? retainedRollingV59EquityPolicyHash
       : v59EquityPolicyHash
+  }
+  if (profile === 'v60') {
+    return protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash
+      ? v60OrderFlowEquityPolicyHash
+      : v60EquityPolicyHash
   }
   return equityPolicyHashByProfile[profile]
 }
@@ -607,6 +660,7 @@ export const JevProtocolSchema = Schema.Struct({
       retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
       v60EquityPolicyHash,
+      v60OrderFlowEquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([

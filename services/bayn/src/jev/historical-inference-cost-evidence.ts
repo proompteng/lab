@@ -66,11 +66,16 @@ class HistoricalJevCostError extends Data.TaggedError('HistoricalJevCostError')<
 
 const invalid = (message: string) => Result.fail(new HistoricalJevCostError({ message }))
 
+const parseRequestMaterial = Schema.decodeUnknownResult(RequestMaterialSchema, strictParseOptions)
+
+const parseJevEvaluationRequest = Schema.decodeUnknownResult(JevEvaluationRequestSchema, strictParseOptions)
+
+const parseReceiptMaterial = Schema.decodeUnknownResult(ReceiptMaterialSchema, strictParseOptions)
+
+const parseJevEvaluationReceipt = Schema.decodeUnknownResult(JevEvaluationReceiptSchema, strictParseOptions)
+
 const makeJevEvaluationRequest = (input: unknown) =>
-  Schema.decodeUnknownResult(
-    RequestMaterialSchema,
-    strictParseOptions,
-  )(input).pipe(
+  parseRequestMaterial(input).pipe(
     Result.mapError(() => new HistoricalJevCostError({ message: 'Jev evaluation request is malformed' })),
     Result.flatMap((material) =>
       prepareJevRequest(material.request).pipe(
@@ -92,10 +97,7 @@ const makeJevEvaluationRequest = (input: unknown) =>
   )
 
 const decodeJevEvaluationRequest = (input: unknown) =>
-  Schema.decodeUnknownResult(
-    JevEvaluationRequestSchema,
-    strictParseOptions,
-  )(input).pipe(
+  parseJevEvaluationRequest(input).pipe(
     Result.mapError(() => new HistoricalJevCostError({ message: 'Stored Jev evaluation request is malformed' })),
     Result.flatMap(({ requestId, ...material }) =>
       makeJevEvaluationRequest(material).pipe(
@@ -107,10 +109,7 @@ const decodeJevEvaluationRequest = (input: unknown) =>
   )
 
 const makeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown) =>
-  Schema.decodeUnknownResult(
-    ReceiptMaterialSchema,
-    strictParseOptions,
-  )(input).pipe(
+  parseReceiptMaterial(input).pipe(
     Result.mapError(() => new HistoricalJevCostError({ message: 'Jev evaluation receipt is malformed' })),
     Result.flatMap((material) => {
       if (
@@ -159,10 +158,7 @@ const makeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown)
   )
 
 const decodeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown) =>
-  Schema.decodeUnknownResult(
-    JevEvaluationReceiptSchema,
-    strictParseOptions,
-  )(input).pipe(
+  parseJevEvaluationReceipt(input).pipe(
     Result.mapError(() => new HistoricalJevCostError({ message: 'Stored Jev evaluation receipt is malformed' })),
     Result.flatMap(({ receiptHash, ...material }) =>
       makeJevEvaluationReceipt(request, material).pipe(

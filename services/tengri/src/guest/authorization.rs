@@ -37,7 +37,6 @@ enum AuthorityDatabase {
 
 #[derive(Clone)]
 enum Source {
-    Probe,
     User(Arc<WorkspaceAccess>),
     Cleanup {
         terminal_id: String,
@@ -84,13 +83,6 @@ impl GuestAuthority {
         GuestAuthorization {
             authority: self.clone(),
             source: Source::User(Arc::new(access)),
-        }
-    }
-
-    pub(crate) fn probe(&self) -> GuestAuthorization {
-        GuestAuthorization {
-            authority: self.clone(),
-            source: Source::Probe,
         }
     }
 
@@ -264,27 +256,6 @@ impl GuestRequestIssuer {
                     purpose: MaintenancePurpose::Probe,
                 };
             }
-            Source::Probe => {
-                if !probe {
-                    return Err(Status::permission_denied(
-                        "probe cannot authorize guest content",
-                    ));
-                }
-                decision = self
-                    .authority
-                    .authorization
-                    .guest_maintenance(
-                        &self.claim.microvm_uid,
-                        &self.claim.runtime_epoch,
-                        authz::GuestMaintenancePurpose::Probe,
-                        "",
-                    )
-                    .await?;
-                actor = GuestActor::Workload {
-                    subject: ofz::CONTROLLER_ID.into(),
-                    purpose: MaintenancePurpose::Probe,
-                };
-            }
             Source::Cleanup { terminal_id } => {
                 let purpose = if probe {
                     authz::GuestMaintenancePurpose::Probe
@@ -339,18 +310,22 @@ impl GuestRequestIssuer {
             ));
         }
         let fence = self.fence().await?;
-        let admission_deadline = if control {
+        let (admission_deadline, observation) = if control {
+            let activity = control_activity(method, body)?;
             let at = self
                 .activity
                 .as_ref()
                 .ok_or_else(|| Status::unavailable("guest control admission unavailable"))?
-                .admit_control(&self.claim, control_activity(method, body)?)
+                .admit_control(&self.claim, activity)
                 .await?;
             // A delayed API response must not mint fresh authority after its
             // activity interval. Guest verification enforces this same deadline.
-            (at.timestamp_millis() as u64).saturating_add(5000)
+            (
+                (at.timestamp_millis() as u64).saturating_add(5000),
+                matches!(activity, crate::activity::ControlActivity::Observation),
+            )
         } else {
-            u64::MAX
+            (u64::MAX, false)
         };
         let now = ofz::now_ms()?;
         let context = GuestContext {
@@ -369,10 +344,11 @@ impl GuestRequestIssuer {
             target: target.into(),
             body_sha256: body_sha256(body),
             issued_at_unix_ms: now,
-            deadline_unix_ms: decision
-                .valid_until_unix_ms
-                .min(now + 5000)
-                .min(admission_deadline),
+            deadline_unix_ms: guest_deadline(
+                now,
+                decision.valid_until_unix_ms.min(admission_deadline),
+                observation,
+            )?,
             nonce: Uuid::new_v4().to_string(),
             observation: decision.effective_scope.map(|scope| ObservationBudget {
                 max_bytes: scope.max_bytes,
@@ -395,17 +371,6 @@ impl GuestRequestIssuer {
         }
         match &self.source {
             Source::User(access) => access.require().await,
-            Source::Probe => self
-                .authority
-                .authorization
-                .guest_maintenance(
-                    &self.claim.microvm_uid,
-                    &self.claim.runtime_epoch,
-                    authz::GuestMaintenancePurpose::Probe,
-                    "",
-                )
-                .await
-                .map(|_| ()),
             Source::Cleanup { terminal_id } => self
                 .authority
                 .authorization
@@ -421,6 +386,20 @@ impl GuestRequestIssuer {
             Source::Fixture => Ok(()),
         }
     }
+}
+
+// A scoped decision may expire while waiting for the leader or the workspace
+// admission lock. Never extend or sign it. Reads can obtain a fresh decision
+// through their existing reconnect path. Keep mutations fail-closed.
+fn guest_deadline(now: u64, expires: u64, observation: bool) -> Result<u64, Status> {
+    if expires <= now {
+        return Err(if observation {
+            Status::unavailable("guest read admission timed out")
+        } else {
+            Status::permission_denied("expired guest authority")
+        });
+    }
+    Ok(expires.min(now.saturating_add(tengri::guest_authorization::MAX_ADMISSION_MS)))
 }
 
 fn control_activity(method: &str, body: &[u8]) -> Result<crate::activity::ControlActivity, Status> {
@@ -458,6 +437,36 @@ fn control_activity(method: &str, body: &[u8]) -> Result<crate::activity::Contro
 mod activity_tests {
     use super::*;
     use crate::activity::ControlActivity;
+
+    #[test]
+    fn late_chat_reads_reconnect_without_renewing_authority_or_retrying_controls() {
+        let method = "/proompteng.runtime.guest.v1.NanoagentService/CodexCall";
+        for (name, expected) in [
+            ("thread/list", tonic::Code::Unavailable),
+            ("thread/read", tonic::Code::Unavailable),
+            ("thread/turns/list", tonic::Code::Unavailable),
+            ("turn/start", tonic::Code::PermissionDenied),
+            ("turn/steer", tonic::Code::PermissionDenied),
+        ] {
+            let body = super::super::rpc::proto::CodexRequest {
+                method: name.into(),
+                params_json: b"{}".to_vec(),
+            }
+            .encode_to_vec();
+            let observation = matches!(
+                control_activity(method, &body).unwrap(),
+                ControlActivity::Observation
+            );
+            for now in [2000, 2001] {
+                assert_eq!(
+                    guest_deadline(now, 2000, observation).unwrap_err().code(),
+                    expected
+                );
+            }
+            assert_eq!(guest_deadline(1999, 2000, observation).unwrap(), 2000);
+            assert_eq!(guest_deadline(2000, 9000, observation).unwrap(), 7000);
+        }
+    }
 
     #[test]
     fn discovery_requests_do_not_count_as_input() {

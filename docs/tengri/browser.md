@@ -3,7 +3,7 @@
 Chrome opens a persistent, headed Chromium browser in the owner's MicroVM. The separate Tengri application owns
 Codex chat. Closing Chrome disconnects its preview and revokes the view grant. The browser process, cookies,
 local storage, profile, and downloaded files remain in the guest until the guest stops. The profile and downloaded
-files survive sleep and resume on the retained workspace.
+files survive a snapshot restore on the retained workspace.
 The application split resets saved desktop window layouts; saved conversations and guest browser data remain intact.
 
 ## Research
@@ -178,8 +178,8 @@ That fixture does not establish ChatGPT Pro compatibility. Live acceptance must 
 model/reasoning, completed response's model/reasoning, tool screenshot, navigation, click, type and resulting state
 in the Tengri viewer, plus takeover and handback through the connected private tunnel.
 
-Prepared slots retain their boot image and processes across sleep and resume. An image change follows the fenced
-recovery procedure in [the operations guide](operations.md); sleep and resume do not upgrade an existing slot.
+Prepared slots retain their boot image and processes across snapshot restores. An image change follows the fenced
+recovery procedure in [the operations guide](operations.md). Restoring a snapshot preserves the existing slot image.
 The prepared-slot release hold remains in effect until its separately authorized cutover is complete.
 
 CI runs the guest fixture in a disposable Docker container. ARC's Talos host disables user namespaces, so the fixture
