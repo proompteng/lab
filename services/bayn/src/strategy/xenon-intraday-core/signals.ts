@@ -1388,7 +1388,7 @@ export class XenonIntradayCorePlanner {
           oi !== undefined &&
           Number.isFinite(oi) &&
           oi > 0.0 &&
-          row.every((v) => Number.isFinite(v))
+          row.every((v) => Number.isFinite(v) && (obsQuotes === undefined || v > 0.0))
         ) {
           const cFirst = row[0] ?? 0
           const cLast = row[29] ?? 0
@@ -1399,7 +1399,8 @@ export class XenonIntradayCorePlanner {
           ers.push((cLast - oi) / path)
         }
       }
-      if (ers.length > 0) {
+      const minErSymbols = obsQuotes === undefined ? 1 : OBSERVED_P2_RANKING_CONFIG.minValidUniverseSymbols
+      if (ers.length >= minErSymbols) {
         const mktEr = meanFinite(ers)
         this.lastMktEr = Number.isFinite(mktEr) ? mktEr : null
         if (Number.isFinite(mktEr) && Math.abs(mktEr) > 1e-6) {
