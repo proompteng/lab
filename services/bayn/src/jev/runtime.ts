@@ -26,7 +26,8 @@ import {
 } from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
-import { xenonEntryWindow } from './xenon-window'
+import { nextXenonEntryWindowDueAtMs, xenonEntryWindow } from './xenon-window'
+import type { XenonHistory } from './xenon-history'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
 import { quantityFromNumber } from '../quantity'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
@@ -78,11 +79,12 @@ import {
   jevSignalWindowEndMs,
   makeJevEntryQuery,
 } from './observation-query'
-import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
+import { Clock, Context, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { isXenonSessionReentryGateProtocol } from './session-reentry-policy'
 import {
+  BAYN_FEATURE_FLAG_CATALOG,
   hasEnabledBaynFeatureFlag,
   recordedEntryFeatureFlagsToSnapshot,
   type BaynFeatureFlags,
@@ -171,12 +173,53 @@ export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')
   readonly eventAt?: string
   readonly readiness: Exclude<DecisionReadinessReason, DecisionReadinessReason.ExecutionRiskExpired>
   readonly entryAbstention?: ProtectedEntryTarget
+  readonly awaitingDurableInferenceResult?: true
 }> {}
 
 export class JevAwaitingFreshWindow extends Data.TaggedError('JevAwaitingFreshWindow')<{
   readonly message: string
   readonly availableAt: string
 }> {}
+
+export const jevAbstentionFeatureFlagsKey = (flags?: BaynFeatureFlags): string =>
+  BAYN_FEATURE_FLAG_CATALOG.map(({ field }) => `${field}:${flags?.[field] === true ? '1' : '0'}`).join(',')
+
+export interface ConsumedJevAbstentionTracker {
+  readonly isConsumed: (batchId: string, featureFlagsKey: string, nowMs: number) => boolean
+  readonly markConsumed: (batchId: string, featureFlagsKey: string, expiresAtMs: number, nowMs: number) => void
+  readonly clear: () => void
+}
+
+export const makeConsumedJevAbstentionTracker = (): ConsumedJevAbstentionTracker => {
+  const entries = new Map<string, number>()
+  const keyOf = (batchId: string, featureFlagsKey: string) => `${batchId}\0${featureFlagsKey}`
+  const prune = (nowMs: number) => {
+    for (const [key, expiresAtMs] of entries) {
+      if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) entries.delete(key)
+    }
+  }
+  return {
+    isConsumed: (batchId, featureFlagsKey, nowMs) => {
+      prune(nowMs)
+      const expiresAtMs = entries.get(keyOf(batchId, featureFlagsKey))
+      return expiresAtMs !== undefined && nowMs < expiresAtMs
+    },
+    markConsumed: (batchId, featureFlagsKey, expiresAtMs, nowMs) => {
+      prune(nowMs)
+      if (Number.isFinite(expiresAtMs) && nowMs < expiresAtMs) {
+        entries.set(keyOf(batchId, featureFlagsKey), expiresAtMs)
+      }
+    },
+    clear: () => {
+      entries.clear()
+    },
+  }
+}
+
+export const ConsumedJevAbstentions = Context.Reference<ConsumedJevAbstentionTracker | undefined>(
+  '@proompteng/bayn/jev/ConsumedJevAbstentions',
+  { defaultValue: () => undefined },
+)
 
 const outsideEquitySession = (cycle: Pick<AutonomousCycle, 'window'>, calendar: MarketHours) =>
   isContinuousMarket(calendar) || jevMarketForCycle(cycle).market !== MarketKind.Equity
@@ -347,9 +390,10 @@ export type JevEntrySessionContext = {
   readonly sessionDate: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']['manifest']['sessionDate']
 }
 
-export type JevObservationEvaluationOptions = JevBatchEvaluationOptions &
+export type JevObservationEvaluationOptions<EH = never, RH = never> = JevBatchEvaluationOptions &
   JevTradingSignalOptions & {
     readonly sessionContext?: JevEntrySessionContext
+    readonly loadXenonHistory?: Effect.Effect<XenonHistory, EH, RH>
   }
 
 export type JevEntryEligibilityLoader<E, R> =
@@ -358,13 +402,14 @@ export type JevEntryEligibilityLoader<E, R> =
       symbols: readonly string[],
     ) => Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>)
 
-export const loadNativeEntryObservation = <E, R>(
+export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
   input: Omit<Parameters<typeof makeOwnedJevObservation>[0], 'snapshot'>,
   rangeEndAt: string,
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   loadEligibility?: JevEntryEligibilityLoader<E, R>,
   sessionContext?: JevEntrySessionContext,
   signalOptions?: JevTradingSignalOptions,
+  loadXenonHistory?: Effect.Effect<XenonHistory, EH, RH>,
 ) =>
   Effect.gen(function* () {
     const store = yield* CandidateObservationStore
@@ -435,12 +480,30 @@ export const loadNativeEntryObservation = <E, R>(
       }
     }
     if (Option.isSome(latest) && xenonFilledSymbols === undefined) {
-      const nextAvailableAt = utcInstantFromEpochMillis(
-        jevSignalDueAtMs(
-          Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
-          input.protocol,
-        ),
+      const nextMinuteDueMs = jevSignalDueAtMs(
+        Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
+        input.protocol,
       )
+      const nextAvailableMs = (() => {
+        if (
+          input.portfolio.purpose === JevPurpose.Entry &&
+          isXenonProtocol(input.protocol) &&
+          sessionContext !== undefined &&
+          !isContinuousMarket(sessionContext.calendar)
+        ) {
+          const session = regularEquitySessions(sessionContext.calendar).find(
+            (entry) => entry.date === sessionContext.sessionDate,
+          )
+          if (session !== undefined) {
+            const nextDue = nextXenonEntryWindowDueAtMs(session, input.protocol, nextMinuteDueMs)
+            const closeCutoffMs = Date.parse(session.closeAt) - input.protocol.entryCutoffMinutesBeforeClose * 60_000
+            if (nextDue !== null && nextDue < closeCutoffMs) return nextDue
+            if (closeCutoffMs > nextMinuteDueMs) return closeCutoffMs
+          }
+        }
+        return nextMinuteDueMs
+      })()
+      const nextAvailableAt = utcInstantFromEpochMillis(nextAvailableMs)
       if (latest.value >= rangeEndAt)
         return yield* new JevAwaitingFreshWindow({
           message: 'Jev already committed an observation for this completed signal window',
@@ -453,6 +516,13 @@ export const loadNativeEntryObservation = <E, R>(
           availableAt: nextAvailableAt,
         })
     }
+    const xenonHistory =
+      input.xenonHistory !== undefined
+        ? input.xenonHistory
+        : loadXenonHistory !== undefined && isXenonProtocol(input.protocol)
+          ? yield* loadXenonHistory
+          : undefined
+    const observationInput = xenonHistory === undefined ? input : { ...input, xenonHistory }
     // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
     // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
     // For Xenon entries with a symbol-scoped loader, inspect the local snapshot first and only read
@@ -484,7 +554,7 @@ export const loadNativeEntryObservation = <E, R>(
         protocol: input.protocol,
         snapshot: initialSnapshot,
         portfolio: input.portfolio,
-        ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
+        ...(observationInput.xenonHistory === undefined ? {} : { xenonHistory: observationInput.xenonHistory }),
         ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
       }
       const v60PreflightOptions =
@@ -684,7 +754,7 @@ export const loadNativeEntryObservation = <E, R>(
     const source = yield* Effect.suspend(() =>
       Effect.fromResult(
         makeOwnedJevObservation({
-          ...input,
+          ...observationInput,
           ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
           ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
           snapshot,
@@ -720,12 +790,12 @@ export const isStaleCrossMinuteV60Resume = (
 
 // Admit the durable decision window before materializing expensive signal history.
 // The supplied effect stays lazy; position protection is evaluated by the caller first.
-export const evaluateJevObservationFromSnapshot = <E, R>(
+export const evaluateJevObservationFromSnapshot = <E, R, EH = never, RH = never>(
   input: Omit<Parameters<typeof makeOwnedJevObservation>[0], 'snapshot'>,
   rangeEndAt: string,
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   planVersion: JevBatchPlanVersion,
-  options: JevObservationEvaluationOptions = {},
+  options: JevObservationEvaluationOptions<EH, RH> = {},
   loadEligibility?: JevEntryEligibilityLoader<E, R>,
 ) =>
   Effect.gen(function* () {
@@ -733,7 +803,16 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
       const deferred = yield* Effect.serviceOption(JevInferenceWorkStore)
       if (Option.isSome(deferred)) {
         const resumed = yield* deferred.value.resume(input.cycleId, input.authorityGenerationHash)
-        if (resumed !== null) {
+        const abstentionTracker = yield* ConsumedJevAbstentions
+        const resumeNowMs = yield* Clock.currentTimeMillis
+        const alreadyConsumedAbstention =
+          resumed !== null &&
+          abstentionTracker?.isConsumed(
+            resumed.batchId,
+            jevAbstentionFeatureFlagsKey(options.featureFlags),
+            resumeNowMs,
+          ) === true
+        if (resumed !== null && !alreadyConsumedAbstention) {
           const batches = yield* JevBatchStore
           const retained = yield* batches.read(resumed.batchId)
           const preparation = retained === null ? undefined : retainedJevBatchPreparation(retained)
@@ -815,6 +894,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             ),
           ),
           readiness: DecisionReadinessReason.DecisionPending,
+          awaitingDurableInferenceResult: true,
         })
       }
       const beforeSourceAt = yield* Clock.currentTimeMillis
@@ -844,6 +924,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         loadEligibility,
         options.sessionContext,
         signalOptions,
+        options.loadXenonHistory,
       )
       if (
         options.admissionDeadlineAt !== undefined &&
@@ -952,6 +1033,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           message: 'Jev batch is awaiting its durable result',
           availableAt: utcInstantFromEpochMillis(deadlineMs),
           readiness: DecisionReadinessReason.DecisionPending,
+          awaitingDurableInferenceResult: true,
         })
       return yield* new JevAwaitingEvidence({
         message: jevAvailabilityMessage(JevAvailabilityReason.NotCommitted),

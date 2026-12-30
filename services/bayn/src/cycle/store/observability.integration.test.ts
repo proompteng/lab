@@ -23,6 +23,7 @@ import { continuousExecutionPolicy, continuousMarketHours, tradingWindow } from 
 import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { makeIntradayCycleDraft } from '../runner/calendar-decisions'
 import { ForwardPerformanceUnavailableReason } from '../observability'
+import { EntryAllocationReason } from '../entry-allocation-observation'
 import {
   prepareClonedPostgres,
   type PostgresTestDatabase,
@@ -1361,6 +1362,255 @@ describePostgres('PostgreSQL intraday observability projection', () => {
     })
     expect(projection.reconciliation).toMatchObject({ status: 'EXACT', coversLatestMutation: false })
     expect(projection.execution).toMatchObject({ intentCount: 1, plannedIntentCount: 1 })
+  })
+
+  test('avoids table scans and repeated TOAST detoasts under retained multi-row history', async () => {
+    const candidate = draft()
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        yield* seedSafetyState
+        yield* store.acquire(candidate, acquiredAt)
+        yield* store.activate(candidate.identity.cycleId, activatedAt)
+
+        // Insert unrelated historical cycles, account snapshots, position snapshots, and terminal mutations.
+        for (let first = 1; first <= 2000; first += 500) {
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO broker_events (
+                  event_id, schema_version, content_hash, event_kind, broker, account_id,
+                  source_event_id, source_sequence, occurred_at, observed_at
+                ) SELECT md5('ev-' || n) || md5(n::text), 'bayn.paper-broker-event.v1', md5('evc-' || n) || md5(n::text),
+                    'ACCOUNT', 'ALPACA', ${accountId}, 'obs-acc-' || n, n,
+                    '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second',
+                    '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second'
+                  FROM generate_series(${first}::integer, ${first + 499}::integer) AS n
+              `
+              yield* sql`
+                INSERT INTO account_snapshots (
+                  event_id, account_id, schema_version, status, currency,
+                  cash_micros, equity_micros, buying_power_micros
+                ) SELECT md5('ev-' || n) || md5(n::text), ${accountId}, 'bayn.paper-account-snapshot.v2',
+                    'ACTIVE', 'USD', 2000000, 2000000, 2000000
+                  FROM generate_series(${first}::integer, ${first + 499}::integer) AS n
+              `
+            }),
+          )
+          yield* sql`
+            INSERT INTO position_snapshots (
+              snapshot_id, schema_version, account_id, source_hash, observed_at, position_count, content_hash,
+              ingestion_order_trusted
+            ) SELECT md5('ps-' || n) || md5(n::text), 'bayn.paper-position-snapshot.v1', ${accountId},
+                md5('pss-' || n) || md5(n::text),
+                '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second',
+                0, md5('psc-' || n) || md5(n::text), n > 500
+              FROM generate_series(${first}::integer, ${first + 499}::integer) AS n ORDER BY n
+          `
+        }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            for (let first = 1; first <= 1000; first += 500) {
+              yield* sql`
+                INSERT INTO autonomous_cycles (
+                  cycle_id, schema_version, identity_schema_version, strategy_name, qualification_run_id,
+                  strategy_protocol_hash, account_id, signal_session_date, execution_session_date,
+                  execution_calendar_schema_version, execution_calendar_source, execution_calendar_hash,
+                  execution_policy_schema_version, execution_policy_hash, strategy_execution_model_hash,
+                  submission_window_ms, submission_cutoff_before_open_ms, submission_cutoff_after_open_ms,
+                  warmup_after_open_ms, submission_cutoff_before_close_ms, window_schema_version,
+                  state, snapshot_id, decision_hash, terminal_reason, state_version,
+                  publication_deadline_at, submission_open_at, submission_cutoff_at,
+                  execution_open_at, execution_close_at, created_at, updated_at, terminal_at,
+                  entry_attempt_ordinal
+                ) SELECT
+                    md5('hc-' || n) || md5(n::text), schema_version, identity_schema_version, strategy_name,
+                    md5('hr-' || (n % 5)) || md5((n % 5)::text),
+                    strategy_protocol_hash, account_id, signal_session_date, execution_session_date,
+                    execution_calendar_schema_version, execution_calendar_source, execution_calendar_hash,
+                    execution_policy_schema_version, execution_policy_hash, strategy_execution_model_hash,
+                    submission_window_ms, submission_cutoff_before_open_ms, submission_cutoff_after_open_ms,
+                    warmup_after_open_ms, submission_cutoff_before_close_ms, window_schema_version,
+                    'NO_TRADE', ${'c'.repeat(64)}, ${'d'.repeat(64)}, NULL, state_version,
+                    publication_deadline_at, submission_open_at, submission_cutoff_at,
+                    execution_open_at, execution_close_at, created_at, updated_at, updated_at,
+                    n + 100
+                  FROM autonomous_cycles
+                  CROSS JOIN generate_series(${first}::integer, ${first + 499}::integer) AS n
+                  WHERE cycle_id = ${candidate.identity.cycleId}
+              `
+            }
+            yield* sql`SET LOCAL session_replication_role = origin`
+          }),
+        )
+        yield* sql`ANALYZE autonomous_cycles, broker_events, account_snapshots, position_snapshots`
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            yield* sql`
+              UPDATE autonomous_cycles
+              SET state = 'NO_TRADE',
+                  snapshot_id = ${'c'.repeat(64)},
+                  decision_hash = ${'d'.repeat(64)},
+                  updated_at = '2026-08-28T14:32:00.000Z',
+                  terminal_at = '2026-08-28T14:32:00.000Z'
+              WHERE cycle_id = ${candidate.identity.cycleId}
+            `
+            yield* sql`SET LOCAL session_replication_role = origin`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text PRIMARY KEY, created_at timestamptz NOT NULL, document jsonb NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`
+              INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, created_at, document)
+              SELECT
+                ${candidate.identity.cycleId},
+                '2026-08-28T14:32:00.000Z'::timestamptz,
+                jsonb_build_object(
+                  'targetPlan', jsonb_build_object('status', 'NO_TRADE', 'reason', 'TARGETS_SATISFIED', 'targets', '[]'::jsonb),
+                  'bindings', jsonb_build_object(
+                    'accountId', ${accountId}::text,
+                    'executionMarketData', jsonb_build_object(
+                      'observedAt', '2026-08-28T14:31:59.000Z',
+                      'barCount', 10,
+                      'quoteCount', 20,
+                      'tradeCount', 30
+                    )
+                  ),
+                  'plannerInput', jsonb_build_object(
+                    'entryRestriction', 'NONE',
+                    'allocationCapitalMicros', '1000000',
+                    'targetWeights', '{}'::jsonb,
+                    'brokerState', jsonb_build_object('positions', '[]'::jsonb)
+                  ),
+                  'riskPolicy', jsonb_build_object('maxDailyTradedNotionalMicros', '5000000'),
+                  'orderedIntentIds', '[]'::jsonb,
+                  'dispatchable', false,
+                  'bigPad', (SELECT jsonb_agg(md5(g::text) || md5((g + 1)::text)) FROM generate_series(1, 20000) g)
+                )
+            `
+            yield* sql`ANALYZE autonomous_cycle_shadow_decisions`
+
+            const lookups: Statement<unknown>[] = []
+            const projection = yield* (yield* CycleObservability).read(qualificationRunId, accountId).pipe(
+              Effect.provideService(CurrentTransformer, (statement) =>
+                Effect.sync(() => {
+                  lookups.push(statement)
+                  return statement
+                }),
+              ),
+            )
+            expect(projection.execution).toMatchObject({
+              accountObservedAt: '2026-08-27T00:33:20.000Z',
+              positionSnapshotObservedAt: '2026-08-27T00:33:20.000Z',
+              decision: {
+                targetPlanStatus: 'NO_TRADE',
+                targetPlanReason: 'TARGETS_SATISFIED',
+                barCount: 10,
+                quoteCount: 20,
+                tradeCount: 30,
+              },
+            })
+            expect(lookups).toHaveLength(1)
+            const lookup = lookups[0]
+            if (lookup === undefined) throw new Error('Observability did not execute its projection query')
+            const [query, parameters] = lookup.compile()
+            // Warm read so buffer assertions reflect steady-state detoast and index work.
+            yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+            const explanation = yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+            const plans = yield* Schema.decodeUnknownEffect(
+              Schema.Array(Schema.Struct({ 'QUERY PLAN': Schema.Array(Schema.Struct({ Plan: Schema.Unknown })) })),
+            )(explanation)
+            const rootPlan = plans[0]?.['QUERY PLAN'][0]?.Plan as Readonly<Record<string, unknown>> | undefined
+            if (rootPlan === undefined) throw new Error('Missing root query plan')
+
+            const seqScans: string[] = []
+            const collectSeqScans = (node: unknown): void => {
+              if (node === null || typeof node !== 'object') return
+              if (
+                'Node Type' in node &&
+                node['Node Type'] === 'Seq Scan' &&
+                'Relation Name' in node &&
+                typeof node['Relation Name'] === 'string' &&
+                ['broker_events', 'position_snapshots', 'autonomous_cycles'].includes(node['Relation Name'])
+              ) {
+                seqScans.push(node['Relation Name'])
+              }
+              if ('Plans' in node && Array.isArray(node.Plans)) node.Plans.forEach(collectSeqScans)
+            }
+            collectSeqScans(rootPlan)
+            expect(seqScans).toEqual([])
+
+            const totalSharedBlocks =
+              Number(rootPlan['Shared Hit Blocks'] ?? 0) + Number(rootPlan['Shared Read Blocks'] ?? 0)
+            const toastShadowBlocks =
+              Number(rootPlan['Local Hit Blocks'] ?? 0) + Number(rootPlan['Local Read Blocks'] ?? 0)
+            // Single JSON_TABLE detoast on the ~2.5MB raw / ~700KB compressed temp doc stays well under 300 blocks
+            // (repeated #>> detoasting hits 1,500+ blocks).
+            expect(toastShadowBlocks).toBeLessThan(300)
+            expect(totalSharedBlocks).toBeLessThan(256)
+          }),
+        )
+      }),
+    )
+  }, 30000)
+
+  test('computes last_entry_allocation when current_cycle is active and last_cycle is NO_TRADE', async () => {
+    const first = draft(1)
+    const second = draft(2)
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        yield* seedSafetyState
+        yield* store.acquire(first, acquiredAt)
+        yield* store.activate(first.identity.cycleId, activatedAt)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Test both branches of last_entry_allocation: active current_cycle with separate NO_TRADE last_cycle.
+            yield* sql`SET LOCAL session_replication_role = replica`
+            yield* sql`
+              UPDATE autonomous_cycles
+              SET state = 'NO_TRADE',
+                  snapshot_id = ${'c'.repeat(64)},
+                  decision_hash = ${'d'.repeat(64)},
+                  updated_at = '2026-08-28T14:32:00.000Z',
+                  terminal_at = '2026-08-28T14:32:00.000Z'
+              WHERE cycle_id = ${first.identity.cycleId}
+            `
+            yield* sql`SET LOCAL session_replication_role = origin`
+            yield* store.acquire(second, '2026-08-28T14:33:00.000Z')
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text PRIMARY KEY, created_at timestamptz NOT NULL, document jsonb NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`
+              INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, created_at, document)
+              VALUES (
+                ${first.identity.cycleId},
+                '2026-08-28T14:32:00.000Z'::timestamptz,
+                ${sql.json({
+                  bindings: { accountId },
+                  targetPlan: { status: 'NO_TRADE', reason: 'TARGETS_SATISFIED', targets: [] },
+                  plannerInput: {
+                    allocationCapitalMicros: '0',
+                    targetWeights: { SPY: 0.5 },
+                    brokerState: { positions: [] },
+                  },
+                  riskPolicy: { maxDailyTradedNotionalMicros: '1000000' },
+                })}
+              )
+            `
+            const projection = yield* (yield* CycleObservability).read(qualificationRunId, accountId)
+            expect(projection.current?.cycleId).toBe(second.identity.cycleId)
+            expect(projection.last?.cycleId).toBe(first.identity.cycleId)
+            expect(projection.last?.entryAllocationReason).toBe(EntryAllocationReason.ZeroAllocation)
+            expect(projection.execution?.decision).toBeNull()
+          }),
+        )
+      }),
+    )
   })
 
   test('rejects a configured account that differs from the durable cycle', async () => {
