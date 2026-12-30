@@ -23,6 +23,7 @@ import {
 } from '../market-data/intraday/model'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
 import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
+import type { SimulatedSnapshotSourceSchema } from '../market-data/streaming/evidence-schema'
 import {
   advanceHistoricalMarketCursor,
   createHistoricalMarketCursor,
@@ -58,7 +59,6 @@ import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-suppor
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { provenance } from '../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { utcInstantFromEpochMillis } from '../time'
 import { JevBatchStore } from './batch-evaluation'
 import { JevClientLive } from './client'
 import { JevContractError } from './contract'
@@ -473,7 +473,9 @@ const expectContractError = (result: ReturnType<typeof compileJevEntry>, substri
   expect(Result.isFailure(result)).toBe(true)
   if (Result.isFailure(result)) {
     expect(result.failure).toBeInstanceOf(JevContractError)
-    if (substring !== undefined) expect(result.failure.message.toLowerCase()).toContain(substring.toLowerCase())
+    if (substring !== undefined && result.failure instanceof JevContractError) {
+      expect(result.failure.message.toLowerCase()).toContain(substring.toLowerCase())
+    }
   }
 }
 
@@ -516,9 +518,7 @@ const buildStreamingCut = (
     }))
   const cut: KafkaProjectionCut = {
     projection,
-    consumerSequence: baseRecords.length + extraTicks.length,
     positions,
-    deliveredPositions: positions,
     bootstrap: {
       schemaVersion: 'bayn.kafka-bootstrap.v1',
       epoch: projection.epoch,
@@ -542,21 +542,7 @@ const buildSimulatedCursorAndSource = (
   quotes: readonly IntradayQuote[],
   trades: readonly IntradayTrade[],
   availableAtMs: number,
-  sharedSource?: {
-    readonly runId: string
-    readonly sourceManifestHash: string
-    readonly deliveryModel: {
-      readonly schemaVersion: 'bayn.supplied-arrival-times.v1'
-      readonly description: string
-      readonly tieBreak: 'availability-topic-partition-offset'
-    }
-    readonly marketSources: readonly {
-      readonly universeId: string
-      readonly universeSymbolHash: string
-      readonly symbols: readonly string[]
-      readonly topics: Readonly<Record<string, string>>
-    }[]
-  },
+  sharedSource?: typeof SimulatedSnapshotSourceSchema.Type,
 ) => {
   const universe = {
     universeId: query.universeId,
@@ -590,7 +576,7 @@ const buildSimulatedCursorAndSource = (
 }
 
 const runObserveCompile = async (
-  fixture: ReturnType<typeof makeBasisTestFixture>,
+  fixture: Omit<ReturnType<typeof makeBasisTestFixture>, 'snapshot'> & { readonly snapshot: StrategyMarketSnapshot },
   target: Result.Result.Success<ReturnType<typeof decideJevEntry>>,
   loadSnapshot: (query: IntradaySnapshotQuery) => Effect.Effect<StrategyMarketSnapshot>,
 ) => {
@@ -600,7 +586,7 @@ const runObserveCompile = async (
   const cycle = { ...makeInitialCycle(fixture.draft, fixture.observedAt), state: CycleState.Active }
   const startAt = target.decidedAt
   const startMs = Date.parse(startAt)
-  const reconciliation = makeReconciliationForFixture(fixture, startAt)
+  const reconciliation = makeReconciliationForFixture(fixture as ReturnType<typeof makeBasisTestFixture>, startAt)
   const input = {
     authorityGenerationHash: 'b'.repeat(64),
     cycle,
@@ -613,7 +599,7 @@ const runObserveCompile = async (
       check: Effect.void,
       loadSnapshot,
       verifyReference: () => Effect.die('unused'),
-    },
+    } as unknown as NonNullable<Parameters<typeof compileObserveStrategyDecision>[0]['intradayMarketData']>,
   }
   const calendarObs = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(fixture.calendar)
   const baseBrokerReads = shortEntryBrokerReads(reconciliation.brokerState.account, startAt)
@@ -1013,7 +999,7 @@ describe('V60 observed P2 submit basis preservation', () => {
         bars: [],
         quotes: [
           {
-            ...fixture.snapshot.latestQuotes.AMD!,
+            ...fixture.snapshot.latestQuotes['AMD']!,
             eventAt: degradedEventAt,
             ingestedAt: degradedEventAt,
             bidPrice: 100.16,
@@ -1111,7 +1097,7 @@ describe('V60 observed P2 submit basis preservation', () => {
       ...basisSnapshot,
       latestQuotes: {
         ...basisSnapshot.latestQuotes,
-        NVDA: { ...basisSnapshot.latestQuotes.NVDA!, askPrice: basisSnapshot.latestQuotes.NVDA!.askPrice + 0.01 },
+        NVDA: { ...basisSnapshot.latestQuotes['NVDA']!, askPrice: basisSnapshot.latestQuotes['NVDA']!.askPrice + 0.01 },
       },
     } as StrategyMarketSnapshot
     expectContractError(
