@@ -55,11 +55,11 @@ export type MockOptions = {
   paginateCodexModels?: boolean
   extraFiles?: typeof workspaceEntries
   failCodexAccountUntilReleased?: boolean
-  failSnapshotAfterAction?: 'delete-agent' | 'sleep-agent'
+  failSnapshotAfterAction?: 'delete-agent'
   holdCodexAccount?: boolean
   holdCodexModels?: boolean
   holdCodexAccountAfterLogin?: boolean
-  holdLifecycleAction?: 'delete-agent' | 'sleep-agent'
+  holdLifecycleAction?: 'delete-agent' | 'start-agent'
   holdReplayResume?: boolean
   holdInitialResume?: boolean
   resumeThreadDelayMs?: number
@@ -74,7 +74,7 @@ export type MockOptions = {
   searchTruncated?: boolean
   preserveDraftStorageOnReload?: boolean
   terminalStore?: TerminalStore
-  supersedeSleepOnce?: boolean
+  supersedeStartOnce?: boolean
   supersededCreationId?: string
 }
 
@@ -85,7 +85,7 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
   let snapshotRequests = 0
   let authenticated = options.authenticated ?? true
   let failCreate = options.failCreateOnce ?? false
-  let supersedeSleep = options.supersedeSleepOnce ?? false
+  let supersedeStart = options.supersedeStartOnce ?? false
   const actions: Record<string, unknown>[] = []
   let resumeThreadRequests = 0
   let resumeThreadResponses = 0
@@ -272,8 +272,8 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
       }
       return replyWithError(route, 503, 'Creation response is uncertain')
     }
-    if (action.action === 'sleep-agent' && supersedeSleep) {
-      supersedeSleep = false
+    if (action.action === 'start-agent' && supersedeStart) {
+      supersedeStart = false
       return replyWithError(route, 409, 'A newer workspace transition replaced this request.', 'lifecycle_superseded')
     }
     let result: unknown = null
@@ -578,20 +578,8 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
             savedChat(String(action.threadId), codexThreadTitle(String(action.text || '')), Date.now()),
           )
         break
-      case 'sleep-agent':
-        if (options.holdLifecycleAction === 'sleep-agent') {
-          await heldLifecycleAction.hold()
-        }
-        agent = agent
-          ? {
-              ...agent,
-              phase: 'sleeping',
-              policyVersion: String(BigInt(agent.policyVersion || '0') + BigInt(1)),
-            }
-          : agent
-        result = agent
-        break
-      case 'resume-agent':
+      case 'start-agent':
+        if (options.holdLifecycleAction === 'start-agent') await heldLifecycleAction.hold()
         agent = agent
           ? {
               ...agent,
@@ -602,23 +590,6 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
           : agent
         result = agent
         break
-      case 'update-power-settings': {
-        const power = action.power
-        if (typeof power !== 'object' || power === null || !('idleTimeoutMinutes' in power)) {
-          throw new Error('Missing power settings')
-        }
-        agent = agent
-          ? {
-              ...agent,
-              power: {
-                idleTimeoutMinutes: Number(power.idleTimeoutMinutes),
-              },
-              idleDeadline: power.idleTimeoutMinutes === 0 ? '' : agent.idleDeadline,
-            }
-          : agent
-        result = agent
-        break
-      }
       case 'delete-agent':
         if (options.holdLifecycleAction === 'delete-agent') {
           await heldLifecycleAction.hold()

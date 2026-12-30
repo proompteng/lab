@@ -7,6 +7,7 @@ import {
   beginTengriLifecycleTransition,
   getTengriGuestOperationSnapshot,
   getDesktopSnapshot,
+  PendingWorkspaceDeletion,
   runTengriAction,
   subscribeTengriGuestOperations,
   TengriRequestError,
@@ -199,7 +200,7 @@ describe('Tengri guest operation coordination', () => {
         await waitForAbort(init?.signal)
         throw init?.signal?.reason
       }
-      return Response.json({ result: action.action === 'sleep-agent' ? { phase: 'sleeping' } : { entries: [] } })
+      return Response.json({ result: action.action === 'start-agent' ? { phase: 'ready' } : { entries: [] } })
     })
 
     const unsubscribe = subscribeTengriGuestOperations(agentId, () => {
@@ -228,14 +229,14 @@ describe('Tengri guest operation coordination', () => {
     expect(
       await runTengriAction<{ phase: string }>(
         {
-          action: 'sleep-agent',
+          action: 'start-agent',
           agentId,
           workspaceUid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
         },
         { principalId: 'fixture-human' },
       ),
-    ).toEqual({ phase: 'sleeping' })
-    expect(actions.at(-1)).toBe('sleep-agent')
+    ).toEqual({ phase: 'ready' })
+    expect(actions.at(-1)).toBe('start-agent')
 
     releaseTransition()
     expect(
@@ -296,13 +297,57 @@ const lifecycleResult = (result: unknown = {}) => Response.json({ result })
 const workspaceRemoved = () =>
   Response.json({ error: 'Workspace removed', code: 'lifecycle_superseded' }, { status: 409 })
 
+test('clears retired power actions without losing a pending creation or deletion', async () => {
+  const key = 'tengri.pending-lifecycle.v2/fixture-human'
+  const workspaceUid = crypto.randomUUID()
+  const pending = [
+    'create-agent',
+    'delete-agent/other',
+    `resume-agent/${workspaceUid}`,
+    `sleep-agent/${workspaceUid}`,
+  ].map((key) => ({ key, operationId: crypto.randomUUID(), payload: '{}' }))
+  storage.setItem(key, JSON.stringify(pending))
+  captureLifecycleRequests(() => lifecycleResult())
+  await runTengriAction({ action: 'start-agent', agentId: 'agent-test', workspaceUid }, fixtureOptions)
+  expect(JSON.parse(storage.getItem(key)!)).toEqual(pending.slice(0, 2))
+})
+
+test('retires an automatic start blocked by a deletion in another browser without deleting anything', async () => {
+  const requests = captureLifecycleRequests(() =>
+    Response.json({ error: 'Deletion pending', code: 'workspace_deletion_pending' }, { status: 409 }),
+  )
+  const start = { action: 'start-agent' as const, agentId: 'agent-test', workspaceUid: crypto.randomUUID() }
+  const outcome = await runTengriAction(start, fixtureOptions).catch((error: unknown) => error)
+  expect(outcome).toBeInstanceOf(PendingWorkspaceDeletion)
+  expect(requests.map((request) => request.action)).toEqual(['start-agent'])
+  expect(storage.getItem('tengri.pending-lifecycle.v2/fixture-human')).toBe('[]')
+})
+
+test('keeps a stopped workspace closed during an uncertain deletion and retires its pending start', async () => {
+  const requests = captureLifecycleRequests((_request, recorded) =>
+    recorded.length < 3 ? Response.json({ error: 'Unavailable' }, { status: 503 }) : lifecycleResult(),
+  )
+  const target = { agentId: 'agent-test', workspaceUid: crypto.randomUUID() }
+  const start = { action: 'start-agent' as const, ...target }
+  const remove = { action: 'delete-agent' as const, ...target }
+  const outcome = (action: typeof start | typeof remove) =>
+    runTengriAction(action, fixtureOptions).catch((error: unknown) => error)
+  expect(await outcome(start)).toMatchObject({ status: 503 })
+  expect(await outcome(remove)).toMatchObject({ status: 503 })
+  expect(await outcome(start)).toBeInstanceOf(PendingWorkspaceDeletion)
+  expect(requests).toHaveLength(2)
+  await runTengriAction(remove, fixtureOptions)
+  expect(requests[2]).toEqual(requests[1])
+  expect(storage.getItem('tengri.pending-lifecycle.v2/fixture-human')).toBe('[]')
+})
+
 test('reuses an uncertain runtime operation and allocates a new ID only after success', async () => {
   const requests = captureLifecycleRequests((_request, recorded) => {
     return recorded.length === 1
       ? Response.json({ error: 'Unavailable' }, { status: 503 })
       : Response.json({ result: { id: 'agent-test' } })
   })
-  const action = { action: 'sleep-agent' as const, agentId: 'agent-test', workspaceUid: crypto.randomUUID() }
+  const action = { action: 'start-agent' as const, agentId: 'agent-test', workspaceUid: crypto.randomUUID() }
   await expect(runTengriAction(action, fixtureOptions)).rejects.toMatchObject({ status: 503 })
   expect(storage.getItem('tengri.pending-lifecycle.v2/fixture-human')).toContain(requests[0].operationId)
   await runTengriAction(action, fixtureOptions)
@@ -449,7 +494,7 @@ test.each(['Original', 'Different'])(
   },
 )
 
-test.each(['sleep-agent', 'create-agent'] as const)(
+test.each(['start-agent', 'create-agent'] as const)(
   'clears a superseded %s before a fresh retry without acknowledging it',
   async (kind) => {
     const requests = captureLifecycleRequests((_request, recorded) => {

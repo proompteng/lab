@@ -1156,7 +1156,13 @@ export const evaluateXenonPlanWithFullBasket = (
       const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
       const atr10Bps = symbolIndex === undefined ? undefined : atr[symbolIndex]
       const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
-      if (symbolIndex === undefined || meta === undefined || atr10Bps === undefined || originatingBar === undefined) {
+      if (
+        symbolIndex === undefined ||
+        meta === undefined ||
+        atr10Bps === undefined ||
+        (observedRankingEnabled && (!Number.isFinite(atr10Bps) || atr10Bps <= 0)) ||
+        originatingBar === undefined
+      ) {
         return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
@@ -1199,11 +1205,19 @@ export const evaluateXenonPlanWithFullBasket = (
     }
   }
 
+  const canReconcileObservedP2ShortPeers =
+    observedP2Active &&
+    observedP2?.side === -1 &&
+    positions.length === xenonFilledSymbols.length &&
+    positions.every((position) => xenonFilledSymbols.includes(position.symbol) && position.side === 'SHORT')
+
   return Result.succeed({
     orders,
     fullOriginatingOrders,
     featureContexts,
-    ...(observedP2Active ? { observedP2ShortPeers: observedP2?.shortEligibilitySymbols ?? [] } : {}),
+    ...(observedP2Active
+      ? { observedP2ShortPeers: canReconcileObservedP2ShortPeers ? (observedP2?.shortEligibilitySymbols ?? []) : [] }
+      : {}),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })

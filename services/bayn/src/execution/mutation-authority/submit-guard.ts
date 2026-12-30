@@ -22,6 +22,7 @@ import { SubmissionDenialReason } from '../submission-denial'
 import {
   validateBrokerStateFreshness,
   validateIntentAuthorityBinding,
+  validateSnapshotBindings,
   validateStableOpenOrderSnapshot,
   validateStablePositionSnapshot,
 } from './binding'
@@ -119,6 +120,23 @@ export const validateExecutionBrokerSubmitSnapshot = (
 ): Result.Result<void, BrokerSubmitValidationFailure> => {
   const snapshotFreshness = validateBrokerStateFreshness(snapshot, observedAt, context.maxBrokerStateAgeMs)
   if (Result.isFailure(snapshotFreshness)) return Result.fail(snapshotFreshness.failure)
+  // Verify bindings and regular-session eligibility before the drawdown latch so an
+  // off-hours equity bracket cannot emit a halt (or cross midnight into the next day).
+  const binding = validateIntentAuthorityBinding(authority, intent)
+  if (Result.isFailure(binding)) return Result.fail(binding.failure)
+  const snapshotBinding = validateSnapshotBindings(authority, snapshot)
+  if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
+  if (
+    intent.protection !== undefined &&
+    instrumentMarket(intent.symbol) === MarketKind.Equity &&
+    equityClockSession(observedAt, context.regularEquityCloseAt) !== 'regular'
+  )
+    return Result.fail(
+      new InstrumentError({
+        symbol: intent.symbol,
+        message: 'Native equity protection requires the regular session at final transmission',
+      }),
+    )
   return validateExecutionCapitalLimits(
     authority,
     limits,
@@ -135,17 +153,6 @@ const priceBrokerSubmission = (
   observedAt: string,
   context: ExecutionCapitalLimitContext & { readonly maximumCryptoEntryTakerFeeBps: CryptoTakerFeeBps | null },
 ): Result.Result<ExecutionCapitalPricing, BrokerSubmitValidationFailure> => {
-  if (
-    intent.protection !== undefined &&
-    instrumentMarket(intent.symbol) === MarketKind.Equity &&
-    equityClockSession(observedAt, context.regularEquityCloseAt) !== 'regular'
-  )
-    return Result.fail(
-      new InstrumentError({
-        symbol: intent.symbol,
-        message: 'Native equity protection requires the regular session at final transmission',
-      }),
-    )
   const asset = snapshot.asset
   if (
     intent.protection?._tag === 'EquityShortBracket' &&

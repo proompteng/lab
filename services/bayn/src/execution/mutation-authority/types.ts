@@ -10,6 +10,7 @@ import type {
 import type { BrokerMutationShape } from '../../broker/alpaca-mutations/model'
 import type { InstrumentError } from '../../instruments'
 import type { SessionDrawdown } from '../../risk/account-protection'
+import type { FundedF1PairRejection } from '../../strategy/xenon-intraday-core/opening-pair-economics'
 import type { Policy } from '../../risk'
 import type {
   ExecutionAuthorityConstructionFailure,
@@ -161,6 +162,14 @@ export type ExecutionCapitalLimitFailure =
       readonly projectedMicros: string
     }
   | {
+      readonly _tag: 'F1HedgeExposureReversal'
+      readonly symbol: string
+      readonly reason: FundedF1PairRejection
+      readonly hedgeNotionalMicros: string
+      readonly hedgeExposureNotionalMicros: string
+      readonly heldDirExposureMicros: string
+    }
+  | {
       readonly _tag: 'OpenOrderLimitExceeded'
       readonly limit: number
       readonly observed: number
@@ -251,6 +260,7 @@ export interface ExecutionCapitalLimitContext {
   readonly sessionDrawdown?: SessionDrawdown
   readonly committedXenonTripleRisk?: boolean
   readonly committedShortBidMicros?: bigint
+  readonly committedF1HedgeHeldDirSymbols?: readonly string[]
 }
 
 export type PersistedCapitalGrantRefreshFailure =

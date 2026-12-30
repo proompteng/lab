@@ -113,7 +113,7 @@ async fn grpc_only_guest_rejects_legacy_http_without_discovery_or_fallback() {
     });
     let client = RpcClient::fixture(&address, "fixture-token").unwrap();
     assert!(
-        matches!(client.verify_identity("expected").await, Err(GuestError::Api { status: StatusCode::SERVICE_UNAVAILABLE, message }) if message.contains("Sleep and resume"))
+        matches!(client.verify_identity("expected").await, Err(GuestError::Api { status: StatusCode::SERVICE_UNAVAILABLE, message }) if message.contains("needs a Nanoagent update"))
     );
     assert!(client.list_files("/workspace").await.is_err());
     server.abort();

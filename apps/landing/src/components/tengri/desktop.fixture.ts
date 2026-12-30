@@ -16,13 +16,11 @@ export const readyAgent = {
   uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
   runtimeEpoch: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   policyVersion: '1',
-  power: { idleTimeoutMinutes: 60 },
   nodeName: 'ryzen',
   message: '',
   createdAt: '2026-08-26T12:00:00.000Z',
   readyAt: '2026-08-26T12:00:08.000Z',
   lastActivityAt: '2026-08-26T12:30:00.000Z',
-  idleDeadline: '2026-08-26T13:30:00.000Z',
   conditions: [
     { type: 'Ready', status: 'True', reason: 'GuestReady', message: '', lastTransitionAt: '2026-08-26T12:00:08.000Z' },
   ],

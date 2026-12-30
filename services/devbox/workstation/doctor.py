@@ -55,8 +55,8 @@ def problems(pin, root, entry, config):
     for name in wanted:
         if found[name] != 1:
             yield f"{name}: expected once, found {found[name]}"
-    if (config["config"].get("agents") or {}).get("enabled") is not False:
-        yield "Codex agent dispatch is not explicitly disabled"
+    if (config["config"].get("agents") or {}).get("enabled") is not True:
+        yield "Codex agent dispatch is not explicitly enabled"
 
 
 def command(*cmd):
@@ -147,7 +147,7 @@ def main():
             len(PIN["files"]),
             "files,",
             sum(p.endswith("/SKILL.md") for p in PIN["files"]),
-            "unique skills, dispatch disabled",
+            "unique skills, dispatch enabled",
         )
     if args.online:
         for label, ok in online():

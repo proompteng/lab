@@ -1,18 +1,6 @@
 'use client'
 
-import {
-  Bot,
-  ChevronLeft,
-  ChevronRight,
-  Info,
-  LogOut,
-  Moon,
-  Plug,
-  Search,
-  Settings,
-  ShieldCheck,
-  Trash2,
-} from 'lucide-react'
+import { Bot, ChevronLeft, ChevronRight, Info, LogOut, Plug, Search, Settings, ShieldCheck, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
 import type { TengriAgent, TengriCodexAccount, TengriUser } from '@/lib/tengri/types'
@@ -20,19 +8,12 @@ import { pendingConnectionKey } from '@/lib/tengri/connections'
 
 import { runTengriAction } from './client'
 import { DesktopAppIcon } from './desktop-app-icon'
-import { PowerSettingsForm } from './power-settings-form'
 import { PasskeyRegistration } from './passkey-registration'
 import { AccessPanel } from './access-panel'
 import { ConnectionsPanel } from './connections-panel'
-import {
-  nextIdleCheck,
-  formatAgentDate,
-  formatAgentResources,
-  formatAgentUptime,
-  shouldRefreshCodexAccount,
-} from './settings-model'
+import { formatAgentDate, formatAgentResources, formatAgentUptime, shouldRefreshCodexAccount } from './settings-model'
 
-type BusyAction = 'delete' | 'sign-out' | 'sleep' | null
+type BusyAction = 'delete' | 'sign-out' | null
 
 type AccountState =
   | { agentId: string; status: 'loading' }
@@ -41,7 +22,6 @@ type AccountState =
 
 const settingsNavigation = [
   { id: 'general', label: 'General', icon: Settings, color: 'bg-zinc-500' },
-  { id: 'power', label: 'Power & Sleep', icon: Moon, color: 'bg-indigo-500' },
   { id: 'codex', label: 'Codex', icon: Bot, color: 'bg-emerald-600' },
   { id: 'connections', label: 'Connections', icon: Plug, color: 'bg-cyan-600' },
   { id: 'access', label: 'Privacy & Security', icon: ShieldCheck, color: 'bg-blue-500' },
@@ -58,9 +38,7 @@ export function SettingsApp({
   instanceId,
   lifecycleDisabled,
   onDelete,
-  onChanged,
   onSignOut,
-  onSleep,
   user,
 }: {
   active: boolean
@@ -70,15 +48,12 @@ export function SettingsApp({
   instanceId: string
   lifecycleDisabled: boolean
   onDelete: () => void
-  onChanged: () => Promise<void>
   onSignOut: () => void
-  onSleep: () => void
   user: TengriUser
 }) {
   const [accountState, setAccountState] = useState<AccountState>({ agentId: agent.id, status: 'loading' })
   const [now, setNow] = useState<number | null>(null)
   const [selectedSection, setSelectedSection] = useState<SettingsSectionId>('general')
-  const [powerSaving, setPowerSaving] = useState(false)
   const refreshAbortRef = useRef<AbortController | null>(null)
   const refreshGenerationRef = useRef(0)
   const [search, setSearch] = useState('')
@@ -181,9 +156,8 @@ export function SettingsApp({
         : currentAccountState.account.authenticated
           ? currentAccountState.account.email || currentAccountState.account.plan || 'Connected'
           : 'Not connected'
-  const lifecycleBlocked = lifecycleBusy || lifecycleDisabled || powerSaving
+  const lifecycleBlocked = lifecycleBusy || lifecycleDisabled
   const hydrated = now !== null
-  const idleCheck = nextIdleCheck(agent, now)
   const pane = settingsNavigation.find((item) => item.id === selectedSection) ?? settingsNavigation[0]
   const headingId = `${instanceId}-settings-heading`
 
@@ -276,7 +250,7 @@ export function SettingsApp({
                   <DesktopAppIcon app="settings" className="mb-3 size-14" />
                   <h2 className="text-[20px] font-semibold tracking-tight">General</h2>
                   <p className="mt-1.5 max-w-[290px] text-[13px] leading-5 text-zinc-400">
-                    Manage your workspace, sleep preferences, and account.
+                    Manage your workspace and account.
                   </p>
                 </div>
                 <div className={groupClass}>
@@ -302,31 +276,6 @@ export function SettingsApp({
                     ))}
                 </div>
               </>
-            ) : null}
-            {visitedSections.includes('power') ? (
-              <div hidden={selectedSection !== 'power'} className="space-y-5">
-                <PowerSettingsForm
-                  agent={agent}
-                  disabled={lifecycleBusy}
-                  instanceId={instanceId}
-                  onChanged={onChanged}
-                  onSavingChange={setPowerSaving}
-                />
-                <SettingsSection title="Activity">
-                  <SettingRow label="Last activity" value={formatAgentDate(agent.lastActivityAt, hydrated)} />
-                  {idleCheck && !powerSaving ? <SettingRow label="Next idle check" value={idleCheck} /> : null}
-                </SettingsSection>
-                <div className={groupClass + ' flex items-center justify-between gap-4 px-3 py-3'}>
-                  <div>
-                    <p>Sleep now</p>
-                    <p className="mt-1 text-xs text-zinc-400">Resume whenever you’re ready to work.</p>
-                  </div>
-                  <button type="button" disabled={lifecycleBlocked} className={secondaryButton} onClick={onSleep}>
-                    <Moon aria-hidden="true" className="size-3.5" />
-                    Sleep
-                  </button>
-                </div>
-              </div>
             ) : null}
             {selectedSection === 'codex' ? (
               <>
