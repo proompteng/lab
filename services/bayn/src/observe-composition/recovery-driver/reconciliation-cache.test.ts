@@ -2,6 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import { Effect, Exit, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
+import { CycleDecisionBuildError, CycleRunnerError } from '../../cycle/runner/model'
+import { operationalError, retryableOperationalError } from '../../errors'
 import { prepareJevDecisionEvidence } from '../../jev/decision'
 import { makeOwnedJevObservation, restoreJevObservation, verifiedObservationSnapshot } from '../../jev/observation'
 import { prepareJevTradingSignalBatch } from '../../jev/trading-signals'
@@ -19,6 +22,7 @@ import { reconciliationResultAt } from '../observe-composition-harness.test-supp
 import {
   reconciliationForPreparation,
   reconciliationReusableUntil,
+  routeDecisionReconciliationFailure,
   verifyDecisionBindingEvidence,
 } from './reconciliation-cache'
 
@@ -209,5 +213,98 @@ describe('reconciliation cache ET trading-date rollover', () => {
 
     expect(refreshCalls).toBe(1)
     expect(result).toBe(refreshed)
+  })
+})
+
+describe('routeDecisionReconciliationFailure classification', () => {
+  test('routes retryable ObservationPending from build-decision to reconcile while preserving NO_ADMISSIBLE_CUT and real failures', () => {
+    const pendingError = new CycleRunnerError({
+      operation: 'build-decision',
+      failure: 'market-data',
+      message: 'same-pass broker reconciliation read failed',
+      cause: new CycleDecisionBuildError({
+        failure: 'market-data',
+        message: 'same-pass broker reconciliation read failed',
+        cause: retryableOperationalError({
+          component: 'market-data',
+          operation: 'reconciliation',
+          message: 'same-pass broker reconciliation read failed',
+          cause: new BrokerReadError({
+            operation: 'preflight',
+            kind: BrokerReadErrorKind.ObservationPending,
+            retryable: true,
+            message: 'Broker observation is awaiting a fresh post-mutation cut',
+          }),
+        }),
+      }),
+    })
+    expect(routeDecisionReconciliationFailure(pendingError).operation).toBe('reconcile')
+
+    const missingCutError = new CycleRunnerError({
+      operation: 'build-decision',
+      failure: 'market-data',
+      message: 'same-pass broker reconciliation read failed',
+      cause: new CycleDecisionBuildError({
+        failure: 'market-data',
+        message: 'same-pass broker reconciliation read failed',
+        cause: retryableOperationalError({
+          component: 'market-data',
+          operation: 'reconciliation',
+          message: 'same-pass broker reconciliation read failed',
+          cause: new BrokerReadError({
+            operation: 'preflight',
+            kind: BrokerReadErrorKind.Timeout,
+            retryable: true,
+            observationFailure: 'NO_ADMISSIBLE_CUT',
+            message: 'Broker observation rejected',
+          }),
+        }),
+      }),
+    })
+    expect(routeDecisionReconciliationFailure(missingCutError)).toBe(missingCutError)
+
+    const nonRetryablePending = new CycleRunnerError({
+      operation: 'build-decision',
+      failure: 'market-data',
+      message: 'same-pass broker reconciliation read failed',
+      cause: new CycleDecisionBuildError({
+        failure: 'market-data',
+        message: 'same-pass broker reconciliation read failed',
+        cause: operationalError({
+          component: 'market-data',
+          operation: 'reconciliation',
+          message: 'same-pass broker reconciliation read failed',
+          cause: new BrokerReadError({
+            operation: 'preflight',
+            kind: BrokerReadErrorKind.ObservationPending,
+            retryable: false,
+            message: 'non-retryable observation failure',
+          }),
+        }),
+      }),
+    })
+    expect(routeDecisionReconciliationFailure(nonRetryablePending)).toBe(nonRetryablePending)
+
+    const transportError = new CycleRunnerError({
+      operation: 'build-decision',
+      failure: 'market-data',
+      message: 'same-pass broker reconciliation read failed',
+      cause: new CycleDecisionBuildError({
+        failure: 'market-data',
+        message: 'same-pass broker reconciliation read failed',
+        cause: retryableOperationalError({
+          component: 'market-data',
+          operation: 'reconciliation',
+          message: 'same-pass broker reconciliation read failed',
+          cause: new BrokerReadError({
+            operation: 'account',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'upstream socket reset',
+          }),
+        }),
+      }),
+    })
+    expect(routeDecisionReconciliationFailure(transportError)).toBe(transportError)
   })
 })

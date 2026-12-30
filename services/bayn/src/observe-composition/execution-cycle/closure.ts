@@ -180,7 +180,9 @@ const readTerminalCloseReconciliation = <R>(
       if (refreshed.failure._tag === 'BrokerReadError' && refreshed.failure.retryable)
         return {
           _tag: 'Unavailable',
-          observationPending: refreshed.failure.kind === BrokerReadErrorKind.ObservationPending,
+          observationPending:
+            refreshed.failure.kind === BrokerReadErrorKind.ObservationPending &&
+            refreshed.failure.observationFailure !== 'CASH_FEES_PENDING',
         } as const
       return yield* reconciliationRunnerError(refreshed.failure, 'execution terminal close reconciliation failed')
     }
