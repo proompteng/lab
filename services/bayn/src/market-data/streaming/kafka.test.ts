@@ -3607,3 +3607,133 @@ describe('Kafka bootstrap and scoped consumption', () => {
     expect(transport.closeCount).toBe(1)
   })
 })
+
+test('startup bootstrap paces fail-incomplete capture on slow progressing appends while live Ready never blocks reads', async () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), true, true),
+    }
+  }
+
+  const chunks: NativeArrivalChunk[] = []
+  const ends: NativeArrivalEnd[] = []
+  let capture: NativeArrivalCapture | undefined
+  let transport: FakeTransport | undefined
+  let paceCalls = 0
+  let readyBeforeTestEnd = false
+  let postReadyPaceCalls = 0
+  let stallPostReady = false
+  await program(
+    Effect.gen(function* () {
+      const now = Date.parse(fixture.query.observedAt)
+      yield* TestClock.setTime(now)
+      const firstAppendStarted = yield* Deferred.make<void>()
+      const releaseFirstAppend = yield* Deferred.make<void>()
+      const postReadyAppendStarted = yield* Deferred.make<void>()
+      const releasePostReadyAppend = yield* Deferred.make<void>()
+      let appendCount = 0
+      const market = yield* makeKafkaMarketProjection(
+        config,
+        [universe],
+        () => {
+          transport = new FakeTransport()
+          // Require quotes offsets 0..4 before bootstrap completes so the first 5 deliveries run in CatchingUp.
+          transport.offsets = async (topics, timestamp) =>
+            positions('0')
+              .filter((position) => topics.includes(position.topic))
+              .map((position) =>
+                timestamp === -1n && position.topic === universe.topics.quotes
+                  ? { ...position, offset: '5' }
+                  : position,
+              )
+          return transport
+        },
+        undefined,
+        (bootstrap, sources) =>
+          Effect.gen(function* () {
+            const build = nativeArrivalEpochFixture.build
+            const journal = yield* makeNativeArrivalJournal(
+              {
+                ...nativeArrivalEpochFixture,
+                captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                bootstrap,
+                sources,
+              },
+              {
+                begin: () => Effect.void,
+                append: (batch) =>
+                  Effect.gen(function* () {
+                    appendCount++
+                    if (appendCount === 1) {
+                      yield* Deferred.succeed(firstAppendStarted, undefined)
+                      yield* Deferred.await(releaseFirstAppend)
+                    } else if (stallPostReady) {
+                      yield* Deferred.succeed(postReadyAppendStarted, undefined)
+                      yield* Deferred.await(releasePostReadyAppend)
+                    }
+                    chunks.push(...batch)
+                  }),
+                end: (end) => Effect.sync(() => void ends.push(end)),
+              },
+              { chunkBytes: 1, queueBytes: 2_500, overflow: 'fail-incomplete' },
+            )
+            capture = journal
+            return {
+              ...journal,
+              paceBootstrap: (options) =>
+                Effect.suspend(() => {
+                  if (stallPostReady) postReadyPaceCalls++
+                  else paceCalls++
+                  return journal.paceBootstrap?.(options) ?? Effect.void
+                }),
+            }
+          }),
+      )
+      yield* TestClock.adjust(1_000)
+      if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+      expect((yield* market.status).ready).toBe(false)
+      // Feed bootstrap records 0..4; record 0 triggers the delayed first append.
+      transport.send(makeQuote(0, now + 1_000))
+      yield* Deferred.await(firstAppendStarted)
+      for (let offset = 1; offset <= 4; offset++) transport.send(makeQuote(offset, now + 1_000))
+      // Allow compression and paceBootstrap to engage during CatchingUp.
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      expect(paceCalls).toBeGreaterThan(0)
+      expect(capture.status().status).toBe('RECORDING')
+      yield* Deferred.succeed(releaseFirstAppend, undefined)
+      while (capture.status().durableConsumerSequence < 5 || !(yield* market.status).ready) {
+        yield* Effect.yieldNow
+      }
+      readyBeforeTestEnd = true
+      expect(capture.status().status).toBe('RECORDING')
+
+      // Once Ready, a stalled store must never invoke paceBootstrap or block reads, and must overflow to INCOMPLETE.
+      stallPostReady = true
+      transport.send(makeQuote(5, now + 1_000))
+      yield* Deferred.await(postReadyAppendStarted)
+      for (let offset = 6; offset <= 24; offset++) transport.send(makeQuote(offset, now + 1_000))
+      while ((yield* market.read).consumerSequence < 25) yield* Effect.yieldNow
+      expect((yield* market.readForLiquidation).consumerSequence).toBe(25)
+      expect(postReadyPaceCalls).toBe(0)
+      while (capture.status().status === 'RECORDING') yield* Effect.yieldNow
+      expect(capture.status().status).toBe('INCOMPLETE')
+      yield* Deferred.succeed(releasePostReadyAppend, undefined)
+    }),
+  )
+  expect(readyBeforeTestEnd).toBe(true)
+  expect(postReadyPaceCalls).toBe(0)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 25,
+  })
+})

@@ -1502,3 +1502,223 @@ test.each(['backpressure', 'fail-incomplete'] as const)(
     })
   },
 )
+
+test('fail-incomplete drains compressed bursts in bounded <= 4 MiB transactions with exact continuity', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const batchBytes: number[] = []
+  const batchSizes: number[] = []
+  // Pre-build 8 high-entropy payloads (~800 KiB raw base64 each -> ~600 KiB gzipped even at level 6).
+  const highEntropyPool = Array.from({ length: 8 }, () => randomBytes(600 * 1024).toString('base64'))
+  const totalRecords = 10 // ~6 MiB total compressed > 4 MiB drainMaxBytes
+  const firstAppend = await Effect.runPromise(Deferred.make<void>())
+  const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
+  const allAppended = await Effect.runPromise(Deferred.make<void>())
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        let appendIndex = 0
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              Effect.gen(function* () {
+                appendIndex++
+                batchSizes.push(batch.length)
+                batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
+                if (appendIndex === 1) {
+                  yield* Deferred.succeed(firstAppend, undefined)
+                  yield* Deferred.await(releaseFirstAppend)
+                }
+                yield* store.append(batch)
+                if (batch.at(-1)?.header.lastConsumerSequence === totalRecords) {
+                  yield* Deferred.succeed(allAppended, undefined)
+                }
+              }),
+          },
+          { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+        )
+        yield* capture.observe(observation(1, highEntropyPool[0]))
+        yield* Deferred.await(firstAppend)
+        for (let sequence = 2; sequence <= totalRecords; sequence++) {
+          yield* capture.observe(observation(sequence, highEntropyPool[sequence % highEntropyPool.length]))
+        }
+        // Wait until all remaining chunks finish compressing so they drain together in one backlog.
+        while (capture.status().status === 'RECORDING' && capture.status().queuedCompressedBytes < 5 * 1024 * 1024) {
+          yield* Effect.sleep('5 millis')
+        }
+        yield* Deferred.succeed(releaseFirstAppend, undefined)
+        yield* Deferred.await(allAppended)
+        return capture
+      }),
+    ),
+  )
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: totalRecords,
+    durableConsumerSequence: totalRecords,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  const totalCompressedBytes = batchBytes.reduce((sum, value) => sum + value, 0)
+  expect(totalCompressedBytes).toBeGreaterThan(4 * 1024 * 1024)
+  expect(Math.max(...batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
+  expect(batchBytes.length).toBeGreaterThanOrEqual(3)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: totalRecords,
+    durableConsumerSequence: totalRecords,
+    lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+  })
+  let expectedSequence = 1
+  let previousHash: string | null = null
+  for (const [ordinal, chunk] of chunks.entries()) {
+    expect(chunk.header.ordinal).toBe(ordinal)
+    expect(chunk.header.previousHash).toBe(previousHash)
+    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))
+    for (const record of decoded) {
+      expect(record.receipt.consumerSequence).toBe(expectedSequence)
+      expectedSequence++
+    }
+    previousHash = chunk.contentHash
+  }
+  expect(expectedSequence - 1).toBe(totalRecords)
+}, 15_000)
+
+test('paceBootstrap paces bursts for slow-but-progressing stores and disables pacing when stalled past progress timeout', async () => {
+  // Part 1: slow-but-progressing store keeps recording STOPPED with 100% prefix when paceBootstrap is called.
+  const progressing = memoryStore()
+  let maxQueuedSeen = 0
+  const progressedCapture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...progressing.store,
+            append: (batch) => Effect.sleep('15 millis').pipe(Effect.andThen(progressing.store.append(batch))),
+          },
+          { chunkBytes: 1, queueBytes: 2_500, overflow: 'fail-incomplete', bootstrapProgressTimeoutMs: 5_000 },
+        )
+        for (let sequence = 1; sequence <= 20; sequence++) {
+          yield* capture.observe(observation(sequence, sha256(`pace-${sequence}`).repeat(4)))
+          yield* capture.paceBootstrap?.({ maxWaitMs: 5_000 }) ?? Effect.void
+          maxQueuedSeen = Math.max(maxQueuedSeen, capture.status().queuedCompressedBytes)
+        }
+        return capture
+      }),
+    ),
+  )
+  expect(progressedCapture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: 20,
+    durableConsumerSequence: 20,
+    failure: null,
+  })
+  expect(maxQueuedSeen).toBeLessThanOrEqual(2_500)
+  expect(progressing.ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: 20,
+    durableConsumerSequence: 20,
+  })
+
+  // Part 2: genuinely stalled store trips bootstrapProgressTimeoutMs, stops blocking, and fails incomplete cleanly.
+  const stalled = memoryStore()
+  const { capture: stalledCapture, paceReturnedWithoutCommit } = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const writing = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...stalled.store,
+            append: (batch) =>
+              Deferred.succeed(writing, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(stalled.store.append(batch)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_500, overflow: 'fail-incomplete', bootstrapProgressTimeoutMs: 120 },
+        )
+        yield* capture.observe(observation(1, sha256('stall-1').repeat(4)))
+        yield* Deferred.await(writing)
+        let paceReturnedWithoutCommit = false
+        for (let sequence = 2; sequence <= 12 && capture.status().status === 'RECORDING'; sequence++) {
+          yield* capture.observe(observation(sequence, sha256(`stall-${sequence}`).repeat(4)))
+          while (capture.status().status === 'RECORDING' && capture.status().queuedCompressedBytes < 750) {
+            yield* Effect.yieldNow
+          }
+          if (capture.status().status === 'RECORDING' && capture.status().queuedCompressedBytes >= 750) {
+            const started = performance.now()
+            yield* capture.paceBootstrap?.({ maxWaitMs: 5_000 }) ?? Effect.void
+            const elapsed = performance.now() - started
+            if (elapsed < 1_000 && capture.status().durableConsumerSequence === 0) {
+              paceReturnedWithoutCommit = true
+            }
+          }
+        }
+        for (let sequence = capture.status().observedConsumerSequence + 1; sequence <= 20; sequence++) {
+          yield* capture.observe(observation(sequence, sha256(`stall-${sequence}`).repeat(4)))
+        }
+        yield* Deferred.succeed(release, undefined)
+        return { capture, paceReturnedWithoutCommit }
+      }),
+    ),
+  )
+  expect(paceReturnedWithoutCommit).toBe(true)
+  expect(stalledCapture.status().status).toBe('INCOMPLETE')
+  expect(stalled.ends[0]?.status).toBe('INCOMPLETE')
+}, 15_000)
+
+test('graceful handover waits for slow in-flight append within finalizerTimeoutMs without interrupting or retrying twice', async () => {
+  const { chunks, ends, store } = memoryStore()
+  let appendCalls = 0
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const writing = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              Effect.gen(function* () {
+                appendCalls++
+                yield* Deferred.succeed(writing, undefined)
+                yield* Deferred.await(release)
+                yield* store.append(batch)
+              }),
+          },
+          { chunkBytes: 1, queueBytes: 64 * 1024, overflow: 'fail-incomplete', finalizerTimeoutMs: 10_000 },
+        )
+        yield* capture.observe(observation(1))
+        yield* Deferred.await(writing)
+        // Release the in-flight append after 2s (beyond the old 1.66s/5s abrupt interrupt window).
+        yield* Effect.sleep('2 seconds').pipe(Effect.andThen(Deferred.succeed(release, undefined)), Effect.forkChild)
+        return capture
+      }),
+    ),
+  )
+  expect(appendCalls).toBe(1)
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: 1,
+    durableConsumerSequence: 1,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  expect(ends).toEqual([
+    {
+      captureId: epoch.captureId,
+      status: 'STOPPED',
+      observedConsumerSequence: 1,
+      durableConsumerSequence: 1,
+      lastChunkHash: chunks[0]?.contentHash ?? null,
+      reason: null,
+      consumerScopeCompleted: true,
+    },
+  ])
+}, 15_000)
