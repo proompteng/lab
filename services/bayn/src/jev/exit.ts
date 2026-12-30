@@ -21,7 +21,7 @@ import { resolveAlphaRegularSession, noiseAreaBands } from '../strategy/intraday
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import type { IntradayQuote } from '../market-data/intraday/model'
-import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { parseUtcMillis } from '../time'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
@@ -115,6 +115,22 @@ export const jevProtectiveQuoteIsFresh = (
 ): boolean => {
   const age = intradayAgeNanos(observedAt, quote.eventAt)
   return age >= 0n && age <= millisecondsAsNanos(maximumAgeMs)
+}
+
+export const jevEntryQuoteIsFresh = (
+  quote: Pick<IntradayQuote, 'eventAt'> & { readonly ingestedAt?: string },
+  observedAt: string,
+  maximumAgeMs: number,
+): boolean => {
+  if (!jevProtectiveQuoteIsFresh(quote, observedAt, maximumAgeMs)) return false
+  if (
+    quote.ingestedAt !== undefined &&
+    (compareIntradayInstants(quote.ingestedAt, observedAt) > 0 ||
+      compareIntradayInstants(quote.ingestedAt, quote.eventAt) < 0)
+  ) {
+    return false
+  }
+  return true
 }
 
 export const jevProtectiveStopCrossed = (

@@ -1,10 +1,16 @@
 import { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Effect, Exit, Layer, Option, Schema } from 'effect'
+import { Array as Arr, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
-import { decodeJevEvaluationRequest, type JevEvaluationRequest } from '../jev/evidence'
+import { canonicalHashV1Result } from '../hash'
+import {
+  decodeJevEvaluationRequest,
+  isPreparedJevEvaluationRequestObject,
+  type JevEvaluationRequest,
+} from '../jev/evidence'
 import { EntryInferenceJournal, type EntryHandoff, type EntryStageTransition } from '../jev/entry-inference'
-import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
+import { decodeEntryHandoff, readTransitionVerifiedRequest } from '../jev/entry-inference-evidence'
+import { usesXenonJevSystemOneFilter } from '../jev/protocol-features'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import {
   decodeStagedCheckpoint,
@@ -100,7 +106,11 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
       return yield* sql.withTransaction(effect)
     }).pipe(Effect.mapError(failed))
 
-  const load = (requestIds: readonly string[]) =>
+  const load = (
+    requestIds: readonly string[],
+    verifiedByRequestId?: ReadonlyMap<string, JevEvaluationRequest>,
+    skipStagedCheckpointQuery = false,
+  ) =>
     Effect.gen(function* () {
       const ids = [...new Set(requestIds)]
       const journals = new Map<string, LockedJournal>()
@@ -113,6 +123,41 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
           ORDER BY request_id COLLATE "C" FOR UPDATE`,
       )
       if (requests.length !== ids.length) return yield* failed('A journal transition request is missing')
+      const loadedRequests: JevEvaluationRequest[] = []
+      for (const row of requests) {
+        const verified = verifiedByRequestId?.get(row.request_id)
+        let request: JevEvaluationRequest | undefined
+        if (
+          verified !== undefined &&
+          isPreparedJevEvaluationRequestObject(verified) &&
+          verified.requestId === row.request_id
+        ) {
+          const payloadHash = canonicalHashV1Result(row.payload)
+          const verifiedHash = canonicalHashV1Result(verified)
+          if (
+            Result.isSuccess(payloadHash) &&
+            Result.isSuccess(verifiedHash) &&
+            payloadHash.success === verifiedHash.success
+          ) {
+            request = verified
+          }
+        }
+        if (request === undefined) {
+          request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.payload))
+        }
+        if (request.requestId !== row.request_id) return yield* failed('A journal request differs from its row key')
+        loadedRequests.push(request)
+      }
+      if (
+        skipStagedCheckpointQuery &&
+        loadedRequests.every((request) => usesXenonJevSystemOneFilter(request.request.protocol))
+      ) {
+        const emptyCheckpoint: StagedCheckpoint = { claims: [], terminals: [], skips: [] }
+        for (const request of loadedRequests) {
+          journals.set(request.requestId, { request, checkpoint: emptyCheckpoint })
+        }
+        return journals
+      }
       // A separate statement starts its snapshot after the full request lock set has been acquired.
       const rows = yield* Schema.decodeUnknownEffect(
         Schema.Array(
@@ -135,11 +180,9 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
           FROM jev_evaluation_requests request WHERE request_id IN ${sql.in(ids)}`,
       )
       const checkpoints = new Map(rows.map(({ request_id, ...checkpoint }) => [request_id, checkpoint]))
-      for (const row of requests) {
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.payload))
-        if (request.requestId !== row.request_id) return yield* failed('A journal request differs from its row key')
+      for (const request of loadedRequests) {
         const checkpoint = yield* Effect.fromResult(
-          decodeStagedCheckpointForRequest(request, checkpoints.get(row.request_id), chartStages),
+          decodeStagedCheckpointForRequest(request, checkpoints.get(request.requestId), chartStages),
         )
         journals.set(request.requestId, { request, checkpoint })
       }
@@ -215,7 +258,18 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
         )
         SELECT expected.request_id,
           CASE WHEN inserted.request_id IS NOT NULL THEN true
-            ELSE (stored.handoff_hash = expected.handoff_hash AND stored.payload = expected.payload)
+            ELSE (
+              stored.handoff_hash = expected.handoff_hash
+              AND stored.payload = expected.payload
+              AND (
+                expected.payload->>'schemaVersion' <> 'bayn.entry-handoff.v6'
+                OR (
+                  NOT EXISTS (SELECT 1 FROM jev_staged_dispatch_claims WHERE request_id = expected.request_id)
+                  AND NOT EXISTS (SELECT 1 FROM jev_staged_terminal_receipts WHERE request_id = expected.request_id)
+                  AND NOT EXISTS (SELECT 1 FROM jev_staged_skip_receipts WHERE request_id = expected.request_id)
+                )
+              )
+            )
           END AS matches,
           resolution.request_id IS NOT NULL AS resolved,
           inserted.request_id IS NOT NULL AS inserted
@@ -233,7 +287,20 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
     Effect.gen(function* () {
       const byId = new Map(inputs.map((input) => [transitionId(input), input]))
       if (byId.size !== inputs.length) return yield* failed('A transition group repeats a request')
-      const journals = yield* load([...byId.keys()])
+      const verifiedByRequestId = new Map<string, JevEvaluationRequest>()
+      for (const input of inputs) {
+        const verified = readTransitionVerifiedRequest(input)
+        if (verified !== undefined) verifiedByRequestId.set(transitionId(input), verified)
+      }
+      const allSingleStageV6Handoffs =
+        inputs.length > 0 &&
+        inputs.every(
+          (input) =>
+            input.terminal === null &&
+            input.successor.kind === 'HANDOFF' &&
+            input.successor.handoff.schemaVersion === 'bayn.entry-handoff.v6',
+        )
+      const journals = yield* load([...byId.keys()], verifiedByRequestId, allSingleStageV6Handoffs)
       const terminals: StagedTerminalReceipt[] = []
       const handoffs: EntryHandoff[] = []
       for (const [requestId, { request, checkpoint: original }] of journals) {
