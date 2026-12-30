@@ -480,6 +480,7 @@ const arraysEqual = (a: readonly string[] | null, b: readonly string[]): boolean
 export class XenonIntradayCorePlanner {
   readonly policy: XenonIntradayCorePolicy
   private readonly sizing: XenonEffectiveSizingLimits
+  private readonly rollingP2HoldMinutes: number
   private readonly candidateSymbolSet: ReadonlySet<string>
   private histCloses: number[][] = []
   private histRanges: number[][] = []
@@ -503,9 +504,19 @@ export class XenonIntradayCorePlanner {
   private lastObservedAtr10Bps: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
 
-  constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
+  constructor(
+    policy: XenonIntradayCorePolicy,
+    options?: { readonly riskMultiplier?: XenonRiskMultiplier; readonly rollingP2HoldMinutes?: number },
+  ) {
     this.policy = policy
     this.sizing = resolveXenonEffectiveSizingLimits(policy, options?.riskMultiplier ?? XENON_BASE_RISK_MULTIPLIER)
+    const rollingP2Hold = options?.rollingP2HoldMinutes ?? policy.p2MidHoldMinutes
+    if (!Number.isInteger(rollingP2Hold) || rollingP2Hold < 1 || rollingP2Hold > policy.p2MidHoldMinutes) {
+      throw new RangeError(
+        `rollingP2HoldMinutes must be an integer in [1, ${policy.p2MidHoldMinutes}]; received ${String(rollingP2Hold)}`,
+      )
+    }
+    this.rollingP2HoldMinutes = rollingP2Hold
     this.candidateSymbolSet = new Set(policy.candidateSymbols)
   }
 
@@ -1522,6 +1533,7 @@ export class XenonIntradayCorePlanner {
       const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
+      const p2HoldMinutes = input.rollingEntry === true ? this.rollingP2HoldMinutes : this.policy.p2MidHoldMinutes
       this.lastObservedP2 = undefined
 
       if (input.observedRanking !== undefined) {
@@ -1554,7 +1566,7 @@ export class XenonIntradayCorePlanner {
               selected.side,
               nU,
               leg.px,
-              this.policy.p2MidHoldMinutes,
+              p2HoldMinutes,
               leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
               this.policy.p2StopBps,
             )
@@ -1570,7 +1582,7 @@ export class XenonIntradayCorePlanner {
               selected.side,
               nU,
               etf.px,
-              this.policy.p2MidHoldMinutes,
+              p2HoldMinutes,
               'P2_MID_ETF',
               this.policy.etfStopBps,
             )
@@ -1624,15 +1636,7 @@ export class XenonIntradayCorePlanner {
           const selected = semis[slot]
           const s = selected ?? unfilteredSemiSlots[slot]
           if (s === undefined) continue
-          const o = this.makeEnterOrder(
-            s.sym,
-            side,
-            nU,
-            s.px,
-            this.policy.p2MidHoldMinutes,
-            'P2_MID_SEMI',
-            this.policy.p2StopBps,
-          )
+          const o = this.makeEnterOrder(s.sym, side, nU, s.px, p2HoldMinutes, 'P2_MID_SEMI', this.policy.p2StopBps)
           if (o !== null) {
             // Reserve omitted unfiltered semi slot notional so surviving ETF/batch-colliding plans match legacy sizing.
             if (selected !== undefined) orders.push(o)
@@ -1646,7 +1650,7 @@ export class XenonIntradayCorePlanner {
             side,
             nU,
             execEtf.px,
-            this.policy.p2MidHoldMinutes,
+            p2HoldMinutes,
             'P2_MID_ETF',
             this.policy.etfStopBps,
           )

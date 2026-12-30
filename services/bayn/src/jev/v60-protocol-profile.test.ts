@@ -229,6 +229,13 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       reversalScope: 'xenon_p2_midday_only',
     })
     expect(v60EquityPolicy.sessionReentry).toBe(defaultSessionReentryPolicy)
+    expect(v60EquityPolicy.rollingP2Hold).toEqual({
+      schemaVersion: 'bayn.xenon-rolling-p2-hold-policy.v1',
+      holdMinutes: 30,
+      horizonBasis: 'SINGLE_RETURN_FORMATION_HORIZON',
+      anchor: 'FIRST_FILL_EXECUTION',
+      reentryCooldownMinutes: 15,
+    })
     expect(v60EquityPolicy.observedRanking).toEqual({
       flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
       defaultFlagEnabled: false,

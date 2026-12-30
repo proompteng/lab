@@ -1,3 +1,4 @@
+import { defaultXenonIntradayCorePolicy, rollingXenonHoldMinutes } from '../strategy/xenon-intraday-core/policy'
 import { jevProtocolDescriptor, type JevProtocolDescriptor } from './protocol-registry'
 
 /**
@@ -24,3 +25,6 @@ export const isV60PaperXenonProtocol = (protocol: { readonly schemaVersion: stri
   if (protocol === undefined) return false
   return isV60PaperXenonDescriptor(jevProtocolDescriptor(protocol))
 }
+
+export const xenonRollingP2HoldMinutes = (protocol?: { readonly schemaVersion: string }): number =>
+  isV60PaperXenonProtocol(protocol) ? rollingXenonHoldMinutes : defaultXenonIntradayCorePolicy.p2MidHoldMinutes

@@ -13,6 +13,7 @@ import {
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
+import { isXenonMiddayContinuationPlan } from '../../jev/entry-invalidation'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
 import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
@@ -20,11 +21,11 @@ import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol
 import { nextXenonEntryWindowDueAtMs } from '../../jev/xenon-window'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
-  defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
+  sessionReentryPolicyForXenonTag,
 } from '../../jev/session-reentry-policy'
 import {
   filterSessionStoppedSidesForSession,
@@ -707,7 +708,7 @@ export const compileObserveStrategyDecision = <R>(
             side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
             evaluatedAt: pricingAt,
             allowEqualEvaluatedAt: true,
-            policy: defaultSessionReentryPolicy,
+            policy: sessionReentryPolicyForXenonTag(protocol, isXenonMiddayContinuationPlan(plan)),
           })
           if (!gate.admitted) {
             return yield* new JevAwaitingEvidence({

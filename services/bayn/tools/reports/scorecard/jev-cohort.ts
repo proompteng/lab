@@ -10,7 +10,7 @@ import {
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
 import { resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
-import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
+import { defaultXenonIntradayCorePolicy, rollingXenonHoldMinutes } from '@/src/strategy/xenon-intraday-core/policy'
 import {
   afterDirectFees,
   isJevAuditSleeve,
@@ -22,7 +22,7 @@ import { auditFeesUnverified, type AuditSession } from '@/tools/reports/scorecar
 
 const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
 const xenonF3W1bHoldMinutes = Math.min(90, xenonPreNoonHoldMinutes - 28)
-const rollingXenonHoldMinutes = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
+const rollingXenonHoldMinutesLegacy = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
 
 export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: string): boolean => {
   if (holdMinutes === null) return false
@@ -31,7 +31,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
       case 'P2_MID_MEGA':
       case 'P2_MID_SEMI':
       case 'P2_MID_ETF':
-        return holdMinutes === rollingXenonHoldMinutes
+        return holdMinutes === rollingXenonHoldMinutesLegacy || holdMinutes === rollingXenonHoldMinutes
       case 'F3_W1B_ETF':
         return holdMinutes === xenonF3W1bHoldMinutes
       case 'F1_MEGA_HEDGE':
@@ -47,6 +47,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   return (
     holdMinutes === xenonPreNoonHoldMinutes ||
     holdMinutes === xenonF3W1bHoldMinutes ||
+    holdMinutes === rollingXenonHoldMinutesLegacy ||
     holdMinutes === rollingXenonHoldMinutes
   )
 }

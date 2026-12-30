@@ -348,7 +348,8 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     const betweenOpenAt = new Date(rangeEndMs - 5 * 60_000).toISOString()
     const betweenCloseAt = new Date(rangeEndMs + 500).toISOString()
 
-    // Winning same-side close after rangeEndAt and strictly before observedAt MUST be admitted.
+    // Winning same-side close after rangeEndAt and strictly before observedAt is causally accepted
+    // (no non-causal error) and blocked by the 15m rolling P2 anti-churn cooldown.
     const winInWindow = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
@@ -362,7 +363,25 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
         ],
       }),
     )
-    expect(winInWindow.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(true)
+    expect(winInWindow.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(false)
+
+    // Cooldown boundary strictly uses manifest.observedAt (> rangeEndAt + 1000ms), not rangeEndAt:
+    // closedAt = rangeEndMs - 15m + 500ms is < 15m before rangeEndAt, yet >= 15m before observedAt.
+    const cooldownBoundaryCloseAt = new Date(rangeEndMs - 15 * 60_000 + 500).toISOString()
+    const winAtObservedBoundary = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fx.owned.verified, {
+        graceMinutes: 2,
+        sessionClosedRoundTrips: [
+          {
+            symbol: enterOrder.symbol,
+            side: enterOrder.side,
+            netPnlMicros: '25000000',
+            closedAt: cooldownBoundaryCloseAt,
+          },
+        ],
+      }),
+    )
+    expect(winAtObservedBoundary.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(true)
 
     // Losing close in that same (rangeEndAt, observedAt) window MUST be blocked.
     const lossInWindow = Result.getOrThrow(
@@ -557,7 +576,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
           symbol: enterOrder.symbol,
           side: enterOrder.side,
           netPnlMicros: '25000000',
-          closedAt: new Date(rangeEndMs + 500).toISOString(),
+          closedAt: new Date(rangeEndMs - 15 * 60_000).toISOString(),
         },
       ],
     }
@@ -818,7 +837,7 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
       },
     })
 
-    const postWin = await runCompile({
+    const postWinCooldown = await runCompile({
       refreshedTrips: [
         {
           symbol: selectedSymbol!,
@@ -828,7 +847,21 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
         },
       ],
     })
-    // V60 admits the configured Flipt triple-risk switch cleanly while preserving post-win reentry.
+    expect(
+      Result.isFailure(postWinCooldown) && postWinCooldown.failure.message.includes('REENTRY_COOLDOWN_ACTIVE'),
+    ).toBe(true)
+
+    const postWin = await runCompile({
+      refreshedTrips: [
+        {
+          symbol: selectedSymbol!,
+          side: selectedSide,
+          netPnlMicros: '5000000',
+          closedAt: new Date(evaluatedAtMs - 15 * 60_000).toISOString(),
+        },
+      ],
+    })
+    // V60 admits the configured Flipt triple-risk switch cleanly while preserving post-win reentry past cooldown.
     expect(admittedFlags.length).toBeGreaterThan(0)
     expect(admittedFlags.every((flags) => flags.xenonTripleRisk)).toBe(true)
     expect(Result.isFailure(postWin) && postWin.failure.message.includes('blocked by same-session reentry gate')).toBe(
@@ -841,8 +874,8 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
     const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fx.owned.verified, { graceMinutes: 2 }))
     const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
     const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
-    const openAt = new Date(rangeEndMs - 10 * 60_000).toISOString()
-    const closeAt = new Date(rangeEndMs + 500).toISOString()
+    const openAt = new Date(rangeEndMs - 25 * 60_000).toISOString()
+    const closeAt = new Date(rangeEndMs - 15 * 60_000).toISOString()
     const openSide = enterOrder.side === 'LONG' ? OrderSide.Buy : OrderSide.Sell
     const closeSide = enterOrder.side === 'LONG' ? OrderSide.Sell : OrderSide.Buy
     // 100 sh @ $100.000 -> $100.001 on 2026-09-04: gross +$0.10 (+100_000),

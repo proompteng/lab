@@ -2,6 +2,7 @@ import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } f
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonOrders } from './xenon-signals'
+import { xenonRollingP2HoldMinutes } from './xenon-rolling-flags'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
 import { usesReconciledXenonBaskets } from './protocol-schema'
@@ -438,6 +439,16 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
     const alphaPlan = isIntradayAlphaExitPlan(entryPlan)
     if (!alphaPlan && !equal(portfolio.exitPolicy, jevPositionExitPolicy(protocol, portfolio.exitPolicy.plans)))
       return yield* invalid('Exit policy differs from the policy sealed into the entry decision')
+    if (
+      'setup' in entryPlan.levels.source &&
+      entryPlan.levels.source.setup === 'XENON_V2D' &&
+      entryPlan.levels.source.tag.startsWith('P2_') &&
+      entryPlan.levels.maximumHoldingMinutes !==
+        xenonRollingP2HoldMinutes(
+          protocol.schemaVersion === undefined ? undefined : { schemaVersion: protocol.schemaVersion },
+        )
+    )
+      return yield* invalid('Xenon P2 holding horizon does not match the bound protocol policy')
     const symbolFills =
       position === undefined ? [] : portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
     const firstFill = symbolFills[0] ?? portfolio.entryFills[0]

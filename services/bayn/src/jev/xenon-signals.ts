@@ -1,4 +1,4 @@
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isV60PaperXenonProtocol, xenonRollingP2HoldMinutes } from './xenon-rolling-flags'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
@@ -39,10 +39,10 @@ import { JevContractError } from './contract'
 import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
-  defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
+  sessionReentryPolicyForXenonTag,
   type SessionClosedRoundTrip,
   type SessionReentryError,
   type SessionReentryFeeModel,
@@ -591,6 +591,11 @@ export const evaluateXenonPlanWithFullBasket = (
     }
     resolvedClosedRoundTrips = resolved.success
   }
+  const rollingEntry =
+    originatingMinute !== null &&
+    protocol !== undefined &&
+    usesRollingXenon(protocol) &&
+    isRollingXenonMinute(originatingMinute, totalMinutes)
   const admitsReentry = (symbol: string, side: XenonOrderSide): boolean =>
     evaluateResolvedSessionReentryGate({
       closedRoundTrips: resolvedClosedRoundTrips,
@@ -598,7 +603,7 @@ export const evaluateXenonPlanWithFullBasket = (
       side,
       evaluatedAt: reentryCutoffAt,
       evaluatedMinute: minute,
-      policy: defaultSessionReentryPolicy,
+      policy: sessionReentryPolicyForXenonTag(protocol, rollingEntry),
     }).admitted
   if (originatingMinute === null)
     return Result.succeed({
@@ -633,7 +638,10 @@ export const evaluateXenonPlanWithFullBasket = (
     histDvols.push(dollarVolumes)
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
-  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+  const planner = new XenonIntradayCorePlanner(policy, {
+    riskMultiplier,
+    rollingP2HoldMinutes: xenonRollingP2HoldMinutes(protocol),
+  })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,
@@ -657,8 +665,6 @@ export const evaluateXenonPlanWithFullBasket = (
     })
   }
 
-  const rollingEntry =
-    protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingEnabled =
     isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true

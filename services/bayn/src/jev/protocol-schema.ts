@@ -22,7 +22,12 @@ import {
   intradayLookbackMinutes,
   retainedIntradayExecutionModel,
 } from '../strategy/intraday-market'
-import { defaultXenonIntradayCorePolicy as xenon, rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
+import {
+  defaultXenonIntradayCorePolicy as xenon,
+  rollingXenonHoldMinutes,
+  rollingXenonReentryCooldownMinutes,
+  rollingXenonSchedule,
+} from '../strategy/xenon-intraday-core/policy'
 import { compositeChartQuestionPolicy, retainedCompositeChartQuestionPolicy } from './chart-questions'
 import { compositeEntryJudgmentPolicy, verifiedStopJudgmentPolicy } from './composite-questions'
 import { JevContractError, jevModel, retainedJevModel, retainedJevModelV49 } from './contract'
@@ -261,6 +266,13 @@ export const v60EquityPolicy = Object.freeze({
   admission: Object.freeze({ opening: 'VETO_ONLY', rolling: 'CONVICTION' } as const),
   entryDrift: v60EntryDriftPolicy,
   sessionReentry: defaultSessionReentryPolicy,
+  rollingP2Hold: Object.freeze({
+    schemaVersion: 'bayn.xenon-rolling-p2-hold-policy.v1' as const,
+    holdMinutes: rollingXenonHoldMinutes,
+    horizonBasis: 'SINGLE_RETURN_FORMATION_HORIZON' as const,
+    anchor: 'FIRST_FILL_EXECUTION' as const,
+    reentryCooldownMinutes: rollingXenonReentryCooldownMinutes,
+  }),
   observedRanking: Object.freeze({
     flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
     defaultFlagEnabled: false,

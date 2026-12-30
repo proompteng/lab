@@ -1209,12 +1209,20 @@ describe('V60 upstream stopped and reentry suppression', () => {
       closedAt: new Date(evaluatedAtMs - 500).toISOString(),
       suffix: 'late-loss',
     })
-    const lateWinFills = makeWinFills({
+    const lateWinCooldownFills = makeWinFills({
       symbol: selectedSymbol,
       side: selectedSide,
       accountId: harnessAccountId,
       openedAt: minuteIso(80),
       closedAt: new Date(evaluatedAtMs - 500).toISOString(),
+      suffix: 'late-win-cooldown',
+    })
+    const lateWinFills = makeWinFills({
+      symbol: selectedSymbol,
+      side: selectedSide,
+      accountId: harnessAccountId,
+      openedAt: new Date(evaluatedAtMs - 25 * 60_000).toISOString(),
+      closedAt: new Date(evaluatedAtMs - 15 * 60_000).toISOString(),
       suffix: 'late-win',
     })
 
@@ -1239,6 +1247,11 @@ describe('V60 upstream stopped and reentry suppression', () => {
           readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
         },
       })
+
+      const postWinCooldown = await runCompile({ flags, refreshedFills: lateWinCooldownFills })
+      expect(
+        Result.isFailure(postWinCooldown) && postWinCooldown.failure.message.includes('REENTRY_COOLDOWN_ACTIVE'),
+      ).toBe(true)
 
       const postWin = await runCompile({ flags, refreshedFills: lateWinFills })
       expect(

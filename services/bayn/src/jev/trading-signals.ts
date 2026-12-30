@@ -14,6 +14,7 @@ import {
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
   hasCompositeEntryProtocol,
+  usesRollingXenon,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
@@ -45,10 +46,10 @@ import { regularEquitySessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import type { Fill } from '../execution/contracts'
 import {
-  defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
+  sessionReentryPolicyForXenonTag,
   type SessionClosedRoundTrip,
   type SessionReentryError,
 } from './session-reentry-policy'
@@ -1172,6 +1173,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const isRegularSession = equityClockSession(manifest.observedAt, regularCloseAt) === 'regular'
     const shortEligibility = observation.equityShortEligibility
 
+    const isRollingP2 = usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
     const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean => {
       if (marketEligible.get(symbol)?.includes(side) !== true) return false
       if (isV60) {
@@ -1190,7 +1192,7 @@ export const resolveXenonV59LiveSignalOptions = (
             side,
             evaluatedAt: manifest.observedAt,
             evaluatedMinute: signalMinute,
-            policy: defaultSessionReentryPolicy,
+            policy: sessionReentryPolicyForXenonTag(protocol, isRollingP2),
           }).admitted
         ) {
           return false

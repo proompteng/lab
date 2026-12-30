@@ -23,7 +23,10 @@ import {
 } from '../execution/contracts'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
-import { defaultXenonIntradayCorePolicy as xenon } from '../strategy/xenon-intraday-core/policy'
+import {
+  defaultXenonIntradayCorePolicy as xenon,
+  rollingXenonHoldMinutes,
+} from '../strategy/xenon-intraday-core/policy'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import { SessionStoppedSidesSchema } from './session-stop-cooldown'
@@ -134,13 +137,12 @@ const validPlanHold = (plan: FundedEntryExitPlan, limit: number) => {
   const { source, maximumHoldingMinutes } = plan.levels
   if (isIntradayAlphaExitPlan(plan)) return maximumHoldingMinutes <= limit
   if ('setup' in source && source.setup === 'XENON_V2D') {
-    const hold =
-      source.tag === 'F3_W1B_ETF'
-        ? 90
-        : source.tag.startsWith('P2_')
-          ? xenon.p2MidHoldMinutes
-          : xenon.preNoonHoldMinutes
-    return limit === xenon.maximumHoldingMinutes && maximumHoldingMinutes === hold
+    if (limit !== xenon.maximumHoldingMinutes) return false
+    if (source.tag === 'F3_W1B_ETF') return maximumHoldingMinutes === 90
+    if (source.tag.startsWith('P2_')) {
+      return maximumHoldingMinutes === xenon.p2MidHoldMinutes || maximumHoldingMinutes === rollingXenonHoldMinutes
+    }
+    return maximumHoldingMinutes === xenon.preNoonHoldMinutes
   }
   return maximumHoldingMinutes === limit
 }

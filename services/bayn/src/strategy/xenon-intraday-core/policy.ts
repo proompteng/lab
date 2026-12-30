@@ -57,6 +57,8 @@ export const rollingXenonSchedule = Object.freeze({
   lookbackMinutes: 30,
   minimumMinutesBeforeFlatten: 30,
 })
+export const rollingXenonHoldMinutes = rollingXenonSchedule.lookbackMinutes
+export const rollingXenonReentryCooldownMinutes = rollingXenonSchedule.intervalMinutes
 export const xenonIntradayCoreSchemaVersion = 'bayn.xenon-intraday-core-policy.v1' as const
 export const xenonIntradayCoreBehaviorHash = sha256('bayn.xenon-intraday-core.behavior.v1')
 

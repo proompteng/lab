@@ -6,7 +6,8 @@ import { type Fill, type Order, OrderSide } from '../execution/contracts'
 import type { ExecutionModel } from '../execution-model-contract'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { rollingXenonReentryCooldownMinutes } from '../strategy/xenon-intraday-core/policy'
 import { quantityScale } from '../quantity'
 import {
   isIsoDate,
@@ -39,6 +40,7 @@ export type SessionReentryRejectionReason =
   | 'MAX_SYMBOL_ROUND_TRIPS_REACHED'
   | 'PRIOR_CLOSE_NON_POSITIVE'
   | 'OPPOSITE_SIDE_REENTRY_BLOCKED'
+  | 'REENTRY_COOLDOWN_ACTIVE'
   | 'NON_CAUSAL_PRIOR_CLOSE'
   | 'INVALID_REENTRY_INPUT'
 
@@ -53,6 +55,7 @@ export const SessionReentryPolicySchema = Schema.Struct({
   requirePriorCloseNetPositive: Schema.Boolean,
   requireSameSideAfterClose: Schema.Boolean,
   ignoreZeroFillTerminalOrders: Schema.Literal(true),
+  minimumCooldownMinutes: Schema.optionalKey(PositiveIntegerSchema),
 })
 export type SessionReentryPolicy = typeof SessionReentryPolicySchema.Type
 
@@ -74,6 +77,17 @@ export const defaultSessionReentryPolicy: SessionReentryPolicy = Object.freeze({
   requireSameSideAfterClose: true,
   ignoreZeroFillTerminalOrders: true,
 })
+
+export const v60RollingSessionReentryPolicy: SessionReentryPolicy = Object.freeze({
+  ...defaultSessionReentryPolicy,
+  minimumCooldownMinutes: rollingXenonReentryCooldownMinutes,
+})
+
+export const sessionReentryPolicyForXenonTag = (
+  protocol: { readonly schemaVersion: string } | undefined,
+  isRollingP2: boolean,
+): SessionReentryPolicy =>
+  isRollingP2 && isV60PaperXenonProtocol(protocol) ? v60RollingSessionReentryPolicy : defaultSessionReentryPolicy
 
 const computedPolicyHash = canonicalHashV1Result(defaultSessionReentryPolicy)
 if (Result.isFailure(computedPolicyHash)) {
@@ -612,6 +626,12 @@ export const evaluateSessionReentryGate = (input: {
   if (!Number.isInteger(policy.maxClosedRoundTripsPerSymbol) || policy.maxClosedRoundTripsPerSymbol < 1) {
     return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
   }
+  if (
+    policy.minimumCooldownMinutes !== undefined &&
+    (!Number.isInteger(policy.minimumCooldownMinutes) || policy.minimumCooldownMinutes < 1)
+  ) {
+    return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
+  }
   if (input.evaluatedAt !== undefined && parseCausalInstant(input.evaluatedAt) === null) {
     return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
   }
@@ -670,6 +690,19 @@ export const evaluateSessionReentryGate = (input: {
   }
   if (policy.requireSameSideAfterClose && last.side !== input.side) {
     return rejectDecision('OPPOSITE_SIDE_REENTRY_BLOCKED', orderedTrips.length, last.side, last.netPnlMicros)
+  }
+  if (policy.minimumCooldownMinutes !== undefined) {
+    if (input.evaluatedAt !== undefined && last.closedAt !== undefined) {
+      if (
+        intradayAgeNanos(input.evaluatedAt, last.closedAt) < millisecondsAsNanos(policy.minimumCooldownMinutes * 60_000)
+      ) {
+        return rejectDecision('REENTRY_COOLDOWN_ACTIVE', orderedTrips.length, last.side, last.netPnlMicros)
+      }
+    } else if (input.evaluatedMinute !== undefined && last.closedMinute !== undefined) {
+      if (input.evaluatedMinute - last.closedMinute < policy.minimumCooldownMinutes) {
+        return rejectDecision('REENTRY_COOLDOWN_ACTIVE', orderedTrips.length, last.side, last.netPnlMicros)
+      }
+    }
   }
 
   return {
