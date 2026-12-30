@@ -423,6 +423,27 @@ describe('entry-eligibility cache', () => {
     )
   })
 
+  test('generation increments monotonically on each invalidate call', async () => {
+    const startMs = Date.parse('2026-12-29T15:00:00.000Z')
+    const cache = makeEntryEligibilityCache({
+      assetBySymbol: (symbol) => Effect.succeed(makeAssetRead(symbol, new Date(startMs).toISOString())),
+      account: Effect.succeed(makeAccountRead(new Date(startMs).toISOString())),
+      accountConfiguration: Effect.succeed(makeConfigRead(new Date(startMs).toISOString())),
+    })
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const g0 = cache.generation()
+        yield* cache.invalidate
+        const g1 = cache.generation()
+        yield* cache.invalidate
+        const g2 = cache.generation()
+        expect(g1).toBe(g0 + 1)
+        expect(g2).toBe(g1 + 1)
+      }),
+    )
+  })
+
   test('evicts least-recently-used assets once maxAssetEntries capacity is exceeded', async () => {
     const startMs = Date.parse('2026-12-29T15:00:00.000Z')
     expect(defaultEntryEligibilityAssetCacheMaxEntries).toBe(64)

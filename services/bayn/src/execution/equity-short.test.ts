@@ -674,3 +674,220 @@ test('makeProjectedBrokerRead withMutation invalidates entry-eligibility cache w
     ),
   )
 })
+
+test('readEquityShortEligibility refreshes aged cached peer assets after slow asset read and observes changed borrow_status', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let aaplCalls = 0
+  let aaplBorrow: 'easy_to_borrow' | 'hard_to_borrow' = 'easy_to_borrow'
+  let failAaplRefresh = false
+  let msftCalls = 0
+  let msftBorrow: 'easy_to_borrow' | 'hard_to_borrow' = 'hard_to_borrow'
+  let slowPeer = false
+
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountBody))
+    if (url.pathname === '/v2/account/configurations') return Effect.succeed(jsonResponse(request, configBody))
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    if (symbol === 'AAPL') {
+      aaplCalls += 1
+      if (failAaplRefresh && aaplCalls > 1) {
+        return Effect.succeed(jsonResponse(request, { code: 50010000, message: 'refresh failed' }, 500))
+      }
+      return Effect.succeed(jsonResponse(request, { ...assetBody('AAPL'), borrow_status: aaplBorrow }))
+    }
+    if (symbol === 'MSFT') {
+      msftCalls += 1
+      return Effect.succeed(jsonResponse(request, { ...assetBody('MSFT'), borrow_status: msftBorrow }))
+    }
+    if (slowPeer && symbol === 'TSLA') {
+      return Effect.sleep(1_200).pipe(Effect.as(jsonResponse(request, assetBody(symbol))))
+    }
+    return Effect.succeed(jsonResponse(request, assetBody(symbol)))
+  })
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(connection)
+      // Prime AAPL (ETB) and MSFT (HTB) at t=0.
+      const primed = yield* readEquityShortEligibility(['AAPL', 'MSFT']).pipe(Effect.provideService(BrokerRead, broker))
+      expect(primed['AAPL']?.easyToBorrow).toBe(true)
+      expect(primed['MSFT']?.easyToBorrow).toBe(false)
+      expect(aaplCalls).toBe(1)
+      expect(msftCalls).toBe(1)
+
+      // Flip borrow availability for both symbols while still inside initial 2s TTL.
+      // Slow TSLA (1.2s) pushes AAPL and MSFT past TTL (2.7s >= 2s), forcing refresh.
+      aaplBorrow = 'hard_to_borrow'
+      msftBorrow = 'easy_to_borrow'
+      slowPeer = true
+      yield* TestClock.setTime(startMs + 1_500)
+      const fiber = yield* readEquityShortEligibility(['AAPL', 'MSFT', 'TSLA']).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(1_200)
+      const refreshed = yield* Fiber.join(fiber)
+      expect(aaplCalls).toBe(2)
+      expect(msftCalls).toBe(2)
+      const expectedRefreshedAt = new Date(startMs + 2_700).toISOString()
+      expect(refreshed['AAPL']?.easyToBorrow).toBe(false)
+      expect(refreshed['AAPL']?.assetObservedAt).toBe(expectedRefreshedAt)
+      expect(refreshed['MSFT']?.easyToBorrow).toBe(true)
+      expect(refreshed['MSFT']?.assetObservedAt).toBe(expectedRefreshedAt)
+
+      // Non-fatal failure during aged asset refresh must omit symbol fail-closed instead of keeping stale cache.
+      slowPeer = false
+      aaplCalls = 0
+      aaplBorrow = 'easy_to_borrow'
+      failAaplRefresh = false
+      yield* TestClock.setTime(startMs + 10_000)
+      const reprimed = yield* readEquityShortEligibility(['AAPL']).pipe(Effect.provideService(BrokerRead, broker))
+      expect(reprimed['AAPL']?.easyToBorrow).toBe(true)
+      expect(aaplCalls).toBe(1)
+
+      failAaplRefresh = true
+      slowPeer = true
+      yield* TestClock.setTime(startMs + 11_500)
+      const fiber2 = yield* readEquityShortEligibility(['AAPL', 'TSLA']).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(1_200)
+      const partial = yield* Fiber.join(fiber2)
+      expect(aaplCalls).toBe(2)
+      expect(partial['AAPL']).toBeUndefined()
+      expect(partial['TSLA']?.easyToBorrow).toBe(true)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
+
+test('readEquityShortEligibility refreshes consistently when cache invalidates mid-batch', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let accountGeneration = 1
+  let configGeneration = 1
+  let assetGeneration = 1
+  let slowPeerDone = false
+
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') {
+      return Effect.succeed(jsonResponse(request, { ...accountBody, shorting_enabled: accountGeneration === 1 }))
+    }
+    if (url.pathname === '/v2/account/configurations') {
+      return Effect.succeed(jsonResponse(request, { ...configBody, no_shorting: configGeneration !== 1 }))
+    }
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    if (symbol === 'TSLA' && !slowPeerDone) {
+      return Effect.sleep(200).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            slowPeerDone = true
+            return jsonResponse(request, { ...assetBody(symbol), borrow_status: 'easy_to_borrow' })
+          }),
+        ),
+      )
+    }
+    return Effect.succeed(
+      jsonResponse(request, {
+        ...assetBody(symbol),
+        borrow_status: assetGeneration === 1 ? 'easy_to_borrow' : 'hard_to_borrow',
+      }),
+    )
+  })
+
+  const unused = Effect.die('unused observation read')
+  const observationsLayer = Layer.succeed(BrokerObservations, {
+    read: unused,
+    readState: unused,
+    readForReconciliation: unused,
+    readForSubmit: () => unused,
+    invalidate: Effect.void,
+  })
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const fresh = yield* makeAlpacaBrokerRead(connection)
+      const projected = yield* makeProjectedBrokerRead(fresh)
+      const fiber = yield* readEquityShortEligibility(['AAPL', 'TSLA']).pipe(
+        Effect.provideService(BrokerRead, projected),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(50)
+      accountGeneration = 2
+      configGeneration = 2
+      assetGeneration = 2
+      yield* projected.projection!.withMutation(Effect.void)
+      yield* TestClock.adjust(200)
+      const result = yield* Fiber.join(fiber)
+      // Must reflect the consistent post-invalidation generation across account, config, and all assets.
+      expect(result['AAPL']?.shortingEnabled).toBe(false)
+      expect(result['AAPL']?.noShorting).toBe(true)
+      expect(result['AAPL']?.easyToBorrow).toBe(false)
+      expect(result['TSLA']?.shortingEnabled).toBe(false)
+      expect(result['TSLA']?.noShorting).toBe(true)
+      expect(result['TSLA']?.easyToBorrow).toBe(false)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(observationsLayer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
+
+test('readEquityShortEligibility bypassCache always performs fresh broker reads inside cache TTL', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let borrowStatus: 'easy_to_borrow' | 'hard_to_borrow' = 'easy_to_borrow'
+  let assetCalls = 0
+  let accountCalls = 0
+  let configCalls = 0
+
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') {
+      accountCalls += 1
+      return Effect.succeed(jsonResponse(request, accountBody))
+    }
+    if (url.pathname === '/v2/account/configurations') {
+      configCalls += 1
+      return Effect.succeed(jsonResponse(request, configBody))
+    }
+    assetCalls += 1
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    return Effect.succeed(jsonResponse(request, { ...assetBody(symbol), borrow_status: borrowStatus }))
+  })
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(connection)
+      const initial = yield* readEquityShortEligibility(['AAPL']).pipe(Effect.provideService(BrokerRead, broker))
+      expect(initial['AAPL']?.easyToBorrow).toBe(true)
+      expect(assetCalls).toBe(1)
+
+      // Revoke borrow inside the 2s TTL. Cached read still sees primed value, bypassCache observes revocation immediately.
+      borrowStatus = 'hard_to_borrow'
+      yield* TestClock.setTime(startMs + 250)
+      const cached = yield* readEquityShortEligibility(['AAPL']).pipe(Effect.provideService(BrokerRead, broker))
+      expect(cached['AAPL']?.easyToBorrow).toBe(true)
+      expect(assetCalls).toBe(1)
+
+      const fresh = yield* readEquityShortEligibility(['AAPL'], { bypassCache: true }).pipe(
+        Effect.provideService(BrokerRead, broker),
+      )
+      expect(fresh['AAPL']?.easyToBorrow).toBe(false)
+      expect(fresh['AAPL']?.assetObservedAt).toBe(new Date(startMs + 250).toISOString())
+      expect(assetCalls).toBe(2)
+      expect(accountCalls).toBe(2)
+      expect(configCalls).toBe(2)
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})
