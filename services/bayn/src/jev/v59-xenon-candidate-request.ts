@@ -15,11 +15,16 @@ import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { matchesObservedXenonEvidence } from './v60-xenon-evidence'
-import { MarketContextSchema } from './xenon-market-context'
+import { SessionMarketContextSchema } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes, xenonQuestionSetForProtocol } from './protocol-schema'
-import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
+import {
+  PriorSessionPricesSchema,
+  ClosingBarsSchema,
+  maximumUnverifiedGap,
+  openingContextMinutes,
+} from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import {
@@ -47,6 +52,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   originatingMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   signalMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   originatingBarCloseMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  priorSessionPrices: Schema.optionalKey(PriorSessionPricesSchema),
   openingHistory: Schema.optionalKey(ClosingBarsSchema),
   visibleSessionVwap: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))).check(
     Schema.isMinLength(1),
@@ -54,7 +60,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   ),
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
-    marketContext: Schema.optionalKey(MarketContextSchema),
+    marketContext: Schema.optionalKey(SessionMarketContextSchema),
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
     symbol: Schema.NonEmptyString,
@@ -132,6 +138,17 @@ const extractXenonChartParameters = (
           new JevContractError({ message: `Xenon ${questionSet} rejects incompatible tapeContext schema` }),
         )
       }
+    }
+    if (
+      context.priorSessionPrices !== undefined &&
+      (questionSet !== 'v60_order_flow' ||
+        context.featureInputs.observedMarket === undefined ||
+        (context.openingHistory !== undefined &&
+          context.openingHistory.at(-1)?.[4] !== context.priorSessionPrices.close))
+    ) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Prior session prices require consistent observed opening evidence' }),
+      )
     }
     if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
       return yield* Result.fail(

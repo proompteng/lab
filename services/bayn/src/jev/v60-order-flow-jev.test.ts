@@ -658,6 +658,46 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     })
   })
 
+  test('compares the verified opening print with the previous regular session in the observed Jev request', () => {
+    const fixture = makeObservedFlowFixture({ protocolDocument: candidateJevProtocolV60OrderFlowDocument, minute: 60 })
+    const actual = fixture.owned.verified
+    const history = actual.xenonHistory!
+    const prior = history.at(-1)!
+    const build = (open: number) =>
+      buildObservedCandidateRequest(
+        {
+          ...actual,
+          xenonHistory: history.with(-1, {
+            ...prior,
+            symbols: Object.fromEntries(
+              Object.entries(prior.symbols).map(([symbol, stats]) => [symbol, { ...stats, open }]),
+            ),
+          }),
+        },
+        OBSERVED_ON_FLAGS,
+      )
+    const lower = build(90)
+    const higher = build(110)
+    expect(lower.built.jevRequest.state.candidate.marketContext).toMatchObject({ overnightVsPriorIntraday: 'LOWER' })
+    expect(higher.built.jevRequest.state.candidate.marketContext).toMatchObject({ overnightVsPriorIntraday: 'HIGHER' })
+    expect(lintV59XenonJevRequest(lower.built.jevRequest)).toEqual([])
+    const context = lower.built.context
+    const input = lower.entryInput.input
+    const forged = {
+      ...input,
+      numericalState: {
+        ...input.numericalState,
+        xenonCandidate: {
+          ...context,
+          featureInputs: { ...context.featureInputs, marketContext: higher.built.context.featureInputs.marketContext! },
+        },
+      },
+    }
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(forged))).toBe(true)
+    const missing = buildObservedCandidateRequest(actual, OBSERVED_ON_FLAGS)
+    expect(missing.built.jevRequest.state.candidate.marketContext).not.toHaveProperty('overnightVsPriorIntraday')
+  })
+
   test('end-to-end streaming -> observation -> cold replay -> Jev wire -> downstream decision & tamper rejection', async () => {
     const fixture = makeObservedFlowFixture({
       protocolDocument: candidateJevProtocolV60OrderFlowDocument,

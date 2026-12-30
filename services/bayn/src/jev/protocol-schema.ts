@@ -1,7 +1,11 @@
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY } from '../feature-flags/catalog'
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
-import { MarketContextSchema, WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS } from './xenon-market-context'
+import {
+  MarketContextSchema,
+  SessionMarketContextSchema,
+  WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS,
+} from './xenon-market-context'
 import { TapeContextSchema, TapeContextWithOrderFlowSchema } from './xenon-tape-context'
 import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
@@ -277,7 +281,7 @@ export const v60OrderFlowEquityPolicy = Object.freeze({
   schemaVersion: 'bayn.v60-equity-policy.v2-order-flow' as const,
   xenonJevFilterPolicyHash: v60OrderFlowXenonJevPolicyHash,
   candidateContext: Object.freeze({
-    market: Object.freeze(Object.keys(MarketContextSchema.fields).sort()),
+    market: Object.freeze(Object.keys(SessionMarketContextSchema.fields).sort()),
     closeToleranceBps: Number(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS),
     tape: Object.freeze(Object.keys(TapeContextWithOrderFlowSchema.fields).sort()),
     tapeSemantics: 'DIRECTIONAL_DISJOINT_ORDERED_PRINT_WITH_SAMPLED_5S_FLOW_V1' as const,

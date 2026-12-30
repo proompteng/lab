@@ -5,7 +5,7 @@ import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '..
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
-import { MarketContextSchema } from './xenon-market-context'
+import { SessionMarketContextSchema } from './xenon-market-context'
 import { XenonTapeContextAnySchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { PeerContextSchema } from './xenon-peer-context'
@@ -241,7 +241,7 @@ const TAG_SEMANTICS: Readonly<
 
 export interface XenonFeatureInputs {
   readonly observedMarket?: typeof ObservedMarketSchema.Type
-  readonly marketContext?: typeof MarketContextSchema.Type
+  readonly marketContext?: typeof SessionMarketContextSchema.Type
   readonly tapeContext?: typeof XenonTapeContextAnySchema.Type
   readonly peerContext?: typeof PeerContextSchema.Type
   readonly symbol: string
@@ -340,7 +340,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
-    marketContext: Schema.optionalKey(MarketContextSchema),
+    marketContext: Schema.optionalKey(SessionMarketContextSchema),
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
   }),
