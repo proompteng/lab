@@ -36,6 +36,7 @@ import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from '.
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { buildCompleted5sOrderFlowEvidence } from './xenon-order-flow'
 import { buildObservedTaSignalEvidenceFromManifest, classifyTaSignalsContext } from './xenon-ta-signals'
+import { buildObservedWebullTapeEvidenceFromManifest, classifyWebullTapeContext } from './xenon-webull-tape'
 import {
   extractObservedBenchmarkTechnicalEvidence,
   marketContextForCandidate,
@@ -1518,6 +1519,26 @@ const indexedXenonRequest = (
                 : latestIexBar.close,
           })
         : undefined
+    const webullTapeEvidence =
+      orderFlowEnabled && regularSession !== undefined
+        ? yield* buildObservedWebullTapeEvidenceFromManifest({
+            feed: snapshot.manifest.feed,
+            symbol,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            observedAt: snapshot.manifest.observedAt,
+            maximumFreshAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+            manifestWebull: snapshot.manifest.streaming.webull,
+          })
+        : undefined
+    const webullTape =
+      orderFlowEnabled && webullTapeEvidence !== undefined
+        ? classifyWebullTapeContext({
+            evidence: webullTapeEvidence,
+            side: ctx.order.side,
+            iexQuote: { bid: quote.bidPrice, ask: quote.askPrice },
+          })
+        : undefined
     const prior = orderFlowEnabled ? observation.xenonHistory?.at(-1) : undefined
     const prices = prior?.symbols[symbol]
     const priorSessionPrices =
@@ -1532,6 +1553,7 @@ const indexedXenonRequest = (
         ? {}
         : {
             ...(taSignals === undefined ? {} : { taSignals }),
+            ...(webullTape === undefined ? {} : { webullTape }),
             marketContext: orderFlowEnabled
               ? sessionMarketContext(
                   marketContextWithBenchmarkTechnicalForCandidate({
@@ -1621,6 +1643,7 @@ const indexedXenonRequest = (
           bars1m: built.bars,
           ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
           ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
+          ...(webullTapeEvidence === undefined ? {} : { webullTapeEvidence }),
           ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
             ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
             : {}),
