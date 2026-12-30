@@ -1,20 +1,19 @@
 import { Effect, Result } from 'effect'
 
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
-import type { BrokerSnapshot, ReconciliationReport, ReconciliationWriteResult } from '../db/reconciliation'
+import type { BrokerSnapshot, ReconciliationReport, ReconciledBrokerSnapshot } from '../db/reconciliation'
 import {
   compareText,
   type NormalizedBrokerSnapshot,
   type ReconciliationPassResult,
   type ReconciliationError,
-  type ReconciliationWriteDecision,
   type StableBrokerSnapshot,
   snapshotFailure,
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
-import { deriveSessionClosedRoundTrips, extractCanonicalSessionFills } from '../jev/session-reentry-policy'
+import { extractSessionReentryFills, resolveCausalSessionReentry } from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
-import { intradayExecutionModel } from '../strategy/intraday-market'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -45,7 +44,7 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
         accountEventId: accountReceipt.eventId,
         cashReportingQuantumMicros: normalized.cashReportingQuantumMicros,
       })
-      yield* Effect.forEach(incompleteFills, store.accounting.account, { discard: true })
+      yield* store.accounting.accountMany(incompleteFills)
     }
     const valuation = yield* store.valuation.value({
       accountEventId: accountReceipt.eventId,
@@ -59,74 +58,87 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
     }
   })
 
-const makePassResult = (
-  decision: ReconciliationWriteDecision,
-  persisted: ReconciliationWriteResult,
+export const buildReconciliationPass = (
+  { snapshot, persisted }: ReconciledBrokerSnapshot,
   protectionGroups: NormalizedBrokerSnapshot['protectionGroups'],
 ): ReconciliationPassResult => {
   const report: ReconciliationReport = {
     reconciliation: persisted.reconciliation,
     metrics: persisted.metrics,
   }
-  const sessionDate = accountTradingDate(decision.snapshot.reconciledAt)
-  const sessionStoppedSides = deriveSessionStoppedSides({
-    orders: decision.snapshot.orders,
-    fills: decision.snapshot.fills,
-    sessionDate,
-    ...(persisted.protectiveStopIntentIds !== undefined && persisted.protectiveStopIntentIds.length > 0
-      ? { protectiveStopIntentIds: persisted.protectiveStopIntentIds }
-      : {}),
-  })
-  const extractedFills = extractCanonicalSessionFills({
-    fills: decision.snapshot.fills,
-    sessionDate,
-    accountId: decision.snapshot.account.accountId,
-    asOf: decision.snapshot.reconciledAt,
-    asOfInclusive: true,
-  })
-  const closedRoundTripsResult = Result.isSuccess(extractedFills)
-    ? deriveSessionClosedRoundTrips({
-        fills: extractedFills.success,
+  const sessionDate = accountTradingDate(snapshot.reconciledAt)
+  const accountId = snapshot.account.accountId
+  const durableIds = new Set(
+    persisted.reentryFills.filter((fill) => fill.accountId === accountId).map((fill) => fill.fillId),
+  )
+  const missing = snapshot.fills.some((fill) => fill.accountId === accountId && !durableIds.has(fill.fillId))
+  const extracted = missing
+    ? Result.fail({ _tag: 'SessionReentryError' as const, message: 'Missing reconciled fill evidence' })
+    : extractSessionReentryFills({
+        fills: persisted.reentryFills,
         sessionDate,
-        accountId: decision.snapshot.account.accountId,
-        asOf: decision.snapshot.reconciledAt,
-        feeModel: intradayExecutionModel,
+        accountId,
+        asOf: snapshot.reconciledAt,
+        asOfInclusive: true,
       })
-    : Result.fail(extractedFills.failure)
+  const sessionStoppedSides = deriveSessionStoppedSides({
+    orders: snapshot.orders,
+    fills: Result.isSuccess(extracted) ? extracted.success.sessionFills : snapshot.fills,
+    sessionDate,
+    ...(persisted.protectiveStopIntentIds === undefined
+      ? {}
+      : { protectiveStopIntentIds: persisted.protectiveStopIntentIds }),
+  })
+  const history = Result.flatMap(extracted, (source) =>
+    resolveCausalSessionReentry({
+      ...source,
+      sessionEquityFees: persisted.equityFees,
+      expectedPositions: snapshot.positions,
+      requireCompletePositionCoverage: true,
+      brokerOrders: snapshot.orders,
+      sessionDate,
+      accountId,
+      cutoffAt: snapshot.reconciledAt,
+      cutoffInclusive: true,
+    }),
+  )
+  const closed = Result.isSuccess(history)
+    ? history.success.sessionClosedRoundTrips.filter(
+        (trip) => trip.closedAt !== undefined && compareIntradayInstants(trip.closedAt, snapshot.reconciledAt) < 0,
+      )
+    : []
   return {
     report,
     brokerState: {
-      account: decision.snapshot.account,
-      positions: decision.snapshot.positions,
-      positionsObservedAt: decision.snapshot.positionsObservedAt,
-      orders: decision.snapshot.orders,
-      ordersObservedAt: decision.snapshot.ordersObservedAt,
+      account: snapshot.account,
+      positions: snapshot.positions,
+      positionsObservedAt: snapshot.positionsObservedAt,
+      orders: snapshot.orders,
+      ordersObservedAt: snapshot.ordersObservedAt,
       accountingHash: persisted.accountingHash,
       reconciliation: persisted.reconciliation,
-      unknownOrderCount: decision.unknownOrderCount,
+      unknownOrderCount: snapshot.orders.filter((order) => order.intentId === undefined).length,
     },
     riskContext: persisted.riskContext,
     protectionGroups,
+    ...(persisted.equityFees.length > 0 ? { sessionEquityFees: persisted.equityFees } : {}),
     ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
-    ...(Result.isSuccess(closedRoundTripsResult)
-      ? closedRoundTripsResult.success.length > 0
-        ? { sessionClosedRoundTrips: closedRoundTripsResult.success }
-        : {}
-      : { sessionClosedRoundTripsError: closedRoundTripsResult.failure }),
-    ...(Result.isSuccess(extractedFills) ? { sessionFills: extractedFills.success } : {}),
+    ...(Result.isSuccess(extracted) ? extracted.success : {}),
+    ...(Result.isFailure(history) ? { sessionClosedRoundTripsError: history.failure } : {}),
+    ...(closed.length === 0 ? {} : { sessionClosedRoundTrips: closed }),
+    ...(Result.isSuccess(history) && history.success.sessionIncompleteSymbols.length > 0
+      ? { sessionIncompleteSymbols: history.success.sessionIncompleteSymbols }
+      : {}),
   }
 }
 
-const logCompletedPass = (
-  result: ReconciliationPassResult,
-  decision: ReconciliationWriteDecision,
-): Effect.Effect<void> =>
+const logCompletedPass = (result: ReconciliationPassResult, snapshot: BrokerSnapshot): Effect.Effect<void> =>
   Effect.logInfo('Broker account reconciliation completed').pipe(
     Effect.annotateLogs({
       status: result.report.reconciliation.status,
       reconciliationId: result.report.reconciliation.reconciliationId,
-      orderCount: decision.orderCount,
-      fillCount: decision.fillCount,
+      orderCount: snapshot.orders.length,
+      fillCount: snapshot.fills.length,
       discrepancyCount: result.report.metrics.discrepancyCount,
       brokerPollAgeMs: result.report.metrics.brokerPollAgeMs,
       oldestUnknownMutationAgeMs: result.report.metrics.oldestUnknownMutationAgeMs,
@@ -167,14 +179,8 @@ const writeReconciliation = (
         return cut
       }),
     )
-    const decision: ReconciliationWriteDecision = {
-      snapshot,
-      unknownOrderCount: snapshot.orders.filter((order) => order.intentId === undefined).length,
-      orderCount: normalized.orderEvents.length,
-      fillCount: normalized.fillEvents.length,
-    }
-    const result = makePassResult(decision, persisted, normalized.protectionGroups)
-    yield* logCompletedPass(result, decision)
+    const result = buildReconciliationPass({ snapshot, persisted }, normalized.protectionGroups)
+    yield* logCompletedPass(result, snapshot)
     return result
   })
 

@@ -237,6 +237,8 @@ describe('V60 PAPER exact protocol scope and same-session fill persistence', () 
       asOf: observedAt,
     }
     const writeResult = (bound: BrokerSnapshot): ReconciliationWriteResult => ({
+      equityFees: [],
+      reentryFills: bound.fills,
       reconciliation: {
         schemaVersion: 'bayn.paper-reconciliation.v1',
         reconciliationId: Result.getOrThrow(canonicalHashV1Result('reconciliation-rolling-flags')),
@@ -284,7 +286,7 @@ describe('V60 PAPER exact protocol scope and same-session fill persistence', () 
           }),
         completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
       },
-      accounting: { account: () => Effect.die(new Error('unexpected account call')) },
+      accounting: { accountMany: () => Effect.die(new Error('unexpected account call')) },
       valuation: {
         hasAccountBaseline: () => Effect.succeed(true),
         value: () => Effect.succeed(valuation),

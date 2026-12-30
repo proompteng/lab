@@ -287,6 +287,10 @@ describePostgres('native risk valuation index coverage', () => {
               mode: string
               dispatchable: boolean
               orderedIntentIds: string[]
+              deltaRisk: {
+                evaluation: { decision: { intentId: string; outcome: string } }
+                facts: { state: { referencePriceMicros: string } }
+              }[]
               bindings: {
                 accountId: string
                 authorityGenerationHash: string
@@ -314,6 +318,12 @@ describePostgres('native risk valuation index coverage', () => {
               mode: 'PAPER',
               dispatchable: true,
               orderedIntentIds: [intentId],
+              deltaRisk: [
+                {
+                  evaluation: { decision: { intentId, outcome: RiskOutcome.Approved } },
+                  facts: { state: { referencePriceMicros: '100000000' } },
+                },
+              ],
               bindings: {
                 accountId,
                 authorityGenerationHash,
@@ -360,6 +370,7 @@ describePostgres('native risk valuation index coverage', () => {
               peakEquityMicros: '100000000000',
               dailyTradedNotionalMicros: '0',
               committedXenonTripleRisk: true,
+              committedEntryReferencePriceMicros: '100000000',
             })
 
             // Valid committed v3 (2-field) ON decision with observedRanking=true also returns true.
@@ -373,7 +384,25 @@ describePostgres('native risk valuation index coverage', () => {
               peakEquityMicros: '100000000000',
               dailyTradedNotionalMicros: '0',
               committedXenonTripleRisk: true,
+              committedEntryReferencePriceMicros: '100000000',
             })
+
+            // A discounted sell limit does not erase the approved bid, including at 1x.
+            const secondLeg = validDocument()
+            delete secondLeg.strategyDecision.featureFlags
+            secondLeg.orderedIntentIds.unshift('9'.repeat(64))
+            secondLeg.deltaRisk.unshift({
+              evaluation: { decision: { intentId: '9'.repeat(64), outcome: RiskOutcome.Approved } },
+              facts: { state: { referencePriceMicros: '50000000' } },
+            })
+            yield* setDocument(secondLeg)
+            expect(yield* readFlag()).toMatchObject({
+              committedXenonTripleRisk: false,
+              committedEntryReferencePriceMicros: '100000000',
+            })
+            secondLeg.deltaRisk.reverse()
+            yield* setDocument(secondLeg)
+            expect((yield* readFlag()).committedEntryReferencePriceMicros).toBeUndefined()
 
             // Omitting intentId omits committedXenonTripleRisk entirely.
             expect(yield* readFinalExecutionRiskContext(sql, accountId, observedAt, undefined, undefined)).toEqual({
@@ -387,6 +416,24 @@ describePostgres('native risk valuation index coverage', () => {
 
             // Every negative predicate must fail closed to false.
             const mutations: readonly [string, (doc: TestDecisionDocument) => void][] = [
+              [
+                'no bound risk delta',
+                (doc) => {
+                  doc.deltaRisk = []
+                },
+              ],
+              [
+                'wrong delta identity',
+                (doc) => {
+                  doc.deltaRisk[0]!.evaluation.decision.intentId = '0'.repeat(64)
+                },
+              ],
+              [
+                'blocked delta',
+                (doc) => {
+                  doc.deltaRisk[0]!.evaluation.decision.outcome = RiskOutcome.Blocked
+                },
+              ],
               [
                 'featureFlags omitted',
                 (doc) => {

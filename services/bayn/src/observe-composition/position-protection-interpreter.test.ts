@@ -1011,6 +1011,7 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     }
     readonly commits?: Intent[]
     readonly cancels?: string[]
+    readonly onUnconfirmedStopLimitGap?: () => void
   }) => {
     const { sc, at, recon, protective, commits, cancels } = params
     return Effect.runPromise(
@@ -1053,6 +1054,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
           },
           closeDue: params.closeDue ?? false,
           closeExpiresAt: params.closeExpiresAt ?? sc.fx.cycle.window.executionCloseAt,
+          ...(params.onUnconfirmedStopLimitGap === undefined
+            ? {}
+            : { onUnconfirmedStopLimitGap: params.onUnconfirmedStopLimitGap }),
         })
       }).pipe(
         withFixtureIntentStore({
@@ -1727,6 +1731,113 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     })
     expect(fracRes).toEqual({ _tag: 'Ready', liquidationRequired: true })
   })
+
+  test.each([false, true])(
+    'signals onUnconfirmedStopLimitGap only on unconfirmed executable-side stop-limit breach (short=%s)',
+    async (short) => {
+      const sc = await buildV60Scenario({
+        symbol: short ? 'INTC' : 'NFLX',
+        short,
+        totalShares: 100,
+        filledShares: 100,
+        accountId: short ? 'v60-gap-cb-short' : 'v60-gap-cb-long',
+        entryPriceMicros: short ? 50_000_000n : 250_000_000n,
+      })
+      const { parent: entryOrder, profit, stop } = sc.makeBracketOrders(sc.fx.baseAt, 100)
+      const stopPx = Number(sc.stopPriceMicros) / 1_000_000
+      const limitPx = Number(sc.stopLimitPriceMicros) / 1_000_000
+      const safeMark = sc.entryMicros
+      const recon = sc.makeReconV8(
+        sc.fx.baseAt,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, safeMark, sc.fx.baseAt)],
+        [entryOrder, profit, stop],
+      )
+      const portfolio = sc.makePortfolioFor(recon, 100, [sc.entryIntent.intentId])
+      const protective: StoredIntent[] = [
+        {
+          intent: sc.entryIntent,
+          decision: { ...sc.fx.entryDecision, intentId: sc.entryIntent.intentId, policyHash: sc.v8PolicyHash },
+          stateVersion: 1,
+          updatedAt: sc.fx.entryAt,
+        },
+      ]
+
+      // 1. Executable side strictly past stopLimit while opposite side stays clear and broker mark is safe -> fires callback.
+      let gapSignals = 0
+      const gapRes = await runAdvance({
+        sc,
+        at: sc.fx.baseAt,
+        recon,
+        protective,
+        portfolio,
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 1.0 : limitPx - 0.5,
+          short ? limitPx + 0.5 : stopPx + 1.0,
+          sc.fx.baseAt,
+        ),
+        flags: { xenonTripleRisk: true },
+        onUnconfirmedStopLimitGap: () => {
+          gapSignals += 1
+        },
+      })
+      expect(gapSignals).toBe(1)
+      expect(gapRes).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+      // 2. Executable side between stopPrice and stopLimitPrice -> does not fire callback.
+      let betweenSignals = 0
+      const betweenRes = await runAdvance({
+        sc,
+        at: sc.fx.baseAt,
+        recon,
+        protective,
+        portfolio,
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 0.5 : stopPx - 0.05,
+          short ? stopPx + 0.05 : stopPx + 0.5,
+          sc.fx.baseAt,
+        ),
+        flags: { xenonTripleRisk: true },
+        onUnconfirmedStopLimitGap: () => {
+          betweenSignals += 1
+        },
+      })
+      expect(betweenSignals).toBe(0)
+      expect(betweenRes).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+      // 3. Confirmed dual-source gap (broker mark also past stopLimit) -> cancels without firing callback.
+      let confirmedSignals = 0
+      const cancels: string[] = []
+      const gappedMark = short ? sc.stopLimitPriceMicros + 500_000n : sc.stopLimitPriceMicros - 500_000n
+      const confirmedRecon = sc.makeReconV8(
+        sc.fx.baseAt,
+        [makePositionRecord(sc.fx.accountId, sc.symbol, short ? -100 : 100, gappedMark, sc.fx.baseAt)],
+        [entryOrder, profit, stop],
+      )
+      const confirmedRes = await runAdvance({
+        sc,
+        at: sc.fx.baseAt,
+        recon: confirmedRecon,
+        protective,
+        portfolio: sc.makePortfolioFor(confirmedRecon, 100, [sc.entryIntent.intentId]),
+        marketData: makeMarketService(
+          sc.symbol,
+          short ? stopPx - 1.0 : limitPx - 0.5,
+          short ? limitPx + 0.5 : stopPx + 1.0,
+          sc.fx.baseAt,
+        ),
+        flags: { xenonTripleRisk: true },
+        cancels,
+        onUnconfirmedStopLimitGap: () => {
+          confirmedSignals += 1
+        },
+      })
+      expect(confirmedSignals).toBe(0)
+      expect(cancels.length).toBe(1)
+      expect(confirmedRes).toMatchObject({ _tag: 'PostMutationReconciliation' })
+    },
+  )
 
   test('readProtectionRelease fails closed on conflicting partial fill, GTC bracket leg, and standalone GTC stop', async () => {
     const accountId = 'v60-release-guard'

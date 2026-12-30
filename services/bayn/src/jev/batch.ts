@@ -1,3 +1,4 @@
+import { SessionReentryHistorySchema } from './session-reentry-policy'
 import { compositeEntryJudgmentPolicy } from './composite-questions'
 import {
   hasBoxChartProtocol,
@@ -87,6 +88,7 @@ const PlanBindingSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   observationHash: Sha256Schema,
   protocolHash: Sha256Schema,
+  sessionReentry: Schema.optionalKey(SessionReentryHistorySchema),
   snapshotId: Sha256Schema,
   observedAt: UtcInstantSchema,
   expiresAt: UtcInstantSchema,

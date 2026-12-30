@@ -290,6 +290,7 @@ class LatestMarketDataTest {
       response(JsonObject(quote + ("T" to JsonPrimitive("t")))),
       response(JsonObject(quote + ("t" to JsonPrimitive("invalid")))),
       response(JsonObject(quote + ("bp" to JsonPrimitive(0)))),
+      response(JsonObject(quote + ("ap" to JsonPrimitive(0)))),
       response(JsonObject(quote + ("bs" to JsonPrimitive(-1)))),
       response(JsonObject(quote - "t")),
       response(JsonObject(quote + ("bp" to JsonPrimitive(999)))),
@@ -297,6 +298,31 @@ class LatestMarketDataTest {
       response(JsonPrimitive("invalid")),
     )) {
       assertFailsWith<Exception> { decode(invalid) }
+    }
+  }
+
+  @Test
+  fun `fresh withdrawn quote side stays observable without dropping healthy peers`() {
+    val quotes =
+      fixture
+        .getValue("quotesResponse")
+        .jsonObject
+        .getValue("quotes")
+        .jsonObject
+    val withdrawnBid =
+      JsonObject(
+        quotes.getValue("AAPL").jsonObject +
+          mapOf("bp" to JsonPrimitive(0), "bs" to JsonPrimitive(0), "t" to JsonPrimitive(observedAt.toString())),
+      )
+    val withdrawnAsk =
+      JsonObject(
+        quotes.getValue("AAPL").jsonObject +
+          mapOf("ap" to JsonPrimitive(0), "as" to JsonPrimitive(0), "t" to JsonPrimitive(observedAt.toString())),
+      )
+    for (withdrawn in listOf(withdrawnBid, withdrawnAsk)) {
+      val body = JsonObject(mapOf("quotes" to JsonObject(quotes + ("AAPL" to withdrawn)))).toString()
+      val decoded = decodeLatestMarketData(body, LatestMarketDataChannel.Quotes, setOf("AAPL", "AMD"), observedAt, 10_000).messages
+      assertEquals(listOf("AAPL", "AMD"), decoded.filterIsInstance<AlpacaQuote>().map { it.symbol })
     }
   }
 

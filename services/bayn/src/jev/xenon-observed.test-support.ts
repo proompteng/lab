@@ -16,7 +16,7 @@ import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { WebullSession } from '../market-data/webull-contract'
 import { regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
-import { reconciledStateHash } from '../reconciliation/broker-model'
+import { type ReconciledBrokerState, reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
@@ -38,6 +38,7 @@ import {
 } from './v59-xenon-candidate-request'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { XenonFeatureInputs } from './v59-xenon-jev-questions'
+import { normalizedXenonHoldings } from './xenon-risk.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 const fixtureRequest = streamingFixtureRequest()
@@ -279,6 +280,7 @@ export const withObservedWebullBar =
   }
 
 export interface ObservedEntryFixtureOptions {
+  readonly brokerState?: ReconciledBrokerState
   readonly minute?: number
   readonly calendar?: typeof fixtureRequest.calendar
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
@@ -318,32 +320,29 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
   const observedAt = xenonTestSession.at(minute + 1, 1_000)
   const origin = minute - (minute % 15) >= 45 && minute % 15 <= 2 ? minute - (minute % 15) : minute
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = basePortfolio.brokerState.account.accountId
-  const positions =
-    options.heldPosition === undefined
+  const accountId = (options.brokerState ?? basePortfolio.brokerState).account.accountId
+  const { heldPosition } = options
+  const short = heldPosition?.side === 'SHORT'
+  const { positions, orders } = normalizedXenonHoldings(
+    heldPosition === undefined
       ? []
-      : (() => {
-          const qty = (options.heldPosition.side === 'LONG' ? 10n : -10n) * quantityScale
-          const price = 100_000_000n
-          const mv = (qty * price) / quantityScale
-          return [
-            {
-              schemaVersion: 'bayn.position.v2' as const,
-              accountId,
-              symbol: options.heldPosition.symbol,
-              quantityAtoms: qty.toString(),
-              averageEntryPriceMicros: price.toString(),
-              costBasisMicros: mv.toString(),
-              marketPriceMicros: price.toString(),
-              marketValueMicros: mv.toString(),
-              unrealizedPnlMicros: '0',
-              observedAt,
-            },
-          ]
-        })()
+      : [
+          {
+            symbol: heldPosition.symbol,
+            quantityAtoms: ((short ? -10n : 10n) * quantityScale).toString(),
+            marketPriceMicros: '100000000',
+            stopPriceMicros: short ? '101500000' : '98500000',
+            stopLimitPriceMicros: short ? '101710000' : '98300000',
+            profitLimitPriceMicros: short ? '85000000' : '115000000',
+          },
+        ],
+    accountId,
+    observedAt,
+  )
   const brokerStateBase = {
     ...basePortfolio.brokerState,
     positions,
+    orders,
     positionsObservedAt: observedAt,
     ordersObservedAt: observedAt,
   }
@@ -352,7 +351,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       concurrentDisjointPositions: true,
-      brokerState: {
+      brokerState: options.brokerState ?? {
         ...brokerStateBase,
         reconciliation: {
           ...brokerStateBase.reconciliation,

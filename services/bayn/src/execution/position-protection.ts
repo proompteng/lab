@@ -94,6 +94,60 @@ export interface PositionProtectionObservation {
   readonly verifiedRatchet?: VerifiedRatchetedProtectionGroup
 }
 
+const latestIexStopQuote = (target: JevExitTarget, plan: FundedEntryExitPlan) => {
+  if (target.reason !== JevExitReason.ProtectiveStop) return undefined
+  const trigger = target.evidence.trigger
+  if (trigger.reason !== JevExitReason.ProtectiveStop || trigger.manifest['feed'] !== 'iex') return undefined
+  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
+  if (Result.isFailure(decodedQuotes)) return undefined
+  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
+  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return undefined
+  let latest = quotes[0]
+  if (latest === undefined) return undefined
+  for (const row of quotes) {
+    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
+  }
+  return latest
+}
+
+const executableSideBreachesStopLimit = (
+  latest: NonNullable<ReturnType<typeof latestIexStopQuote>>,
+  target: JevExitTarget,
+  plan: FundedEntryExitPlan,
+  armedStopLimitPriceMicros?: bigint,
+): boolean => {
+  const short = isShortExitPlan(plan)
+  const { portfolio } = target.evidence
+  const stopLimitMicros =
+    armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
+      ? armedStopLimitPriceMicros
+      : BigInt(
+          portfolio.purpose === JevPurpose.Manage && portfolio.be30Command !== undefined
+            ? portfolio.be30Command.stopLimitPriceMicros
+            : plan.levels.stopLimitPriceMicros,
+        )
+  if (stopLimitMicros <= 0n) return false
+  const execSize = Number(short ? latest.ask_size : latest.bid_size)
+  if (!Number.isFinite(execSize) || execSize <= 0) return false
+  const execPrice = Number(short ? latest.ask_price : latest.bid_price)
+  const execMicros = priceNumberToMicros(execPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN')
+  if (Result.isFailure(execMicros)) return false
+  return short ? execMicros.success > stopLimitMicros : execMicros.success < stopLimitMicros
+}
+
+/**
+ * Returns true when a fresh IEX ProtectiveStop liquidation quote's executable side
+ * (LONG bid, SHORT ask, finite positive size) strictly crosses stopLimitPriceMicros.
+ */
+export const hasExecutableStopLimitGapBreach = (
+  target: JevExitTarget,
+  plan: FundedEntryExitPlan,
+  armedStopLimitPriceMicros?: bigint,
+): boolean => {
+  const latest = latestIexStopQuote(target, plan)
+  return latest !== undefined && executableSideBreachesStopLimit(latest, target, plan, armedStopLimitPriceMicros)
+}
+
 /**
  * Single-exchange IEX quotes frequently widen one side past stop while Alpaca's already-armed consolidated
  * STOP_LIMIT/OCO/BRACKET remains valid. Only cancel healthy native broker protection for ProtectiveStop when
@@ -109,15 +163,8 @@ export const armedNativeProtectionRequiresStopCancellation = (
   const trigger = target.evidence.trigger
   if (trigger.reason !== JevExitReason.ProtectiveStop) return false
   if (trigger.manifest['feed'] !== 'iex') return true
-  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
-  if (Result.isFailure(decodedQuotes)) return false
-  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
-  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return false
-  let latest = quotes[0]
+  const latest = latestIexStopQuote(target, plan)
   if (latest === undefined) return false
-  for (const row of quotes) {
-    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
-  }
   const short = isShortExitPlan(plan)
   const { portfolio } = target.evidence
   const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
@@ -135,6 +182,7 @@ export const armedNativeProtectionRequiresStopCancellation = (
       return true
     }
   }
+  if (!executableSideBreachesStopLimit(latest, target, plan, armedStopLimitPriceMicros)) return false
   const stopLimitMicros =
     armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
       ? armedStopLimitPriceMicros
@@ -143,13 +191,6 @@ export const armedNativeProtectionRequiresStopCancellation = (
             ? portfolio.be30Command.stopLimitPriceMicros
             : plan.levels.stopLimitPriceMicros,
         )
-  if (stopLimitMicros <= 0n) return false
-  const execSize = Number(short ? latest.ask_size : latest.bid_size)
-  if (!Number.isFinite(execSize) || execSize <= 0) return false
-  const execPrice = Number(short ? latest.ask_price : latest.bid_price)
-  const execMicros = priceNumberToMicros(execPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN')
-  if (Result.isFailure(execMicros)) return false
-  if (!(short ? execMicros.success > stopLimitMicros : execMicros.success < stopLimitMicros)) return false
   const position = portfolio.brokerState.positions.find((entry) => entry.symbol === plan.levels.symbol)
   if (position === undefined) return false
   const qty = BigInt(position.quantityAtoms)

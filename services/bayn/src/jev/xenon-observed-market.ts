@@ -136,6 +136,8 @@ export interface ObservedMarketQuoteInput {
   readonly excluded?: boolean
 }
 
+export const STANDARD_REGULAR_SESSION_MINUTES = 390 as const
+
 export interface ObservedMarketBarContextInput {
   readonly recentFiveMinuteReturnBps: number | null
   readonly recentFiveMinuteReturnStatus: 'READY' | 'WARMING' | 'GAP'
@@ -144,10 +146,10 @@ export interface ObservedMarketBarContextInput {
   readonly lookbackPathEfficiency: number | null
   readonly lookbackPathEfficiencyStatus: 'READY' | 'WARMING' | 'GAP'
   readonly sessionRangeLocation: number | null
-  readonly sessionRangeStatus: 'READY' | 'FLAT_RANGE' | 'GAP'
+  readonly sessionRangeStatus: 'READY' | 'FLAT_RANGE' | 'GAP' | 'UNAVAILABLE'
   readonly recentFiveMinuteAvgVolume: number | null
   readonly earlierTodayAvgVolume: number | null
-  readonly recentVolumeStatus: 'READY' | 'WARMING' | 'GAP'
+  readonly recentVolumeStatus: 'READY' | 'WARMING' | 'GAP' | 'UNAVAILABLE'
   readonly sessionAvgDollarVolumePerMinute: number | null
   readonly historicalAvgDollarVolumePerMinute: number | null
 }
@@ -380,7 +382,7 @@ const readBollingerTriple = (
   const lo = lower.ok ? lower.value : 0n
   const mid = middle.ok ? middle.value : 0n
   const hi = upper.ok ? upper.value : 0n
-  if (lo > mid || mid > hi || lo > hi) return { ok: false, status: 'UNAVAILABLE' }
+  if (mid <= 0n || lo > mid || mid > hi || lo > hi) return { ok: false, status: 'UNAVAILABLE' }
   return { ok: true, lo, mid, hi }
 }
 
@@ -514,7 +516,8 @@ export const computeObservedMarketBarContext = (input: {
   readonly dvol10Usd: number
 }): ObservedMarketBarContextInput => {
   const { barsByMinute, signalMinute, lookbackStartMinute, totalSessionMinutes, dvol10Usd } = input
-  const endBar = barsByMinute.get(signalMinute)
+  const validSignalMinute = Number.isInteger(signalMinute) && signalMinute >= 0
+  const endBar = validSignalMinute ? barsByMinute.get(signalMinute) : undefined
   const returnBpsFrom = (refClose: number | undefined, endClose: number | undefined): number | null => {
     if (
       refClose === undefined ||
@@ -570,21 +573,20 @@ export const computeObservedMarketBarContext = (input: {
     }
   }
 
+  const validEndBar = endBar !== undefined && Number.isFinite(endBar.close) && endBar.close > 0
   let sessionHigh = -Infinity
   let sessionLow = Infinity
   let sessionBars = 0
   let totalDollarVolume = 0
-  let validSession = endBar !== undefined && Number.isFinite(endBar.close) && endBar.close > 0
+  let hasCorruptSessionBar = false
   let recentVol = 0
-  let recentCount = 0
   let priorVol = 0
-  let priorCount = 0
-  let validRecentVolume = signalMinute >= 5
-  for (let m = 0; m <= signalMinute; m++) {
-    const bar = barsByMinute.get(m)
-    if (bar === undefined) continue
-    const volumeOk = Number.isFinite(bar.volume) && bar.volume >= 0
-    if (validSession) {
+  let hasCorruptVolume = false
+  if (validSignalMinute) {
+    for (let m = 0; m <= signalMinute; m++) {
+      const bar = barsByMinute.get(m)
+      if (bar === undefined) continue
+      const volumeOk = Number.isFinite(bar.volume) && bar.volume >= 0
       if (
         !Number.isFinite(bar.high) ||
         !Number.isFinite(bar.low) ||
@@ -594,44 +596,84 @@ export const computeObservedMarketBarContext = (input: {
         bar.close <= 0 ||
         !volumeOk
       ) {
-        validSession = false
+        hasCorruptSessionBar = true
       } else {
         sessionBars += 1
         if (bar.high > sessionHigh) sessionHigh = bar.high
         if (bar.low < sessionLow) sessionLow = bar.low
         totalDollarVolume += bar.close * bar.volume
       }
-    }
-    if (validRecentVolume) {
-      if (!volumeOk) {
-        validRecentVolume = false
-      } else if (m >= signalMinute - 4) {
-        recentVol += bar.volume
-        recentCount += 1
-      } else {
-        priorVol += bar.volume
-        priorCount += 1
+      if (signalMinute >= 5) {
+        if (!volumeOk) {
+          hasCorruptVolume = true
+        } else if (m >= signalMinute - 4) {
+          recentVol += bar.volume
+        } else {
+          priorVol += bar.volume
+        }
       }
     }
   }
 
   let sessionRangeLocation: number | null = null
-  let sessionRangeStatus: ObservedMarketBarContextInput['sessionRangeStatus'] = 'GAP'
-  if (validSession && sessionBars > 0 && endBar !== undefined && sessionHigh >= sessionLow) {
-    if (sessionHigh === sessionLow) {
-      sessionRangeStatus = 'FLAT_RANGE'
+  let sessionRangeStatus: ObservedMarketBarContextInput['sessionRangeStatus'] =
+    !validSignalMinute || endBar === undefined
+      ? 'GAP'
+      : !validEndBar || hasCorruptSessionBar || sessionBars === 0 || sessionHigh < sessionLow
+        ? 'UNAVAILABLE'
+        : sessionHigh === sessionLow
+          ? 'FLAT_RANGE'
+          : 'GAP'
+  if (
+    sessionRangeStatus === 'GAP' &&
+    validEndBar &&
+    !hasCorruptSessionBar &&
+    sessionBars > 0 &&
+    sessionHigh > sessionLow
+  ) {
+    const rawLoc = (endBar!.close - sessionLow) / (sessionHigh - sessionLow)
+    if (Number.isFinite(rawLoc)) {
+      sessionRangeLocation = Math.min(1, Math.max(0, rawLoc))
+      sessionRangeStatus = 'READY'
     } else {
-      const rawLoc = (endBar.close - sessionLow) / (sessionHigh - sessionLow)
-      if (Number.isFinite(rawLoc)) {
-        sessionRangeLocation = Math.min(1, Math.max(0, rawLoc))
-        sessionRangeStatus = 'READY'
-      }
+      sessionRangeStatus = 'UNAVAILABLE'
     }
   }
 
-  const recentVolumeReady = validRecentVolume && recentCount === 5 && priorCount > 0
-  const recentVolumeStatus: ObservedMarketBarContextInput['recentVolumeStatus'] =
-    signalMinute < 5 ? 'WARMING' : recentVolumeReady ? 'READY' : 'GAP'
+  const recentVolumeStatus: ObservedMarketBarContextInput['recentVolumeStatus'] = !validSignalMinute
+    ? 'UNAVAILABLE'
+    : signalMinute < 5
+      ? 'WARMING'
+      : endBar === undefined
+        ? 'GAP'
+        : hasCorruptVolume || !Number.isFinite(recentVol) || !Number.isFinite(priorVol)
+          ? 'UNAVAILABLE'
+          : 'READY'
+  const recentVolumeReady = recentVolumeStatus === 'READY'
+
+  const validSessionClock =
+    validSignalMinute &&
+    Number.isFinite(totalSessionMinutes) &&
+    totalSessionMinutes > 0 &&
+    totalSessionMinutes <= STANDARD_REGULAR_SESSION_MINUTES &&
+    signalMinute < totalSessionMinutes
+  const sessionAvgDollarVolumePerMinute = !(
+    validSessionClock &&
+    validEndBar &&
+    !hasCorruptSessionBar &&
+    sessionBars > 0 &&
+    Number.isFinite(totalDollarVolume)
+  )
+    ? null
+    : totalDollarVolume === 0
+      ? 0
+      : signalMinute < 5
+        ? null
+        : totalDollarVolume / (signalMinute + 1)
+  const historicalAvgDollarVolumePerMinute =
+    validSessionClock && Number.isFinite(dvol10Usd) && dvol10Usd > 0
+      ? dvol10Usd / STANDARD_REGULAR_SESSION_MINUTES
+      : null
 
   return {
     recentFiveMinuteReturnBps,
@@ -642,20 +684,17 @@ export const computeObservedMarketBarContext = (input: {
     lookbackPathEfficiencyStatus,
     sessionRangeLocation,
     sessionRangeStatus,
-    recentFiveMinuteAvgVolume: recentVolumeReady ? recentVol / recentCount : null,
-    earlierTodayAvgVolume: recentVolumeReady ? priorVol / priorCount : null,
+    recentFiveMinuteAvgVolume: recentVolumeReady ? recentVol / 5 : null,
+    earlierTodayAvgVolume: recentVolumeReady ? priorVol / (signalMinute - 4) : null,
     recentVolumeStatus,
-    sessionAvgDollarVolumePerMinute:
-      validSession && sessionBars > 0 && Number.isFinite(totalDollarVolume) ? totalDollarVolume / sessionBars : null,
-    historicalAvgDollarVolumePerMinute:
-      Number.isFinite(totalSessionMinutes) && totalSessionMinutes > 0 && Number.isFinite(dvol10Usd) && dvol10Usd > 0
-        ? dvol10Usd / totalSessionMinutes
-        : null,
+    sessionAvgDollarVolumePerMinute,
+    historicalAvgDollarVolumePerMinute,
   }
 }
 
 interface ObservedComparisons {
   readonly symbol: string
+  readonly windowStartMs?: number | undefined
   readonly windowEndMs: number
   readonly observedAtMs: number
   readonly lastBarAtMs: number
@@ -670,7 +709,6 @@ interface ObservedMarketInput extends ObservedComparisons {
   readonly technical: TechnicalMarketFeature | undefined
   readonly technicalAvailableAtMs?: number | undefined
   readonly sessionDate?: string | undefined
-  readonly windowStartMs?: number | undefined
   readonly observedAt?: string | undefined
   readonly bars?: readonly IntradayBar[] | undefined
 }
@@ -751,7 +789,11 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
     input.hasMinuteGaps ||
     (technical !== undefined &&
       technical.material.inputs.length * 60_000 !== windowEndMs - technical.material.windowStartMs)
-  return classifyObservedMarket(input, technical?.material.values, gap)
+  return classifyObservedMarket(
+    { ...input, windowStartMs: input.windowStartMs ?? technical?.material.windowStartMs },
+    technical?.material.values,
+    gap,
+  )
 }
 
 const marketKeys = Object.keys(ObservedMarketSchema.fields) as (keyof ObservedMarket)[]
@@ -788,7 +830,21 @@ const classifyObservedMarket = (
 ): ObservedMarket => {
   const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
   const missing = { status: TechnicalReadiness.Gap, value: null } as const
+  const elapsedMinutes =
+    input.windowStartMs !== undefined &&
+    Number.isSafeInteger(input.windowStartMs) &&
+    Number.isSafeInteger(windowEndMs) &&
+    input.windowStartMs % 60_000 === 0 &&
+    windowEndMs % 60_000 === 0 &&
+    windowEndMs > input.windowStartMs
+      ? (windowEndMs - input.windowStartMs) / 60_000
+      : null
+  const gapIfElapsed = (scalar: Scalar, horizonMinutes: number): Scalar =>
+    elapsedMinutes !== null && elapsedMinutes >= horizonMinutes && scalar.status === TechnicalReadiness.Warming
+      ? missing
+      : scalar
   // Rolling values with a complete tail can survive earlier gaps. Recursive and full-session values cannot.
+  // Also promote rolling WARMING emitted past horizon elapsed minutes on gapped sparse sessions to GAP.
   const values =
     !gap || raw === undefined
       ? raw
@@ -800,8 +856,14 @@ const classifyObservedMarket = (
           macdSignalPriceMicros: missing,
           macdHistogramPriceMicros: missing,
           rsi14Micros: missing,
+          bollingerMiddlePriceMicros: gapIfElapsed(raw.bollingerMiddlePriceMicros, 20),
+          bollingerUpperPriceMicros: gapIfElapsed(raw.bollingerUpperPriceMicros, 20),
+          bollingerLowerPriceMicros: gapIfElapsed(raw.bollingerLowerPriceMicros, 20),
+          weightedClose5mPriceMicros: gapIfElapsed(raw.weightedClose5mPriceMicros, 5),
           weightedCloseSessionPriceMicros: missing,
+          vwap5mPriceMicros: gapIfElapsed(raw.vwap5mPriceMicros, 5),
           vwapSessionPriceMicros: missing,
+          realizedVolatility60ReturnsPpm: gapIfElapsed(raw.realizedVolatility60ReturnsPpm, 61),
         }
   const barIsCurrent =
     Number.isFinite(windowEndMs) &&
@@ -831,6 +893,9 @@ const classifyObservedMarket = (
     if (missingStatuses.length > 0) return { ok: false as const, status: combineNonReady(missingStatuses) }
     const lVal = left.ok ? left.value : 0n
     const rVal = right.ok ? right.value : 0n
+    if (denomOverride === undefined && (lVal <= 0n || rVal <= 0n)) {
+      return { ok: false as const, status: 'UNAVAILABLE' as const }
+    }
     return { ok: true as const, value: comparePriceMicros(lVal, rVal, denomOverride ?? rVal, mild, strong) }
   }
 
@@ -855,7 +920,12 @@ const classifyObservedMarket = (
       : ((validQuote.askPrice - validQuote.bidPrice) / midPrice) * 10_000
   const bidNotional = validQuote === undefined ? Number.NaN : validQuote.bidPrice * validQuote.bidSize
   const askNotional = validQuote === undefined ? Number.NaN : validQuote.askPrice * validQuote.askSize
-  const sideNotional = validQuote === undefined ? Number.NaN : input.side === 'SHORT' ? bidNotional : askNotional
+  const sideNotional =
+    validQuote === undefined || input.side === undefined
+      ? Number.NaN
+      : input.side === 'SHORT'
+        ? bidNotional
+        : askNotional
   const midMicros =
     barIsCurrent && Number.isFinite(midPrice) && midPrice > 0 ? BigInt(Math.round(midPrice * 1_000_000)) : null
 
