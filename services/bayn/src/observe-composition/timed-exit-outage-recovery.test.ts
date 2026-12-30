@@ -289,7 +289,7 @@ const makeExecutionStores = (
         ingestPositions: () => Effect.succeed({ snapshotId: '2'.repeat(64), eventIds: [], deduplicated: false }),
       } as never),
       Layer.succeed(FillAccountingStore, {
-        account: () => Effect.die(new Error('unexpected fill accounting')),
+        accountMany: () => Effect.die(new Error('unexpected fill accounting')),
       } as never),
       Layer.succeed(ValuationStore, {
         value: () => {

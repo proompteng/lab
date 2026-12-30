@@ -121,6 +121,44 @@ export const CompleteHistorySteadyStateRow = Schema.Struct({
 export type CompleteHistorySteadyStateRow = typeof CompleteHistorySteadyStateRow.Type
 
 export const LastSequenceRow = Schema.Tuple([Schema.Struct({ last_sequence: Schema.String })])
+export const FillBatchLookupRow = Schema.Struct({
+  source_event_id: Schema.NullOr(NonEmptyString),
+  event_id: Schema.NullOr(Sha256),
+  event_kind: Schema.NullOr(EventKind),
+  content_hash: Schema.NullOr(Sha256),
+  source_sequence: Schema.NullOr(Schema.String),
+  last_sequence: Schema.String,
+})
+export type FillBatchLookupRow = typeof FillBatchLookupRow.Type
+export const UnresolvedFillRow = Schema.Struct({
+  event_id: Sha256,
+  source_timestamp: UtcSourceTimestampSchema,
+  fill_id: NonEmptyString,
+})
+export type UnresolvedFillRow = typeof UnresolvedFillRow.Type
+export const SymbolPositionBatchRow = Schema.Struct({
+  kind: Schema.Literals(['BASE', 'TAIL']),
+  symbol: Schema.String,
+  broker_event_id: Schema.NullOr(Sha256),
+  source_timestamp: Schema.NullOr(UtcSourceTimestampSchema),
+  fill_id: Schema.NullOr(NonEmptyString),
+  quantity_atoms: Schema.String,
+  cost_micros: Schema.String,
+})
+export type SymbolPositionBatchRow = typeof SymbolPositionBatchRow.Type
+export const InventoryDebitBatchRow = Schema.Struct({
+  symbol: Schema.String,
+  occurred_at: Schema.String,
+  quantity_atoms: Schema.String,
+  cost_micros: Schema.String,
+})
+export type InventoryDebitBatchRow = typeof InventoryDebitBatchRow.Type
+export const IntentProtectionBatchRow = Schema.Struct({
+  intent_id: Schema.String,
+  symbol: Schema.String,
+  protection_tag: Schema.NullOr(Schema.String),
+})
+export type IntentProtectionBatchRow = typeof IntentProtectionBatchRow.Type
 export const PositionCostRow = Schema.Tuple([
   Schema.Struct({ quantity_atoms: Schema.String, cost_micros: Schema.String }),
 ])
@@ -302,6 +340,28 @@ export const decodeCompleteHistorySteadyStateRows = Schema.decodeUnknownEffect(
 )
 
 export const decodeLastSequence = Schema.decodeUnknownEffect(LastSequenceRow, strictParseOptions)
+
+export const decodeFillBatchLookupRows = Schema.decodeUnknownEffect(
+  Schema.Array(FillBatchLookupRow),
+  strictParseOptions,
+)
+
+export const decodeUnresolvedFillRows = Schema.decodeUnknownEffect(Schema.Array(UnresolvedFillRow), strictParseOptions)
+
+export const decodeSymbolPositionBatchRows = Schema.decodeUnknownEffect(
+  Schema.Array(SymbolPositionBatchRow),
+  strictParseOptions,
+)
+
+export const decodeInventoryDebitBatchRows = Schema.decodeUnknownEffect(
+  Schema.Array(InventoryDebitBatchRow),
+  strictParseOptions,
+)
+
+export const decodeIntentProtectionBatchRows = Schema.decodeUnknownEffect(
+  Schema.Array(IntentProtectionBatchRow),
+  strictParseOptions,
+)
 
 export const decodePositionCost = Schema.decodeUnknownEffect(PositionCostRow, strictParseOptions)
 
