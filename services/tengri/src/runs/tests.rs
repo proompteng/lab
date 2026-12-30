@@ -946,7 +946,7 @@ async fn stop_keeps_denied_authority_visible_without_losing_the_accepted_turn() 
 }
 
 #[tokio::test]
-async fn renewed_stop_rechecks_an_existing_authorization_wait() {
+async fn stop_reconciles_an_unreachable_guest_including_after_renewed_authorization() {
     let service = fixture_with_agent(crate::grpc::tests::provisional_terminal_test_agent(
         Utc::now(),
     ));
@@ -959,19 +959,25 @@ async fn renewed_stop_rechecks_an_existing_authorization_wait() {
         method: "turn/interrupt".into(),
         params: serde_json::json!({}),
     };
-    let observed = service
-        .stop_durable_run(
-            &control,
-            &input,
-            &State::AuthorizationRequired {
-                turn_id: Some("preserved-turn".into()),
-                reason: "old session expired".into(),
-            },
-        )
-        .await;
-    assert!(
-        matches!(observed, State::Cancelling { turn_id: Some(id), .. } if id == "preserved-turn")
-    );
+    for state in [
+        State::Running {
+            turn_id: "preserved-turn".into(),
+        },
+        State::Cancelling {
+            turn_id: Some("preserved-turn".into()),
+            reason: "Stop was recorded".into(),
+        },
+        State::AuthorizationRequired {
+            turn_id: Some("preserved-turn".into()),
+            reason: "old session expired".into(),
+        },
+    ] {
+        let observed = service.stop_durable_run(&control, &input, &state).await;
+        assert!(
+            matches!(&observed, State::NeedsReconciliation { turn_id: Some(id), .. } if id == "preserved-turn"),
+            "Stop lost contact with the guest in {state:?} and returned {observed:?}"
+        );
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2225,6 +2231,8 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     });
 
     let agent_state = Arc::new(Mutex::new((ready_agent.clone(), 1_u64)));
+    let runtime_only = Arc::new(AtomicBool::new(false));
+    let runtime_response = runtime_only.clone();
     let agent_gets = Arc::new(AtomicUsize::new(0));
     let agent_patches = Arc::new(AtomicUsize::new(0));
     let fail_agent = Arc::new(AtomicBool::new(false));
@@ -2238,6 +2246,7 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
         let get_counter = get_counter.clone();
         let patch_counter = patch_counter.clone();
         let fail_flag = fail_flag.clone();
+        let runtime_only = runtime_response.load(Ordering::SeqCst);
         async move {
             let path = request.uri().path().to_owned();
             if path.contains("/secrets/") {
@@ -2285,14 +2294,20 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
                 }
                 guard.1 += 1;
                 guard.0.metadata.resource_version = Some(guard.1.to_string());
-                let body = serde_json::to_vec(&guard.0).unwrap();
-                return Ok(Response::builder()
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap());
+            } else {
+                get_counter.fetch_add(1, Ordering::SeqCst);
             }
-            get_counter.fetch_add(1, Ordering::SeqCst);
-            let body = serde_json::to_vec(&state_handle.lock().unwrap().0).unwrap();
+            let mut agent = serde_json::to_value(&state_handle.lock().unwrap().0).unwrap();
+            if runtime_only {
+                agent["spec"].as_object_mut().unwrap().retain(|key, _| {
+                    matches!(key.as_str(), "desiredState" | "runtimeEpoch" | "slot")
+                });
+                agent["spec"]["slot"]
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|key, _| matches!(key.as_str(), "name" | "epoch" | "podUid"));
+            }
+            let body = serde_json::to_vec(&agent).unwrap();
             Ok(Response::builder()
                 .header("content-type", "application/json")
                 .body(Body::from(body))
@@ -2393,6 +2408,39 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
         }
     );
     assert_eq!(reconciles.load(Ordering::SeqCst), 1);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+
+    runtime_only.store(true, Ordering::SeqCst);
+    let stop = Control {
+        id: Uuid::new_v4().to_string(),
+        run_id: text_input.id.clone(),
+        agent_id: text_input.agent_id.clone(),
+        principal: principal.clone(),
+        method: "turn/interrupt".into(),
+        params: serde_json::json!({}),
+    };
+    assert_eq!(
+        control
+            .observe_durable_run(&principal, &text_input, &running)
+            .await,
+        reconciled
+    );
+    assert_eq!(
+        control.stop_durable_run(&stop, &text_input, &running).await,
+        reconciled
+    );
+    control
+        .release_run_pin(&principal, &text_input)
+        .await
+        .unwrap();
+    assert!(
+        !agent_state
+            .lock()
+            .unwrap()
+            .0
+            .annotations()
+            .contains_key(crate::activity::ACTIVE_RUN_ANNOTATION)
+    );
     assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
 
     // 4. Image-bearing preparation still validates attachment revisions and rejects changed images.
