@@ -92,7 +92,7 @@ export interface TaSignalImbalance {
  */
 export interface TaSignal {
   readonly symbol: string
-  readonly seq: number | bigint
+  readonly seq: number | bigint | string
   readonly eventTs: string
   readonly ingestTs: string
   readonly isFinal?: boolean | null

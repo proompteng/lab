@@ -1246,7 +1246,8 @@ const openingHistoryFor = (
 export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
-) => indexedXenonRequest(observation, ctx, signalIndexFor(observation.snapshot))
+  decodeTaSignal?: TaSignalDecoder,
+) => indexedXenonRequest(observation, ctx, signalIndexFor(observation.snapshot), undefined, decodeTaSignal)
 
 const indexedXenonRequest = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,

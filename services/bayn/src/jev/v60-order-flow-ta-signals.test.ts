@@ -39,9 +39,11 @@ import {
   type XenonOrderTag,
 } from './v59-xenon-jev-questions'
 import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
+import { xenonV59RequestFromObservation } from './trading-signals'
 import { observedMarketForCandidate, type ObservedMarket } from './xenon-observed-market'
 import { makeObservedEntryFixture, prepareObservedBatchRequests } from './xenon-observed.test-support'
 import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
+import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW } from './xenon-tape-context'
 import {
   TA_SIGNALS_CONTEXT_MAX_BYTES,
@@ -917,5 +919,198 @@ describe('V60 order-flow optional TA signals consumer', () => {
     expect(v60OrderFlowXenonJevPolicyHash).not.toBe(v60XenonJevPolicyHash)
     const historicalV60 = buildV60XenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET')
     expect(JSON.stringify(historicalV60)).not.toContain('candidate.taSignals')
+  })
+
+  test('round-trips populated manifest.streaming.taSignals with string seq through xenonV59RequestFromObservation', () => {
+    const fixture = makeObservedEntryFixture({
+      minute: 180,
+      protocolDocument: candidateJevProtocolV60OrderFlowDocument as typeof candidateJevProtocolV60Document,
+    })
+    const verified = fixture.owned.verified
+    const contexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const amdCtx = contexts.find((c) => c.order.symbol === 'AMD')!
+    const msftCtx = contexts.find((c) => c.order.symbol === 'MSFT')!
+    const amdQuote = verified.snapshot.latestQuotes['AMD']!
+    const msftQuote = verified.snapshot.latestQuotes['MSFT']!
+    const amdMid = 0.5 * (amdQuote.bidPrice + amdQuote.askPrice)
+    const msftMid = 0.5 * (msftQuote.bidPrice + msftQuote.askPrice)
+    const windowEndAt = verified.snapshot.manifest.rangeEndAt
+    const windowEndMs = Date.parse(windowEndAt)
+    const observedAt = verified.snapshot.manifest.observedAt
+    const observedMs = Date.parse(observedAt)
+    const sessionOpenAt = verified.snapshot.manifest.rangeStartAt
+    const sessionCloseAt = new Date(Date.parse(sessionOpenAt) + 390 * 60_000).toISOString()
+
+    // Use string seq values matching sibling arm `wiredecode` (`codex/bayn-profit29-wiredecode`).
+    const amdPt1s: TaSignal = {
+      symbol: 'AMD',
+      seq: '42',
+      eventTs: windowEndAt,
+      ingestTs: windowEndAt,
+      isFinal: true,
+      source: 'ta',
+      window: {
+        size: 'PT1S',
+        step: 'PT1S',
+        start: new Date(windowEndMs - 1_000).toISOString(),
+        end: windowEndAt,
+      },
+      vwap: { session: amdMid * 0.998, w5m: amdMid * 0.995 },
+      ema: { ema12: amdMid * 1.002, ema26: amdMid * 0.999 },
+      macd: { macd: 0.15, signal: 0.08, hist: 0.07 },
+      rsi14: 55,
+      boll: { mid: amdMid, upper: amdMid * 1.01, lower: amdMid * 0.99 },
+      volRealized: { w60s: 0.0002 },
+    }
+    const amdPt1m: TaSignal = {
+      symbol: 'AMD',
+      seq: '43',
+      eventTs: windowEndAt,
+      ingestTs: windowEndAt,
+      isFinal: true,
+      source: 'ta',
+      window: {
+        size: 'PT1M',
+        step: 'PT1M',
+        start: new Date(windowEndMs - 60_000).toISOString(),
+        end: windowEndAt,
+      },
+      imbalance: {
+        spread: 0.02,
+        bidPx: amdQuote.bidPrice,
+        askPx: amdQuote.askPrice,
+        bidSz: 700,
+        askSz: 300,
+      },
+    }
+    const msftPt1sVwapOnly: TaSignal = {
+      symbol: 'MSFT',
+      seq: '44',
+      eventTs: windowEndAt,
+      ingestTs: windowEndAt,
+      isFinal: true,
+      source: 'ta',
+      window: {
+        size: 'PT1S',
+        step: 'PT1S',
+        start: new Date(windowEndMs - 1_000).toISOString(),
+        end: windowEndAt,
+      },
+      vwap: { session: msftMid * 0.999, w5m: null },
+    }
+    const manifestTaSignals: ManifestTaSignals = {
+      topic: TA_SIGNALS_TOPIC,
+      records: [
+        {
+          symbol: 'AMD',
+          partition: 0,
+          offset: '100',
+          sequence: 1,
+          availableAtMs: observedMs - 500,
+          value: encodeTestTaSignal(amdPt1s),
+        },
+        {
+          symbol: 'AMD',
+          partition: 0,
+          offset: '101',
+          sequence: 2,
+          availableAtMs: observedMs - 400,
+          value: encodeTestTaSignal(amdPt1m),
+        },
+        {
+          symbol: 'MSFT',
+          partition: 0,
+          offset: '102',
+          sequence: 3,
+          availableAtMs: observedMs - 300,
+          value: encodeTestTaSignal(msftPt1sVwapOnly),
+        },
+      ],
+    }
+
+    const streamingWithTa = {
+      ...verified.snapshot.manifest.streaming,
+      taSignals: manifestTaSignals,
+    }
+    const withTa = {
+      ...verified,
+      snapshot: {
+        ...verified.snapshot,
+        manifest: {
+          ...verified.snapshot.manifest,
+          streaming: streamingWithTa,
+        },
+      },
+    } as typeof verified
+
+    // Populated manifest without an injected decoder MUST fail closed.
+    expect(Result.isFailure(xenonV59RequestFromObservation(withTa, amdCtx))).toBe(true)
+
+    const amdEntry = Result.getOrThrow(xenonV59RequestFromObservation(withTa, amdCtx, testTaSignalDecoder))
+    const amdBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdEntry.input))
+    expect(lintV59XenonJevRequest(amdBuilt.jevRequest)).toEqual([])
+    expect(amdBuilt.jevRequest.state.candidate.taSignals).toEqual({
+      secondFiveMinuteVwapPosture: 'FAVORABLE_FAR',
+      secondSessionVwapPosture: 'FAVORABLE',
+      secondTrendConfirmation: 'CONFIRMING',
+      secondOscillatorPosture: 'NEUTRAL',
+      secondVolatilityState: 'NORMAL',
+      minuteEndDepthBalance: 'FAVORABLE_LEAN',
+    })
+    expect(
+      Buffer.byteLength(JSON.stringify(amdBuilt.jevRequest.state.candidate.taSignals), 'utf8'),
+    ).toBeLessThanOrEqual(TA_SIGNALS_CONTEXT_MAX_BYTES)
+    expect(Buffer.byteLength(JSON.stringify(amdBuilt.jevRequest.state), 'utf8')).toBeLessThanOrEqual(
+      SINGLE_STAGE_MAX_STATE_BYTES,
+    )
+    expect(Buffer.byteLength(JSON.stringify(amdBuilt.jevRequest), 'utf8')).toBeLessThanOrEqual(
+      SINGLE_STAGE_MAX_WIRE_BYTES,
+    )
+
+    const amdEvidence = record(amdEntry.input.numericalState['candidate'])['taSignalEvidence']
+    expect(
+      verifyObservedTaSignalEvidence(amdEvidence, {
+        feed: 'iex',
+        symbol: 'AMD',
+        sessionOpenAt,
+        sessionCloseAt,
+        windowEndAt,
+        observedAt,
+      }),
+    ).toBeDefined()
+
+    // Tampering with populated pt1s or pt1m evidence fails sealed verification closed.
+    const tamperedPt1s = structuredClone(amdEntry.input)
+    record(record(record(tamperedPt1s.numericalState['candidate'])['taSignalEvidence'])['pt1s'])['rsi14'] = 95
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedPt1s))).toBe(true)
+
+    const tamperedPt1m = structuredClone(amdEntry.input)
+    record(record(record(record(tamperedPt1m.numericalState['candidate'])['taSignalEvidence'])['pt1m'])['imbalance'])[
+      'bidSz'
+    ] = 10
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedPt1m))).toBe(true)
+
+    const okResp = makeV59Response(amdBuilt.jevRequest)
+    expect(
+      evaluateV59XenonJevFilter({
+        protocol: candidateJevProtocolV60OrderFlowDocument,
+        request: amdBuilt.jevRequest,
+        rawResponse: okResp,
+        symbol: 'AMD',
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+      }).admitted,
+    ).toBe(true)
+
+    // Second symbol with VWAP-only PT1S keeps every other field UNAVAILABLE.
+    const msftEntry = Result.getOrThrow(xenonV59RequestFromObservation(withTa, msftCtx, testTaSignalDecoder))
+    const msftBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(msftEntry.input))
+    expect(lintV59XenonJevRequest(msftBuilt.jevRequest)).toEqual([])
+    expect(msftBuilt.jevRequest.state.candidate.taSignals).toEqual({
+      ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+      secondSessionVwapPosture: 'FAVORABLE_SLIGHT',
+    })
   })
 })
