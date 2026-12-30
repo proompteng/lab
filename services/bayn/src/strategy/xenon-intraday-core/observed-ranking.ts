@@ -84,6 +84,7 @@ export type XenonObservedRankedCandidate = ObservedLeg &
         readonly sideTobUsd: number
         readonly technicalAllAvailable: boolean
         readonly technicalReadyCount: number
+        readonly horizonScale?: number
       }
   )
 
@@ -209,8 +210,14 @@ const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObserv
 
 export const observedP2CostAdjustedScore = (candidate: XenonObservedRankedCandidate): number => {
   if (candidate.pinned) return Number.POSITIVE_INFINITY
-  const grossRet30Bps = candidate.netRet30Bps + 2 * candidate.spreadBps
-  const costSurvival = grossRet30Bps > 0 ? candidate.netRet30Bps / grossRet30Bps : 0
+  const horizonScale = candidate.horizonScale ?? 1
+  if (!Number.isFinite(horizonScale) || horizonScale <= 0) return 0
+  const roundTripSpreadBps = 2 * candidate.spreadBps
+  const grossRet30Bps = candidate.netRet30Bps + roundTripSpreadBps
+  const horizonGrossRet30Bps = grossRet30Bps * horizonScale
+  const horizonNetRet30Bps = horizonGrossRet30Bps - roundTripSpreadBps
+  const costSurvival =
+    horizonGrossRet30Bps > 0 && horizonNetRet30Bps > 0 ? horizonNetRet30Bps / horizonGrossRet30Bps : 0
   return candidate.score * costSurvival
 }
 
@@ -391,8 +398,8 @@ export const selectObservedP2BasketLegs = (input: {
       })
     selected = [...pinned, ...input.preferIndependent(slots, orderSide, held)]
   }
-  const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareRankedCandidates)
-  const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX')
+  const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareObservedP2Priority)
+  const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX').sort(compareObservedP2Priority)
   return { coreLegs, etfLegs }
 }
 
@@ -544,17 +551,18 @@ export const selectObservedP2Candidates = (input: {
     technicalAllAvailable,
     technicalReadyCount,
   } of opportunities) {
-    const { netRet30Bps, volBps, volNormNetSignal, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } =
+    const { netRet30Bps, volBps, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } =
       computeObservedP2NetSignal(side, retBps, spreadBps, atrBps, horizonScale)
-    if (horizonScaledNetRet30Bps < config.minNetSignalBps) continue
-    if (horizonScaledVolNormNetSignal < config.minVolNormNetSignal) continue
+    if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) continue
+    if (!Number.isFinite(horizonScaledVolNormNetSignal) || horizonScaledVolNormNetSignal < config.minVolNormNetSignal)
+      continue
 
     const etf = cluster === 'BROAD_INDEX'
     const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
     if (relativeStrength < 0) continue
     const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
     const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
-    const score = (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * effFactor * liqFactor
+    const score = (horizonScaledVolNormNetSignal + 0.5 * ((relativeStrength * horizonScale) / volBps)) * effFactor * liqFactor
     if (!Number.isFinite(score) || score <= 0) continue
     if (eligibleCandidate !== undefined && eligibleCandidate(sym, orderSide) !== true) continue
 
@@ -573,11 +581,12 @@ export const selectObservedP2Candidates = (input: {
       sideTobUsd,
       technicalAllAvailable,
       technicalReadyCount,
+      horizonScale,
       pinned: false,
     })
   }
-  const rankedCoreCandidates = corePool.sort(compareRankedCandidates)
-  const rankedEtfCandidates = etfPool.sort(compareRankedCandidates)
+  const rankedCoreCandidates = corePool.sort(compareObservedP2Priority)
+  const rankedEtfCandidates = etfPool.sort(compareObservedP2Priority)
   const { coreLegs, etfLegs } = selectObservedP2BasketLegs({
     side,
     rankedCoreCandidates,
@@ -614,12 +623,22 @@ const computeObservedP2NetSignal = (
   atrBps: number,
   horizonScale = 1,
 ) => {
-  const netRet30Bps = sideSign * retBps - 2 * spreadBps
+  const alignedGrossRet30Bps = sideSign * retBps
+  const roundTripSpreadBps = 2 * spreadBps
+  const netRet30Bps = alignedGrossRet30Bps - roundTripSpreadBps
   const volBps = Math.max(atrBps, 50)
   const volNormNetSignal = netRet30Bps / volBps
-  const horizonScaledNetRet30Bps = netRet30Bps * horizonScale
-  const horizonScaledVolNormNetSignal = volNormNetSignal * horizonScale
-  return { netRet30Bps, volBps, volNormNetSignal, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal }
+  const horizonScaledGrossRet30Bps = alignedGrossRet30Bps * horizonScale
+  const horizonScaledNetRet30Bps = horizonScaledGrossRet30Bps - roundTripSpreadBps
+  const horizonScaledVolNormNetSignal = horizonScaledNetRet30Bps / volBps
+  return {
+    netRet30Bps,
+    volBps,
+    volNormNetSignal,
+    horizonScaledGrossRet30Bps,
+    horizonScaledNetRet30Bps,
+    horizonScaledVolNormNetSignal,
+  }
 }
 
 export type ObservedP2LegEconomicsRejectionKind =

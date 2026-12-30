@@ -232,12 +232,13 @@ describe('V60 observed P2 rolling grace economics', () => {
       async ({ side, minute }) => {
         const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
         const origin = minute - (minute % 15)
-        // AMD starts at +22bp gross with 4bp spread (~14bp net >= 10bp, volNorm ~0.078 >= 0.05).
-        // At grace minute it fades to +14bp gross (>= 3bp legacy rule), leaving only ~6bp net < 10bp.
-        // NVDA (same cluster) stays strong enough to be a substitute only if code erroneously re-ranks.
-        const originRet = { QQQ: 35, AMD: 22, MSFT: 40, NVDA: 17 }
+        // AMD starts at +22bp gross with 4bp spread (14bp net, costSurvival=14/22=0.636)
+        // and fades to +14bp gross (6bp net < 10bp, adverse drift 8bp <= 10bp cap) during grace.
+        // NVDA (same cluster) stays at +16bp gross with 3bp spread (10bp net, costSurvival=10/16=0.625),
+        // so AMD strictly leads at origin and NVDA is only picked if code erroneously re-ranks on grace.
+        const originRet = { QQQ: 35, AMD: 22, MSFT: 40, NVDA: 16 }
         const graceRet = { AMD: 14 }
-        const spreadBps = { AMD: 4 }
+        const spreadBps = { AMD: 4, NVDA: 3 }
         const closeAt = makeGraceBarClose({
           sign,
           origin,
@@ -566,9 +567,9 @@ describe('V60 observed P2 rolling grace economics', () => {
         const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
         const minute = 62
         const origin = 60
-        const originRet = { QQQ: 35, AMD: 22, MSFT: 45, NVDA: 17 }
+        const originRet = { QQQ: 35, AMD: 22, MSFT: 45, NVDA: 16 }
         const graceRet = { AMD: 14 }
-        const spreadBps = { AMD: 4, MSFT: 2, QQQ: 2 }
+        const spreadBps = { AMD: 4, NVDA: 3, MSFT: 2, QQQ: 2 }
         const ramp = {
           sign,
           origin,
@@ -887,7 +888,7 @@ describe('V60 observed P2 rolling grace economics', () => {
       }),
     ).toEqual({ admitted: true })
 
-    // Grace continuation at m=301 rejects faded weak AMD (16bp net < 23.06bp required for 28m hold).
+    // Grace continuation at m=301 rejects faded weak AMD (20*sqrt(28/149)-4 = 4.67bp < 10bp required for 28m hold).
     const graceCloseAt = makeGraceBarClose({
       sign: 1,
       origin: 300,
@@ -915,5 +916,206 @@ describe('V60 observed P2 rolling grace economics', () => {
     )
     expect(lateGraceTarget.selectedSymbols).toEqual(['AMD'])
     expect(rollingEntryRejection(lateGraceTarget, graceFixture.snapshot)).toContain('net')
+  }, 20_000)
+
+  test('enforces fixed round-trip spread cost across selection, grace, submit, and compile at m=285 for LONG and SHORT', async () => {
+    // At m=285 on a 390m session, remainingHold = 329 - 285 = 44m (scale = sqrt(44/149) ~= 0.5434).
+    // 60bp gross with 20bp spread (40bp fixed RT): 60*sqrt(44/149) - 40 = -7.395bp < 10bp (REJECT).
+    // 95bp gross with 20bp spread (40bp fixed RT): 95*sqrt(44/149) - 40 = +11.625bp >= 10bp (ADMIT).
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
+      const origin = 285
+      const originRet = { QQQ: 95, IWM: 95, AMD: 60, MSFT: 95 }
+      const spreadBps = { QQQ: 2, IWM: 20, AMD: 20, MSFT: 20 }
+      const closeAt = makeGraceBarClose({
+        sign,
+        origin,
+        minute: origin,
+        originRetBySymbol: originRet,
+        plateauFromOffset: 8,
+      })
+      const fixture = setHistoryRangeBps(
+        makeObservedEntryFixture({
+          minute: origin,
+          closeAtMinute: closeAt,
+          transformQuote: makeSpreadQuote({
+            spreadBpsBySymbol: spreadBps,
+            bidSizeBySymbol: { QQQ: 500, IWM: 500, AMD: 500, MSFT: 500 },
+            askSizeBySymbol: { QQQ: 500, IWM: 500, AMD: 500, MSFT: 500 },
+          }),
+          tradePrice: (sym) => closeAt(sym, origin),
+        }),
+        'AMD',
+        100,
+      )
+      const msftFix = setHistoryRangeBps(setHistoryRangeBps(fixture, 'MSFT', 100), 'QQQ', 100)
+
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(msftFix.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      const entered = plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)
+      expect(entered).toContain('MSFT')
+      expect(entered).toContain('QQQ')
+      expect(entered).not.toContain('AMD')
+
+      const amdPricing = buildPricingSnapshot(msftFix, 'AMD', closeAt('AMD', origin), 20)
+      expect(
+        evaluateObservedP2SubmitEconomics({
+          symbol: 'AMD',
+          side,
+          protocol: msftFix.protocol,
+          decisionManifest: msftFix.snapshot.manifest,
+          decisionBars: msftFix.snapshot.bars,
+          pricingManifest: amdPricing.manifest,
+          pricingQuote: amdPricing.latestQuotes['AMD'],
+          ...(msftFix.observation.payload.xenonHistory === undefined
+            ? {}
+            : { xenonHistory: msftFix.observation.payload.xenonHistory }),
+        }),
+      ).toMatchObject({ admitted: false, category: 'ineligible', kind: 'NET_RETURN_BELOW_MIN' })
+
+      const msftPricing = buildPricingSnapshot(msftFix, 'MSFT', closeAt('MSFT', origin), 20)
+      expect(
+        evaluateObservedP2SubmitEconomics({
+          symbol: 'MSFT',
+          side,
+          protocol: msftFix.protocol,
+          decisionManifest: msftFix.snapshot.manifest,
+          decisionBars: msftFix.snapshot.bars,
+          pricingManifest: msftPricing.manifest,
+          pricingQuote: msftPricing.latestQuotes['MSFT'],
+          ...(msftFix.observation.payload.xenonHistory === undefined
+            ? {}
+            : { xenonHistory: msftFix.observation.payload.xenonHistory }),
+        }),
+      ).toEqual({ admitted: true })
+
+      // Grace continuation at m=286 rejects AMD when it fades from 95bp to 60bp gross with 20bp spread.
+      const graceCloseAt = makeGraceBarClose({
+        sign,
+        origin,
+        minute: 286,
+        originRetBySymbol: { QQQ: 95, AMD: 95, MSFT: 95 },
+        graceRetBySymbol: { AMD: 60 },
+        plateauFromOffset: 8,
+      })
+      const graceFixture = setHistoryRangeBps(
+        makeObservedEntryFixture({
+          minute: 286,
+          closeAtMinute: graceCloseAt,
+          transformQuote: makeSpreadQuote({
+            spreadBpsBySymbol: spreadBps,
+            bidSizeBySymbol: { QQQ: 500, AMD: 500, MSFT: 500 },
+            askSizeBySymbol: { QQQ: 500, AMD: 500, MSFT: 500 },
+            midOverrideBySymbol: { AMD: graceCloseAt('AMD', 286) },
+          }),
+          tradePrice: (sym) => (sym === 'AMD' ? graceCloseAt('AMD', 286) : graceCloseAt(sym, origin)),
+        }),
+        'AMD',
+        100,
+      )
+      const { target: graceTarget } = await makeTargetForOrigin(
+        side,
+        286,
+        { QQQ: 95, AMD: 95, MSFT: 95 },
+        spreadBps,
+        OBSERVED_ON_FLAGS,
+        { rangeBpsBySymbol: { AMD: 100, MSFT: 100, QQQ: 100 }, targetSymbol: 'AMD', plateauFromOffset: 8 },
+      )
+      expect(graceTarget.selectedSymbols).toEqual(['AMD'])
+      expect(rollingEntryRejection(graceTarget, graceFixture.snapshot)).toContain('net')
+
+      // Strong breakout clearing fixed 40bp RT + 10bp net passes decideJevEntry -> cold replay -> compileJevEntry.
+      const strongBatch = await buildBatchResultForFixture(msftFix, OBSERVED_ON_FLAGS, {
+        responseFor: (sym, req) =>
+          makeV59Response(
+            req,
+            sym === 'MSFT'
+              ? {
+                  catalyst: 0.96,
+                  excursion: 0.95,
+                  exhaustionChase: 0.03,
+                  adverseReversal: 0.03,
+                  brokenTape: 0.02,
+                  scoreProbs: { '0': 0.0, '1': 0.01, '2': 0.04, '3': 0.25, '4': 0.7 },
+                }
+              : {
+                  catalyst: 0.76,
+                  excursion: 0.75,
+                  exhaustionChase: 0.12,
+                  adverseReversal: 0.1,
+                  brokenTape: 0.08,
+                  scoreProbs: { '0': 0.02, '1': 0.04, '2': 0.22, '3': 0.56, '4': 0.16 },
+                },
+          ),
+      })
+      const strongTarget = Result.getOrThrow(decideJevEntry(strongBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+      expect(strongTarget.selectedSymbols).toEqual(['MSFT'])
+      const coldStrong = Result.getOrThrow(
+        Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(strongTarget))),
+      )
+      const compiledStrong = Result.getOrThrow(
+        compileJevEntry(coldStrong, msftFix.snapshot, msftPricing, { featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(compiledStrong.decision.selectedSymbols).toEqual(['MSFT'])
+    }
+  }, 60_000)
+
+  test('elects tighter cost-surviving intra-cluster peer before exclusion through decideJevEntry, compile, and replay', async () => {
+    const minute = 180
+    const origin = 180
+    // Within SEMICONDUCTORS, AMD has a higher raw score (72bp gross, 20bp spread -> 32bp net)
+    // than NVDA (40bp gross, 1bp spread -> 38bp net), but NVDA has much higher cost-adjusted score.
+    const originRet = { QQQ: 35, AMD: 72, NVDA: 40, MSFT: 80 }
+    const spreadBps = { QQQ: 1, AMD: 20, NVDA: 1, MSFT: 1 }
+    const closeAt = makeGraceBarClose({ sign: 1, origin, minute, originRetBySymbol: originRet })
+    let fixture = makeObservedEntryFixture({
+      minute,
+      closeAtMinute: closeAt,
+      transformQuote: makeSpreadQuote({
+        spreadBpsBySymbol: spreadBps,
+        bidSizeBySymbol: { QQQ: 1_500, AMD: 700, NVDA: 700, MSFT: 700 },
+        askSizeBySymbol: { QQQ: 1_500, AMD: 700, NVDA: 700, MSFT: 700 },
+      }),
+      tradePrice: (sym) => closeAt(sym, origin),
+    })
+    for (const sym of ['QQQ', 'AMD', 'NVDA', 'MSFT']) {
+      fixture = setHistoryRangeBps(fixture, sym, 100)
+    }
+
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const entered = plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)
+    expect(entered).toContain('NVDA')
+    expect(entered).toContain('MSFT')
+    expect(entered).toContain('QQQ')
+    expect(entered).not.toContain('AMD')
+
+    const batch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS, {
+      responseFor: (_sym, req) =>
+        makeV59Response(req, {
+          catalyst: 0.86,
+          excursion: 0.85,
+          exhaustionChase: 0.06,
+          adverseReversal: 0.06,
+          brokenTape: 0.04,
+          scoreProbs: { '0': 0.01, '1': 0.02, '2': 0.1, '3': 0.45, '4': 0.42 },
+        }),
+    })
+    expect(batch.calledSymbols).toContain('NVDA')
+    expect(batch.calledSymbols).not.toContain('AMD')
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+    const coldTarget = Result.getOrThrow(
+      Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(target))),
+    )
+    const selectedSym = coldTarget.selectedSymbols[0]!
+    expect(selectedSym).not.toBe('AMD')
+    const compiled = Result.getOrThrow(
+      compileJevEntry(coldTarget, fixture.snapshot, buildPricingSnapshot(fixture, selectedSym, closeAt(selectedSym, origin), 2), {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(compiled.decision.selectedSymbols).toEqual([selectedSym])
   })
 })
